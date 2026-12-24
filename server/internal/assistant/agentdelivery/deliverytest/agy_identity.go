@@ -1,6 +1,7 @@
 package deliverytest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -32,9 +33,11 @@ type AGYDecisionFixture struct {
 	TodoID             string
 	OtherTask          func(*testing.T) string
 	SetTaskLink        func(*testing.T, string, string, bool)
+	ClaimTaskLink      func(*testing.T, string, string)
 	StaleRelinkAttempt func(*testing.T, string, proto.Session, func()) error
 	SupervisorMessages func() []string
 	Retry              func() error
+	Sweep              func()
 }
 
 func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDecisionFixture) {
@@ -971,6 +974,267 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			}
 		})
 	}
+	// Round-16 P1-A (1): Wake already submitted or ready while answer is still unsubmitted ->
+	// first cross-task conflict must persist OwnershipBlocked while preserving wake credentials,
+	// so node restart losing aliases delivers 0 times.
+	for _, stage := range []string{"wake-submitted", "wake-ready"} {
+		t.Run("wake-submitted-or-ready-unsubmitted-answer-conflict-persists/"+stage, func(t *testing.T) {
+			h := setup(t, pane)
+			stopped := row(entityA, pane)
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			live := row(pane, entityA)
+			live.Status, live.State = proto.StatusWorking, proto.StateWorking
+			h.List(stopped)
+			var wire *WakeCounts
+			if stage == "wake-submitted" {
+				h.Fault.Mode = "before-rpc"
+				wire = InstallWakeNode(t, machine, live, false, "before-rpc", func() string { return string(h.Fault.Key) },
+					h.OnWake, h.OnNode, func(s proto.Session) { h.List(s) })
+			} else {
+				// Wake succeeds and commits Resume.Ready=true, then transient empty inventory stops before DeviceSessionSend.
+				h.Fault.Mode = "none"
+				wire = InstallWakeNode(t, machine, live, false, "none", nil, h.OnWake, h.OnNode, func(proto.Session) { h.List() })
+			}
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("%s initial answer = HTTP %d: %s", stage, code, body)
+			}
+			h.Fault.Mode = "none"
+			// Restart from real Postgres so both memory and DB hold the persisted wake state,
+			// then another task claims the same entity via another pane alias.
+			h.Restart()
+			initial := h.Receipt()
+			if initial == nil || initial.ProbeID == "" || !initial.Resume.Submitted || initial.Resume.Key == "" ||
+				initial.ProbePhase != proto.SessionDeliveryPrepared || wire.Sends.Load() != 0 ||
+				(stage == "wake-ready") != initial.Resume.Ready {
+				t.Fatalf("%s did not stop with unsubmitted answer: %+v sends=%d", stage, initial, wire.Sends.Load())
+			}
+			origWakeKey, origProbeID := initial.Resume.Key, initial.ProbeID
+			other := h.OtherTask(t)
+			h.SetTaskLink(t, other, pane2, true)
+			aliased := row(pane2, entityA)
+			aliased.SetAliases([]string{entityA, pane})
+			aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+			h.List(aliased)
+			effects := noAGYEffects(t, h)
+			if err := h.Retry(); err != nil {
+				t.Fatalf("%s retry on conflict: %v", stage, err)
+			}
+			blocked := h.Receipt()
+			if blocked == nil || !blocked.OwnershipBlocked || blocked.ProbeID != origProbeID ||
+				blocked.ProbePhase != proto.SessionDeliveryPrepared ||
+				!blocked.Resume.Submitted || blocked.Resume.Key != origWakeKey ||
+				(stage == "wake-ready") != blocked.Resume.Ready || effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+				t.Fatalf("%s did not persist OwnershipBlocked preserving wake credentials: %+v effects=%d sup=%v",
+					stage, blocked, effects.Load(), h.SupervisorMessages())
+			}
+			// Simulate node restart dropping aliases and other task releasing: 0 sends / 0 wakes / 0 handbacks.
+			h.SetTaskLink(t, other, pane2, false)
+			h.Restart()
+			standalone := row(pane, entityA)
+			standalone.Status, standalone.State = proto.StatusWorking, proto.StateWorking
+			h.List(standalone)
+			if err := h.Retry(); err != nil {
+				t.Fatalf("%s post-alias-loss retry: %v", stage, err)
+			}
+			got := h.Receipt()
+			if got == nil || !got.OwnershipBlocked || got.Delivery != "pending" || got.Resume.Key != origWakeKey ||
+				effects.Load() != 0 || wire.Sends.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+				t.Fatalf("%s delivered after alias loss: %+v effects=%d sends=%d sup=%v",
+					stage, got, effects.Load(), wire.Sends.Load(), h.SupervisorMessages())
+			}
+		})
+	}
+	// Round-16 P1-A (2): Cross-task conflict discovered only at the final send gate (dispatchStillCurrent)
+	// persists OwnershipBlocked (0 deliveries after alias loss) and preserves unknown-send credentials for reconciliation.
+	for _, mode := range []string{"first-send-gate", "guarded-unknown-send-gate"} {
+		t.Run("final-send-gate-conflict-persists/"+mode, func(t *testing.T) {
+			h := setup(t, pane)
+			live := row(pane, entityA)
+			live.Status, live.State = proto.StatusWorking, proto.StateWorking
+			h.List(live)
+			var sends, guardedSends, echoes atomic.Int32
+			var echoState atomic.Int32 // 0=unknown, 1=known_unseen, 2=seen
+			var other string
+			h.OnNode(assistantwire.DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+				sends.Add(1)
+				if mode == "guarded-unknown-send-gate" {
+					return nil, context.DeadlineExceeded
+				}
+				return proto.SessionSendReceipt{OK: true}, nil
+			})
+			h.OnNode(proto.MethodSessionSendUnseen, func(string, json.RawMessage) (any, error) {
+				guardedSends.Add(1)
+				return proto.SessionSendReceipt{OK: true}, nil
+			})
+			h.OnNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
+				echoes.Add(1)
+				switch echoState.Load() {
+				case 1:
+					return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+				case 2:
+					return proto.SessionEchoStatus{State: proto.EchoSeen}, nil
+				default:
+					return proto.SessionEchoStatus{State: proto.EchoUnknown}, nil
+				}
+			})
+			installFinalGateConflict := func() {
+				other = h.OtherTask(t)
+				h.Fault.Cut.Store(false)
+				h.Fault.OnSubmitted = func(*agentdelivery.DecisionAnswerReceipt) {
+					h.ClaimTaskLink(t, other, pane2)
+					aliased := row(pane2, entityA)
+					aliased.SetAliases([]string{entityA, pane})
+					aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+					h.List(aliased)
+				}
+			}
+			var origProbeID string
+			if mode == "first-send-gate" {
+				installFinalGateConflict()
+				if code, body := h.Answer(); code != http.StatusAccepted {
+					t.Fatalf("first-send-gate answer = HTTP %d: %s", code, body)
+				}
+				h.Fault.OnSubmitted = nil
+				r := h.Receipt()
+				if r == nil || !r.OwnershipBlocked || r.ProbePhase != proto.SessionDeliveryPrepared ||
+					sends.Load() != 0 || guardedSends.Load() != 0 || !h.Fault.Cut.Load() {
+					t.Fatalf("first-send-gate did not block cleanly: receipt=%+v sends=%d guarded=%d cut=%v",
+						r, sends.Load(), guardedSends.Load(), h.Fault.Cut.Load())
+				}
+				origProbeID = r.ProbeID
+			} else {
+				// First attempt sends and returns unknown (DeadlineExceeded), leaving ProbePhase=Unknown.
+				if code, body := h.Answer(); code != http.StatusAccepted {
+					t.Fatalf("unknown send initial answer = HTTP %d: %s", code, body)
+				}
+				first := h.Receipt()
+				if first == nil || first.ProbeID == "" || first.ProbePhase != proto.SessionDeliveryUnknown || sends.Load() != 1 {
+					t.Fatalf("expected unknown send receipt: %+v sends=%d", first, sends.Load())
+				}
+				origProbeID = first.ProbeID
+				// Next retry observes EchoKnownUnseen and reaches final send_unseen gate where conflict fires.
+				echoState.Store(1)
+				installFinalGateConflict()
+				if err := h.Retry(); err != nil {
+					t.Fatalf("guarded retry hitting final send gate: %v", err)
+				}
+				h.Fault.OnSubmitted = nil
+				r := h.Receipt()
+				if r == nil || !r.OwnershipBlocked || r.ProbeID != origProbeID ||
+					r.ProbePhase != proto.SessionDeliveryUnknown || sends.Load() != 1 || guardedSends.Load() != 0 || !h.Fault.Cut.Load() {
+					t.Fatalf("guarded final-send-gate did not preserve unknown credential with OwnershipBlocked: %+v sends=%d guarded=%d cut=%v",
+						r, sends.Load(), guardedSends.Load(), h.Fault.Cut.Load())
+				}
+			}
+			// Simulate node restart losing aliases and other task releasing.
+			h.SetTaskLink(t, other, pane2, false)
+			h.Restart()
+			standalone := row(pane, entityA)
+			standalone.Status, standalone.State = proto.StatusWorking, proto.StateWorking
+			h.List(standalone)
+			echoState.Store(1) // EchoKnownUnseen must still NEVER re-deliver
+			if err := h.Retry(); err != nil {
+				t.Fatalf("%s post-alias-loss unseen retry: %v", mode, err)
+			}
+			got := h.Receipt()
+			if mode == "first-send-gate" {
+				if got == nil || !got.OwnershipBlocked || got.Delivery != "pending" || got.ProbeID != origProbeID ||
+					sends.Load() != 0 || guardedSends.Load() != 0 || echoes.Load() != 0 {
+					t.Fatalf("first-send-gate contacted node after alias loss: %+v sends=%d guarded=%d echoes=%d",
+						got, sends.Load(), guardedSends.Load(), echoes.Load())
+				}
+				return
+			}
+			if got == nil || !got.OwnershipBlocked || got.Delivery != "pending" || got.ProbeID != origProbeID ||
+				sends.Load() != 1 || guardedSends.Load() != 0 {
+				t.Fatalf("guarded-unknown-send-gate re-delivered on EchoKnownUnseen after alias loss: %+v sends=%d guarded=%d",
+					got, sends.Load(), guardedSends.Load())
+			}
+			// Positive echo reconciliation under original credential confirms delivery with 0 resends.
+			echoState.Store(2)
+			if err := h.Retry(); err != nil {
+				t.Fatalf("guarded-unknown-send-gate echo reconciliation: %v", err)
+			}
+			settled := h.Receipt()
+			if settled == nil || settled.Delivery != "sent" || settled.ProbeID != origProbeID ||
+				sends.Load() != 1 || guardedSends.Load() != 0 {
+				t.Fatalf("guarded-unknown-send-gate failed to reconcile original unknown send: %+v sends=%d guarded=%d",
+					settled, sends.Load(), guardedSends.Load())
+			}
+		})
+	}
+	// Round-16 P1-B: Ordinary store error retains temporary relink -> another task claims entity via alias ->
+	// retry persists OwnershipBlocked and releases the exact TemporaryLinkedAt generation (retriable on release
+	// failure via sweep, and never releasing a newer replacement generation).
+	t.Run("released-agy-controlled-relink/ordinary-store-error-then-other-task-claim-cleans-temp-link", func(t *testing.T) {
+		h := setup(t, pane)
+		oldAt, _ := h.LinkState(pane)
+		h.SetLink(t, pane, false)
+		stopped := row(entityA, pane)
+		stopped.Status, stopped.State = proto.StatusOffline, ""
+		stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+		h.List(stopped)
+		effects := noAGYEffects(t, h)
+		h.Fault.FailAfterRelinkOrdinary.Store(true)
+		_, _ = h.Answer()
+		if !h.Fault.Cut.Load() {
+			t.Fatal("expected ordinary store failure after relink")
+		}
+		h.Fault.FailAfterRelinkOrdinary.Store(false)
+		h.Restart()
+		relinkedAt, active := h.LinkState(pane)
+		if !active || relinkedAt.IsZero() || relinkedAt.Truncate(time.Microsecond).Equal(oldAt.Truncate(time.Microsecond)) {
+			t.Fatalf("temporary relink generation did not survive restart: active=%v at=%v old=%v", active, relinkedAt, oldAt)
+		}
+		// Another task claims the same AGY entity via a different pane alias; inject first release failure.
+		other := h.OtherTask(t)
+		h.SetTaskLink(t, other, pane2, true)
+		aliased := row(pane2, entityA)
+		aliased.SetAliases([]string{entityA, pane})
+		aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+		h.List(aliased)
+		h.Fault.FailRelease.Store(true)
+		if err := h.Retry(); err != nil {
+			t.Fatalf("retry seeing cross-task claim: %v", err)
+		}
+		blocked := h.Receipt()
+		if blocked == nil || !blocked.OwnershipBlocked || blocked.Delivery != "pending" ||
+			!blocked.TemporaryLinkedAt.Equal(relinkedAt.Truncate(time.Microsecond)) || effects.Load() != 0 {
+			t.Fatalf("OwnershipBlocked must keep TemporaryLinkedAt for retry after release failure: %+v effects=%d", blocked, effects.Load())
+		}
+		if _, stillActive := h.LinkState(pane); !stillActive {
+			t.Fatal("expected temporary link to remain active while release fault is injected")
+		}
+		// Clear release failure and run sweep -> exact temporary generation is released and marker cleared.
+		h.Fault.FailRelease.Store(false)
+		h.Sweep()
+		if _, stillActive := h.LinkState(pane); stillActive {
+			t.Fatal("sweep did not release temporary relink after OwnershipBlocked")
+		}
+		afterSweep := h.Receipt()
+		if afterSweep == nil || !afterSweep.OwnershipBlocked || !afterSweep.TemporaryLinkedAt.IsZero() || effects.Load() != 0 {
+			t.Fatalf("sweep did not clear TemporaryLinkedAt cleanly: %+v effects=%d", afterSweep, effects.Load())
+		}
+		h.Restart()
+		if _, stillActive := h.LinkState(pane); stillActive {
+			t.Fatal("temporary relink remained active in Postgres after restart")
+		}
+		// Subsequent newer generation on pane must never be released by the old TemporaryLinkedAt.
+		h.SetLink(t, pane, true)
+		genNew, newActive := h.LinkState(pane)
+		if !newActive || genNew.Truncate(time.Microsecond).Equal(relinkedAt.Truncate(time.Microsecond)) {
+			t.Fatalf("expected newer generation on pane: active=%v new=%v old=%v", newActive, genNew, relinkedAt)
+		}
+		h.RollbackLink(pane, relinkedAt)
+		h.Sweep()
+		if curAt, stillActive := h.LinkState(pane); !stillActive || !curAt.Truncate(time.Microsecond).Equal(genNew.Truncate(time.Microsecond)) {
+			t.Fatalf("stale cleanup clobbered newer generation: active=%v cur=%v want=%v", stillActive, curAt, genNew)
+		}
+		if len(h.SupervisorMessages()) != 0 || effects.Load() != 0 {
+			t.Fatalf("unexpected supervisor handback (%v) or node effects (%d)", h.SupervisorMessages(), effects.Load())
+		}
+	})
 
 }
 

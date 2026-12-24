@@ -459,6 +459,9 @@ func (st *interruptedDecisionResume) PutAcceptanceSettings(ctx context.Context, 
 	return deliverytest.PutWakeSettings(&st.WakeFault, asks.(map[string]*acceptAsk), func(a *acceptAsk) *decisionAnswerReceipt { return a.Answer },
 		func() error { return st.database.PutAcceptanceSettings(ctx, asks, outside) })
 }
+func (st *interruptedDecisionResume) ReleaseTodoAgent(ctx context.Context, todoID, mid, sid string, at time.Time) error {
+	return deliverytest.ReleaseWithFault(&st.WakeFault, func() error { return st.database.ReleaseTodoAgent(ctx, todoID, mid, sid, at) })
+}
 
 func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
 	for _, mode := range []string{"plain", "compacted", "with-goal"} {
@@ -469,6 +472,10 @@ func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
 	t.Run("alias/wake", func(t *testing.T) { testStoppedDecisionWake(t, "plain", "wake", true) })
 }
 
+func answerCodeBody(s *Service, id string) (int, string) {
+	out := answerAsk(s, id, map[string]string{})
+	return out.Code, out.Body.String()
+}
 func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
 		database := todoTestDB(t)
@@ -482,26 +489,27 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 		setLink := func(t *testing.T, id, session string, add bool) {
 			if add {
 				mustDo(t, s.linkTodoAgent(t.Context(), id, "box", session, todo.Title, "/code/example", "agy"))
-				return
+			} else if a, ok := ownerAnswerLink(todoNow(s, id), proto.Session{MachineID: "box", SessionID: session}); ok {
+				mustDo(t, s.releaseStoppedAgents(t.Context(), id, []TodoAgent{a}))
+			} else {
+				t.Fatalf("no link to release for %s", session)
 			}
-			a, ok := ownerAnswerLink(todoNow(s, id), proto.Session{MachineID: "box", SessionID: session})
-			require(t, ok, "no link to release for %s", session)
-			mustDo(t, s.releaseStoppedAgents(t.Context(), id, []TodoAgent{a}))
 		}
 		return deliverytest.AGYDecisionFixture{
 			OnNode: func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
 			OnWake: func(fn func(string, json.RawMessage) (any, error)) {
 				f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
 			},
-			List: func(rows ...proto.Session) { f.setSessions("box", rows...) },
-			Answer: func() (int, string) {
-				out := answerAsk(s, todo.ID, map[string]string{})
-				return out.Code, out.Body.String()
-			},
+			List:    func(rows ...proto.Session) { f.setSessions("box", rows...) },
+			Answer:  func() (int, string) { return answerCodeBody(s, todo.ID) },
 			Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
 			Blocked: func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
-			Restart: func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
-			Fault:   &store.WakeFault,
+			Restart: func() {
+				store.Mode = "none"
+				s = newServiceOn(t, f, overrideDB(database, store))
+				setCollaborationRoles(t, s, true)
+			},
+			Fault: &store.WakeFault,
 			SupervisorAnswer: func(t *testing.T) {
 				deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "agy-pending-answer")
 			},
@@ -511,11 +519,17 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 				return a.LinkedAt, ok && a.active()
 			},
 			RollbackLink: func(session string, at time.Time) { s.rollbackResumeTodo(t.Context(), todo.ID, "box", session, at) },
-			ServeHTTP:    func(w http.ResponseWriter, r *http.Request) { s.ServeHTTP(w, r) },
+			ServeHTTP:    s.ServeHTTP,
 			TodoID:       todo.ID,
 			OtherTask:    func(t *testing.T) string { return mustCreateTodo(t, t.Context(), s, "Other task", "").ID },
 			SetTaskLink:  setLink,
-			StaleRelinkAttempt: func(t *testing.T, session string, stopped proto.Session, mutate func()) error {
+			ClaimTaskLink: func(t *testing.T, id, sid string) {
+				s.todos.writing.Lock()
+				err := s.writeTodoAgentMembership(t.Context(), id, "box", sid, todo.Title, "/code/example", "agy", "", "manual", "", todoAgentLinkMode{})
+				s.todos.writing.Unlock()
+				mustDo(t, err)
+			},
+			StaleRelinkAttempt: func(t *testing.T, _ string, stopped proto.Session, mutate func()) error {
 				stale := todoNow(s, todo.ID)
 				mutate()
 				_, _, err := s.resumeForOwnerAnswer(t.Context(), stale, stopped, "answer", nil, &ownerDecisionAnswer{})
@@ -523,10 +537,10 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 			},
 			SupervisorMessages: func() []string { wakeRound(s); drainQueuedDigest(t, s, f); return idleDigestSends(f, "conv1") },
 			Retry:              func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
+			Sweep:              func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
 		}
 	})
 }
-
 func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	t.Helper()
 	database := todoTestDB(t)
@@ -540,18 +554,14 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	live := boxAgent(stopped.SessionID)
 	live.Agent, live.Goal, live.Status, live.State = stopped.Agent, stopped.Goal, proto.StatusWorking, proto.StateWorking
 	live.SetAliases(stopped.Aliases())
-	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault,
-		func() string { return string(store.Key) },
+	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault, func() string { return string(store.Key) },
 		func(fn func(string, json.RawMessage) (any, error)) {
 			f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
 		},
 		func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
 		func(row proto.Session) { f.setSessions(link.MachineID, row) })
 	deliverytest.CheckStoppedWakeRestart(t, mode, fault, alias, live, wire, deliverytest.StoppedWakeFixture{
-		Answer: func() (int, string) {
-			out := answerAsk(s, todo.ID, map[string]string{})
-			return out.Code, out.Body.String()
-		},
+		Answer:  func() (int, string) { return answerCodeBody(s, todo.ID) },
 		State:   func() assistantwire.RolePipelineState { return mustRolePipeline(t, s, todo.ID).State },
 		Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
 		Restart: func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
@@ -585,19 +595,14 @@ func TestRolePipelineSeatReplayKeepsSomedayUntilExplicitHandoff(t *testing.T) {
 	s, _ := newQuietServiceTimed(t, database, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 	todo := mustCreateTodo(t, ctx, s, "Example task", "")
 	until := time.Now().UTC().Truncate(time.Microsecond).Add(24 * time.Hour)
-	if _, err := s.setTodoSomeday(ctx, todo.ID, &until); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.setTodoSomeday(ctx, todo.ID, &until)
+	mustDo(t, err)
 	enablePipeline(t, s, nil)
 	p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
 	host := &roleLinkHost{personalHost: personalHost{s, todo}}
 	seat := assistantwire.RolePipelineStageSession{MachineID: "box", SessionID: "role-worker", At: until.Add(-25 * time.Hour)}
 	for range 2 {
-		if err := host.LinkSeat(ctx, seat, func(current *assistantwire.RolePipeline) bool {
-			return current != nil && current.CreatedAt.Equal(p.CreatedAt)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, host.LinkSeat(ctx, seat, func(c *assistantwire.RolePipeline) bool { return c != nil && c.CreatedAt.Equal(p.CreatedAt) }))
 		row, err := database.GetTodo(ctx, todo.ID)
 		links, linkErr := database.ListAllTodoAgents(ctx)
 		if cur := todoNow(s, todo.ID); err != nil || linkErr != nil || row.SomedayUntil == nil || !row.SomedayUntil.Equal(until) ||
@@ -605,9 +610,8 @@ func TestRolePipelineSeatReplayKeepsSomedayUntilExplicitHandoff(t *testing.T) {
 			t.Fatalf("seat replay changed the fixed link or Someday: row=%+v links=%+v errors=%v %v", row, links, err, linkErr)
 		}
 	}
-	if _, err := s.TodoLink(ctx, TodoLinkParams{TodoID: todo.ID, MachineID: "box", SessionID: "explicit-handoff"}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = s.TodoLink(ctx, TodoLinkParams{TodoID: todo.ID, MachineID: "box", SessionID: "explicit-handoff"})
+	mustDo(t, err)
 	row, err := database.GetTodo(ctx, todo.ID)
 	if cur := todoNow(s, todo.ID); err != nil || row.SomedayUntil != nil || cur.SomedayUntil != nil || len(cur.Agents) != 2 {
 		t.Fatalf("explicit handoff failed to clear Someday with the new link: row=%+v links=%+v err=%v", row, cur.Agents, err)

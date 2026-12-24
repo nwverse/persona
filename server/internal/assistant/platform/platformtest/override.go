@@ -59,6 +59,15 @@ func (o DBOverride) TurnExecutionExists(ctx context.Context, machine, session, c
 	return o.DB.TurnExecutionExists(ctx, machine, session, clientMsgID)
 }
 
+func (o DBOverride) ReleaseTodoAgent(ctx context.Context, todoID, mid, sid string, at time.Time) error {
+	if f, ok := o.over.(interface {
+		ReleaseTodoAgent(context.Context, string, string, string, time.Time) error
+	}); ok {
+		return f.ReleaseTodoAgent(ctx, todoID, mid, sid, at)
+	}
+	return o.DB.ReleaseTodoAgent(ctx, todoID, mid, sid, at)
+}
+
 func (o DBOverride) AddWorkEvent(ctx context.Context, e db.WorkEvent) error {
 	if f, ok := o.over.(interface {
 		AddWorkEvent(context.Context, db.WorkEvent) error

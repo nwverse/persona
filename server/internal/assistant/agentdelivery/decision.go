@@ -72,6 +72,23 @@ type DecisionAnswerReceipt = decisionAnswerReceipt
 // Verifying marks an observed reply that still needs the decision ledger.
 const Verifying = "verifying"
 
+// answerUnsubmitted reports whether the answer send itself has definitely not been submitted.
+// Wake submission or readiness is tracked separately from answer submission.
+func (r decisionAnswerReceipt) answerUnsubmitted() bool {
+	return !r.GuardedRetry &&
+		(r.ProbeID == "" || r.ProbePhase == proto.SessionDeliveryPrepared || r.ProbePhase == proto.SessionDeliveryNotSent)
+}
+
+func (r *decisionAnswerReceipt) markOwnershipBlocked() {
+	if r.OwnershipBlocked || r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered {
+		return
+	}
+	r.OwnershipBlocked = true
+	if r.answerUnsubmitted() && !r.Resume.Submitted && !r.Resume.Ready {
+		r.BindingPending = true
+	}
+}
+
 // Historical phases were written before the shared node receipt vocabulary.
 func (r decisionAnswerReceipt) phase() proto.SessionDeliveryState {
 	switch r.ProbePhase {
@@ -136,12 +153,8 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 			return errors.New("decision relay target changed")
 		}
 		if !owned {
-			if !r.Resume.Submitted && !r.Resume.Ready {
-				blocked := *r
-				blocked.BindingPending, blocked.OwnershipBlocked = true, true
-				if err := p.commit(blocked); err != nil {
-					return err
-				}
+			if err := r.BlockOwnership(p.persist); err != nil {
+				return err
 			}
 			return ErrDecisionResumePending
 		}
@@ -504,8 +517,21 @@ func (r *decisionAnswerReceipt) ConfirmLegacy(ctx context.Context, machine, sess
 // A prepared receipt is itself proof of no submission. The node legitimately
 // has no record of a send interrupted before the submission transition.
 func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(context.Context, string, string, any, any) error) (confirmed, retry bool) {
-	if r.HandbackPending() || r.OwnershipBlocked {
+	if r.HandbackPending() {
 		return false, false
+	}
+	if r.OwnershipBlocked {
+		if r.answerUnsubmitted() || !r.NeedsReconcile || r.ProbeMachine == "" || r.ProbeSession == "" || r.ProbeID == "" {
+			return false, false
+		}
+		phase := r.phase()
+		if r.GuardedRetry && (r.NotSent() || r.Rejected()) {
+			phase = proto.SessionDeliveryUnknown
+		}
+		if phase.AwaitingReceipt() {
+			phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.recipientEntity(), r.ProbeID, call))
+		}
+		return phase == proto.SessionDeliveryDelivered, false
 	}
 	if !r.NeedsReconcile {
 		return r.ProbeMachine == "" && r.ProbeSession == "" && r.ProbeID == "" && r.ProbePhase == "", false
@@ -602,7 +628,15 @@ func OriginalDecisionSession(agents []proto.Session, machine, address, entity st
 func CheckDecisionRecipient(ctx context.Context, list func(context.Context, string) []proto.Session) error {
 	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
 		r := p.receipt
-		if r.BindingPending || !r.checkLink(ctx) {
+		if r.BindingPending || r.OwnershipBlocked {
+			return ErrDecisionResumePending
+		}
+		if !r.checkLink(ctx) {
+			if link, has := ctx.Value(decisionLinkKey{}).(decisionLink); has && (!r.MatchesLink(link.linkedAt) || !link.owned(ctx, r.originalEntity())) {
+				if err := r.BlockOwnership(p.persist); err != nil {
+					return err
+				}
+			}
 			return ErrDecisionResumePending
 		}
 		if r.recipientEntity() != r.ProbeSession || IsAGYDecisionAddress(r.ProbeSession) {

@@ -825,6 +825,13 @@ func (h personalHost) TaskFactsFor(ctx context.Context) rolepipeline.TaskFacts {
 	t, _ := h.s.todoNow(h.t.ID)
 	return h.s.rolePipelineTaskFacts(ctx, t, time.Now().UTC())
 }
+func (h personalHost) TargetSessionLinked(_ context.Context, m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID) (bool, bool) {
+	if _, found := h.s.todoNow(h.t.ID); !found {
+		return false, false
+	}
+	cur, ok := h.s.openTodoOfAgent(string(m), string(s))
+	return ok && cur.ID == h.t.ID, true
+}
 
 func (h personalHost) StageSessions(ctx context.Context, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
 	t, found := h.s.todoNow(h.t.ID)

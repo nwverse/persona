@@ -307,17 +307,15 @@ func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedA
 	return err
 }
 func (s *Service) cleanupTemporaryDecisionLink(ctx context.Context, id string, a acceptAsk) {
-	if a.Answer != nil && a.Answer.NeedsTemporaryCleanup() {
-		r := *a.Answer
-		if s.rollbackResumeTodo(context.WithoutCancel(ctx), id, r.ProbeMachine, r.ProbeSession, r.TemporaryLinkedAt) == nil {
-			r.TemporaryLinkCleaned(s.decisionWriter(ctx, id, a.AskedAt))
-		}
-	}
+	agentdelivery.CleanupTemporaryLink(a.Answer, func(mid, sid string, at time.Time) error {
+		return s.rollbackResumeTodo(context.WithoutCancel(ctx), id, mid, sid, at)
+	}, s.decisionWriter(ctx, id, a.AskedAt))
 }
 
 // Restarts and explicit retries use the same receipt and echo policy.
 func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acceptAsk) (acceptResult, error) {
 	r := *a.Answer
+	defer func() { s.cleanupTemporaryDecisionLink(ctx, id, acceptAsk{AskedAt: a.AskedAt, Answer: &r}) }()
 	if !r.MatchesAsk(a.AskedAt) || r.Delivery == agentdelivery.Verifying && !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
 		return acceptResult{}, errAskStale
 	}
@@ -335,12 +333,11 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 	}
 	t, ok := s.todoNow(id)
 	if ok && r.NeedsReconcile && r.ProbeID == "" {
-		if err := agentdelivery.ConfirmLegacyAgents(ctx, &r, t.Agents, a.AcceptedAt,
-			func(a TodoAgent) (string, string, time.Time, *time.Time) {
-				return a.MachineID, a.SessionID, a.LinkedAt, a.ReleasedAt
-			},
-			func(sid string) string { return decisionSendClientMsgID(id, a.AskedAt, sid, r.RelayText) },
-			s.call, s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
+		meta := func(a TodoAgent) (string, string, time.Time, *time.Time) {
+			return a.MachineID, a.SessionID, a.LinkedAt, a.ReleasedAt
+		}
+		key := func(sid string) string { return decisionSendClientMsgID(id, a.AskedAt, sid, r.RelayText) }
+		if err := agentdelivery.ConfirmLegacyAgents(ctx, &r, t.Agents, a.AcceptedAt, meta, key, s.call, s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
 			return acceptResult{}, err
 		}
 	}
@@ -420,6 +417,7 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 	b.mu.Unlock()
 	for id, ask := range eligible {
 		if ask.Answer.Sweepable() {
+			s.cleanupTemporaryDecisionLink(ctx, id, ask)
 			s.scheduleDecisionAnswer(id, ask.AskedAt)
 			continue
 		}
@@ -509,12 +507,7 @@ func (s *Service) decisionRecipientSessions(ctx context.Context, machine string)
 func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
 	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)
 	writer := s.decisionWriter(ctx, t.ID, a.AskedAt)
-	handback := func(cause error, phase proto.SessionDeliveryState) string {
-		if r.MayHandBack(phase, decisionWaitsForSupervisor(cause)) {
-			return decisionNotDeliveredReason(cause, s.botLang(ctx))
-		}
-		return ""
-	}
+	handback := r.HandbackReasonFor(decisionWaitsForSupervisor, func(e error) string { return decisionNotDeliveredReason(e, s.botLang(ctx)) })
 	send := r.WithHandbackProbe(withTaskDecisionSend(ctx, a.AskedAt), writer, handback)
 	guard := func(cur Todo) bool { return cur.DoneAt == nil && !acceptAskStale(a, cur) }
 	relay := ""
@@ -562,6 +555,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 		}
 	}
 	if _, unconfirmed := errors.AsType[*completedNodeWriteError](err); unconfirmed || errors.Is(err, agentdelivery.ErrDecisionResumePending) {
+		s.cleanupTemporaryDecisionLink(ctx, t.ID, acceptAsk{AskedAt: a.AskedAt, Answer: &r})
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
 	}
 	if errors.Is(err, errAcceptStore) || errors.Is(err, errAskStale) {

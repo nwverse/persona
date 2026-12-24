@@ -21,6 +21,21 @@ type DeliveryHost interface {
 	Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID)
 }
 
+// DeliveryTargetOwnership verifies that an existing stage-send target session is still actively bound to this open task.
+type DeliveryTargetOwnership interface {
+	TargetSessionLinked(ctx context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (owned, known bool)
+}
+
+func targetSessionLinked(ctx context.Context, h DeliveryHost, target assistantwire.RolePipelineStageSession) (owned, known bool) {
+	if target.SessionID == "" {
+		return true, true
+	}
+	if checker, ok := h.(DeliveryTargetOwnership); ok {
+		return checker.TargetSessionLinked(ctx, target.MachineID, target.SessionID)
+	}
+	return true, true
+}
+
 func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDelivery) bool {
 	if p == nil || op == nil || p.Delivery == nil || p.Delivery.Key != op.Key || p.Current != op.Target.StageIndex {
 		return false
@@ -44,6 +59,9 @@ func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleSta
 	if settled(p) {
 		p.Delivery = nil
 		_, _ = h.Save(ctx, p, p.Revision, time.Now())
+		return false
+	}
+	if owned, known := targetSessionLinked(ctx, h, op.Target); !known || !owned {
 		return false
 	}
 	return delivering(p) && !deliveryBlocked(p, taskFactsOf(h, ctx))
@@ -507,6 +525,23 @@ func authorizeStageSend(ctx context.Context, h DeliveryHost, op *assistantwire.R
 			return nil, errors.Join(ErrTaskFactsUnavailable, rerr)
 		}
 		return nil, errors.Join(ErrConflict, rerr)
+	}
+	if owned, known := targetSessionLinked(ctx, h, op.Target); !known {
+		return nil, ErrTaskFactsUnavailable
+	} else if !owned {
+		if hasRecovery {
+			return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
+		}
+		p.Delivery = nil
+		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+			StageIndex: p.Current,
+			Kind:       assistantwire.RoleReceiptBlocked,
+			Summary:    "target Agent session is no longer linked to this task",
+		}, now); err != nil {
+			return nil, err
+		}
+		_, err := h.Save(ctx, p, p.Revision, now)
+		return nil, errors.Join(ErrConflict, err)
 	}
 	p.Delivery.SendPending = false
 	saved, err := h.Save(ctx, p, p.Revision, now)

@@ -190,8 +190,7 @@ func BlockDecisionOwnership(ctx context.Context, machine, session, entity, id st
 		return ErrDecisionResumePending
 	}
 	r := p.receipt
-	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID != "" && (r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued) ||
-		r.Resume.Submitted || r.Resume.Ready {
+	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID != "" && r.phase() == proto.SessionDeliveryDelivered {
 		return ErrDecisionResumePending
 	}
 	next := *r
@@ -200,25 +199,23 @@ func BlockDecisionOwnership(ctx context.Context, machine, session, entity, id st
 		next.Resume.Required, next.Resume.Entity = resume, wireids.SessionID(entity)
 		next.ProbePhase, next.NeedsReconcile = proto.SessionDeliveryPrepared, true
 		next.ProbeLinkedAt = origLinkedAt.Truncate(time.Microsecond)
+		next.TemporaryLinkedAt = time.Time{}
 	}
-	next.BindingPending, next.OwnershipBlocked = true, true
-	next.TemporaryLinkedAt = time.Time{}
+	next.markOwnershipBlocked()
 	if err := p.commit(next); err != nil {
 		return err
 	}
 	return ErrDecisionResumePending
 }
 
-// BlockOwnership durably marks an already-probed, unsubmitted receipt as ownership-blocked
-// so later retries cannot proceed even if transient node aliases vanish after a node restart.
+// BlockOwnership durably marks a probed receipt as ownership-blocked while preserving
+// any previously submitted wake or answer reconciliation credentials.
 func (r *decisionAnswerReceipt) BlockOwnership(persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error) error {
-	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID == "" ||
-		r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
-		r.Resume.Submitted || r.Resume.Ready {
+	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID == "" || r.phase() == proto.SessionDeliveryDelivered {
 		return nil
 	}
 	next := *r
-	next.BindingPending, next.OwnershipBlocked = true, true
+	next.markOwnershipBlocked()
 	if err := persist(r, &next); err != nil {
 		return err
 	}
@@ -298,6 +295,11 @@ func (p decisionProbe) handback(next decisionAnswerReceipt, reason string) error
 func CheckDecisionEntityGuard(ctx context.Context, machine, session, entity string,
 	owned func() bool, list func(context.Context, string) []proto.Session, todoGuard func() error) error {
 	if !owned() {
+		if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+			if err := p.receipt.BlockOwnership(p.persist); err != nil {
+				return err
+			}
+		}
 		return ErrDecisionResumePending
 	}
 	if _, found := OriginalDecisionSession(list(ctx, machine), machine, session, entity); !found {

@@ -154,7 +154,17 @@ type WakeFault struct {
 	Cut                     atomic.Bool
 	FailAfterRelink         atomic.Bool
 	FailAfterRelinkOrdinary atomic.Bool
+	FailRelease             atomic.Bool
+	OnSubmitted             func(*agentdelivery.DecisionAnswerReceipt)
 	Key                     proto.ResumeIdempotencyKey
+}
+
+// ReleaseWithFault wraps ReleaseTodoAgent with WakeFault.FailRelease.
+func ReleaseWithFault(fault *WakeFault, release func() error) error {
+	if fault.FailRelease.Load() {
+		return errors.New("transient postgres release failure")
+	}
+	return release()
 }
 
 func PutWakeSettings[A any](fault *WakeFault, asks map[string]*A, answer func(*A) *agentdelivery.DecisionAnswerReceipt, persist func() error) error {
@@ -179,6 +189,13 @@ func PutWakeSettings[A any](fault *WakeFault, asks map[string]*A, answer func(*A
 		if r.Resume.Ready && (fault.Mode == "wake" || fault.Mode == "queue" && r.ProbePhase == proto.SessionDeliveryQueued) &&
 			fault.Cut.CompareAndSwap(false, true) {
 			return errors.New("interrupted before saving the resume or queue receipt")
+		}
+		if fault.OnSubmitted != nil && r.ProbePhase == proto.SessionDeliverySubmitted && fault.Cut.CompareAndSwap(false, true) {
+			if err := persist(); err != nil {
+				return err
+			}
+			fault.OnSubmitted(r)
+			return nil
 		}
 	}
 	return persist()

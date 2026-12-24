@@ -153,6 +153,7 @@ type RolePersonalTurn struct {
 	StartedAt   time.Time          `json:"started_at"`
 	Waiting     bool               `json:"waiting,omitempty"`
 	RecoveryKey string             `json:"recovery_key,omitempty"`
+	SendPending bool               `json:"send_pending,omitempty"`
 }
 
 // RolePipelineVerifySeat is one read-only seat of a parallel verification stage. The stage locks the exact upstream

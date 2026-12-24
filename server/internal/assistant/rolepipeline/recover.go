@@ -382,7 +382,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		if parallelStageOf(p) {
 			retainSeats(p, p.Stages[p.Current].VerifySeats)
 		}
-		if p.PersonalTurn != nil && p.PersonalTurn.SessionKey == "" {
+		if p.PersonalTurn != nil && (p.PersonalTurn.ID == "" || p.PersonalTurn.SendPending) && p.PersonalTurn.SessionKey == "" {
 			if key := p.PersonalTurn.RecoveryKey; key != "" {
 				if op := deliveryRecovery(p, proto.StartIdempotencyKey(key)); op != nil && op.Pending && op.DeliveredAt.IsZero() {
 					op.Pending, op.Stale = false, true
@@ -859,11 +859,11 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	case assistantwire.RolePipelineRecoveryActionArchive:
 		return nil
 	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
+		if awaitingStageReceipt(p, op) {
+			return recoveryInProgressErr(lang)
+		}
 		if p.HandedOffToSupervisor || p.Delivery != nil && string(p.Delivery.Key) != op.EffectKey {
 			return errRecoveryStale
-		}
-		if p.Delivery != nil {
-			return recoveryInProgressErr(lang)
 		}
 		bound, _ := StageSessionFor(p, p.Current)
 		if op.DeliveryTarget != nil || bound.MachineID != op.MachineID || bound.SessionID != op.SessionID {

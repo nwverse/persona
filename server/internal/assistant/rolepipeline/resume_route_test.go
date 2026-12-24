@@ -110,7 +110,15 @@ func (f *resumeRouteFixture) host(t *testing.T, mux *http.ServeMux, boundMachine
 }
 
 type resumeDeliveryHost struct {
-	fix *resumeRouteFixture
+	fix           *resumeRouteFixture
+	targetOwnedFn func(machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (bool, bool)
+}
+
+func (d *resumeDeliveryHost) TargetSessionLinked(_ context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (bool, bool) {
+	if d.targetOwnedFn != nil {
+		return d.targetOwnedFn(machine, session)
+	}
+	return true, true
 }
 
 func (d *resumeDeliveryHost) On(context.Context) bool { return true }
@@ -326,6 +334,8 @@ type personalGateHost struct {
 	mu          sync.Mutex
 	facts       TaskFacts
 	onResolve   func()
+	onTaskFacts func()
+	onSend      func()
 	sendCount   atomic.Int32
 	resolveDone chan struct{}
 }
@@ -348,6 +358,9 @@ func (h *personalGateHost) Title() string                                       
 func (h *personalGateHost) Message(context.Context, *assistantwire.RolePipeline) string { return "go" }
 func (h *personalGateHost) Send(context.Context, string, json.RawMessage, string) (proto.ToolResult, bool) {
 	h.sendCount.Add(1)
+	if h.onSend != nil {
+		h.onSend()
+	}
 	return proto.TextResult(`{"session_key":"check"}`, false), true
 }
 func (h *personalGateHost) Advance(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time) error {
@@ -358,6 +371,9 @@ func (h *personalGateHost) ReleaseSeat(context.Context, assistantwire.RolePipeli
 	return nil
 }
 func (h *personalGateHost) TaskFactsFor(context.Context) TaskFacts {
+	if h.onTaskFacts != nil {
+		h.onTaskFacts()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.facts
@@ -1134,5 +1150,295 @@ func TestPersonalTwoPendingOpsSettlesExactClaimedKey(t *testing.T) {
 	}
 	if !opB.Pending || !opB.DeliveredAt.IsZero() || opB.DeliveredSession != "" {
 		t.Fatalf("later op B was erroneously settled instead of A: %+v", opB)
+	}
+}
+
+// Round-16 P1-C: Ordinary SendPending blocked by a temporary gate must verify current target session ownership
+// before sending once unblocked; if the old session was unlinked or rebound to another task while waiting,
+// polling sends 0 messages to the old session and safely blocks the pipeline with an explicit redispatch obligation.
+func TestOrdinaryAdvanceSendPendingUnlinkedOrReboundBlocksSafely(t *testing.T) {
+	for _, scenario := range []string{"unlinked-while-gated", "rebound-to-other-task-while-gated"} {
+		t.Run(scenario, func(t *testing.T) {
+			now := time.Now().UTC()
+			p := testPipeline(t, 2)
+			p.State = assistantwire.RolePipelineRunning
+			target := assistantwire.RolePipelineStageSession{
+				StageIndex: 0, MachineID: "box", SessionID: "dev-old", Agent: "claude", Cwd: "/repo",
+			}
+			fix := &resumeRouteFixture{
+				testCASStore: newTestCASStore(p),
+				factsSeq: []TaskFacts{
+					{Lang: "en"},                     // 1. claimStageDelivery succeeds (SendPending=true, no RecoveryOp)
+					{Lang: "en", DecisionOpen: true}, // 2. authorizeStageSend sees late temporary gate
+				},
+				facts:      TaskFacts{Lang: "en", DecisionOpen: true},
+				sendResult: proto.SessionSendReceipt{OK: true},
+			}
+			var linkedSession atomic.Pointer[string]
+			initial := "dev-old"
+			linkedSession.Store(&initial)
+			dh := &resumeDeliveryHost{
+				fix: fix,
+				targetOwnedFn: func(m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID) (bool, bool) {
+					cur := linkedSession.Load()
+					return m == "box" && cur != nil && string(s) == *cur, true
+				},
+			}
+			mh := NewManagerHost()
+			mh.OnFn = func(context.Context) bool { return true }
+			mh.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return fix.load() }
+			mh.LoadReadOnlyFn = mh.LoadFn
+			mh.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+				return fix.save(doc, exp, at)
+			}
+			mh.TitleFn = func(string) string { return "Task" }
+			mh.NotesFn = func(string) string { return "" }
+			mh.LangFn = func(context.Context) string { return "en" }
+			mh.AgentFn = func(string) (string, string, string, string, bool) {
+				cur := linkedSession.Load()
+				if cur == nil || *cur == "" {
+					return "", "", "", "", false
+				}
+				return "box", *cur, "claude", "/repo", true
+			}
+			mh.DeliveryFn = func(string) DeliveryHost { return dh }
+			mh.UnknownFn = func(error) bool { return false }
+
+			if err := SendStage(t.Context(), dh, p, target, "stage handoff", mh.Unknown); !errors.Is(err, ErrConflict) {
+				t.Fatalf("SendStage under gate = %v, want ErrConflict", err)
+			}
+			mid, _ := fix.load()
+			if len(fix.sends) != 0 || mid.Delivery == nil || !mid.Delivery.SendPending {
+				t.Fatalf("expected pending ordinary delivery while gated: sends=%d delivery=%+v", len(fix.sends), mid.Delivery)
+			}
+
+			// While gated, the old session is unlinked or rebound to another task.
+			empty := ""
+			linkedSession.Store(&empty)
+			// Gate clears; poller runs ReconcileDelivery -> must send 0 messages to dev-old and safely block.
+			fix.mu.Lock()
+			fix.facts = TaskFacts{Lang: "en"}
+			fix.mu.Unlock()
+			if err := ReconcileDelivery(t.Context(), dh, mid, now.Add(time.Second), mh); !errors.Is(err, ErrConflict) {
+				t.Fatalf("ReconcileDelivery after %s = %v, want ErrConflict", scenario, err)
+			}
+			blocked, _ := fix.load()
+			if len(fix.sends) != 0 {
+				t.Fatalf("poller sent %d messages to unowned old session: %+v", len(fix.sends), fix.sends)
+			}
+			if blocked.State != assistantwire.RolePipelineNeedsUser || blocked.BlockedAt.IsZero() || blocked.Delivery != nil ||
+				len(blocked.Attempts) == 0 || blocked.Attempts[len(blocked.Attempts)-1].Kind != assistantwire.RoleReceiptBlocked ||
+				StageBoundToAgent(blocked, "box", "dev-old") {
+				t.Fatalf("pipeline was not safely blocked after %s: state=%s blockedAt=%v delivery=%+v attempts=%+v sessions=%+v",
+					scenario, blocked.State, blocked.BlockedAt, blocked.Delivery, blocked.Attempts, blocked.StageSessions)
+			}
+			// Explicit redispatch obligation remains actionable: binding a replacement session and resuming dispatches to it.
+			replacement := "dev-new"
+			linkedSession.Store(&replacement)
+			rh := NewRouteHost()
+			rh.LoadFn, rh.SaveFn, rh.LangFn = mh.LoadFn, mh.SaveFn, mh.LangFn
+			rh.TaskFactsFn = func(context.Context, string) TaskFacts { return fix.nextFacts() }
+			rh.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+				return SendStageWithKey(ctx, dh, doc, assistantwire.RolePipelineStageSession{
+					StageIndex: doc.Current, MachineID: "box", SessionID: "dev-new", Agent: "claude", Cwd: "/repo",
+				}, "redispatched stage handoff", mh.Unknown, key)
+			}
+			resumed, err := Resume(t.Context(), rh, "t1", now.Add(2*time.Second))
+			if err != nil {
+				t.Fatalf("Resume with replacement session failed: %v", err)
+			}
+			if len(fix.sends) != 1 || fix.sends[0]["session_id"] != "dev-new" || !StageBoundToAgent(resumed, "box", "dev-new") {
+				t.Fatalf("redispatch did not deliver once to replacement session: sends=%+v sessions=%+v", fix.sends, resumed.StageSessions)
+			}
+		})
+	}
+}
+
+// Round-16 P1-D (1): HandoffSupervisor completing while sendTurn is reading TaskFacts (before the send-commit CAS)
+// must retire the uncommitted PersonalTurn and abort sendTurn with 0 tool calls.
+func TestPersonalTurnSupervisorHandoffDuringTaskFactsBeforeCommitSendsZero(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+	ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en", SupervisorSession: "sup-1"}}
+
+	var inSendTurn atomic.Bool
+	factsEntered := make(chan struct{})
+	releaseFacts := make(chan struct{})
+	var enteredOnce sync.Once
+	ph.onResolve = func() { inSendTurn.Store(true) }
+	ph.onTaskFacts = func() {
+		if inSendTurn.Load() {
+			enteredOnce.Do(func() { close(factsEntered) })
+			<-releaseFacts
+		}
+	}
+
+	h := NewRouteHost()
+	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+	h.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+		return ph.save(doc, exp, at)
+	}
+	h.LangFn = func(context.Context) string { return "en" }
+	h.TaskFactsFn = func(context.Context, string) TaskFacts {
+		ph.mu.Lock()
+		defer ph.mu.Unlock()
+		return ph.facts
+	}
+	h.NotifySupervisorFn = func(context.Context, string, *assistantwire.RolePipeline, string, string, time.Time) error {
+		return nil
+	}
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+	mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+	mh.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+		return ClaimTurn(ctx, ph, doc, "", "turn-facts-race", time.Now().UTC())
+	}
+	h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+		return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+	}
+
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, err := Resume(t.Context(), h, "t1", now)
+		resumeDone <- err
+	}()
+	<-factsEntered
+
+	// Confirm the turn is still SendPending before the commit CAS, then trigger HandoffSupervisor.
+	pre, _ := ph.load()
+	if pre.PersonalTurn == nil || !pre.PersonalTurn.SendPending || pre.PersonalTurn.SessionKey != "" {
+		close(releaseFacts)
+		t.Fatalf("expected uncommitted SendPending PersonalTurn at TaskFacts breakpoint: %+v", pre.PersonalTurn)
+	}
+	handed, _, err := Recover(t.Context(), h, "t1", assistantwire.RolePipelineRecoverRequest{
+		Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor, IdempotencyKey: "sup-facts-race", Note: "takeover",
+	}, now.Add(time.Second))
+	if err != nil {
+		close(releaseFacts)
+		t.Fatalf("HandoffSupervisor during TaskFacts failed: %v", err)
+	}
+	if !handed.HandedOffToSupervisor || handed.PersonalTurn != nil {
+		close(releaseFacts)
+		t.Fatalf("HandoffSupervisor did not retire uncommitted turn: handed=%v turn=%+v", handed.HandedOffToSupervisor, handed.PersonalTurn)
+	}
+
+	close(releaseFacts)
+	if rerr := <-resumeDone; rerr == nil {
+		t.Fatal("Resume unexpectedly succeeded after supervisor takeover during TaskFacts")
+	}
+	final, _ := ph.load()
+	if ph.sendCount.Load() != 0 {
+		t.Fatalf("sendTurn called h.Send %d times after HandoffSupervisor during TaskFacts, want 0", ph.sendCount.Load())
+	}
+	if !final.HandedOffToSupervisor || final.PersonalTurn != nil || len(final.RecoveryOps) < 1 ||
+		final.RecoveryOps[0].Pending || !final.RecoveryOps[0].Stale || !final.RecoveryOps[0].DeliveredAt.IsZero() {
+		t.Fatalf("unexpected final state after TaskFacts takeover: handed=%v turn=%+v ops=%+v",
+			final.HandedOffToSupervisor, final.PersonalTurn, final.RecoveryOps)
+	}
+}
+
+// Round-16 P1-D (2): HandoffSupervisor occurring after the send-commit CAS succeeds while h.Send is in flight
+// (SessionKey == "") must preserve the committed PersonalTurn credential and recovery op, and h.Send returning
+// must settle both cleanly.
+func TestPersonalTurnSupervisorHandoffDuringInFlightSendPreservesCredentialAndSettles(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+	ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en", SupervisorSession: "sup-1"}}
+
+	sendEntered := make(chan struct{})
+	releaseSend := make(chan struct{})
+	var enteredOnce sync.Once
+	ph.onSend = func() {
+		enteredOnce.Do(func() { close(sendEntered) })
+		<-releaseSend
+	}
+
+	h := NewRouteHost()
+	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+	h.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+		return ph.save(doc, exp, at)
+	}
+	h.LangFn = func(context.Context) string { return "en" }
+	h.TaskFactsFn = func(context.Context, string) TaskFacts {
+		ph.mu.Lock()
+		defer ph.mu.Unlock()
+		return ph.facts
+	}
+	h.NotifySupervisorFn = func(context.Context, string, *assistantwire.RolePipeline, string, string, time.Time) error {
+		return nil
+	}
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+	mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+	mh.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+		return ClaimTurn(ctx, ph, doc, "", "turn-inflight-race", time.Now().UTC())
+	}
+	h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+		return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+	}
+
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, err := Resume(t.Context(), h, "t1", now)
+		resumeDone <- err
+	}()
+	<-sendEntered
+
+	// Confirm commit CAS persisted SendPending=false while SessionKey is still empty.
+	inFlight, _ := ph.load()
+	if inFlight.PersonalTurn == nil || inFlight.PersonalTurn.ID != "turn-inflight-race" ||
+		inFlight.PersonalTurn.SendPending || inFlight.PersonalTurn.SessionKey != "" {
+		close(releaseSend)
+		t.Fatalf("expected committed in-flight PersonalTurn: %+v", inFlight.PersonalTurn)
+	}
+	// Trigger HandoffSupervisor while h.Send is in flight.
+	handed, _, err := Recover(t.Context(), h, "t1", assistantwire.RolePipelineRecoverRequest{
+		Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor, IdempotencyKey: "sup-inflight", Note: "takeover",
+	}, now.Add(time.Second))
+	if err != nil {
+		close(releaseSend)
+		t.Fatalf("HandoffSupervisor during in-flight send failed: %v", err)
+	}
+	if !handed.HandedOffToSupervisor || handed.PersonalTurn == nil || handed.PersonalTurn.ID != "turn-inflight-race" ||
+		handed.PersonalTurn.SendPending || handed.PersonalTurn.SessionKey != "" {
+		close(releaseSend)
+		t.Fatalf("HandoffSupervisor deleted in-flight PersonalTurn credential: handed=%v turn=%+v", handed.HandedOffToSupervisor, handed.PersonalTurn)
+	}
+	if len(handed.RecoveryOps) < 1 || !handed.RecoveryOps[0].Pending || handed.RecoveryOps[0].Stale {
+		close(releaseSend)
+		t.Fatalf("HandoffSupervisor marked in-flight recovery op stale: %+v", handed.RecoveryOps)
+	}
+	// A concurrent ReconcileRecovery pass while h.Send is still in flight must also keep the op pending (not stale).
+	_ = ReconcileRecovery(t.Context(), h, "t1", now.Add(2*time.Second))
+	stillInFlight, _ := ph.load()
+	if stillInFlight.PersonalTurn == nil || !stillInFlight.RecoveryOps[0].Pending || stillInFlight.RecoveryOps[0].Stale {
+		close(releaseSend)
+		t.Fatalf("ReconcileRecovery clobbered in-flight personal op: turn=%+v ops=%+v", stillInFlight.PersonalTurn, stillInFlight.RecoveryOps)
+	}
+
+	// Release h.Send and verify the in-flight turn and recovery op settle cleanly with SessionKey="check".
+	close(releaseSend)
+	<-resumeDone
+	waitCondition(func() bool {
+		cur, _ := ph.load()
+		return cur.PersonalTurn != nil && cur.PersonalTurn.SessionKey == "check" && len(cur.RecoveryOps) > 0 && !cur.RecoveryOps[0].Pending
+	})
+	final, _ := ph.load()
+	if ph.sendCount.Load() != 1 {
+		t.Fatalf("sendCount = %d, want 1", ph.sendCount.Load())
+	}
+	if !final.HandedOffToSupervisor || final.PersonalTurn == nil || final.PersonalTurn.SessionKey != "check" {
+		t.Fatalf("in-flight turn did not settle SessionKey while preserving handoff: handed=%v turn=%+v",
+			final.HandedOffToSupervisor, final.PersonalTurn)
+	}
+	op := final.RecoveryOps[0]
+	if op.Pending || op.Stale || op.DeliveredAt.IsZero() || op.DeliveredSession != "check" {
+		t.Fatalf("in-flight recovery op did not settle cleanly: %+v", op)
 	}
 }

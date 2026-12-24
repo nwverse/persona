@@ -60,9 +60,11 @@ func (r decisionAnswerReceipt) originalEntity() string {
 // OriginalEntity returns the corroborated original entity ID bound to r, if any.
 func (r decisionAnswerReceipt) OriginalEntity() string { return r.originalEntity() }
 
-// NeedsTemporaryCleanup reports whether a refusal-settled receipt still owns a temporary controlled relink to release.
+// NeedsTemporaryCleanup reports whether a settled refusal or an unsubmitted ownership-blocked receipt
+// still owns a temporary controlled relink to release at its exact generation.
 func (r *decisionAnswerReceipt) NeedsTemporaryCleanup() bool {
-	return r != nil && r.Delivery == "none" && !r.TemporaryLinkedAt.IsZero() && r.ProbeMachine != "" && r.ProbeSession != ""
+	return r != nil && !r.TemporaryLinkedAt.IsZero() && r.ProbeMachine != "" && r.ProbeSession != "" &&
+		(r.Delivery == "none" || r.OwnershipBlocked && r.Unsettled() && r.answerUnsubmitted())
 }
 
 // TemporaryLinkCleaned clears the temporary link marker after releasing its exact generation.
@@ -71,6 +73,24 @@ func (r decisionAnswerReceipt) TemporaryLinkCleaned(persist func(previous, next 
 		next := r
 		next.TemporaryLinkedAt = time.Time{}
 		_ = persist(&r, &next)
+	}
+}
+
+// CleanupTemporaryLink releases a receipt's temporary controlled relink generation and clears the marker on success.
+func CleanupTemporaryLink(r *decisionAnswerReceipt, release func(machine, session string, at time.Time) error,
+	persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error) {
+	if r != nil && r.NeedsTemporaryCleanup() && release(r.ProbeMachine, r.ProbeSession, r.TemporaryLinkedAt) == nil {
+		r.TemporaryLinkCleaned(persist)
+	}
+}
+
+// HandbackReasonFor builds the handback reason callback for a decision receipt.
+func (r *decisionAnswerReceipt) HandbackReasonFor(unavailable func(error) bool, reason func(error) string) func(error, proto.SessionDeliveryState) string {
+	return func(cause error, phase proto.SessionDeliveryState) string {
+		if r.MayHandBack(phase, unavailable(cause)) {
+			return reason(cause)
+		}
+		return ""
 	}
 }
 
@@ -123,7 +143,11 @@ func (p decisionProbe) dispatchStillCurrent(ctx context.Context, prior decisionA
 	if ok && r.checkLink(ctx) && link.confirms(ctx, r.ProbeMachine, r.ProbeSession, r.recipientEntity()) {
 		return nil
 	}
-	if err := p.commit(prior); err != nil {
+	next := prior
+	if ok && (!r.MatchesLink(link.linkedAt) || !link.owned(ctx, r.originalEntity())) {
+		next.markOwnershipBlocked()
+	}
+	if err := p.commit(next); err != nil {
 		return err
 	}
 	return ErrDecisionResumePending
