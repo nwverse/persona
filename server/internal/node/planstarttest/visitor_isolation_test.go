@@ -66,6 +66,9 @@ type visitorNodeHarness struct {
 	savedStates map[string]json.RawMessage
 	statePuts   []string
 	bindings    map[string]string
+	ctx         context.Context
+	serve       func(net.Conn)
+	conns       chan net.Conn // a resident node's hub connections
 }
 
 func (h *visitorNodeHarness) checkBinding(key, id string) {
@@ -153,6 +156,13 @@ done
 
 func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[string]json.RawMessage) *visitorNodeHarness {
 	t.Helper()
+	return newVisitorNodeHarnessOn(t, existingHome, initialStates, false)
+}
+
+// newVisitorNodeHarnessOn is newVisitorNodeHarness, on a resident node when resident: it goes on, its sockets too, while
+// no hub is connected (disconnect, connect).
+func newVisitorNodeHarnessOn(t *testing.T, existingHome string, initialStates map[string]json.RawMessage, resident bool) *visitorNodeHarness {
+	t.Helper()
 	var home string
 	if existingHome != "" {
 		home = existingHome
@@ -202,11 +212,10 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 
 	logBuf := &syncLogBuffer{}
-	n, err := node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
-		l.SetOutput(logBuf)
-	})
-	if err != nil {
-		t.Fatalf("node.New: %v", err)
+	newNode := func() (*node.Node, error) {
+		return node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
+			l.SetOutput(logBuf)
+		})
 	}
 
 	h := &visitorNodeHarness{
@@ -225,19 +234,50 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 		h.savedStates[k] = append(json.RawMessage(nil), v...)
 	}
 
-	cNode, cHub := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
+	h.ctx, h.cancel = ctx, cancel
 	cfg := node.LocalConfig{
 		DataDir:     h.dir,
 		AttachPath:  filepath.Join(sockDir, "a.sock"),
 		HookPath:    filepath.Join(sockDir, "n.sock"),
 		RuntimePath: filepath.Join(sockDir, "r.sock"),
 	}
-	go func() {
-		h.serveErr <- node.ServeStandalone(ctx, n, cfg, cNode, cNode)
-	}()
+	if resident {
+		transport, err := node.OpenResidentTransport(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.conns = make(chan net.Conn)
+		go func() {
+			h.serveErr <- node.AttachWithTransport(ctx, newNode, h.conns, node.NewRuntimeHost("0.15.0-test", cfg.DataDir, cfg.RuntimePath), transport)
+			transport.Close()
+		}()
+	} else {
+		n, err := newNode()
+		if err != nil {
+			t.Fatalf("node.New: %v", err)
+		}
+		h.serve = func(c net.Conn) { h.serveErr <- node.ServeStandalone(ctx, n, cfg, c, c) }
+	}
+	t.Cleanup(h.close)
+	h.connect()
+	return h
+}
 
+// disconnect ends the hub's connection; a resident node goes on.
+func (h *visitorNodeHarness) disconnect() { h.peer.Close(nil) }
+
+// connect connects a hub to the node, and returns once the node has its records.
+func (h *visitorNodeHarness) connect() {
+	t := h.t
+	t.Helper()
+	ctx := h.ctx
+	cNode, cHub := net.Pipe()
+	if h.conns != nil {
+		h.conns <- cNode
+	} else {
+		go h.serve(cNode)
+	}
 	peer := rpc.New("hub", cHub)
 	peer.OnRequest = func(_ context.Context, method string, data json.RawMessage) (any, error) {
 		switch method {
@@ -300,10 +340,6 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	go func() { _ = peer.Serve(ctx, cHub) }()
 	h.peer = peer
 
-	t.Cleanup(func() {
-		h.close()
-	})
-
 	// Configure hub features and wait for node.info (proving state.load completed).
 	callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer callCancel()
@@ -316,7 +352,6 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	}
 	var cfgRes map[string]any
 	_ = peer.Call(callCtx, "node.configure", map[string]any{"hub_features": []string{"persona_contracts_v1"}}, &cfgRes)
-	return h
 }
 
 func (h *visitorNodeHarness) close() {

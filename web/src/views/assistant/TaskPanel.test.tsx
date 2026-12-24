@@ -11,6 +11,11 @@ vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
   return { ...actual, usePublicUIPlacements: () => placementsState.value };
 });
 
+vi.mock("./task-story-placements", async (original) => {
+  const actual = await original<typeof import("./task-story-placements")>();
+  return { ...actual, projectTaskStory: () => actual.projectTaskStory(visibleTaskStoryPlacements, "regular") };
+});
+
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   globalThis.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } } as unknown as typeof IntersectionObserver;
@@ -28,6 +33,7 @@ import type { Session } from "../../lib/types";
 import { loadFeed, type TaskPlan } from "../../lib/feed";
 import { defaultManager } from "../../lib/manager-choice";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { visibleTaskStoryPlacements } from "./task-story-placements.test-fixture";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
   type UIPlacementVisibility,
@@ -180,6 +186,7 @@ it("renders notes, acceptance criteria, links, a deadline and quick actions with
   await act(async () => details()!.querySelector<HTMLButtonElement>('[data-testid="task-panel-wait"] button')!.click());
   await expect.poll(() => details()?.querySelector("[data-wait-reason]")?.textContent, { timeout: 5_000 }).toContain("Wait for the release notice");
   // the description is over the card, its links as written
+  expect(details()?.className).toContain("space-y-3");
   const description = details()!.querySelector('[data-testid="task-description"]')!;
   expect(description.textContent).toContain("Rollout steps and reference");
   expect(description.compareDocumentPosition(details()!.querySelector('[data-testid="task-glance"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -334,6 +341,23 @@ it.each([
   expect(host.querySelector('aside [data-testid="todo-ask"]')).toBeNull();
 });
 
+it("shows a can-wait decision whole in the side panel while a delivery waits on the owner", async () => {
+  const decisionTask: Todo = {
+    ...task([]),
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    delivery: { state: "pr", gate: "Approve the release", unblock: "user", at },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Choose a cadence", question: "How often should the check run?", for_briefing: true,
+      options: [{ label: "Daily", leads_to: "Runs each morning" }, { label: "Weekly", leads_to: "Runs on Mondays" }],
+    },
+    view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+  };
+  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
+  await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(decisionTask.ask?.question);
+  expect([...host.querySelectorAll("aside [data-decision-option]")].map((el) => el.textContent)).toEqual(["Daily", "Weekly"]);
+  expect(host.querySelector("aside [data-waiting-task]")).toBeNull();
+});
+
 it("displays finding drop scope on decision options with drops_findings in the side panel", async () => {
   const decisionTask: Todo = {
     ...task([]),
@@ -384,6 +408,8 @@ describe("Agent panel new-window destination", () => {
     expect(fetch.mock.calls.some(([url]) => String(url).endsWith(`/todos/${todo.id}`))).toBe(true);
     expect(host.textContent).toContain(todo.brief?.goal);
     expect(host.textContent).toContain("Both transfers checked");
+    expect(host.querySelectorAll("[data-testid=review-checklist]")).toHaveLength(1);
+    expect(host.querySelector("[data-task-story-criteria]")).toBeNull();
 
     await act(async () => respond(Response.json({ error: "Detail unavailable" }, { status: 503 })));
     expect(host.querySelector("[role=alert]")).toBeNull();

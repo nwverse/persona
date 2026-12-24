@@ -532,7 +532,14 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
         <div className="flex max-h-[62vh] flex-col gap-4 overflow-y-auto pr-1">
           {l.channel && <ChannelAliasNote channel={l.channel} onLeave={onClose} />}
           <div className="flex flex-wrap items-center gap-1.5">
-            <Pill tone={managedProvider(l.source) ? "accent" : undefined}>{managedProvider(l.source) ? t("settings.managed") : l.source === "agy" ? "Antigravity Runtime (agy acp)" : l.source === "path" ? t("settings.path_script") : t("settings.zshrc_function", { file: rcFilesOf(l).join(" / ") })}</Pill>
+            <Pill tone={managedProvider(l.source) ? "accent" : undefined}>
+              {managedProvider(l.source) ? t("settings.managed")
+                : l.source === "agy" ? "Antigravity Runtime (agy acp)"
+                : l.source === "path" ? t("settings.path_script")
+                : l.source === "builtin" ? t("settings.builtin_launcher")
+                : l.source === "zshrc" ? t("settings.zshrc_function", { file: rcFilesOf(l).join(" / ") })
+                : t("settings.unknown_launcher_source")}
+            </Pill>
             {(l.machines ?? []).map((id) => (
               <Pill key={id} tone={l.stale?.includes(id) ? "orange" : undefined}>{l.stale?.includes(id) ? `${mname(id)} · ${t("settings.stale_mark")}` : mname(id)}</Pill>
             ))}

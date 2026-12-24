@@ -185,10 +185,10 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	}
 	todoruntime.ObserveJourneyRuns(ctx, &in, c.host.RunSessions)
 	fullDetails := len(full) == 0 || full[0]
-	waiting, askedAt, pending, known := c.host.AskWaiting(ctx, todo, fullDetails)
+	waiting, askedAt, pending, known, cannot := c.host.AskWaiting(ctx, todo, fullDetails)
 	in.PendingDecisionKnown = known
 	if waiting {
-		in.AskWaiting, in.AskAskedAt, in.PendingDecision = true, askedAt, pending
+		in.AskWaiting, in.AskAskedAt, in.AskWaitingCannot, in.PendingDecision = true, askedAt, cannot, pending
 	}
 	if st, ok := c.host.Store().(interface {
 		GetTodo(context.Context, string) (*db.TodoRow, error)

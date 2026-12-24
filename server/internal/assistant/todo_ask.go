@@ -206,7 +206,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !findingDropCard(w.ask.Reason, w.ask.Options) && w.ask.Reversible && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents)
+		takes := !findingDropCard(w.ask.Reason, w.ask.Options) && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents)
 		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", answerBlocked(&w.ask))
 	}
 	a.Risk = askRisk(&w.ask, agents)

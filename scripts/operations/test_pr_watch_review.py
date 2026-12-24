@@ -576,7 +576,7 @@ class ReviewOrchestrationTests(unittest.TestCase):
         self._mocked_review([findings])
         kept = r.review("o/r", _pr(), ".", {})
         self.assertEqual([f["summary"] for f in kept],
-                         ["p2-0", "p1-0", "p2-1", "p0-0"])
+                         ["p0-0", "p1-0", "p2-0", "p2-1"])
         self.assertEqual(sum(f["severity"] == "P2" for f in kept), 2)
 
     def test_p1_only_findings_are_returned_for_blocking_policy(self):
@@ -984,7 +984,7 @@ class RealRepositorySmokeTests(unittest.TestCase):
             self.skipTest("not running inside the Persona checkout")
         base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         index = r.build_review_index(ROOT, base)
-        self.assertEqual(len(index.entries), 13, sorted(index.entries))
+        self.assertEqual(len(index.entries), 16, sorted(index.entries))
         self.assertEqual(index.diagnostics, [])
         chains = {
             "web/src/views/ChatView.tsx": ["REVIEW.md", "web/REVIEW.md"],
@@ -1315,6 +1315,561 @@ class NonUtf8PathTests(unittest.TestCase):
         head = fx.commit({})
         self.assertEqual(r.changed_paths(fx.root, base, head), ["caf\u00e9.py"])
         self.assertEqual(r.changed_lines(fx.root, base, head), {"caf\u00e9.py": {2}})
+
+
+def _finding(path="a.py", line=1, severity="P1", category="code",
+             summary="defect", suggestion="fix"):
+    return {"path": path, "line": line, "severity": severity, "category": category,
+            "summary": summary, "suggestion": suggestion}
+
+
+def _verdict_envelope(verdict, category="code", reason="checked", **extra):
+    record = {"verdict": verdict, "category": category, "reason": reason}
+    record.update(extra)
+    return json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                       "structured_output": {"findings": [record]}})
+
+
+def _run_pipeline(testcase, stage1, verifier=(), names=("a.py",), chunks=None,
+                  anchors=None, timeout_seconds=60, clock=None, on_call=None):
+    """Run review() with deterministic fake Stage 1 and Stage 2 model responses."""
+    names = list(names)
+    if chunks is None:
+        chunks = [("chunk", tuple(names))]
+    if anchors is None:
+        anchors = {name: set(range(1, 40)) for name in names}
+    calls = []
+    stage1_responses = list(stage1)
+    verifier_responses = list(verifier)
+    counts = {"stage1": 0, "verifier": 0}
+
+    def fake_run(argv, **kwargs):
+        prompt = kwargs["input_text"]
+        kind = "verifier" if r.VERIFIER_PROMPT_MARKER in prompt else "stage1"
+        index = counts[kind]
+        counts[kind] += 1
+        calls.append({"kind": kind, "argv": list(argv), "prompt": prompt,
+                      "timeout": kwargs.get("timeout"), "cwd": kwargs.get("cwd")})
+        if on_call is not None:
+            on_call(kind, index, clock)
+        queue = verifier_responses if kind == "verifier" else stage1_responses
+        response = queue[index] if index < len(queue) else ([] if kind == "stage1" else {"verdict": "confirm"})
+        if isinstance(response, BaseException):
+            raise response
+        if isinstance(response, subprocess.CompletedProcess):
+            return response
+        if kind == "verifier":
+            if isinstance(response, str):
+                return subprocess.CompletedProcess(argv, 0, response, "")
+            return subprocess.CompletedProcess(argv, 0, _verdict_envelope(**response), "")
+        return subprocess.CompletedProcess(argv, 0, envelope(response), "")
+
+    empty_index = r.ReviewIndex()
+    patches = [
+        mock.patch.object(r, "changed_paths", return_value=names),
+        mock.patch.object(r, "_checked_git",
+                          side_effect=["diff", "stat", "\n".join(names)] + ["diff"] * len(names)),
+        mock.patch.object(r, "changed_lines", return_value=anchors),
+        mock.patch.object(r, "split_diff_with_paths", return_value=chunks),
+        mock.patch.object(r, "build_review_index", return_value=empty_index),
+        mock.patch.object(r, "run", side_effect=fake_run),
+    ]
+    if clock is not None:
+        patches.append(mock.patch.object(r.time, "monotonic", side_effect=lambda: clock[0]))
+    for patch in patches:
+        patch.start()
+        testcase.addCleanup(patch.stop)
+    result = r.review("o/r", _pr(), ".", {"timeout_seconds": timeout_seconds})
+    return result, calls
+
+
+class ScanLensRoutingTests(unittest.TestCase):
+    def test_single_domain_paths_route_to_one_lens(self):
+        cases = {
+            "server/internal/foo/bar.go": ("correctness",),
+            "native/app-core/crates/runtime/src/lib.rs": ("correctness",),
+            "web/src/views/X.tsx": ("ux",),
+            "apple/Persona/App/View.swift": ("ux",),
+            "android/app/src/main/java/persona/android/Main.kt": ("ux",),
+            "scripts/test/test_x.py": ("architecture",),
+            "docs/architecture/evolution-guide.md": ("architecture",),
+            "REVIEW.md": ("architecture",),
+            "extensions/demo/README.md": ("architecture",),
+            ".claude/skills/pr-review-merge-loop/SKILL.md": ("architecture",),
+            ".claude/skills/pr-review-merge-loop/scripts/herdr_review.py": ("architecture",),
+            "scripts/operations/test_pr_watch_review.py": ("architecture",),
+            "scripts/operations/test_pr_watch_integration.py": ("architecture",),
+            "scripts/operations/autorelease.py": ("correctness",),
+        }
+        for path, expected in cases.items():
+            self.assertEqual(r.route_path_lenses(path), expected, path)
+            self.assertEqual(r.select_scan_lenses([path]), expected, path)
+
+    def test_high_risk_and_cross_domain_paths_route_multiple_lenses(self):
+        cases = {
+            "server/internal/approval/approval.go": ("correctness", "security"),
+            "server/internal/assistant/secrets/host.go": ("correctness", "security"),
+            "scripts/hooks/merge-pr.sh": ("security", "architecture"),
+            "scripts/operations/pr_watch.py": ("security", "architecture"),
+            "scripts/operations/pr_watch_review.py": ("security", "architecture"),
+            "scripts/operations/pr_watch_common.py": ("security", "architecture"),
+            ".github/workflows/ci.yml": ("security", "architecture"),
+            "schema/core-paths.txt": ("security", "architecture"),
+            "scripts/privacy_check.py": ("security", "architecture"),
+            "spec/ui-governance/slots.json": ("ux", "architecture"),
+            "docs/review/ux-invariants.md": ("ux", "architecture"),
+            "scripts/hooks/sync_review_ux.py": ("ux", "architecture"),
+            "scripts/ci/changed_ratchets.py": ("ux", "architecture"),
+            "server/internal/linktray/service.go": ("correctness", "ux"),
+            "web/REVIEW.md": ("ux", "architecture"),
+            "web/src/views/session/files/Permissions.tsx": ("security", "ux"),
+            "android/app/src/main/java/persona/android/privacy/SafePauseNotice.kt": ("security", "ux"),
+            "extensions/chatgpt-apps/auth.go": ("correctness", "security", "architecture"),
+        }
+        for path, expected in cases.items():
+            self.assertEqual(r.route_path_lenses(path), expected, path)
+
+    def test_cross_domain_path_set_selects_canonical_union(self):
+        self.assertEqual(
+            r.select_scan_lenses(["server/internal/foo/bar.go", "web/src/views/X.tsx"]),
+            ("correctness", "ux"))
+        self.assertEqual(
+            r.select_scan_lenses(["web/src/views/X.tsx", "scripts/test/test_x.py",
+                                  "server/internal/approval/approval.go"]),
+            ("correctness", "security", "ux", "architecture"))
+
+    def test_lockfile_and_generated_paths_route_to_no_lens(self):
+        for path in ("Cargo.lock", "go.sum", "web/package-lock.json", "pnpm-lock.yaml",
+                     "server/x.pb.go", "web/app.min.js", "web/app.min.css"):
+            self.assertEqual(r.route_path_lenses(path), (), path)
+            self.assertEqual(r.select_scan_lenses([path]), (), path)
+        self.assertEqual(r.select_scan_lenses(["Cargo.lock", "server/x.go"]), ("correctness",))
+
+    def test_single_domain_pr_runs_one_lens_without_fan_out(self):
+        result, calls = _run_pipeline(self, [[]], names=("server/x.go",))
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+        self.assertIn("correctness specialist scan lens", calls[0]["prompt"])
+        for other in ("security", "ux", "architecture"):
+            self.assertNotIn("%s specialist scan lens" % other, calls[0]["prompt"])
+
+    def test_cross_domain_pr_runs_each_relevant_lens(self):
+        names = ("server/x.go", "web/src/views/X.tsx")
+        result, calls = _run_pipeline(self, [[], []], names=names)
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "stage1"])
+        self.assertIn("correctness specialist scan lens", calls[0]["prompt"])
+        self.assertIn("ux specialist scan lens", calls[1]["prompt"])
+
+    def test_high_risk_path_selects_its_extra_lenses(self):
+        result, calls = _run_pipeline(self, [[], []], names=("scripts/hooks/merge-pr.sh",))
+        self.assertEqual(result, [])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("security specialist scan lens", calls[0]["prompt"])
+        self.assertIn("architecture specialist scan lens", calls[1]["prompt"])
+
+    def test_lockfile_only_pr_makes_no_model_or_verifier_call(self):
+        fx = GitFixture(self)
+        fx.init()
+        fx.commit({"Cargo.lock": "old\n", "server/x.pb.go": "old\n"})
+        base = fx.git("rev-parse", "HEAD").strip()
+        fx.commit({"Cargo.lock": "new\n", "server/x.pb.go": "new\n"})
+        head = fx.git("rev-parse", "HEAD").strip()
+        with mock.patch.object(r, "run") as execute:
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root, {})
+        self.assertEqual(findings, [])
+        execute.assert_not_called()
+
+    def test_routed_lens_keeps_trusted_base_guides_and_never_reads_head(self):
+        fx = GitFixture(self)
+        fx.init()
+        base = fx.commit({"REVIEW.md": "BASE ROOT GUIDE\n",
+                          "web/REVIEW.md": "BASE WEB GUIDE\n",
+                          "web/src/a.tsx": "one\n"})
+        head = fx.commit({"REVIEW.md": "HEAD ROOT GUIDE\n",
+                          "web/REVIEW.md": "HEAD WEB GUIDE\n",
+                          "web/src/a.tsx": "two\n"})
+        prompts = []
+
+        def fake_run(argv, **kwargs):
+            prompts.append(kwargs["input_text"])
+            return subprocess.CompletedProcess(argv, 0, envelope([]), "")
+
+        with mock.patch.object(r, "run", side_effect=fake_run):
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root,
+                                {"timeout_seconds": 300})
+        self.assertEqual(findings, [])
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(any("ux specialist scan lens" in prompt for prompt in prompts))
+        self.assertTrue(any("architecture specialist scan lens" in prompt for prompt in prompts))
+        for prompt in prompts:
+            guide_section = prompt.split("This is diff chunk", 1)[0]
+            self.assertIn("BASE ROOT GUIDE", guide_section)
+            self.assertIn("BASE WEB GUIDE", guide_section)
+            self.assertNotIn("HEAD ROOT GUIDE", guide_section)
+            self.assertNotIn("HEAD WEB GUIDE", guide_section)
+
+
+class AdversarialVerifierTests(unittest.TestCase):
+    def test_clean_pr_makes_zero_verifier_calls(self):
+        result, calls = _run_pipeline(self, [[]])
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_p2_only_pr_makes_zero_verifier_calls_and_caps_p2(self):
+        p2s = [_finding(line=index, severity="P2", summary="p2-%d" % index) for index in (1, 2, 3)]
+        result, calls = _run_pipeline(self, [p2s])
+        self.assertEqual([finding["summary"] for finding in result], ["p2-1", "p2-2"])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_confirm_keeps_p1_and_uses_read_only_verifier_flags(self):
+        p1 = _finding(severity="P1", summary="concrete defect", suggestion="fix it")
+        result, calls = _run_pipeline(
+            self, [[p1]], verifier=[{"verdict": "confirm", "category": "code", "reason": "real"}])
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        verifier = calls[1]
+        self.assertEqual(verifier["argv"][verifier["argv"].index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(verifier["argv"][verifier["argv"].index("--permission-mode") + 1], "plan")
+        self.assertIn("--safe-mode", verifier["argv"])
+        self.assertIn("--strict-mcp-config", verifier["argv"])
+        self.assertIn("a.py", verifier["prompt"])
+        self.assertIn("concrete defect", verifier["prompt"])
+
+    def test_confirm_allows_conservative_code_to_manual_upgrade_and_evidence_refinement(self):
+        p1 = _finding(severity="P1", category="code", summary="old", suggestion="old fix")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed",
+                       "summary": "refined defect", "suggestion": "refined fix"}])
+        self.assertEqual(result, [_finding(severity="P1", category="architecture",
+                                           summary="refined defect", suggestion="refined fix")])
+
+    def test_confirm_never_downgrades_manual_parking_category_to_repairable(self):
+        for original in r.MANUAL_REPAIR_CATEGORIES:
+            for proposed in r.REPAIRABLE_P1_CATEGORIES:
+                with self.subTest(original=original, proposed=proposed):
+                    p1 = _finding(severity="P1", category=original, summary="manual gap",
+                                  suggestion="stop for maintainers")
+                    result, _ = _run_pipeline(
+                        self, [[p1]],
+                        verifier=[{"verdict": "confirm", "category": proposed, "reason": "confirmed"}])
+                    self.assertEqual(result, [p1])
+
+    def test_confirm_never_changes_manual_parking_category_to_another_manual_one(self):
+        p1 = _finding(severity="P1", category="product", summary="product gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed"}])
+        self.assertEqual(result, [p1])
+
+    def test_downgrade_retains_original_category_for_audit(self):
+        p1 = _finding(severity="P1", category="admission", summary="admission gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "weak"}])
+        self.assertEqual(result, [_finding(severity="P2", category="admission",
+                                           summary="admission gap")])
+
+    def test_downgrade_becomes_p2_and_counts_toward_p2_cap(self):
+        p1 = _finding(line=1, severity="P1", summary="downgraded")
+        p2a = _finding(line=2, severity="P2", summary="p2-a")
+        p2b = _finding(line=3, severity="P2", summary="p2-b")
+        result, calls = _run_pipeline(
+            self, [[p1, p2a, p2b]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "weak"}])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        self.assertEqual([(f["summary"], f["severity"]) for f in result],
+                         [("downgraded", "P2"), ("p2-a", "P2")])
+
+    def test_downgrade_with_room_is_returned_as_p2(self):
+        p1 = _finding(severity="P1", summary="weak")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "no failure path"}])
+        self.assertEqual(result, [_finding(severity="P2", summary="weak")])
+
+    def test_drop_removes_candidate(self):
+        p1 = _finding(severity="P1", summary="false positive")
+        result, calls = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "drop", "category": "code", "reason": "disproven by test"}])
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_invalid_verifier_output_fails_closed_without_dropping_or_default_category(self):
+        p1 = _finding(severity="P1", category="architecture", summary="architecture gap",
+                      suggestion="move to extension")
+        bad_outputs = [
+            "not json",
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": []}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "confirm", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "confirm", "category": "other",
+                                                            "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "drop", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "downgrade",
+                                                            "category": "code"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "maybe",
+                                                            "category": "code", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": ["Bash"],
+                        "structured_output": {"findings": [{"verdict": "drop", "category": "code",
+                                                            "reason": "x"}]}}),
+            json.dumps({"subtype": "error", "is_error": True, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "drop", "category": "code",
+                                                            "reason": "x"}]}}),
+        ]
+        for output in bad_outputs:
+            with self.subTest(output=output[:80]):
+                result, calls = _run_pipeline(self, [[p1]], verifier=[output])
+                self.assertEqual(result, [p1])
+                self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_invalid_output_fails_closed_only_for_affected_candidate(self):
+        first = _finding(line=1, severity="P1", category="architecture", summary="first")
+        second = _finding(line=2, severity="P1", category="test", summary="second")
+        result, calls = _run_pipeline(
+            self, [[first, second]],
+            verifier=["not json",
+                      {"verdict": "confirm", "category": "test", "reason": "verified"}])
+        self.assertEqual(result, [first, second])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier", "verifier"])
+
+    def test_verifier_timeout_failure_and_nonzero_exit_fail_closed(self):
+        first = _finding(line=1, severity="P1", summary="first")
+        second = _finding(line=2, severity="P1", summary="second")
+        failures = [
+            pr_watch_common.WatchError("command timed out after 5s: claude"),
+            OSError("verifier unavailable"),
+            subprocess.CompletedProcess(["claude"], 1, "", "error"),
+        ]
+        for failure in failures:
+            with self.subTest(failure=repr(failure)[:80]):
+                result, calls = _run_pipeline(self, [[first, second]], verifier=[failure])
+                self.assertEqual(result, [first, second])
+                self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_budget_exhaustion_skips_stage2_and_keeps_blocking_candidate(self):
+        p1 = _finding(severity="P1", summary="candidate")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 60.0
+
+        result, calls = _run_pipeline(
+            self, [[p1]], verifier=[{"verdict": "drop", "category": "code", "reason": "x"}],
+            timeout_seconds=60, clock=clock, on_call=on_call)
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_stage2_timeout_shares_deadline_and_retains_candidate(self):
+        p1 = _finding(severity="P1", summary="candidate")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 50.0
+            elif kind == "verifier":
+                current[0] = 60.0
+
+        def fake_on_call(kind, index, current):
+            on_call(kind, index, current)
+
+        result, calls = _run_pipeline(
+            self, [[p1]],
+            verifier=[pr_watch_common.WatchError("command timed out after 10s: claude")],
+            timeout_seconds=60, clock=clock, on_call=fake_on_call)
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        self.assertAlmostEqual(calls[1]["timeout"], 10.0)
+
+    def test_budget_spent_by_first_verification_retains_later_candidates(self):
+        first = _finding(line=1, severity="P1", summary="first")
+        second = _finding(line=2, severity="P1", summary="second")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 50.0
+            elif kind == "verifier" and index == 0:
+                current[0] = 60.0
+
+        result, calls = _run_pipeline(
+            self, [[first, second]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"}],
+            timeout_seconds=60, clock=clock, on_call=on_call)
+        self.assertEqual(result, [first, second])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+
+class RankAndDedupeTests(unittest.TestCase):
+    def test_dedupe_across_chunks_keeps_highest_severity_and_fullest_evidence(self):
+        p2 = _finding(line=1, severity="P2", summary="Same defect", suggestion="short")
+        p1 = _finding(line=1, severity="P1", summary="same  defect.", suggestion="much longer suggestion")
+        result, calls = _run_pipeline(
+            self, [[p2], [p1]],
+            chunks=[("c1", ("a.py",)), ("c2", ("a.py",))],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "confirmed"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["severity"], "P1")
+        self.assertEqual(result[0]["suggestion"], "much longer suggestion")
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "stage1", "verifier"])
+
+    def test_dedupe_same_severity_prefers_more_complete_evidence(self):
+        short = _finding(severity="P1", summary="Same defect", suggestion="short")
+        long = _finding(severity="P1", summary="same defect", suggestion="a much longer correction")
+        deduped = r.dedupe_findings([short, long])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["suggestion"], "a much longer correction")
+
+    def test_dedupe_keeps_manual_parking_category_even_when_code_evidence_is_longer(self):
+        manual = _finding(line=3, severity="P1", category="architecture", summary="Same gap",
+                          suggestion="short")
+        code = _finding(line=3, severity="P1", category="code", summary="same gap.",
+                        suggestion="a much longer code-focused correction that must not erase parking")
+        deduped = r.dedupe_findings([manual, code])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["category"], "architecture")
+        self.assertEqual(deduped[0]["suggestion"], code["suggestion"])
+
+    def test_dedupe_manual_category_priority_is_deterministic(self):
+        product = _finding(line=1, severity="P1", category="product", summary="same")
+        admission = _finding(line=1, severity="P1", category="admission", summary="same")
+        architecture = _finding(line=1, severity="P1", category="architecture", summary="same")
+        for members in ([product, admission, architecture], [architecture, product, admission],
+                        [admission, product, architecture]):
+            with self.subTest(order=[m["category"] for m in members]):
+                self.assertEqual(r.dedupe_findings(members)[0]["category"], "architecture")
+        self.assertEqual(r.dedupe_findings([product, admission])[0]["category"], "admission")
+        self.assertEqual(r.dedupe_findings([product, _finding(line=1, category="code", summary="same")])[0]["category"],
+                         "product")
+
+    def test_dedupe_merges_categories_end_to_end_after_confirmation(self):
+        manual = _finding(line=3, severity="P1", category="architecture", summary="Same gap",
+                          suggestion="short")
+        code = _finding(line=3, severity="P1", category="code", summary="same gap.",
+                        suggestion="a much longer correction")
+        result, _ = _run_pipeline(
+            self, [[manual, code]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["category"], "architecture")
+        self.assertEqual(result[0]["suggestion"], "a much longer correction")
+
+    def test_distinct_root_causes_at_same_path_and_line_are_both_kept(self):
+        injection = dict(_finding(line=4, severity="P1", summary="validation missing",
+                                  suggestion="use a parameterized query"),
+                         root_cause="sql-injection")
+        traversal = dict(_finding(line=4, severity="P1", summary="validation missing",
+                                  suggestion="canonicalize and confine the path"),
+                         root_cause="path-traversal")
+        ranked = r.rank_findings([injection, traversal], anchors={"a.py": {4}})
+        self.assertEqual(len(ranked), 2)
+        self.assertEqual({item["suggestion"] for item in ranked},
+                         {"use a parameterized query", "canonicalize and confine the path"})
+        for item in ranked:
+            self.assertEqual(set(item), {"path", "line", "severity", "category", "summary", "suggestion"})
+
+        result, calls = _run_pipeline(
+            self, [[injection, traversal]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+        for item in result:
+            self.assertNotIn("root_cause", item)
+
+    def test_same_root_cause_dedupes_across_lenses_even_with_different_summary(self):
+        first = dict(_finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                              summary="approval bypass", suggestion="require approval"),
+                     root_cause="approval-bypass")
+        second = dict(_finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                               summary="missing approval gate", suggestion="enforce approval"),
+                      root_cause="approval-bypass")
+        result, calls = _run_pipeline(
+            self, [[first], [second]], names=("server/internal/approval/approval.go",),
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("root_cause", result[0])
+        self.assertEqual(sum(call["kind"] == "stage1" for call in calls), 2)
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_root_cause_is_optional_and_validated_in_stage1_output(self):
+        anchored = {"a.py": {1}}
+        finding = dict(_finding(), root_cause="  sql-injection  ")
+        parsed = r.parse_result(envelope([finding]), anchored)
+        self.assertEqual(parsed[0]["root_cause"], "sql-injection")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([dict(_finding(), root_cause="   ")]), anchored)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([dict(_finding(), root_cause=7)]), anchored)
+
+    def test_rank_orders_p0_p1_p2_deterministically_and_caps_p2(self):
+        findings = [
+            _finding(line=1, severity="P2", summary="p2-a"),
+            _finding(line=2, severity="P1", summary="p1-a"),
+            _finding(line=3, severity="P2", summary="p2-b"),
+            _finding(line=4, severity="P0", summary="p0-a"),
+            _finding(line=5, severity="P2", summary="p2-c"),
+            _finding(line=6, severity="P1", summary="p1-b"),
+        ]
+        ranked = r.rank_findings(findings)
+        self.assertEqual([finding["summary"] for finding in ranked],
+                         ["p0-a", "p1-a", "p1-b", "p2-a", "p2-b"])
+        self.assertEqual(ranked, r.rank_findings(list(reversed(findings))))
+
+    def test_review_returns_deterministic_severity_order(self):
+        p2 = _finding(line=1, severity="P2", summary="p2")
+        p1 = _finding(line=2, severity="P1", summary="p1")
+        p0 = _finding(line=3, severity="P0", summary="p0")
+        result, _ = _run_pipeline(
+            self, [[p2, p1, p0]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual([finding["severity"] for finding in result], ["P0", "P1", "P2"])
+
+    def test_rank_rejects_unanchored_or_schema_invalid_findings(self):
+        anchors = {"a.py": {1}}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([_finding(line=2)], anchors=anchors)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([_finding(category="other")], anchors=anchors)
+        extra = dict(_finding(), lens="correctness")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([extra], anchors=anchors)
+        missing = {key: value for key, value in _finding().items() if key != "suggestion"}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([missing], anchors=anchors)
+
+    def test_cross_lens_duplicate_is_deduped_after_confirmation(self):
+        p1 = _finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                      summary="approval bypass", suggestion="require approval")
+        result, calls = _run_pipeline(
+            self, [[p1], [p1]], names=("server/internal/approval/approval.go",),
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(result, [p1])
+        stage1 = [call for call in calls if call["kind"] == "stage1"]
+        self.assertEqual(len(stage1), 2)
+        self.assertIn("correctness specialist scan lens", stage1[0]["prompt"])
+        self.assertIn("security specialist scan lens", stage1[1]["prompt"])
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_confirmed_finding_keeps_exact_published_schema_and_category(self):
+        p1 = _finding(severity="P1", category="architecture", summary="architecture gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed"}])
+        self.assertEqual(result, [p1])
+        self.assertEqual(set(result[0]), {"path", "line", "severity", "category", "summary", "suggestion"})
 
 
 def _pr(head="a" * 40, base=BASE_OID):

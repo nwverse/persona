@@ -77,3 +77,25 @@ func TestWorkerReportFindingsAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmitInvestigationOptIn(t *testing.T) {
+	args, err := DecodeWorkerReport(json.RawMessage(`{"kind":"done","findings":[{"id":"f1"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name            string
+		readonly, optIn bool
+		wantErr         bool
+	}{
+		{"writable without opt-in rejects", false, false, true},
+		{"writable with opt-in allows", false, true, false},
+		{"readonly without opt-in allows", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := AdmitInvestigationOptIn(args, tc.readonly, tc.optIn); (err != nil) != tc.wantErr {
+				t.Fatalf("AdmitInvestigationOptIn = %v, wantErr %t", err, tc.wantErr)
+			}
+		})
+	}
+}

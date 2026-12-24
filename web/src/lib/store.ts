@@ -3,6 +3,7 @@ import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
 import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
+import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
@@ -167,6 +168,8 @@ export interface State {
   /** Pinned spaces / agents (GET /pins): the top of the Agents list. */
   pins: AgentPins;
   loaded: boolean;
+  /** Monotonic account reset generation (reset()); clears login-scoped observations. */
+  rev: number;
   launches: Record<string, AgentLaunch>;
   /** Messages other pages sent for a conversation (`mid/sid`), shown there until the transcript has them (lib/outbox.ts). */
   outbox: Record<string, OutboxEntry[]>;
@@ -277,6 +280,7 @@ let state: State = {
   mutes: { spaces: [], sessions: [], allowed: [] },
   pins: NO_PINS,
   loaded: false,
+  rev: 0,
   launches: {},
   outbox: {},
   ...emptyTodoRead(),
@@ -1234,6 +1238,8 @@ export function connect() {
     } finally {
       pushing = false;
     }
+    // "*" reaches observers that must see each committed message before view notifications coalesce per frame.
+    hubListeners.get("*")?.forEach((listener) => listener(msg));
   };
   sock.onclose = (ev) => {
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
@@ -1536,6 +1542,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
+      noteSignInRecovered();
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)
@@ -3779,6 +3786,7 @@ export function reset() {
     pins: NO_PINS,
     ...emptyTodoRead(),
     loaded: false,
+    rev: state.rev + 1,
     hubProtocol: 0,
     minClientProtocol: 0,
     minAppBuild: 0,

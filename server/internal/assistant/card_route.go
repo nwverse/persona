@@ -138,20 +138,14 @@ func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) 
 	}
 	if st := s.custodyStore(); st != nil {
 		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil {
-			if dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
-				return capabilityadapt.Level(true, "").Level, nil
-			}
-			if dispatchcap.CustodyRowAutonomousFull(row.ResolvedLaunch, lvl) {
-				return capabilityadapt.Level(false, proto.ModeBypass).Level, nil
+			if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, row.Origin, row.ResolvedLaunch, nil, lvl); ok {
+				return capabilityadapt.Level(ro, mode).Level, nil
 			}
 		}
 	}
 	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok {
-		if dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
-			return capabilityadapt.Level(true, "").Level, nil
-		}
-		if dispatchcap.LinkAutonomousFull(link.ResolvedLaunch, lvl) {
-			return capabilityadapt.Level(false, proto.ModeBypass).Level, nil
+		if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, link.Origin, nil, link.ResolvedLaunch, lvl); ok {
+			return capabilityadapt.Level(ro, mode).Level, nil
 		}
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil

@@ -7650,6 +7650,358 @@ class WatcherTests(unittest.TestCase):
                     verify.assert_not_called()
                     publish.assert_not_called()
 
+    def test_cross_version_deadline_normalization_uses_larger_valid_deadline(self):
+        now = time.time()
+        earlier = now + 300
+        later = now + 600
+        for label, retry_value, merge_value, expected in (
+            ("unequal", later, earlier, later),
+            ("merge-later", earlier, later, later),
+            ("bool-retry", True, earlier, earlier),
+            ("bool-merge", later, True, later),
+            ("false-retry", False, earlier, earlier),
+        ):
+            with self.subTest(case=label):
+                record = self._valid_guide_record()
+                record.update({
+                    "outcome": "merge_failed", "blocking": False,
+                    "merge_verify_blocked": False, "merge_attempts": 1,
+                    "merge_infra_attempts": 0, "retry_after": retry_value,
+                    "merge_retry_after": merge_value,
+                    "failure": "transient merge failure",
+                    "merge_failure": "transient merge failure",
+                })
+                self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+                recovered = self.watcher.revalidate_review_evidence(
+                    "example/one", 7, pr(), SHA_A,
+                    "example/one#7@" + SHA_BASE + ".." + SHA_A,
+                    self.watcher.state.get("example/one", 7))
+                self.assertEqual(recovered["retry_after"], expected)
+                self.assertEqual(recovered["merge_retry_after"], expected)
+                self.assertTrue(pr_watch.valid_retry_deadline(recovered["retry_after"]))
+                self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+                new_base = "d" * 40
+                updated = self.watcher.state.put(
+                    "example/one", 7, SHA_A,
+                    evidence_key="example/one#7@" + new_base + ".." + SHA_A,
+                    base=new_base, format=1)
+                self.assertEqual(updated["retry_after"], expected)
+                self.assertEqual(updated["merge_retry_after"], expected)
+                self.assertTrue(pr_watch.valid_retry_deadline(updated["merge_retry_after"]))
+        # A mixed-version record normalizes on migration the same way.
+        for label, retry_value, merge_value, expected in (
+            ("migration-unequal", later, earlier, later),
+            ("migration-bool", True, earlier, earlier),
+        ):
+            with self.subTest(case=label):
+                record = self._valid_guide_record()
+                record.update({
+                    "outcome": "merge_failed", "blocking": False,
+                    "merge_verify_blocked": False, "merge_attempts": 1,
+                    "merge_infra_attempts": 0, "retry_after": retry_value,
+                    "merge_retry_after": merge_value,
+                    "failure": "transient merge failure",
+                    "merge_failure": "transient merge failure",
+                })
+                self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+                self.watcher.migrate_policy("mixed-deadline-" + label)
+                migrated = self.watcher.state.get("example/one", 7)
+                self.assertEqual(migrated["retry_after"], expected)
+                self.assertEqual(migrated["merge_retry_after"], expected)
+                self.assertTrue(pr_watch.valid_retry_deadline(migrated["retry_after"]))
+
+    def test_direct_merge_retry_notice_failure_preserves_refusal_and_retries(self):
+        refusal = "pre-merge verification refused: merge-pr.sh exit 3"
+        record = self._valid_guide_record()
+        record.update({"outcome": "merge_failed", "blocking": False,
+                       "merge_verify_blocked": False, "merge_attempts": 1,
+                       "merge_infra_attempts": 0, "retry_after": 0,
+                       "failure": "old transient failure",
+                       "merge_failure": "old transient failure"})
+        self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+        now = time.time()
+        merge = unittest.mock.Mock(side_effect=pr_watch.MergeVerifyRefusalError(refusal))
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(self.watcher, "merge", merge), \
+                patch.object(self.watcher, "comment",
+                             side_effect=pr_watch_common.WatchError("comment backend unavailable")) as comment:
+            self.watcher.process("example/one", 7)
+        merge.assert_called_once()
+        comment.assert_called_once()
+        failed = self.watcher.state.get("example/one", 7)
+        self.assertEqual(failed["outcome"], "merge_failed")
+        self.assertTrue(failed["blocking"])
+        self.assertTrue(failed["merge_verify_blocked"])
+        self.assertEqual(failed["merge_attempts"], 2)
+        self.assertEqual(failed["merge_infra_attempts"], 0)
+        self.assertEqual(failed["failure"], refusal)
+        self.assertEqual(failed["merge_failure"], refusal)
+        self.assertEqual(failed["retry_after"], 0)
+        self.assertIsNone(failed.get("merge_retry_after"))
+        self.assertEqual(failed["pending_notice_kind"], "verify_refusal")
+        self.assertEqual(failed["pending_notice_attempts"], 1)
+        self.assertGreater(failed["pending_notice_retry_after"], now)
+        self.assertIn("refused the merge", failed["pending_notice_body"])
+        self.assertFalse(self.watcher.head_publication("example/one", 7, SHA_A).get("merge_verify_notice_posted"))
+        self.assertTrue(self.watcher.unchanged_head_complete_or_waiting(
+            "example/one", 7, SHA_A, current_base=SHA_BASE))
+        with patch.object(pr_watch.time, "time", return_value=failed["pending_notice_retry_after"] + 1):
+            self.assertFalse(self.watcher.unchanged_head_complete_or_waiting(
+                "example/one", 7, SHA_A, current_base=SHA_BASE))
+        second_time = failed["pending_notice_retry_after"] + 1
+        with patch.object(pr_watch.time, "time", return_value=second_time), \
+                patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(self.watcher, "merge") as merge2, \
+                patch.object(self.watcher, "comment",
+                             side_effect=pr_watch_common.WatchError("still down")) as comment2:
+            self.watcher.process("example/one", 7)
+        merge2.assert_not_called()
+        comment2.assert_called_once()
+        retried = self.watcher.state.get("example/one", 7)
+        self.assertEqual(retried["pending_notice_attempts"], 2)
+        self.assertGreater(retried["pending_notice_retry_after"], second_time)
+        self.assertEqual(retried["failure"], refusal)
+        self.assertEqual(retried["merge_failure"], refusal)
+        self.assertEqual(retried["retry_after"], 0)
+        self.assertIsNone(retried.get("merge_retry_after"))
+        self.assertEqual(retried["merge_attempts"], 2)
+        self.assertTrue(retried["blocking"])
+        third_time = retried["pending_notice_retry_after"] + 1
+        with patch.object(pr_watch.time, "time", return_value=third_time), \
+                patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(self.watcher, "merge") as merge3, \
+                patch.object(self.watcher, "comment", return_value=None) as comment3:
+            self.watcher.process("example/one", 7)
+        merge3.assert_not_called()
+        comment3.assert_called_once()
+        posted = self.watcher.state.get("example/one", 7)
+        self.assertEqual(posted["failure"], refusal)
+        self.assertEqual(posted["merge_failure"], refusal)
+        self.assertEqual(posted["retry_after"], 0)
+        self.assertIsNone(posted.get("merge_retry_after"))
+        self.assertEqual(posted["merge_attempts"], 2)
+        self.assertTrue(posted["blocking"])
+        self.assertNotIn("pending_notice_body", posted)
+        self.assertTrue(self.watcher.head_publication("example/one", 7, SHA_A).get("merge_verify_notice_posted"))
+
+    def test_direct_merge_retry_preflight_failure_still_records_retry(self):
+        record = self._valid_guide_record()
+        record.update({"outcome": "merge_failed", "blocking": False,
+                       "merge_verify_blocked": False, "merge_attempts": 1,
+                       "merge_infra_attempts": 0, "retry_after": 0,
+                       "failure": "old transient failure",
+                       "merge_failure": "old transient failure"})
+        self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+        now = time.time()
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(self.watcher, "merge") as merge, \
+                patch.object(pr_watch, "linked_issue", return_value=False):
+            self.watcher.process("example/one", 7)
+        merge.assert_not_called()
+        failed = self.watcher.state.get("example/one", 7)
+        self.assertEqual(failed["failure"], "PR has no linked issue; not merged")
+        self.assertGreater(failed["retry_after"], now)
+
+    def test_old_head_grouped_publication_honors_only_actual_publication_backoff(self):
+        finding = {"path": "x.py", "line": 2, "severity": "P2",
+                   "summary": "note", "suggestion": "consider"}
+        future = time.time() + 600
+        base_record = {
+            "head": SHA_A, "base": SHA_BASE,
+            "evidence_key": "example/one#7@" + SHA_BASE + ".." + SHA_A,
+            "format": 1, "outcome": "reviewed", "semantic": "findings",
+            "findings": [finding], "review_posted": False,
+            "review_policy": pr_watch.REVIEW_POLICY_VERSION,
+        }
+        for label, extra in (
+            ("verification-backoff", {
+                "outcome": "retry", "retry_reason": "verification_repair",
+                "retry_after": future, "publication_attempts": 0,
+            }),
+            ("merge-backoff", {
+                "outcome": "merge_failed", "blocking": False,
+                "merge_verify_blocked": False, "merge_attempts": 1,
+                "merge_infra_attempts": 0, "merge_retry_after": future,
+                "retry_after": future, "publication_attempts": 0,
+                "failure": "transient merge failure",
+            }),
+        ):
+            with self.subTest(case=label):
+                self.watcher.state.data["prs"] = {}
+                self.watcher.state.data["finding_publications"] = {}
+                record = json.loads(json.dumps(base_record))
+                record.update(extra)
+                self.watcher.state.data["prs"] = {"example/one#7": record}
+                published = []
+                def publish(repo, number, snapshot, findings, inline=True):
+                    published.append((snapshot.get("head"), inline, list(findings)))
+                    self.watcher.record_review_publication(repo, number, snapshot, findings, True)
+                    return list(findings)
+                with patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B)), \
+                        patch.object(self.watcher, "comment_findings", side_effect=publish) as publish_mock, \
+                        patch.object(pr_watch, "semantic_review", return_value=[]) as review, \
+                        patch.object(pr_watch, "verify", return_value=[{"name": "privacy", "ok": True}]) as verify, \
+                        patch.object(self.watcher, "merge", return_value=False) as merge:
+                    self.watcher.process("example/one", 7)
+                self.assertEqual(published, [(SHA_A, False, [finding])])
+                review.assert_called_once()
+                verify.assert_called_once()
+                merge.assert_called_once()
+                final = self.watcher.state.get("example/one", 7)
+                self.assertEqual(final["head"], SHA_B)
+                self.assertNotIn("pending_findings", final)
+        # Actual publication failure keeps its own backoff as an independent pending task
+        # and does not hold the new head's review.
+        with self.subTest(case="publication-backoff"):
+            self.watcher.state.data["prs"] = {}
+            self.watcher.state.data["finding_publications"] = {}
+            record = json.loads(json.dumps(base_record))
+            record.update({"publication_attempts": 2, "retry_after": future})
+            self.watcher.state.data["prs"] = {"example/one#7": record}
+            published = []
+            def publish_due(repo, number, snapshot, findings, inline=True):
+                published.append((snapshot.get("head"), inline, list(findings)))
+                self.watcher.record_review_publication(repo, number, snapshot, findings, True)
+                return list(findings)
+            with patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B)), \
+                    patch.object(self.watcher, "comment_findings", side_effect=publish_due) as publish_mock, \
+                    patch.object(pr_watch, "semantic_review", return_value=[]) as review, \
+                    patch.object(pr_watch, "verify", return_value=[{"name": "privacy", "ok": True}]) as verify, \
+                    patch.object(self.watcher, "merge", return_value=False) as merge:
+                self.watcher.process("example/one", 7)
+            publish_mock.assert_not_called()
+            self.assertEqual(published, [])
+            review.assert_called_once()
+            verify.assert_called_once()
+            merge.assert_called_once()
+            deferred = self.watcher.state.get("example/one", 7)
+            self.assertEqual(deferred["head"], SHA_B)
+            self.assertEqual(deferred["pending_findings"], [finding])
+            self.assertEqual(deferred["pending_publication_head"], SHA_A)
+            self.assertEqual(deferred["pending_publication_base"], SHA_BASE)
+            self.assertEqual(deferred["pending_publication_attempts"], 2)
+            self.assertEqual(deferred["pending_publication_retry_after"], future)
+            with patch.object(pr_watch.time, "time", return_value=future + 1), \
+                    patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B)), \
+                    patch.object(self.watcher, "comment_findings", side_effect=publish_due) as publish_due_mock, \
+                    patch.object(pr_watch, "semantic_review") as review2, \
+                    patch.object(pr_watch, "verify", return_value=[{"name": "privacy", "ok": True}]), \
+                    patch.object(self.watcher, "merge", return_value=False):
+                self.watcher.process("example/one", 7)
+            self.assertEqual(published, [(SHA_A, False, [finding])])
+            publish_due_mock.assert_called_once()
+            review2.assert_not_called()
+            cleared = self.watcher.state.get("example/one", 7)
+            self.assertNotIn("pending_findings", cleared)
+            self.assertEqual(cleared["head"], SHA_B)
+
+    def test_head_transition_old_publication_backoff_does_not_block_unapproved_human_review(self):
+        p2 = {"path": "x.py", "line": 2, "severity": "P2",
+              "summary": "note", "suggestion": "consider"}
+        future = time.time() + 600
+        self.enable_human_reviews()
+        record = self._valid_guide_record(head=SHA_A)
+        record.update({
+            "outcome": "reviewed", "semantic": "findings", "findings": [p2],
+            "review_posted": False, "publication_attempts": 2,
+            "retry_after": future,
+        })
+        self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B)), \
+                patch.object(self.watcher, "human_review_decision",
+                             return_value=self.human_decision("none", head=SHA_B)) as human, \
+                patch.object(self.watcher, "comment_findings") as publish, \
+                patch.object(pr_watch, "semantic_review", return_value=[]) as review, \
+                patch.object(pr_watch, "verify", return_value=[{"name": "privacy", "ok": True}]) as verify, \
+                patch.object(self.watcher, "merge", return_value=False) as merge:
+            self.watcher.process("example/one", 7)
+        human.assert_called_once()
+        publish.assert_not_called()
+        review.assert_called_once()
+        verify.assert_called_once()
+        merge.assert_called_once()
+        final = self.watcher.state.get("example/one", 7)
+        self.assertEqual(final["head"], SHA_B)
+        self.assertEqual(final["pending_findings"], [p2])
+        self.assertEqual(final["pending_publication_head"], SHA_A)
+        self.assertEqual(final["pending_publication_attempts"], 2)
+        self.assertEqual(final["pending_publication_retry_after"], future)
+
+    def test_head_transition_old_publication_backoff_keeps_new_head_human_approval(self):
+        p2 = {"path": "x.py", "line": 2, "severity": "P2",
+              "summary": "note", "suggestion": "consider"}
+        future = time.time() + 600
+        self.enable_human_reviews()
+        approval = self.human_decision("approved", review_id=981, head=SHA_B)
+        record = self._valid_guide_record(head=SHA_A)
+        record.update({
+            "outcome": "reviewed", "semantic": "findings", "findings": [p2],
+            "published_findings": [], "review_posted": True,
+            "publication_attempts": 2, "retry_after": future,
+        })
+        self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B)), \
+                patch.object(self.watcher, "human_review_decision", return_value=approval) as human, \
+                patch.object(self.watcher, "comment_findings") as publish, \
+                patch.object(pr_watch, "semantic_review") as review, \
+                patch.object(pr_watch, "verify", return_value=[{"name": "privacy", "ok": True}]) as verify, \
+                patch.object(self.watcher, "merge", return_value=True) as merge, \
+                patch.object(self.watcher, "worktree", return_value=self.root / "checkout"), \
+                patch.object(self.watcher, "remove_worktree"):
+            self.watcher.process("example/one", 7)
+        self.assertEqual(human.call_count, 2)
+        publish.assert_not_called()
+        review.assert_not_called()
+        verify.assert_called_once()
+        merge.assert_called_once()
+        final = self.watcher.state.get("example/one", 7)
+        self.assertEqual(final["head"], SHA_B)
+        self.assertEqual(final["outcome"], "merged")
+        self.assertEqual(final["semantic_source"], "human")
+        self.assertEqual(final["pending_findings"], [p2])
+        self.assertEqual(final["pending_publication_head"], SHA_A)
+        self.assertEqual(final["pending_publication_attempts"], 2)
+        self.assertEqual(final["pending_publication_retry_after"], future)
+
+    def test_record_human_review_read_failure_cross_head_prefers_live_evidence_key(self):
+        p1 = {"path": "x.py", "line": 2, "severity": "P1", "category": "code",
+              "summary": "wrong", "suggestion": "fix"}
+        new_base = "d" * 40
+        self.enable_human_reviews()
+        record = self._valid_guide_record(head=SHA_A)
+        record.update({
+            "outcome": "reviewed",
+            "pending_findings": [p1], "pending_publication_head": SHA_A,
+            "pending_publication_base": SHA_BASE,
+            "pending_publication_attempts": 1, "pending_publication_retry_after": 0,
+        })
+        self.watcher.state.data["prs"] = {"example/one#7": json.loads(json.dumps(record))}
+        live_key = "example/one#7@" + new_base + ".." + SHA_B
+        now = time.time()
+        with patch.object(pr_watch.time, "time", return_value=now), \
+                patch.object(pr_watch, "pr_snapshot", return_value=pr(head=SHA_B, baseRefOid=new_base)), \
+                patch.object(self.watcher, "human_review_decision",
+                             side_effect=pr_watch_common.WatchError("offline")) as human, \
+                patch.object(pr_watch, "semantic_review") as review, \
+                patch.object(self.watcher, "worktree") as worktree, \
+                patch.object(self.watcher, "merge", return_value=True) as merge:
+            self.watcher.process("example/one", 7)
+        human.assert_called_once()
+        review.assert_not_called()
+        worktree.assert_not_called()
+        merge.assert_not_called()
+        failed = self.watcher.state.get("example/one", 7)
+        self.assertEqual(failed["head"], SHA_B)
+        self.assertEqual(failed["evidence_key"], live_key)
+        self.assertEqual(failed["base"], new_base)
+        self.assertEqual(failed["outcome"], "retry")
+        self.assertEqual(failed["retry_reason"], "semantic_review")
+        self.assertEqual(failed["review_attempts"], 1)
+        self.assertGreater(failed["retry_after"], now)
+        self.assertIn("offline", failed["failure"])
+        self.assertEqual(failed["pending_findings"], [p1])
+        self.assertEqual(failed["pending_publication_head"], SHA_A)
+
 class ReviewTests(unittest.TestCase):
     def test_schema_and_changed_line_validation(self):
         envelope = {"subtype": "success", "is_error": False, "permission_denials": [],
@@ -8243,6 +8595,7 @@ class PrepareWorktreeTests(unittest.TestCase):
         self.assertEqual(current["merge_infra_attempts"], 3)
         self.assertEqual(len(comments), 1)
         self.assertIn("command timed out after 1380s", comments[0])
+
 
 
 

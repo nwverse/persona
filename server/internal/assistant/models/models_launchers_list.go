@@ -111,7 +111,7 @@ func MachineSource(source string) bool { return source == "zshrc" || source == "
 // configuration (DSH, node/runtimes.go) is not.
 func listedRCLauncher(l proto.Launcher) bool {
 	return !proto.IsExternalLauncher(l.Name) && l.Source != proto.ExternalLauncherSource &&
-		(l.Source == "" || MachineSource(l.Source) || l.Agent == "agy" || l.Agent == "omp")
+		(l.Source == "" || MachineSource(l.Source) || l.Agent == "agy" || l.Agent == "omp" || dynamicModelRunLauncherSupported(l))
 }
 
 // LauncherViews is the whole list: managed first (newest last), then ~/.zshrc ones by name; hidden ones flagged.
@@ -225,7 +225,7 @@ func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 				if l.Source != "" {
 					src = l.Source
 				}
-				v = &LauncherView{Name: l.Name, DisplayName: l.DisplayName, Source: src, Agent: l.Agent, BaseURL: l.BaseURL, Model: l.Model, Hidden: slices.Contains(hidden, l.Name), PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, ModelRunMachines: []string{}, assistantMachines: []string{}, inboxMachines: []string{}, guestMachines: []string{}}
+				v = &LauncherView{Name: l.Name, DisplayName: l.DisplayName, Source: src, Agent: l.Agent, BaseURL: l.BaseURL, Model: l.Model, Hidden: slices.Contains(hidden, l.Name), PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun, remoteAgent: l.RemoteAgent, driver: l.Driver, ModelRunMachines: []string{}, assistantMachines: []string{}, inboxMachines: []string{}, guestMachines: []string{}}
 				byName[l.Name] = v
 				names = append(names, l.Name)
 				if l.PermissionModes == 0 {
@@ -245,6 +245,13 @@ func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 			v.Machines = append(v.Machines, m.MachineID)
 			if l.BuiltinCompanion {
 				v.builtinCompanion = true
+			}
+			if l.ModelRun {
+				v.modelRun = true
+			}
+			v.remoteAgent = v.remoteAgent || l.RemoteAgent
+			if v.driver == nil {
+				v.driver = l.Driver
 			}
 			agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
 			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it. ModelRun: the

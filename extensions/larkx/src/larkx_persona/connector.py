@@ -1168,6 +1168,7 @@ class Connector:
 
     def _dispatch_agent_request(self, m, me, request, trigger, route, *, trusted_scope=""):
         custom_thread = ack = ""
+        command_reply_in_thread = None
         fields = {}
         include_context = True
         if route is not None:
@@ -1181,6 +1182,7 @@ class Connector:
                     request, reset = route.request(request)
                     custom_thread = route.thread(self.store, m.get("chat"), m["id"], time.time(), reset)
                     ack = route.ack_text
+                    command_reply_in_thread = route.reply_in_thread
             except (ValueError, sqlite3.Error) as error:
                 self._log("routing %s failed: %s" % (trigger, type(error).__name__))
                 return False
@@ -1196,7 +1198,8 @@ class Connector:
             target=self._hand_over, args=(m, request),
             kwargs={"trigger": trigger, "custom_thread": custom_thread, "ack": ack,
                     "fields": fields, "include_context": include_context,
-                    "trusted_scope": trusted_scope},
+                    "trusted_scope": trusted_scope,
+                    "command_reply_in_thread": command_reply_in_thread},
             daemon=True,
         ).start()
         return True
@@ -1312,25 +1315,30 @@ class Connector:
         except (RpcError, sqlite3.Error) as error:
             self._log("telling a guest their request was refused failed: %s" % type(error).__name__)
 
-    def _send_command_ack(self, m, ack, account=None):
-        root = (m.get("root") or "").strip()
-        target = root if root not in ("", "0") and self._in_topic(m, root) else m["id"]
+    def _send_command_ack(self, m, ack, account=None, command_reply_in_thread=None):
         if not account:
             with self._lock:
                 account = self._account_id
+        target, reply_in_thread = self._reply_target(m, command_reply_in_thread)
         try:
-            self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            if reply_in_thread:
+                # The historical acknowledgement is a plain reply anchored to the request (or its topic root).
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            else:
+                # Threading is off (globally or for this command): quote the request in the main chat stream.
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target,
+                                  reply_in_thread=False, account=account)
         except (RpcError, sqlite3.Error) as error:
             self._log("custom command acknowledgement failed: %s" % type(error).__name__)
 
     def _hand_over(self, m, request, trigger=None, custom_thread="", ack="", fields=None, include_context=True,
-                   trusted_scope=""):
+                   trusted_scope="", command_reply_in_thread=None):
         trigger = trigger or self.prefix
         with self._lock:
             generation = self._account_gen
             me = self._account_id
         if ack:
-            self._send_command_ack(m, ack, account=me)
+            self._send_command_ack(m, ack, account=me, command_reply_in_thread=command_reply_in_thread)
         self._react(m["id"], REACT_ON_IT)
         message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
         message.update(fields or {})
@@ -1778,10 +1786,11 @@ class Connector:
         if not signed_in or request is None:
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
         if request["sender"] == me:
-            command, route = self._reply_route(request, me)
+            command, route, command_route = self._reply_route(request, me)
         else:
-            command, route = self._trusted_reply_route(request, me)
-        target_root, reply_in_thread = self._reply_target(request)
+            command, route, command_route = self._trusted_reply_route(request, me)
+        command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
+        target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
         text = raw + ("\n\n" + suffix if suffix else "")
 
@@ -1811,11 +1820,20 @@ class Connector:
             resolved = self._resolve_agent_request(request, me)
             if resolved:
                 command, _, rule = resolved
-                return command, rule if isinstance(rule, Route) else None
+                if isinstance(rule, Route):
+                    return command, rule, None
+                # A structured agent_command_threads rule carries the optional command-level override.
+                return command, None, rule
         else:
             command = self._agent_request(request, me)
             if command is not None:
-                return command, None
+                # Recover the matched structured command rule for its reply override; the command string stays the
+                # primary seam (tests and callers may substitute _agent_request), so a missing rule is non-fatal.
+                command_route = None
+                resolved = self._resolve_agent_request(request, me)
+                if resolved is not None and not isinstance(resolved[2], Route):
+                    command_route = resolved[2]
+                return command, None, command_route
         raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
 
     def _trusted_reply_route(self, request, me):
@@ -1841,14 +1859,23 @@ class Connector:
         else:
             if mentioned is not None:
                 command_text = mentioned.strip()
-        return command_text, rule if isinstance(rule, Route) else None
+        # The live dispatch may have matched an agent_command_threads entry instead of routes.json; recover its
+        # command-level reply override for the answer's placement.
+        command_route = None
+        _, matched_rule = self._trusted_route_for_prefix(trigger)
+        if matched_rule is not None and not isinstance(matched_rule, Route):
+            command_route = matched_rule
+        return command_text, rule if isinstance(rule, Route) else None, command_route
 
-    def _reply_target(self, request):
+    def _reply_target(self, request, command_reply_in_thread=None):
         existing_root = (request.get("root") or "").strip()
         if existing_root == "0":
             existing_root = ""
         in_topic = self._in_topic(request, existing_root)
-        reply_in_thread = in_topic or self.reply_in_thread
+        # A command-level boolean overrides the global switch only when explicitly configured; None keeps it.
+        global_reply_in_thread = self.reply_in_thread if command_reply_in_thread is None else command_reply_in_thread
+        # A request already inside a topic always stays in that topic, even when its command opts out of threading.
+        reply_in_thread = in_topic or global_reply_in_thread
         if in_topic:
             target_root = existing_root or request["id"]
         elif reply_in_thread and self.quoted_reply_target == REPLY_TARGET_QUOTED:

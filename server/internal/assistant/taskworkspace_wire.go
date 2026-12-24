@@ -277,18 +277,18 @@ func (h taskWorkspaceHost) todoOf(task workspace.TraceTask) (Todo, bool) {
 	return h.s.todoNow(task.ID())
 }
 
-// AskWaiting preserves the next-action wait and returns full answerable details only when asked; known covers both ask stores.
-func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool) {
+// AskWaiting preserves the next-action wait and returns full answerable details only when asked, plus whether the waiting ask is a cannot conclusion; known covers both ask stores.
+func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool, bool) {
 	todo, ok := h.todoOf(task)
 	if !ok {
-		return false, time.Time{}, nil, full
+		return false, time.Time{}, nil, full, false
 	}
 	s := h.s
 	ask, readable, found := s.askCopyReadable(todo.ID)
 	question, questionFound, questionErr := askround.FindAskTodoRecordChecked(ctx, s, &s.askTodos, todo.ID)
-	waiting, since := false, time.Time{}
-	if found && (decisionOpen(&ask, todo) || ask.Conclusion && ask.Outcome == outcomeCannot && ask.AcceptedAt.IsZero() && todo.DoneAt == nil && !acceptAskStale(&ask, todo) && ask.RecheckAt.IsZero() && !ownerDecisionReturned(todo.Supervision) || answerBlocked(&ask) && todo.DoneAt == nil && !acceptAskStale(&ask, todo) || s.outsideBackingPending(todo.ID)) {
-		waiting, since = true, ask.AskedAt
+	waiting, cannotWaiting, since := false, false, time.Time{}
+	if found && (decisionOpen(&ask, todo) || ask.Conclusion && ask.Outcome == outcomeCannot && ask.AcceptedAt.IsZero() && acceptRoundWaits(&ask, todo, false, s.settings(ctx).OrchestrationPolicy) || answerBlocked(&ask) && todo.DoneAt == nil && !acceptAskStale(&ask, todo) || s.outsideBackingPending(todo.ID)) {
+		waiting, since, cannotWaiting = true, ask.AskedAt, found && ask.Conclusion && ask.Outcome == outcomeCannot
 	}
 	if !waiting && questionErr == nil && questionFound && todo.DoneAt == nil && !question.ByDefault && question.AnsweredAt.IsZero() && question.DroppedAt.IsZero() && !question.Held(time.Now()) {
 		waiting, since = true, question.AskedAt
@@ -298,7 +298,7 @@ func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceT
 		pending = journey.PendingDecision(s.todoAsksInZone(ctx, s.location(ctx), map[string]bool{todo.ID: true})[todo.ID])
 	}
 	known := full && readable && questionErr == nil && (!waiting || pending != nil || todo.DoneAt != nil)
-	return waiting, since, pending, known
+	return waiting, since, pending, known, cannotWaiting
 }
 
 func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.TraceTask {

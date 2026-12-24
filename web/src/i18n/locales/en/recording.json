@@ -396,6 +396,7 @@
   "companion_review_jump": "Jump to {time} in transcript",
   "companion_review_pending": "Waiting for answer…",
   "companion_review_failed": "Couldn’t get an answer.",
+  "companion_review_main_chat": "Sent to main chat.",
   "meet_screenshot": "Screenshot",
   "meet_add_image": "Add Image",
   "meet_photos": "Meeting photos",

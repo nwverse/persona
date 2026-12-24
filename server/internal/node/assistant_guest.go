@@ -375,7 +375,7 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 		revokedKind = n.state.revokedGuestKind
 		stateOf = func(sid string) (string, string, []string, bool, bool) {
 			st, ok := n.state.get(sid)
-			return st.Cwd, st.GuestKind, st.Guest, n.roomState(st), ok
+			return st.Cwd, st.GuestKind, st.Guest, n.roomStateIn(st, pass), ok
 		}
 		hasRoomID = func(sid string) (string, string, bool) {
 			rv, ok := n.state.hasGuestRoomID(sid)
@@ -813,31 +813,25 @@ func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string)
 	return "", nil
 }
 
-// visitorsNow are the processes in which Pi runs visitors' sessions now, and whether any visitor's session may be running.
+// visitorsNow are the processes in which runtimes without isolation of their own run visitors' sessions now, and whether
+// any visitor's session may be running.
 func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 	at = nodekit.VisitorProcesses{}
-	pis := n.runtimes.listing(piAgent)
 	for id, st := range n.state.visitors() {
 		row, h, listed := n.runtimes.rowOf(id)
 		listed = listed && row.Status != proto.StatusOffline
-		switch pid, alone := nodekit.VisitorProcessRunning(st.VisitorProcess); {
-		case listed && h.agent() == piAgent && h.id() == "pi-files": // sent to by the companion; pi-web has yet to say so
-			live = true
-			for pid, web := range pis {
-				if web.id() == "pi-web" {
-					at.Add(pid, id, false)
-				}
-			}
-		case listed:
-			at.Keep(st.VisitorProcess, id, lineage(runtimeConnPID(h), parentPID))
-			if live = true; h.agent() == piAgent { // another's worker has a process of its own
-				at.Add(runtimeConnPID(h), id, nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1)
-			}
-		case pis[pid] != nil: // that process runs it no more
-		case pid > 0:
+		if live = live || listed; listed && n.runtimeSupportsGuest(h) {
+			continue // its worker has a process of its own
+		}
+		if pid, alone := nodekit.VisitorProcessRunning(n.runtimes.runsIn(id, st.VisitorProcess)); pid > 0 {
 			live = true
 			at.Add(pid, id, alone)
-		case !live && h == nil: // a conversation runs while the node has its process; an Agent until it is known to have ended
+		}
+		if listed {
+			if at.Add(runtimeConnPID(h), id, false); h.id() == "pi-files" { // sent to by the companion; pi-web has yet to say so
+				at.Add(n.runtimes.pidOf("pi-web"), id, false)
+			}
+		} else if !live { // a conversation runs while the node has its process; an Agent until it is known to have ended
 			_, live = n.agent(id)
 			live = live || n.localSessionProc(id) != nil || !nodekit.Ended(st.StopCause) && !n.isAssistantSession(id)
 		}
@@ -845,13 +839,10 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 	return at, live
 }
 
-// noteVisitorProcesses keeps where Pi runs each visitor's session, for when it is not connected.
+// noteVisitorProcesses keeps where each visitor's session runs, for when the node starts again.
 func (n *Node) noteVisitorProcesses() {
-	at, _ := n.visitorsNow()
-	for id, st := range n.state.visitors() {
-		if now := at.Where(id, st.VisitorProcess); now != st.VisitorProcess {
-			n.state.update(id, func(st *sessionState) bool { st.VisitorProcess = now; return true })
-		}
+	if s := n.state; s != nil {
+		nodekit.NoteVisitorProcesses(&s.visitorNotes, s.visitors, s.update, func(st *sessionState) *string { return &st.VisitorProcess }, n.runtimes.runsIn)
 	}
 }
 
@@ -900,7 +891,7 @@ func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string
 		return false
 	}
 	at, _ := n.visitorsNow()
-	return !unnamed || h.agent() != piAgent || at[pid] == nil || n.runtimes.owns(h, session)
+	return !unnamed || at[pid] == nil || n.runtimes.owns(h, session)
 }
 
 func (n *Node) isRouterSession(id string) bool {

@@ -268,8 +268,8 @@ class Readers:
             if not (suite.startswith("scripts/") and fnmatch.fnmatchcase(posixpath.basename(suite), "test_*.py")):
                 continue
             text = self._text(suite)
-            if "unittest" not in text:
-                continue  # not a suite: check-fast and CI skip it
+            if not ("unittest" in text and ("TestCase" in text or "unittest.main" in text)):
+                continue  # not a suite (scripts/ci/python-tests.py is_suite): check-fast and CI skip it
             names = set()
             for single, listed in _IMPORT.findall(text):
                 names.update([single] if single else [name.strip() for name in listed.split(",")])

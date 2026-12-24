@@ -869,7 +869,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !validNodeLauncherName(launcher) {
+	if !validNodeLauncherName(launcher) && n.runtimeOf(launcher) == nil {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
@@ -1065,6 +1065,11 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}()
 	}
 	if !live {
+		if before == nil {
+			if handled, err := n.closeOutsideClaudeCLI(ctx, id); handled {
+				return err
+			}
+		}
 		if mine {
 			_, err := n.closeAfterExit(ctx, id, st, before)
 			if err == nil {
