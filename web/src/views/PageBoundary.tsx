@@ -5,8 +5,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "../ui/atoms";
 import { t } from "../i18n";
 import { reportBoundary } from "../lib/error-hook";
-import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadPage, reloadsFor, StylesMissingError } from "../lib/chunk-recovery";
-import { wholeStyles } from "../lib/rest-styles";
+import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadPage, reloadsFor } from "../lib/chunk-recovery";
 
 export { isChunkError, reloadForStaleChunk, reloadPage, reloadsFor };
 
@@ -19,8 +18,6 @@ export class PageBoundary extends Component<{ children: ReactNode; page: string 
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
     if (reloadForStaleChunk(error)) return;
-    // the page's rules can still come (lib/rest-styles.ts keeps asking): it is drawn then
-    if (error instanceof StylesMissingError) void wholeStyles()?.then(() => this.state.error === error && this.setState({ error: null }));
     // shown to the user: a render crash (fatal), or a chunk that still would not load after the reload (warning). The
     // first chunk failure, which only reloads, is the expected cost of a redeploy and not reported.
     reportBoundary(error, "page_boundary", isChunkError(error), info.componentStack);
@@ -34,14 +31,11 @@ export class PageBoundary extends Component<{ children: ReactNode; page: string 
   render() {
     if (!this.state.error) return this.props.children;
     const chunk = isChunkError(this.state.error);
-    const styles = this.state.error instanceof StylesMissingError;
     return (
       <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <p className="text-[14px] font-medium text-ink">{chunk ? t("pageboundary.chunk_title") : t("pageboundary.error_title")}</p>
-        {!styles && <p className="max-w-[320px] text-[12.5px] text-ink-3">{chunk ? t("pageboundary.chunk_body") : t("pageboundary.error_body")}</p>}
-        {styles
-          ? <Button onClick={() => this.setState({ error: null })}>{t("app.retry")}</Button>
-          : <Button onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>}
+        <p className="max-w-[320px] text-[12.5px] text-ink-3">{chunk ? t("pageboundary.chunk_body") : t("pageboundary.error_body")}</p>
+        <Button onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>
       </div>
     );
   }
