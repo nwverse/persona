@@ -1,7 +1,7 @@
 // A gateway's engines × models (docs/integrations/launchers.md "The matrix"): a row an engine, a column a model; a cell
 // picks both. The hub judges each cell. One that can't run, or that the hub can't tell, is never pickable and says why
-// under the grid when it is pointed at, focused or tapped. The engine column stays put while the models scroll sideways.
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+// above the grid when it is pointed at, focused or tapped. The engine column stays put while the models scroll sideways.
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { formatNumber, t } from "../../i18n";
 import { matrixColumns, type GatewayHarness, type GatewayModel, type HarnessCell, type LauncherGateway, type MatrixSort } from "../../lib/launcher-gateways";
 import { cx } from "../atoms";
@@ -16,6 +16,8 @@ export interface HarnessMatrixProps {
   frozen: boolean;
   /** Why no cell can be picked now (the Agent is working…). */
   busy?: string;
+  /** Bring it into view as it opens: a narrow panel lists the launchers above it. */
+  reveal?: boolean;
   /** Why an engine can't be picked in this chat though the gateway runs it. */
   blocked: (harness: GatewayHarness) => string | undefined;
   onPick: (harness: GatewayHarness, cell: HarnessCell) => void;
@@ -24,7 +26,7 @@ export interface HarnessMatrixProps {
 const SORTS: readonly MatrixSort[] = ["uses", "aa"];
 const at = (row: number, column: number) => `${row}:${column}`;
 
-export function HarnessMatrix({ gateway, current, frozen, busy, blocked, onPick }: HarnessMatrixProps) {
+export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked, onPick }: HarnessMatrixProps) {
   const id = useId();
   const [sort, setSort] = useState<MatrixSort>("uses");
   const [query, setQuery] = useState("");
@@ -40,6 +42,13 @@ export function HarnessMatrix({ gateway, current, frozen, busy, blocked, onPick 
   const [focus, setFocus] = useState<string>();
   const valid = focus && Number(focus.split(":")[1]) < Math.max(1, models.length);
   const stop = valid ? focus : start;
+
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!reveal) return;
+    const frame = requestAnimationFrame(() => section.current?.scrollIntoView?.({ block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [reveal, gateway.id]);
 
   const move = (e: KeyboardEvent) => {
     const cell = (e.target as HTMLElement).closest<HTMLElement>("[data-matrix-at]");
@@ -69,7 +78,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, blocked, onPick 
     : (gateway.models ?? []).some((m) => m.aa_index != null) ? t("ui-modelpanel.matrix_aa_scope") : t("ui-modelpanel.matrix_aa_none");
 
   return (
-    <section data-harness-matrix={gateway.id} aria-label={t("ui-modelpanel.matrix_label", { gateway: gateway.name })} className="flex w-0 min-w-full flex-col gap-1.5 pb-1.5">
+    <section ref={section} data-harness-matrix={gateway.id} aria-label={t("ui-modelpanel.matrix_label", { gateway: gateway.name })} className="flex w-0 min-w-full flex-col gap-1.5 pb-1.5">
       <div className="flex min-w-0 flex-wrap items-center gap-2 px-1 pt-1">
         <label className="flex min-h-8 min-w-[120px] flex-1 items-center gap-1.5 rounded-control border border-line px-2 text-ink-3 focus-within:border-accent">
           <Icon name="search" size={12} className="shrink-0" />
@@ -80,13 +89,14 @@ export function HarnessMatrix({ gateway, current, frozen, busy, blocked, onPick 
           {SORTS.map((v, i) => (
             <button key={v} type="button" role="radio" tabIndex={sort === v ? 0 : -1} aria-checked={sort === v} data-selected={sort === v} data-matrix-sort={v}
               onClick={() => setSort(v)} onKeyDown={(e) => { e.stopPropagation(); onSegmentKey(e, i, SORTS.length, (n) => setSort(SORTS[n]!)); }}
-              className={cx("relative z-[1] min-h-7 rounded-[6px] px-2.5 py-1 text-label whitespace-nowrap transition-colors duration-150 [@media(pointer:coarse)]:min-h-11", sort === v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2")}>
+              className={cx("relative z-[1] min-h-7 rounded-[6px] px-2.5 py-1 text-label whitespace-nowrap transition-colors duration-150 [@media(pointer:coarse)]:min-h-9", sort === v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2")}>
               {t(v === "uses" ? "ui-modelpanel.matrix_sort_uses" : "ui-modelpanel.matrix_sort_aa")}
             </button>
           ))}
         </SegmentedTrack>
       </div>
       <p id={`${id}-scope`} className="px-1 text-submeta leading-[1.4] text-ink-3">{scope}</p>
+      <p role="status" aria-live="polite" data-matrix-said className="min-h-[1.4em] px-1 text-label leading-[1.4] break-words text-ink-2">{said || t("ui-modelpanel.matrix_hint")}</p>
       {models.length === 0 ? (
         <p role="status" className="px-3 py-5 text-center text-meta text-ink-3">{t("ui-modelpanel.no_match")}</p>
       ) : (
@@ -167,7 +177,6 @@ export function HarnessMatrix({ gateway, current, frozen, busy, blocked, onPick 
           </table>
         </div>
       )}
-      <p role="status" aria-live="polite" data-matrix-said className="min-h-[2.8em] px-1 text-submeta leading-[1.4] break-words text-ink-2">{said || t("ui-modelpanel.matrix_hint")}</p>
       <div aria-hidden className="flex flex-wrap gap-x-3 gap-y-1 px-1 text-submeta text-ink-3">
         {(["current", "ready", "unavailable", "unknown"] as const).map((s) => (
           <span key={s} className="inline-flex items-center gap-1">

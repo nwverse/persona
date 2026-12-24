@@ -816,7 +816,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     const running = providers.find((p) => p.id === now?.provider);
     const row = running?.models?.find((m) => m.id === now?.model);
     return (
-      <HarnessMatrix gateway={gateway} frozen={picking} busy={state.busy}
+      <HarnessMatrix gateway={gateway} frozen={picking} busy={state.busy} reveal={!columns && placed}
         current={matrixCurrent(gateway, now?.provider, [now?.model, row?.resolved, ...(row?.aliases ?? []), row?.providerDefault ? running?.defaultModel : undefined])}
         blocked={(h) => harnessProvider(gateway, h.runtime, providers)?.unavailable}
         onPick={(h, cell) => {
@@ -1154,7 +1154,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     left: geo?.left ?? 0,
     top: geo?.top ?? 0,
     // desktop columns: 520px for 2-col model-first view, 640px for 3-col launcher-first view, 800px for 4-col advanced Engine × Channel routing; one column: as wide as it has been
-    ...(effortFocus ? { maxWidth: room } : columns ? { width: `min(${desktopWidth}, ${room})` } : { minWidth: width ? `max(300px, min(${width}px, ${room}))` : undefined, maxWidth: `min(460px, ${room})` }),
+    ...(effortFocus ? { maxWidth: room } : columns ? { width: `min(${desktopWidth}, ${room})` } : { minWidth: [...expanded].some((id) => gatewayOf(gateways, id)?.models?.length) ? `min(460px, ${room})` : width ? `max(300px, min(${width}px, ${room}))` : undefined, maxWidth: `min(460px, ${room})` }),
     visibility: geo ? undefined : "hidden",
     "--model-panel-from": geo?.from,
     "--model-panel-shift": geo?.shift === undefined ? undefined : `${geo.shift}px`,

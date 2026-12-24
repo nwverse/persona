@@ -112,7 +112,7 @@
   "direct_api_badge": "API",
   "not_logged_in": "未サインイン",
   "matrix_label": "{gateway} のエンジンとモデル",
-  "matrix_search": "モデルを検索",
+  "matrix_search": "このゲートウェイのモデルを検索",
   "matrix_sort": "モデルの並べ替え",
   "matrix_sort_uses": "使用頻度",
   "matrix_sort_aa": "AA 指数",

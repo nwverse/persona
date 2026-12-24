@@ -112,7 +112,7 @@
   "direct_api_badge": "API",
   "not_logged_in": "Not signed in",
   "matrix_label": "Engines and models of {gateway}",
-  "matrix_search": "Search models",
+  "matrix_search": "Search this gateway’s models",
   "matrix_sort": "Sort models by",
   "matrix_sort_uses": "Usage",
   "matrix_sort_aa": "AA index",
