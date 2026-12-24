@@ -1194,10 +1194,14 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
+	readonly, err := s.readonlyStage(ctx, t.ID)
+	if err != nil {
+		return "", err
+	}
 	var findings []investigationFinding
 	if a.Findings != nil {
-		if len(*a.Findings) > 0 && (t.Supervision == nil || t.Supervision.Investigation == nil) {
-			return "", errors.New("report_to_supervisor findings require a task started with multi_issue_report: true")
+		if err := supervisequeue.AdmitInvestigationOptIn(a, readonly, t.Supervision != nil && t.Supervision.Investigation != nil); err != nil {
+			return "", err
 		}
 		findings, err = cleanInvestigationFindings(*a.Findings)
 		if err != nil {
@@ -1205,10 +1209,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if a.Kind == upReportDone {
-		readonly, err := s.readonlyStage(ctx, t.ID)
-		if err != nil {
-			return "", err
-		}
 		if err := gate.RequireReport(readonly && supervised, t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty(), a.Findings != nil); err != nil {
 			return "", err
 		}

@@ -580,8 +580,14 @@ form and by name: an inline `--settings '{…}'` is shown as `{…}`, a header v
 
 A function or alias may forward to the file of its own name (`function mycc { command mycc "$@"; }`). On macOS and Linux the `command` stub reports that file
 with the arguments and environment it was given instead of running it (#40403). The file is read as above, with those arguments in place of `"$@"` (none, if
-the function passed none) and the script's own values over the function's environment. A file the node cannot read is still "not seen". `command` runs any
-other name as usual, since a launcher may need it first (a token). Another name, an absolute path or `exec` is not intercepted.
+the function passed none) and the script's own values over the function's environment. What the script takes out of that environment (`unset`, or `env -u`,
+`env -i` and `exec -c` on the command that gets `"$@"`) is not shown from the function, an `unset` inside a branch included. A file the node cannot read is
+still "not seen".
+
+`command -p` and `command --` are read the same way, for the launcher's own name, the agents and `env`; `command -v` and `-V` are the shell's own lookups.
+`command` runs any other name as usual, since a launcher may need it first (a token). When the launcher captures the output of a call of its own name
+(`x=$(command mycc url)`, a pipe), the file is neither run nor reported and the call fails: a report carries the shell's environment, keys included, and would
+end up in the launcher's variables. Another name, an absolute path or `exec` is not intercepted.
 
 **Launchers that cannot be intercepted** (#1489): If a function calls another script that then `exec …/claude` by absolute path, stub functions cannot replace it, and the probe does not observe the Agent starting.
 - The page says “This launcher's gateway and model could not be detected… It still works normally,” rather than treating it as broken.

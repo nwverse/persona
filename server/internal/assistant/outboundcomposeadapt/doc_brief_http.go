@@ -114,6 +114,10 @@ func (c *Component) HandleDocBriefPrepare(w http.ResponseWriter, r *http.Request
 }
 
 func buildDocBriefRequestFromHTTP(in assistantwire.OutboundDocBriefRequest) (DocBriefRequest, bool) {
+	return buildDocBriefRequestFromWire(in, false)
+}
+
+func buildDocBriefRequestFromWire(in assistantwire.OutboundDocBriefRequest, allowEmptyBodyReadback bool, extraOpts ...DocBriefRequestOption) (DocBriefRequest, bool) {
 	if !isSafeDocBodyText(in.RawBody) || utf8.RuneCountInString(in.RawBody) > docBriefHTTPMaxBodyRunes ||
 		!isSafeDocBodyText(in.Ask) || utf8.RuneCountInString(in.Ask) > docBriefHTTPMaxAskRunes ||
 		!isSafeDocBodyText(in.WrittenContent) || utf8.RuneCountInString(in.WrittenContent) > docBriefHTTPMaxBodyRunes ||
@@ -238,7 +242,8 @@ func buildDocBriefRequestFromHTTP(in assistantwire.OutboundDocBriefRequest) (Doc
 		}
 	}
 
-	if !hasExplicitIntentContent && strings.TrimSpace(in.RawBody) == "" {
+	isPhase2EmptyBody := allowEmptyBodyReadback && in.ActionID != "" && strings.TrimSpace(in.WrittenContent) != "" && in.Intent == nil
+	if !hasExplicitIntentContent && strings.TrimSpace(in.RawBody) == "" && !isPhase2EmptyBody {
 		return DocBriefRequest{}, false
 	}
 
@@ -279,6 +284,9 @@ func buildDocBriefRequestFromHTTP(in assistantwire.OutboundDocBriefRequest) (Doc
 			fmtName = string(assistantwire.DocReadbackFormatMarkdown)
 		}
 		opts = append(opts, WithDocBriefWrittenContent(in.WrittenContent, fmtName))
+	}
+	if len(extraOpts) > 0 {
+		opts = append(opts, extraOpts...)
 	}
 	return NewDocBriefRequest("", "", purpose, op, in.RawBody, opts...), true
 }

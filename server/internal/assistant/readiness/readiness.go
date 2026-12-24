@@ -481,6 +481,7 @@ func Blocks(st ReadinessStep) bool {
 			st.Code != proto.TurnErrorToolSearchUnsupported && // the node already loads every tool there: a retry works
 			st.Code != proto.TurnErrorImagesTooLarge && // conversation pictures are over the limit, not a model-setup issue
 			st.Code != proto.TurnErrorContextStalled &&
+			st.Code != proto.TurnErrorForegroundUnconfirmed && // unconfirmed result, not a model-setup issue (#39600)
 			st.Code != proto.TurnErrorMediaBudgetExceeded && // conversation inline media exceeded the runtime limit, not a model-setup issue
 			st.Code != proto.TurnErrorContextTooLong && // the conversation is over the context limit; compact in the chat, not setup
 			st.Code != proto.TurnErrorUpstreamUnavailable && // temporary upstream outage: never lock the composer (#13372)
@@ -612,9 +613,11 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 	}
 	if newest != nil {
 		code := newest.code
-		if code == proto.TurnErrorRuntimeStepDesync || code == proto.TurnErrorUpstreamInvalidArgument {
-			// The runtime cancelled its own tool steps (#18239), or the service refused one request with its bare 400:
-			// nothing about the model's setup. A 400's words say nothing more about it either.
+		if code == proto.TurnErrorRuntimeStepDesync || code == proto.TurnErrorUpstreamInvalidArgument ||
+			code == proto.TurnErrorForegroundUnconfirmed {
+			// The runtime cancelled its own tool steps (#18239), the service refused one request with its bare 400, or
+			// the Antigravity foreground deadline left the result unconfirmed (#39600): nothing about the model's
+			// setup. A 400's words say nothing more about it either.
 			code = ""
 		}
 		if code == "" && newest.code != proto.TurnErrorUpstreamInvalidArgument {
@@ -789,7 +792,8 @@ func (c *Component) readinessFirst(ctx context.Context, lang i18n.Lang, d assist
 	if hasMain && main.TurnErrorCode != "" {
 		action := "test_assistant"
 		if main.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable || main.TurnErrorCode == proto.TurnErrorImagesTooLarge ||
-			main.TurnErrorCode == proto.TurnErrorMediaBudgetExceeded || main.TurnErrorCode == proto.TurnErrorContextStalled || main.TurnErrorCode == proto.TurnErrorContextTooLong {
+			main.TurnErrorCode == proto.TurnErrorMediaBudgetExceeded || main.TurnErrorCode == proto.TurnErrorContextStalled ||
+			main.TurnErrorCode == proto.TurnErrorContextTooLong || main.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed {
 			action = ""
 		}
 		return c.toolSearchWords(lang, d, c.readinessStep(lang, StepFirstMessage, StepProblem, main.TurnErrorCode, d.Name, "", action))

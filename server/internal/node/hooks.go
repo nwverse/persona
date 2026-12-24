@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -161,6 +160,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	}
 	if !req.ReportOnly && in.PermissionMode != "" {
 		n.followClaudeResumeMode(sid, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
+		if in.PermissionMode != proto.ModePlan {
+			n.clearPlanSelfEntered(sid)
+		}
 	}
 	n.rememberTranscript(in)
 	if !req.Resume { // the event was reported on the first attempt
@@ -174,7 +176,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", reason), nil
 		}
 		if in.ToolName == "EnterPlanMode" {
-			n.preserveSessionPlanThen(sid, in.PermissionMode, proto.ModePlan)
+			n.enterPlanMode(sid, in.PermissionMode)
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
 			return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
@@ -185,7 +187,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -306,6 +308,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					return preToolDecision(out.decision, out.reason), nil
 				}
 			}
+			if reason, deny := n.docWriteRedirect(ctx, sid, in.Cwd, c.Command, ""); deny {
+				return preToolDecision("deny", reason), nil
+			}
 			if req.WriteBoundary {
 				if out, handled, err := n.hookWriteBoundary(ctx, in, ix, toolInput); handled || err != nil {
 					return out, err
@@ -334,11 +339,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Guest sessions cannot change permission mode."}), nil
 		}
-		var p struct {
-			Plan string `json:"plan"`
-		}
-		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
+		n.prepareExitPlan(sid, in.ToolInput, &ix)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)
@@ -359,28 +360,12 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		stopWatch()
 		if !*res.Approve {
-			msg := res.ReceiptMessage
-			if msg == "" {
-				// Older manager: keep the legacy composition; current managers send the unified actor-attributed receipt.
-				msg = "用户在手机上打回了这个计划。"
-				if strings.TrimSpace(res.Feedback) != "" {
-					msg += "修改意见：" + res.Feedback
-				}
-			}
-			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
+			return permissionDecision(map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}), nil
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
-		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
-		if n.peer != nil && res.ModeActor != nil {
-			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
-		}
-		var input map[string]any
-		_ = json.Unmarshal(in.ToolInput, &input)
+		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, false)
 		// A bare allow does not close the plan dialog; it needs updatedInput plus a setMode update (2.1.310).
-		return permissionDecision(map[string]any{
-			"behavior": "allow", "updatedInput": input,
-			"updatedPermissions": []any{map[string]any{"type": "setMode", "mode": mode, "destination": "session"}},
-		}), nil
+		return permissionDecision(secgate.PlanAllowDecision(in.ToolInput, mode)), nil
 
 	case in.HookEventName == "PermissionRequest" && in.ToolName == "AskUserQuestion":
 		if !hooks.QuestionInteraction(in, &ix) {
@@ -420,6 +405,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
+		n.clearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -453,14 +439,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
 			}
 		}
-		if assistant && n.ownWorkspaceCall(in) { // its own directory, however the path spells it (assistant_workspace_allow.go)
-			n.logf("assistant %s: %s in its own directory allowed without a card", short(sid), in.ToolName)
-			var input map[string]any
-			_ = json.Unmarshal(in.ToolInput, &input)
-			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
-		}
-		if assistant && n.readOutsideCall(in) { // a read elsewhere, not of a space or a credential (assistant_read_outside.go)
-			n.logf("assistant %s: %s outside its directory allowed without a card", short(sid), in.ToolName)
+		if (assistant && (n.ownWorkspaceCall(in) || n.readOutsideCall(in))) || (larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, toolInput) && n.docPreparePermAllowed(ctx, sid, in.Cwd)) {
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -544,6 +523,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if !assistant { // Claude may not take it: its safety checks keep their dialog (allowwatch.go, #3752)
 			n.watchAllow(sid, n.allowPane(req, sid))
 		}
+		n.clearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		return permissionDecision(d), nil
 	}
@@ -759,15 +739,7 @@ func toolSummary(name string, input json.RawMessage) string {
 	return hooks.ToolSummary(name, input)
 }
 
-// callerTools are the agents' own tools that act for the agent calling them: the manager's
-// (assistantwire.AgentToolNames: reporting to its supervisor; the decisions, thread, repositories and links of the
-// todo it works on), handing a subtask to another computer and reading it back (assistant/dispatch.go), and a task
-// leader's task_plan and task_review (assistant/task_leader.go), task_spawn, and file_transfer (its audit names
-// the Agent that moved a file, assistant/file_transfer.go) and the shared knowledge tools. The manager's come from the list it
-// reads itself, so a tool it adds there gets its caller here too (#9089: the repository tools were added to one list
-// only, and every agent's call of them reached the hub with no session).
-// onePasswordReadTools are the read-only 1Password metadata tools available to verified Persona Agent sessions
-// (never returning secret values, notes, or OTP codes, and always executed quietly without desktop approval prompts).
+// onePasswordReadTools are read-only 1Password metadata tools allowed quietly for verified Agent sessions.
 var onePasswordReadTools = []string{"onepassword_vaults", "onepassword_search", "onepassword_item"}
 
 func isOnePasswordReadTool(name string) bool {
@@ -776,7 +748,7 @@ func isOnePasswordReadTool(name string) bool {
 
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool,
-	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", larkgateport.OutboundDocPrepareToolName,
 	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.AgentCommunicationTool, assistantwire.ArtifactToolName,
 })
 

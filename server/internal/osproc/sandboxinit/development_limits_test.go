@@ -1,6 +1,6 @@
 //go:build persona_dev_resources && linux
 
-package sandbox
+package sandboxinit
 
 import (
 	"io"

@@ -282,7 +282,7 @@ type policySnapshot struct {
 	LiveExplainerEnabled   bool                `json:"live_explainer_enabled"`
 	LiveExplainerContext   string              `json:"live_explainer_context,omitempty"`
 	PrivateAskSupported    bool                `json:"private_ask_supported,omitempty"`
-	PrivateAskEnabled      bool                `json:"private_ask_enabled,omitempty"`
+	PrivateAskEnabled      bool                `json:"private_ask_enabled"`
 	PrivateAskMode         string              `json:"private_ask_mode,omitempty"`
 }
 

@@ -181,6 +181,9 @@ type LauncherView struct {
 	// came from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
 	// machines support assistant or inbox chats (non-nil when built from machine snapshots).
 	builtinCompanion         bool
+	modelRun                 bool
+	remoteAgent              bool
+	driver                   *proto.DriverDescriptorWire
 	companionMachines        []string
 	ModelRunMachines         []string `json:"-"`
 	assistantMachines        []string

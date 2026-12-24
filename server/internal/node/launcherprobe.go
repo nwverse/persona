@@ -82,7 +82,8 @@ func parseProbe(out string) (Probe, bool) {
 }
 
 // readProbeFile reads the file a probe reported instead of running, with args in place of the script's own; when the
-// launcher's function forwarded to it, with what the function passed, the script's values over its environment.
+// launcher's function forwarded to it, with what the function passed, the script's values over what the script leaves of
+// the function's environment.
 func readProbeFile(p Probe, home string, args []string) (Probe, error) {
 	if p.called != nil {
 		args = p.called.Args
@@ -91,11 +92,8 @@ func readProbeFile(p Probe, home string, args []string) (Probe, error) {
 	if err != nil || p.called == nil {
 		return sp, err
 	}
-	sp.Env, sp.Unset = nodekit.LauncherProbeOver(p.called.Env, sp.Env, p.called.Unset)
-	sp.Shell = p.Shell
-	if _, ok := sp.Env["HOME"]; ok {
-		sp.envUnknown = true
-	}
+	over, unset, unsure := nodekit.LauncherProbeOver(p.called.Env, sp.Env, p.Shell, p.called.Unset, scriptHead, p.File, sp.helperPath)
+	sp.Env, sp.Unset, sp.Shell, sp.envUnknown = over, unset, p.Shell, sp.envUnknown || unsure
 	return sp, nil
 }
 

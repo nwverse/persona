@@ -581,6 +581,14 @@ func TestIsLauncherFallbackTurnFailure(t *testing.T) {
 			text:        "sign in again",
 			want:        false,
 		},
+		{
+			name:        "unconfirmed Antigravity foreground is never rerun on another launcher (#39600)",
+			sess:        proto.Session{Status: proto.StatusDone, TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorForegroundUnconfirmed},
+			sessionCode: proto.TurnErrorForegroundUnconfirmed,
+			textCode:    proto.TurnErrorAuthFailed,
+			text:        "sign in again",
+			want:        false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -621,6 +629,7 @@ func TestIsLauncherFallbackTurnFailureSafetyProperties(t *testing.T) {
 			blockedCode := rapid.SampledFrom([]string{
 				proto.TurnErrorImagesTooLarge, proto.TurnErrorMediaBudgetExceeded,
 				proto.TurnErrorContextTooLong, proto.TurnErrorContextStalled,
+				proto.TurnErrorForegroundUnconfirmed,
 				proto.TurnErrorToolSearchUnsupported, proto.TurnErrorCompactionSealed,
 				proto.TurnErrorRuntimeStepDesync, proto.TurnErrorUpstreamInvalidArgument,
 				proto.TurnErrorModelFallbackUnavailable,

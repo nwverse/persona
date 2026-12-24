@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // The bash/zsh launcher probe: node runs a ~/.zshrc launcher in a subshell with `claude`, `codex`, `traex`, `command`
@@ -26,8 +28,18 @@ const LauncherProbeShellEnv = `printf '\n%s' '` + LauncherProbeMarker + ` base '
 // LauncherProbeScript runs launcher name (command: the name and its quoted arguments) with the agents stubbed, unless
 // the shell finds a file for it (PATH): a script runs in a process of its own, which the stubs do not reach, so it would
 // start the real agent; it is reported ("file") to be read instead. So is the file a launcher's function forwards to
-// under its own name (`command <name>`), with the arguments and environment it passed ("file", "arg" and "env" lines);
-// `command` runs any other name, which a launcher may need first (a token). The stubs are defined with `function name {`:
+// under its own name (`command <name>`, also behind -p or --), with the arguments and environment it passed ("file",
+// "arg" and "env" lines); `command` runs any other name, which a launcher may need first (a token), and answers its own
+// lookups (-v, -V).
+//
+// A call of the own name whose output the launcher took (`x=$(command <name> …)`, a pipe) neither runs the file nor
+// reports it, and fails: the report carries the shell's environment, keys included, and would end up in the launcher's
+// variables. __jp_out tells by the device and inode of stdout. It opens descriptor 3 only while it looks: a descriptor
+// left open (`exec 3>&1`) is inherited by a process the launcher starts in the background, which then holds the probe's
+// pipe until the probe gives up. stat is looked up on PATH, since not every system has it in /usr/bin, with the usual
+// directories added for a launcher that narrowed PATH.
+//
+// The stubs are defined with `function name {`:
 // in the `name() {` form an alias of the same name (`alias claude="claude --…"`, common in ~/.zshrc) is expanded first
 // and the whole script fails to parse. Output: "<marker> base" and the shell's environment before (NUL-separated
 // KEY=VALUE on one line), "<marker> agent <name>", "<marker> arg <arg>" lines, then "<marker> env" and the environment
@@ -45,10 +57,14 @@ __jp_report() {
   printf '%%s' "%[1]s env "; __jp_env; printf '\n'
   exit 0
 }
+function __jp_out { __jp_id=; { __jp_id=$(__jp_stat -c '%%d:%%i' - <&3 2>/dev/null || __jp_stat -f '%%d:%%i' <&3 2>/dev/null); } 3>&1; }
+function __jp_stat { /usr/bin/env PATH="$PATH:/usr/bin:/bin" stat "$@"; }
 function __jp_own {
   local f
   if [ -n "${ZSH_VERSION-}" ]; then f=$(whence -p "$1"); else f=$(type -P "$1"); fi
-  if [ -z "$f" ]; then builtin command "$@"; return; fi
+  if [ -z "$f" ]; then builtin command "${__jp_all[@]}"; return; fi
+  __jp_out
+  if [ -z "$__jp_id" ] || [ "$__jp_id" != "$__jp_stdout" ]; then return 1; fi
   shift
   local __jp_kind=file; __jp_report "$f" "$@"
 }
@@ -58,7 +74,24 @@ function traex { __jp_report traex "$@"; }
 function dsh { __jp_report dsh "$@"; }
 function agy { __jp_report agy "$@"; }
 function omp { __jp_report omp "$@"; }
-function command { case "$1" in claude|codex|traex|dsh|agy|omp) local w=$1; shift; __jp_report $w "$@" ;; env) shift; env "$@" ;; %[3]s) __jp_own "$@" ;; *) builtin command "$@" ;; esac; }
+function command {
+  local __jp_all
+  __jp_all=("$@")
+  while :; do
+    case "$1" in
+      --) shift; break ;;
+      -*[!p]*) break ;;
+      -p*) shift ;;
+      *) break ;;
+    esac
+  done
+  case "$1" in
+    claude|codex|traex|dsh|agy|omp) local w=$1; shift; __jp_report $w "$@" ;;
+    env) shift; env "$@" ;;
+    %[3]s) __jp_own "$@" ;;
+    *) builtin command "${__jp_all[@]}" ;;
+  esac
+}
 function env {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -80,6 +113,7 @@ fi
 if [ -n "$__jp_file" ]; then printf '%%s\n' "%[1]s file $__jp_file"; exit 0; fi
 # Only a completed lookup can answer unseen; startup and launcher failures must keep their exit status.
 if ! builtin command -v %[3]s >/dev/null 2>&1; then exit 0; fi
+__jp_out; __jp_stdout=$__jp_id
 ( %[2]s ) </dev/null
 `, LauncherProbeMarker, command, name, LauncherProbeShellEnv)
 }
@@ -147,9 +181,61 @@ func ParseLauncherProbe(out string) (agent, file string, args []string, env, she
 }
 
 // LauncherProbeOver is the environment of a file a launcher's function forwarded to: the file's own variables (script)
-// over the function's (env), and what the function took away less what the file sets again.
-func LauncherProbeOver(env, script map[string]string, unset []string) (map[string]string, []string) {
-	over := maps.Clone(env)
+// over what is left of the function's (passed) once what the files take out or set over is gone. gone: the shell's
+// variables (shell) the agent does not get, the function's (unset) and the ones the files take out, sorted; a value the
+// text does not say is no removal. unsure: the text alone does not settle it.
+func LauncherProbeOver(passed, script, shell map[string]string, unset []string, readHead func(string) (string, error), files ...string) (over map[string]string, gone []string, unsure bool) {
+	given := maps.Clone(shell)
+	maps.Copy(given, passed)
+	left := maps.Clone(given)
+	for _, file := range files {
+		if head, err := readHead(file); err == nil {
+			dropVariables(head, left)
+		}
+	}
+	over, gone = maps.Clone(passed), slices.Clone(unset)
+	for k, v := range given {
+		now, kept := left[k]
+		if kept && now == v {
+			continue
+		}
+		delete(over, k) // taken out, or set over: only what the script spells out comes back
+		if _, inherited := shell[k]; inherited && !kept {
+			gone = append(gone, k)
+		}
+		if _, spelled := script[k]; !kept || !spelled {
+			unsure = true
+		}
+	}
 	maps.Copy(over, script)
-	return over, slices.DeleteFunc(slices.Clone(unset), func(k string) bool { _, set := over[k]; return set })
+	slices.Sort(gone)
+	gone = slices.DeleteFunc(slices.Compact(gone), func(k string) bool { _, set := over[k]; return set })
+	_, home := over["HOME"]
+	return over, gone, unsure || home
+}
+
+// dropVariables takes out of env what a script takes out of the environment it was given: what it unsets, wherever it
+// does (a branch may or may not run, so the value is not known), and what `env -u`, `env -i` or `exec -c` take from the
+// command that gets the script's arguments.
+func dropVariables(head string, env map[string]string) {
+	for _, line := range LogicalLines(head) {
+		segments, ok := shellcmd.Split(line)
+		if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		for _, segment := range segments {
+			words := segment.Words
+			for len(words) > 0 && slices.Contains([]string{"then", "else", "elif", "do", "{"}, words[0]) {
+				words = words[1:]
+			}
+			switch {
+			case len(words) > 0 && words[0] == "unset":
+				for _, name := range words[1:] {
+					delete(env, name)
+				}
+			case slices.ContainsFunc(words, func(w string) bool { return w == "$@" || w == "${@}" || w == "$*" || w == "${*}" }):
+				shellcmd.CommandEnvironment(NormalizeWrapperEnv(words, shellcmd.AssignRe.MatchString), env)
+			}
+		}
+	}
 }
