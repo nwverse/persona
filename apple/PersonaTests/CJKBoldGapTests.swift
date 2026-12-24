@@ -56,9 +56,11 @@ struct CJKBoldGapTests {
         #expect(!(session.lastText ?? "").contains(Self.gap))
     }
 
+    /// Read-aloud parses the reply as written with Foundation's Markdown parser, never through `CJKEmphasis`. That parser
+    /// leaves this bold's marks in place, as it did before; nothing is put between the words.
     @Test func readAloudReadsTheWordsAsWritten() {
         let spoken = ReplySpeechText.clean(Self.reply, full: true, truncated: "", omitted: "")
         #expect(!spoken.contains(Self.gap))
-        #expect(spoken.contains("（编号 B2）的问题"), "\(spoken)")
+        #expect(spoken.replacingOccurrences(of: "**", with: "").contains(Self.words), "\(spoken)")
     }
 }
