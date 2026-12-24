@@ -243,6 +243,24 @@ func TestReadinessIgnoresRuntimeVouchedTurnErrors(t *testing.T) {
 	}
 }
 
+// An Antigravity foreground left unconfirmed at its deadline is not a model failure (#39600): the model step stays
+// unverified rather than a blocking problem, first_message carries the chat-recovery copy without a model-setup
+// action, and the mode stays full so scheduled runs are not held.
+func TestReadinessForegroundUnconfirmedIsChatRecovery(t *testing.T) {
+	const unconfirmed = "Result unconfirmed. Check the conversation before retrying."
+	_, s, _ := readyMachineRD1(t, proto.Session{SessionID: "m1", State: proto.StateIdle, TurnError: unconfirmed,
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorForegroundUnconfirmed, UpdatedAt: time.Now()})
+	r := getReadinessRD1(t, s, "", "en")
+	m, first := readinessStepRD1(t, r, StepModel), readinessStepRD1(t, r, StepFirstMessage)
+	if r.Mode != ReadinessFull || m.State == StepProblem || m.Code != "model_unverified" || m.Action == nil || m.Action.ID != "test_assistant" {
+		t.Fatalf("model step = %+v, mode = %s, want unverified and full", m, r.Mode)
+	}
+	if first.State != StepProblem || first.Code != proto.TurnErrorForegroundUnconfirmed || first.Action != nil || first.Launcher != "" ||
+		first.Title == "" || strings.Contains(first.Title, "foreground_unconfirmed") || strings.Contains(first.Detail, "foreground_unconfirmed") {
+		t.Fatalf("first message step = %+v, want localized chat-recovery copy without an action", first)
+	}
+}
+
 // An answer in the main conversation: all ready, and the first message stays done after a later failure.
 func TestReadinessAnswered(t *testing.T) {
 	f, s, _ := readyMachineRD1(t, proto.Session{SessionID: "m1", State: proto.StateIdle, LastText: "你好，我是 Persona。",
