@@ -39,7 +39,18 @@ func (n *Node) codexRewindRow(id string, s *proto.Session) {
 	s.Capabilities.EditInPlace = can
 }
 
-type codexRewindTurn = codexresume.Row
+type codexRewindTurn struct {
+	ID     string            `json:"id"`
+	Status string            `json:"status"`
+	Items  codexresume.Items `json:"items"`
+}
+
+func codexTurns(rows []codexRewindTurn) (turns []codexresume.Turn) {
+	for _, r := range rows {
+		turns = append(turns, codexresume.NewTurn(r.ID, r.Status, r.Items.UserTexts()))
+	}
+	return turns
+}
 
 func codexMethodMissing(err error) bool {
 	var native *codexError
@@ -113,7 +124,7 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 		}
 		resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter = pText, occ, &after
 	}
-	target, prompt, err := codexresume.PlanTarget(codexresume.Turns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
+	target, prompt, err := codexresume.PlanTarget(codexTurns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
 	if err != nil {
 		return nil, err
 	}

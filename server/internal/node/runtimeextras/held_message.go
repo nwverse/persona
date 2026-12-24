@@ -5,25 +5,18 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// HeldMessage is a message a rewind took back from Claude Code before it had started: it goes in again after the rewind, ahead of
-// anything newer. The conversation's stored state keeps it until then, so neither a restart nor a lost connection drops it.
-type HeldMessage struct {
-	Text        string                    `json:"text,omitempty"`
-	Images      []proto.Image             `json:"images,omitempty"`
-	Supervision bool                      `json:"supervision,omitempty"`
-	ClientMsgID string                    `json:"client_msg_id,omitempty"`
-	OnceID      assistantwire.RelayOnceID `json:"once_id,omitempty"`
+// Hold is the message in carries, held until a rewind is done.
+func (in TurnInput) Hold(text string, images []proto.Image, supervision bool) assistantwire.RewindHeld {
+	return assistantwire.RewindHeld{Text: text, Images: images, Supervision: supervision, ClientMsgID: wireids.ClientMsgID(in.clientMsgID), OnceID: in.onceID}
 }
 
-// Hold is the message in carries, held.
-func Hold(text string, images []proto.Image, supervision bool, in TurnInput) HeldMessage {
-	return HeldMessage{Text: text, Images: images, Supervision: supervision, ClientMsgID: in.clientMsgID, OnceID: in.onceID}
+// HeldTurnInput is m as its first send named it.
+func HeldTurnInput(m assistantwire.RewindHeld) TurnInput {
+	return InputNamed(string(m.ClientMsgID), m.OnceID)
 }
-
-// Input is the message as its first send named it.
-func (m HeldMessage) Input() TurnInput { return InputNamed(m.ClientMsgID, m.OnceID) }
 
 type sendingHeldKey struct{}
 

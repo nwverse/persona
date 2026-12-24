@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -258,11 +257,11 @@ type sessionState struct {
 	PendingRewindReset   bool   `json:"pending_rewind_reset,omitempty"`
 	// PendingRewindCut is what a rewind waiting for its next message left out; RewindCuts the ones already followed by one
 	// whose transcript does not show it by itself (transcript/rewind_point.go).
-	PendingRewindCut    *assistantwire.RewindCut    `json:"pending_rewind_cut,omitempty"`
-	RewindCuts          []assistantwire.RewindCut   `json:"rewind_cuts,omitempty"`
-	RewindHeld          []runtimeextras.HeldMessage `json:"rewind_held,omitempty"` // go in again before anything newer (sendHeld)
-	ContentTaint        *proto.ContentTaint         `json:"content_taint,omitzero"`
-	contentTaintCleared bool                        `json:"-"`
+	PendingRewindCut    *assistantwire.RewindCut   `json:"pending_rewind_cut,omitempty"`
+	RewindCuts          []assistantwire.RewindCut  `json:"rewind_cuts,omitempty"`
+	RewindHeld          []assistantwire.RewindHeld `json:"rewind_held,omitempty"` // go in again before anything newer (sendHeld)
+	ContentTaint        *proto.ContentTaint        `json:"content_taint,omitzero"`
+	contentTaintCleared bool                       `json:"-"`
 }
 
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }

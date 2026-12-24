@@ -231,9 +231,10 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 			plan, err = claudeRewindPlan(f, o, waiting)
 		}
 		// One that started after all goes in again too when it is cut: it was waiting when the owner confirmed.
-		n.holdForRewind(id, slices.DeleteFunc(waiting, func(w assistantInput) bool {
+		n.keepHeld(id, slices.DeleteFunc(waiting, func(w assistantInput) bool {
 			return !w.back && (shown.Removes(w.id) || err != nil && plan.Removes(w.id))
 		}))
+		go n.sendHeld(context.Background(), id)
 		if err != nil {
 			return nil, err
 		}
@@ -660,15 +661,10 @@ func (n *Node) keepHeld(id string, held []assistantInput) {
 	n.state.update(id, func(st *sessionState) bool {
 		st.RewindHeld = slices.Clone(st.RewindHeld)
 		for _, w := range held {
-			st.RewindHeld = append(st.RewindHeld, runtimeextras.Hold(w.text, w.images, w.supervision, w.turn))
+			st.RewindHeld = append(st.RewindHeld, w.turn.Hold(w.text, w.images, w.supervision))
 		}
 		return len(held) > 0
 	})
-}
-
-func (n *Node) holdForRewind(id string, held []assistantInput) {
-	n.keepHeld(id, held)
-	go n.sendHeld(context.Background(), id)
 }
 
 // sendHeld gives conversation id the messages a rewind took back, in their order. The first one starts the conversation again
@@ -678,7 +674,7 @@ func (n *Node) sendHeld(ctx context.Context, id string) {
 	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
 		return
 	}
-	defer n.rewindHeld.Take(id)()
+	defer n.execution().Held().Take(id)()
 	for {
 		st, _ := n.state.get(id)
 		if len(st.RewindHeld) == 0 {
@@ -691,7 +687,7 @@ func (n *Node) sendHeld(ctx context.Context, id string) {
 			if held.Supervision {
 				sctx = context.WithValue(sctx, supervisionDeliveryKey{}, true)
 			}
-			_, err = n.assistantSend(runtimeextras.WithInput(sctx, held.Input(), withClientMsgID), id, "", launcher, held.Text, held.Images, "", "", execution)
+			_, err = n.assistantSend(runtimeextras.WithInput(sctx, runtimeextras.HeldTurnInput(held), withClientMsgID), id, "", launcher, held.Text, held.Images, "", "", execution)
 		}
 		cancel()
 		if err != nil {

@@ -64,39 +64,30 @@ func (o Options) Occurrence() int { return o.occurrence }
 // PromptsAfter returns the optional prompts-after constraint.
 func (o Options) PromptsAfter() *int { return o.promptsAfter }
 
-// Row is one turn of an app-server's history, as thread/turns/list and thread/read answer it.
-type Row struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Items  []struct {
-		Type    string `json:"type"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"items"`
+// Items are the items of one turn of an app-server's history, as thread/turns/list and thread/read answer them.
+type Items []struct {
+	Type    string `json:"type"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
 }
 
-// Turns is rows as the planning reads them.
-func Turns(rows []Row) []Turn {
-	core := make([]Turn, 0, len(rows))
-	for _, turn := range rows {
-		var texts []string
-		for _, item := range turn.Items {
-			if item.Type != "userMessage" {
-				continue
-			}
-			var parts []string
-			for _, part := range item.Content {
-				if part.Type == "text" {
-					parts = append(parts, part.Text)
-				}
-			}
-			texts = append(texts, strings.Join(parts, "\n"))
+// UserTexts is what each user message among them says.
+func (items Items) UserTexts() (texts []string) {
+	for _, item := range items {
+		if item.Type != "userMessage" {
+			continue
 		}
-		core = append(core, NewTurn(turn.ID, turn.Status, texts))
+		var parts []string
+		for _, part := range item.Content {
+			if part.Type == "text" {
+				parts = append(parts, part.Text)
+			}
+		}
+		texts = append(texts, strings.Join(parts, "\n"))
 	}
-	return core
+	return texts
 }
 
 // JSON page envelopes. T is the caller's row type (the node keeps its own

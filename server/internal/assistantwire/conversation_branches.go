@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // RouteConversationBranch serves read-only historical branch snapshots on demand (#18238).
@@ -75,6 +76,16 @@ type RewindCut struct {
 	From string `json:"from"`
 	Last string `json:"last"`
 	Keep bool   `json:"keep,omitempty"`
+}
+
+// RewindHeld is a message a rewind took back from Claude Code before it had started: it goes in again after the rewind, ahead of
+// anything newer. The conversation's stored state keeps it until then, so neither a restart nor a lost connection drops it.
+type RewindHeld struct {
+	Text        string              `json:"text,omitempty"`
+	Images      []proto.Image       `json:"images,omitempty"`
+	Supervision bool                `json:"supervision,omitempty"`
+	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
+	OnceID      RelayOnceID         `json:"once_id,omitempty"`
 }
 
 // RewindPreviewParams names the item a preview is asked for.
