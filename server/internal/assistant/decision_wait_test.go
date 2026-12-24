@@ -350,8 +350,8 @@ func ageDecision(s *Service, id string, by time.Duration) {
 	}
 }
 
-// Until the owner answers it, a decision is in Needs you or was pushed to them at least once, whatever its deadline and
-// recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with
+// Until the owner answers it, a decision is in Needs you or a push or a briefing brought it to them, whatever its deadline
+// and recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with
 // immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with
 // WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and
 // pushed, at most once in RemindEvery until it is answered.
@@ -393,6 +393,15 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 			if rapid.IntRange(0, 9).Draw(rt, "the briefing is switched") == 0 {
 				on = !on
 				briefingOn(s, on)
+			}
+			if a := askOf(s, todo.ID); a.ForBriefing && rapid.IntRange(0, 29).Draw(rt, "a briefing brings it") == 0 {
+				facts := &briefFacts{Accept: []modapi.BriefBoardRow{{ID: todo.ID, Asked: a.AskedAt}}}
+				if rapid.Bool().Draw(rt, "on its card") {
+					s.briefAsked(facts, []string{todo.ID})
+				} else {
+					s.briefListed(facts)
+				}
+				told = h
 			}
 			unheard = immersive()
 			s.sweepDecisionDeadlines(time.Now())
