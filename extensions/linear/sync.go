@@ -263,16 +263,29 @@ func (c *syncRun) pass(ctx context.Context) error {
 			return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
 		})
 	}
+	// A run cut short leaves off somewhere; the next one goes on from there, so items that keep
+	// failing cannot shut out those behind them.
+	start, _ := slices.BinarySearch(ids, c.st.Next)
+	turn := func(i int) string { return ids[(start+i)%len(ids)] }
+	next := func(id string) error {
+		if id == c.st.Next {
+			return nil
+		}
+		c.st.Next = id
+		return c.update(func(st *syncState) { st.Next = id })
+	}
 	for i := range ids {
-		// Another start each run, so items that keep failing cannot shut out those behind them.
-		id := ids[(i+int(c.now.Unix()/60))%len(ids)]
+		id := turn(i)
 		if hidden[id] && c.st.Choices[id] != choiceUnlink {
 			continue
 		}
 		if err := c.stepOver(c.link(ctx, c.st.Links[id])); errors.Is(err, errSyncFailing) {
+			if err := next(turn(i + 1)); err != nil {
+				return err
+			}
 			break
 		} else if err != nil {
-			return err
+			return cmp.Or(next(id), err)
 		}
 	}
 	c.failed = 0

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -431,4 +433,44 @@ func TestSyncUnlinkingAnUnansweredTodo(t *testing.T) {
 	w.choose(choiceUnlink)
 	w.quiet()
 	w.only()
+}
+
+// Items that keep failing side by side do not keep the others from their turn, whatever the
+// number of links and the time between runs.
+func TestSyncEveryLinkGetsItsTurn(t *testing.T) {
+	for _, links := range []int{5, 7, 10, 15} {
+		for _, first := range []int{0, links - 3, links - 1} {
+			t.Run(fmt.Sprintf("%d links, failing from %d", links, first), func(t *testing.T) {
+				w := newSyncWorld(t)
+				w.on(syncAuto, false, false)
+				for i := range links {
+					w.todo(fmt.Sprintf("todo_%d", i), fmt.Sprintf("Idea %d", i), nil)
+				}
+				w.mustRun()
+				ids := slices.Sorted(maps.Keys(w.state().Links))
+				bad := map[string]bool{}
+				for i := range 3 {
+					bad[ids[(first+i)%links]] = true
+				}
+				for i := range links {
+					w.set(fmt.Sprintf("todo_%d", i), "title", fmt.Sprintf("Renamed %d", i))
+				}
+				w.onWrite = func() {
+					w.drop = ""
+					if id, _ := w.linear[len(w.linear)-1].Variables["id"].(string); bad[id] {
+						w.drop = "SyncUpdate"
+					}
+				}
+				for range 3 {
+					_ = w.run()
+					w.restart() // the turn survives a restart
+				}
+				for id, it := range w.issues {
+					if !bad[id] && !strings.HasPrefix(it.Title, "Renamed") {
+						t.Errorf("%s was never reached", it.Title)
+					}
+				}
+			})
+		}
+	}
 }

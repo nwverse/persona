@@ -119,6 +119,7 @@ type syncState struct {
 	Choices map[string]string   `json:"choices,omitempty"` // the owner's answers waiting to be carried out, by issue ID
 	Picks   []string            `json:"picks,omitempty"`   // to-dos the owner picked
 	Held    map[string]string   `json:"held,omitempty"`    // to-dos not sent, by ID, with their title
+	Next    string              `json:"next,omitempty"`    // the linked issue the next run begins with
 
 	RetryAt time.Time `json:"retry_at,omitzero"`
 	Fails   int       `json:"fails,omitempty"`
