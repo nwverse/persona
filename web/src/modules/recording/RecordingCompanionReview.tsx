@@ -4,6 +4,7 @@
 import { useId, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import type { KBDetail, LiveExplanation, PrivateAsk } from "../../lib/kb";
+import { navigate, routePath } from "../../lib/router";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Card, SectionTitle } from "../../views/knowledge/KBParts";
@@ -196,6 +197,28 @@ export function RecordingCompanionReview({
                     <p className="whitespace-pre-wrap text-meta leading-relaxed text-ink-2">{ask.answer}</p>
                     {ask.model && <span className="self-end text-submeta text-ink-3">{ask.model}</span>}
                   </>
+                ) : ask.mode === "main_chat" ? (
+                  <div className="flex flex-wrap items-center gap-2 text-label text-ink-3">
+                    <span>{t("recording.companion_review_main_chat")}</span>
+                    {ask.conversation?.machine_id && ask.conversation?.session_id && (
+                      <button
+                        type="button"
+                        data-testid="companion-review-open-chat"
+                        onClick={() =>
+                          navigate(
+                            routePath({
+                              name: "persona",
+                              sid: ask.conversation!.session_id,
+                              mid: ask.conversation!.machine_id,
+                            }),
+                          )
+                        }
+                        className="font-medium text-accent-ink hover:underline"
+                      >
+                        {t("recording.meet_ask_open_chat")}
+                      </button>
+                    )}
+                  </div>
                 ) : ask.state === "failed" ? (
                   <p className="text-label text-orange">{t("recording.companion_review_failed")}</p>
                 ) : (

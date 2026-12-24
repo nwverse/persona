@@ -70,10 +70,11 @@ function openInWindow(to: Route): MenuItem {
 function TaskOverview({ todo, glance, action, hideOrigin, verification, children }: {
   todo: Todo; glance: TaskGlance; action?: ReactNode; hideOrigin?: boolean; verification?: boolean; children?: ReactNode;
 }) {
-  const top = <><TaskGlanceCard glance={glance} action={action} />{children}</>;
+  const current = <TaskGlanceCard glance={glance} action={action} />;
+  const top = <>{current}{children}</>;
   return (
     <Suspense fallback={<div className="min-w-0 space-y-3 p-4">{top}<Loading /></div>}>
-      <TaskPanelDetails todo={todo} hideOrigin={hideOrigin} verification={verification}>{top}</TaskPanelDetails>
+      <TaskPanelDetails todo={todo} glance={glance} current={current} decision={children} hideOrigin={hideOrigin} verification={verification} />
     </Suspense>
   );
 }

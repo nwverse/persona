@@ -519,29 +519,6 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setMeetingAttendanceDefault},
 		{Setting: settings.ManagerEntry("assistant.meeting_transcription_default", getSet),
 			get: s.getMeetingTranscriptionDefault, set: s.setMeetingTranscriptionDefault},
-		s.offByDefaultBoolSetting(settings.MeetingLiveExplainerKey, "assistant-settings_tool.change_meeting_live_explainer", getSet,
-			func(v *Settings) **bool { return &v.MeetingLiveExplainer }),
-		{Setting: settings.ManagerEntry(settings.MeetingLiveExplainerContextKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				return orNone(settings.MeetingLiveExplainerContext(s.settings(ctx).MeetingCompanionSettings)), nil
-			},
-			set: s.setMeetingLiveExplainerContext},
-		{Setting: settings.ManagerEntry(settings.MeetingPrivateAskEnabledKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(settings.MeetingPrivateAskEnabled(s.settings(ctx).MeetingCompanionSettings)), nil
-			},
-			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-				return s.setBoolSetting(ctx, v, func(ctx context.Context) bool {
-					return settings.MeetingPrivateAskEnabled(s.settings(ctx).MeetingCompanionSettings)
-				}, settings.MeetingPrivateAskEnabledKey+" is unchanged", func(l i18n.Lang, before, after string) string {
-					return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_enabled", i18n.Args{"before": before, "after": after})
-				}, func(v *Settings) **bool { return &v.MeetingPrivateAskEnabled }, settings.MeetingPrivateAskEnabledKey+" is %v now.")
-			}},
-		{Setting: settings.ManagerEntry(settings.MeetingPrivateAskModeKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				return settings.MeetingPrivateAskMode(s.settings(ctx).MeetingCompanionSettings), nil
-			},
-			set: s.setMeetingPrivateAskMode},
 		{Setting: settings.ManagerEntry(settings.DeliveryGateKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.deliveryGate(ctx), nil },
 			set: s.setDeliveryGate},
@@ -753,6 +730,19 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		own = append(own, bindModuleSetting(s, key))
 	}
 	own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.RecordingDayAudioUploadKey, getSet), get: settings.RecordingDayAudioUploadGet(s.Store), set: settings.RecordingDayAudioUploadSet(s.Store, adaptSettingsChange, s.settingsChanged)}, ownSetting{Setting: settings.ManagerEntry(settings.MemoryDreamLeadersKey, getSet), get: settings.MemoryDreamLeadersGet(s.Store), set: settings.MemoryDreamLeadersSet(s.Store, adaptSettingsChange, s.settingsChanged)})
+	readCompanion := func(ctx context.Context) settings.MeetingCompanionSettings {
+		return s.settings(ctx).MeetingCompanionSettings
+	}
+	saveCompanion := func(ctx context.Context, mutate func(*settings.MeetingCompanionSettings)) error {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { mutate(&v.MeetingCompanionSettings); return nil }); err != nil {
+			return err
+		}
+		s.settingsChanged(ctx)
+		return nil
+	}
+	for _, key := range settings.MeetingCompanionSettingKeys() {
+		own = append(own, ownSetting{Setting: settings.ManagerEntry(key, getSet), get: settings.MeetingCompanionSettingGet(key, readCompanion), set: settings.MeetingCompanionSettingSet(key, readCompanion, func() bool { return s.store() != nil }, saveCompanion, adaptSettingsChange)})
+	}
 	own = append(own, s.inboxRunSettings()...)
 	if layout := s.layoutSetting(); layout.Available(ctx) {
 		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsKey, []string{"get", "set", "reset"}), get: layout.Get,
@@ -2067,62 +2057,6 @@ func (s *Service) setMeetingAttendanceDefault(ctx context.Context, v json.RawMes
 			s.settingsChanged(ctx)
 			return fmt.Sprintf("assistant.meeting_attendance_default is %s for meeting recordings started from now on.", role), nil
 		}}, nil
-}
-
-func (s *Service) setMeetingLiveExplainerContext(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	cleaned, err := settings.ParseMeetingExplainerContextSetting(raw)
-	if err != nil {
-		return nil, err
-	}
-	before := settings.MeetingLiveExplainerContext(s.settings(ctx).MeetingCompanionSettings)
-	if cleaned == before {
-		return &ownChange{summary: settings.MeetingLiveExplainerContextKey + " is unchanged"}, nil
-	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_meeting_live_explainer_context", i18n.Args{"before": orNone(before), "after": orNone(cleaned)})
-		},
-		preview: &settingChangePreview{before: orNone(before), after: orNone(cleaned)},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MeetingLiveExplainerContext = &cleaned; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return settings.MeetingLiveExplainerContextKey + " updated.", nil
-		},
-	}, nil
-}
-
-func (s *Service) setMeetingPrivateAskMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	mode, err := settings.ParseMeetingPrivateAskModeSetting(raw)
-	if err != nil {
-		return nil, err
-	}
-	before := settings.MeetingPrivateAskMode(s.settings(ctx).MeetingCompanionSettings)
-	if mode == before {
-		return &ownChange{summary: settings.MeetingPrivateAskModeKey + " is unchanged"}, nil
-	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	label := func(l i18n.Lang, m string) string {
-		return i18n.T(l, "assistant-settings_tool.meeting_private_ask_mode_"+m)
-	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_mode", i18n.Args{"before": label(l, before), "after": label(l, mode)})
-		},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MeetingPrivateAskMode = &mode; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return fmt.Sprintf("%s is %s now.", settings.MeetingPrivateAskModeKey, mode), nil
-		},
-	}, nil
 }
 
 func (s *Service) setDeliveryGate(ctx context.Context, v json.RawMessage) (*ownChange, error) {

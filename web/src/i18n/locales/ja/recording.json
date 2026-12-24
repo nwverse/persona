@@ -387,6 +387,7 @@
   "companion_review_jump": "{time} の文字起こしへ移動",
   "companion_review_pending": "回答を生成中…",
   "companion_review_failed": "回答を取得できませんでした。",
+  "companion_review_main_chat": "メインチャットに送信済み。",
   "meet_screenshot": "スクリーンショット",
   "meet_add_image": "画像を追加",
   "meet_photos": "会議の写真",
