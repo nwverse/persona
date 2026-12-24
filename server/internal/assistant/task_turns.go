@@ -555,14 +555,18 @@ func (s *Service) pruneTurns(ctx context.Context) {
 
 // turnOf is the turn the ledger has for todo.
 func (s *Service) turnOf(ctx context.Context, todo string) (taskTurn, bool) {
+	e, ok, _ := s.turnLookup(ctx, todo)
+	return e, ok
+}
+func (s *Service) turnLookup(ctx context.Context, todo string) (taskTurn, bool, bool) {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.turnsLocked(ctx) {
-		return taskTurn{}, false
+		return taskTurn{}, false, false
 	}
 	e, ok := b.doc.Turns[todo]
-	return e, ok
+	return e, ok, true
 }
 
 // takeTurn puts on the ledger that task t's stretch of work since since ended with the turn that closed at end in
@@ -1903,7 +1907,9 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 		return s.resumeTurn(ctx, current, e)
 	}
 	if current.Supervision == nil {
-		return true // unsupervised tasks retry only a turn already pending on the ledger
+		if _, reporting := s.reporterOf(ctx, current.Origin); !reporting {
+			return true // non-reporting unsupervised tasks retry only a turn already pending on the ledger
+		}
 	}
 	if settling {
 		return false // its end is being handled right now (settleTurn): looked at again

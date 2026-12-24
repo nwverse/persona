@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 	"github.com/nwverse/persona/server/internal/voicelint"
 )
@@ -682,7 +683,7 @@ func (c *Component) composeDocCore(
 	if c.actionLedger != nil && actionID != "" {
 		c.actionLedger.UpdateEligibility(actionID, "doc", origin, outboundreceipt.AudienceExternalHuman, !isShadow, outboundreceipt.EligibilityEligible)
 	}
-	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn)
+	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn, outboundcompose.WithSystemPrompt(prompts.RenderCoreComposeDoc()))
 	panicked = false
 
 	if isShadow {

@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 func TestValidateSupervisorTarget(t *testing.T) {
@@ -172,4 +174,76 @@ func TestDeleteEndDirectionAndTasksPlan(t *testing.T) {
 	if got := DeleteReply(true); got["direction_ended"] != true || got["ok"] != true || got["deleted"] != true {
 		t.Fatalf("DeleteReply(true) = %+v", got)
 	}
+
+	// PrepareDeleteDirection allows hand-back retry only for ended non-outside conversation directions.
+	errUnavail := errors.New("unavailable")
+	if ending, canHandBack, err := PrepareDeleteDirection(true, false, true, false, true, i18n.En, errUnavail); err != nil || ending || !canHandBack {
+		t.Fatalf("ended direction retry = (%v,%v,%v), want (false,true,nil)", ending, canHandBack, err)
+	}
+	if ending, canHandBack, err := PrepareDeleteDirection(true, false, true, false, false, i18n.En, errUnavail); err != nil || ending || canHandBack {
+		t.Fatalf("ordinary conversation = (%v,%v,%v), want (false,false,nil)", ending, canHandBack, err)
+	}
+	if ending, canHandBack, err := PrepareDeleteDirection(true, false, true, true, true, i18n.En, errUnavail); err != nil || ending || canHandBack {
+		t.Fatalf("ended outside direction = (%v,%v,%v), want (false,false,nil)", ending, canHandBack, err)
+	}
+	if ending, canHandBack, err := PrepareDeleteDirection(false, false, true, false, true, i18n.En, errUnavail); err != nil || ending || canHandBack {
+		t.Fatalf("endDirection=false on ended direction = (%v,%v,%v), want (false,false,nil)", ending, canHandBack, err)
+	}
+}
+
+func TestRapidDeleteEndTasksPlan(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		id := rapid.SampledFrom([]string{"lead-1", "conv-a", "main-1"}).Draw(t, "id")
+		main := rapid.SampledFrom([]string{"", "main-1", "lead-1", "other-main"}).Draw(t, "main")
+		endingDirection := rapid.Bool().Draw(t, "endingDirection")
+		mainReady := rapid.Bool().Draw(t, "mainReady")
+		candidates := []string{"", id, main, "other-1", "other-2"}
+		count := rapid.IntRange(0, 12).Draw(t, "count")
+		type taskRow struct {
+			origin     string
+			supervisor string
+		}
+		rows := make([]taskRow, count)
+		for i := range count {
+			rows[i] = taskRow{
+				origin:     rapid.SampledFrom(candidates).Draw(t, "origin"),
+				supervisor: rapid.SampledFrom(candidates).Draw(t, "supervisor"),
+			}
+		}
+
+		blocked, needsHandBack := DeleteEndTasksPlan(id, main, endingDirection, mainReady, func(yield func(origin, supervisor string) bool) {
+			for _, r := range rows {
+				if !yield(r.origin, r.supervisor) {
+					return
+				}
+			}
+		})
+
+		canHandBack := endingDirection && main != "" && main != id && mainReady
+		wantBlocked := false
+		hasSupervised := false
+		for _, r := range rows {
+			if r.origin == id {
+				wantBlocked = true
+			}
+			if r.supervisor == id {
+				hasSupervised = true
+				if !canHandBack {
+					wantBlocked = true
+				}
+			}
+		}
+
+		if blocked != wantBlocked {
+			t.Fatalf("blocked=%v want %v (id=%q main=%q ending=%v mainReady=%v rows=%+v)",
+				blocked, wantBlocked, id, main, endingDirection, mainReady, rows)
+		}
+		if !blocked {
+			wantHandBack := hasSupervised && canHandBack
+			if needsHandBack != wantHandBack {
+				t.Fatalf("needsHandBack=%v want %v (id=%q main=%q ending=%v mainReady=%v rows=%+v)",
+					needsHandBack, wantHandBack, id, main, endingDirection, mainReady, rows)
+			}
+		}
+	})
 }

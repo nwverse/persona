@@ -161,7 +161,25 @@ input.on('line', (line) => {
   if (!req.method && pendingPermission && req.id === pendingPermission.permId) {
     const done = pendingPermission
     pendingPermission = undefined
-    send({ id: done.promptId, result: { stopReason: 'end_turn' } })
+    if (done.wakeExport) {
+      const reply = done.wakeReply || 'Wake answer.'
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: done.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: reply } } } })
+      const transcript = `${directory}/config/brain/${done.sessionId}/.system_generated/logs/transcript_full.jsonl`
+      let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+      const now = new Date().toISOString()
+      const wakeSteps = [
+        { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+        { type: 'GENERIC', content: 'done', status: 'DONE' },
+        { type: 'PLANNER_RESPONSE', content: reply },
+      ]
+      for (const step of wakeSteps) {
+        appendFileSync(transcript, JSON.stringify({
+          ...step, step_index: index++, status: 'DONE', created_at: now,
+        }) + '\n')
+      }
+    }
+    if (done.promptId) send({ id: done.promptId, result: { stopReason: 'end_turn' } })
     return
   }
   if (req.method === 'session/cancel' && heldPrompt) {
@@ -283,9 +301,43 @@ input.on('line', (line) => {
     if (plan.tool && !plan.toolStart && !plan.toolStartOnly) update(tool)
     if (plan.lateTool) setTimeout(() => update(tool), plan.lateTool)
     if (plan.wakeOnFile) {
+      const appendWakeExport = (reply) => {
+        const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+        let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+        const now = new Date().toISOString()
+        for (const step of [
+          { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+          { type: 'GENERIC', content: 'done', status: 'DONE' },
+          { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
+        ]) {
+          appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+        }
+      }
       const waitWake = () => {
         if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
-          update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+          if (!plan.wakeAskPermission) {
+            update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+          }
+          if (plan.wakeAskPermission) {
+            update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+            const permId = `wake-perm-${++prompts}`
+            pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+            send({
+              id: permId,
+              method: 'session/request_permission',
+              params: {
+                sessionId,
+                toolCall: { toolCallId: 'wake-tool', name: 'run_command', rawInput: { CommandLine: 'echo wake' } },
+                options: [
+                  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            return
+          }
+          if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
+          if (plan.wakeExport) appendWakeExport(plan.wakeReply)
           return
         }
         setTimeout(waitWake, 20)

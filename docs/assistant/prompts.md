@@ -417,6 +417,7 @@ localize Persona Link's client UI; they do not supply the language of model prom
 | `shared/kb_blocks.md` | Localized headings for stored chat and project profiles | `inbox/agent.md` through `startInboxAgents` |
 | `shared/user_rules.md` | Localized precedence heading and the owner's original rules | `inbox/triage.md`, `inbox/group.md`, `inbox/judge.md`, `agents/delegate.md` |
 | `shared/mcp_language.md` | Owner-language guidance for newly generated MCP arguments, preserving source data and permission boundaries | All MCP definitions |
+| `outbound/core_compose_im.md`, `outbound/core_compose_doc.md` | Domain-neutral English single-source system prompts for `CoreCompose`: IM compression-first length budget with optional `voice_calibration` matching, anti-verbatim-mirroring, single core ask, and strict anti-fact-copy for exemplars (`core_compose_im.md`), plus audience-tiered Markdown document synthesis with working-note isolation (`core_compose_doc.md`), both preserving Airlock `⟦rN⟧` slot and URL boundaries (`RenderCoreComposeIM`, `RenderCoreComposeDoc`) | `assistant/outboundcomposeadapt/core_adapt.go`, `assistant/outboundcomposeadapt/doc_brief_adapt.go` |
 
 Since #1571, prompts and context for Lark `/agent` (in chats / document comments) live with `/agent` in the Lark integration plugin. This repository has no `lark/` directory (`docs/extensions/lark-agent.md`).
 

@@ -221,6 +221,17 @@ test('RemovalRules enforces hub protection, link switch guard, conversation guar
     conversationId: 'c3', kind: 'conversation', isDirectionLead: true
   }), false);
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-pin', kind: 'conversation', machineId: 'mac-1', isPinned: true, state: 'idle'
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-pin', kind: 'conversation', machineId: 'mac-1', isPinned: false, state: 'idle'
+  }), true);
+  assert.deepEqual(removalRules.mapRemovalError({ status: 400, code: 'conversation_protected' }, 'conversation'), {
+    code: 'conversation_protected',
+    messageKey: 'conversation_delete_protected',
+    isIdempotentSuccess: false
+  });
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
     conversationId: 'c4', kind: 'conversation', working: true
   }), false);
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {

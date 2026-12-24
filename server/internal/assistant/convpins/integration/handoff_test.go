@@ -38,6 +38,7 @@ type memTodoStore struct {
 	sups      map[string]db.TodoSupervisionRow
 	feeds     []db.FeedRow
 	afterEdit func(id string, e db.TodoEdit)
+	onSetting func(key string) error
 }
 
 func newMemTodoStore() *memTodoStore {
@@ -48,6 +49,14 @@ func newMemTodoStore() *memTodoStore {
 }
 
 func (m *memTodoStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	m.tmu.Lock()
+	hook := m.onSetting
+	m.tmu.Unlock()
+	if hook != nil {
+		if err := hook(key); err != nil {
+			return false, err
+		}
+	}
 	return m.CompositeStore.Setting(ctx, key, out)
 }
 func (m *memTodoStore) PutSetting(ctx context.Context, key string, v any) error {

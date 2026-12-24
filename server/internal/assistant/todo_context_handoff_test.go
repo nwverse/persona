@@ -93,7 +93,7 @@ func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 		Name: "local", Model: "small", CompactWindow: 32000, MaxContext: 12000,
 		Models: []proto.ProviderModel{{ID: "small", ContextWindow: 8000}, {ID: "large", ContextWindow: 64000}},
 	}}})
-	if small, large := e.s.handoffTargetTokenCap(ctx, "local", ""), e.s.handoffTargetTokenCap(ctx, "local", "large"); small != 8000 || large != 12000 {
+	if small, large := e.s.handoffTargetTokenCap(ctx, "", "local", ""), e.s.handoffTargetTokenCap(ctx, "", "local", "large"); small != 8000 || large != 12000 {
 		t.Fatalf("destination context limits: default %d, explicit %d", small, large)
 	}
 	for _, destination := range []struct{ model, tier string }{{"large", "fast"}, {"small", "review"}} {
