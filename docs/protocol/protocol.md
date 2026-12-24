@@ -490,6 +490,11 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
   - `ui_placements_v1` when the Hub can route placement edits and the connected public layout owner supports them.
     The full-access WebSocket hello supplies `ui_placements_owner` even when the owner is away. Each connected
     Manager's `ui_placements_v1` in the roster independently advertises support for its private route.
+  - `ui_placements_usage_v1` alongside `ui_placements_v1` while the public owner supports usage.
+    Each Manager advertises its private support in the roster. On either placements path, append `/usage`.
+    Full credentials can GET the collection policy, PATCH it, DELETE history or POST up to 64 daily buckets.
+    Writes must echo the policy owner and generation. A conflict discards a pending batch and requires a fresh
+    policy read. No usage data is included in layout reads or invalidations.
   - `ui_placements_entry_presentation_v1` only beside `ui_placements_v1`, while the same live connection of the public
     layout owner names both in its `manager.hello` capabilities; the default Manager's list and extension reports
     cannot add it (#28869). Clients then send `?view=ui_placements_entry_presentation_v1` on every GET and PATCH of
