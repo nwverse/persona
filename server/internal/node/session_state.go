@@ -105,7 +105,10 @@ type sessionState struct {
 	IsLeader                bool                          `json:"is_leader,omitempty"`
 	SupervisionInstructions string                        `json:"supervision_instructions,omitempty"`
 	SupervisionRole         assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
-	StyleInstructions       string                        `json:"style_instructions,omitempty"` // the tone card it runs with; never a guest's
+	StyleInstructions       string                        `json:"style_instructions,omitempty"`    // the tone card it runs with; never a guest's
+	SessionProfile          string                        `json:"session_profile,omitempty"`       // manager-attested session profile ("router")
+	SystemPrompt            string                        `json:"system_prompt,omitempty"`         // manager-attested router custom prompt; never a guest's
+	RouterPreassignedID     string                        `json:"router_preassigned_id,omitempty"` // preassigned router session id when runtime chose a different final id
 	StartedAt               time.Time                     `json:"started_at"`
 	ExternalResume          bool                          `json:"external_resume,omitempty"`
 	LaunchTranscript        string                        `json:"launch_transcript,omitempty"`
@@ -406,6 +409,7 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	if !v.contentTaintCleared {
 		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
 	}
+	nodekit.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 
 func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
@@ -645,6 +649,21 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 // false when the session has no record: nothing is written for it.
 func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
 	return s.change(id, nil, change)
+}
+
+// claimVisitorThread installs the sticky mark before publishing a fresh
+// Codex thread. Never rewrite a record that appeared during startup.
+func (s *stateFile) claimVisitorThread(id, cwd, launcher string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if _, exists := s.get(id); exists {
+		return false
+	}
+	initial := sessionState{Visitor: true, Cwd: cwd, Launcher: launcher}
+	return s.updateRecordPersistLocked(id, &initial, func(*sessionState) bool { return true })
 }
 
 func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
@@ -1044,9 +1063,6 @@ func (v *sessionState) mergeExisting(old sessionState) {
 	}
 	if v.RanAt == 0 {
 		v.RanAt = old.RanAt // owned by recordRunning
-	}
-	if v.StartOpID == "" && old.StartOpID != "" {
-		v.StartOpID = old.StartOpID
 	}
 	if old.RemoteAgent {
 		v.RemoteAgent = true // latch-only security posture: never cleared by later writes

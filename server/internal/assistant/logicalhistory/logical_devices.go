@@ -172,7 +172,7 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 	_, index := s.LogicalIndexCached()
 	if index != nil {
 		if c, err := s.w.PhysicalLogicalIndex(index, machine, session); err == nil && c != nil {
-			if machine != c.MachineID || session != c.SessionID {
+			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
 			return ld.logicalRow(c, false)
@@ -182,13 +182,16 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
-// its methods, so an optional capability (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) is asked of
-// physicalDevices(): asked of s.devs it would never be found (#12928). It is unexported; LogicalDevices is its
-// exported alias so the application package declares no exported record with an exported field.
+// its methods, so optional capabilities (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) are asked of
+// PhysicalDevices(): asked of s.devs they would never be found (#12928). QueryNodeTraces is explicitly forwarded so
+// bus.NodeTraceQuerier assertions through BusOptions.Devices keep working (#39717). It is unexported; LogicalDevices is
+// its exported alias so the application package declares no exported record with an exported field.
 type logicalDevices struct {
 	ports.Devices
 	s *Component
 }
+
+var _ bus.NodeTraceQuerier = (*logicalDevices)(nil)
 
 // LogicalDevices is the exported name for the logical device wrapper the root builds and type-asserts.
 type LogicalDevices = logicalDevices
@@ -196,6 +199,18 @@ type LogicalDevices = logicalDevices
 // NewLogicalDevices wraps physical devices with the component's logical projection.
 func NewLogicalDevices(devices ports.Devices, c *Component) *LogicalDevices {
 	return &logicalDevices{Devices: devices, s: c}
+}
+
+// QueryNodeTraces delegates node-level causal trace fan-out to the wrapped physical devices so
+// bus.NodeTraceQuerier assertions through logicalDevices preserve node spans and source statuses.
+func (d *logicalDevices) QueryNodeTraces(ctx context.Context, q assistantwire.TraceQuery) ([]assistantwire.TraceSpan, []assistantwire.TraceSourceStatus, bool) {
+	if d == nil {
+		return nil, nil, false
+	}
+	if tq, ok := d.Devices.(bus.NodeTraceQuerier); ok {
+		return tq.QueryNodeTraces(ctx, q)
+	}
+	return nil, nil, false
 }
 
 func (c *Component) PhysicalDevices() ports.Devices {
@@ -490,6 +505,12 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 	return row, true
 }
 
+// namesRoot says whether machine, by any id of its computer, and session name root c itself, not one of its private
+// segments.
+func (d *logicalDevices) namesRoot(c *db.LogicalConversation, machine, session string) bool {
+	return conversationhistory.RootMachine(d.Devices, c, machine, session) == c.MachineID && c.SessionID == session
+}
+
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
 	row, found, err := d.ReadSession(machine, session, false)
 	return row, found && err == nil
@@ -506,7 +527,7 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 		return proto.Session{}, false, err
 	}
 	if c != nil {
-		if machine != c.MachineID || session != c.SessionID {
+		if !d.namesRoot(c, machine, session) {
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
@@ -662,7 +683,7 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if c.Deleted {
 		return db.ErrConversationDeleted
 	}
-	if conversationhistory.RootMachine(d.Devices, c, machine, session) != c.MachineID || c.SessionID != session {
+	if !d.namesRoot(c, machine, session) {
 		return d.s.host.Refusal(ctx, "private_segment")
 	}
 	a, ok := c.Active()
