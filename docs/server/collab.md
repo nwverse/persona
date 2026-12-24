@@ -58,6 +58,10 @@ answers carry no references yet, so in practice the owner's evidence note is wha
 out of time or budget offers no round either. The time the owner takes between rounds counts toward the run's limit. The group's detail reports
 `next_round` (`available`, and the `limit` in the way), and clients only show it.
 
+On the Web, Another round and the chair's suggestion are Interface layout entries
+(`core/messages.collaboration-next-round`, `core/messages.collaboration-chair-advice`) that start hidden; the owner turns
+them on. The summary is always there.
+
 ## What a result links to
 
 A roundtable's resolution may link to todos and to one decision card (`links.go`). Only the owner links
@@ -66,8 +70,10 @@ at the end of its summary become `proposed_todo_ids` and `proposed_card_ref`, an
 links nothing.
 
 Before saving, the manager checks each new target: a todo through the assistant, a decision card in its own interaction
-records, where only a question that is not private counts. A target that cannot be looked up is not linked. Links are
+records, where only a question that is not private and is open or answered counts. A target that cannot be looked up is not linked. Links are
 references: they change neither the run nor the todo or card, and nobody is told.
+
+On the Web this is the Interface layout entry `core/messages.collaboration-result-links`, which also starts hidden.
 
 ## The review panel
 

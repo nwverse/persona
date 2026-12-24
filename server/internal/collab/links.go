@@ -3,12 +3,12 @@ package collab
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -61,7 +61,7 @@ func (e *Engine) LinkResolution(ctx context.Context, req collabwire.LinkResoluti
 
 // proposalLine is one proposal as a chair may write it: its label in Latin letters, with a list mark, emphasis or a
 // full-width colon tolerated, and one id.
-var proposalLine = regexp.MustCompile("^[-*\\s]*(?i:link (todo|card))\\**\\s*[:\\x{FF1A}]\\**\\s*[`<]?([A-Za-z0-9][A-Za-z0-9_-]*)[`>]?\\.?$")
+var proposalLine = lazyre.New("^[-*\\s]*(?i:link (todo|card))\\**\\s*[:\\x{FF1A}]\\**\\s*[`<]?([A-Za-z0-9][A-Za-z0-9_-]*)[`>]?\\.?$")
 
 // linkProposals takes the chair's proposals off the end of its summary: lines of the form "Link todo: <id>" and
 // "Link card: <id>", as its prompt asks for. Lines elsewhere in the text, and more proposals than a resolution holds,
