@@ -29,7 +29,7 @@ import pr_watch_merge
 import pr_watch_common
 import pr_watch_repair
 import pr_watch_recovery
-from pr_watch_review import MAX_P2_FINDINGS, REVIEW_GUIDE_POLICY_VERSION, review as semantic_review
+from pr_watch_review import FINDING_CATEGORIES, MANUAL_REPAIR_CATEGORIES, MAX_P2_FINDINGS, REVIEW_GUIDE_POLICY_VERSION, review as semantic_review
 import pr_watch_human
 from pr_watch_local_gate import require_local_gate, LocalGateError
 from pr_watch_verify import verify
@@ -173,6 +173,8 @@ def valid_finding(finding, severities=FINDING_SEVERITIES):
     if isinstance(line, bool) or not isinstance(line, int) or line < 1:
         return False
     if finding.get("severity") not in severities:
+        return False
+    if "category" in finding and finding.get("category") not in FINDING_CATEGORIES:
         return False
     if not isinstance(finding.get("summary"), str):
         return False
@@ -412,6 +414,22 @@ def blocking_findings(findings):
         return []
     return [finding for finding in findings
             if valid_finding(finding, BLOCKING_SEVERITIES)]
+
+
+def finding_category(finding):
+    """The trusted action category; legacy findings without one stay local code."""
+    if isinstance(finding, dict):
+        category = finding.get("category")
+        if isinstance(category, str) and category in FINDING_CATEGORIES:
+            return category
+    return "code"
+
+
+def manual_repair_blocking_findings(findings):
+    """P1 findings that stop for author or maintainer resolution, never auto-repair."""
+    return [finding for finding in blocking_findings(findings)
+            if finding.get("severity") == "P1"
+            and finding_category(finding) in MANUAL_REPAIR_CATEGORIES]
 
 
 def finding_anchor(finding):
@@ -1432,8 +1450,11 @@ class Watcher:
         if not findings:
             return []
         blocking = bool(blocking_findings(findings))
+        manual_blocking = bool(manual_repair_blocking_findings(findings))
         if not self.repositories[repo]["merge"]:
             action = "Review-only mode: no automatic repair or merge will be attempted. P2 findings are notes; P0/P1 findings block."
+        elif manual_blocking:
+            action = "P0/P1 findings block this head; architecture, admission or product P1 findings require author or maintainer resolution and are not automatically repaired. P2 findings are non-blocking notes."
         elif blocking:
             action = "P0/P1 findings block this head; the watcher will use its bounded repair flow. P2 findings are non-blocking notes."
         elif self.dry_run:
@@ -2356,6 +2377,11 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                     and old.get("review_posted") and not config["merge"] \
                     and blocking_findings(old.get("findings", [])):
                 return
+            if old.get("outcome") == "findings" and old.get("semantic") == "findings" \
+                    and old.get("review_posted") \
+                    and manual_repair_blocking_findings(old.get("findings", [])) \
+                    and not self.human_reviews_allowed(repo):
+                return
         if old.get("outcome") in ("stale_closed", "stale_close_pending"):
             # Closing or an interrupted close invalidates the old approval.
             # A later reopen must produce new semantic and verification evidence.
@@ -3056,6 +3082,12 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                                          published_findings=published if not self.dry_run else current.get("published_findings", []),
                                          published_fingerprint=current.get("review_fingerprint"))
             if blocking_findings(findings):
+                manual_blocking = manual_repair_blocking_findings(findings)
+                if manual_blocking:
+                    current = self.state.put(repo, number, head, evidence_key=evidence_key,
+                                             outcome="findings")
+                    self.log("%s#%s has architecture, admission or product P1 findings; automatic repair and merge are disabled for author or maintainer resolution" % (repo, number))
+                    return False
                 if self.dry_run or not config["merge"]:
                     current = self.state.put(repo, number, head, evidence_key=evidence_key,
                                              outcome="findings")

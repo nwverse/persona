@@ -52,7 +52,9 @@ blocks merge with bounded repair and P1 blocks automatic merge. `pr_watch_review
 applicable ancestor `REVIEW.md` guides from the trusted base commit and fails closed when an applicable
 guide is unavailable or exceeds the guide budget. The shipped `pr_watch.py` blocks on P0 and P1 findings
 and publishes P2 findings as notes (at most two per PR), matching `ma-review`'s blocking policy;
-architecture, admission or product P1 findings stop for the author or maintainers and are never waived.
+automatic repair is limited to P0 findings and local code/test P1 findings, while architecture,
+admission or product P1 findings stop for the author or maintainers, are never sent to automatic
+repair, and are never waived.
 Report at most two non-blocking P2 suggestions per PR (`P2 <= 2`).
 
 ## Persona Core UI review

@@ -4294,6 +4294,76 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(pr_watch.blocking_findings([p2, p1, p0]), [p1, p0])
         self.assertEqual(pr_watch.blocking_findings([p2]), [])
         self.assertEqual(pr_watch.blocking_findings([]), [])
+        arch = dict(p1, category="architecture")
+        self.assertEqual(pr_watch.manual_repair_blocking_findings([arch]), [arch])
+        self.assertEqual(pr_watch.manual_repair_blocking_findings([dict(p0, category="architecture")]), [])
+        self.assertEqual(pr_watch.manual_repair_blocking_findings([dict(p1, category="code")]), [])
+
+    def test_manual_p1_categories_stop_without_automatic_repair_or_merge(self):
+        for category in ("architecture", "admission", "product"):
+            with self.subTest(category=category):
+                self.watcher.state.data["prs"] = {}
+                self.watcher.state.data["finding_publications"] = {}
+                findings = [{"path": "x.py", "line": 2, "severity": "P1",
+                             "category": category, "summary": "needs design decision",
+                             "suggestion": "let the author or maintainer resolve this"}]
+                with patch.object(pr_watch, "pr_snapshot", return_value=pr()),                         patch.object(pr_watch, "semantic_review", return_value=findings) as review,                         patch.object(pr_watch, "verify") as verify,                         patch.object(self.watcher, "repair_findings") as repair,                         patch.object(pr_watch, "run",
+                                     return_value=subprocess.CompletedProcess([], 0, "{}", "")) as api,                         patch.object(self.watcher, "merge", return_value=True) as merge:
+                    self.watcher.process("example/one", 7)
+                review.assert_called_once()
+                verify.assert_not_called()
+                repair.assert_not_called()
+                merge.assert_not_called()
+                self.assertIn("require author or maintainer resolution",
+                              api.call_args_list[0].kwargs["input_text"])
+                stopped = self.watcher.state.get("example/one", 7)
+                self.assertEqual(stopped["outcome"], "findings")
+                self.assertEqual(stopped["semantic"], "findings")
+                self.assertEqual(stopped["findings"], findings)
+                self.assertTrue(stopped["review_posted"])
+                self.assertEqual(pr_watch.unresolved_blocking_findings_for_head(stopped, SHA_A), findings)
+                with patch.object(pr_watch, "pr_snapshot", return_value=pr()),                         patch.object(pr_watch, "semantic_review") as review2,                         patch.object(pr_watch, "verify") as verify2,                         patch.object(self.watcher, "comment_findings") as publish2,                         patch.object(self.watcher, "repair_findings") as repair2,                         patch.object(self.watcher, "worktree") as worktree2,                         patch.object(self.watcher, "merge", return_value=True) as merge2:
+                    self.watcher.process("example/one", 7)
+                review2.assert_not_called()
+                verify2.assert_not_called()
+                publish2.assert_not_called()
+                repair2.assert_not_called()
+                worktree2.assert_not_called()
+                merge2.assert_not_called()
+
+    def test_mixed_manual_and_local_p1_stops_before_repair(self):
+        findings = [
+            {"path": "x.py", "line": 2, "severity": "P1", "category": "architecture",
+             "summary": "architecture regression", "suggestion": "redesign"},
+            {"path": "x.py", "line": 4, "severity": "P1", "category": "code",
+             "summary": "local bug", "suggestion": "fix"},
+        ]
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()),                 patch.object(pr_watch, "semantic_review", return_value=findings),                 patch.object(pr_watch, "verify") as verify,                 patch.object(self.watcher, "repair_findings") as repair,                 patch.object(pr_watch, "run",
+                             return_value=subprocess.CompletedProcess([], 0, "{}", "")) as api,                 patch.object(self.watcher, "merge", return_value=True) as merge:
+            self.watcher.process("example/one", 7)
+        verify.assert_not_called()
+        repair.assert_not_called()
+        merge.assert_not_called()
+        self.assertIn("require author or maintainer resolution",
+                      api.call_args_list[0].kwargs["input_text"])
+        stopped = self.watcher.state.get("example/one", 7)
+        self.assertEqual(stopped["findings"], findings)
+        self.assertEqual(stopped["outcome"], "findings")
+
+    def test_local_p1_categories_and_p0_still_enter_repair(self):
+        for category, severity in (("code", "P1"), ("test", "P1"), ("architecture", "P0")):
+            with self.subTest(category=category, severity=severity):
+                self.watcher.state.data["prs"] = {}
+                self.watcher.state.data["finding_publications"] = {}
+                findings = [{"path": "x.py", "line": 2, "severity": severity,
+                             "category": category, "summary": "wrong", "suggestion": "fix"}]
+                with patch.object(pr_watch, "pr_snapshot", return_value=pr()),                         patch.object(pr_watch, "semantic_review", return_value=findings),                         patch.object(pr_watch, "verify") as verify,                         patch.object(self.watcher, "repair_findings", return_value=False) as repair,                         patch.object(pr_watch, "run",
+                                     return_value=subprocess.CompletedProcess([], 0, "{}", "")),                         patch.object(self.watcher, "merge", return_value=True) as merge:
+                    self.watcher.process("example/one", 7)
+                verify.assert_not_called()
+                repair.assert_called_once()
+                self.assertEqual(repair.call_args.args[3], findings)
+                merge.assert_not_called()
 
     def test_old_p0_only_pass_revalidates_on_migration_and_process_recovery(self):
         p1 = {"path": "x.py", "line": 2, "severity": "P1", "summary": "wrong", "suggestion": "fix"}
@@ -7374,7 +7444,7 @@ class ReviewTests(unittest.TestCase):
     def test_schema_and_changed_line_validation(self):
         envelope = {"subtype": "success", "is_error": False, "permission_denials": [],
                     "structured_output": {"findings": [{"path": "a.py", "line": 2, "severity": "P1",
-                                                        "summary": "wrong", "suggestion": "fix"}]}}
+                                                        "category": "code", "summary": "wrong", "suggestion": "fix"}]}}
         self.assertEqual(len(pr_watch_review.parse_result(json.dumps(envelope), {"a.py": {2}})), 1)
         for anchors in ({"a.py": {1}}, {"other.py": {2}}):
             with self.assertRaises(pr_watch_common.WatchError):
@@ -7391,7 +7461,7 @@ class ReviewTests(unittest.TestCase):
         # final array element is the result envelope the parser understands.
         envelope = {"subtype": "success", "is_error": False, "permission_denials": [],
                     "structured_output": {"findings": [{"path": "a.py", "line": 2, "severity": "P1",
-                                                        "summary": "wrong", "suggestion": "fix"}]}}
+                                                        "category": "code", "summary": "wrong", "suggestion": "fix"}]}}
         verbose_array = json.dumps([
             {"type": "system", "message": {"role": "system"}},
             {"type": "assistant", "message": {"role": "assistant", "content": []}},
