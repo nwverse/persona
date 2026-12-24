@@ -9,10 +9,11 @@ export function plainHTTPClipboard(): { copied: string[]; restore: () => void } 
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
   Object.defineProperty(document, "execCommand", {
     configurable: true,
-    value: vi.fn(() => {
+    value: vi.fn((command: string) => {
+      if (command !== "copy") return false;
       const field = document.body.lastElementChild as HTMLTextAreaElement;
       field.focus(); // a browser's select() focuses the field; jsdom's does not
-      copied.push(field.value);
+      copied.push(field.value.slice(field.selectionStart, field.selectionEnd));
       return true;
     }),
   });
