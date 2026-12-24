@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -965,8 +966,10 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 
 // onRequest answers what is the hub's of a node's requests (devices.request): personad notify on the machine. The
 // interactions, the MCP tools and assistant.lark are the manager's (assistant/fleet.go).
-func (m *Machine) onRequest(_ context.Context, method string, params json.RawMessage) (any, error) {
+func (m *Machine) onRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case "session.model_input":
+		return clientop.RecordModelInput(ctx, m.hub.store, m.cfg.ID, params)
 	case "notify": // personad notify on this machine (node/scriptcli.go)
 		return m.scriptNotify(params)
 	case assistantwire.MethodViewCheck:

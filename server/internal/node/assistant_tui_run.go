@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 )
 
@@ -16,7 +16,25 @@ import (
 // exits. Messages and control requests that come while it starts wait for it (control requests are answered at once);
 // a start that fails hands them to claude -p (fallback).
 func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writer) int {
-	b.tr = newTUITranslator()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b.tr = tuisubmit.NewTranslator()
+	if b.spec.InputJournal != "" {
+		journal, err := tuisubmit.OpenInputJournal(b.spec.InputJournal)
+		if err != nil {
+			fmt.Fprintln(b.stderr, "assistant-tui: could not open the pending input journal:", err)
+			return 1
+		}
+		defer journal.Close()
+		b.inputJournal = journal
+		replay, outcomes, err := journal.Recover()
+		if err != nil {
+			fmt.Fprintln(b.stderr, "assistant-tui: could not reconcile pending inputs:", err)
+			return 1
+		}
+		b.replayInputs = replay
+		b.emitInputOutcomes(outcomes)
+	}
 	ready := make(chan error, 1)
 	go func() {
 		err := b.launch()
@@ -25,6 +43,12 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 		}
 		if err == nil {
 			err = b.openTranscript()
+		}
+		if err == nil && b.inputJournal != nil {
+			pid, pidErr := b.tmuxRun(ctx, "display-message", "-p", "-t", tuiPane, "#{pane_pid}")
+			if pidErr == nil {
+				_, _ = fmt.Sscan(pid, &b.inputPanePID)
+			}
 		}
 		ready <- err
 	}()
@@ -58,12 +82,15 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	defer b.shutdown()
 	b.out.emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
 	inputs := make(chan []byte, 256)
-	go b.submitLoop(ctx, inputs)
+	submitted := make(chan struct{})
+	go func() { defer close(submitted); b.submitLoop(ctx, inputs) }()
 	for _, l := range pending {
 		inputs <- l
 	}
 	exited := make(chan int, 1)
-	go func() { exited <- b.watch(ctx) }()
+	watched := make(chan struct{})
+	go func() { defer close(watched); exited <- b.watch(ctx) }()
+	defer func() { cancel(); <-submitted; <-watched }()
 	for {
 		select {
 		case l, ok := <-lines:
@@ -154,25 +181,60 @@ func tuiUserContent(l []byte) ([]map[string]any, bool) {
 // been said.
 func (b *tuiBridge) submitLoop(ctx context.Context, inputs <-chan []byte) {
 	n := 0
+	for _, in := range b.replayInputs {
+		n++
+		if err := b.submitInput(ctx, in, n, true); err != nil {
+			if ctx.Err() == nil {
+				b.undelivered(err, 1+dropWaiting(inputs))
+			}
+			break
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case l := <-inputs:
-			content, ok := tuiUserContent(l)
-			if !ok {
-				fmt.Fprintf(b.stderr, "assistant-tui: a line that is no user message was not typed: %.200s\n", l)
-				continue
-			}
 			n++
-			text, err := tuiMessageText(content, b.dir, n)
-			if err == nil {
-				err = b.typeIn(ctx, text)
-			}
+			err := b.submitInput(ctx, l, n, false)
 			if err != nil && ctx.Err() == nil {
 				b.undelivered(err, 1+dropWaiting(inputs))
 			}
 		}
+	}
+}
+
+func (b *tuiBridge) submitInput(ctx context.Context, line []byte, index int, retry bool) error {
+	content, ok := tuiUserContent(line)
+	if !ok {
+		fmt.Fprintln(b.stderr, "assistant-tui: a line that is no user message was not typed")
+		return nil
+	}
+	text, err := tuisubmit.MessageText(content, b.dir, index)
+	if err != nil {
+		return err
+	}
+	if b.inputJournal != nil {
+		path := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session)
+		b.mu.Lock()
+		if path == "" {
+			path = b.path
+		}
+		b.mu.Unlock()
+		marker, send, err := b.inputJournal.StageLine(line, path, b.inputPanePID, retry)
+		if err != nil || !send {
+			return err
+		}
+		if marker != "" {
+			text += "\n\n" + marker
+		}
+	}
+	return b.typeIn(ctx, text)
+}
+
+func (b *tuiBridge) emitInputOutcomes(outcomes []devicewire.ModelInputReport) {
+	for _, in := range outcomes {
+		b.out.emit(map[string]any{"type": "persona_input_delivery", "client_msg_id": in.ClientMsgID, "model_line": in.ModelLine, "state": in.State})
 	}
 }
 
@@ -208,7 +270,7 @@ func (b *tuiBridge) undelivered(err error, count int) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, ev := range b.tr.undeliverable(note) {
+	for _, ev := range b.tr.Undeliverable(note) {
 		b.out.emit(ev)
 	}
 }
@@ -247,34 +309,8 @@ func (b *tuiBridge) transcriptAnchor() (string, int64) {
 	if path != "" {
 		return path, off
 	}
-	if p := tuiTranscript(b.spec.ConfigDirs, b.spec.Session); p != "" {
+	if p := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session); p != "" {
 		return p, 0
 	}
 	return "", 0
-}
-
-// tuiMessageText is a message's content as what is typed: its texts, and each image saved in dir with its path, as a
-// path pasted into the terminal is. A first character Claude Code's input box reads as a mode switch (! runs a shell
-// command, # was memory) gets a space before it, so the words go to the model as they did through claude -p.
-func tuiMessageText(content []map[string]any, dir string, n int) (string, error) {
-	var parts []string
-	for i, c := range content {
-		switch c["type"] {
-		case "text":
-			if t, _ := c["text"].(string); t != "" {
-				parts = append(parts, t)
-			}
-		case "image":
-			path, err := saveTUIImage(c, dir, n, i)
-			if err != nil {
-				return "", err
-			}
-			parts = append(parts, "[Image attached: "+path+"]")
-		}
-	}
-	text := strings.Join(parts, "\n\n")
-	if strings.HasPrefix(text, "!") || strings.HasPrefix(text, "#") || strings.HasPrefix(text, "&") {
-		text = " " + text
-	}
-	return text, nil
 }

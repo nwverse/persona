@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
+	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/tmux"
 )
@@ -63,7 +64,7 @@ type tuiBridge struct {
 	ptmx   *os.File
 
 	mu            sync.Mutex
-	tr            *tuiTranslator
+	tr            *tuisubmit.Translator
 	offset        int64                      // where the transcript's new lines start
 	path          string                     // the transcript, once found
 	rowAt         time.Time                  // when the transcript last grew
@@ -77,7 +78,10 @@ type tuiBridge struct {
 	serverDone chan struct{} // closed once the tmux server exited
 	serverErr  error         // how it exited
 
-	typeText func(context.Context, string) error // types a message in place of submit (tests)
+	typeText     func(context.Context, string) error // types a message in place of submit (tests)
+	inputJournal *tuisubmit.InputJournal
+	replayInputs [][]byte
+	inputPanePID int
 }
 
 // tmuxRun runs a tmux command against the private server.

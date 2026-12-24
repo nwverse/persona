@@ -1,4 +1,5 @@
 {
+  "model_input_unconfirmed": "Message receipt unconfirmed. Check the conversation and send it again if needed.",
   "guard_need_id": "Sending to this session needs a message ID, so it isn’t sent twice after a dropped connection",
   "guard_no_record": "Couldn’t record the message ID, so nothing was sent to this session",
   "invalid_steer": "Choose true or false for steer.",

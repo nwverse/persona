@@ -42,8 +42,9 @@ type assistantInput struct {
 	supervision bool
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
-	urgent bool
-	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	urgent    bool
+	turn      runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	recoverID string                  // the app's original delivery ID for an ordinary TUI input
 }
 
 // assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
@@ -60,8 +61,15 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 			return err
 		}
 	}
-	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": in.id,
-		"message": map[string]any{"role": "user", "content": in.content}})
+	message := map[string]any{"type": "user", "uuid": in.id,
+		"message": map[string]any{"role": "user", "content": in.content}}
+	p.mu.Lock()
+	tui := p.tui
+	p.mu.Unlock()
+	if tui && in.recoverID != "" {
+		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+	}
+	line, _ := json.Marshal(message)
 	p.mu.Lock()
 	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > assistantInputKeep })
 	p.written = append(p.written, in)

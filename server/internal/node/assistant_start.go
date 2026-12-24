@@ -751,7 +751,8 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 			interactive := n.assistantCLICommand(shell, launcher, cwd, itself, tuiArgs(full), env)
 			printCmd := n.assistantCLICommand(shell, launcher, cwd, itself, full, env)
 			cmd, tuiLine = n.assistantTUICommand(tuiSpec{Session: id, Cwd: cwd, Resume: resume, AcceptBypass: tuiMode == proto.ModeBypass,
-				ConfigDirs: slices.Compact(append([]string{envValue(env, "CLAUDE_CONFIG_DIR")}, n.claudeConfigDirs()...)), SubmitConfirm: execution.TUISubmitConfirm}, interactive, printCmd)
+				ConfigDirs: slices.Compact(append([]string{envValue(env, "CLAUDE_CONFIG_DIR")}, n.claudeConfigDirs()...)), SubmitConfirm: execution.TUISubmitConfirm,
+				InputJournal: n.tuiInputPath(id)}, interactive, printCmd)
 		}
 	}
 	cmd, err = n.confineClaudeStart(writePolicy, cwd, cmd)
@@ -965,6 +966,12 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
+	p.mu.Lock()
+	tui := p.tui
+	p.mu.Unlock()
+	if tui {
+		go o.recoverTUIInputs(o.firstPromptParent, id)
+	}
 }
 
 const assistantEffortEnv = "CLAUDE_CODE_EFFORT_LEVEL"

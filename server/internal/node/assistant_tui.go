@@ -2,14 +2,21 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +60,8 @@ type tuiSpec struct {
 	Print        []string `json:"print"`
 	// SubmitConfirm is the manager's tui_submit_confirm value for the bridge;
 	// nil means the dual-evidence confirmation default (on), false rolls back.
-	SubmitConfirm *bool `json:"submit_confirm,omitempty"`
+	SubmitConfirm *bool  `json:"submit_confirm,omitempty"`
+	InputJournal  string `json:"input_journal,omitempty"`
 }
 
 // withStartModes are a start's flags with the permission mode and effort it starts in, for a process that takes no
@@ -185,4 +193,113 @@ func (p *assistantProc) executionMode() (mode, note string) {
 // tuiFallbackLine says line is the bridge's fallback notice ({"reason":…,"subtype":"persona_tui_fallback",…}).
 func tuiFallbackLine(line []byte) bool {
 	return bytes.Contains(line, []byte(`"subtype":"`+tuiFallbackSubtype+`"`))
+}
+
+type tuiOwnerInputKey struct{}
+
+func (n *Node) tuiOwnerInput(ctx context.Context, p *assistantProc, text string) string {
+	id, _ := ctx.Value(tuiOwnerInputKey{}).(string)
+	if id == "" || p.round || p.guest || p.visitor || p.origin == originInbox || strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return ""
+	}
+	st, _ := n.state.get(p.id)
+	if st.TaskID != "" || st.SupervisionInstructions != "" || st.SupervisionRole != "" {
+		return ""
+	}
+	return id
+}
+
+func (n *Node) tuiInputPath(id string) string {
+	if n.dir == "" || !validID(id) {
+		return ""
+	}
+	return filepath.Join(n.dir, "claude-inputs", id+".json")
+}
+
+func (n *Node) stopTUIInputs(id string) error { return tuisubmit.StopInputs(n.tuiInputPath(id)) }
+
+func (n *Node) recoverTUIInputsAfterConfig(ctx context.Context) {
+	if n.dir == "" {
+		return
+	}
+	if n.assistantConfigReady != nil {
+		select {
+		case <-n.assistantConfigReady:
+		case <-ctx.Done():
+			return
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Join(n.dir, "claude-inputs"))
+	for _, file := range entries {
+		if id, ok := strings.CutSuffix(file.Name(), ".json"); ok {
+			n.recoverTUIInputs(ctx, id)
+		}
+	}
+}
+
+func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	path := n.tuiInputPath(id)
+	if path == "" || ctx.Err() != nil {
+		return
+	}
+	reports, ok := tuisubmit.ReadInputReports(path)
+	if !ok {
+		return
+	}
+	for _, proof := range reports {
+		n.reportTUIInput(id, proof)
+	}
+	st, known := n.state.get(id)
+	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.TaskID != "" ||
+		st.SupervisionInstructions != "" || st.SupervisionRole != "" {
+		return
+	}
+	j, err := tuisubmit.OpenInputJournal(path)
+	if err != nil {
+		return // the resident bridge may still own it
+	}
+	if st.StopCause.UserStopped() {
+		_ = n.stopTUIInputs(id)
+	}
+	retry, outcomes, err := j.Recover()
+	_ = j.Close()
+	if err != nil {
+		return
+	}
+	for _, in := range outcomes {
+		n.reportTUIInput(id, in)
+	}
+	if len(retry) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	defer cancel()
+	if err := n.stopLoss.WaitReady(ctx); err != nil {
+		return
+	}
+	launcher, execution, allowed := n.assistantModelDecision(ctx, id)
+	if !allowed || !execution.OriginKnown || !execution.Interactive || execution.Visitor || execution.Origin == originInbox {
+		return
+	}
+	execution.OriginDecisionRequired = true
+	if _, err := n.assistantSend(ctx, id, "", launcher, "", nil, "", "", execution); err != nil {
+		n.logf("assistant %s: could not restart Claude Code for pending input: %v", short(id), err)
+	}
+}
+
+func (n *Node) reportTUIInput(session string, proof devicewire.ModelInputReport) {
+	if n.peer == nil || !proof.Valid() {
+		return
+	}
+	if proof.State == devicewire.ModelInputUnconfirmed {
+		n.rememberAssistantExitError(session, i18n.T(i18n.Default, "hub-send.model_input_unconfirmed"), "delivery_unknown", nil)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = n.peer.Call(ctx, "session.model_input", proof, nil)
+	}()
 }

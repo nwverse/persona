@@ -11,91 +11,93 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestTUITranslatorReadsATranscriptAsStreamJSON(t *testing.T) {
-	rows := []string{
-		`{"type":"permission-mode"}`, `{"type":"user","version":"2.1.325","message":{"role":"user","content":"<persona-context>x</persona-context>\n\nhi"}}`,
-		`{"type":"assistant","version":"2.1.325","message":{"id":"m1","model":"claude-haiku","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":2,"cache_read_input_tokens":100,"cache_creation_input_tokens":5}}}`, `{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Hello"}]}}`, `{"type":"assistant","isSidechain":true,"message":{"id":"s1","content":[{"type":"text","text":"sub"}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}`, `{"type":"system","subtype":"turn_duration","durationMs":10}`, `{"type":"system","subtype":"turn_duration","durationMs":10}`,
-		`{"type":"user","message":{"content":"<task-notification>done</task-notification>"}}`, `{"type":"assistant","isApiErrorMessage":true,"message":{"id":"m2","content":[{"type":"text","text":"API Error: 429"}]}}`, `{"type":"system","subtype":"turn_duration"}`,
-		`{"type":"user","message":{"content":"again"}}`, `{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":1234}}`, `{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}`,
+func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("interactive Claude Code uses a Unix terminal")
 	}
-	tr := newTUITranslator()
-	var got []string
-	for _, r := range rows {
-		for _, ev := range tr.row([]byte(r)) {
-			b, _ := json.Marshal(ev)
-			got = append(got, string(b))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeQueue := func(message string) error {
+		event, err := json.Marshal(map[string]string{"type": "queue-operation", "operation": "enqueue", "content": message})
+		if err != nil {
+			return err
 		}
-	}
-	want := []string{
-		`{"claude_code_version":"2.1.325","subtype":"init","type":"system"}`,
-		`{"event":{"message":{"model":"claude-haiku","usage":{"cache_creation_input_tokens":5,"cache_read_input_tokens":100,"input_tokens":2}},"type":"message_start"},"type":"stream_event"}`,
-		`{"event":{"delta":{"text":"Hello","type":"text_delta"},"type":"content_block_delta"},"type":"stream_event"}`, `{"event":{"type":"message_stop"},"type":"stream_event"}`,
-		`{"is_error":false,"result":"Hello","subtype":"success","type":"result"}`, `{"claude_code_version":"2.1.325","subtype":"init","type":"system"}`,
-		`{"event":{"message":{"model":"","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":0}},"type":"message_start"},"type":"stream_event"}`,
-		`{"event":{"delta":{"text":"API Error: 429","type":"text_delta"},"type":"content_block_delta"},"type":"stream_event"}`, `{"event":{"type":"message_stop"},"type":"stream_event"}`,
-		`{"is_error":true,"result":"API Error: 429","subtype":"error_during_execution","type":"result"}`, `{"claude_code_version":"2.1.325","subtype":"init","type":"system"}`,
-		`{"compact_metadata":{"post_tokens":1234},"subtype":"compact_boundary","type":"system"}`, `{"is_error":false,"result":"Request interrupted by user","subtype":"success","type":"result"}`,
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	if ev := tr.idle(); ev != nil {
-		t.Fatalf("an idle screen after the turn ended ended it again: %v", ev)
-	}
-}
-
-func TestTUIIdleWaitsForMainThreadAPIRequest(t *testing.T) {
-	tr := newTUITranslator()
-	feed := func(rows ...string) []map[string]any {
-		var out []map[string]any
-		for _, s := range rows {
-			out = append(out, tr.row([]byte(s))...)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return err
 		}
-		return out
+		_, err = f.Write(append(event, '\n'))
+		return errors.Join(err, f.Close())
 	}
-	idle := func(want int) {
-		t.Helper()
-		if ev := tr.idle(); len(ev) != want {
-			t.Fatalf("idle events %v, want %d", ev, want)
+	line := func(id, message string) []byte {
+		raw, err := json.Marshal(map[string]any{"type": "user", "uuid": id, "client_msg_id": id,
+			"sent_at": time.Now(),
+			"message": map[string]string{"content": message}})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return raw
 	}
-	feed(`{"type":"api-request","timestamp":"2026-12-15T00:00:00Z","querySource":"repl_main_thread"}`,
-		`{"type":"user","message":{"content":"hi"}}`)
-	idle(0) // the first request can be written before its user row
-	feed(`{"type":"api-request","timestamp":"2026-12-15T00:00:02Z","querySource":"repl_main_thread"}`)
-	idle(0)
-	feed(`{"type":"assistant","timestamp":"2026-12-15T00:00:01Z","message":{"id":"a","content":[{"type":"text","text":"old"}]}}`)
-	idle(0) // request B still waits behind request A's older answer
-	out := feed(`{"type":"assistant","timestamp":"2026-12-15T00:00:03Z","message":{"id":"b","content":[{"type":"text","text":"answer"}]}}`,
-		`{"type":"system","subtype":"turn_duration"}`)
-	if last := out[len(out)-1]; last["type"] != "result" || last["result"] != "answer" {
-		t.Fatalf("the real answer did not settle: %v", out)
+	run := func(b *tuiBridge, typeInput func(string) error, messages ...[]byte) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		inputs := make(chan []byte, len(messages))
+		for _, message := range messages {
+			inputs <- message
+		}
+		b.typeText = func(_ context.Context, message string) error {
+			if strings.Contains(message, "second queued") || strings.Contains(message, "next owner input") {
+				if len(inputs) == 0 {
+					cancel()
+				}
+			}
+			return typeInput(message)
+		}
+		b.submitLoop(ctx, inputs)
 	}
-	feed(`{"type":"user","message":{"content":"empty"}}`, `{"type":"api-request","querySource":"repl_main_thread"}`)
-	idle(0)
-	if out = feed(`{"type":"system","subtype":"turn_duration"}`); out[0]["result"] != "" {
-		t.Fatalf("a real empty turn did not settle: %v", out)
+	var typed []string
+	journalPath := filepath.Join(dir, "pending.json")
+	first, err := tuisubmit.OpenInputJournal(journalPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	feed(`{"type":"user","message":{"content":"/compact"}}`, `{"type":"api-request","querySource":"sdk"}`)
-	idle(1) // local commands still settle, and background requests do not block them
-	feed(`{"type":"api-request","querySource":"repl_main_thread"}`, `{"type":"user","message":{"content":"stale"}}`)
-	idle(0)
-	feed(`{"type":"user","isMeta":true,"message":{"content":"<command-name>/compact</command-name>"}}`,
-		`{"type":"user","message":{"content":"/compact"}}`)
-	idle(1) // a later local command is not wedged by the previous turn's stale request
-	feed(`{"type":"api-request","timestamp":"2026-12-15T00:00:06Z","querySource":"repl_main_thread"}`,
-		`{"type":"user","timestamp":"2026-12-15T00:00:05Z","message":{"content":"<command-name>/review</command-name>"}}`)
-	idle(0) // the command's own newer request is not stale
+	old := &tuiBridge{dir: dir, path: path, inputJournal: first, inputPanePID: 2_147_483_646}
+	run(old, writeQueue, line("first", "first queued"), line("second", "second queued"))
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := tuisubmit.OpenInputJournal(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	replay, outcomes, err := replacement.Recover()
+	if err != nil || len(outcomes) != 0 {
+		t.Fatalf("recover: outcomes %v, error %v", outcomes, err)
+	}
+	next := &tuiBridge{dir: dir, path: path, inputJournal: replacement, inputPanePID: 43, replayInputs: replay}
+	run(next, func(message string) error {
+		text, _, _ := strings.Cut(message, "\n\n<persona-context>\nPersona delivery reference:")
+		typed = append(typed, text)
+		return nil
+	}, line("next", "next owner input"))
+	if want := []string{"first queued", "second queued", "next owner input"}; !slices.Equal(typed, want) {
+		t.Fatalf("typed after replacing the process = %q, want %q", typed, want)
+	}
 }
 
 // Mode and effort are fixed at start; a fallen-back process accepts control requests again.
@@ -228,29 +230,11 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 }
 
 // A message contributes its texts and image files without treating its first character as a mode switch.
-func TestTUIMessageText(t *testing.T) {
-	dir := t.TempDir()
-	text, err := tuiMessageText([]map[string]any{
-		{"type": "text", "text": "!rm -rf is not a command here"},
-		{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGk="}},
-	}, dir, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "image-1-1.png")
-	if text != " !rm -rf is not a command here\n\n[Image attached: "+path+"]" {
-		t.Fatalf("text %q", text)
-	}
-	if b, _ := os.ReadFile(path); string(b) != "hi" {
-		t.Fatalf("image %q", b)
-	}
-}
-
-// Background work is read off the mode line, so the node keeps a process whose shell still runs.
+// The mode line keeps a process whose shell still runs.
 func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
 	const screen = "bypass permissions on · 1 shell"
 	var out bytes.Buffer
-	b := &tuiBridge{out: &tuiOut{w: &out}, tr: newTUITranslator()}
+	b := &tuiBridge{out: &tuiOut{w: &out}, tr: tuisubmit.NewTranslator()}
 	b.screenState(screen)
 	out.Reset()
 	b.control(context.Background(), []byte(`{"type":"control_request","request_id":"r","request":{"subtype":"initialize"}}`), true)
@@ -270,7 +254,7 @@ func TestTUIUserContentTakesStringAndBlocks(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: not a user message", line)
 		}
-		if text, err := tuiMessageText(content, t.TempDir(), 1); err != nil || text != "/compact" {
+		if text, err := tuisubmit.MessageText(content, t.TempDir(), 1); err != nil || text != "/compact" {
 			t.Fatalf("%s: typed %q %v", line, text, err)
 		}
 	}
@@ -284,7 +268,7 @@ func TestTUIUserContentTakesStringAndBlocks(t *testing.T) {
 // An untypeable message fails its turn and the messages behind it; one found during a turn fails that turn at its end.
 func TestUndeliveredMessagesFailTheirTurn(t *testing.T) {
 	var out, errb bytes.Buffer
-	b := &tuiBridge{out: &tuiOut{w: &out}, stderr: &errb, dir: t.TempDir(), tr: newTUITranslator()}
+	b := &tuiBridge{out: &tuiOut{w: &out}, stderr: &errb, dir: t.TempDir(), tr: tuisubmit.NewTranslator()}
 	var typedMu sync.Mutex
 	var typed []string
 	typedCount := func() int { typedMu.Lock(); defer typedMu.Unlock(); return len(typed) }
@@ -324,7 +308,7 @@ func TestUndeliveredMessagesFailTheirTurn(t *testing.T) {
 	// during a turn: no result until the turn ends, then the turn's result is the failure
 	b.mu.Lock()
 	out.Reset()
-	for _, ev := range b.tr.row([]byte(`{"type":"user","message":{"content":"first"}}`)) {
+	for _, ev := range b.tr.Row([]byte(`{"type":"user","message":{"content":"first"}}`)) {
 		b.out.emit(ev)
 	}
 	b.mu.Unlock()
@@ -332,14 +316,14 @@ func TestUndeliveredMessagesFailTheirTurn(t *testing.T) {
 	waitFor(t, "the running turn to hold the undelivered message", func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		return b.tr.undelivered != ""
+		return b.tr.HasUndelivered()
 	})
 	b.mu.Lock()
 	if strings.Contains(out.String(), `"type":"result"`) {
 		b.mu.Unlock()
 		t.Fatalf("the running turn ended at an undelivered message:\n%s", out.String())
 	}
-	for _, ev := range b.tr.row([]byte(`{"type":"system","subtype":"turn_duration"}`)) {
+	for _, ev := range b.tr.Row([]byte(`{"type":"system","subtype":"turn_duration"}`)) {
 		b.out.emit(ev)
 	}
 	b.mu.Unlock()
