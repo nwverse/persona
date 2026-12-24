@@ -203,16 +203,16 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
 // pane open: what it left in front is for the caller to clear.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
-	scriptRemote, scriptUnverified := n.codexScriptRemoteAudit(launcher, argv)
-	remote := codexOnRemote(argv) || scriptRemote || scriptUnverified
-	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && remote {
+	remote, hookActive := codexOnRemote(argv), launchhook.Configured(os.Environ())
+	doubt, script := n.codexWrapperDoubt(launcher, argv, false)
+	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && (remote || doubt != "") {
 		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
 	}
-	if launchhook.Configured(os.Environ()) && remote {
+	if hookActive && remote {
 		return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
 	}
-	if scriptRemote || scriptUnverified {
-		return nil, errors.New("codex wrapper script with --remote or unverified command invocation is not supported")
+	if err := nodekit.CodexWrapperStartRefusal(doubt, script, hookActive, codexModeIsReadOnly(mode) || execution.EnforceReadonly || execution.Visitor); err != nil {
+		return nil, err
 	}
 	if execution.Source.Role == "" {
 		execution.Source.Role = "task_agent"
@@ -276,7 +276,6 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	// Read-only Windows tools authenticate against the local Codex process.
 	// A prepared shared thread would put its tool descendants under a daemon.
 	// When an external launch-exec hook is active, skip prepared shared threads for the same reason.
-	hookActive := launchhook.Configured(os.Environ())
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	// A visitor must start with its own process configuration, never a
 	// thread prepared on the shared daemon.
@@ -327,9 +326,6 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		argv = codexExecutionArgs(argv, runs)
 		if localReports {
 			argv = insertBeforeDashDash(argv, readonlyreport.Args(n.bin))
-		}
-		if hookActive && remote {
-			return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
 		}
 		if n.codexOnSharedDaemon(argv) && !hookActive {
 			home, _ := n.codexConfigHomeForArgv(argv)
@@ -577,17 +573,16 @@ func codexOnRemote(argv []string) bool { return codexstart.OnRemote(argv) }
 // codexScriptRemote reports whether launcher (or an absolute script path in argv) is a
 // wrapper script that passes remote flags or contains an invocation that cannot be statically audited.
 func (n *Node) codexScriptRemote(launcher string, argv []string) bool {
-	hasRemote, unverified := n.codexScriptRemoteAudit(launcher, argv)
-	return hasRemote || unverified
+	doubt, _ := n.codexWrapperDoubt(launcher, argv, false)
+	return doubt != ""
 }
 
-func (n *Node) codexScriptRemoteAudit(launcher string, argv []string) (hasRemote, unverified bool) {
+func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) (reason, where string) {
 	if _, managed := n.managedLauncher(launcher); managed {
-		return false, false
+		return "", ""
 	}
-	return nodekit.CodexScriptRemoteAudit(launcher, argv, n.bin, codexCLIExecutable,
+	return nodekit.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexCLIExecutable,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
-		func(p string) bool { return codexScriptHasRemote(p, n.home) },
 		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.codexCanonicalBin())
 }
 

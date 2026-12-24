@@ -104,7 +104,7 @@
   "inspector_scope_builtin": "内置",
   "inspector_scope_runtime": "运行时",
   "inspector_view_order": "按发送顺序",
-  "inspector_order_count": "{count} 项",
+  "inspector_order_count_other": "{count} 项",
   "inspector_inj_handoff": "切段交接",
   "inspector_inj_snapshot": "实时快照",
   "inspector_inj_channel": "频道消息注入",

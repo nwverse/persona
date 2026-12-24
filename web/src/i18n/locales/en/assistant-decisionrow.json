@@ -82,5 +82,6 @@
   "context_changed": "What changed",
   "context_prior": "Earlier decision",
   "review_details": "Review details",
-  "detail_items": "{count} items"
+  "detail_items_one": "{count} item",
+  "detail_items_other": "{count} items"
 }

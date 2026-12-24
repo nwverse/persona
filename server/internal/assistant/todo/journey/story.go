@@ -64,7 +64,7 @@ func buildStory(in Input, projected assistantwire.TodoJourney) *assistantwire.To
 	out.Blockers = storyBlockers(in.Blockers)
 	out.PriorDecisions = storyDecisions(in.Decisions)
 	out.Relations = storyRelations(t, projected.Graph, out.PriorDecisions, out.Criteria)
-	if in.PendingDecision != nil && taskOpen(t) {
+	if pendingDecisionApplies(in) {
 		pending := *in.PendingDecision
 		pending.Evidence = []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceAsk, Ref: string(pending.AskID)}}
 		out.PendingDecision = &pending
@@ -87,6 +87,24 @@ func buildStory(in Input, projected assistantwire.TodoJourney) *assistantwire.To
 	out.SourceRevision = storySourceRevision(out)
 	out.AsOf = in.Now.UTC()
 	return out
+}
+
+// pendingDecisionApplies says whether the projection shows in.PendingDecision as the Story's answerable round. Open
+// tasks keep the existing rule. A "cannot" conclusion is written only after the supervisor's accepted review has closed
+// the to-do, so a closed task keeps that round while the host still reads it as waiting; a stale round from before the
+// latest reopen, a cancelled task and a plain closed task never show a pending decision.
+func pendingDecisionApplies(in Input) bool {
+	pending, t := in.PendingDecision, in.Todo
+	if pending == nil {
+		return false
+	}
+	if !t.ReopenedAt.IsZero() && pending.AskedAt.Before(t.ReopenedAt) {
+		return false
+	}
+	if taskOpen(t) {
+		return true
+	}
+	return pending.Ask.Outcome == "cannot" && in.AskWaiting && t.CancelledAt.IsZero() && t.DoneBy != "cancelled"
 }
 
 func storyBriefRef(t Todo) string {
@@ -289,7 +307,7 @@ func storyCurrent(t Todo, evidence []assistantwire.TodoStoryEvidence) assistantw
 func storyActionEvidence(in Input, projected assistantwire.TodoJourney) []assistantwire.TodoStoryEvidence {
 	out := []assistantwire.TodoStoryEvidence{storyTaskEvidence(in.Todo.ID)}
 	action := projected.NextAction
-	if action.Action == assistantwire.TodoJourneyActionAnswerDecision && in.PendingDecision != nil && taskOpen(in.Todo) {
+	if action.Action == assistantwire.TodoJourneyActionAnswerDecision && pendingDecisionApplies(in) {
 		out = appendStoryEvidence(out, assistantwire.TodoStoryEvidence{Kind: assistantwire.TodoStoryEvidenceAsk, Ref: string(in.PendingDecision.AskID)})
 	}
 	if action.Action == assistantwire.TodoJourneyActionUnblock && action.Ref != "" {
@@ -349,7 +367,7 @@ func latestStoryChange(in Input, events []assistantwire.TodoJourneyEvent) *assis
 				Evidence:     []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceBrief, Ref: ref}}})
 		}
 	}
-	if pending := in.PendingDecision; pending != nil && taskOpen(in.Todo) && !pending.AskedAt.IsZero() {
+	if pending := in.PendingDecision; pendingDecisionApplies(in) && !pending.AskedAt.IsZero() {
 		latest = preferStoryChange(latest, &assistantwire.TodoStoryChange{EventID: assistantwire.TodoJourneyEventID(pending.AskID),
 			Code: assistantwire.TodoJourneyEventDecisionAsked, At: pending.AskedAt.UTC(),
 			Params:       assistantwire.TodoJourneyEventParams{Question: pending.Ask.Question, Note: pending.Ask.Headline, Reason: pending.Ask.WhyOwner},

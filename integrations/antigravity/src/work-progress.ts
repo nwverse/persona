@@ -1,8 +1,8 @@
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { nonDaemonShell } from "./background.js";
+import { nonDaemonShell, toolName, toolString } from "./background.js";
 import { completedReply } from "./map.js";
-import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./turn-lifecycle.js";
+import { explicitInput, lastRelevantStep, liveToolStep, selectForegroundCompletion } from "./turn-lifecycle.js";
 
 interface Worker {
   proc: object | null;
@@ -151,8 +151,7 @@ function isSwarmWait(call: unknown) {
 
 type ForegroundDecision =
   | { kind: "done"; reply: NonNullable<ReturnType<typeof selectForegroundCompletion>> }
-  | { kind: "background"; shell?: boolean }
-  | { kind: "unknown" };
+  | { kind: "background" | "unknown" };
 
 export function createWorkProgress(dir: string, nativeWorking: (state?: NativeState) => boolean, timing: {
   grace: number; quiet: number; probe: number; limit: number; epoch: number;
@@ -251,7 +250,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
       const stat = lstatSync(generated(id, "tasks", latest.id.slice(id.length + 1) + ".log"));
       if (stat.isFile()) bytes = stat.size;
     } catch {}
-    return { task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) };
+    return [{ task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) }, latest.command] as const;
   }
 
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
@@ -279,13 +278,12 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
       (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
     const background = waiting && swarmProgress(worker, id, readStates());
-    const shell = shellSample(worker, id, tasks());
+    const [shell, shellCmd] = shellSample(worker, id, tasks()) ?? [];
     if (stage === "expired") {
-      // A completed reply held open only by unclosed live tool work with a live owned background shell (for example a finite
-      // test waiting on a file lock) is background work, not an unconfirmed model turn: release it like an
-      // awaited swarm, keeping the task handle, so the node shows it waiting or stalled (#39600). An unreplied
-      // or genuinely unresolved turn stays unknown.
-      const shellRelease = !!shell && rejectReason === "foreground_work_active";
+      // Release as background only when unclosed live run_command work owns the sampled shell and thinking is idle (#39600).
+      const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
+        turn.liveSteps.some(s => liveToolStep(s) && ((s.tool_calls ?? []) as { name?: unknown; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .some(c => toolName(c?.name) === "run_command" && toolString(c?.args?.CommandLine ?? c?.args?.command).trim() === shellCmd?.trim()));
       const outcome = background || shellRelease ? "background" : "unknown";
       log(JSON.stringify({
         event: "agy_foreground_deadline",
@@ -297,8 +295,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
         ...(shell ?? {}),
         swarm: background,
       }));
-      return background ? { kind: "background" } as const
-        : shellRelease ? { kind: "background", shell: true } as const : { kind: "unknown" } as const;
+      return { kind: outcome } as const;
     }
     turn.workProbed = true;
     if (shell || background) log(JSON.stringify({ event: "agy_prompt_wait", session: id, ...shell, swarm: background }));
