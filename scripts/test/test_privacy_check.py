@@ -2325,15 +2325,17 @@ class ModulePathTests(unittest.TestCase):
         self.assertEqual(self.module_paths(self.MODULES).pattern, "|".join(map(re.escape, prefixes)))
 
     def test_strips_exactly_what_one_branch_per_module_did(self):
-        every = re.compile("|".join(re.escape("/".join(m.split("/")[0:3])) for m in self.MODULES), re.I)
-        deduplicated = self.module_paths(self.MODULES)
         texts = ['import "github.com/acme/app/server/internal"', "github.com/acme/app-extensions/one/pkg",
                  "GITHUB.COM/ACME/APP-EXTENSIONS and Github.com/acme/App", "github.com/acme/application",
                  "github.com/acme/app-extension", "solosolo example.com/toy example.com/other", "github.com/acme",
                  "github.com/github.com/acme/app/acme/app\nsolo\n", ""]
-        for text in texts:
-            with self.subTest(text=text):
-                self.assertEqual(deduplicated.subn("", text), every.subn("", text))
+        # Both orders: the shorter of two overlapping prefixes first changes what gets stripped.
+        for modules in (self.MODULES, self.MODULES[::-1]):
+            every = re.compile("|".join(re.escape("/".join(m.split("/")[0:3])) for m in modules), re.I)
+            deduplicated = self.module_paths(modules)
+            for text in texts:
+                with self.subTest(first=modules[0], text=text):
+                    self.assertEqual(deduplicated.subn("", text), every.subn("", text))
 
     def test_no_modules(self):
         self.assertIsNone(self.module_paths([]))
