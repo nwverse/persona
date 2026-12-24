@@ -322,6 +322,7 @@ func stripShellComments(cmd string) string {
 
 // bashCommandFromInput extracts the executable command from a structured Bash ToolInput JSON object,
 // excluding metadata prose fields such as "description" and stripping unquoted shell comments.
+// Returns the raw command (with comments intact for AST parsing) alongside the comment-stripped fallback.
 func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false
@@ -338,7 +339,18 @@ func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(rawCmd, &cmd); err != nil || strings.TrimSpace(cmd) == "" {
 		return "", false
 	}
-	return stripShellComments(cmd), true
+	return cmd, true
+}
+
+// bashRiskTextOrFallback parses cmd with mvdan.cc/sh/v3/syntax to avoid scanning natural-language
+// payloads of ordinary local development commands (such as git commit -m messages or read-only
+// search/test arguments) while preserving all destructive/outward redlines. Any unparseable or
+// dynamic shell construct fails closed to the full comment-stripped command text.
+func bashRiskTextOrFallback(cmd string) string {
+	if astText, ok := bashRiskText(cmd); ok {
+		return astText
+	}
+	return stripShellComments(cmd)
 }
 
 // structuredNonShellTool reports whether ix invokes a structured MCP or reversible internal tool
@@ -365,7 +377,7 @@ func structuredNonShellTool(toolName string) bool {
 func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
 	if ix.ToolName == "Bash" {
 		if cmd, ok := bashCommandFromInput(ix.ToolInput); ok {
-			return cmd, false
+			return bashRiskTextOrFallback(cmd), false
 		}
 	}
 	parts := []string{stripLocalTerminalInputPrompt(ix.ToolTitle), stripLocalTerminalInputPrompt(ix.Summary),
@@ -384,7 +396,11 @@ func screenRiskTextContext(d *screen.Dialog) (text string, allowSourceFilename b
 	if d.Command != "" && shellread.Command(d.Command) {
 		return strings.Join([]string{d.Question, d.Description}, "\n"), true
 	}
-	return strings.Join([]string{d.Question, d.Command, d.Description}, "\n"), d.Command == ""
+	cmd := d.Command
+	if cmd != "" {
+		cmd = bashRiskTextOrFallback(cmd)
+	}
+	return strings.Join([]string{d.Question, cmd, d.Description}, "\n"), d.Command == ""
 }
 
 func asciiLowerByte(b byte) bool { return b >= 'a' && b <= 'z' }

@@ -79,6 +79,8 @@ export interface Manager {
   tasks_rounds_v1?: boolean;
   /** The connected assistant advertises the optional UI placements contract (#28869). */
   ui_placements_v1?: boolean;
+  /** The connected assistant advertises owner-scoped placement usage counting (#40301). */
+  ui_placements_usage_v1?: boolean;
 }
 
 export interface ManagerList {
