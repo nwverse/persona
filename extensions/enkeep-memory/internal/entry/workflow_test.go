@@ -160,3 +160,58 @@ func TestMergeWorkflowStructureFillsWithoutOverwrite(t *testing.T) {
 		t.Fatal("a second merge must be idempotent")
 	}
 }
+
+// A sensitive detail may sit in the process structure rather than in the
+// summary: the sensitivity payload must read every structured text field.
+func TestWorkflowPayloadTextsIncludeProcessStructure(t *testing.T) {
+	const sensitive = "Doctor diagnosed a synthetic condition and adjusted medication dosage"
+	base := func() *Entry {
+		return &Entry{Facet: Workflow, Text: "Review a manuscript before typesetting"}
+	}
+	if got := PayloadCategories(Workflow, base().PayloadTexts()...); len(got) != 0 {
+		t.Fatalf("clean workflow payload categories = %v, want none", got)
+	}
+	cases := map[string]func(e *Entry){
+		"task_hint":     func(e *Entry) { e.TaskHint = sensitive },
+		"steps":         func(e *Entry) { e.Steps = []string{"open the draft", sensitive} },
+		"anti_patterns": func(e *Entry) { e.AntiPatterns = []string{sensitive} },
+		"exit_criteria": func(e *Entry) { e.ExitCriteria = sensitive },
+	}
+	for name, set := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := base()
+			set(e)
+			if got := PayloadCategories(e.Facet, e.PayloadTexts()...); !slices.Contains(got, CatHealth) {
+				t.Fatalf("PayloadCategories = %v, want %q", got, CatHealth)
+			}
+		})
+	}
+	// Facets other than workflow keep their payload unchanged.
+	judgement := &Entry{Facet: Judgement, Text: "Review a manuscript before typesetting", Steps: []string{sensitive}}
+	if got := PayloadCategories(judgement.Facet, judgement.PayloadTexts()...); len(got) != 0 {
+		t.Fatalf("non-workflow payload picked up process structure: %v", got)
+	}
+}
+
+// The legacy ops-runbook classifier reads the same texts as the v0.6 class.
+func TestLegacyClassifyOpsRunbookReadsWorkflowStructure(t *testing.T) {
+	for name, e := range map[string]*Entry{
+		"step":          {Facet: Workflow, Text: "Validate the catalog change", Steps: []string{"open a shell", "run /opt/catalog/check.sh --dry-run"}},
+		"task hint":     {Facet: Workflow, Text: "Validate the catalog change", TaskHint: "restart nginx on the catalog host"},
+		"exit criteria": {Facet: Workflow, Text: "Validate the catalog change", ExitCriteria: "curl localhost:8080 answers"},
+		"anti pattern":  {Facet: Workflow, Text: "Validate the catalog change", AntiPatterns: []string{"never run docker compose down on the shared host"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !ClassifyOpsRunbook(e) {
+				t.Fatal("legacy ClassifyOpsRunbook missed a concrete binding in the process structure")
+			}
+			if got := ClassifyMemoryClassV06(e); got != ClassEnvProcedure {
+				t.Fatalf("ClassifyMemoryClassV06 = %q, want %q (the two classifiers must agree)", got, ClassEnvProcedure)
+			}
+		})
+	}
+	clean := &Entry{Facet: Workflow, Text: "Review a manuscript before typesetting", Steps: []string{"read the draft", "mark the changes"}}
+	if ClassifyOpsRunbook(clean) || ClassifyMemoryClassV06(clean) != ClassWorkflowPolicy {
+		t.Fatal("a process with no concrete binding must stay a methodology")
+	}
+}

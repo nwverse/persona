@@ -1,9 +1,11 @@
 package curate
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -110,31 +112,87 @@ func directUserWorkflowLines(w *verify.Window, own []obsEvidence) []obsEvidence 
 	return out
 }
 
+// workflowPrincipleCue is how a user states a reusable way of working in their
+// own words ("always ...", "from now on ...", "before you merge ..."). It reads
+// the user's quote only, never the model's own labels.
+var workflowPrincipleCue = regexp.MustCompile(`(?i)\b(always|never|every time|each time|whenever|from now on|going forward|in future|in the future|next time|by default|as a rule|my (usual |standard )?(process|workflow|routine|procedure)|the (right |correct )?(way|order|process) (is|to)|make sure (to|you)|before you (start|begin|finish|switch|deploy|merge|commit|ship))\b|每次|总是|永远|务必|以后(都|要|先)|流程是|步骤是`)
+
+// workflowSequenceCue are the words a user uses to lay out the order of a
+// procedure they are demonstrating.
+var workflowSequenceCue = regexp.MustCompile(`(?i)\b(first|firstly|second|third|then|next|after that|afterwards|finally|lastly|step \d+)\b|(?:^|\s)\d+[.)]\s|首先|先|然后|接着|之后|最后|第[一二三四五六七八九十]步`)
+
+// codingWorkflowMinGrounded is how many character bigrams the observation's
+// steps must share with the user's own lines in a coding-agent session. It is
+// stricter than the general minimum: a template the assistant wrote must not
+// pass on a few common words.
+const codingWorkflowMinGrounded = 8
+
+// userLaidOutSequence says whether the user's own wording orders at least two
+// stages of a procedure.
+func userLaidOutSequence(quote string) bool {
+	seen := map[string]bool{}
+	for _, m := range workflowSequenceCue.FindAllString(quote, -1) {
+		seen[strings.ToLower(strings.TrimSpace(m))] = true
+	}
+	return len(seen) >= 2
+}
+
 // codingAgentWorkflowAllowed is the narrow coding-agent exception: the user
-// directly demonstrated or corrected a reusable process, and the answer is not
-// a one-off task request or a software/agent specification. The caller has
-// already rejected is_software_spec and the dispatched/meta-dev/scheduled
-// session classes.
+// directly demonstrated or corrected a reusable process, or stated an explicit
+// workflow principle, in their own typed words, and the process in the
+// observation stands on those words. The model's own labels (durable, reach,
+// type, the number of steps) are never evidence for the exception; a one_off
+// reach or a software specification can only veto it. The caller has already
+// rejected is_software_spec and the dispatched/meta-dev/scheduled session
+// classes. Assistant and relayed lines are neither anchor nor grounding.
 func codingAgentWorkflowAllowed(w *verify.Window, own []obsEvidence, o schema.Observation) bool {
 	if o.IsSoftwareSpec || strings.EqualFold(strings.TrimSpace(o.Reach), "one_off") {
 		return false
 	}
 	direct := directUserWorkflowLines(w, own)
-	if len(direct) == 0 {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(o.Type), "correction") {
-		return true
-	}
+	anchored := false
+	quotes := make([]string, 0, len(direct))
 	for _, x := range direct {
-		if fastCue.MatchString(x.Quote) {
-			return true
+		quotes = append(quotes, x.Quote)
+		if fastCue.MatchString(x.Quote) || fastExpandedCue.MatchString(x.Quote) || fastDecisionCue.MatchString(x.Quote) ||
+			workflowPrincipleCue.MatchString(x.Quote) || userLaidOutSequence(x.Quote) {
+			anchored = true
 		}
 	}
-	if o.Durable || slices.Contains([]string{"task_kind", "project", "cross_project", "every_turn"}, strings.TrimSpace(o.Reach)) {
-		return true
+	if !anchored {
+		return false
 	}
-	return len(o.Steps) >= 2
+	process := strings.TrimSpace(o.Choice + " " + strings.Join(o.Steps, " "))
+	userWords := strings.Join(quotes, " ")
+	if grounded(process, userWords, codingWorkflowMinGrounded) != groundedYes {
+		return false
+	}
+	// Character bigrams alone are a low bar in alphabetic scripts: the user's words must also share
+	// content words with the steps, so an unrelated cue cannot carry an assistant-written template.
+	return cjkShare(process) >= 0.5 || sharedContentWords(process, userWords) >= 2
+}
+
+// sharedContentWords counts the distinct content words (four or more letters,
+// compared by their first five letters so "validate" meets "validation") that
+// both texts use.
+func sharedContentWords(a, b string) int {
+	stems := func(s string) map[string]bool {
+		out := map[string]bool{}
+		for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+			if r := []rune(w); len(r) >= 4 {
+				out[string(r[:min(len(r), 5)])] = true
+			}
+		}
+		return out
+	}
+	have := stems(b)
+	n := 0
+	for w := range stems(a) {
+		if have[w] {
+			n++
+		}
+	}
+	return n
 }
 
 // withWorkflowStimulus keeps cited assistant and other-person lines as context

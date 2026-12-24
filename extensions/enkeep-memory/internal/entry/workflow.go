@@ -177,15 +177,14 @@ func boundedPhrases(in []string, limit int) []string {
 }
 
 // classificationTexts returns the payload inspected for concrete environment
-// bindings. Workflow structure and its object are included because a host,
-// path, command or port may live in a step rather than in the summary text.
+// bindings. A workflow's process structure (task hint, steps, anti-patterns,
+// exit criteria) is already part of PayloadTexts, because a host, path,
+// command or port may live in a step rather than in the summary text; its
+// task object is added here, as it is excluded from the sensitivity payload.
 func (e *Entry) classificationTexts() []string {
 	texts := e.PayloadTexts()
 	if e == nil || e.Facet != Workflow {
 		return texts
 	}
-	texts = append(texts, e.Object, e.TaskHint, e.ExitCriteria)
-	texts = append(texts, e.Steps...)
-	texts = append(texts, e.AntiPatterns...)
-	return texts
+	return append(texts, e.Object)
 }

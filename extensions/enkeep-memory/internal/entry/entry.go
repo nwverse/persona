@@ -545,7 +545,8 @@ func IsTrueUserOwned(e *Entry) bool {
 }
 
 // PayloadTexts returns the entry's own structured text fields (never raw Evidence quotes and never assistant-authored
-// Impact hints) for Payload-First sensitivity checks and deterministic ops-runbook classification.
+// Impact hints) for Payload-First sensitivity checks and deterministic ops-runbook classification (a workflow also contributes its
+// task hint, steps, anti-patterns and exit criteria).
 // For work-methodology facets, Rejected and Object are excluded so negative examples or task object names do not
 // trigger false-positive sensitivity labels on general work rules.
 func (e *Entry) PayloadTexts() []string {
@@ -553,7 +554,16 @@ func (e *Entry) PayloadTexts() []string {
 		return nil
 	}
 	if IsWorkMethodFacet(e.Facet) {
-		return []string{e.Shown(), e.Text, e.Situation, e.Choice, e.Exception}
+		texts := []string{e.Shown(), e.Text, e.Situation, e.Choice, e.Exception}
+		if e.Facet == Workflow {
+			// The process structure is the entry's own wording too: a sensitive detail may live in a step,
+			// a warning, the task hint or the exit criteria rather than in the summary. Stance v2 builds
+			// its units from the admitted entries' own fields, not from this list.
+			texts = append(texts, e.TaskHint, e.ExitCriteria)
+			texts = append(texts, e.Steps...)
+			texts = append(texts, e.AntiPatterns...)
+		}
+		return texts
 	}
 	return []string{
 		e.Shown(), e.Text, e.Situation, e.Choice, e.Rejected,
@@ -653,7 +663,7 @@ func ClassifyOpsRunbook(e *Entry) bool {
 	if hasConcreteInfraScope && !hasGlobal {
 		return true
 	}
-	for _, txt := range e.PayloadTexts() {
+	for _, txt := range e.classificationTexts() {
 		if strings.TrimSpace(txt) == "" {
 			continue
 		}
