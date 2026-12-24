@@ -31,6 +31,18 @@ struct SDKOperationsTests {
         #expect(SDKOperations.sanitized("not.an.operation", ["page": "assistant"]).isEmpty)
     }
 
+    /// Numbers as they come back out of an envelope (NSNumber): 0 and 1 stay numbers, only a real boolean is a flag.
+    @Test func zeroAndOneStayNumbersAndOnlyBooleansAreFlags() {
+        let decoded = try? JSONSerialization.jsonObject(with: Data(#"{"over_cap": 0, "landings": 1, "main_ms_sum": 1.0, "longest_ms": 0.25}"#.utf8))
+        let out = SDKOperations.sanitized("app.data", decoded as? [String: Any] ?? [:])
+        #expect(out["over_cap"] as? Int == 0 && !(out["over_cap"] is Bool))
+        #expect(out["landings"] as? Int == 1 && !(out["landings"] is Bool))
+        #expect(out["main_ms_sum"] as? Double == 1.0 && out["longest_ms"] as? Double == 0.3)
+        let flags = SDKOperations.sanitized("push.land", ["bar": true, "in_op": NSNumber(value: false), "kinds": NSNumber(value: 1)])
+        #expect(flags["bar"] as? Bool == true && flags["in_op"] as? Bool == false)
+        #expect(flags["kinds"] as? Int == 1 && !(flags["kinds"] is Bool))
+    }
+
     @Test func countsGoInBuckets() {
         let e = SDKOperations.conversationEdges
         #expect([0, 1, 2, 5, 6, 20, 21, 100, 101, 5000].map { SDKOperations.bucket($0, e) }
@@ -69,6 +81,7 @@ struct SDKOperationsTests {
         #expect(d["landings"] as? Double == 252 && d["recorded"] as? Double == 200 && d["over_cap"] as? Double == 51)
         #expect(d["by_kind.other"] as? Double == 1 && d["by_kind.sessions"] as? Double == 251)
         #expect(d["longest_ms"] as? Double == 20)
+        #expect(abs(window.end.timeIntervalSince(t0) - (2 + 249.0 / 10 + 0.02)) < 0.001, "a window ends at its last landing's end")
         #expect(window.children.first?.land == "Ann's secret kind")
         #expect(window.children.first?.data["land"] as? String == "other", "the span's own data is closed too")
         #expect(c.start == t0.addingTimeInterval(61) && c.children.isEmpty, "the landing that closed it opens the next")

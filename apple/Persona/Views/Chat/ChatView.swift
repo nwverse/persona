@@ -1306,7 +1306,7 @@ struct ChatView: View {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
         scratch.lines = lines
-        if !lines.isEmpty { SDKOperations.chatLinesReady(lines.count) } // an opened chat's lines are there (#40918)
+        if !lines.isEmpty, scratch.presentationActive { SDKOperations.chatLinesReady(shownKey, lines.count) } // #40918
         scratch.reading.commit(lines, scope: scope, style: style, visible: scratch.visibleLines)
         scratch.planRowIDs = Dictionary(lines.compactMap { line in line.plan.map { ($0.callID, line.id) } },
                                         uniquingKeysWith: { _, newer in newer })
@@ -4869,7 +4869,7 @@ struct ChatView: View {
         .onScrollTargetVisibilityChange(idType: String.self, threshold: drawnThreshold) { ids in
             guard scratch.presentationActive else { return }
             scratch.drawnLines = ids
-            if !ids.isEmpty { SDKOperations.chatDrawn(lines: lines.count, streaming: liveShown) } // an opened chat drawn (#40918)
+            if !ids.isEmpty { SDKOperations.chatDrawn(shownKey, lines: lines.count, streaming: liveShown) } // #40918
             // The oldest dozen lines start loading the page before them: by the time you reach the top it is usually
             // there (pages with screenshots run to megabytes and take seconds). Here, not an `onAppear` on every row:
             // each row the lazy list made while scrolling then ran an action and an update of the page for nothing.

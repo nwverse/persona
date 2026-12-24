@@ -18,13 +18,18 @@ nonisolated struct SDKLandingToken: Sendable {
 }
 
 /// Where the app tells `SDKOperations` what happens (#40918). Each is a no-op unless the SDK runs (iOS); none reads more
-/// than a count, a flag or a code-chosen name.
-extension SDKOperations {
-    /// The page in front, as `SDKTelemetry.screen` hears it (a code-chosen name), closed to `values["page"]`.
+/// than a count, a flag, a code-chosen name or which conversation it is about (compared, never recorded).
+nonisolated extension SDKOperations {
+    /// The page in front, as `SDKTelemetry.screen` hears it (`DevMode.current`: a tab's name, or a chat's), closed to
+    /// `values["page"]`.
     private static let page = OSAllocatedUnfairLock<String>(initialState: "other")
 
     static func screen(_ name: String) {
-        let p = closed("page", name) ?? "other"
+        let p = switch name {
+        case "assistant", "assistant-chat": "assistant"
+        case "agents", "chat": "agents"
+        default: closed("page", name) ?? "other"
+        }
         page.withLock { $0 = p }
     }
 
@@ -35,6 +40,14 @@ extension SDKOperations {
         "sessions": ["sessions"], "assistant_feed": ["feed"], "task_plan": ["feed"], "interaction": ["interactions"],
         "counts": ["counts"], "todos": [], "inbox": [], "hello": [], "items": [], "live": [], "machines": [],
     ]
+
+    /// The menu a composer's text calls up, from its shape only: a leading `/` (`slash`), or an `@` word at its end
+    /// (`tail`: its last few characters).
+    static func menu(slash: Bool, tail: String) -> String {
+        if slash { return "slash" }
+        if let at = tail.lastIndex(of: "@"), !tail[at...].contains(where: \.isWhitespace) { return "mention" }
+        return "none"
+    }
 
     @MainActor static func started() {
         #if os(iOS) && canImport(Sentry)
@@ -73,10 +86,10 @@ extension SDKOperations {
         #endif
     }
 
-    /// A conversation is being opened (`kind`: `assistant` or `agent`).
-    @MainActor static func chatSwitchBegan(kind: String) {
+    /// The conversation `key` is being opened (`kind`: `assistant` or `agent`).
+    @MainActor static func chatSwitchBegan(_ key: SessionKey, kind: String) {
         #if os(iOS) && canImport(Sentry)
-        Live.shared?.switchBegan(kind: kind)
+        Live.shared?.switchBegan(key.sessionID, kind: kind)
         #endif
     }
 
@@ -87,17 +100,17 @@ extension SDKOperations {
         #endif
     }
 
-    /// The opened conversation's lines are there (`count` of them).
-    @MainActor static func chatLinesReady(_ count: Int) {
+    /// `key`'s chat on screen has its lines (`count` of them).
+    @MainActor static func chatLinesReady(_ key: SessionKey, _ count: Int) {
         #if os(iOS) && canImport(Sentry)
-        Live.shared?.linesReady(count)
+        Live.shared?.linesReady(key.sessionID, count)
         #endif
     }
 
-    /// The opened conversation's first rows are on screen.
-    @MainActor static func chatDrawn(lines: Int, streaming: Bool) {
+    /// `key`'s chat has its first rows on screen.
+    @MainActor static func chatDrawn(_ key: SessionKey, lines: Int, streaming: Bool) {
         #if os(iOS) && canImport(Sentry)
-        Live.shared?.drawn(lines: lines, streaming: streaming)
+        Live.shared?.drawn(key.sessionID, lines: lines, streaming: streaming)
         #endif
     }
 
@@ -135,29 +148,36 @@ extension SDKOperations {
             let name: String
             let tx: any Span
             let t0: Double
+            let generation: Int
             var data: [String: Any] = [:]
             var intervals: [Double] = []
             var keys: [Double] = []
             var pendingKey: Double?
-            init(name: String, tx: any Span, t0: Double) { self.name = name; self.tx = tx; self.t0 = t0 }
+            init(name: String, tx: any Span, t0: Double, generation: Int) {
+                self.name = name; self.tx = tx; self.t0 = t0; self.generation = generation
+            }
         }
 
         private var switching: Op?
-        private var switchGeneration = 0
+        private var switchingID = ""
         private var scrolling: Op?
         private var typing: Op?
         private var typingEnd: DispatchWorkItem?
         private var typingMenu = "none"
+        /// Until when keys belong to a stretch the minute's budget left out (counted once, not per key).
+        private var typingHeldUntil: Double = 0
+        private var generation = 0
         var inputHint: (String, Double)?
         var older = false
         var bars = 0
+        /// When the recording started: with the hub's hello, so the first seconds are the launch's.
         private let startedAt = CACurrentMediaTime()
 
         private var depth = 0
         private var pending: [(SDKLandingToken, Double, Double, Set<String>, Int)] = []
         private var collector = Collector()
-        private var dataTx: (any Span)?
-        private var windowGeneration = 0
+        /// The window start a close is armed for.
+        private var armedFor: Date?
         private var observer: CFRunLoopObserver?
         private var link: CADisplayLink?
         private var lastFrame: Double?
@@ -189,13 +209,20 @@ extension SDKOperations {
 
         @objc private func textChanged(_ note: Notification) {
             guard let view = note.object as? ComposerTextView else { return }
-            key(view.text ?? "")
+            // Constant work per key: the length in UTF-16 units and the last few characters, never the whole draft.
+            let storage = view.textStorage
+            let length = storage.length
+            let text = storage.string as NSString
+            let slash = length > 0 && text.character(at: 0) == 0x2F
+            let tail = length > 0 ? text.substring(from: max(0, length - 32)) : ""
+            key(length: length, slash: slash, tail: tail)
         }
 
         @objc private func wentToBackground(_ note: Notification) { background() }
 
         // MARK: Operations
 
+        /// Whether `name` may record now; when not, one more left out.
         private func allowed(_ name: String) -> Int? {
             let minute = Int(CACurrentMediaTime() / 60)
             var b = budget[name] ?? (minute, 0, 0)
@@ -206,12 +233,14 @@ extension SDKOperations {
             return skipped
         }
 
-        private func begin(_ name: String) -> Op? {
+        private func begin(_ name: String, frames counted: Bool) -> Op? {
             guard let skipped = allowed(name) else { return nil }
-            let op = Op(name: name, tx: SentrySDK.startTransaction(name: name, operation: "ui.action"), t0: CACurrentMediaTime())
+            generation += 1
+            let op = Op(name: name, tx: SentrySDK.startTransaction(name: name, operation: "ui.action"), t0: CACurrentMediaTime(),
+                        generation: generation)
             op.data["page"] = SDKOperations.currentPage
             if skipped > 0 { op.data["skipped"] = skipped }
-            frames(on: true)
+            if counted { frames(on: true) }
             return op
         }
 
@@ -222,12 +251,24 @@ extension SDKOperations {
             if op.name == "composer.input" { for (k, v) in SDKOperations.keyStats(op.keys) { data[k] = v } }
             for (k, v) in SDKOperations.sanitized(op.name, data) { op.tx.setData(value: v, key: k) }
             op.tx.finish(status: cancelled ? .cancelled : .ok)
-            frames(on: switching != nil || scrolling != nil || typing != nil)
+            frames(on: switching != nil || scrolling != nil)
         }
 
-        func switchBegan(kind: String) {
+        /// Ends `op` as cancelled after `seconds` unless it ended or was replaced first.
+        private func cap(_ op: Op, _ seconds: Double, _ current: @escaping @MainActor (Live) -> Op?, _ clear: @escaping @MainActor (Live) -> Void) {
+            let g = op.generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let open = current(self), open.generation == g else { return }
+                    clear(self)
+                    self.finish(open, cancelled: true)
+                }
+            }
+        }
+
+        func switchBegan(_ id: String, kind: String) {
             if let open = switching { switching = nil; finish(open, cancelled: true) }
-            guard let op = begin("chat.switch") else { return }
+            guard let op = begin("chat.switch", frames: true) else { return }
             let now = CACurrentMediaTime()
             let hinted = inputHint.flatMap { now - $0.1 < 3 ? $0.0 : nil }
             inputHint = nil
@@ -235,26 +276,19 @@ extension SDKOperations {
             op.data["kind"] = kind
             op.data["conv_bucket"] = SDKOperations.bucket(AppModel.shared.allSessions.count, SDKOperations.conversationEdges)
             switching = op
-            switchGeneration += 1
-            let generation = switchGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.switchGeneration == generation, let open = self.switching else { return }
-                    self.switching = nil
-                    self.finish(open, cancelled: true)
-                }
-            }
+            switchingID = id
+            cap(op, 15, { $0.switching }, { $0.switching = nil })
         }
 
-        func linesReady(_ count: Int) {
-            guard let op = switching, op.data["t.data"] == nil, count > 0 else { return }
+        func linesReady(_ id: String, _ count: Int) {
+            guard let op = switching, id == switchingID, op.data["t.data"] == nil, count > 0 else { return }
             let ms = (CACurrentMediaTime() - op.t0) * 1000
             op.data["t.data"] = ms
             op.data["cached"] = ms <= 100 // there before a read could have come back: what the app held
         }
 
-        func drawn(lines: Int, streaming: Bool) {
-            guard let op = switching else { return }
+        func drawn(_ id: String, lines: Int, streaming: Bool) {
+            guard let op = switching, id == switchingID else { return }
             op.data["t.paint"] = (CACurrentMediaTime() - op.t0) * 1000
             op.data["lines_bucket"] = SDKOperations.bucket(lines, SDKOperations.lineEdges)
             op.data["streaming"] = streaming
@@ -263,10 +297,11 @@ extension SDKOperations {
         }
 
         func scroll(dragging: Bool, idle: Bool, lines: Int, streaming: Bool) {
-            if dragging, scrolling == nil, let op = begin("chat.scroll") {
+            if dragging, scrolling == nil, let op = begin("chat.scroll", frames: true) {
                 older = false
                 op.data["streaming"] = streaming
                 scrolling = op
+                cap(op, 10, { $0.scrolling }, { $0.scrolling = nil }) // a view gone mid-glide never says idle
             }
             if idle, let op = scrolling {
                 op.data["lines_bucket"] = SDKOperations.bucket(lines, SDKOperations.lineEdges)
@@ -276,23 +311,25 @@ extension SDKOperations {
             }
         }
 
-        private func key(_ text: String) {
+        private func key(length: Int, slash: Bool, tail: String) {
+            let now = CACurrentMediaTime()
             if typing == nil {
-                guard let op = begin("composer.input") else { return }
+                if now < typingHeldUntil { typingHeldUntil = now + 1; return } // the same left-out stretch
+                guard let op = begin("composer.input", frames: false) else { typingHeldUntil = now + 1; return }
                 typing = op
                 typingMenu = "none"
             }
             guard let op = typing else { return }
-            op.pendingKey = CACurrentMediaTime()
-            let menu = Self.menu(text)
+            op.pendingKey = now
+            let menu = SDKOperations.menu(slash: slash, tail: tail)
             if menu == "slash" || (menu == "mention" && typingMenu == "none") { typingMenu = menu }
             op.data["menu"] = typingMenu
-            op.data["len_bucket"] = SDKOperations.bucket(text.count, SDKOperations.lengthEdges)
+            op.data["len_bucket"] = SDKOperations.bucket(length, SDKOperations.lengthEdges)
             typingEnd?.cancel()
             let end = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.endTyping() } }
             typingEnd = end
             DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: end)
-            if CACurrentMediaTime() - op.t0 > 60 { endTyping() }
+            if now - op.t0 > 60 { endTyping() }
         }
 
         private func endTyping() {
@@ -303,13 +340,6 @@ extension SDKOperations {
             finish(op)
         }
 
-        /// The menu the text calls up, from its shape only: a leading `/`, or an `@` word last.
-        static func menu(_ text: String) -> String {
-            if text.hasPrefix("/") { return "slash" }
-            if let at = text.lastIndex(of: "@"), !text[at...].contains(where: \.isWhitespace) { return "mention" }
-            return "none"
-        }
-
         private func background() {
             if let op = switching { switching = nil; finish(op, cancelled: true) }
             if let op = scrolling { scrolling = nil; finish(op, cancelled: true) }
@@ -317,7 +347,7 @@ extension SDKOperations {
             closeWindow()
         }
 
-        // MARK: Frames (only while an operation runs)
+        // MARK: Frames (only while a switch or a scroll runs; typing has its keys' latencies and the SDK's counts)
 
         private func frames(on: Bool) {
             if on, link == nil {
@@ -335,7 +365,7 @@ extension SDKOperations {
             let t = link.timestamp
             if let last = lastFrame {
                 let ms = (t - last) * 1000
-                for op in [switching, scrolling, typing].compactMap({ $0 }) where op.intervals.count < 2000 { op.intervals.append(ms) }
+                for op in [switching, scrolling].compactMap({ $0 }) where op.intervals.count < 2000 { op.intervals.append(ms) }
             }
             lastFrame = t
         }
@@ -354,7 +384,8 @@ extension SDKOperations {
             pending.append((token, (end - token.t0) * 1000, end, changed, rows))
         }
 
-        /// The main thread is about to wait: after the commit of what the landings and keys changed.
+        /// The main thread is about to wait: after the commit of what the landings and keys changed. The commit (and the
+        /// SwiftUI update before it) is the last landing's of the pass: the earlier ones' work is their own.
         private func idle() {
             let now = CACurrentMediaTime()
             if let op = typing, let k = op.pendingKey { op.keys.append((now - k) * 1000); op.pendingKey = nil }
@@ -362,39 +393,44 @@ extension SDKOperations {
             let landed = pending
             pending = []
             let inOperation = switching != nil || scrolling != nil || typing != nil
-            for (token, mainMS, end, changed, rows) in landed {
+            for (i, (token, mainMS, end, changed, rows)) in landed.enumerated() {
+                let render = i == landed.count - 1 ? (now - end) * 1000 : 0
                 let l = Landing(source: token.source, land: token.land, changed: changed, rows: rows, start: token.start,
-                                mainMS: mainMS, renderMS: (now - end) * 1000, page: SDKOperations.currentPage, bar: bars > 0,
+                                mainMS: mainMS, renderMS: render, page: SDKOperations.currentPage, bar: bars > 0,
                                 inOperation: inOperation)
                 if let window = collector.take(l) { send(window) }
-                openWindowIfNeeded()
             }
+            armWindow()
         }
 
-        private func openWindowIfNeeded() {
-            guard dataTx == nil, let start = collector.start else { return }
-            let tx = SentrySDK.startTransaction(name: "app.data", operation: "app.data")
-            tx.startTimestamp = start
-            dataTx = tx
-            windowGeneration += 1
-            let generation = windowGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + SDKOperations.collectFor) { [weak self] in
+        /// Closes the open window a minute after its first landing (a later landing may close it first and open the next).
+        private func armWindow() {
+            guard let start = collector.start, armedFor != start else { return }
+            armedFor = start
+            let wait = max(0, SDKOperations.collectFor - Date.now.timeIntervalSince(start))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.windowGeneration == generation else { return }
-                    self.closeWindow()
+                    guard let self, self.armedFor == start else { return }
+                    self.armedFor = nil
+                    if self.collector.start == start { self.closeWindow() }
+                    self.armWindow()
                 }
             }
         }
 
         private func closeWindow() {
             if let window = collector.close(at: .now) { send(window) }
-            if let tx = dataTx { dataTx = nil; tx.finish() }
         }
 
-        /// The window's span and its landings as child spans (made now, with their own times).
+        /// The window as one `app.data` transaction made after the fact (so it does not keep the profiler running), with
+        /// its landings as child spans: built off the main thread.
         private func send(_ window: Collected) {
-            guard let tx = dataTx else { return }
-            dataTx = nil
+            DispatchQueue.global(qos: .utility).async { Self.transmit(window) }
+        }
+
+        nonisolated private static func transmit(_ window: Collected) {
+            let tx = SentrySDK.startTransaction(name: "app.data", operation: "app.data")
+            tx.startTimestamp = window.start
             for child in window.children {
                 let s = tx.startChild(operation: "push.land", description: SDKOperations.closed("land", child.land) ?? "other")
                 s.startTimestamp = child.start

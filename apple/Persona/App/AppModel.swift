@@ -634,7 +634,7 @@ final class AppModel {
     var computerActivities: [MachineRef: ComputerActivity] = [:]
     var openChat: SessionKey? {
         didSet {
-            if openChat != nil, openChat != oldValue { SDKOperations.chatSwitchBegan(kind: "agent") }
+            if let k = openChat, k != oldValue { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             // A side session lives in its parent's chat (#7944): a notification, a Needs You card or a link that names one
             // opens the parent with it shown (ChatView takes `sideLanding`).
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
@@ -956,8 +956,8 @@ final class AppModel {
             let old = currentStore
             currentStore = newValue
             if let old, newValue != old { releaseUnheldDetail(old) }
-            if newValue != old, newValue != nil {
-                SDKOperations.chatSwitchBegan(kind: "assistant")
+            if newValue != old, let k = newValue {
+                SDKOperations.chatSwitchBegan(k, kind: "assistant")
                 #if DEBUG
                 if dictationRequest != nil { ShellTrace.shared.note("dictation request cleared by a conversation") }
                 #endif

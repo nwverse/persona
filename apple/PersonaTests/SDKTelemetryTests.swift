@@ -311,10 +311,10 @@ struct SDKTelemetryTests {
 
     /// The composer's menu from the text's shape only.
     @Test func theComposerMenuIsTakenFromTheTextsShape() {
-        #expect(SDKOperations.Live.menu("/run tests") == "slash")
-        #expect(SDKOperations.Live.menu("ask @rev") == "mention")
-        #expect(SDKOperations.Live.menu("mail me@example.com later") == "none")
-        #expect(SDKOperations.Live.menu("plain words") == "none")
+        #expect(SDKOperations.menu(slash: true, tail: "tests") == "slash")
+        #expect(SDKOperations.menu(slash: false, tail: "ask @rev") == "mention")
+        #expect(SDKOperations.menu(slash: false, tail: "e@example.com later") == "none")
+        #expect(SDKOperations.menu(slash: false, tail: "plain words") == "none")
     }
 
     @Test func aFailedRequestsEventKeepsItsRouteMethodStatusAndSizeOnly() throws {

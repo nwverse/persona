@@ -20,7 +20,7 @@ nonisolated enum SDKOperations {
 
     /// Each name-like field's values; anything else is `other`.
     static let values: [String: Set<String>] = [
-        "page": ["assistant", "agents", "inbox", "todos", "settings", "messages", "other"],
+        "page": ["assistant", "agents", "inbox", "settings", "messages", "other"],
         "input": ["tap", "link", "restore", "other"],
         "kind": ["assistant", "agent", "other"],
         "menu": ["none", "slash", "mention", "other"],
@@ -63,12 +63,19 @@ nonisolated enum SDKOperations {
         guard let keys = allowed[operation] else { return [:] }
         var out: [String: Any] = [:]
         for (key, value) in data where keys.contains(key) {
-            switch value {
-            case let b as Bool: out[key] = b
-            case let i as Int: out[key] = i
-            case let d as Double where d.isFinite: out[key] = (d * 10).rounded() / 10
-            case let s as String: if let v = closed(key, s) { out[key] = v }
-            default: break
+            if let s = value as? String {
+                if let v = closed(key, s) { out[key] = v }
+            } else if let n = value as? NSNumber {
+                // A number decoded from an envelope is an NSNumber whatever it was; only a real boolean stays one (an
+                // NSNumber 0 or 1 also casts to Bool).
+                if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                    out[key] = n.boolValue
+                } else if CFNumberIsFloatType(n) {
+                    let d = n.doubleValue
+                    if d.isFinite { out[key] = (d * 10).rounded() / 10 }
+                } else {
+                    out[key] = n.intValue
+                }
             }
         }
         return out
@@ -167,6 +174,7 @@ nonisolated enum SDKOperations {
     /// Collects landings into `app.data` windows. Not thread-safe: used on the main actor.
     struct Collector {
         private(set) var start: Date?
+        private(set) var lastEnd: Date?
         private(set) var children: [Landing] = []
         private var landings = 0, overCap = 0, mainSum = 0.0, longest = 0.0
         private var byKind: [String: Int] = [:]
@@ -176,6 +184,8 @@ nonisolated enum SDKOperations {
             var ended: Collected?
             if let s = start, l.start.timeIntervalSince(s) >= SDKOperations.collectFor { ended = close(at: l.start) }
             if start == nil { start = l.start }
+            let end = l.start.addingTimeInterval((l.mainMS + l.renderMS) / 1000)
+            lastEnd = max(lastEnd ?? end, end)
             landings += 1
             byKind[SDKOperations.closed("land", l.land) ?? "other", default: 0] += 1
             mainSum += l.mainMS
@@ -187,13 +197,15 @@ nonisolated enum SDKOperations {
             return ended
         }
 
-        /// The window so far, ended at `end`, and a fresh one; nil when nothing landed.
+        /// The window so far, ended at its last landing's end (never later than `end`), and a fresh one; nil when nothing
+        /// landed.
         mutating func close(at end: Date) -> Collected? {
             guard let s = start, landings > 0 else { self = Collector(); return nil }
+            let last = min(lastEnd ?? s, max(end, s))
             var counts: [String: Double] = ["landings": Double(landings), "recorded": Double(children.count),
                                             "over_cap": Double(overCap), "main_ms_sum": mainSum, "longest_ms": longest]
             for (k, n) in byKind { counts["by_kind." + k] = Double(n) }
-            let out = Collected(start: s, end: max(end, s), counts: counts, children: children)
+            let out = Collected(start: s, end: max(last, s), counts: counts, children: children)
             self = Collector()
             return out
         }
