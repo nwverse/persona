@@ -49,26 +49,26 @@ class MainActivity : Activity() {
         fun text(size: Float = 16f) = TextView(this).apply { textSize = size; setPadding(0, side / 2, 0, side / 2) }.also(column::addView)
         fun button(label: Int, action: () -> Unit) =
             Button(this).apply { setText(label); setOnClickListener { action() } }.also(column::addView)
-        text(24f).apply { setText(R.string.app_name); typeface = Typeface.DEFAULT_BOLD }
-        text().setText(R.string.intro)
+        text(24f).apply { setText(R.string.linkprobe_app_name); typeface = Typeface.DEFAULT_BOLD }
+        text().setText(R.string.linkprobe_intro)
         status = text(18f)
         input = EditText(this).apply {
-            setHint(R.string.pair_hint)
+            setHint(R.string.linkprobe_pair_hint)
             // The link holds a one-time code: keep it out of suggestions and learned words.
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }.also(column::addView)
-        pair = button(R.string.pair, ::pair)
-        session = button(R.string.start) { if (probe.wanted) LinkService.stop(this) else start() }
+        pair = button(R.string.linkprobe_pair, ::pair)
+        session = button(R.string.linkprobe_start) { if (probe.wanted) LinkService.stop(this) else start() }
         battery = text()
-        val _ = button(R.string.battery_settings) {
+        val _ = button(R.string.linkprobe_battery_settings) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         }
         result = text()
-        share = button(R.string.share) {
+        share = button(R.string.linkprobe_share) {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report()), null))
         }
-        forget = button(R.string.forget) { probe.store.clear(); draw() }
+        forget = button(R.string.linkprobe_forget) { probe.store.clear(); draw() }
         setContentView(ScrollView(this).apply {
             addView(column)
             setOnApplyWindowInsetsListener { view, insets ->
@@ -99,7 +99,7 @@ class MainActivity : Activity() {
     }
 
     private fun pair() {
-        val link = PairLink.parse(input.text.toString()) ?: return say(getString(R.string.pair_invalid))
+        val link = PairLink.parse(input.text.toString()) ?: return say(getString(R.string.linkprobe_pair_invalid))
         if (askFor(LOCAL_NETWORK, 37)) return
         pairing = true
         draw()
@@ -108,7 +108,7 @@ class MainActivity : Activity() {
             pairing = false
             if (failure == null) input.text.clear()
             draw()
-            say(failure?.let { getString(R.string.pair_failed, it.message ?: it.javaClass.simpleName) })
+            say(failure?.let { getString(R.string.linkprobe_pair_failed, it.message ?: it.javaClass.simpleName) })
         }
     }
 
@@ -121,7 +121,7 @@ class MainActivity : Activity() {
     /** Asks for [permission] when it is missing; the user taps again once they have answered. */
     private fun askFor(permission: String, since: Int): Boolean {
         if (Build.VERSION.SDK_INT < since || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return false
-        say(getString(if (since == 33) R.string.need_notifications else R.string.need_network))
+        say(getString(if (since == 33) R.string.linkprobe_need_notifications else R.string.linkprobe_need_network))
         requestPermissions(arrayOf(permission), 1)
         return true
     }
@@ -136,16 +136,16 @@ class MainActivity : Activity() {
         status.text = listOfNotNull(
             when {
                 paired -> LinkService.describe(this, probe.state.value)
-                entries.lastOrNull()?.mark == Mark.REVOKED -> getString(R.string.state_revoked)
-                else -> getString(R.string.not_paired)
+                entries.lastOrNull()?.mark == Mark.REVOKED -> getString(R.string.linkprobe_state_revoked)
+                else -> getString(R.string.linkprobe_not_paired)
             }, message).joinToString("\n")
         input.visibility = if (paired) View.GONE else View.VISIBLE
         pair.visibility = input.visibility
         pair.isEnabled = !pairing
         session.visibility = if (paired) View.VISIBLE else View.GONE
-        session.setText(if (running) R.string.stop else R.string.start)
+        session.setText(if (running) R.string.linkprobe_stop else R.string.linkprobe_start)
         forget.visibility = if (paired && !running) View.VISIBLE else View.GONE
-        battery.setText(if (probe.unrestricted) R.string.battery_unrestricted else R.string.battery_restricted)
+        battery.setText(if (probe.unrestricted) R.string.linkprobe_battery_unrestricted else R.string.linkprobe_battery_restricted)
         val summary = Summary.of(entries, System.currentTimeMillis())
         result.text = summary?.let(::describe).orEmpty()
         share.visibility = if (summary != null) View.VISIBLE else View.GONE
@@ -154,11 +154,11 @@ class MainActivity : Activity() {
     private fun describe(s: Summary): String {
         fun time(millis: Long) = DateUtils.formatElapsedTime(millis / 1000)
         return listOf(
-            getString(R.string.result_total, time(s.total)),
-            getString(R.string.result_connected, time(s.connected), if (s.total > 0) 100 * s.connected / s.total else 0),
-            s.backgroundToDrop?.let { getString(R.string.result_first_drop, time(it)) } ?: getString(R.string.result_no_drop),
-            getString(R.string.result_drops, s.drops, time(s.longestGap)),
-            getString(R.string.result_frozen, time(s.frozen), s.kills),
+            getString(R.string.linkprobe_result_total, time(s.total)),
+            getString(R.string.linkprobe_result_connected, time(s.connected), if (s.total > 0) 100 * s.connected / s.total else 0),
+            s.backgroundToDrop?.let { getString(R.string.linkprobe_result_first_drop, time(it)) } ?: getString(R.string.linkprobe_result_no_drop),
+            getString(R.string.linkprobe_result_drops, s.drops, time(s.longestGap)),
+            getString(R.string.linkprobe_result_frozen, time(s.frozen), s.kills),
         ).joinToString("\n")
     }
 

@@ -59,8 +59,8 @@ class ScreenTest {
 
     @Test fun anUnpairedPhoneOffersOnlyPairing() {
         val text = visibleText("unpaired")
-        assertTrue(text, text.contains(context.getString(R.string.not_paired)) && text.contains(context.getString(R.string.pair)))
-        assertFalse(text, text.contains(context.getString(R.string.start)))
+        assertTrue(text, text.contains(context.getString(R.string.linkprobe_not_paired)) && text.contains(context.getString(R.string.linkprobe_pair)))
+        assertFalse(text, text.contains(context.getString(R.string.linkprobe_start)))
     }
 
     @Test @Config(qualifiers = "zh-rCN-w411dp-h891dp-night-xhdpi") fun aFinishedTestShowsItsResult() {
@@ -69,8 +69,8 @@ class ScreenTest {
         listOf(Entry(0, Mark.START), Entry(1_000, Mark.CONNECTED), Entry(10_000, Mark.BACKGROUND), Entry(16_000, Mark.LOST),
             Entry(60_000, Mark.CONNECTED), Entry(3_600_000, Mark.STOP)).forEach(log::add)
         val text = visibleText("result")
-        assertTrue(text, text.contains(context.getString(R.string.result_first_drop, "00:06")))
-        assertTrue(text, text.contains(context.getString(R.string.start)) && !text.contains(context.getString(R.string.not_paired)))
+        assertTrue(text, text.contains(context.getString(R.string.linkprobe_result_first_drop, "00:06")))
+        assertTrue(text, text.contains(context.getString(R.string.linkprobe_start)) && !text.contains(context.getString(R.string.linkprobe_not_paired)))
     }
 
     @Test fun aSessionIsAForegroundServiceAndEndsWithItsCredential() {

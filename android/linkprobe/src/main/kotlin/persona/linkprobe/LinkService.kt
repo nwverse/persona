@@ -130,14 +130,14 @@ class LinkService : Service() {
 
     private fun notification(): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.channel), NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, getString(R.string.linkprobe_channel), NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, LinkService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_link)
-            .setContentTitle(getString(R.string.notification_title)).setContentText(describe(this, probe.state.value))
+            .setContentTitle(getString(R.string.linkprobe_notification_title)).setContentText(describe(this, probe.state.value))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior31()
-            .addAction(Notification.Action.Builder(null, getString(R.string.stop), stop).build()).build()
+            .addAction(Notification.Action.Builder(null, getString(R.string.linkprobe_stop), stop).build()).build()
     }
 
     private fun Notification.Builder.setForegroundServiceBehavior31() = apply {
@@ -163,11 +163,11 @@ class LinkService : Service() {
         fun stop(context: Context) { context.startService(Intent(context, LinkService::class.java).setAction(STOP)) }
 
         fun describe(context: Context, state: LinkState?): String = when (state) {
-            null -> context.getString(R.string.state_off)
-            LinkState.Connecting -> context.getString(R.string.state_connecting)
-            is LinkState.Connected -> context.getString(if (state.pending) R.string.state_connected_pending else R.string.state_connected)
-            is LinkState.Waiting -> context.getString(R.string.state_waiting)
-            LinkState.Revoked -> context.getString(R.string.state_revoked)
+            null -> context.getString(R.string.linkprobe_state_off)
+            LinkState.Connecting -> context.getString(R.string.linkprobe_state_connecting)
+            is LinkState.Connected -> context.getString(if (state.pending) R.string.linkprobe_state_connected_pending else R.string.linkprobe_state_connected)
+            is LinkState.Waiting -> context.getString(R.string.linkprobe_state_waiting)
+            LinkState.Revoked -> context.getString(R.string.linkprobe_state_revoked)
         }
     }
 }
