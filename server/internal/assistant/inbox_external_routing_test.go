@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -443,75 +444,142 @@ func TestCommandFilterControlsFirstExternalCapture(t *testing.T) {
 }
 
 func TestExternalSupervisorFirstScreening(t *testing.T) {
-	for _, urgent := range []bool{false, true} {
-		f := newExternalRoutingFixture(t)
-		target := externalTarget{Kind: "direction", ID: "dir_source"}
-		policy := externalRealtime()
-		policy.DeliveryRoute = new(w.ExternalDeliverySupervisorFirst)
-		policy.NewItemPolicy = new(w.ExternalNewItemPolicy("auto_todo"))
-		if urgent {
-			policy.Mode, policy.DigestIntervalMinutes = new(w.ExternalForwardMode("digest")), new(60)
+	for _, newItemPolicy := range []string{"auto_todo", "ask_owner", ""} {
+		for _, urgent := range []bool{false, true} {
+			f := newExternalRoutingFixture(t)
+			target := externalTarget{Kind: "direction", ID: "dir_source"}
+			policy := externalRealtime()
+			policy.DeliveryRoute = new(w.ExternalDeliverySupervisorFirst)
+			if newItemPolicy != "" {
+				policy.NewItemPolicy = new(w.ExternalNewItemPolicy(newItemPolicy))
+			}
+			if urgent {
+				policy.Mode, policy.DigestIntervalMinutes = new(w.ExternalForwardMode("digest")), new(60)
+			}
+			f.bind(t, externalPushRef(), target, policy)
+			baseTodos := len(f.routingTodos(t))
+			f.hub.mu.Lock()
+			f.hub.sessions["server"] = []proto.Session{{SessionID: "dir_source", Assistant: true, Status: proto.StatusWorking}}
+			f.hub.mu.Unlock()
+			f.Service.inbox.externalTriage = func(context.Context, externalTriageInput) ([]externalVerdict, error) {
+				return []externalVerdict{{Disposition: "new"}}, nil
+			}
+			thing := externalPush("chat", "move", "Please check this")
+			thing.Kind = "dm"
+			want := "working"
+			if urgent {
+				thing.Oncall = &connectorwire.OncallSignal{Severity: connectorwire.OncallSeverityP0}
+				want = "action"
+			}
+			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
+			id := connectorInboxItemID("push", thing.Thread, thing.Last)
+			s := f.Service
+			read := func() InboxItem {
+				s.inbox.mu.Lock()
+				defer s.inbox.mu.Unlock()
+				return *s.inbox.items[id]
+			}
+			s.releaseInboxAgents(t.Context()) // Disabling the Inbox twin must not release a supervisor's review.
+			it := read()
+			if it.status() != want || it.ExternalReview == nil || it.ExternalReview.SessionID != "" || it.Tier == TierAction && it.Reason == "" {
+				t.Fatalf("policy=%q before dispatch: status=%s review=%+v reason=%q", newItemPolicy, it.status(), it.ExternalReview, it.Reason)
+			}
+			if _, _, err := s.recordHandoff(t.Context(), id, handoffReq{Session: &SessionRef{MachineID: "server", SessionID: "sidecar"}}); err == nil {
+				t.Fatal("a delivery receipt granted a competing conversation control")
+			}
+			f.sweep(t, now)
+			it = read()
+			r := it.ExternalReview
+			if it.status() != want || r == nil || r.SessionID != "dir_source" || it.Suggestion != nil || len(it.Handoffs) != 0 || len(f.routingTodos(t)) != baseTodos {
+				t.Fatalf("policy=%q urgent=%v status=%q review=%+v sug=%+v handling=%+v todos=%d", newItemPolicy, urgent, it.status(), r, it.Suggestion, it.Handling, len(f.routingTodos(t)))
+			}
+			restarted := New(Options{Hub: f.hub, Store: s.store, Logf: testLogf(t)})
+			if err := restarted.sweepExternalInbox(t.Context(), r.DeadlineAt); err != nil {
+				t.Fatal(err)
+			}
+			got := restarted.inbox.items[id]
+			if got.status() != "action" || got.Reason == "" || got.Suggestion != nil || got.ExternalReview != nil || got.ExternalReviewGen <= r.Generation || got.Handling != nil {
+				t.Fatalf("policy=%q timeout did not restore owner attention without raw SuggestTodo: %+v", newItemPolicy, got)
+			}
+			work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{InboxID: w.ExternalInboxItemID(id), Cursor: it.Last, Key: r.EventKey}}
+			if turn, err := restarted.registerExternalReview(t.Context(), work, externalDelivery{Session: r.SessionID}); err != nil || turn != "" {
+				t.Fatal("retry revived an expired review")
+			}
+			if _, err := restarted.setInboxDone(t.Context(), id, true, false); err != nil {
+				t.Fatal(err)
+			}
+			// The original manager still holds the live grant in memory.
+			if err := s.expireExternalReviews(t.Context(), r.DeadlineAt); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := f.store.LoadExternalInboxItem(t.Context(), w.ExternalInboxItemID(id))
+			var persisted InboxItem
+			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.DoneAt == nil || read().DoneAt == nil {
+				t.Fatalf("a stale timeout replaced the other manager's filing: %v", err)
+			}
 		}
-		f.bind(t, externalPushRef(), target, policy)
-		f.hub.mu.Lock()
-		f.hub.sessions["server"] = []proto.Session{{SessionID: "dir_source", Assistant: true, Status: proto.StatusWorking}}
-		f.hub.mu.Unlock()
-		f.Service.inbox.externalTriage = func(context.Context, externalTriageInput) ([]externalVerdict, error) {
-			return []externalVerdict{{Disposition: "new"}}, nil
-		}
-		thing := externalPush("chat", "move", "Please check this")
-		thing.Kind = "dm"
-		want := "working"
-		if urgent {
-			thing.Oncall = &connectorwire.OncallSignal{Severity: connectorwire.OncallSeverityP0}
-			want = "action"
-		}
-		now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
-		id := connectorInboxItemID("push", thing.Thread, thing.Last)
-		s := f.Service
-		read := func() InboxItem {
-			s.inbox.mu.Lock()
-			defer s.inbox.mu.Unlock()
-			return *s.inbox.items[id]
-		}
-		s.releaseInboxAgents(t.Context()) // Disabling the Inbox twin must not release a supervisor's review.
-		it := read()
-		if it.status() != want || it.ExternalReview == nil || it.ExternalReview.SessionID != "" || it.Tier == TierAction && it.Reason == "" {
-			t.Fatalf("before dispatch: status=%s review=%+v reason=%q", it.status(), it.ExternalReview, it.Reason)
-		}
-		if _, _, err := s.recordHandoff(t.Context(), id, handoffReq{Session: &SessionRef{MachineID: "server", SessionID: "sidecar"}}); err == nil {
-			t.Fatal("a delivery receipt granted a competing conversation control")
-		}
-		f.sweep(t, now)
-		it = read()
-		r := it.ExternalReview
-		if it.status() != want || r == nil || r.SessionID != "dir_source" || len(it.Handoffs) != 0 || len(f.routingTodos(t)) != 1 {
-			t.Fatalf("urgent=%v status=%q review=%+v handling=%+v todos=%d", urgent, it.status(), r, it.Handling, len(f.routingTodos(t)))
-		}
-		restarted := New(Options{Hub: f.hub, Store: s.store, Logf: testLogf(t)})
-		if err := restarted.sweepExternalInbox(t.Context(), r.DeadlineAt); err != nil {
-			t.Fatal(err)
-		}
-		got := restarted.inbox.items[id]
-		if got.status() != "action" || got.Reason == "" || got.ExternalReview != nil || got.ExternalReviewGen <= r.Generation || got.Handling != nil {
-			t.Fatalf("timeout did not restore owner attention: %+v", got)
-		}
-		work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{InboxID: w.ExternalInboxItemID(id), Cursor: it.Last, Key: r.EventKey}}
-		if turn, err := restarted.registerExternalReview(t.Context(), work, externalDelivery{Session: r.SessionID}); err != nil || turn != "" {
-			t.Fatal("retry revived an expired review")
-		}
-		if _, err := restarted.setInboxDone(t.Context(), id, true, false); err != nil {
-			t.Fatal(err)
-		}
-		// The original manager still holds the live grant in memory.
-		if err := s.expireExternalReviews(t.Context(), r.DeadlineAt); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := f.store.LoadExternalInboxItem(t.Context(), w.ExternalInboxItemID(id))
-		var persisted InboxItem
-		if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.DoneAt == nil || read().DoneAt == nil {
-			t.Fatalf("a stale timeout replaced the other manager's filing: %v", err)
-		}
+	}
+}
+
+func TestExternalNewWorkPolicyFlipDuringTriagePreventsAutoTodo(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		beforePol string
+		afterPol  string
+	}{
+		{"auto_todo_to_ask_owner", "auto_todo", "ask_owner"},
+		{"ask_owner_to_auto_todo", "ask_owner", "auto_todo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExternalRoutingFixture(t)
+			scope := externalPushRef()
+			direction := externalTarget{Kind: "direction", ID: "dir_source"}
+			existing := f.todo(t, "todo_existing", "agent_existing")
+			f.bind(t, scope, direction, w.ExternalPolicy{})
+			f.bind(t, scope, existing, w.ExternalPolicy{})
+			f.policy(t, scope, w.ExternalPolicy{
+				Mode:          new(w.ExternalForwardMode("realtime")),
+				ActionRole:    new(w.ExternalActionRole("owner")),
+				NewItemPolicy: new(w.ExternalNewItemPolicy(tc.beforePol)),
+			})
+			baseTodos := len(f.routingTodos(t))
+
+			var flipped atomic.Bool
+			f.Service.inbox.externalTriage = func(ctx context.Context, _ externalTriageInput) ([]externalVerdict, error) {
+				if flipped.CompareAndSwap(false, true) {
+					if err := f.store.PutExternalSourcePolicy(ctx, w.ExternalScopedPolicy{
+						ExternalRef: scope,
+						Policy: w.ExternalPolicy{
+							Mode:          new(w.ExternalForwardMode("realtime")),
+							ActionRole:    new(w.ExternalActionRole("owner")),
+							NewItemPolicy: new(w.ExternalNewItemPolicy(tc.afterPol)),
+						},
+					}); err != nil {
+						return nil, err
+					}
+				}
+				return []externalVerdict{{Disposition: "new"}}, nil
+			}
+
+			thing := externalPush("chat", "move", "New work while policy changes")
+			thing.Kind = "dm"
+			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
+			id := connectorInboxItemID("push", thing.Thread, thing.Last)
+			f.sweep(t, now)
+
+			if !flipped.Load() {
+				t.Fatal("expected externalTriage callback to execute and flip policy")
+			}
+			if got := len(f.routingTodos(t)); got != baseTodos {
+				t.Fatalf("expected zero auto-created todos after %s flip, base=%d got=%d", tc.name, baseTodos, got)
+			}
+			f.Service.inbox.mu.Lock()
+			it := f.Service.inbox.items[id]
+			f.Service.inbox.mu.Unlock()
+			if it == nil || it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo {
+				t.Fatalf("expected SuggestTodo confirmation card after %s flip, got %+v", tc.name, it)
+			}
+		})
 	}
 }
 
