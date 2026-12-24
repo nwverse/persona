@@ -37,11 +37,13 @@ func managedClaudeFingerprint(l proto.ManagedLauncher) string {
 		OutputLimits               map[string]int
 		Model, Effort              string
 		MergeNoProxy               bool
-		DisableOneMillionSuffix    bool `json:",omitempty"`
+		DisableOneMillionSuffix    bool   `json:",omitempty"`
+		Local                      bool   `json:",omitempty"`
+		Program                    string `json:",omitempty"`
 	}{
 		Env: managedEnv(l), Clear: slices.Compact(clear), Args: append([]string(nil), l.Args...), NoEffort: noEffort,
 		Settings: managedSettingsEnv(l), OutputLimits: outputLimits(l), Model: l.Model, Effort: effort, MergeNoProxy: mergesNoProxy(l),
-		DisableOneMillionSuffix: l.DisableOneMillionSuffix,
+		DisableOneMillionSuffix: l.DisableOneMillionSuffix, Local: l.Local, Program: l.Program,
 	})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }

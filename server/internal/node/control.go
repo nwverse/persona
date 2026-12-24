@@ -476,7 +476,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
 	managed, managedHere := n.managedLauncher(launcher)
-	if resume == "" && !visitor && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
+	// A local launcher's program maps model aliases itself.
+	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
 		if execution.ModelAliases != nil {
 			aliases = *execution.ModelAliases

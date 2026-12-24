@@ -1,0 +1,486 @@
+//go:build !windows
+
+package localclitest_test
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/noderunner"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+)
+
+// TestMain is also `personad launch`, which the node types into its shells, and `personad runner`.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "launch" {
+		if err := node.Launch(context.Background(), os.Args[2], os.Args[3:], ""); err != nil {
+			_, _ = os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "runner" {
+		if err := noderunner.Command(context.Background(), os.Args[2:], "fixture"); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	for _, k := range []string{"PERSONA_HOME", "PERSONA_ASSISTANT", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ZDOTDIR",
+		"PERSONA_NODE_SESSION_DIR", "PERSONA_MODEL_SOURCE_HOSTS", "XDG_CONFIG_HOME", "TMUX", "TMUX_PANE", "HERDR_PANE_ID",
+		"HERDR_SOCKET_PATH", "HERDR_SESSION", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"} {
+		_ = os.Unsetenv(k)
+	}
+	os.Exit(m.Run())
+}
+
+// Names are made up, and unrelated: nothing decides by a launcher's name.
+var names = []string{"mycc", "alt-wrapper"}
+
+// fakeClaude records each run's arguments and the variables the tests look at, then answers as Claude Code does.
+const fakeClaude = `#!/bin/sh
+case " $* " in
+  *" --version "*|*" -v "*) echo "${FAKE_VERSION:-2.1.308} (Claude Code)"; exit 0 ;;
+  *" auth status "*) echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0 ;;
+esac
+run="$FAKE_DIR/run-$$"
+printf '%s\0' "$0" "$@" > "$run.args"
+env -0 | grep -z -E '^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_|ANTHROPIC_|MYCC_)' > "$run.env"
+echo "$$" >> "$FAKE_DIR/runs"
+prev=
+for a in "$@"; do
+  if [ "$prev" = --resume ] && ! ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$a.jsonl" >/dev/null 2>&1; then
+    echo "No conversation found with session ID: $a" >&2
+    exit 1
+  fi
+  prev=$a
+done
+echo '{"type":"system","subtype":"init"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*) echo '{"type":"result","subtype":"success"}' ;;
+  esac
+done
+`
+
+// wrapper is the script on PATH the probe cannot read: it finds its own directory through symlinks in a loop, sources a
+// library, sets its config directory only when none is set, writes a link, and execs claude by path after line 40.
+func wrapper(marker string) string {
+	return `#!/bin/bash
+SOURCE=${BASH_SOURCE[0]}
+while [ -h "$SOURCE" ]; do
+  DIR=$(cd -P "$(dirname "$SOURCE")" && pwd)
+  SOURCE=$(readlink "$SOURCE")
+  [[ $SOURCE != /* ]] && SOURCE=$DIR/$SOURCE
+done
+BIN=$(cd -P "$(dirname "$SOURCE")" && pwd)
+source "$BIN/../lib/common.sh"
+if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+  export CLAUDE_CONFIG_DIR="$HOME/.claude-own"
+fi
+ln -sfn "$BIN" "$HOME/.wrapper-current"
+export MYCC_SCRIPT=` + marker + strings.Repeat("\n# padding", 40) + `
+exec "$BIN/claude" "$@"
+`
+}
+
+type harness struct {
+	t       *testing.T
+	name    string
+	home    string
+	fakeDir string
+	script  string // the wrapper's real file
+	manager *rpc.Peer
+
+	mu     sync.Mutex
+	full   map[string]proto.ManagedLauncher
+	pulled []string
+}
+
+type run struct {
+	args []string
+	env  map[string]string
+}
+
+func write(t *testing.T, path, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// start is a node on a computer whose shell has a function of the launcher's name that runs the script of that name on
+// PATH, with the launchers given registered as the hub sends them.
+func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harness {
+	t.Helper()
+	root, err := os.MkdirTemp("", "lc-*") // short: the node's socket lives under it
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root, err = filepath.EvalSymlinks(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	h := &harness{t: t, name: name, home: filepath.Join(root, "h"), fakeDir: filepath.Join(root, "fake"), full: map[string]proto.ManagedLauncher{}}
+	bin, real := filepath.Join(h.home, "bin"), filepath.Join(h.home, "real")
+	h.script = filepath.Join(real, "bin", name)
+	for _, dir := range []string{h.fakeDir, bin, filepath.Join(real, "bin")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeexe.WriteMode(t, filepath.Join(real, "bin", "claude"), fakeClaude, 0o700)
+	// The claude on PATH is not the one the script runs: a start that used it would not be the launcher's.
+	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\ncase \"$*\" in *--version*) echo \"${FAKE_VERSION:-2.1.308} (Claude Code)\";; *) echo \"$*\" >> \""+h.fakeDir+"/decoy-runs\";; esac\n", 0o700)
+	fakeexe.WriteMode(t, h.script, wrapper("first"), 0o700)
+	write(t, filepath.Join(real, "lib", "common.sh"), "export ANTHROPIC_BASE_URL=https://script-gateway.example.com\n", 0o600)
+	if err := os.Symlink(h.script, filepath.Join(bin, name)); err != nil {
+		t.Fatal(err)
+	}
+	rc := "export PATH=" + bin + ":/usr/bin:/bin\nexport ANTHROPIC_AUTH_TOKEN=shell-token\n" +
+		"function " + name + " { command " + name + " \"$@\"; }\n"
+	write(t, filepath.Join(h.home, ".bashrc"), rc, 0o600)
+	write(t, filepath.Join(h.home, ".bash_profile"), ". ~/.bashrc\n", 0o600)
+
+	t.Setenv("HOME", h.home)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("PERSONA_HOME", filepath.Join(h.home, ".p"))
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("FAKE_DIR", h.fakeDir)
+	t.Setenv("PERSONA_SKILLS_DIR", filepath.Join(root, "skills"))
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(root, "plugin-skills"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+
+	n, err := node.New("0.15.0-test")
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	cNode, cMgr := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr, mgrDone := make(chan error, 1), make(chan struct{})
+	config := node.DefaultLocalConfig()
+	go func() { serveErr <- node.ServeStandalone(ctx, n, config, cNode, cNode) }()
+	stateReady := make(chan struct{})
+	var readyOnce sync.Once
+	h.manager = rpc.New("manager", cMgr)
+	h.manager.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "state.load":
+			readyOnce.Do(func() { close(stateReady) })
+			return map[string]any{"sessions": map[string]any{}}, nil
+		case "launchers.pull":
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(params, &p)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.pulled = append(h.pulled, p.Name)
+			return map[string]any{"launcher": h.full[p.Name]}, nil
+		case "assistant.model":
+			return map[string]any{"launcher": h.name, "origin": "user", "origin_known": true}, nil
+		case "assistant.context":
+			return map[string]any{"context": ""}, nil
+		case "assistant.state.get":
+			return map[string]any{"states": map[string]any{}}, nil
+		}
+		return map[string]any{"ok": true, "tools": []any{}}, nil
+	}
+	go func() {
+		defer close(mgrDone)
+		_ = h.manager.Serve(ctx, cMgr)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = cMgr.Close()
+		_ = cNode.Close()
+		for _, done := range []<-chan struct{}{mgrDone} {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
+		}
+		select {
+		case <-serveErr:
+		case <-time.After(10 * time.Second):
+		}
+	})
+	h.call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{},
+		"extra_path": []string{bin}, "herdr_autostart": false}, nil)
+	select {
+	case <-stateReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node did not load its state")
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(config.HookPath); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the node's local socket: %v", err)
+		}
+	}
+	h.register(launchers...)
+	return h
+}
+
+func (h *harness) register(launchers ...proto.ManagedLauncher) {
+	h.t.Helper()
+	var catalog []proto.ManagedLauncher
+	h.mu.Lock()
+	for _, l := range launchers {
+		h.full[l.Name] = l
+		catalog = append(catalog, l.Public())
+	}
+	h.mu.Unlock()
+	h.call("launchers.catalog", map[string]any{"launchers": catalog}, nil)
+}
+
+func (h *harness) call(method string, params, out any) {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(h.t.Context(), 30*time.Second)
+	defer cancel()
+	if err := h.manager.Call(ctx, method, params, out); err != nil {
+		h.t.Fatalf("%s: %v", method, err)
+	}
+}
+
+// runs are the sessions the fake claude behind the script has run.
+func (h *harness) runs() []run {
+	h.t.Helper()
+	b, _ := os.ReadFile(filepath.Join(h.fakeDir, "runs"))
+	var out []run
+	for _, pid := range strings.Fields(string(b)) {
+		args, err := os.ReadFile(filepath.Join(h.fakeDir, "run-"+pid+".args"))
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		env, _ := os.ReadFile(filepath.Join(h.fakeDir, "run-"+pid+".env"))
+		r := run{args: strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00"), env: map[string]string{}}
+		for _, kv := range strings.Split(strings.TrimSuffix(string(env), "\x00"), "\x00") {
+			k, v, _ := strings.Cut(kv, "=")
+			r.env[k] = v
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func (h *harness) waitRuns(n int) []run {
+	h.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		if got := h.runs(); len(got) >= n {
+			return got
+		} else if time.Now().After(deadline) {
+			h.t.Fatalf("claude ran %d times, want %d", len(got), n)
+		}
+	}
+}
+
+// chat sends a first message of a new main chat on launcher, as the hub does.
+func (h *harness) chat(launcher string) {
+	h.t.Helper()
+	params := map[string]any{"launcher": launcher, "cwd": filepath.Join(h.home, ".p", "assistant"), "text": "hello",
+		"model_fingerprint": "local-1"}
+	var res map[string]any
+	h.call("assistant.send", params, &res)
+}
+
+// launch is `personad launch <launcher> args…` typed in an interactive shell that has the function of that name, as in
+// a pane.
+func (h *harness) launch(launcher string, args ...string) {
+	h.t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(h.t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-ic", `exec "$0" launch "$@"`, exe, launcher}, args...)...)
+	cmd.Stdin = strings.NewReader("")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		h.t.Fatalf("personad launch %s: %v\n%s", launcher, err, out)
+	}
+}
+
+func flagValue(args []string, flag string) (values []string) {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			values = append(values, args[i+1])
+		} else if v, ok := strings.CutPrefix(a, flag+"="); ok {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+// settingsOf is the run's --settings file, nil without one.
+func settingsOf(t *testing.T, r run) map[string]any {
+	t.Helper()
+	path := flagValue(r.args, "--settings")
+	if len(path) == 0 {
+		return nil
+	}
+	b, err := os.ReadFile(path[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func local(name string) proto.ManagedLauncher {
+	return proto.ManagedLauncher{Name: name, Agent: "claude", Local: true, Program: name}
+}
+
+// The registered script starts the main chat: no probe, nothing of Persona's in its environment or settings (#4406).
+func TestLocalLauncherRunsItsScriptAsTheShellWould(t *testing.T) {
+	for _, name := range names {
+		// hooks in --settings: a claude too old to load them as a plugin
+		for _, variant := range []string{"plugin", "source-hosts", "settings-hooks"} {
+			t.Run(name+"/"+variant, func(t *testing.T) {
+				switch variant {
+				case "source-hosts":
+					t.Setenv("PERSONA_MODEL_SOURCE_HOSTS", "script-gateway.example.com")
+				case "settings-hooks":
+					t.Setenv("FAKE_VERSION", "2.0.14")
+				}
+				l := local(name)
+				l.Args = []string{"--append-system-prompt=two words\nand a line", "--empty="}
+				h := start(t, name, l)
+				h.chat(name)
+				runs := h.waitRuns(1)
+				time.Sleep(300 * time.Millisecond)
+				if runs = h.runs(); len(runs) != 1 {
+					t.Fatalf("claude ran %d times: the script runs once, and nothing probes it", len(runs))
+				}
+				r := runs[0]
+				if want := filepath.Join(h.home, "real", "bin", "claude"); r.args[0] != want {
+					t.Fatalf("ran %s, want the script's claude %s", r.args[0], want)
+				}
+				for _, a := range l.Args {
+					if !slices.Contains(r.args, a) {
+						t.Fatalf("argument %q did not arrive: %q", a, r.args)
+					}
+				}
+				if got := r.env["ANTHROPIC_BASE_URL"]; got != "https://script-gateway.example.com" {
+					t.Fatalf("ANTHROPIC_BASE_URL = %q, want the script's", got)
+				}
+				if got := r.env["ANTHROPIC_AUTH_TOKEN"]; got != "shell-token" {
+					t.Fatal("the shell's credential did not reach the script")
+				}
+				for k := range r.env {
+					if strings.HasPrefix(k, "ANTHROPIC_") && k != "ANTHROPIC_BASE_URL" && k != "ANTHROPIC_AUTH_TOKEN" {
+						t.Fatalf("Persona set %s", k)
+					}
+				}
+				if r.env["CLAUDE_CODE_DISABLE_ARTIFACT"] != "" {
+					t.Fatal("Persona turned Artifacts off")
+				}
+				settings := settingsOf(t, r)
+				if _, hooks := settings["hooks"]; hooks != (variant == "settings-hooks") {
+					t.Fatalf("hooks in --settings = %v: %q", hooks, r.args)
+				}
+				for _, key := range []string{"apiKeyHelper", "enableArtifact", "model"} {
+					if _, set := settings[key]; set {
+						t.Fatalf("settings set %s", key)
+					}
+				}
+				env, _ := settings["env"].(map[string]any)
+				for k := range env {
+					if strings.HasPrefix(k, "ANTHROPIC_") {
+						t.Fatalf("settings set env %s", k)
+					}
+				}
+				if len(flagValue(r.args, "--model")) != 0 {
+					t.Fatalf("no model is registered or picked: %q", r.args)
+				}
+				if _, err := os.Stat(filepath.Join(h.fakeDir, "decoy-runs")); err == nil {
+					t.Fatal("the claude on PATH ran a session")
+				}
+			})
+		}
+	}
+}
+
+// The registered CLAUDE_CONFIG_DIR, "~/" expanded, is where the main chat and an Agent's pane both run.
+func TestLocalLauncherConfigDirectory(t *testing.T) {
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			l := local(name)
+			l.Env = "CLAUDE_CONFIG_DIR=~/.claude-registered"
+			h := start(t, name, l)
+			want := filepath.Join(h.home, ".claude-registered")
+			h.chat(name)
+			if got := h.waitRuns(1)[0].env["CLAUDE_CONFIG_DIR"]; got != want {
+				t.Fatalf("main chat CLAUDE_CONFIG_DIR = %q, want %q", got, want)
+			}
+			h.launch(name)
+			if got := h.waitRuns(2)[1].env["CLAUDE_CONFIG_DIR"]; got != want {
+				t.Fatalf("pane CLAUDE_CONFIG_DIR = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The registered model is passed when neither the session nor the registered arguments name one; a picked one, a tier
+// alias too, goes as it is. No registered model passes none.
+func TestLocalLauncherModel(t *testing.T) {
+	name := names[0]
+	l := local(name)
+	l.Model = "vendor/registered"
+	plain := local(names[1])
+	plain.Program = name
+	h := start(t, name, l, plain)
+	cases := []struct {
+		launcher string
+		args     []string
+		want     []string
+	}{
+		{name, nil, []string{"vendor/registered"}},
+		{name, []string{"--model", "picked"}, []string{"picked"}},
+		{name, []string{"--model=opus"}, []string{"opus"}},
+		{plain.Name, nil, nil},
+	}
+	for i, c := range cases {
+		h.launch(c.launcher, c.args...)
+		r := h.waitRuns(i + 1)[i]
+		if got := flagValue(r.args, "--model"); !slices.Equal(got, c.want) {
+			t.Fatalf("%s %v: --model %v, want %v (%q)", c.launcher, c.args, got, c.want, r.args)
+		}
+	}
+}
+
+// The file on PATH runs, not the function of the same name, so nothing recurses; a changed script runs as it is now,
+// with no new registration; the caller's arguments arrive as given.
+func TestLocalLauncherRunsTheFileAsItIsNow(t *testing.T) {
+	name := names[0]
+	h := start(t, name, local(name))
+	args := []string{"two words", "", "a\nline"}
+	h.launch(name, args...)
+	r := h.waitRuns(1)[0]
+	if r.env["MYCC_SCRIPT"] != "first" || !slices.Equal(r.args[len(r.args)-len(args):], args) {
+		t.Fatalf("ran %q with %q", r.env["MYCC_SCRIPT"], r.args)
+	}
+	fakeexe.WriteMode(t, h.script, wrapper("second"), 0o700)
+	h.launch(name)
+	if got := h.waitRuns(2)[1].env["MYCC_SCRIPT"]; got != "second" {
+		t.Fatalf("ran %q, want the script as it is now", got)
+	}
+}
