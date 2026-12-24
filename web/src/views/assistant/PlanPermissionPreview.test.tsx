@@ -207,13 +207,20 @@ describe("why an unverified row can't start", () => {
     expect(host.querySelector("[data-plan-permission-confirm]")).toBeNull();
   });
 
-  it("says what to do for a target it couldn't settle, and for a hub that sends no cause or a newer one", async () => {
-    previewPlanPermissions.mockResolvedValue(rows(["target_unresolved", undefined, "from_a_newer_server" as PlanUnverifiedCause]));
+  it("says what to do for a target it couldn't settle, and for a hub that sends no cause", async () => {
+    previewPlanPermissions.mockResolvedValue(rows(["target_unresolved", undefined]));
     await render(plan);
-    const [target, older, newer] = notes();
-    expect(newer).toBe(older);
+    const [target, older] = notes();
     expect(target).toContain("没法提前定下这项任务要用的电脑、文件夹或启动器");
     expect(older).toContain("无法在 Linux 上确认所选权限");
     expect(older).toContain("点「调整启动设置」选好电脑");
+  });
+
+  it("says the generic sentence for a cause a newer hub sends", async () => {
+    previewPlanPermissions.mockResolvedValue(rows(["from_a_newer_hub" as PlanUnverifiedCause, "computer_offline"]));
+    await render(plan);
+    const [newer] = notes();
+    expect(newer).toContain("无法在 Mac 上确认所选权限");
+    expect(newer).toContain("点「调整启动设置」选好电脑");
   });
 });
