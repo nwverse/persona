@@ -1116,6 +1116,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // has no foreground activity yet, so a live turn keeps the real working state (review P1).
   const foregroundActive = Boolean(live.streaming || lastSeg?.answer ||
     lastSeg?.steps.some((step) => step.kind === "thinking" || (step.kind === "tool" && !step.result)));
+  // An open tool call in the last segment is the transcript's proof that the foreground turn still runs: the hub's
+  // background flag (or a stale view) must not fold the turn while the tool result has not arrived (#40410).
+  const foregroundToolPending = Boolean(lastSeg?.steps.some((step) => step.kind === "tool" && !step.result));
   const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
   const inputKey = lastSeg?.user ? `${mid}/${sid}/${lastSeg.user.id}` : undefined;
   const status = {
@@ -3202,15 +3205,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
-  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting });
+  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting, toolPending: foregroundToolPending });
   const backgroundOnly = backgroundState !== null;
   const isAssistantMode = Boolean(assistant || session?.assistant);
   const roundInput = segs.findLast((seg) => seg.user)?.user;
   const backgroundRound = isAssistantMode && outgoing === 0 && !awaiting &&
     Boolean(roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item)));
   // Only the session's activity can settle a turn. An injected source changes how the owner's follow-up is sent.
-  const backgroundEnded = backgroundOnly ||
-    Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
+  const backgroundEnded = !foregroundToolPending && (backgroundOnly ||
+    Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background")));
   const foreground = !backgroundEnded && !backgroundRound;
   const foregroundWorking = !withdrawnTail && ((state === "working" && foreground) || awaiting);
   const canInterrupt = Boolean(!connOffline && sessionCan(session, "interrupt"));
@@ -5863,7 +5866,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
               replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen}
               plain={plain} />
-            {!takeover && <RouteChip conversation={sid} plain={plain} />}
+            {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
           </>

@@ -11,6 +11,7 @@
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import type { CoreTaskWait } from "./task-wait-wire";
 import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
+import { sessionKey } from "./child-sessions";
 import { sameManager } from "./manager-choice";
 import type { Todo, TodoAgent } from "./todos";
 import type { Session } from "./types";
@@ -32,6 +33,11 @@ export const TASK_INCLUDE_OWNER_ROWS = "owner_rows";
  * to the full legacy `/todos` ledger. Matches `assistantwire.TaskOwnerRowsHeader`.
  */
 export const TASK_OWNER_ROWS_HEADER = "X-Persona-Tasks-Owner-Rows";
+/**
+ * Response header set to `1` when a `/tasks` answer authoritatively carries `close_guard` on every summary
+ * (omitting `close_guard` means no server close blocker). Older hubs aggregating `/tasks` omit this header.
+ */
+export const TASK_CLOSE_GUARD_HEADER = "X-Persona-Tasks-Close-Guard";
 
 /** The one value of `/tasks`'s `cards` parameter: the cards of the page's tasks that wait on the owner come with the
  *  list (#39368). Matches `assistantwire.TaskCardsWaiting`; an older hub ignores it and sends none. */
@@ -213,7 +219,7 @@ export function withLinkedAgents(todos: readonly Todo[], sessions: Iterable<Link
         if (!id) return;
         const rows = target.get(id) ?? new Map<string, LinkSession>();
         target.set(id, rows);
-        const key = `${s.machine_id}/${s.session_id}`;
+        const key = sessionKey(s.machine_id, s.session_id);
         if (!rows.has(key)) rows.set(key, s);
       };
       for (const s of sessions) {

@@ -11,9 +11,10 @@ import { NARROW, useMedia } from "../../../lib/viewport";
 import { reportBoundary } from "../../../lib/error-hook";
 import { isChunkError } from "../../PageBoundary";
 import { isBotmux } from "../../../lib/agent-filter";
-import { useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
+import { isExtensionPageGroupId, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { useBotmuxHidden } from "../../../lib/agents-display";
 import { agentKey } from "../../../lib/pins";
+import { sessionRowKey } from "../../../lib/child-sessions";
 import { machineWithHub } from "../../../lib/mesh";
 import { activityOf, baseName, sessionTitle } from "../../../lib/format";
 import { cardState } from "../../../lib/card-focus";
@@ -87,6 +88,7 @@ import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../l
 import {
   DEFAULT_SIDEBAR_AGENTS,
   DEFAULT_SIDEBAR_CONVERSATION_INDENT,
+  NAV_CONVERSATION_CREATE_DIRECTION,
   NAV_CONVERSATION_DISPLAY,
   NAV_CONVERSATION_PINNED_SECTION,
   NAV_CONVERSATION_RECENT_SECTION,
@@ -134,6 +136,7 @@ const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((
 
 const AllChatsPopover = lazyDialog(() => import("./AllChatsPopover").then((m) => m.AllChatsPopover));
 const DerivedChatsPopover = lazyDialog(() => import("../../assistant/DerivedChatsPopover").then((m) => m.DerivedChatsPopover));
+const CreateDirectionDialog = memo(lazyDialog(() => import("../../CreateDirectionDialog").then((m) => m.CreateDirectionDialog)));
 const LocalAgentsTab = lazy(() => import("../../agents/LocalAgentsTab").then((m) => ({ default: m.LocalAgentsTab })));
 // A conversation row's menu: its code is fetched once the pointer reaches the rows, so the first ⋯ or right click opens
 // it at once rather than a beat later (#23823); a lazyPage draws it on that click without a round through Suspense.
@@ -167,9 +170,13 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     [assistant?.conversations, liveChats, manager],
   );
   const unarchived = assistant?.sidebar?.unarchived_chat_count ?? allConversations.length;
-  const { phase, online, total, main: mainConversation, sections, more, order } = useNavPages();
+  const { phase, online, total, main: mainConversation, sections: allSections, more, order } = useNavPages();
   const runningAgents = useActiveAgentsView();
   const agentsSidebar = useAgentsSidebar();
+  const sections = useMemo(
+    () => (agentsSidebar ? allSections.filter((g) => isExtensionPageGroupId(g.id)) : allSections),
+    [agentsSidebar, allSections],
+  );
   // every page is in the list again, the ones used now and then (Scheduled tasks, Knowledge, Machines, Settings) under
   // More with the others (the owner, 2026-12-01: as before, folded away)
   const gridPages = useMemo(() => (agentsSidebar ? [] : sections.find((g) => !g.id)?.pages ?? []), [agentsSidebar, sections]);
@@ -177,10 +184,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pageList = useMemo(() => {
-    const arranged = arrangePageList(sections, gridMore, order);
-    return agentsSidebar ? { ...arranged, top: [], more: [] } : arranged;
-  }, [agentsSidebar, sections, gridMore, order]);
+  const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -475,8 +479,15 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     if (derivedPopover && !resolvedDerivedTarget) closeDerivedPopover();
   }, [derivedPopover, resolvedDerivedTarget, closeDerivedPopover]);
   const chats = !!assistant && !agentsSidebar;
-  const todosSupported = useStore((s) => s.todosSupported);
+  const rawTodosSupported = useStore((s) => s.todosSupported);
+  // Running-only and Agents-only modes show the local Agents list without a Dispatched work tab, so one predicate
+  // drives fallback tab selection, locate routing, rendered options, and the primary tab bar count (#40459).
+  const todosSupported = runningAgents || agentsSidebar ? false : rawTodosSupported;
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const hubUnreachable = useHubUnreachable();
+  const [createDirectionOpen, setCreateDirectionOpen] = useState(false);
+  const openCreateDirection = useCallback(() => setCreateDirectionOpen(true), []);
+  const closeCreateDirection = useCallback(() => setCreateDirectionOpen(false), []);
   const dimFilters = useAgentListFilters();
   const hasDimFilter = hasActiveDimensionFilters(dimFilters);
   const [includeDispatched, setIncludeDispatched] = useState(false);
@@ -501,10 +512,10 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [hasDimFilter]);
   const showWorkTabs = active && agentsPlacement.showSection && !(narrow && route.name === "agent-list");
   const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
-    ? (runningAgents || todosSupported === false ? "local" : "dispatched")
+    ? (todosSupported === false ? "local" : "dispatched")
     : !showWorkTabs && chats
       ? "chats"
-      : (runningAgents || todosSupported === false) && savedPrimaryTab === "dispatched"
+      : todosSupported === false && savedPrimaryTab === "dispatched"
         ? "local"
         : savedPrimaryTab;
   const needFullWork = primaryTab !== "chats" || hasDimFilter || Boolean(derivedPopover);
@@ -589,8 +600,9 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [locate.request, locate.contextValue, botmuxHidden]);
   const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const hasDirections = !orthogonal && convPlacement.showPinnedSection && directions.length > 0;
-  const hasPinnedChats = convPlacement.showPinnedSection && (displayedPinnedChats.length > 0 || externalDirections.length > 0);
+  const canCreateDirection = convPlacement.showCreateDirection && !readOnlySession && !hubUnreachable;
+  const hasDirections = !orthogonal && convPlacement.showPinnedSection && (directions.length > 0 || canCreateDirection);
+  const hasPinnedChats = convPlacement.showPinnedSection && (displayedPinnedChats.length > 0 || externalDirections.length > 0 || (orthogonal && canCreateDirection));
   const hasPinnedSection = hasDirections || hasPinnedChats;
   const showTagGroups = convPlacement.showTagGroups && hasPinnedTags;
   const showRecent = convPlacement.showRecentSection;
@@ -698,7 +710,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       return chatRow(d.conversation, false, { label: directionName(d), leading, noNativeDrag: canReorderDirections });
     }
     const { machine_id: mid, session_id: sid } = d.external ?? {};
-    const key = mid && sid ? `s:${mid}/${sid}` : `j:${d.id}`;
+    const key = mid && sid ? sessionRowKey(mid, sid) : `j:${d.id}`;
     const label = directionName(d);
     const s: Session = {
       machine_id: mid ?? assistant?.machine_id ?? "",
@@ -736,7 +748,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     onToggleAllChats: narrow ? undefined : toggleAllChats,
     reg,
   };
-  const showPrimaryTabBar = !agentsSidebar && (chats ? 1 : 0) + (showWorkTabs ? (todosSupported !== false ? 2 : 1) : 0) > 1;
+  const showPrimaryTabBar = (chats ? 1 : 0) + (showWorkTabs ? (todosSupported !== false ? 2 : 1) : 0) > 1;
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -930,6 +942,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                       activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                                       counts={counts}
                                       maxVisible={0}
+                                      onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                                      createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                                     />
                                   ) : (
                                     <>
@@ -947,6 +961,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                           isHiddenFiledSession={isHiddenFiledSession}
                                           activeId={activeDirectionId(directions, revealKey)}
                                           counts={counts}
+                                          onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                                          createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                                         />
                                       )}
                                       {hasPinnedChats && (
@@ -1183,6 +1199,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
           <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={groupableChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
+      <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
       {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
@@ -1287,7 +1304,7 @@ function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPa
   const moreBadge = more.find((p) => p.badge !== undefined);
   const columns = navGridColumns(pages.length + (more.length ? 1 : 0));
   return (
-    <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+    <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5 empty:hidden" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {pages.map((p) => {
         const active = activeKey === p.k;
         return (

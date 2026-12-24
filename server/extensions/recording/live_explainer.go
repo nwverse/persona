@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -73,22 +74,24 @@ func (a *runtimeApp) explainerMaxItemsOr() int {
 	return defaultExplainerMaxItems
 }
 
-func (a *runtimeApp) readCompanionPolicy(ctx context.Context, id string) sessionport.PolicySnapshot {
+var errCompanionPolicyUnavailable = errors.New("meeting companion policy unavailable")
+
+func (a *runtimeApp) readCompanionPolicy(ctx context.Context, id string) (sessionport.PolicySnapshot, error) {
 	if a == nil {
-		return sessionport.PolicySnapshot{}
+		return sessionport.PolicySnapshot{}, errCompanionPolicyUnavailable
 	}
 	read := a.policySnapshot
 	if read == nil && a.sessions != nil {
 		read = a.sessions.PolicySnapshot
 	}
 	if read == nil {
-		return sessionport.PolicySnapshot{}
+		return sessionport.PolicySnapshot{}, errCompanionPolicyUnavailable
 	}
 	snap, err := read(ctx, id)
 	if err != nil {
-		return sessionport.PolicySnapshot{}
+		return sessionport.PolicySnapshot{}, err
 	}
-	return snap
+	return snap, nil
 }
 
 func resolveExplainerView(cfg *docwriter.ExplainerConfig, snap sessionport.PolicySnapshot) explainerView {
@@ -247,7 +250,10 @@ func (a *runtimeApp) runOneExplainerPass(id string) bool {
 	if err != nil {
 		return false
 	}
-	snap := a.readCompanionPolicy(ctx, id)
+	snap, err := a.readCompanionPolicy(ctx, id)
+	if err != nil || !snap.LiveExplainerSupported {
+		return false
+	}
 	view := resolveExplainerView(live.Explainer, snap)
 	if !view.Enabled {
 		return false
@@ -409,12 +415,20 @@ func (a *recordingAPI) handleExplainerPut(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "bad_explainer", badMsg)
 		return
 	}
+	snap, err := a.app.readCompanionPolicy(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "policy_unavailable", "could not read meeting companion settings")
+		return
+	}
+	if !snap.LiveExplainerSupported {
+		writeAPIError(w, http.StatusNotImplemented, "explainer_unsupported", "real-time explanations are not supported by this manager")
+		return
+	}
 	live, changed, err := a.app.setExplainerConfig(r.Context(), id, enabled, contextVal, time.Now().UTC())
 	if err != nil {
 		writeMeetingRouteError(w, err)
 		return
 	}
-	snap := a.app.readCompanionPolicy(r.Context(), id)
 	view := resolveExplainerView(live.Explainer, snap)
 	if changed {
 		a.app.publishLiveEvent(id, []string{"explainer"}, map[string]int64{"explainer": live.ExplainerRev})
@@ -432,6 +446,10 @@ func (a *recordingAPI) handleExplainerPut(w http.ResponseWriter, r *http.Request
 
 func (a *recordingAPI) applyInitialExplainer(ctx context.Context, id string, raw json.RawMessage) {
 	if !givenJSON(raw) {
+		return
+	}
+	snap, err := a.app.readCompanionPolicy(ctx, id)
+	if err != nil || !snap.LiveExplainerSupported {
 		return
 	}
 	enabled, contextVal, badMsg := parseExplainerPatch(raw)
