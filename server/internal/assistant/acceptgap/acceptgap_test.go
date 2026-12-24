@@ -4,7 +4,32 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+// TestBridgesCoveredGapConstrainsReference pins the one-way bridge direction: a generic verified check can never
+// settle a more specific Closeout gap; the bridge reference must cover the gap tokens.
+func TestBridgesCoveredGapConstrainsReference(t *testing.T) {
+	gap := "Run production smoke tests"
+	if BridgesCoveredGap(gap, []string{"Run smoke tests"}) {
+		t.Fatal("generic Met:true check must not bridge the specific production gap")
+	}
+	metChecks := []assistantwire.ReviewCheck{{Criterion: "Run smoke tests", Met: true, Evidence: "ran"}}
+	d := NewDisposition(nil, "Run smoke tests", "todo_follow").WithFollowUp("Run smoke tests", "")
+	if err := AcceptedGapError(metChecks, CloseoutGaps(gap, ""), "ok", "", d, func(string, string) bool { return false }); err == nil {
+		t.Fatal("Met:true generic check bridged the specific production gap")
+	}
+	unmet := []assistantwire.ReviewCheck{{Criterion: "Run smoke tests", Met: false, Evidence: "x"}}
+	if err := AcceptedGapError(unmet, CloseoutGaps(gap, ""), "split", "", d, func(string, string) bool { return false }); err == nil {
+		t.Fatal("double-covered generic unmet check bridged the specific production gap")
+	}
+	specific := []assistantwire.ReviewCheck{{Criterion: "Run production smoke tests", Met: true}}
+	dSpecific := NewDisposition(nil, "Run production smoke tests", "todo_follow").WithFollowUp("Run production smoke tests", "")
+	if err := AcceptedGapError(specific, CloseoutGaps(gap, ""), "ok", "", dSpecific, func(string, string) bool { return false }); err != nil {
+		t.Fatalf("specific Met:true criterion should bridge the identical gap: %v", err)
+	}
+}
 
 func TestAcceptanceGapTextCorrespondenceIsConservative(t *testing.T) {
 	for _, tc := range []struct {
@@ -167,14 +192,17 @@ func TestCoversWithTitle(t *testing.T) {
 }
 
 func TestBridgesCoveredGap(t *testing.T) {
-	// Only stable criterion text is ever added to the bridge set; the directional criterion -> Closeout
-	// containment lets a verbose Closeout line carry extra context while rejecting swapped work.
+	// Only stable criterion text is ever added to the bridge set; the Closeout gap must be covered by the
+	// reference (gap -> criterion), so a verbose/specific Closeout line cannot be settled by a generic check.
 	covered := []string{
 		"完成线上灰度验收",
-		"Production canary validation",
+		"Production canary validation on live release",
 	}
-	if !BridgesCoveredGap("Production canary validation on live release", covered) {
-		t.Fatal("expected criterion to bridge matching Closeout gap")
+	if !BridgesCoveredGap("Production canary validation", covered) {
+		t.Fatal("a specific criterion covering the Closeout gap must bridge")
+	}
+	if BridgesCoveredGap("Production canary validation on live release", []string{"Production canary validation"}) {
+		t.Fatal("a shorter generic criterion must not bridge a more specific Closeout gap")
 	}
 	if BridgesCoveredGap("Database migration rollback drill", covered) {
 		t.Fatal("unrelated Closeout gap must not be bridged")

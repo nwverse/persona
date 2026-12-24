@@ -28,21 +28,7 @@ const (
 	coveredByWakesKey = "assistant.covered_by_wakes"
 )
 
-// coveredByWakeMarker is the durable idempotency record for one source/target terminal generation.
-type coveredByWakeMarker struct {
-	Key    string    `json:"key"`
-	At     time.Time `json:"at"`
-	Target string    `json:"target,omitempty"`
-}
-
-// coveredByError is a refused cover registration; its message is shown to the supervisor model.
-type coveredByError struct{ msg string }
-
-func (e *coveredByError) Error() string { return e.msg }
-
-func coveredByValidationError(format string, args ...any) error {
-	return &coveredByError{msg: fmt.Sprintf(format, args...)}
-}
+type coveredByWakeMarker = db.CoveredByWakeMarker
 
 // validateCoveredByTarget checks a task_review covered_by_todo_id argument against current state. The target must
 // exist, differ from the source and be open (not done, cancelled or start-failed). A live Agent is expected in the
@@ -51,29 +37,29 @@ func coveredByValidationError(format string, args ...any) error {
 func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, error) {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
-		return Todo{}, coveredByValidationError("covered_by_todo_id requires a task id")
+		return Todo{}, fmt.Errorf("covered_by_todo_id requires a task id")
 	}
 	if targetID == sourceID {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
 	}
 	target, ok := s.todoNow(targetID)
 	if !ok {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q does not exist", targetID)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q does not exist", targetID)
 	}
 	if target.DoneAt != nil || target.Cancelled() || target.StartError != "" {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
 	}
 	// The product case is work actually being carried by another task with a live Agent binding. A task with no
 	// unreleased Agent is not "in progress"; the supervisor should start/continue it first.
 	if !todoHasActiveAgent(target) {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
 	}
 	// Refuse a cycle A -> B -> ... -> A through existing edges.
 	seen := map[string]bool{sourceID: true}
 	cur := targetID
 	for cur != "" {
 		if seen[cur] {
-			return Todo{}, coveredByValidationError("covered_by relation would cycle through task %q", cur)
+			return Todo{}, fmt.Errorf("covered_by relation would cycle through task %q", cur)
 		}
 		seen[cur] = true
 		next, ok := s.todoNow(cur)
@@ -113,35 +99,6 @@ func (s *Service) resolveCoveredByRegistration(ctx context.Context, sourceID, id
 		return coveredByRegistration{}, err
 	}
 	return coveredByRegistration{targetID: id, target: target, fingerprint: coveredByScopeFingerprint(target)}, nil
-}
-
-func (s *Service) persistCoveredBy(ctx context.Context, sourceID, targetID, fingerprint string) error {
-	targetID = strings.TrimSpace(targetID)
-	if sourceID == "" || targetID == "" {
-		return nil
-	}
-	now := time.Now().UTC()
-	if st, ok := s.store().(interface {
-		SetTodoCoveredByGuarded(context.Context, string, string, time.Time, string, bool) (*db.TodoRow, error)
-	}); ok {
-		row, err := st.SetTodoCoveredByGuarded(ctx, sourceID, targetID, now, fingerprint, true)
-		if err != nil {
-			return err
-		}
-		s.setTodoRow(sourceID, *row, nil)
-		return nil
-	}
-	if fingerprint != "" { // storeless path: re-check snapshot and active agent in memory
-		if target, ok := s.todoNow(targetID); !ok || coveredByScopeFingerprint(target) != fingerprint || !todoHasActiveAgent(target) {
-			return db.ErrTodoCoveredByChanged
-		}
-	}
-	s.todos.mu.Lock()
-	if t := s.todos.todos[sourceID]; t != nil {
-		t.CoveredBy, t.UpdatedAt = targetID, now
-	}
-	s.todos.mu.Unlock()
-	return nil
 }
 
 // coveredBySources returns open-or-closed source tasks whose covered_by names targetID.
@@ -209,13 +166,7 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	}
 }
 
-// coveredByDoneSignal is the persisted covered_by wake payload; empty HealthReason is the terminal look-back.
-type coveredByDoneSignal struct {
-	TargetID     string `json:"target_id"`
-	Outcome      string `json:"outcome"`
-	HealthReason string `json:"health_reason,omitempty"`
-	HealthHours  int    `json:"health_hours,omitempty"`
-}
+type coveredByDoneSignal = db.CoveredByDoneSignal
 
 func coveredByParkChainStart(t Todo) (time.Time, bool) {
 	if t.Supervision == nil || t.Supervision.parking() == nil {

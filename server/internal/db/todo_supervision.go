@@ -225,6 +225,11 @@ type TodoSupervisionGuard struct {
 	// Pipeline writes the collaboration pipeline row in the same transaction as the ledger change. A conflict rolls
 	// back the whole commit, so the caller can retry from a fresh document without a half-recorded review.
 	Pipeline *TodoRolePipelineWrite
+	// CoveredByTarget writes the covered_by edge in the SAME transaction as the ledger change and re-checks the
+	// target's open state, scope fingerprint and active-agent binding under ordered row locks. A drift rolls the
+	// ledger and edge back together so a parked review can never survive without its carrier edge.
+	CoveredByTarget string
+	CoveredByScope  *CoveredByScopeGuard
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -237,6 +242,21 @@ func (e todoStateEdit) checkSupervision(prior *time.Time) error {
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if r.StateGuard.CoveredByTarget != "" {
+			// Ordered locks (source,target) before the source state edit, matching ReviewTodo's lock order.
+			target, err := lockReviewTodos(ctx, tx, r.TodoID, r.StateGuard.CoveredByTarget)
+			if err != nil {
+				return err
+			}
+			if err := reviewCoveredByTargetError(target, r.StateGuard.CoveredByTarget); err != nil {
+				return err
+			}
+			if r.StateGuard.CoveredByScope != nil {
+				if err := checkCoveredByScopeTx(ctx, tx, target, r.StateGuard.CoveredByScope); err != nil {
+					return err
+				}
+			}
+		}
 		current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
 		if err != nil {
 			return err
@@ -298,8 +318,16 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 		}
 		if r.StateGuard.DirectionID != nil {
 			_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
+			if err != nil {
+				return err
+			}
 		}
-		return err
+		if r.StateGuard.CoveredByTarget != "" {
+			if _, err = tx.Exec(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1`, r.TodoID, r.StateGuard.CoveredByTarget, r.UpdatedAt); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

@@ -1208,6 +1208,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			g := db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard}
 			if closing == nil {
 				g.Pipeline = pipelineWrite
+				if coverReg.targetID != "" {
+					// Write the edge and re-check the target in the SAME ledger transaction, so a parked
+					// review and its carrier edge commit or roll back together.
+					g.CoveredByTarget = coverReg.targetID
+					g.CoveredByScope = &db.CoveredByScopeGuard{Fingerprint: coverReg.fingerprint, RequireActiveAgent: true}
+				}
 			}
 			return g
 		}())
@@ -1301,10 +1307,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", taskapp.ReparkError(t.ID, parks)
 	}
 	if coverReg.targetID != "" && closing == nil {
-		// A closing review wrote the relation in its own transaction (expected.CoveredBy); other verdicts record it here.
-		if err := s.persistCoveredBy(ctx, t.ID, coverReg.targetID, coverReg.fingerprint); err != nil {
-			return "", err
-		}
+		// The non-closing ledger write already committed the covered_by edge atomically with its scope/agent
+		// guard (see the TodoSupervisionGuard below); only refresh the in-memory view here.
 		if cur, ok := s.todoNow(t.ID); ok {
 			t = cur
 		}
@@ -1658,14 +1662,22 @@ func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, eff
 		}
 		req.Tier = "" // Use the guarded explicit handoff for the already-resolved legacy candidate.
 	}
+	// Arm the early-turn cache before launch; captured identity lets the bind reject a stale/superseded handoff.
+	s.updateReviewRework(ctx, id, func(_ *Supervision, a *AutoReview) bool {
+		codereview.BeginEscalationWatch(&a.ReworkState, time.Now().UTC(), a.ID, a.Round, a.ReworkDispatch.AttemptToken)
+		return true
+	})
 	handoff, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
 	if err == nil && handoff != nil && handoff.DeliveryStatus == handoffDeliveryAccepted {
 		if pick != nil {
 			reworkescalation.RecordLegacyPick(ctx, s.models(), *pick, id, string(handoff.TargetMachine), string(handoff.TargetSession))
 		}
 		m, ssn := string(handoff.TargetMachine), string(handoff.TargetSession)
-		s.updateReviewRework(ctx, id, func(v *Supervision, a *AutoReview) bool {
-			return codereview.BindCurrentEscalatedReworkTarget(&a.ReworkState, time.Now().UTC(), m, ssn, a.Round, v.Round, a.ReworkStartedAt, a.State)
+		s.updateReviewRework(ctx, id, func(_ *Supervision, a *AutoReview) bool {
+			if !codereview.BindFreshEscalatedTarget(&a.ReworkState, time.Now().UTC(), m, ssn, a.ID, a.Round) {
+				codereview.ClearEscalationWatch(&a.ReworkState) // stale: drop only the watch, never a newer pending
+			}
+			return true
 		})
 	}
 	return err
@@ -2071,7 +2083,9 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	if len(live) > 0 {
 		c = pickTaskAgent(live)
 	}
-	codereview.NotifyReworkTargetBound(ctx, c.MachineID, c.SessionID)
+	if err := codereview.NotifyReworkTargetBound(ctx, c.MachineID, c.SessionID); err != nil {
+		return "", err // rework pending registration failed: never send unregistered
+	}
 	if resumeStopped {
 		if _, ok := s.device(ctx, c.MachineID); !ok {
 			return "", errors.New("its machine is offline")
@@ -2150,6 +2164,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 			defer cancel()
 			if err := send(sctx); err != nil {
 				s.logf("task %s: rework: %v", t.ID, err)
+				codereview.NotifyReworkSendFailed(sctx, c, err)
 			}
 		}()
 		return "being sent: its agent was closed and is resuming first", nil

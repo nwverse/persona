@@ -56,17 +56,18 @@ func TestCloseoutBridgeRequiresDualScopeAndCarrierCoverage(t *testing.T) {
 		t.Fatalf("dual-covered check should bridge the identical Closeout gap: %v", err)
 	}
 
-	// A leading action verb and morphological variants remain compatible with strict binding.
-	variantChecks := []assistantwire.ReviewCheck{{Criterion: "Run production canary validation", Met: false, Evidence: "pending"}}
+	// A leading action verb and morphological variants remain compatible with strict binding when the
+	// disposition text covers the full gap wording.
+	variantChecks := []assistantwire.ReviewCheck{{Criterion: "Run production canary validation pending live release window", Met: false, Evidence: "pending"}}
 	variantGap := CloseoutGaps("Production canary validation pending live release window", "")
-	variant := NewDisposition([]string{"Run production canary validation"}, "Run production canary validation", "todo_follow").
-		WithFollowUp("Run production canary validation", "")
+	variant := NewDisposition([]string{"Run production canary validation"}, "Run production canary validation pending live release window", "todo_follow").
+		WithFollowUp("Run production canary validation pending live release window", "")
 	if err := AcceptedGapError(variantChecks, variantGap, "split", "", variant, match); err != nil {
 		t.Fatalf("criterion with action verb must still bind the reworded gap: %v", err)
 	}
 	telemetryGap := CloseoutGaps("Staging telemetry alert pipeline verification", "")
-	telemetry := NewDisposition(nil, "Post-merge release follow-up", "todo_follow").
-		WithFollowUp("Post-merge release follow-up", "Verify staging telemetry alert pipeline.")
+	telemetry := NewDisposition(nil, "Verify staging telemetry alert pipeline", "todo_follow").
+		WithFollowUp("Verify staging telemetry alert pipeline.", "")
 	if err := AcceptedGapError(nil, telemetryGap, "split", "", telemetry, match); err != nil {
 		t.Fatalf("verify/verification morphological variant must bind: %v", err)
 	}
@@ -77,7 +78,10 @@ func TestCloseoutBridgeRejectsFuzzyWordSwap(t *testing.T) {
 	if BridgesCoveredGap("Run staging smoke tests", covered) {
 		t.Fatal("fuzzy bridge must not connect production and staging smoke tests")
 	}
-	if !BridgesCoveredGap("Run production smoke tests on release", covered) {
-		t.Fatal("strict containment should still bridge the same work with extra context")
+	if !BridgesCoveredGap("Run production smoke tests", []string{"Run production smoke tests on release"}) {
+		t.Fatal("a criterion that covers the gap with extra context must bridge")
+	}
+	if BridgesCoveredGap("Run production smoke tests on release", covered) {
+		t.Fatal("a shorter criterion must not bridge a more specific gap")
 	}
 }

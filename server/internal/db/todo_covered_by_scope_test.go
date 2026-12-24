@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -143,5 +145,78 @@ func TestSetTodoCoveredByGuardedDriftRollsBack(t *testing.T) {
 	}
 	if _, err := d.SetTodoCoveredByGuarded(ctx, sourceID, targetID, now.Add(2*time.Second), fp, true); err != nil {
 		t.Fatalf("matching fingerprint must write edge: %v", err)
+	}
+}
+
+// TestPutTodoSupervisionCoveredByAtomicRollback verifies the parked/non-closing ledger and the covered_by edge
+// commit in one transaction: target scope drift or agent release rolls the ledger AND edge back together.
+func TestPutTodoSupervisionCoveredByAtomicRollback(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sourceID, targetID, fp := seedCoveredByPair(t, d, now)
+
+	row := TodoSupervisionRow{
+		TodoID: sourceID, Supervisor: "conv1", State: "parked",
+		Reviews: json.RawMessage(`[{"verdict":"parked"}]`), UpdatedAt: now,
+	}
+	row.StateGuard = TodoSupervisionGuard{CoveredByTarget: targetID, CoveredByScope: &CoveredByScopeGuard{Fingerprint: fp, RequireActiveAgent: true}}
+	if err := d.PutTodoSupervision(ctx, row); err != nil {
+		t.Fatalf("matching scope should commit ledger+edge: %v", err)
+	}
+	if got, _ := d.GetTodo(ctx, sourceID); got.CoveredBy != targetID {
+		t.Fatalf("edge missing after atomic commit: %q", got.CoveredBy)
+	}
+	rows, err := d.ListTodoSupervision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sup TodoSupervisionRow
+	for _, r := range rows {
+		if r.TodoID == sourceID {
+			sup = r
+		}
+	}
+	if sup.State != "parked" {
+		t.Fatalf("parked ledger missing: state=%q", sup.State)
+	}
+
+	// Drift the target scope after the fingerprint was issued; a second ledger write with the stale guard must
+	// roll back so neither the new ledger state nor a covered_by edge is visible.
+	if _, err := d.pool.Exec(ctx, `UPDATE todos SET title=$2 WHERE id=$1`, targetID, "Unrelated docs"); err != nil {
+		t.Fatal(err)
+	}
+	row2 := TodoSupervisionRow{
+		TodoID: sourceID, Supervisor: "conv1", State: "parked",
+		Reviews: json.RawMessage(`[{"verdict":"parked","note":"second"}]`), UpdatedAt: now.Add(time.Minute),
+	}
+	row2.StateGuard = TodoSupervisionGuard{CoveredByTarget: targetID, CoveredByScope: &CoveredByScopeGuard{Fingerprint: fp, RequireActiveAgent: true}}
+	if err := d.PutTodoSupervision(ctx, row2); !errors.Is(err, ErrTodoCoveredByChanged) {
+		t.Fatalf("drifted scope must roll back with ErrTodoCoveredByChanged, got %v", err)
+	}
+	rows2, _ := d.ListTodoSupervision(ctx)
+	var sup2 TodoSupervisionRow
+	for _, r := range rows2 {
+		if r.TodoID == sourceID {
+			sup2 = r
+		}
+	}
+	if strings.Contains(string(sup2.Reviews), "second") {
+		t.Fatalf("ledger changed despite rollback: %s", sup2.Reviews)
+	}
+
+	// Restore scope, then release the last active agent: must roll back too.
+	if _, err := d.pool.Exec(ctx, `UPDATE todos SET title=$2 WHERE id=$1`, targetID, "Run production smoke tests"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReleaseTodoAgent(ctx, targetID, "box", "worker-b", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	row3 := TodoSupervisionRow{
+		TodoID: sourceID, Supervisor: "conv1", State: "parked",
+		Reviews: json.RawMessage(`[{"verdict":"parked","note":"third"}]`), UpdatedAt: now.Add(2 * time.Minute),
+	}
+	row3.StateGuard = TodoSupervisionGuard{CoveredByTarget: targetID, CoveredByScope: &CoveredByScopeGuard{Fingerprint: fp, RequireActiveAgent: true}}
+	if err := d.PutTodoSupervision(ctx, row3); !errors.Is(err, ErrTodoCoveredByChanged) {
+		t.Fatalf("agent release must roll back with ErrTodoCoveredByChanged, got %v", err)
 	}
 }

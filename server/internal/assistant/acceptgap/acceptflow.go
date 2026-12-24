@@ -155,35 +155,22 @@ func (d Disposition) closeoutFollowUpCovers(gap Gap) bool {
 	if d.followUpID == "" || strings.TrimSpace(d.scope) == "" || !d.followUpKnown || len(d.followUp) == 0 {
 		return false
 	}
-	scopeParts := ScopeParts(d.scope)
-	// The linked carrier's own text is the authoritative hand-off: at least one carrier part must strictly
-	// carry every distinctive token of the Closeout gap (requirement -> candidate, no reversal). A short or
-	// swapped carrier (staging/cancellation) cannot pass this.
-	carrierCovers := false
+	// Both sides must bind to THIS gap independently. A title covering the gap must not be paired with an
+	// unrelated deferred_scope/notes split (e.g. title "Verify backups" + scope/notes "Update documentation").
+	scopeCovers, carrierCovers := false, false
+	for _, s := range ScopeParts(d.scope) {
+		if CoversRequirement(gap.text, s) {
+			scopeCovers = true
+			break
+		}
+	}
 	for _, part := range d.followUp {
 		if CoversRequirement(gap.text, part) {
 			carrierCovers = true
 			break
 		}
 	}
-	if !carrierCovers {
-		return false
-	}
-	// The deferred scope must name the same work. It may be the full gap wording, or a canonical clause/title
-	// whose identity is carried by a carrier part (a multi-clause scope naming "Production canary validation"
-	// while the carrier note details the live-cluster validation). The carrier strict-cover above is what keeps
-	// a generic scope from redirecting the gap to unrelated work.
-	for _, scope := range scopeParts {
-		if CoversRequirement(gap.text, scope) {
-			return true
-		}
-		for _, part := range d.followUp {
-			if CoversRequirement(scope, part) {
-				return true
-			}
-		}
-	}
-	return false
+	return scopeCovers && carrierCovers
 }
 
 // strictCheckBridgeCovered reports whether an unmet check's stable criterion may contribute its criterion

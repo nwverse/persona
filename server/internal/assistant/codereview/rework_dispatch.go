@@ -63,6 +63,25 @@ func CancelReworkDispatch(r *assistantwire.ReworkState) bool {
 	return true
 }
 
+// CancelReworkDispatchAttempt clears the pending attempt only when its full binding matches the failing attempt.
+// A failure before the target was chosen (empty identity) or a stale attempt's failure never cancels a newer pending.
+func CancelReworkDispatchAttempt(r *assistantwire.ReworkState, token, reviewID string, reviewRound int, machine, session string) bool {
+	d := r.ReworkDispatch
+	if d.PendingAt.IsZero() || machine == "" || session == "" {
+		return false
+	}
+	if d.PendingMachine != machine || d.PendingSession != session {
+		return false
+	}
+	if d.AttemptToken != "" {
+		if token != d.AttemptToken || d.ReviewID != assistantwire.AutoReviewID(reviewID) || d.ReviewRound != reviewRound {
+			return false
+		}
+	}
+	r.ReworkDispatch = assistantwire.ReworkDispatch{}
+	return true
+}
+
 // ConfirmReworkDispatch records the delivery receipt only when it matches the active attempt's full binding
 // (token, review run/round and exact target machine/session). An old attempt's late receipt carries its own token
 // and is ignored. It joins an early turn only when that turn came from the same target and not before the attempt.
@@ -72,14 +91,20 @@ func ConfirmReworkDispatch(r *assistantwire.ReworkState, now time.Time, token, r
 	if d.PendingAt.IsZero() || machine == "" || session == "" {
 		return false
 	}
-	if d.AttemptToken != "" && token != d.AttemptToken {
-		return false
-	}
-	if d.ReviewID != "" && d.ReviewID != assistantwire.AutoReviewID(reviewID) {
-		return false
-	}
-	if d.ReviewRound != 0 && reviewRound != d.ReviewRound {
-		return false
+	newStyle := d.AttemptToken != ""
+	if newStyle {
+		// New-style binding: compare round strictly, including round 0, so round 0 and round 1 never alias.
+		if token != d.AttemptToken || d.ReviewID != assistantwire.AutoReviewID(reviewID) || reviewRound != d.ReviewRound {
+			return false
+		}
+	} else {
+		// Legacy pending written before attempt binding existed: retain wildcard compatibility.
+		if d.ReviewID != "" && d.ReviewID != assistantwire.AutoReviewID(reviewID) {
+			return false
+		}
+		if d.ReviewRound != 0 && reviewRound != d.ReviewRound {
+			return false
+		}
 	}
 	if d.PendingMachine != machine || d.PendingSession != session {
 		return false
@@ -145,28 +170,103 @@ func BindCurrentEscalatedReworkTarget(r *assistantwire.ReworkState, now time.Tim
 	return BindEscalatedReworkTarget(r, now, machine, session)
 }
 
+// BeginEscalationWatch arms the early-turn cache before launching a replacement candidate. It does not clear the
+// current pending attempt; the later fresh bind decides whether the handoff supersedes it.
+func BeginEscalationWatch(r *assistantwire.ReworkState, now time.Time, reviewID string, reviewRound int, priorToken string) {
+	if r == nil {
+		return
+	}
+	r.Escalation = &assistantwire.EscalationWatch{
+		StartedAt: now.UTC(), ReviewID: assistantwire.AutoReviewID(reviewID), ReviewRound: reviewRound, PriorToken: priorToken,
+	}
+}
+
+// ObserveEscalationTurn caches the first eligible worker turn observed while a handoff is in flight. The exact
+// source is stored so the bind can join only the matching new candidate.
+func ObserveEscalationTurn(r *assistantwire.ReworkState, now time.Time, machine, session string) bool {
+	w := r.Escalation
+	if w == nil || machine == "" || session == "" || !w.TurnSeenAt.IsZero() {
+		return false
+	}
+	w.TurnMachine, w.TurnSession, w.TurnSeenAt = machine, session, now.UTC()
+	return true
+}
+
+// BindFreshEscalatedTarget validates that the handoff still targets the same review round and was not superseded by
+// a newer rework attempt. A stale handoff returns false WITHOUT resetting any pending state. A fresh handoff binds
+// the new confirmed target and immediately joins a cached first turn from that exact target.
+func BindFreshEscalatedTarget(r *assistantwire.ReworkState, now time.Time, machine, session, reviewID string, reviewRound int) bool {
+	w := r.Escalation
+	if w == nil || machine == "" || session == "" {
+		return false
+	}
+	if w.ReviewID != assistantwire.AutoReviewID(reviewID) || w.ReviewRound != reviewRound {
+		return false
+	}
+	// A different pending attempt registered after the watch was armed supersedes this handoff. This includes the
+	// case where the watch was armed with no prior token: any pending attempt appearing in the window is newer.
+	if d := r.ReworkDispatch; !d.PendingAt.IsZero() && d.AttemptToken != w.PriorToken {
+		return false
+	}
+	cached := !w.TurnSeenAt.IsZero() && w.TurnMachine == machine && w.TurnSession == session && !w.TurnSeenAt.Before(w.StartedAt)
+	startedAt := w.TurnSeenAt
+	r.Escalation = nil
+	ResetReworkAttempt(r)
+	r.ReworkDispatchedAt = now.UTC()
+	r.ReworkTargetMachine, r.ReworkTargetSession = machine, session
+	if cached {
+		r.ReworkStartedAt = startedAt
+	}
+	return true
+}
+
+// ClearEscalationWatch discards a stale/finished watch without touching the pending attempt or confirmed target.
+func ClearEscalationWatch(r *assistantwire.ReworkState) {
+	if r != nil {
+		r.Escalation = nil
+	}
+}
+
 type reworkTargetBoundKey struct{}
 
 // WithReworkTargetBound carries a callback invoked once the concrete send target (machine, session) is selected,
 // before the send and before any early turn can be observed. It lets callers register a target-bound pending
-// attempt instead of an empty-target one.
-func WithReworkTargetBound(ctx context.Context, fn func(context.Context, string, string)) context.Context {
+// attempt instead of an empty-target one. A non-nil error aborts the send so a failed registration never proceeds.
+func WithReworkTargetBound(ctx context.Context, fn func(context.Context, string, string) error) context.Context {
 	if fn == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, reworkTargetBoundKey{}, fn)
 }
 
-// NotifyReworkTargetBound invokes the target-bound callback when present.
-func NotifyReworkTargetBound(ctx context.Context, machine, session string) {
-	if fn, _ := ctx.Value(reworkTargetBoundKey{}).(func(context.Context, string, string)); fn != nil {
-		fn(ctx, machine, session)
+// NotifyReworkTargetBound invokes the target-bound callback when present and returns its error.
+func NotifyReworkTargetBound(ctx context.Context, machine, session string) error {
+	if fn, _ := ctx.Value(reworkTargetBoundKey{}).(func(context.Context, string, string) error); fn != nil {
+		return fn(ctx, machine, session)
+	}
+	return nil
+}
+
+type reworkSendFailedKey struct{}
+
+// WithReworkSendFailed carries a callback for an asynchronous (offline/resume) send failure that the synchronous
+// caller cannot observe, so the rework attempt can be conditionally cleaned up.
+func WithReworkSendFailed(ctx context.Context, fn func(context.Context, proto.Session, error)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, reworkSendFailedKey{}, fn)
+}
+
+// NotifyReworkSendFailed invokes the async send-failure callback when present.
+func NotifyReworkSendFailed(ctx context.Context, c proto.Session, err error) {
+	if fn, _ := ctx.Value(reworkSendFailedKey{}).(func(context.Context, proto.Session, error)); fn != nil {
+		fn(ctx, c, err)
 	}
 }
 
 type reworkDeliveredKey struct{}
 
-// WorkerTurn is the eligibility view of one task agent for a rework turn check.
 // WorkerTurn is the eligibility view of one task agent for a rework turn check. Fields stay unexported so the
 // application package does not add an exported-field record; callers build it through NewWorkerTurn.
 type WorkerTurn struct {

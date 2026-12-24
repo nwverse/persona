@@ -201,3 +201,102 @@ func TestBindEscalatedReworkTargetReplacesStaleTarget(t *testing.T) {
 		t.Fatal("new ladder worker B must confirm the round")
 	}
 }
+
+func TestConfirmRoundZeroIsNotWildcard(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	// First review round is 0 with an explicit token.
+	if !BeginReworkDispatch(&r, now, "rv_1", 0, "tok-0", "box", "B") {
+		t.Fatal("begin round 0 failed")
+	}
+	// A receipt claiming round 1 must not consume the round-0 pending.
+	if ConfirmReworkDispatch(&r, now.Add(time.Second), "tok-0", "rv_1", 1, "box", "B") {
+		t.Fatal("round 1 receipt matched a round 0 pending")
+	}
+	if !ReworkDispatchPending(r.ReworkDispatch) {
+		t.Fatal("mismatched receipt must leave the pending attempt")
+	}
+	// Correct round 0 confirms.
+	if !ConfirmReworkDispatch(&r, now.Add(time.Second), "tok-0", "rv_1", 0, "box", "B") {
+		t.Fatal("round 0 receipt should confirm")
+	}
+}
+
+func TestCancelAttemptGuardsTupleAndStaleFailures(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	BeginReworkDispatch(&r, now, "rv_1", 0, "tok-1", "box", "A")
+	// Failure before a target exists never cancels.
+	if CancelReworkDispatchAttempt(&r, "tok-1", "rv_1", 0, "", "") {
+		t.Fatal("empty-target cleanup must not touch pending")
+	}
+	// Old attempt failure with wrong token does not clear.
+	if CancelReworkDispatchAttempt(&r, "tok-old", "rv_1", 0, "box", "A") {
+		t.Fatal("stale token cleanup cleared the current pending")
+	}
+	// Simulate a newer attempt #2 after #1.
+	if !CancelReworkDispatchAttempt(&r, "tok-1", "rv_1", 0, "box", "A") {
+		t.Fatal("matching attempt #1 should cancel")
+	}
+	BeginReworkDispatch(&r, now.Add(time.Minute), "rv_1", 0, "tok-2", "box", "B")
+	// Attempt #1's late failure must not clear attempt #2.
+	if CancelReworkDispatchAttempt(&r, "tok-1", "rv_1", 0, "box", "A") {
+		t.Fatal("old attempt #1 failure cleared attempt #2")
+	}
+	if !ReworkDispatchPending(r.ReworkDispatch) {
+		t.Fatal("attempt #2 pending must survive")
+	}
+	if !CancelReworkDispatchAttempt(&r, "tok-2", "rv_1", 0, "box", "B") {
+		t.Fatal("matching attempt #2 cleanup failed")
+	}
+}
+
+func TestEscalationWatchJoinsCachedFirstTurnAndRejectsStale(t *testing.T) {
+	base := time.Now().UTC()
+	var r assistantwire.ReworkState
+	BeginReworkDispatch(&r, base, "rv_1", 0, "tok-old", "box", "A")
+	BeginEscalationWatch(&r, base, "rv_1", 0, "tok-old")
+	// Candidate B's first turn arrives after linking, before bind.
+	if !ObserveEscalationTurn(&r, base.Add(200*time.Millisecond), "box", "B") {
+		t.Fatal("B early turn should be cached")
+	}
+	// Old worker A event is cached only if it arrives (different source); it must not join B.
+	ObserveEscalationTurn(&r, base.Add(100*time.Millisecond), "box", "A") // first cached wins; B already set
+	// Fresh bind to B joins the cached B turn.
+	if !BindFreshEscalatedTarget(&r, base.Add(time.Second), "box", "B", "rv_1", 0) {
+		t.Fatal("fresh escalation bind failed")
+	}
+	if r.ReworkTargetSession != "B" || r.ReworkStartedAt.IsZero() {
+		t.Fatalf("B target not bound/joined: %+v", r)
+	}
+	if !r.ReworkStartedAt.Equal(base.Add(200 * time.Millisecond)) {
+		t.Fatalf("joined wrong turn time: %v", r.ReworkStartedAt)
+	}
+	if r.Escalation != nil {
+		t.Fatal("watch must be cleared after bind")
+	}
+
+	// Stale handoff: a newer pending token supersedes the watch; bind refuses without resetting.
+	var r2 assistantwire.ReworkState
+	BeginReworkDispatch(&r2, base, "rv_1", 0, "tok-old", "box", "A")
+	BeginEscalationWatch(&r2, base, "rv_1", 0, "tok-old")
+	ResetReworkAttempt(&r2)
+	BeginReworkDispatch(&r2, base.Add(time.Minute), "rv_1", 0, "tok-new", "box", "C")
+	if BindFreshEscalatedTarget(&r2, base.Add(2*time.Minute), "box", "B", "rv_1", 0) {
+		t.Fatal("stale handoff must not bind over a newer pending")
+	}
+	if r2.ReworkDispatch.AttemptToken != "tok-new" {
+		t.Fatal("stale handoff reset the newer pending")
+	}
+
+	// A watch armed with no prior pending token must still lose to an attempt that appears during the window.
+	var r3 assistantwire.ReworkState
+	BeginEscalationWatch(&r3, base, "rv_2", 1, "")
+	BeginReworkDispatch(&r3, base.Add(time.Second), "rv_2", 1, "tok-late", "box", "C")
+	if BindFreshEscalatedTarget(&r3, base.Add(2*time.Second), "box", "B", "rv_2", 1) {
+		t.Fatal("handoff must not bind over a pending attempt that appeared after an empty-prior arm")
+	}
+	if r3.ReworkDispatch.AttemptToken != "tok-late" || r3.Escalation == nil {
+		t.Fatalf("newer pending/watch must survive stale bind: %+v", r3)
+	}
+}

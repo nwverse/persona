@@ -791,7 +791,7 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
 			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
 			v.AutoReview.Error = reason
-			codereview.CancelReworkDispatch(&v.AutoReview.ReworkState)
+			codereview.CancelReworkDispatchAttempt(&v.AutoReview.ReworkState, attemptToken, run.ID, run.Round, worker.MachineID, worker.SessionID)
 			if before.AutoReview != nil {
 				v.AutoReview.ReworkRound = before.AutoReview.ReworkRound
 			}
@@ -922,7 +922,10 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 		if a.ID != id || !a.ReworkStartedAt.IsZero() || v.Round <= a.Round || (a.State != autoBlocking && a.State != autoFailed) {
 			return false
 		}
-		return codereview.ApplyReworkTurn(&a.ReworkState, now, machine, session, codereview.IsActiveReworkWorker(machine, session, a.MachineID, a.SessionID, func(m string) bool { return s.sameMachine(m, machine) }, workers))
+		eligible := codereview.IsActiveReworkWorker(machine, session, a.MachineID, a.SessionID, func(m string) bool { return s.sameMachine(m, machine) }, workers)
+		applied := codereview.ApplyReworkTurn(&a.ReworkState, now, machine, session, eligible)
+		cached := eligible && a.Escalation != nil && codereview.ObserveEscalationTurn(&a.ReworkState, now, machine, session)
+		return applied || cached
 	})
 }
 func (s *Service) reworkWorkerViews(ctx context.Context, t Todo) []codereview.WorkerTurn {
@@ -947,25 +950,43 @@ func (s *Service) updateReviewRework(ctx context.Context, todoID string, change 
 }
 
 func (s *Service) sendReviewRework(ctx context.Context, t Todo, text string) (string, error) {
-	var attemptToken string
+	token := randomHex(12)
+	var boundMachine, boundSession string
 	isRework := func(v *Supervision, a *AutoReview) bool {
 		return v.State == reviewRework && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed)
 	}
-	sendCtx := codereview.WithReworkTargetBound(ctx, func(bctx context.Context, machine, session string) {
-		token := randomHex(12)
-		attemptToken = token
-		s.updateReviewRework(bctx, t.ID, func(v *Supervision, a *AutoReview) bool {
-			return isRework(v, a) && codereview.BeginManualReworkDispatch(&a.ReworkState, time.Now().UTC(), a.ID, a.Round, token, machine, session)
+	cleanup := func(cctx context.Context, machine, session string) {
+		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+			return codereview.CancelReworkDispatchAttempt(&a.ReworkState, token, a.ID, a.Round, machine, session)
 		})
+	}
+	sendCtx := codereview.WithReworkTargetBound(ctx, func(bctx context.Context, machine, session string) error {
+		boundMachine, boundSession = machine, session
+		var reject error
+		_, _, err := s.updateSupervisionGuarded(bctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
+			if v.AutoReview == nil || !isRework(v, v.AutoReview) {
+				return false
+			}
+			if !codereview.BeginManualReworkDispatch(&v.AutoReview.ReworkState, time.Now().UTC(), v.AutoReview.ID, v.AutoReview.Round, token, machine, session) {
+				reject = db.ErrTodoSupervisionChanged // tracking expected but the attempt was rejected
+				return false
+			}
+			return true
+		})
+		if err != nil {
+			return err // persistence failure: never send unregistered
+		}
+		return reject
 	})
 	sendCtx = codereview.WithReworkDelivered(sendCtx, func(cctx context.Context, c proto.Session) {
 		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
-			return isRework(v, a) && codereview.ConfirmReworkDispatch(&a.ReworkState, time.Now().UTC(), attemptToken, a.ID, a.Round, c.MachineID, c.SessionID)
+			return isRework(v, a) && codereview.ConfirmReworkDispatch(&a.ReworkState, time.Now().UTC(), token, a.ID, a.Round, c.MachineID, c.SessionID)
 		})
 	})
+	sendCtx = codereview.WithReworkSendFailed(sendCtx, func(cctx context.Context, c proto.Session, _ error) { cleanup(cctx, c.MachineID, c.SessionID) })
 	sent, err := s.sendToTask(sendCtx, t, text)
 	if err != nil {
-		s.updateReviewRework(ctx, t.ID, func(_ *Supervision, a *AutoReview) bool { return codereview.CancelReworkDispatch(&a.ReworkState) })
+		cleanup(ctx, boundMachine, boundSession)
 	}
 	return sent, err
 }

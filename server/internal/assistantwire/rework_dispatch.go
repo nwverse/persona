@@ -37,6 +37,19 @@ func (d ReworkDispatch) MatchesTarget(machine, session string) bool {
 	return machine != "" && session != "" && d.PendingMachine == machine && d.PendingSession == session
 }
 
+// EscalationWatch caches the first turn of a replacement candidate that arrives in the window between launching
+// the escalation handoff and binding its confirmed rework target. The cached source joins only when it matches the
+// bound new target; an old worker's early event is retained but never joins.
+type EscalationWatch struct {
+	StartedAt   time.Time    `json:"started_at,omitzero"`
+	ReviewID    AutoReviewID `json:"review_id,omitempty"`
+	ReviewRound int          `json:"review_round,omitempty"`
+	PriorToken  string       `json:"prior_token,omitempty"`
+	TurnMachine string       `json:"turn_machine,omitempty"`
+	TurnSession string       `json:"turn_session,omitempty"`
+	TurnSeenAt  time.Time    `json:"turn_seen_at,omitzero"`
+}
+
 // ReworkState is the rework delivery and confirmation state embedded in an auto-review ledger record.
 type ReworkState struct {
 	ReworkStartedAt     time.Time `json:"rework_started_at,omitzero"`
@@ -45,8 +58,9 @@ type ReworkState struct {
 	ReworkTargetMachine string    `json:"rework_target_machine,omitempty"`
 	// ReworkAttemptSeq is the monotonic sequence of registered delivery attempts, kept outside the
 	// cleared pending record so retries never reuse an attempt number.
-	ReworkAttemptSeq int            `json:"rework_attempt_seq,omitempty"`
-	ReworkDispatch   ReworkDispatch `json:"rework_dispatch,omitzero"`
+	ReworkAttemptSeq int              `json:"rework_attempt_seq,omitempty"`
+	ReworkDispatch   ReworkDispatch   `json:"rework_dispatch,omitzero"`
+	Escalation       *EscalationWatch `json:"escalation,omitempty"`
 }
 
 // ConfirmedTarget reports the confirmed delivery target tuple and dispatch time.

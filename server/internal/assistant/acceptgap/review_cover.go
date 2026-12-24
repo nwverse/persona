@@ -54,6 +54,10 @@ func anyPartCovers(parts []string, requirement string) bool {
 // candidate. The relation is strictly one-way: candidate may contain extra words but must not drop or swap any
 // requirement token. A requirement with no substantive token fails closed.
 func CoversRequirement(requirement, candidate string) bool {
+	// Opposite negation polarity is never a cover: "Enable logging" != "Do not enable logging" in either direction.
+	if polarityConflict(requirement, candidate) {
+		return false
+	}
 	req := bindingTokens(requirement)
 	if len(req) == 0 {
 		return false
@@ -126,34 +130,73 @@ var positionLineSuffix = `(?:(?::\d+(?:-\d+)?)|(?:#L?\d+(?:-L?\d+)?))*$`
 // optionally followed by line references.
 var positionFileRef = regexp.MustCompile(`^[\w.\-@+]+?\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|md|markdown|json|yaml|yml|sql|sh|bash|zsh|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|hh|rb|php|cs|css|scss|less|html|htm|vue|svelte|toml|xml|proto|graphql|gql|txt|csv|tsv|lock|mod|sum|gradle|properties|env|ini|cfg|conf)` + positionLineSuffix)
 
-// isPositionMetadata reports whether chunk is a genuine position reference (a path containing a
-// separator, or a file name with a recognized extension and optional line reference). Ordinary
-// sentence-final words ("acceptance.") and dotted semantic identifiers or configuration keys
-// ("tasks.require_owner_acceptance") are NOT metadata and keep participating in strict binding.
+// lineRefSuffix matches one or more trailing line references such as ":123", ":10-20", "#L42" or "#L1-L9".
+var lineRefSuffix = regexp.MustCompile(`(?:(?::\d+(?:-\d+)?)|(?:#L?\d+(?:-L?\d+)?))+$`)
+
+// pathExtensionRE matches a recognized source/config/doc extension on a path's final segment.
+var pathExtensionRE = regexp.MustCompile(`(?i)\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|md|markdown|json|yaml|yml|toml|sql|sh|bash|zsh|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|hh|rb|php|cs|css|scss|less|html|htm|vue|svelte|proto|txt|csv|tsv|xml|lock|mod|sum|env|ini|cfg|conf)$`)
+
+// isPositionMetadata reports whether chunk is a genuine position reference: a file name with a recognized
+// extension/line reference, or a multi-segment path carrying such a suffix. Ordinary slash phrases that are part
+// of the work identity ("backup/restore", "login/logout", "read/write", "blocking/failed", "Missing/Waiting") are
+// NOT metadata and keep participating in strict binding. Dotted semantic identifiers ("tasks.require_owner_acceptance")
+// and sentence-final words ("acceptance.") are likewise substantive.
 func isPositionMetadata(chunk string) bool {
 	s := strings.Trim(chunk, " \t\r\n.\"'`;:!?")
 	if s == "" {
 		return false
 	}
 	if strings.ContainsAny(s, `/\`) {
-		return true
+		hadLineRef := lineRefSuffix.MatchString(s)
+		core := lineRefSuffix.ReplaceAllString(s, "")
+		if hadLineRef {
+			return true
+		}
+		last := core
+		if i := strings.LastIndexAny(core, `/\`); i >= 0 {
+			last = core[i+1:]
+		}
+		if pathExtensionRE.MatchString(last) {
+			return true
+		}
+		// Explicit absolute/relative multi-segment path ("/usr/bin/x", "./a/b", "../a/b").
+		if (strings.HasPrefix(core, "./") || strings.HasPrefix(core, "../") || strings.HasPrefix(core, "/")) &&
+			strings.ContainsAny(core, `/\`) && len(strings.FieldsFunc(core, func(r rune) bool { return r == '/' || r == '\\' })) >= 2 {
+			return true
+		}
+		return false
 	}
 	return positionFileRef.MatchString(s)
 }
 
-// strictStopwords are pure function words that never identify work. Light framing verbs that merely introduce an
-// action ("run", "complete") are non-identity too; content verbs such as add/fix/delete/migrate remain required.
+// negationRE matches negation/polarity markers in raw statement text, including contractions whose apostrophe is
+// split by tokenization. Polarity is checked on the phrase, not on individual filtered tokens.
+var negationRE = regexp.MustCompile(`(?i)(?:^|[\s\-/])(?:not|no|never|without|none|don'?t|dont|cannot|can'?t|cant|won'?t|wont|mustn'?t|shouldn'?t|isn'?t|aren'?t|doesn'?t|didn'?t|wouldn'?t|couldn'?t)(?:$|[\s\-/])`)
+
+// isNegated reports whether text expresses a negative polarity.
+func isNegated(text string) bool {
+	return negationRE.MatchString(" " + strings.ToLower(text) + " ")
+}
+
+// polarityConflict reports whether requirement and candidate carry opposite negation polarity, e.g.
+// "Enable logging" vs "Do not enable logging".
+func polarityConflict(requirement, candidate string) bool {
+	return isNegated(requirement) != isNegated(candidate)
+}
+
+// strictStopwords are pure function words that never identify work. Negation and polarity/direction words are
+// deliberately retained so "Do not enable logging" stays distinct from "Enable logging". Light framing verbs
+// ("run", "complete") are non-identity framing; content verbs such as add/fix/delete/migrate/enable remain required.
 var strictStopwords = map[string]struct{}{
 	"a": {}, "an": {}, "the": {}, "to": {}, "for": {}, "of": {}, "in": {}, "on": {}, "at": {},
 	"by": {}, "with": {}, "and": {}, "or": {}, "is": {}, "are": {}, "was": {}, "were": {}, "been": {},
 	"be": {}, "this": {}, "that": {},
 	"as": {}, "it": {}, "its": {}, "from": {}, "into": {}, "than": {}, "then": {}, "but": {}, "if": {},
-	"when": {}, "while": {}, "via": {}, "per": {}, "up": {}, "out": {}, "off": {}, "about": {}, "after": {},
-	"before": {}, "between": {}, "through": {}, "over": {}, "under": {}, "again": {}, "very": {},
-	"not": {}, "no": {},
+	"when": {}, "while": {}, "via": {}, "per": {}, "up": {}, "out": {}, "off": {}, "about": {},
+	"between": {}, "through": {}, "over": {}, "under": {}, "again": {}, "very": {},
 	// Light action framing that does not distinguish one work item from another.
 	"run": {}, "runs": {}, "ran": {}, "complete": {}, "completes": {}, "completed": {}, "finish": {},
-	"finishes": {}, "finished": {}, "do": {}, "does": {}, "done": {}, "make": {}, "makes": {}, "made": {},
+	"finishes": {}, "finished": {}, "make": {}, "makes": {}, "made": {},
 }
 
 // strictWordTokens extracts identity tokens from one already-classified body chunk. Latin words keep at least two

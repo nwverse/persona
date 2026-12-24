@@ -139,3 +139,46 @@ func TestIsPositionMetadataClassification(t *testing.T) {
 		}
 	}
 }
+
+// TestSlashPhraseIsIdentityNotPosition pins the narrowed slash-metadata rule: slash-separated work nouns stay
+// identity tokens while real path/line suffixes remain position metadata.
+func TestSlashPhraseIsIdentityNotPosition(t *testing.T) {
+	for _, chunk := range []string{"backup/restore", "login/logout", "read/write", "blocking/failed", "Missing/Waiting"} {
+		if isPositionMetadata(chunk) {
+			t.Fatalf("%q must be a substantive slash phrase, not position metadata", chunk)
+		}
+	}
+	for _, chunk := range []string{"server/acceptance.go:123", "internal/assistant/x.go", "./docs/README.md", "/usr/local/bin/personad", "../foo/bar"} {
+		if !isPositionMetadata(chunk) {
+			t.Fatalf("%q must be position metadata", chunk)
+		}
+	}
+	if !CoversRequirement("Verify backup/restore", "Verify backup/restore") {
+		t.Fatal("identical slash phrase must cover itself")
+	}
+	if CoversRequirement("Verify backup/restore", "Verify login/logout") {
+		t.Fatal("backup/restore must not be covered by login/logout")
+	}
+	if !CoversRequirement("Verify backup/restore", "server/internal/x.go:133 Verify backup/restore") {
+		t.Fatal("body slash phrase after a real path prefix must still bind")
+	}
+}
+
+// TestCoversRequirementPolarityConsistent pins negation polarity in both directions.
+func TestCoversRequirementPolarityConsistent(t *testing.T) {
+	if CoversRequirement("Enable logging", "Do not enable logging") {
+		t.Fatal("Enable logging must not be covered by Do not enable logging")
+	}
+	if CoversRequirement("Do not enable logging", "Enable logging") {
+		t.Fatal("Do not enable logging must not be covered by Enable logging")
+	}
+	if !CoversRequirement("Do not enable logging", "Do not enable logging") {
+		t.Fatal("identical negated statement must cover itself")
+	}
+	if !CoversRequirement("Enable logging", "Enable logging") {
+		t.Fatal("identical affirmative statement must cover itself")
+	}
+	if CoversRequirement("Do not enable logging", "Enable logging now") {
+		t.Fatal("negated requirement must not be covered by an affirmative candidate")
+	}
+}

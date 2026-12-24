@@ -149,7 +149,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 							"todo_id":           "todo_parent",
 							"verdict":           "accepted",
 							"note":              "Code fix verified; remaining post-merge items split to linked follow-up.",
-							"deferred_scope":    "Post-merge release follow-up",
+							"deferred_scope":    closeoutCase.value,
 							"follow_up_todo_id": "todo_follow",
 							"checks": []map[string]any{{
 								"criterion": c1,
@@ -158,7 +158,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 							}},
 						})
 						if res.IsError {
-							t.Fatalf("expected acceptance when deferred_scope names follow-up title whose notes cover the gap, got error: %s", toolResultText(res))
+							t.Fatalf("expected acceptance when deferred_scope and follow-up both cover the gap, got error: %s", toolResultText(res))
 						}
 						row, err := fx.store.GetTodo(t.Context(), "todo_parent")
 						if err != nil || row == nil || row.DoneAt == nil {
@@ -207,6 +207,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					fx.seedTodo(db.TodoRow{
 						ID:     "todo_follow",
 						Title:  "Run production canary validation",
+						Notes:  tc.gapLine,
 						PartOf: "todo_parent",
 						Origin: "conv1",
 					}, nil)
@@ -215,7 +216,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 						"todo_id":           "todo_parent",
 						"verdict":           "accepted",
 						"note":              "Code fix verified; canary validation split to linked follow-up.",
-						"deferred_scope":    c2,
+						"deferred_scope":    c2 + " " + tc.gapLine,
 						"follow_up_todo_id": "todo_follow",
 						"checks": []map[string]any{
 							{"criterion": c1, "met": true, "evidence": "Unit tests passed."},
@@ -259,7 +260,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					"todo_id":           "todo_parent",
 					"verdict":           "accepted",
 					"note":              "主干代码已合入，线上灰度验收拆分至跟进任务。",
-					"deferred_scope":    c2,
+					"deferred_scope":    c2 + " Production canary validation on live release",
 					"follow_up_todo_id": "todo_follow",
 					"checks": []map[string]any{
 						{"criterion": c1, "met": true, "evidence": "PR merged."},
@@ -267,7 +268,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					},
 				})
 				if res.IsError {
-					t.Fatalf("expected covered check to settle matching cross-language closeout, got error: %s", toolResultText(res))
+					t.Fatalf("expected scope and carrier to bind the cross-language closeout, got error: %s", toolResultText(res))
 				}
 			})
 
@@ -350,7 +351,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 				fx.seedTodo(db.TodoRow{
 					ID:     "todo_follow",
 					Title:  "Post-merge rollout verification",
-					Notes:  "Production canary validation on live release cluster.\nTelemetry alert pipeline verification pending real traffic.",
+					Notes:  "Production canary validation was not run on live release cluster.\nTelemetry alert pipeline verification pending real traffic.",
 					PartOf: "todo_parent",
 					Origin: "conv1",
 				}, nil)
@@ -359,7 +360,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					"todo_id":           "todo_parent",
 					"verdict":           "accepted",
 					"note":              "Code fix verified; remaining checks moved to follow-up.",
-					"deferred_scope":    "Production canary validation; Telemetry alert pipeline verification; Rollback rehearsal",
+					"deferred_scope":    "Production canary validation was not run on live release cluster; Telemetry alert pipeline verification pending real traffic",
 					"follow_up_todo_id": "todo_follow",
 					"checks": []map[string]any{
 						{"criterion": c1, "met": true, "evidence": "Tests passed."},
@@ -471,7 +472,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					"todo_id":           "todo_parent",
 					"verdict":           "accepted",
 					"note":              "Code fix verified; cluster validation handed to active follow-up.",
-					"deferred_scope":    "Post-merge follow-up",
+					"deferred_scope":    "Complete production validation on real release cluster",
 					"follow_up_todo_id": "todo_follow",
 					"follow_up_mode":    taskapp.FollowUpModeFixNow,
 					"checks": []map[string]any{
@@ -479,7 +480,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 					},
 				})
 				if res.IsError {
-					t.Fatalf("expected follow-up done_when to cover gap when title is named, got error: %s", toolResultText(res))
+					t.Fatalf("expected follow-up done_when and scope to cover the gap, got error: %s", toolResultText(res))
 				}
 			})
 		}

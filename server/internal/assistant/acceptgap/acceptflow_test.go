@@ -39,7 +39,7 @@ func TestCloseoutGapGatingDispositions(t *testing.T) {
 	})
 
 	t.Run("linked follow-up covers closeout gap", func(t *testing.T) {
-		d := NewDisposition(doneWhen, "Complete production validation", "todo_follow").
+		d := NewDisposition(doneWhen, "Production validation on a real release cluster", "todo_follow").
 			WithFollowUp("Post-merge verification", "Production validation on a real release cluster.")
 		if err := AcceptedGapError(checks, CloseoutGaps("Production validation on a real release cluster", ""), "Accepted with linked follow-up", "", d, match); err != nil {
 			t.Fatalf("linked follow-up did not cover closeout gap: %v", err)
@@ -52,12 +52,12 @@ func TestCloseoutGapGatingDispositions(t *testing.T) {
 	t.Run("covered unmet check bridges matching closeout gap", func(t *testing.T) {
 		unmet := []assistantwire.ReviewCheck{
 			{Criterion: "Ship code fix", Met: true, Evidence: "PR merged"},
-			{Criterion: "Complete production validation", Met: false, Evidence: "Production validation is pending live release"},
+			{Criterion: "Production canary validation pending live release", Met: false, Evidence: "Production validation is pending live release"},
 		}
-		d := NewDisposition(doneWhen, "Complete production validation", "todo_follow").
-			WithFollowUp("Post-merge verification", "Production validation on a real release cluster.")
+		d := NewDisposition(doneWhen, "Production canary validation pending live release", "todo_follow").
+			WithFollowUp("Production canary validation pending live release", "Production canary validation pending live release.")
 		if err := AcceptedGapError(unmet, CloseoutGaps("", "Production canary validation pending live release"), "Split to follow-up", "", d, match); err != nil {
-			t.Fatalf("covered check evidence did not bridge closeout gap: %v", err)
+			t.Fatalf("covered check criterion did not bridge closeout gap: %v", err)
 		}
 		if err := AcceptedGapError(unmet, CloseoutGaps("", "Database migration rollback drill"), "Split to follow-up", "", d, match); err == nil {
 			t.Fatal("unrelated closeout gap must not be bridged by a covered check")
@@ -105,4 +105,33 @@ func TestCloseoutGapGatingDispositions(t *testing.T) {
 			t.Fatalf("proof=%+v original=%+v", proof, unmet)
 		}
 	})
+}
+
+// TestCloseoutFollowUpScopeAndCarrierBindSameGap pins the split-brain fix: title covering g plus unrelated
+// scope/notes cannot release g; both the deferred scope and a follow-up carrier part must cover the same gap.
+func TestCloseoutFollowUpScopeAndCarrierBindSameGap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		title  string
+		notes  string
+		scope  string
+		gap    string
+		wantOK bool
+	}{
+		{"title covers gap, scope+notes unrelated", "Verify backups", "Update documentation", "Update documentation", "Verify backups", false},
+		{"notes cover gap, title+scope unrelated", "Update documentation", "Verify backups", "Update documentation", "Verify backups", false},
+		{"both scope and carrier cover gap", "Verify backups", "Backups verified", "Verify backups", "Verify backups", true},
+		{"scope covers gap in a note", "Follow-up", "Verify backups", "Verify backups", "Verify backups", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDisposition(nil, tc.scope, "todo_follow").WithFollowUp(tc.title, tc.notes)
+			err := AcceptedGapError(nil, CloseoutGaps(tc.gap, ""), "split", "", d, func(string, string) bool { return false })
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected disposition to cover gap: %v", err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatal("split scope/carrier disposition released the gap")
+			}
+		})
+	}
 }
