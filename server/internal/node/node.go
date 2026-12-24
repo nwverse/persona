@@ -73,6 +73,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/sysmon"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -138,9 +139,8 @@ type Node struct {
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
 	desktopSeen desktopSeenStore
 
-	// bootAt: when this node started. A session whose record says it was started in a pane before this ran in the
-	// previous herdr server, so the restart is what ended it (interrupted.go).
-	bootAt time.Time
+	// boot: when this node and, when known, its computer started (zero in unit tests without node.New).
+	boot struct{ node, host time.Time }
 
 	// claudeStart, claudeReady: when set, how long a start waits for the shell to run claude, then for claude's
 	// input box, in place of claudeStartWait and claudeReadyWait (tests; claudeready.go). readyPoll replaces only
@@ -723,7 +723,6 @@ func New(version string, args ...any) (*Node, error) {
 	}
 	n := &Node{
 		Version: version,
-		bootAt:  time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
 		home:    home,
 		dir:     dir,
 		exe:     exe,
@@ -750,6 +749,7 @@ func New(version string, args ...any) (*Node, error) {
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
+	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
 	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to
 	// construct here. Nil in a build without the module; the switch is applied at each use via screenMedia().
@@ -3761,7 +3761,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
 		before := n.sessionsBefore(p.Visitor)
-		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
+		s, err := n.runAgentInPane(nodekit.WithVisitorIf(ctx, p.Visitor), p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err
 		}
@@ -4745,7 +4745,11 @@ func claudeVersion(ctx context.Context) string {
 }
 
 func claudeProbe(ctx context.Context) (version string, missing bool) {
-	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) { return loginShell(c, localClaudeVersionCommand()).Output() }, claudeProbeResult)
+	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
+		cmd := loginShell(c, localClaudeVersionCommand())
+		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
+		return cmd.Output()
+	}, claudeProbeResult)
 }
 
 func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {

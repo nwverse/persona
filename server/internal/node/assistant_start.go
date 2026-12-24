@@ -117,6 +117,9 @@ func (p *assistantProc) startFailure() error {
 	if tail == "" {
 		tail = "没有输出"
 	}
+	// The error reaches the client and the log: keys are masked, the conversation's id, which looks like one, is not.
+	id := cmp.Or(p.id, "\x00")
+	tail = strings.ReplaceAll(redactSecrets(strings.ReplaceAll(tail, id, "\x00")), "\x00", id)
 	return fmt.Errorf("%s 没有启动起来（%s 后退出），消息没有送达：%s", p.launcher, time.Since(p.born).Round(100*time.Millisecond), tail)
 }
 
@@ -211,7 +214,11 @@ func (p *assistantProc) startRefusal(err error) error {
 	if code == "" {
 		return err
 	}
-	data, _ := json.Marshal(map[string]string{"delivered": "none", "launcher": p.launcher})
+	fields := map[string]string{"delivered": "none", "launcher": p.launcher}
+	if program, ok := nodekit.LocalProgramMissing(p.launcher, tail); ok {
+		fields["program"] = program
+	}
+	data, _ := json.Marshal(fields)
 	return &rpc.Error{Code: code, Message: err.Error(), Data: data}
 }
 
@@ -816,6 +823,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if tui {
 		p.mode, p.effort = tuiMode, tuiEffort // its start flags: nothing to set by control request (syncAssistantModes)
 	}
+	local, isLocal := n.managedLauncher(launcher)
+	isLocal = isLocal && local.Local && !tui
+	if isLocal && !resume {
+		p.localFirstTurn = n.localFirstTurnOf(startCtx, launcher, configDir)
+	}
 	n.bindOwner(p)
 	liveAssistants.Store(p, struct{}{})
 	if !spare {
@@ -851,6 +863,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 				return nil, externalRefusal(startCtx, "adapter_timeout")
 			}
 			return nil, p.startFailure()
+		}
+	}
+	if isLocal {
+		if err := n.awaitLocalLauncher(startCtx, p, resume); err != nil {
+			return nil, err
 		}
 	}
 	return p, nil
@@ -893,7 +910,7 @@ func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCl
 			}
 		}
 		if strings.Contains(l, "rror") {
-			logger.Printf("assistant %s: %s", id[:8], l)
+			logger.Printf("assistant %s: %s", id[:8], redactSecrets(l))
 		}
 		if clean := strings.TrimSpace(ansiRe.ReplaceAllString(l, "")); clean != "" {
 			if tail = append(tail, clean); len(tail) > assistantStderrTail {
@@ -998,4 +1015,93 @@ func checkFixedAssistantEffort(fixed, want string) error {
 		return i18n.Err("assistant-models.err_effort_unsupported")
 	}
 	return nil
+}
+
+// A local launcher (proto.ManagedLauncher.Local) is registered as Claude Code, but what it runs is the computer's own
+// program or script, which only a start can tell about. So a conversation on one is checked twice: the program answers
+// the initialize request before the first message goes in, and a new conversation's first turn leaves its record in
+// the configuration directory the node chose.
+
+// localAnswerWait is how long a local launcher's program has to answer initialize: its script runs first (sourced
+// files, version managers), so longer than an external adapter's.
+var localAnswerWait = 30 * time.Second
+
+// localRecordWait is how long after a first turn's result the transcript may still be on its way to disk.
+const localRecordWait = 2 * time.Second
+
+// localFirstTurn is what a new conversation on a local launcher owes after its first turn: its record under dir.
+type localFirstTurn struct {
+	dir  string
+	note string // the turn error when it is not there
+}
+
+// localFirstTurnOf is the check for a new conversation of launcher whose process was given configDir ("" for Claude
+// Code's default): the directory this conversation was started in, whatever the launcher is registered with.
+func (n *Node) localFirstTurnOf(ctx context.Context, launcher, configDir string) *localFirstTurn {
+	dir := cmp.Or(configDir, filepath.Join(n.home, ".claude"))
+	return &localFirstTurn{dir: dir, note: i18n.T(i18n.From(ctx), "node-assistant-start.local_config_dir",
+		i18n.Args{"launcher": launcher, "dir": dir})}
+}
+
+// awaitLocalLauncher asks a local launcher's program to initialize. One that does not answer is not Claude Code, or
+// its script did not pass the arguments on: its process group is stopped and nothing is delivered. An exit the send
+// path already has words for, or starts again, is left to it: of a resume (a conversation that cannot be resumed says
+// why itself), a missing command, a session id still in use.
+func (n *Node) awaitLocalLauncher(ctx context.Context, p *assistantProc, resume bool) error {
+	wait, cancel := context.WithTimeout(ctx, localAnswerWait)
+	err := p.control(wait, map[string]any{"subtype": "initialize"})
+	cancel()
+	var refused *rpc.Error
+	if ctx.Err() == nil && (err == nil || errors.As(err, &refused) && refused.Code == "assistant_control_failed") {
+		return nil // it speaks Claude Code's protocol
+	}
+	if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+		_ = p.startFailure() // waits for the exit and what it printed
+		if resume || p.missingCommand() || p.refusedSessionID() || nodekit.MissingFrom(p.launcher, p.stderrLines(), false) != "" {
+			return nil
+		}
+	}
+	p.stop() // the whole process group
+	select {
+	case <-p.exited:
+	case <-time.After(assistantStopWait):
+		n.logger.Printf("assistant %s: stopping launcher %s's unanswering program took too long", short(p.id), p.launcher)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	text := i18n.T(i18n.From(ctx), "node-assistant-start.local_no_answer", i18n.Args{"launcher": p.launcher})
+	if lines := p.stderrLines(); len(lines) > 0 {
+		text += " " + redactSecrets(strings.Join(lines, " | "))
+	}
+	return refusal(assistantwire.CodeAssistantStartFailed, text, map[string]any{"launcher": p.launcher})
+}
+
+// assistantStopWait bounds the wait for a stopped process to be reaped: stop gives a shell this long before SIGKILL.
+const assistantStopWait = 7 * time.Second
+
+// stderrLines are the last lines the process printed on stderr.
+func (p *assistantProc) stderrLines() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.stderrTail)
+}
+
+// checkFirstTurn is the turn error of a local launcher's new conversation whose first turn, which ended well, left no
+// record in the chosen directory: its script sends Claude Code elsewhere, so Persona could neither show nor resume it.
+func (p *assistantProc) checkFirstTurn() (string, bool) {
+	p.mu.Lock()
+	check := p.localFirstTurn
+	p.localFirstTurn = nil
+	p.mu.Unlock()
+	if check == nil {
+		return "", false
+	}
+	for deadline := time.Now().Add(localRecordWait); !nodekit.ClaudeProfileHasTranscript(check.dir, p.id, nil); {
+		if time.Now().After(deadline) {
+			return check.note, true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return "", false
 }

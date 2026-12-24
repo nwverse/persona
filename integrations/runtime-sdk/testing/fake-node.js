@@ -17,6 +17,7 @@ import { Peer, RpcError } from '../lib/wire.js'
  *   last(event: string): any, all(event: string): any[], asked: any[], refused: any[], resolve: (ix: any) => any,
  *   input(request: import('../index.js').SessionInput): Promise<import('../index.js').TypedInput>, close(): void }>}
  *   Also: tools / toolCalls / callTool (how mcp.call answers), refuseHello (an RpcError hello answers with, or none),
+ *   visitorRun (session id → what runtime.visitor_run answers to put before that session's program; needs the feature),
  *   holdHello (a promise the next hellos wait on before they are answered, or none),
  *   offer (a package {name, hash, version, files} this node carries: hello offers it to a runtime running another hash
  *   of it, runtime.package answers it; offerUpdates false leaves only runtime.package) and packageCalls (the runtime.package calls).
@@ -63,6 +64,7 @@ export async function startFakeNode(t, opts = {}) {
           return n.offer
         }
         if (method === 'runtime.a2a_mcp' && n.a2aMcpToken) return { token: n.a2aMcpToken(params.session_id) }
+        if (method === 'runtime.visitor_run' && n.visitorRun) return { command: n.visitorRun(params.session_id) }
         if (method === 'session.attest_origin') {
           n.attestations.push(params)
           return n.attestOrigin(params)

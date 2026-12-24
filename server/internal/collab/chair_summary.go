@@ -240,10 +240,10 @@ func (e *Engine) commitChair(ctx context.Context, permit collabwire.TurnPermit, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if over, err := e.chargeBudgetLocked(ctx, permit.GroupID, permit.RunID, tokens, e.now()); err != nil {
+		// A summary that crosses the budget is kept and charged, as a member's answer is: it ends the run, so nothing
+		// is handed on, and the group's next turn is refused before it is dispatched.
+		if _, err := e.chargeBudgetLocked(ctx, permit.GroupID, permit.RunID, tokens, e.now()); err != nil {
 			return err
-		} else if over {
-			return ErrGuardrailTripped
 		}
 		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID, Converged: true, Summary: text}, permit.TurnID)
 		return err

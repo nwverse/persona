@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,6 +43,12 @@ func claudeTakeoverFixture(t *testing.T) (*Node, *fakeHerdr, string, string, str
 }
 
 func TestClaudeTakeoverConfirmsAndKeepsLaunchSettings(t *testing.T) {
+	auth := claudeStartAuthOf
+	t.Cleanup(func() { claudeStartAuthOf = auth })
+	claudeStartAuthOf = func(n *Node, ctx context.Context, launcher string, o claudeAuthOpts) (proto.ClaudeAuthStatus, error) {
+		n.claudeV.set("2.0.9") // a read that ends once the original is stopped: the start keeps the check's answer
+		return auth(n, ctx, launcher, o)
+	}
 	for _, when := range []string{"stopped", "running", "exited during confirmation"} {
 		t.Run(when, func(t *testing.T) {
 			n, f, profile, cwd, path := claudeTakeoverFixture(t)
@@ -123,21 +130,29 @@ func TestClaudeTakeoverDoesNotStopAnUnconfirmedWriter(t *testing.T) {
 	}
 }
 
-func TestClaudeTakeoverNeedsTheApprovedWriterToActuallyExit(t *testing.T) {
-	n, f, profile, cwd, _ := claudeTakeoverFixture(t)
-	w, _ := startClaudeTakeoverWriter(t, profile, startID, cwd, "cli", "interactive", "idle")
-	p, err := n.prepareClaudeTakeover(context.Background(), startID)
-	if err != nil || !p.Running || !p.CanResume {
-		t.Fatalf("prepare = %+v, %v", p, err)
-	}
-	if err := os.Remove(filepath.Join(profile, "sessions", strconv.Itoa(w.Process.Pid)+".json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := n.commitClaudeTakeover(context.Background(), startID, p.Token, true); refusalCode(err) != "claude_takeover_fork_only" {
-		t.Fatalf("commit while the writer is still alive after its registry entry was removed: %v", err)
-	}
-	if !sameProcess(w.Process.Pid, "") || len(f.trace("pane.send_input")) != 0 {
-		t.Fatal("commit stopped the writer or started a second one")
+// The original goes on when it is alive without its registry entry, or when the Claude installed now cannot load the hooks.
+func TestClaudeTakeoverKeepsAWriterItCannotReplace(t *testing.T) {
+	for _, when := range []string{"unregistered", "downgraded"} {
+		t.Run(when, func(t *testing.T) {
+			n, f, profile, cwd, _ := claudeTakeoverFixture(t)
+			w, _ := startClaudeTakeoverWriter(t, profile, startID, cwd, "cli", "interactive", "idle")
+			p, err := n.prepareClaudeTakeover(context.Background(), startID)
+			if err != nil || !p.Running || !p.CanResume {
+				t.Fatalf("prepare = %+v, %v", p, err)
+			}
+			if when == "downgraded" { // the version known was read long ago, in synctest's year 2000: the check waits for a current one
+				synctest.Test(t, func(*testing.T) { n.claudeV.set("2.1.320") })
+				withClaudeVersion(t, "2.0.9")
+			} else if err := os.Remove(filepath.Join(profile, "sessions", strconv.Itoa(w.Process.Pid)+".json")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.commitClaudeTakeover(context.Background(), startID, p.Token, true); refusalCode(err) != "claude_takeover_fork_only" {
+				t.Fatalf("commit while the writer is still alive: %v", err)
+			}
+			if !sameProcess(w.Process.Pid, "") || len(f.trace("pane.send_input")) != 0 {
+				t.Fatal("commit stopped the writer or started a second one")
+			}
+		})
 	}
 }
 
