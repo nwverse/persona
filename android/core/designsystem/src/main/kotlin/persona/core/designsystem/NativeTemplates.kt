@@ -487,7 +487,15 @@ object NativeTemplateLink {
         if (scheme == "persona") {
             val host = uri.host?.lowercase()
             val path = uri.rawPath.orEmpty().trimEnd('/')
-            return if (host == "template" || (host == "settings" && (path.isEmpty() || path == "/templates"))) found else null
+            return if (
+                host == "template" ||
+                (host == "settings" && (path.isEmpty() || path == "/templates")) ||
+                (host == "open" && (path == "/settings" || path == "/settings/templates"))
+            ) {
+                found
+            } else {
+                null
+            }
         }
         if (scheme != "http" && scheme != "https") return null
         val path = uri.rawPath.orEmpty().trimEnd('/')

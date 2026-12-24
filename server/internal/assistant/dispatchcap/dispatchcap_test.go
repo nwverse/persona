@@ -211,3 +211,41 @@ func TestWorkspaceSettlesAcceptEditsOnAgy(t *testing.T) {
 		t.Errorf("codex: capability=workspace settled %q, want default", got)
 	}
 }
+
+func TestAutonomousFullPreservation(t *testing.T) {
+	levelOf := func(capability, legacyMode string) string {
+		if capability != "" {
+			return capability
+		}
+		if legacyMode == proto.ModeBypass {
+			return "full"
+		}
+		return "workspace"
+	}
+	for _, tc := range []struct {
+		name   string
+		launch *assistantwire.ResolvedLaunchWire
+		want   bool
+	}{
+		{"nil", nil, false},
+		{"explicit full bypass", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeBypass}, true},
+		{"canonical full default", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeDefault}, true},
+		{"plan legacy stays deferred", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModePlan}, false},
+		{"workspace capability", &assistantwire.ResolvedLaunchWire{Capability: "workspace", LegacyMode: proto.ModeBypass}, false},
+		{"readonly capability", &assistantwire.ResolvedLaunchWire{Capability: "readonly", LegacyMode: proto.ModeBypass}, false},
+		{"legacy bypass only", &assistantwire.ResolvedLaunchWire{LegacyMode: proto.ModeBypass}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := LinkAutonomousFull(tc.launch, levelOf); got != tc.want {
+				t.Fatalf("LinkAutonomousFull(%+v) = %v, want %v", tc.launch, got, tc.want)
+			}
+			var raw []byte
+			if tc.launch != nil {
+				raw, _ = json.Marshal(tc.launch)
+			}
+			if got := CustodyRowAutonomousFull(raw, levelOf); got != tc.want {
+				t.Fatalf("CustodyRowAutonomousFull(%s) = %v, want %v", raw, got, tc.want)
+			}
+		})
+	}
+}

@@ -9463,9 +9463,10 @@ its `settings` part goes to `POST /api/v1/templates/settings`, answered by the d
   item: `status` `change` (a dry run: it would change; `text` is the change in the owner's words) or `unchanged` (already
   so), `applied` (written; `text` is what the setter said) or `failed` (`error`), `unsupported` (not one of the manager's
   own settings: the hub's settings app and extensions have their own routes), `not_allowed` (a setting that grants
-  permissions or speaks for the owner: `assistant.standing_authorizations`, `assistant.outbound_identity`, `tasks.trust`,
-  and direction prompts) or `invalid` (the setter refused the value or the action; `error` says why). `title` is the
-  setting's name in the owner's language.
+  permissions, alters outbound safeguards, or requires an owner approval card: `assistant.standing_authorizations`,
+  `assistant.outbound_identity`, `assistant.outbound_user_confirm`, `assistant.outbound_privacy`,
+  `assistant.agent_communication`, `assistant.inbox_automation`, `tasks.trust`, and direction prompts) or `invalid`
+  (the setter refused the value or the action; `error` says why). `title` is the setting's name in the owner's language.
 - It is the owner's own action from the settings page, so it takes no card, as every other settings write there; it
   requires `full` (an `answer` credential gets 403) and extension tokens never reach it (`extwire.RouteScopes` does not
   list it). A hub from before answers 404: the apps then skip the settings part and say so.
