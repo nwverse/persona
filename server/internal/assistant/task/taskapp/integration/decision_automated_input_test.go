@@ -11,16 +11,20 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type decisionItemsHub struct {
 	*permTestHub
-	items map[string][]proto.Item
+	items     map[string][]proto.Item
+	hookReads int
+	sends     []json.RawMessage
 }
 
 func newDecisionItemsHub() *decisionItemsHub {
@@ -28,16 +32,28 @@ func newDecisionItemsHub() *decisionItemsHub {
 }
 
 func (h *decisionItemsHub) setItems(sid string, items ...proto.Item) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.items[sid] = items
 }
 
 func (h *decisionItemsHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceSessionSend || p.Method == assistantwire.DeviceSessionSendOnce {
+		h.mu.Lock()
+		h.sends = append(h.sends, p.Params)
+		h.mu.Unlock()
+	}
 	if p.Method == assistantwire.DeviceSessionItems {
 		var args struct {
 			SessionID string `json:"session_id"`
+			Turns     int    `json:"turns"`
+			Lazy      bool   `json:"lazy_images"`
 		}
 		_ = json.Unmarshal(p.Params, &args)
 		h.mu.Lock()
+		if args.Turns == 1 && args.Lazy && len(h.items[args.SessionID]) > 0 {
+			h.hookReads++
+		}
 		items := append([]proto.Item(nil), h.items[args.SessionID]...)
 		h.mu.Unlock()
 		return json.Marshal(map[string]any{"items": items})
@@ -51,12 +67,12 @@ type decisionEnv struct {
 	db      *db.DB
 	todoID  string
 	session string
-	askedAt time.Time
 }
 
 func newDecisionEnv(t *testing.T) decisionEnv {
 	t.Helper()
 	hub := newDecisionItemsHub()
+	hub.hello.DoneDelayMS = 50
 	svc, database := setupPermService(t, hub)
 	const sid = "rev00001"
 	now := time.Now().UTC()
@@ -76,10 +92,7 @@ func newDecisionEnv(t *testing.T) decisionEnv {
 	}
 	var list struct {
 		Todos []struct {
-			ID  string `json:"id"`
-			Ask *struct {
-				AskedAt string `json:"asked_at"`
-			} `json:"ask"`
+			ID string `json:"id"`
 		} `json:"todos"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil || len(list.Todos) != 1 {
@@ -93,14 +106,11 @@ func newDecisionEnv(t *testing.T) decisionEnv {
 	if res.IsError {
 		t.Fatalf("task_review: %+v", res)
 	}
-	askedAt := time.Now().UTC()
-	if list.Todos[0].Ask != nil {
-		askedAt, _ = time.Parse(time.RFC3339Nano, list.Todos[0].Ask.AskedAt)
-	}
-	return decisionEnv{hub: hub, svc: svc, db: database, todoID: todoID, session: sid, askedAt: askedAt}
+	return decisionEnv{hub: hub, svc: svc, db: database, todoID: todoID, session: sid}
 }
 
 type decisionLedgerEntry struct {
+	AcceptedAt time.Time `json:"accepted_at"`
 	DueAt      time.Time `json:"due_at,omitempty"`
 	AgentReply *struct {
 		Handled bool `json:"handled,omitempty"`
@@ -114,17 +124,17 @@ func (e decisionEnv) ledger(t *testing.T) decisionLedgerEntry {
 	if err != nil {
 		t.Fatalf("read acceptance: %v", err)
 	}
-	if !ok {
-		return decisionLedgerEntry{}
+	if _, found := asks[e.todoID]; !ok || !found {
+		t.Fatal("decision missing from ledger")
 	}
 	return asks[e.todoID]
 }
 
-func (e decisionEnv) waitPaused(t *testing.T, want bool) {
+func (e decisionEnv) waitPaused(t *testing.T) {
 	t.Helper()
 	waitSettleUntil(t, "decision pause", 5*time.Second, func() bool {
 		got := e.ledger(t)
-		return (got.AgentReply != nil) == want
+		return got.AgentReply != nil
 	})
 }
 
@@ -136,7 +146,7 @@ func waitDecisionStaysOpen(t *testing.T, e decisionEnv, timeout time.Duration) {
 	tk := time.NewTicker(10 * time.Millisecond)
 	defer tk.Stop()
 	for {
-		if got := e.ledger(t); got.AgentReply != nil {
+		if got := e.ledger(t); got.AgentReply != nil || !got.AcceptedAt.IsZero() {
 			t.Fatalf("decision paused while it should stay open: %+v", got)
 		}
 		if !time.Now().Before(deadline) {
@@ -221,7 +231,7 @@ func TestAttestedOwnerPastePausesDecision(t *testing.T) {
 	startDecisionBus(t, e.svc, url)
 	peer := <-peerCh
 	pushUserSpoke(t, peer, assistantwire.UserSpokeSenderPerson, e.session, forwardedEnvelope())
-	e.waitPaused(t, true)
+	e.waitPaused(t)
 }
 
 func TestUnattestedAutomatedSpokeDoesNotPauseDecision(t *testing.T) {
@@ -235,60 +245,114 @@ func TestUnattestedAutomatedSpokeDoesNotPauseDecision(t *testing.T) {
 	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
 }
 
-// The hook path reads the turn's prompt and honors source classification even when an older
-// node reports prompt_source=user.
 func TestAutomatedInputHookDoesNotPauseDecision(t *testing.T) {
-	e := newDecisionEnv(t)
-	now := time.Now().UTC()
-	e.hub.setItems(e.session,
-		proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, TS: e.askedAt.Add(time.Second), Text: forwardedEnvelope()},
-		proto.Item{Seq: 2, Role: "assistant", Kind: proto.KindText, TS: now, Text: "On it."},
-	)
-	raw, _ := json.Marshal(map[string]any{"session_id": e.session, "event": "UserPromptSubmit", "prompt_source": "user"})
-	if !e.svc.NodeEvent("box", "hook.event", raw) {
-		t.Fatal("hook event rejected")
-	}
-	// The hook waits for the transcript to sync; give it the retry window without sleeping long.
-	waitSettleUntil(t, "hook decision check", 5*time.Second, func() bool {
-		got := e.ledger(t)
-		return got.AgentReply == nil
-	})
-	// A genuine owner prompt after the automated one still pauses the decision.
-	e.hub.setItems(e.session,
-		proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, TS: e.askedAt.Add(time.Second), Text: forwardedEnvelope()},
-		proto.Item{Seq: 2, Role: "assistant", Kind: proto.KindText, TS: now, Text: "On it."},
-		proto.Item{Seq: 3, Role: "user", Kind: proto.KindText, TS: now.Add(time.Second), Text: "先灰度 10% 吧"},
-	)
-	raw2, _ := json.Marshal(map[string]any{"session_id": e.session, "event": "UserPromptSubmit", "prompt_source": "user"})
-	e.svc.NodeEvent("box", "hook.event", raw2)
-	e.waitPaused(t, true)
+	checkDecisionHook(t, forwardedEnvelope())
 }
 
-// The turn-end path must not treat the automated event as a handled owner reply even when the
-// Agent emits a closeout after it.
-func TestAutomatedInputTurnEndDoesNotWithdrawDecision(t *testing.T) {
+func checkDecisionHook(t *testing.T, text string) {
+	t.Helper()
 	e := newDecisionEnv(t)
-	now := time.Now().UTC()
-	e.hub.setSessions("box", proto.Session{
-		SessionID: e.session, MachineID: "box", Agent: "claude", Launcher: "claude",
-		Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now,
+	raw, _ := json.Marshal(map[string]any{"session_id": e.session, "event": "UserPromptSubmit", "prompt_source": "user"})
+	submit := func() {
+		if !e.svc.NodeEvent("box", "hook.event", raw) {
+			t.Fatal("hook event rejected")
+		}
+	}
+	e.hub.setItems(e.session, proto.Item{ID: "m", Seq: 1, Role: "user", Kind: proto.KindText, TS: time.Now(), Text: text})
+	// Hook decisions run in order. A second read of the same prompt means the
+	// first check returned before we replace the transcript with owner input.
+	submit()
+	submit()
+	waitSettleUntil(t, "second ordered hook read", 5*time.Second, func() bool {
+		e.hub.mu.Lock()
+		defer e.hub.mu.Unlock()
+		return e.hub.hookReads >= 2
 	})
-	e.hub.setItems(e.session,
-		proto.Item{ID: "q", Role: "assistant", Kind: proto.KindText, TS: e.askedAt.Add(time.Second), Text: "Choose?"},
-		proto.Item{ID: "e", Role: "user", Kind: proto.KindText, TS: e.askedAt.Add(2 * time.Second), Text: forwardedEnvelope()},
-	)
-	answer := "Deploy skipped; continuing.\n<closeout status=\"done\" merged=\"yes\" deployed=\"no\">\ndid: continue\n</closeout>"
-	// TurnEnded settles the turn through the delayed task-settle timer; accelerate via the
-	// done path the same way production does.
-	e.svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: e.session})
-	e.hub.setItems(e.session,
-		proto.Item{ID: "q", Role: "assistant", Kind: proto.KindText, TS: e.askedAt.Add(time.Second), Text: "Choose?"},
-		proto.Item{ID: "e", Role: "user", Kind: proto.KindText, TS: e.askedAt.Add(2 * time.Second), Text: forwardedEnvelope()},
-		proto.Item{ID: "a", Role: "assistant", Kind: proto.KindText, TS: now, Text: answer},
-		proto.Item{Kind: "turn_duration", TS: now},
-	)
-	e.svc.TurnEnded(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: e.session})
-	waitSettleUntil(t, "turn settle", 5*time.Second, func() bool { return e.ledger(t).AgentReply == nil })
+	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
+	e.hub.setItems(e.session, proto.Item{ID: "owner", Seq: 2, Role: "user", Kind: proto.KindText, TS: time.Now(), Text: "Please limit the rollout."})
+	submit()
+	e.waitPaused(t)
+}
+
+func TestAutomatedInputTurnEndDoesNotWithdrawDecision(t *testing.T) {
+	checkDecisionTurn(t, forwardedEnvelope())
+}
+
+func checkDecisionTurn(t *testing.T, text string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, input string
+		owner       bool
+	}{
+		{"automated", text, false},
+		{"owner", "Please limit the rollout.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newDecisionEnv(t)
+			ref := assistant.SessionRef{MachineID: "box", SessionID: e.session}
+			e.svc.TurnStarted(t.Context(), ref)
+			now := time.Now().UTC()
+			answer := "<closeout status=\"done\">\nverified: Saved the draft.\n</closeout>"
+			e.hub.setSessions("box", proto.Session{
+				SessionID: e.session, MachineID: "box", Agent: "claude", Launcher: "claude",
+				Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now, LastText: answer,
+			})
+			e.hub.setItems(e.session,
+				proto.Item{ID: "m", Role: "user", Kind: proto.KindText, TS: now, Text: tc.input},
+				proto.Item{ID: "a", Role: "assistant", Kind: proto.KindText, TS: now.Add(time.Nanosecond), Text: answer},
+				proto.Item{ID: "end", Kind: "turn_duration", TS: now.Add(2 * time.Nanosecond)},
+			)
+			before := len(readTodoReceipts(t, e.db, e.todoID))
+			e.svc.TurnEnded(t.Context(), ref)
+			// The task writes its receipt after decisionReplyTurnEnded, including
+			// when the input was ignored. This also waits out the settle timer.
+			waitSettleUntil(t, "new turn receipt", 5*time.Second, func() bool {
+				return len(readTodoReceipts(t, e.db, e.todoID)) > before
+			})
+			if tc.owner {
+				got := e.ledger(t)
+				if got.AgentReply == nil || !got.AgentReply.Handled || got.AcceptedAt.IsZero() {
+					t.Fatalf("owner closeout did not withdraw decision: %+v", got)
+				}
+				return
+			}
+			waitDecisionStaysOpen(t, e, 500*time.Millisecond)
+		})
+	}
+}
+
+func TestServiceCallAddsNoticeSource(t *testing.T) {
+	e := newDecisionEnv(t)
+	for _, tc := range []struct{ title, text string }{
+		{"Inbox", forwardedEnvelope()},
+		{"Wait until", taskapp.AgentWaitWakeText("check", "hit", "")},
+		{"PR event", "[Persona PR Event — automated hub notification, not a user instruction]\nTask: T"},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			params := map[string]any{"session_id": e.session, "text": tc.text}
+			if err := e.svc.Call(t.Context(), "box", assistantwire.DeviceSessionSend, params, nil); err != nil {
+				t.Fatal(err)
+			}
+			e.hub.mu.Lock()
+			defer e.hub.mu.Unlock()
+			for _, raw := range e.hub.sends {
+				var send struct {
+					Text   string              `json:"text"`
+					Source proto.MessageSource `json:"message_source"`
+				}
+				if err := json.Unmarshal(raw, &send); err != nil {
+					t.Fatal(err)
+				}
+				if send.Text == prompts.MessageSourceText(tc.text, &send.Source) {
+					if send.Source.Kind != proto.SourceNotice || send.Source.Title != tc.title {
+						t.Fatalf("wrong outgoing source: %+v", send.Source)
+					}
+					return
+				}
+			}
+			t.Fatal("notification never reached device")
+		})
+	}
 }
 
 // Supervisor/direction conversation: the same authenticated identity applies; /compact does
@@ -320,5 +384,5 @@ func TestAttestedCompactInSupervisorConversationDoesNotHandBack(t *testing.T) {
 	if err := peer.Notify(assistantwire.EventUserSpoke, choice); err != nil {
 		t.Fatal(err)
 	}
-	e.waitPaused(t, true)
+	e.waitPaused(t)
 }
