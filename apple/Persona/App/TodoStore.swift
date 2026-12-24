@@ -395,7 +395,7 @@ final class TodoStore {
     /// `taskFollowers` of `list`: the hub's `openSupervisedTask` (not done, a supervisor named) and its active Agents.
     nonisolated static func taskFollowers(_ list: [TodoItem]) -> Set<String> {
         var out: Set<String> = []
-        for todo in list where todo.doneAt == nil && !(todo.supervision?.supervisor ?? "").isEmpty {
+        for todo in list where todo.effectiveDoneAt == nil && !(todo.supervision?.supervisor ?? "").isEmpty {
             for agent in todo.agents where agent.isActive { out.insert(agent.machineID + "/" + agent.sessionID) }
         }
         return out
@@ -595,7 +595,7 @@ final class TodoStore {
         guard pushLoop == nil else { return }
         pushLoops += 1
         let id = pushLoops, requested = generation
-        let task = Task { [self] in
+        let task = Task<Void, Never> { [self] in
             defer { if pushLoop?.id == id { pushLoop = nil } }
             while pushDirty, generation == requested, !Task.isCancelled {
                 // The cooldown first, then the pages: a page that went behind meanwhile holds the read, and one that comes
@@ -958,7 +958,7 @@ final class TodoStore {
         if item.askPending == true { return true }
         if ["working", "waiting", "needs_you", "pending_review"].contains(phase) { return true }
         if item.failedToStart && !item.isCancelled { return true }
-        return phase == "idle" && item.doneAt == nil && !item.isCancelled
+        return phase == "idle" && item.effectiveDoneAt == nil && !item.isCancelled
     }
 
     private nonisolated static let coreDetailConcurrency = 4
