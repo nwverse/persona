@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // A launcher the shell finds as a file is reported, never run, whether the shell finds it for the name itself or a
@@ -24,9 +26,9 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 			if err != nil {
 				t.Skip("no " + shell)
 			}
-			// probe runs mycc's probe in shell with defs in its rc file and, on PATH, a script mycc and a fake claude
-			// that record each run; neither may run.
-			probe := func(t *testing.T, defs string) (agent, file string, args []string, env, base map[string]string, unset []string, called bool, script string) {
+			// run runs mycc's probe in shell with defs in its rc file and, on PATH, a script mycc and a fake claude that
+			// record each run; neither may run. err is the probe shell's: the launcher's own exit status.
+			run := func(t *testing.T, defs string) (report, script string, err error) {
 				t.Helper()
 				home := t.TempDir()
 				bin := filepath.Join(home, "bin")
@@ -49,14 +51,19 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 				cmd := exec.CommandContext(context.Background(), path, "-ic", LauncherProbeScript("mycc", command))
 				cmd.Env = []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=/usr/bin:/bin", "USER=tester", "TERM=dumb"}
 				out, err := cmd.Output()
-				if err != nil {
-					t.Fatalf("%v:\n%s", err, out)
-				}
 				if runs, _ := os.ReadFile(filepath.Join(home, "runs")); len(runs) != 0 {
 					t.Errorf("the probe ran: %q", runs)
 				}
-				agent, file, args, env, base, unset, called = ParseLauncherProbe(string(out))
-				return agent, file, args, env, base, unset, called, filepath.Join(bin, "mycc")
+				return string(out), filepath.Join(bin, "mycc"), err
+			}
+			probe := func(t *testing.T, defs string) (agent, file string, args []string, env, base map[string]string, unset []string, called bool, script string) {
+				t.Helper()
+				report, script, err := run(t, defs)
+				if err != nil {
+					t.Fatalf("%v:\n%s", err, report)
+				}
+				agent, file, args, env, base, unset, called = ParseLauncherProbe(report)
+				return agent, file, args, env, base, unset, called, script
 			}
 
 			t.Run("the shell finds the file", func(t *testing.T) {
@@ -108,6 +115,67 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 				agent, file, args, _, _, _, called, _ := probe(t, `function mycc { (command mycc warm-up); claude "$@"; }`)
 				if agent != "claude" || file != "" || called || !slices.Equal(args, probeArgs) {
 					t.Fatalf("agent %q, file %q, called %v, args %q", agent, file, called, args)
+				}
+			})
+
+			for _, call := range []string{`command -p mycc "$@"`, `command -- mycc "$@"`, `command -p -- mycc "$@"`} {
+				t.Run(call, func(t *testing.T) {
+					_, file, args, _, _, _, called, script := probe(t, "function mycc { "+call+"; }")
+					if file != script || !called || !slices.Equal(args, probeArgs) {
+						t.Errorf("file %q, called %v, args %q", file, called, args)
+					}
+				})
+			}
+
+			for _, call := range []string{`command -- claude "$@"`, `command -p env A=1 claude "$@"`} {
+				t.Run(call, func(t *testing.T) {
+					agent, _, args, _, _, _, _, _ := probe(t, "function mycc { "+call+"; }")
+					if agent != "claude" || !slices.Equal(args, probeArgs) {
+						t.Errorf("agent %q, args %q", agent, args)
+					}
+				})
+			}
+
+			t.Run("a lookup of its own name is the shell's", func(t *testing.T) {
+				agent, _, _, env, _, _, _, script := probe(t,
+					`function mycc { unset -f mycc; ANTHROPIC_BASE_URL=$(command -v mycc) claude "$@"; }`)
+				if agent != "claude" || env["ANTHROPIC_BASE_URL"] != script {
+					t.Fatalf("agent %q, found %q", agent, env["ANTHROPIC_BASE_URL"])
+				}
+			})
+
+			// A report captured by the launcher would put the probe shell's environment, keys and all, in its variables.
+			t.Run("captured output then an agent", func(t *testing.T) {
+				report, _, err := run(t, `function mycc { local x; x=$(command mycc url); ANTHROPIC_BASE_URL=$x claude "$@"; }`)
+				agent, file, _, env, _, _, _ := ParseLauncherProbe(report)
+				if err != nil || agent != "claude" || file != "" || env["ANTHROPIC_BASE_URL"] != "" {
+					t.Fatalf("agent %q, file %q, URL %q (%v)", agent, file, env["ANTHROPIC_BASE_URL"], err)
+				}
+				lines := 0
+				for _, line := range strings.Split(report, "\n") {
+					if strings.HasPrefix(line, LauncherProbeMarker) {
+						lines++
+					}
+				}
+				if n := strings.Count(report, LauncherProbeMarker); n != lines {
+					t.Errorf("the report is inside a value: %d markers on %d lines", n, lines)
+				}
+			})
+
+			t.Run("captured output and no agent", func(t *testing.T) {
+				for _, body := range []string{`local x; x=$(command mycc url)`, `command mycc url | cat`} {
+					report, _, _ := run(t, "function mycc { "+body+"; }") // the launcher's own exit status is left as it is
+					if agent, file, _, _, _, _, _ := ParseLauncherProbe(report); agent != "" || file != "" {
+						t.Errorf("%s: agent %q, file %q", body, agent, file)
+					}
+				}
+			})
+
+			t.Run("a background process does not hold the probe", func(t *testing.T) {
+				start := time.Now()
+				_, file, _, _, _, _, called, script := probe(t, `function mycc { sleep 5 >/dev/null 2>&1 & command mycc "$@"; }`)
+				if file != script || !called || time.Since(start) > 4*time.Second {
+					t.Fatalf("file %q, called %v after %v", file, called, time.Since(start))
 				}
 			})
 
