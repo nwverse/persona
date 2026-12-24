@@ -907,12 +907,12 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	}
 	if guestID != "" && sess.SessionID != guestID {
 		if !guestRuntime || sess.SessionID == "" {
-			return sess, errors.New("the node did not start the guest under its registered session id")
+			return sess, larkxdm.GuestUnbound(p.GuestLarkxDM, nil)
 		}
 		// A verified guest-isolated runtime uses its own runtime-prefixed session ID; mirror guest ownership onto
 		// it and keep the placeholder mapping so node-side MCP callbacks continue resolving (#20011).
 		if err := s.guestAdoptRuntime(ctx, machine, guestID, sess.SessionID); err != nil {
-			return sess, err
+			return sess, larkxdm.GuestUnbound(p.GuestLarkxDM, err)
 		}
 		guestAdopted = true
 	}

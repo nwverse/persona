@@ -250,7 +250,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		ref, refErr := s.loadReference(ctx, turn)
 		if refErr != nil {
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
-			return refErr
+			return tellRefusal(ctx, h, turn, session, refErr)
 		}
 		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
 			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,

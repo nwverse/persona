@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -134,7 +135,7 @@ func (n *Node) knowsConversation(id string) bool {
 }
 
 // errGuestAgent refuses a guest conversation anything but Claude Code on the CLI.
-var errGuestAgent = errors.New("a guest conversation runs on Claude Code only (its built-in tools can be taken away there)")
+var errGuestAgent error = &rpc.Error{Code: "visitor_unsupported", Message: "a guest conversation runs on Claude Code only (its built-in tools can be taken away there)"}
 
 // assistantGuestPrepare makes a guest conversation's directory and writes only its instructions there. A meeting's
 // room (kind meeting) gets a directory of its own below the guest-meeting state directory; the answer then says the

@@ -418,11 +418,11 @@ func CheckAttestedGuestStart(attestedID string, attested bool, sessionID, permMo
 		if attestedID != sessionID {
 			clean(attestedID)
 		}
-		return errors.New("guest session failed isolation attestation")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session failed isolation attestation"}
 	}
 	if permMode != "" && permMode != "default" {
 		clean(sessionID)
-		return errors.New("guest session escalated permission mode")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session escalated permission mode"}
 	}
 	return nil
 }
