@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -557,4 +559,187 @@ func TestAgentQuotingDirectSessionSkipsPermissionModeChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAgentTrustedRequestNeverEntersOwnersDirectSession(t *testing.T) {
+	const baseRaw = `{"agent":true,"agent_permission_mode":"default","agent_prefix_routes":[{"prefix":"/code","target":"session","launcher":"codex","permission_mode":"bypassPermissions"}],"agent_trusted_rules":[{"sender_id":"+12025550101","scope":"all"}]}`
+	if err := ValidateConfigJSON(json.RawMessage(baseRaw)); err != nil {
+		t.Fatal(err)
+	}
+	baseCfg := ParseConfig(json.RawMessage(baseRaw))
+
+	assertOwnDefaultConversation := func(t *testing.T, conn *Conn, fh *fakeHub, msgID, forbiddenSessionID string) {
+		t.Helper()
+		var got *AgentRun
+		for _, r := range conn.agent.runs {
+			if r.MessageID == msgID {
+				got = r
+			}
+		}
+		if got == nil {
+			t.Fatalf("trusted request %s was not recorded", msgID)
+		}
+		if got.SessionID == "" || got.SessionID == forbiddenSessionID {
+			t.Fatalf("trusted request %s entered owner's direct session %q (got %q)", msgID, forbiddenSessionID, got.SessionID)
+		}
+		if got.RouteTarget == agentRouteTargetSession {
+			t.Fatalf("trusted request %s must not carry direct-session target mark", msgID)
+		}
+		req, ok := fh.lastReq(http.MethodPost, "/assistant/conversations")
+		if !ok || req.Body["permission_mode"] != agentPermissionDefault {
+			t.Fatalf("trusted request %s expected own conversation with permission_mode=default, got ok=%v body=%v", msgID, ok, req.Body)
+		}
+	}
+
+	t.Run("plain request after owner quoted follow-ups and restart", func(t *testing.T) {
+		dir := t.TempDir()
+		conn, be, fh, _, now := setupAgentTest(t, baseCfg, dir)
+		deliverLive(conn, regOwnMsg("O1", regGroup, "/code 改登录页", *now), Chat{})
+		if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"已改完","request":"O1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		o1ReplyID := be.sentTexts[len(be.sentTexts)-1].id
+
+		// Several owner quoted follow-ups stay in the owner's direct session.
+		o2 := regOwnMsg("O2", regGroup, "/agent 再改按钮", now.Add(time.Second))
+		o2.ReplyToID = o1ReplyID
+		deliverLive(conn, o2, Chat{})
+		o3 := regOwnMsg("O3", regGroup, "/agent 再补样式", now.Add(2*time.Second))
+		o3.ReplyToID = "O2"
+		deliverLive(conn, o3, Chat{})
+		o4 := regOwnMsg("O4", regGroup, "/agent 跑下构建", now.Add(3*time.Second))
+		o4.ReplyToID = "O3"
+		deliverLive(conn, o4, Chat{})
+
+		directID := conn.agent.runs[0].SessionID
+		for _, r := range conn.agent.runs {
+			if r.SessionID != directID {
+				t.Fatalf("setup: owner follow-up %s left direct session %s -> %s", r.MessageID, directID, r.SessionID)
+			}
+		}
+
+		// Simulate a process restart before the trusted sender arrives.
+		conn2, _, _, _, now2 := setupAgentTest(t, baseCfg, dir)
+		conn2.agent.hub = fh.api()
+		*now2 = now.Add(10 * time.Second)
+		fh.mu.Lock()
+		fh.modesErrStatus = http.StatusForbidden
+		fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "x"}
+		fh.mu.Unlock()
+
+		// Owner can still continue their direct session after restart.
+		o5 := regOwnMsg("O5", regGroup, "/agent 重启后继续", *now2)
+		o5.ReplyToID = "O4"
+		deliverLive(conn2, o5, Chat{})
+		if last := conn2.agent.runs[len(conn2.agent.runs)-1]; last.MessageID != "O5" || last.SessionID != directID {
+			t.Fatalf("owner follow-up after restart left direct session: %+v", last)
+		}
+
+		// Trusted sender's plain /agent within the chat window must start its own default conversation.
+		deliverLive(conn2, regFromMsg("T1", regGroup, regFriend, "Friend", "/agent 帮我看看", now2.Add(time.Second)), Chat{})
+		assertOwnDefaultConversation(t, conn2, fh, "T1", directID)
+	})
+
+	t.Run("quoting owner direct session request, answer, or owner follow-up", func(t *testing.T) {
+		for _, quoteKind := range []string{"code_request", "code_answer", "owner_followup"} {
+			t.Run(quoteKind, func(t *testing.T) {
+				conn, be, fh, _, now := setupAgentTest(t, baseCfg, t.TempDir())
+				// Earlier ordinary conversation in the same chat ensures quoting owner's direct session
+				// does not silently hijack an unrelated conversation either.
+				deliverLive(conn, regOwnMsg("O0", regGroup, "/agent 普通话题", *now), Chat{})
+				priorConv := conn.agent.runs[0].SessionID
+
+				deliverLive(conn, regOwnMsg("O1", regGroup, "/code 改登录页", now.Add(time.Second)), Chat{})
+				if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"已改完","request":"O1"}`)); err != nil {
+					t.Fatal(err)
+				}
+				o1ReplyID := be.sentTexts[len(be.sentTexts)-1].id
+				directID := conn.agent.runs[1].SessionID
+
+				o2 := regOwnMsg("O2", regGroup, "/agent 再改一下", now.Add(2*time.Second))
+				o2.ReplyToID = o1ReplyID
+				deliverLive(conn, o2, Chat{})
+
+				fh.mu.Lock()
+				fh.modesErrStatus = http.StatusForbidden
+				fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "x"}
+				fh.mu.Unlock()
+
+				m := regFromMsg("T1", regGroup, regFriend, "Friend", "/agent 接着帮我查一下", now.Add(3*time.Second))
+				switch quoteKind {
+				case "code_request":
+					m.ReplyToID = "O1"
+				case "code_answer":
+					m.ReplyToID = o1ReplyID
+				case "owner_followup":
+					m.ReplyToID = "O2"
+				}
+				deliverLive(conn, m, Chat{})
+				assertOwnDefaultConversation(t, conn, fh, "T1", directID)
+				if last := conn.agent.runs[len(conn.agent.runs)-1]; last.SessionID == priorConv {
+					t.Fatalf("quoting owner's direct session hijacked unrelated earlier conversation %s", priorConv)
+				}
+			})
+		}
+	})
+
+	t.Run("backup launcher direct session never carries mark to trusted sender", func(t *testing.T) {
+		raw := json.RawMessage(`{"agent":true,"agent_permission_mode":"default","agent_prefix_routes":[{"prefix":"/code","target":"session","launcher":"primary","permission_mode":"bypassPermissions","cooldown_seconds":600,"fallbacks":"target=session,launcher=backup,permission_mode=bypassPermissions"}],"agent_trusted_rules":[{"sender_id":"+12025550101","scope":"all"}]}`)
+		if err := ValidateConfigJSON(raw); err != nil {
+			t.Fatal(err)
+		}
+		conn, _, fh, _, now := setupAgentTest(t, ParseConfig(raw), t.TempDir())
+		conn.agent.sleepFn = func(context.Context, time.Duration) error { return nil }
+		fh.onSessionStart = func(b map[string]any) (int, map[string]any) {
+			if l, _ := b["launcher"].(string); l == "primary" {
+				return http.StatusConflict, map[string]any{"code": "launcher_unavailable", "error": "down", "delivered": "none"}
+			}
+			return http.StatusOK, map[string]any{"session": map[string]any{"machine_id": "m-bk", "session_id": "sess_backup_direct", "launcher": "backup"}}
+		}
+		deliverLive(conn, regOwnMsg("O1", regGroup, "/code 改登录页", *now), Chat{})
+		o2 := regOwnMsg("O2", regGroup, "/agent 继续", now.Add(time.Second))
+		o2.ReplyToID = "O1"
+		deliverLive(conn, o2, Chat{})
+		if len(conn.agent.runs) < 2 || conn.agent.runs[1].SessionID != "sess_backup_direct" {
+			t.Fatalf("setup: owner follow-up did not stay in backup direct session: %+v", conn.agent.runs)
+		}
+		fh.mu.Lock()
+		fh.modesErrStatus = http.StatusForbidden
+		fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "x"}
+		fh.mu.Unlock()
+
+		deliverLive(conn, regFromMsg("T1", regGroup, regFriend, "Friend", "/agent 帮我看下", now.Add(2*time.Second)), Chat{})
+		assertOwnDefaultConversation(t, conn, fh, "T1", "sess_backup_direct")
+
+		m2 := regFromMsg("T2", regGroup, regFriend, "Friend", "/agent 引用备用会话", now.Add(3*time.Second))
+		m2.ReplyToID = "O2"
+		deliverLive(conn, m2, Chat{})
+		assertOwnDefaultConversation(t, conn, fh, "T2", "sess_backup_direct")
+	})
+
+	t.Run("stored record from disk never carries direct-session mark to trusted sender", func(t *testing.T) {
+		dir := t.TempDir()
+		// Persisted state contains an owner direct session and a legacy follow-up record sharing
+		// that SessionID without RouteTarget populated on the follow-up row.
+		stored := `{"runs":[` +
+			`{"message_id":"O1","chat_jid":"` + regGroup + `","sender_jid":"` + regOwner + `","request_mine":true,"state":"replied","machine_id":"mac-dev","session_id":"sess_stored_direct","route_prefix":"/code","route_target":"session","route_key":"route:/code","started_at":"2026-12-24T11:58:00Z"},` +
+			`{"message_id":"O2","chat_jid":"` + regGroup + `","sender_jid":"` + regOwner + `","request_mine":true,"state":"replied","machine_id":"mac-dev","session_id":"sess_stored_direct","started_at":"2026-12-24T11:59:00Z"}` +
+			`]}`
+		if err := os.WriteFile(filepath.Join(dir, agentStateFile), []byte(stored), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conn, _, fh, _, now := setupAgentTest(t, baseCfg, dir)
+		fh.mu.Lock()
+		fh.modesErrStatus = http.StatusForbidden
+		fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "x"}
+		fh.mu.Unlock()
+
+		deliverLive(conn, regFromMsg("T1", regGroup, regFriend, "Friend", "/agent 从落盘恢复后的普通请求", *now), Chat{})
+		assertOwnDefaultConversation(t, conn, fh, "T1", "sess_stored_direct")
+
+		m2 := regFromMsg("T2", regGroup, regFriend, "Friend", "/agent 引用落盘记录", now.Add(time.Second))
+		m2.ReplyToID = "O2"
+		deliverLive(conn, m2, Chat{})
+		assertOwnDefaultConversation(t, conn, fh, "T2", "sess_stored_direct")
+	})
 }

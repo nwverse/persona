@@ -799,11 +799,14 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 
 	var s agentStarted
 	var err error
+	if !m.Mine && resumedRouteTarget == agentRouteTargetSession {
+		resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = "", "", "", ""
+	}
 	if route != nil {
 		s, err = a.startRouteWithResilience(cctx, resumeMachine, resume, resumedRouteTarget, resumedCandidateKey, promptWithMode, cfg.AgentLauncher, route)
 	} else {
-		direct := resumedRouteTarget == agentRouteTargetSession
-		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick, resumedRouteTarget)
+		direct := m.Mine && resumedRouteTarget == agentRouteTargetSession
+		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick, resumedRouteTarget, m.Mine)
 	}
 	if (s.replaced && resume != "") || (err == nil && (s.actualTarget != "" || s.actualCandidateKey != "")) {
 		a.mu.Lock()
@@ -849,6 +852,54 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 	})
 }
 
+// isDirectSessionLocked reports whether r is a direct session (target=session) or shares
+// (MachineID, SessionID) with an earlier direct-session run (including stored records loaded
+// from disk after restart). Caller must hold a.mu.
+func (a *agentRunner) isDirectSessionLocked(r *AgentRun) bool {
+	if r == nil {
+		return false
+	}
+	if r.RouteTarget == agentRouteTargetSession {
+		return true
+	}
+	if r.SessionID == "" {
+		return false
+	}
+	for _, other := range a.runs {
+		if other != nil && other.RouteTarget == agentRouteTargetSession &&
+			other.MachineID == r.MachineID && other.SessionID == r.SessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockedDirectSessionForNonOwnerLocked reports whether run (not sent by the owner) must not
+// continue in prev because prev belongs to a direct session opened by the owner or another sender.
+// Caller must hold a.mu.
+func (a *agentRunner) isBlockedDirectSessionForNonOwnerLocked(run, prev *AgentRun) bool {
+	if run == nil || prev == nil || run.RequestMine {
+		return false
+	}
+	if !a.isDirectSessionLocked(prev) {
+		return false
+	}
+	if run.RouteTarget != agentRouteTargetSession {
+		return true
+	}
+	if prev.RequestMine || prev.SenderJID == "" || run.SenderJID == "" || !a.sameChatID(prev.SenderJID, run.SenderJID) {
+		return true
+	}
+	for _, other := range a.runs {
+		if other != nil && other.SessionID != "" && other.MachineID == prev.MachineID && other.SessionID == prev.SessionID {
+			if other.RequestMine || other.SenderJID == "" || !a.sameChatID(other.SenderJID, run.SenderJID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how string, window time.Duration, now time.Time) (*AgentRun, bool) {
 	if how == agentContinueNever {
 		return nil, false
@@ -856,7 +907,8 @@ func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how strin
 	ok := func(r *AgentRun) bool {
 		return r != nil && r != run && r.SessionID != "" &&
 			a.sameChatID(r.ChatJID, run.ChatJID) &&
-			(run.NamedMachine == "" || r.MachineID == run.NamedMachine)
+			(run.NamedMachine == "" || r.MachineID == run.NamedMachine) &&
+			!a.isBlockedDirectSessionForNonOwnerLocked(run, r)
 	}
 	okQuote := func(r *AgentRun) bool {
 		if !ok(r) {
@@ -875,13 +927,20 @@ func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how strin
 	}
 	if m.ReplyToID != "" {
 		q := m.ReplyToID
-		if prev := a.findLocked(func(r *AgentRun) bool {
-			return okQuote(r) && (r.MessageID == q ||
-				(r.ReplyID != "" && r.ReplyID == q) ||
-				(r.LiveMessageID != "" && r.LiveMessageID == q) ||
-				slices.Contains(r.ReplyIDs, q))
-		}); prev != nil {
-			return a.replacementLocked(prev, okQuote), true
+		if quoted := a.findLocked(func(r *AgentRun) bool {
+			return r != nil && r != run && r.SessionID != "" &&
+				a.sameChatID(r.ChatJID, run.ChatJID) &&
+				(r.MessageID == q ||
+					(r.ReplyID != "" && r.ReplyID == q) ||
+					(r.LiveMessageID != "" && r.LiveMessageID == q) ||
+					slices.Contains(r.ReplyIDs, q))
+		}); quoted != nil {
+			if a.isBlockedDirectSessionForNonOwnerLocked(run, quoted) {
+				return nil, false
+			}
+			if okQuote(quoted) {
+				return a.replacementLocked(quoted, okQuote), true
+			}
 		}
 	}
 	if how == agentContinueChat && run.ChatJID != "" {

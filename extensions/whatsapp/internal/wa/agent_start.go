@@ -103,7 +103,7 @@ func (a *agentRunner) promoteSessionUnread(ctx context.Context, machineID, sessi
 	a.logf("whatsapp agent: promote session %s: %s", sessionID, safeHubMessage(err))
 }
 
-func (a *agentRunner) startDefault(ctx context.Context, machineID, sessionID string, prompt func(resumed bool) string, launcher string, pick agentPick, resumedRouteTarget string) (agentStarted, error) {
+func (a *agentRunner) startDefault(ctx context.Context, machineID, sessionID string, prompt func(resumed bool) string, launcher string, pick agentPick, resumedRouteTarget string, ownerRequest bool) (agentStarted, error) {
 	cfg := a.cfg()
 	mode := cfg.AgentPermissionMode
 	if pick.Launcher != "" {
@@ -113,7 +113,7 @@ func (a *agentRunner) startDefault(ctx context.Context, machineID, sessionID str
 	if sessionID != "" && machineID != "" {
 		path := "/api/v1/sessions/" + url.PathEscape(machineID) + "/" + url.PathEscape(sessionID)
 		var err error
-		if mode != "" && resumedRouteTarget != agentRouteTargetSession {
+		if mode != "" && !(ownerRequest && resumedRouteTarget == agentRouteTargetSession) {
 			err = a.hub.call(ctx, http.MethodPost, path+"/modes", map[string]any{"permission_mode": mode}, nil)
 			if replaced = !errorAlreadyDelivered(err) && (notOpened(err) || conversationGone(err)); err != nil && !replaced {
 				return agentStarted{}, fmt.Errorf("set /agent permission mode: %w", err)
@@ -130,12 +130,16 @@ func (a *agentRunner) startDefault(ctx context.Context, machineID, sessionID str
 			}
 			var pending bool
 			if pending, err = a.postSessionMessage(ctx, path+"/messages", msg); err == nil {
+				actualTarget := ""
+				if ownerRequest && resumedRouteTarget == agentRouteTargetSession {
+					actualTarget = agentRouteTargetSession
+				}
 				return agentStarted{
 					machineID:       machineID,
 					sessionID:       sessionID,
 					clientMsgID:     cid,
 					deliveryPending: pending,
-					actualTarget:    resumedRouteTarget,
+					actualTarget:    actualTarget,
 				}, nil
 			}
 			if errors.Is(err, context.Canceled) || errorAlreadyDelivered(err) || isAmbiguousContinuationTransportError(err) || modelOrLauncherRefused(err) {
