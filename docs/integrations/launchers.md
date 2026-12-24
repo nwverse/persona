@@ -541,14 +541,21 @@ form and by name: an inline `--settings '{…}'` is shown as `{…}`, a header v
 
 A function or alias may forward to the file of its own name (`function mycc { command mycc "$@"; }`). On macOS and Linux the `command` stub reports that file
 with the arguments and environment it was given instead of running it (#40403). The file is read as above, with those arguments in place of `"$@"` (none, if
-the function passed none) and the script's own values over the function's environment. What the script takes out of that environment (`unset`, or `env -u`,
-`env -i` and `exec -c` on the command that gets `"$@"`) is not shown from the function, an `unset` inside a branch included. A file the node cannot read is
-still "not seen".
+the function passed none) and the script's own values over the function's environment. A file the node cannot read is still
+"not seen".
 
-`command -p` and `command --` are read the same way, for the launcher's own name, the agents and `env`; `command -v` and `-V` are the shell's own lookups.
-`command` runs any other name as usual, since a launcher may need it first (a token). When the launcher captures the output of a call of its own name
-(`x=$(command mycc url)`, a pipe), the file is neither run nor reported and the call fails: a report carries the shell's environment, keys included, and would
-end up in the launcher's variables. Another name, an absolute path or `exec` is not intercepted.
+The file, and the helper it `exec`s, are read statement by statement up to the command that starts the agent, for what they take out of that environment:
+`unset`, and `env -u`, `env -i` or `exec -c` on the agent's command or on the `exec` that hands over to the helper. Such a variable is not shown from the
+function, and is listed as unset when the shell had it, unless a later assignment or `export` with a value brings it back. Only what certainly runs is listed:
+a variable taken out in a branch, after `&&` or `||`, in a subshell or a pipeline is left out and marks the environment as not fully known, and a sourced file
+or `eval` leaves nothing listed, since a variable listed as unset makes callers read the default config directory. Nothing is read past a construct the
+parser does not follow.
+
+`command -p`, `command --` and `command command`, and `env`, are read the same way, for the launcher's own name, the agents and `env`; `command -v` and `-V`
+are the shell's own lookups. With `-p` the file is looked for on the system's default path, and if there is none the call fails instead of reaching the
+builtin. `command` runs any other name as usual, since a launcher may need it first (a token). When the launcher captures the output of a call of its own
+name (`x=$(command mycc url)`, a pipe), the file is neither run nor reported and the call fails: a report carries the shell's environment, keys included, and
+would end up in the launcher's variables. Another name, an absolute path, `exec` or `builtin command` is not intercepted.
 
 **Launchers that cannot be intercepted** (#1489): If a function calls another script that then `exec …/claude` by absolute path, stub functions cannot replace it, and the probe does not observe the Agent starting.
 - The page says “This launcher's gateway and model could not be detected… It still works normally,” rather than treating it as broken.
