@@ -15,6 +15,11 @@ final class TasksStore {
 
     var todos: [String: TodoItem] { todoStore.byID }
     var views: [String: TodoSummary] { todoStore.views }
+    /// `TodoStore.supersededFailedStarts(now:)` for `todos`, worked out once per list (#40471); nil when the list holds an
+    /// id twice, where a set worked out from `todos` could differ, and the caller works it out as before.
+    func supersededFailedStarts(now: Date) -> Set<String>? {
+        todoStore.listsEachTodoOnce ? todoStore.supersededFailedStarts(now: now) : nil
+    }
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
