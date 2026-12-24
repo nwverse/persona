@@ -761,28 +761,7 @@ func (h *Hub) conversationSent(owner, mid, sid, id string, status int, body []by
 	h.asstOf(owner).notify(assistantwire.EventConversationSent, r)
 }
 
-// sendOutcome reads a node call's error: what may have reached the terminal.
-func sendOutcome(err error) string {
-	if err == nil {
-		return sendDelivered
-	}
-	if errors.Is(err, errOffline) {
-		return ""
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		var d struct {
-			Delivered string `json:"delivered"`
-		}
-		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == sendUnknown || re.Code == devicewire.CodeDeadline && d.Delivered != "none" {
-			return sendUnknown
-		}
-		return ""
-	}
-	// No answer (the connection closed, the deadline passed): the node had the request and may have typed it.
-	return sendUnknown
-}
+func sendOutcome(err error) string { return clientop.SendOutcome(err) }
 
 func hasDelivered(err error) bool {
 	var re *rpc.Error

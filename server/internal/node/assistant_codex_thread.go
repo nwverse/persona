@@ -526,7 +526,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		effort = modelEffort
 	}
 	params := map[string]any{"threadId": thread, "input": input}
-	if c.p.model.IsRouter() {
+	if execution.IsRouter() {
 		nodekit.ApplyCodexRouterTurn(params)
 	} else {
 		applyCodexTurn(params, permissions.ForTurn(mode, c.memDir))

@@ -673,54 +673,63 @@ func findLarkCLIWrites(cmd string) []matchedCLIWrite {
 	return findLarkCLIWritesDepth(cmd, "", 0)
 }
 
+type shellActionEnv struct {
+	exported   proto.OutboundActionID
+	shell      proto.OutboundActionID
+	isExported bool
+}
+
 func findLarkCLIWritesDepth(cmd string, inheritedActionID proto.OutboundActionID, depth int) []matchedCLIWrite {
 	var out []matchedCLIWrite
 	tree, err := syntax.NewParser().Parse(strings.NewReader(cmd), "")
 	if err == nil && tree != nil {
-		syntax.Walk(tree, func(node syntax.Node) bool {
-			if len(out) >= maxPostToolDocCommands*2 {
-				return false
-			}
-			call, isCall := node.(*syntax.CallExpr)
-			if !isCall || len(call.Args) == 0 {
-				return true
-			}
-			assignActionID, assignSet := extractActionIDFromAssigns(call.Assigns)
-			baseActionID := inheritedActionID
-			if assignSet {
-				baseActionID = assignActionID
-			}
-			words := make([]decodedWord, len(call.Args))
-			for i, arg := range call.Args {
-				val, dynamic, prefix := shellcmd.DecodeWord(arg, nil)
-				words[i] = decodedWord{val: val, dynamic: dynamic, staticPrefix: prefix}
-			}
-			stripped, effActionID := stripCommandWrappersWithActionID(words, baseActionID)
-			if len(stripped) == 0 {
-				return true
-			}
-			if m, matched := matchLarkCLIWriteDecoded(stripped, effActionID); matched {
-				out = append(out, m)
-				return true
-			}
-			if depth < maxShellScriptRecursionDepth {
-				if subScript, ok := extractSubshellScript(stripped); ok && strings.Contains(subScript, "lark-cli") {
-					sub := findLarkCLIWritesDepth(subScript, effActionID, depth+1)
-					for _, m := range sub {
-						if len(out) >= maxPostToolDocCommands*2 {
-							break
-						}
-						out = append(out, m)
-					}
-				}
-			}
-			return true
-		})
+		env := shellActionEnv{
+			exported:   inheritedActionID,
+			shell:      inheritedActionID,
+			isExported: inheritedActionID != "",
+		}
+		walkLarkCLIWrites(tree, &env, depth, &out)
 		return out
 	}
+	activeActionID := inheritedActionID
 	for _, chunk := range splitBasicShellCommands(cmd) {
 		if len(out) >= maxPostToolDocCommands*2 {
 			break
+		}
+		if len(chunk) > 0 {
+			switch chunk[0] {
+			case "export":
+				unexport := false
+				for _, arg := range chunk[1:] {
+					if strings.HasPrefix(arg, "-") {
+						if !strings.HasPrefix(arg, "--") && strings.ContainsRune(arg[1:], 'n') {
+							unexport = true
+						}
+						continue
+					}
+					name, val, hasEq := strings.Cut(arg, "=")
+					if name != "PERSONA_OUTBOUND_ACTION_ID" {
+						continue
+					}
+					if unexport {
+						activeActionID = ""
+					} else if hasEq {
+						if strings.ContainsRune(val, '$') {
+							activeActionID = ""
+						} else {
+							activeActionID = normalizeValidOutboundActionID(val)
+						}
+					}
+				}
+				continue
+			case "unset":
+				for _, arg := range chunk[1:] {
+					if arg == "PERSONA_OUTBOUND_ACTION_ID" {
+						activeActionID = ""
+					}
+				}
+				continue
+			}
 		}
 		words := make([]decodedWord, len(chunk))
 		for i, s := range chunk {
@@ -730,7 +739,7 @@ func findLarkCLIWritesDepth(cmd string, inheritedActionID proto.OutboundActionID
 				words[i] = decodedWord{val: s, staticPrefix: s}
 			}
 		}
-		stripped, effActionID := stripCommandWrappersWithActionID(words, inheritedActionID)
+		stripped, effActionID := stripCommandWrappersWithActionID(words, activeActionID)
 		if len(stripped) == 0 {
 			continue
 		}
@@ -751,6 +760,275 @@ func findLarkCLIWritesDepth(cmd string, inheritedActionID proto.OutboundActionID
 		}
 	}
 	return out
+}
+
+func walkLarkCLIWrites(node syntax.Node, env *shellActionEnv, depth int, out *[]matchedCLIWrite) {
+	if node == nil || len(*out) >= maxPostToolDocCommands*2 {
+		return
+	}
+	switch n := node.(type) {
+	case *syntax.File:
+		for _, stmt := range n.Stmts {
+			walkLarkCLIWrites(stmt, env, depth, out)
+		}
+	case *syntax.Stmt:
+		if n.Cmd != nil {
+			walkLarkCLIWrites(n.Cmd, env, depth, out)
+		}
+		for _, r := range n.Redirs {
+			if r == nil {
+				continue
+			}
+			if r.Word != nil {
+				walkWordCmdSubsts(r.Word, *env, depth, out)
+			}
+			if r.Hdoc != nil {
+				walkWordCmdSubsts(r.Hdoc, *env, depth, out)
+			}
+		}
+	case *syntax.BinaryCmd:
+		if n.Op == syntax.Pipe || n.Op == syntax.PipeAll {
+			leftEnv := *env
+			rightEnv := *env
+			walkLarkCLIWrites(n.X, &leftEnv, depth, out)
+			walkLarkCLIWrites(n.Y, &rightEnv, depth, out)
+		} else {
+			walkLarkCLIWrites(n.X, env, depth, out)
+			walkLarkCLIWrites(n.Y, env, depth, out)
+		}
+	case *syntax.Subshell:
+		subEnv := *env
+		for _, stmt := range n.Stmts {
+			walkLarkCLIWrites(stmt, &subEnv, depth, out)
+		}
+	case *syntax.Block:
+		for _, stmt := range n.Stmts {
+			walkLarkCLIWrites(stmt, env, depth, out)
+		}
+	case *syntax.IfClause:
+		condEnv := *env
+		for _, stmt := range n.Cond {
+			walkLarkCLIWrites(stmt, &condEnv, depth, out)
+		}
+		thenEnv := condEnv
+		for _, stmt := range n.Then {
+			walkLarkCLIWrites(stmt, &thenEnv, depth, out)
+		}
+		if n.Else != nil {
+			elseEnv := *env
+			walkLarkCLIWrites(n.Else, &elseEnv, depth, out)
+		}
+	case *syntax.WhileClause:
+		loopEnv := *env
+		for _, stmt := range n.Cond {
+			walkLarkCLIWrites(stmt, &loopEnv, depth, out)
+		}
+		for _, stmt := range n.Do {
+			walkLarkCLIWrites(stmt, &loopEnv, depth, out)
+		}
+	case *syntax.ForClause:
+		switch loop := n.Loop.(type) {
+		case *syntax.WordIter:
+			for _, item := range loop.Items {
+				walkWordCmdSubsts(item, *env, depth, out)
+			}
+		case *syntax.CStyleLoop:
+			walkSubtreeSubsts(loop.Init, *env, depth, out)
+			walkSubtreeSubsts(loop.Cond, *env, depth, out)
+			walkSubtreeSubsts(loop.Post, *env, depth, out)
+		default:
+			if n.Loop != nil {
+				walkSubtreeSubsts(n.Loop, *env, depth, out)
+			}
+		}
+		loopEnv := *env
+		for _, stmt := range n.Do {
+			walkLarkCLIWrites(stmt, &loopEnv, depth, out)
+		}
+	case *syntax.CaseClause:
+		if n.Word != nil {
+			walkWordCmdSubsts(n.Word, *env, depth, out)
+		}
+		for _, item := range n.Items {
+			branchEnv := *env
+			for _, stmt := range item.Stmts {
+				walkLarkCLIWrites(stmt, &branchEnv, depth, out)
+			}
+		}
+	case *syntax.TimeClause:
+		walkLarkCLIWrites(n.Stmt, env, depth, out)
+	case *syntax.CoprocClause:
+		subEnv := *env
+		walkLarkCLIWrites(n.Stmt, &subEnv, depth, out)
+	case *syntax.FuncDecl:
+		subEnv := *env
+		walkLarkCLIWrites(n.Body, &subEnv, depth, out)
+	case *syntax.CmdSubst:
+		subEnv := *env
+		for _, stmt := range n.Stmts {
+			walkLarkCLIWrites(stmt, &subEnv, depth, out)
+		}
+	case *syntax.ProcSubst:
+		subEnv := *env
+		for _, stmt := range n.Stmts {
+			walkLarkCLIWrites(stmt, &subEnv, depth, out)
+		}
+	case *syntax.TestClause:
+		walkSubtreeSubsts(n.X, *env, depth, out)
+	case *syntax.ArithmCmd:
+		walkSubtreeSubsts(n.X, *env, depth, out)
+	case *syntax.DeclClause:
+		for _, a := range n.Args {
+			if a != nil && a.Value != nil {
+				walkWordCmdSubsts(a.Value, *env, depth, out)
+			}
+		}
+		if n.Variant != nil && n.Variant.Value == "export" {
+			applyExportAssigns(n.Args, env)
+		}
+	case *syntax.CallExpr:
+		for _, a := range n.Assigns {
+			if a != nil && a.Value != nil {
+				walkWordCmdSubsts(a.Value, *env, depth, out)
+			}
+		}
+		if len(n.Args) == 0 {
+			if val, set := extractActionIDFromAssigns(n.Assigns); set {
+				env.shell = val
+				if env.isExported {
+					env.exported = val
+				}
+			}
+			return
+		}
+		assignActionID, assignSet := extractActionIDFromAssigns(n.Assigns)
+		baseActionID := env.exported
+		if assignSet {
+			baseActionID = assignActionID
+		}
+		// POSIX expands command/process substitutions in arguments before exporting prefix
+		// assignments to the invoked command, so $(...) sees *env rather than assignActionID.
+		for _, arg := range n.Args {
+			walkWordCmdSubsts(arg, *env, depth, out)
+		}
+		words := make([]decodedWord, len(n.Args))
+		for i, arg := range n.Args {
+			val, dynamic, prefix := shellcmd.DecodeWord(arg, nil)
+			words[i] = decodedWord{val: val, dynamic: dynamic, staticPrefix: prefix}
+		}
+		if !words[0].dynamic && words[0].val == "unset" {
+			for _, w := range words[1:] {
+				if !w.dynamic && w.val == "PERSONA_OUTBOUND_ACTION_ID" {
+					env.shell = ""
+					env.exported = ""
+					env.isExported = false
+				}
+			}
+			return
+		}
+		stripped, effActionID := stripCommandWrappersWithActionID(words, baseActionID)
+		if len(stripped) == 0 {
+			return
+		}
+		if m, matched := matchLarkCLIWriteDecoded(stripped, effActionID); matched {
+			*out = append(*out, m)
+			return
+		}
+		if depth < maxShellScriptRecursionDepth {
+			if subScript, ok := extractSubshellScript(stripped); ok && strings.Contains(subScript, "lark-cli") {
+				sub := findLarkCLIWritesDepth(subScript, effActionID, depth+1)
+				for _, m := range sub {
+					if len(*out) >= maxPostToolDocCommands*2 {
+						break
+					}
+					*out = append(*out, m)
+				}
+			}
+		}
+	default:
+		walkSubtreeSubsts(node, *env, depth, out)
+	}
+}
+
+func walkWordCmdSubsts(w *syntax.Word, env shellActionEnv, depth int, out *[]matchedCLIWrite) {
+	if w == nil {
+		return
+	}
+	walkSubtreeSubsts(w, env, depth, out)
+}
+
+func walkSubtreeSubsts(root syntax.Node, env shellActionEnv, depth int, out *[]matchedCLIWrite) {
+	if root == nil || len(*out) >= maxPostToolDocCommands*2 {
+		return
+	}
+	syntax.Walk(root, func(node syntax.Node) bool {
+		if len(*out) >= maxPostToolDocCommands*2 {
+			return false
+		}
+		if node == root {
+			return true
+		}
+		switch n := node.(type) {
+		case *syntax.CmdSubst:
+			subEnv := env
+			walkLarkCLIWrites(n, &subEnv, depth, out)
+			return false
+		case *syntax.ProcSubst:
+			subEnv := env
+			walkLarkCLIWrites(n, &subEnv, depth, out)
+			return false
+		case *syntax.Stmt:
+			subEnv := env
+			walkLarkCLIWrites(n, &subEnv, depth, out)
+			return false
+		case *syntax.CallExpr:
+			subEnv := env
+			walkLarkCLIWrites(n, &subEnv, depth, out)
+			return false
+		}
+		return true
+	})
+}
+
+func applyExportAssigns(assigns []*syntax.Assign, env *shellActionEnv) {
+	unexport := false
+	for _, a := range assigns {
+		if a == nil {
+			continue
+		}
+		if a.Name == nil {
+			if a.Value != nil {
+				val, dynamic, _ := shellcmd.DecodeWord(a.Value, nil)
+				if !dynamic && strings.HasPrefix(val, "-") && !strings.HasPrefix(val, "--") && strings.ContainsRune(val[1:], 'n') {
+					unexport = true
+				}
+			}
+			continue
+		}
+		if a.Name.Value != "PERSONA_OUTBOUND_ACTION_ID" {
+			continue
+		}
+		if unexport {
+			env.exported = ""
+			env.isExported = false
+			continue
+		}
+		if a.Naked {
+			env.isExported = true
+			env.exported = env.shell
+			continue
+		}
+		var parsed proto.OutboundActionID
+		if !a.Append && a.Value != nil {
+			val, dynamic, _ := shellcmd.DecodeWord(a.Value, nil)
+			if !dynamic {
+				parsed = normalizeValidOutboundActionID(val)
+			}
+		}
+		env.shell = parsed
+		env.exported = parsed
+		env.isExported = true
+	}
 }
 
 func isPOSIXShellBinary(word string) bool {
@@ -814,7 +1092,7 @@ func extractActionIDFromAssigns(assigns []*syntax.Assign) (proto.OutboundActionI
 			continue
 		}
 		set = true
-		if a.Value == nil {
+		if a.Append || a.Value == nil {
 			actionID = ""
 			continue
 		}
@@ -1201,14 +1479,9 @@ func matchLarkCLIAPIWrite(args []decodedWord, methodFlag string, hasBodyFlag boo
 		if isDocumentConvertUtilityRoute(cleanPath) {
 			return matchedCLIWrite{}, false
 		}
-		for _, seg := range segs {
-			if strings.EqualFold(seg, "comments") {
-				return matchedCLIWrite{}, false
-			}
-		}
-		if len(segs) >= 4 {
-			switch strings.ToLower(segs[3]) {
-			case "share", "search", "export", "permissions", "download":
+		for _, seg := range segs[3:] {
+			switch strings.ToLower(seg) {
+			case "comments", "comment", "share", "search", "export", "permission", "permissions", "download", "convert":
 				return matchedCLIWrite{}, false
 			}
 		}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -508,12 +509,13 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen uint64, started pro
 		h.transcripts[s.SessionID] = transcript
 	}
 	h.mu.Unlock()
+	b.recordProcessesLocked(h, sessions)
 	b.recomputeOwners()
 	h.mu.Lock()
 	if h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent {
 		b.markRemoteLocked(s.SessionID)
 	}
-	if startedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
+	if runtimereg.StartedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
 		b.remember(h, s.SessionID, time.Now())
 	}
 	h.mu.Unlock()

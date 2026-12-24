@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
@@ -62,7 +63,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -1040,6 +1040,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	n.state.beginLoad()
 	go func() {
 		ok := n.loadState(ctx)
+		n.noteVisitorProcesses() // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -1050,6 +1051,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedCodexTasks(adopted)
+			n.noteVisitorProcesses()
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -2701,12 +2703,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if finish == nil {
 				return replay, nil
 			}
-			defer func() {
-				if err := finish(result, &resultErr); err != nil {
-					n.logf("could not finalize Agent start receipt: %v", err)
-					result, resultErr = nil, startreceipt.UnknownOutcome()
-				}
-			}()
+			defer startreceipt.Finish(finish, &result, &resultErr, n.logf)
 		}
 		var modelAliases *proto.ModelAliases
 		if err := p.ModelAliases.Validate(); err != nil {
@@ -3352,6 +3349,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		_ = json.Unmarshal(params, &to)
 		return ok(n.switchIdle(ctx, p.SessionID, p.Launcher, to.From, p.Model))
 	case proto.MethodSessionEchoStatus:
+		if conv, ok := agyConversationID(p.SessionID); ok && n.echoes.known(p.SessionID) {
+			_, _, _ = n.agyServeConversation(ctx, "session.items", p.SessionID, "", conv, json.RawMessage(`{"limit":1}`))
+		}
 		check := n.checkEcho(ctx, p.SessionID, p.ClientMsgID)
 		return proto.SessionEchoStatus{State: check.state}, nil
 	case "session.send", proto.MethodSessionSendUnseen:
@@ -3794,13 +3794,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
+		if err := in.ValidateWorkspaceKey(); err != nil {
+			return nil, err
+		}
 		if in.ForAgent {
 			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
 				return nil, err
 			}
 		}
 		if in.Composer {
-			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
+			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID.String(), params)
 		}
 		if err := rejectComposerFields(ctx, params); err != nil {
 			return nil, err
@@ -3809,9 +3812,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if strings.TrimSpace(in.Branch) != "" || strings.TrimSpace(in.Path) != "" {
 				return nil, errors.New("Choose automatic naming or an explicit branch and path")
 			}
-			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.ParentWorkspaceID)
+			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
 		}
-		return n.worktreeCreate(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID, in.OpenWorkspace)
+		ctx = withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent)
+		return n.worktreeCreateFixed(ctx, in)
 	case methodWorktreeSource, methodWorktreePreset, methodWorktreeDelete:
 		var in worktreeSourceParams
 		if err := json.Unmarshal(params, &in); err != nil {

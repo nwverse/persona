@@ -546,7 +546,7 @@ class ReleasePRTests(unittest.TestCase):
             out = root / "plan.json"
             descriptor = {"version": "1.2.3", "channel": "release", "commit": COMMIT,
                           "bridge": "self", "notes": "User changelog"}
-            (descriptors / "1.2.3.json").write_text(json.dumps(descriptor))
+            (descriptors / "1.2.3.json").write_text(json.dumps(descriptor), encoding="utf-8")
             with patch.object(release, "snapshot", return_value=b"policy"), \
                     patch.object(release, "stable_baseline", return_value=("v1.1.0", OTHER, b"previous")):
                 plan = release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001, root)
@@ -560,17 +560,17 @@ class ReleasePRTests(unittest.TestCase):
                         release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001,
                                               root, bridge=bridge)
             # A descriptor pinning another commit or disagreeing on version/channel is refused.
-            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "commit": OTHER}))
+            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "commit": OTHER}), encoding="utf-8")
             with self.assertRaisesRegex(release.ReleaseError, "commit"):
                 release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001, root)
-            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "version": "1.2.4"}))
+            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "version": "1.2.4"}), encoding="utf-8")
             with self.assertRaises(release.ReleaseError):
                 release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001, root)
-            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "channel": "beta"}))
+            (descriptors / "1.2.3.json").write_text(json.dumps({**descriptor, "channel": "beta"}), encoding="utf-8")
             with self.assertRaises(release.ReleaseError):
                 release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001, root)
             # A malformed descriptor is never treated as absent.
-            (descriptors / "1.2.3.json").write_text("{not json")
+            (descriptors / "1.2.3.json").write_text("{not json", encoding="utf-8")
             with self.assertRaises(ValueError):
                 release.dispatch_plan(out, "example/project", "1.2.3", COMMIT, 202612151001, root)
 
@@ -592,7 +592,7 @@ class ReleasePRTests(unittest.TestCase):
             # workflow path must stay reachable for descriptor-backed dispatches (#32401 rework).
             for role in ("self", "required"):
                 (descriptors / "1.2.3.json").write_text(json.dumps(
-                    {"version": "1.2.3", "channel": "release", "commit": COMMIT, "bridge": role}))
+                    {"version": "1.2.3", "channel": "release", "commit": COMMIT, "bridge": role}), encoding="utf-8")
                 with patch.object(release, "publication_plan", wraps=release.publication_plan), \
                         patch.object(release, "snapshot", return_value=b"policy"), \
                         patch.object(release, "stable_baseline", return_value=("v1.1.0", OTHER, b"previous")):

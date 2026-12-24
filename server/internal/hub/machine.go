@@ -315,7 +315,13 @@ func (m *Machine) reconnect() {
 	}
 }
 
-func (m *Machine) call(ctx context.Context, method string, params any, out any) error {
+func (m *Machine) call(ctx context.Context, method string, params any, out any) (resultErr error) {
+	invoked := false
+	defer func() {
+		if !invoked && resultErr != nil && assistantwire.TracksSessionWrite(method) {
+			resultErr = rpc.NotSent(resultErr)
+		}
+	}()
 	if err := m.deletedCall(method, params); err != nil {
 		return err
 	}
@@ -353,6 +359,7 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	default:
 	}
+	invoked = true
 	if err := p.Call(ctx, method, params, out); err != nil {
 		return err
 	}

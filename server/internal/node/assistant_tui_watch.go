@@ -8,8 +8,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
-	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
