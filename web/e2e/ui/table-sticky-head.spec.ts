@@ -1,0 +1,175 @@
+import type { Page } from "@playwright/test";
+import { AT, expect, MACHINE, MAIN_ID, test } from "./fixtures/mock-hub";
+
+// A tall Markdown table's header row stays at the top of the chat while the table passes under it (#40436,
+// src/ui/table-head.css). Real layout only: jsdom has neither the layout nor the scroll timeline.
+
+// Header cells never wrap, so these eight are wider than the chat's column on a desktop too.
+const HEAD = [
+  "Service", "Checks before a release", "How it is released", "Who is asked before the release", "State of the latest run",
+  "Where the notes are kept", "Who watches it after a release", "What happens when a release fails",
+];
+
+function row(i: number) {
+  return [
+    `**Service ${i}** (\`team/service-${i}\`)`,
+    "Unit tests, a type check and a build of the web pages",
+    `\`deploy-${i}\` on the shared runner, see [the notes](https://example.com/notes/${i})`,
+    "A change to stored data waits for the maintenance window",
+    `Finished, run ${1000 + i}`,
+    "Next to the code",
+    "The person who released it",
+    "The version before it comes back",
+  ];
+}
+
+function table(rows: number) {
+  const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
+  return [line(HEAD), line(HEAD.map(() => "---")), ...Array.from({ length: rows }, (_, i) => line(row(i + 1)))].join("\n");
+}
+
+const filler = (n: number) => Array(n).fill("A paragraph of ordinary words around the table, long enough to take a line or two of the chat.").join("\n\n");
+
+/** A chat of `turns` short exchanges and one reply with the text. */
+function chat(text: string, turns = 1) {
+  const items: Record<string, unknown>[] = [];
+  for (let i = 1; i <= turns; i++) {
+    items.push({ id: `u${i}#0`, seq: i * 2 - 1, role: "user", kind: "text", text: `Question ${i}`, ts: AT });
+    items.push({ id: `a${i}#0`, seq: i * 2, role: "assistant", kind: "text", text: i === Math.ceil(turns / 2) ? text : filler(3), ts: AT });
+  }
+  return (path: string) => path === `/sessions/${MACHINE.id}/${MAIN_ID}/items` ? { items, has_more: false } : undefined;
+}
+
+const TABLE = "[data-chat-scroll] .md-table > table";
+
+/** `at`, once the header reads where `ok` wants it. The compositor draws the header with the scroll; what the page itself
+ *  reads (its rectangles) can be a few frames behind that. */
+async function settled(page: Page, past: number, ok: (read: Awaited<ReturnType<typeof at>>) => boolean, sideways = 0) {
+  let read = await at(page, past, sideways);
+  await expect.poll(async () => ok(read = await at(page, past, sideways))).toBe(true);
+  return read;
+}
+
+/** Scrolls the chat to `past` px after the table's top edge passes the chat's, the table sideways, and reads the frame painted then. */
+function at(page: Page, past: number, sideways = 0) {
+  return page.evaluate(async ({ selector, past, sideways }) => {
+    const frame = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const chat = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    const table = document.querySelector<HTMLTableElement>(selector)!;
+    const read = () => table.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+    // a windowed chat measures its rows as they come in, so go there until it holds
+    for (let i = 0; i < 20 && Math.abs(read() + past) > 1; i++) {
+      chat.dispatchEvent(new WheelEvent("wheel", { deltaY: read() + past, bubbles: true }));
+      chat.scrollTop += read() + past;
+      await frame();
+    }
+    table.scrollLeft = sideways;
+    await frame();
+    const area = chat.getBoundingClientRect();
+    const box = table.getBoundingClientRect();
+    const head = table.tHead!.getBoundingClientRect();
+    const cells = [...table.tHead!.rows[0]!.cells];
+    const body = [...table.tBodies[0]!.rows[2]!.cells];
+    const x = box.left + 40;
+    return {
+      tableTop: box.top - area.top,
+      tableBottom: box.bottom - area.top,
+      headTop: head.top - area.top,
+      headBottom: head.bottom - area.top,
+      headHeight: head.height,
+      scrolledRight: table.scrollLeft,
+      apart: Math.max(...cells.map((c, i) => Math.abs(c.getBoundingClientRect().left - body[i]!.getBoundingClientRect().left))),
+      // what is drawn at the header's middle, and how solid its fill is
+      top: document.elementFromPoint(x, head.top + head.height / 2)?.closest("th, td")?.tagName ?? "",
+      fill: getComputedStyle(cells[0]!).backgroundColor,
+      marked: table.parentElement!.hasAttribute("data-tall-table"),
+      heads: table.parentElement!.querySelectorAll("thead").length,
+      moving: table.tHead!.getAnimations().map((a) => a.playState).join(),
+    };
+  }, { selector: TABLE, past, sideways });
+}
+
+for (const [name, viewport, theme, reducedMotion, turns] of [
+  ["desktop, light", { width: 1280, height: 800 }, "light", "no-preference", 1],
+  ["desktop, dark, a long windowed chat", { width: 1280, height: 800 }, "dark", "no-preference", 61],
+  ["phone, dark, less motion", { width: 390, height: 844 }, "dark", "reduce", 1],
+] as const) {
+  test(`a tall table's header stays at the top of the chat until the table is through: ${name}`, async ({ openApp }) => {
+    const page = await openApp({ path: `/persona/${MAIN_ID}`, theme, viewport, reducedMotion, apiOverride: chat(`${filler(4)}\n\n${table(60)}\n\n${filler(30)}`, turns) });
+    if (turns > 1) {
+      await page.locator("[data-chat-scroll] [data-virtual-transcript]").first().waitFor({ state: "attached" });
+      // bring the middle exchange in
+      await expect.poll(() => page.evaluate((selector) => {
+        const chat = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+        if (document.querySelector(selector)) return true;
+        chat.dispatchEvent(new WheelEvent("wheel", { deltaY: -400, bubbles: true }));
+        chat.scrollTop -= 400;
+        return false;
+      }, TABLE), { intervals: [50] }).toBe(true);
+    }
+    await page.locator(TABLE).waitFor();
+
+    // not reached yet: where it always was
+    const before = await at(page, -120);
+    expect(before.marked).toBe(true);
+    expect(before.headTop - before.tableTop).toBeLessThanOrEqual(1);
+
+    for (const sideways of [0, 200]) {
+      const middle = await settled(page, 900, (r) => Math.abs(r.headTop) <= 1, sideways);
+      expect(middle.scrolledRight).toBe(sideways);
+      expect(middle.apart).toBeLessThanOrEqual(0.5);
+      expect(middle.top).toBe("TH");
+      expect(middle.fill).toMatch(/^rgb\(/);
+      expect(middle.heads).toBe(1);
+    }
+
+    // the last row takes the header along, inside the table
+    const height = before.tableBottom - before.tableTop;
+    const leaving = await settled(page, height - before.headHeight / 2, (r) => r.headTop < -5 && r.headTop > -before.headHeight);
+    expect(leaving.headBottom).toBeLessThanOrEqual(leaving.tableBottom + 1);
+    const gone = await settled(page, height + 60, (r) => r.headBottom < 0);
+    // Not over with the table scrolled past, as it is when a chat opens at its end: Chromium keeps an animation that
+    // starts out finished on the main thread, and the header then trails a fast scroll back up.
+    expect(gone.moving).toBe("running");
+  });
+}
+
+test("a table no taller than the chat scrolls away whole, as before", async ({ openApp }) => {
+  const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(`${filler(4)}\n\n${table(4)}\n\n${filler(20)}`) });
+  await page.locator(TABLE).waitFor();
+  const read = await at(page, 60);
+  expect(read.marked).toBe(false);
+  expect(read.headTop - read.tableTop).toBeLessThanOrEqual(1);
+});
+
+test("a table still streaming gets its header at the top once it outgrows the chat, and the chat still follows its end", async ({ openApp }) => {
+  let push: ((message: Record<string, unknown>) => void) | undefined;
+  const page = await openApp({
+    path: `/persona/${MAIN_ID}`,
+    viewport: { width: 1280, height: 800 },
+    apiOverride: chat(filler(2)),
+    onSocketMessage: (_message, send) => { push = send; },
+  });
+  await expect.poll(() => push !== undefined).toBe(true);
+  const base = { machine_id: MACHINE.id, session_id: MAIN_ID };
+  push!({ type: "items", ...base, from_seq: 2, to_seq: 3, items: [{ id: "u9#0", seq: 3, role: "user", kind: "text", text: "List every service", ts: AT }] });
+  // the last row of an unfinished table may not be drawn yet
+  const drawn = () => page.locator(`${TABLE} tbody tr`).count();
+  push!({ type: "delta", ...base, text: table(3) });
+  await expect.poll(drawn).toBeGreaterThanOrEqual(2);
+  await expect(page.locator(".md-table[data-tall-table]")).toHaveCount(0);
+
+  for (const rows of [30, 45]) {
+    push!({ type: "delta", ...base, text: table(rows) });
+    await expect.poll(drawn).toBeGreaterThanOrEqual(rows - 1);
+    await expect(page.locator(".md-table[data-tall-table]")).toHaveCount(1);
+    await expect.poll(() => page.evaluate((selector) => {
+      const chat = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      const head = document.querySelector<HTMLTableElement>(selector)!.tHead!.getBoundingClientRect();
+      return {
+        end: chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 2,
+        top: Math.abs(head.top - chat.getBoundingClientRect().top) <= 1,
+      };
+    }, TABLE)).toEqual({ end: true, top: true });
+  }
+});
