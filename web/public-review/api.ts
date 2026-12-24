@@ -36,6 +36,8 @@ export interface ReviewViewerInfo {
 export type ReviewViewer = ReviewViewerInfo;
 
 export interface CreatePublicCommentInput {
+  /** The same on every try of one comment: the hub stores it once and answers a retry with the stored one. */
+  client_id: string;
   section_key: string;
   parent_id?: string | null;
   body: string;

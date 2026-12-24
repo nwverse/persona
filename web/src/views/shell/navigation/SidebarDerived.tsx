@@ -1,4 +1,5 @@
 import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
+import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { useFeed } from "../../../lib/feed";
 import { arrangePageList, SidebarPageList } from "../../SidebarPageList";
 import { SidebarRowDisplayButton } from "../../SidebarDisplayControls";
@@ -157,7 +158,8 @@ function personaChatState(c: Session) {
 
 type PrimaryTab = "chats" | "dispatched" | "local";
 type ChatSubTab = "mine" | "continuations" | "tasks";
-export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false, opening }: { route: Route; onSearch: () => void; onNewAgent: () => void; onNavigate?: () => void; workspaceActions?: WorkspaceTreeActions; active?: boolean; hideCollapse?: boolean; opening?: boolean }) {
+export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false, opening }: { route: Route; onSearch: () => void; onNewAgent: () => void; onNavigate?: () => void; workspaceActions?: WorkspaceTreeActions; active?: boolean; hideCollapse?: boolean; opening?: boolean }) {
+  const onSearch = withUse(NAV_SEARCH_CHATS, rawOnSearch);
   const bindings = useBindings();
   const searchHint = jumpHint(bindings);
   // Preserve profile identity across useStore's shallow comparison, as in SidebarDefault.
@@ -802,6 +804,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   aria-current={route.name === "split" ? "page" : undefined}
                   title={t("sidebar.open_split")}
                   onClick={() => {
+                    if (id) countUse(NAV_OPEN_SPLIT);
                     navigate({ name: "split" });
                     onNavigate?.();
                   }}

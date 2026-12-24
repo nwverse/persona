@@ -140,3 +140,86 @@ func TestClaimPromotedDirectionTodosAbortsWriteAfterConcurrentTransferOrEdit(t *
 		}
 	}
 }
+
+func TestClaimPromotedDirectionTodosInvokesAfterClaimWithCommittedIDs(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	rows := []tododir.ClaimCandidate{
+		tododir.NewClaimCandidate("t_ok", "", "dir-a", "", "", "", t0, t0),
+		tododir.NewClaimCandidate("t_stale", "", "dir-a", "", "", "", t0, t0),
+	}
+	var hookDir string
+	var hookIDs []string
+	ops := convpins.NewDirectionTodoOps(
+		func(context.Context) error { return nil },
+		func(context.Context, string) bool { return true },
+		func() []tododir.ClaimCandidate { return rows },
+		func(string) []string { return nil },
+		func(string, string) bool { return false },
+		func(_ context.Context, tid string, _ db.TodoEdit, _ func() error) error {
+			if tid == "t_stale" {
+				return convpins.ErrDirectionClaimStale
+			}
+			return nil
+		},
+		func(string, ...any) {},
+	).WithAfterClaim(func(_ context.Context, dirID string, ids []string) {
+		hookDir = dirID
+		hookIDs = append([]string(nil), ids...)
+	})
+
+	if got := convpins.ClaimPromotedDirectionTodos(t.Context(), "dir-a", "dir-a", time.Time{}, time.Time{}, true, ops); got != 1 {
+		t.Fatalf("claimed = %d, want 1", got)
+	}
+	if hookDir != "dir-a" || len(hookIDs) != 1 || hookIDs[0] != "t_ok" {
+		t.Fatalf("afterClaim = (%q, %v), want (dir-a, [t_ok])", hookDir, hookIDs)
+	}
+}
+
+func TestSuperviseClaimedDirectionTasksFiltersEligibility(t *testing.T) {
+	type state struct {
+		hasSup, closed, cancelled, hasActive, reporting bool
+	}
+	states := map[string]state{
+		"t_eligible":  {hasActive: true},
+		"t_plain":     {hasActive: false},
+		"t_sup":       {hasSup: true, hasActive: true},
+		"t_closed":    {closed: true, hasActive: true},
+		"t_cancelled": {cancelled: true, hasActive: true},
+		"t_reporting": {hasActive: true, reporting: true},
+	}
+	var supervised, watched []string
+	convpins.SuperviseClaimedDirectionTasks(
+		t.Context(), "dir-a",
+		[]string{"t_eligible", "t_plain", "t_sup", "t_closed", "t_cancelled", "t_reporting", "t_missing"},
+		false,
+		func(id string) (bool, bool, bool, bool, bool, bool) {
+			st, ok := states[id]
+			return st.hasSup, st.closed, st.cancelled, st.hasActive, st.reporting, ok
+		},
+		func(_ context.Context, tid, dir string) error {
+			supervised = append(supervised, tid+"="+dir)
+			return nil
+		},
+		func(_ context.Context, tid string) {
+			watched = append(watched, tid)
+		},
+	)
+	if len(supervised) != 1 || supervised[0] != "t_eligible=dir-a" || len(watched) != 1 || watched[0] != "t_eligible" {
+		t.Fatalf("supervised=%v watched=%v, want [t_eligible=dir-a] and [t_eligible]", supervised, watched)
+	}
+
+	// Unsupported direction runtime skips all tasks.
+	supervised, watched = nil, nil
+	convpins.SuperviseClaimedDirectionTasks(
+		t.Context(), "dir-a", []string{"t_eligible"}, true,
+		func(string) (bool, bool, bool, bool, bool, bool) { return false, false, false, true, false, true },
+		func(_ context.Context, tid, dir string) error {
+			supervised = append(supervised, tid+"="+dir)
+			return nil
+		},
+		func(_ context.Context, tid string) { watched = append(watched, tid) },
+	)
+	if len(supervised) != 0 || len(watched) != 0 {
+		t.Fatalf("unsupported runtime supervised=%v watched=%v, want empty", supervised, watched)
+	}
+}

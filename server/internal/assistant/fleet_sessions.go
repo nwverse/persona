@@ -1007,7 +1007,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
+	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet, s.agentPrefs().HideDispatchedAgents())
 	r.mu.RUnlock()
 }
 

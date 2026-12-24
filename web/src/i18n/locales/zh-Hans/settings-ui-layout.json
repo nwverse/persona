@@ -76,6 +76,7 @@
   "entry_var_context_ring": "百分比环",
   "entry_var_model_compact": "精简",
   "entry_var_model_full": "完整",
+  "entry_var_model_only": "仅模型",
   "entry_var_permission_compact": "仅图标",
   "entry_var_permission_label": "文字",
   "entry_var_quota_percent": "纯百分比",
