@@ -24,6 +24,8 @@ const (
 	// docObsPickupCap is the most pickups with no record that one day reads. A hub that fetched many old bodies at
 	// once (a first run after this record existed, a re-import) cannot flood the day: the rest were never read before.
 	docObsPickupCap = 60
+	// docObsPickupReads bounds the reads of such pickups, the ones that gave no unit included.
+	docObsPickupReads = 3 * docObsPickupCap
 )
 
 type docObsRecord struct{ fp, hash, day string }

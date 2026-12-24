@@ -28,6 +28,18 @@ func TestOwnBodyLines(t *testing.T) {
 		{"the same label repeated is a list, not a dialogue", "Task: dig the bed\nTask: sow the seeds", []bool{true, true}},
 		{"labeled lines apart are the author's", "Goal: a fuller bed\n\nRisk: late frost", []bool{true, true}},
 		{"list items are the author's", "- First tip\n- Second tip\n1. Third tip", []bool{true, true, true}},
+		{"the paragraph under a reply lead-in is quoted even without markers", "Thanks, agreed.\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\nIs the bed ready?\nIt was dug on Monday.\n\nMy own closing line.", []bool{true, false, false, false, true}},
+		{"a blank line after the lead-in does not release the paragraph under it", "On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n\nUnmarked reply paragraph.\nSecond line of it.\n\nOwn line after.", []bool{false, false, false, true}},
+		{"a lead-in followed by a marked quote and then own text", "On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n> Is the bed ready?\n\nYes, it is.", []bool{false, false, true}},
+		{"a localized lead-in", "好的。\n在 2026年3月3日 10:00, Sam Example 写道：\n床整好了吗？", []bool{true, false, false}},
+		{"backtick fence", "Intro line.\n```\nSam: pasted line\nlog output here\n```\nOutro line.", []bool{true, false, false, false, false, true}},
+		{"tilde fence with an info string", "Intro.\n~~~go\nfmt.Println(1)\n~~~\nOutro.", []bool{true, false, false, false, true}},
+		{"a quote marker inside a fence does not flip the quote state", "```\n> inside the fence\n```\nOwn line right after.", []bool{false, false, false, true}},
+		{"a longer fence is not closed by a shorter one", "````\n```\nstill code\n````\nOwn.", []bool{false, false, false, false, true}},
+		{"a fence never closed runs to the end", "Own intro.\n```\ncode line one\ncode line two", []bool{true, false, false, false}},
+		{"a fence with a blank line inside", "```\ncode one\n\ncode two\n```\nOwn.", []bool{false, false, false, false, true}},
+		{"yaml front matter", "---\ntitle: Sample plan\ntags:\n  - beds\n---\nThe body starts here.", []bool{false, false, false, false, false, true}},
+		{"a lone rule is not front matter", "---\nOwn text under a rule.\n\nMore own text.\n---\nTail.", []bool{true, true, true, true, true}},
 		{"fullwidth quote marker", "\uff1e quoted with a fullwidth marker\n\nOwn.", []bool{false, true}},
 	}
 	for _, tc := range cases {

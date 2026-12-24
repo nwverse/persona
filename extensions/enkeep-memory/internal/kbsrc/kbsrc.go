@@ -169,6 +169,10 @@ func (h Hub) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry
 // RecentForKinds queries kb.recent restricted to kinds (nil or empty queries all KB kinds). For documents and
 // meetings it then asks for what the hub first stored in the window as well (see recentObserved): their own time is
 // when they were written, which says nothing of when they reached the knowledge base.
+//
+// until bounds the plain query, and the by-observed one too unless the caller bounds that alone with
+// WithObservedUntil: a daily pass lists chats open-ended (a chat is read by day, whenever it was active since the
+// day began) but must list what the hub took in only up to the end of its day.
 func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
 	out, err := h.recentPaged(ctx, recentParams{KBRecentParams: recentBase(since, until, kinds)})
 	if err != nil {
@@ -178,11 +182,31 @@ func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds [
 	if len(obs) == 0 {
 		return out, nil
 	}
-	extra, err := h.recentObserved(ctx, since, until, obs, out)
+	obsUntil := until
+	if obsUntil.IsZero() {
+		obsUntil, _ = ObservedUntil(ctx)
+	}
+	extra, err := h.recentObserved(ctx, since, obsUntil, obs, out)
 	if err != nil {
 		return out, err
 	}
 	return dedupe(append(out, extra...)), nil
+}
+
+type observedUntilKey struct{}
+
+// WithObservedUntil bounds the by-observed part of RecentForKinds to entries the hub took in before until, while the
+// plain part keeps the bounds of the call. Without it, a daily pass for a past day (a backfill, a rerun, a pass that
+// ran late) would list every document taken in since the day began, and the cap on the newest of them would leave out
+// the day's own.
+func WithObservedUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, observedUntilKey{}, until)
+}
+
+// ObservedUntil is the bound WithObservedUntil put on ctx.
+func ObservedUntil(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(observedUntilKey{}).(time.Time)
+	return t, ok
 }
 
 // recentParams is kb.recent's parameters with by_observed, which the SDK's wire type does not carry yet.
@@ -320,17 +344,14 @@ func (h Hub) recentObserved(ctx context.Context, since, until time.Time, kinds [
 	return extra, nil
 }
 
-// ObservedAt is when the hub last took in an entry: the latest of its own time, when it was first stored and when
-// its body was last fetched.
+// ObservedAt is when the hub took an entry in, as kb.list's observed_since reads it: the later of its own time and
+// when it was first stored. A body fetched later is not in it: the hub does not list by that time there, so a day that
+// put an entry off for it would find no later listing that returns it.
 func ObservedAt(e wire.KBEntry) time.Time {
-	t := e.Updated
-	if e.Seen.After(t) {
-		t = e.Seen
+	if e.Seen.After(e.Updated) {
+		return e.Seen
 	}
-	if e.BodyFetchedAt.After(t) {
-		t = e.BodyFetchedAt
-	}
-	return t
+	return e.Updated
 }
 
 func invalidParams(err error) bool {

@@ -163,13 +163,14 @@ var (
 func Decide(c Chat, cfg Config) Decision {
 	d := decide(c, cfg)
 	if cfg.Tiers && d.Action != Drop {
-		d.Tier = tierOf(d, c)
+		d.Tier = tierOf(d, c, privateFiltered(c.Lines, cfg.Private))
 	}
 	return d
 }
 
-// tierOf is the tier of an admitted unit, by the rule that admitted it.
-func tierOf(d Decision, c Chat) string {
+// tierOf is the tier of an admitted unit, by the rule that admitted it. lines are the unit's lines that the user's
+// private filter left.
+func tierOf(d Decision, c Chat, lines []norm.Line) string {
 	switch d.Rule {
 	case RPin, RPersona, RDM, MMine:
 		return TierOwn
@@ -181,10 +182,11 @@ func tierOf(d Decision, c Chat) string {
 		}
 		return TierBackground
 	case DDoc:
-		// A document the user wrote (the "authored" signal) and that has a readable body is the user's own writing:
-		// every layer may take from it. Collaborative, view-only or mention-only documents, and authored ones whose
-		// body is empty, stay with what concerns the user.
-		if IsAuthoredDoc(c.Meta.Signals) && docHasContent(c.Meta, c.Lines) {
+		// A document the user wrote (the "authored" signal) and of which the unit carries body lines that are the
+		// user's own words is the user's own writing: every layer may take from it. Collaborative, view-only or
+		// mention-only documents, authored ones whose body is empty, quoted, ghost-written or only in the hub's
+		// summary, stay with what concerns the user.
+		if IsAuthoredDoc(c.Meta.Signals) && ownDocBodyBytes(lines) > 0 {
 			return TierOwn
 		}
 		return TierEngaged
@@ -258,11 +260,12 @@ func decide(c Chat, cfg Config) Decision {
 		switch {
 		case viewedOnly && !hasContent && m.Importance != "P0" && m.Importance != "P1":
 			return set(DDoc, DigestOnly, 15, "仅浏览且无正文的文档：降级防噪")
-		case IsAuthoredDoc(m.Signals) && hasContent:
-			// The user's own writing with a body is worth more than the hub's relevance guess says (that guess
-			// moves from run to run): a fixed base keeps it ahead of mention-only and view-only documents, so the
-			// stance's per-run unit cap does not cut it. A substantial body ranks with a direct chat.
-			if docContentBytes(m, lines) >= AuthoredLongDocBytes {
+		case IsAuthoredDoc(m.Signals) && ownDocBodyBytes(lines) > 0:
+			// The user's own writing, of which the unit shows body lines that are the user's words, is worth more
+			// than the hub's relevance guess says (that guess moves from run to run): a fixed base keeps it ahead of
+			// mention-only and view-only documents, so the stance's per-run unit cap does not cut it. A substantial
+			// body ranks with a direct chat.
+			if ownDocBodyBytes(lines) >= AuthoredLongDocBytes {
 				return set(DDoc, Include, AuthoredLongDocScore, "authored document with a substantial body")
 			}
 			return set(DDoc, Include, AuthoredDocScore, "authored document with a body")
@@ -552,7 +555,7 @@ func hasLabeledLine(lines []norm.Line, prefixes ...string) bool {
 	return false
 }
 
-// Base scores of an authored document that has a body (E3). A direct chat is 80; the score is then raised by the
+// Base scores of an authored document with body lines of the user's own. A direct chat is 80; the score is then raised by the
 // hub's relevance like every other rule's. A substantial body is one of AuthoredLongDocBytes or more.
 const (
 	AuthoredDocScore     = 75
@@ -568,13 +571,16 @@ func docHasContent(m kbsrc.Meta, lines []norm.Line) bool {
 	return meaningfulText(m.Content) || hasLabeledLine(lines, docBodyLabel)
 }
 
-// docContentBytes is the size of a document's body: the content field, else the labeled body lines.
-func docContentBytes(m kbsrc.Meta, lines []norm.Line) int {
-	if meaningfulText(m.Content) {
-		return len(strings.TrimSpace(m.Content))
-	}
+// ownDocBodyBytes is the size of the body lines of a document that are the user's own words: the curator marks a
+// line with the user's speaker only when the raw body shows it is not quoted, forwarded or pasted, and not an
+// agent's draft (voice.Relabel). Lines the hub's summary supplies, quoted lines and lines a private filter removed
+// are not in it, so the tier and the score follow what the pass will actually take from the document.
+func ownDocBodyBytes(lines []norm.Line) int {
 	n := 0
 	for _, l := range lines {
+		if l.Speaker != norm.Me {
+			continue
+		}
 		if rest, ok := strings.CutPrefix(strings.TrimSpace(l.Body), docBodyLabel); ok && meaningfulText(rest) {
 			n += len(strings.TrimSpace(rest))
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -45,10 +46,19 @@ type docSpec struct {
 	signals  []string
 	content  string
 	summary  string
+	// bodyState is the entry's body state, "full" when empty.
+	bodyState string
+}
+
+func (d docSpec) state() string {
+	if d.bodyState != "" {
+		return d.bodyState
+	}
+	return "full"
 }
 
 func (d docSpec) entry() wire.KBEntry {
-	return wire.KBEntry{Kind: "docs", ID: d.id, Name: d.id, Updated: d.updated, Seen: d.seen, BodyFetchedAt: d.fetched, Revision: d.revision, BodyState: "full", BodyBytes: len(d.content)}
+	return wire.KBEntry{Kind: "docs", ID: d.id, Name: d.id, Updated: d.updated, Seen: d.seen, BodyFetchedAt: d.fetched, Revision: d.revision, BodyState: d.state(), BodyBytes: len(d.content)}
 }
 
 func docKB(specs ...docSpec) *syntheticKB {
@@ -56,7 +66,7 @@ func docKB(specs ...docSpec) *syntheticKB {
 	for _, d := range specs {
 		kb.recent = append(kb.recent, d.entry())
 		kb.details["docs/"+d.id] = wire.KBDetail{Kind: "docs", ID: d.id, Summary: d.summary, Meta: mustJSON(map[string]any{
-			"id": d.id, "title": "Title of " + d.id, "signals": d.signals, "content": d.content, "body_state": "full",
+			"id": d.id, "title": "Title of " + d.id, "signals": d.signals, "content": d.content, "body_state": d.state(),
 		})}
 	}
 	return kb
@@ -70,7 +80,7 @@ func unitRefs(us []Unit) map[string]Unit {
 	return m
 }
 
-// E1: a document written days ago and stored on the day is read on that day, not on a day before it was stored
+// a document written days ago and stored on the day is read on that day, not on a day before it was stored
 // (a later day reads it when it comes to it).
 func TestPickupBelongsToTheDayTheHubStoredIt(t *testing.T) {
 	kb := docKB(
@@ -95,7 +105,7 @@ func TestPickupBelongsToTheDayTheHubStoredIt(t *testing.T) {
 	}
 }
 
-// E1: a pickup read and committed is not read again while it is as it was, however often the hub fetches its body; a
+// a pickup read and committed is not read again while it is as it was, however often the hub fetches its body; a
 // change (a new revision with other text) reads it once more; the day that read it may be read again.
 func TestPickupIsReadOnceUntilItChanges(t *testing.T) {
 	ctx := context.Background()
@@ -141,7 +151,7 @@ func TestPickupIsReadOnceUntilItChanges(t *testing.T) {
 	}
 }
 
-// E1: what a normal day read is recorded too, so a later pickup of the same document is not read twice.
+// what a normal day read is recorded too, so a later pickup of the same document is not read twice.
 func TestDocumentReadOnItsOwnDayIsNotReadAgainAsAPickup(t *testing.T) {
 	ctx := context.Background()
 	spec := docSpec{id: "plain-doc", updated: obsDay1.Add(5 * time.Hour), revision: 1, content: "Bed rotation plan for the new year."}
@@ -158,7 +168,7 @@ func TestDocumentReadOnItsOwnDayIsNotReadAgainAsAPickup(t *testing.T) {
 	}
 }
 
-// E1: a day reads no more than docObsPickupCap pickups it has no record of, so a hub that fetched many old bodies at
+// a day reads no more than docObsPickupCap pickups it has no record of, so a hub that fetched many old bodies at
 // once cannot flood it; the documents written that day are not counted.
 func TestPickupsWithoutRecordAreBoundedPerDay(t *testing.T) {
 	var specs []docSpec
@@ -212,7 +222,7 @@ func TestDocObservedRecordsAreBounded(t *testing.T) {
 	}
 }
 
-// E1 end to end: a daily pass for each of two days. The document stored on the first is read there; the second day
+// End to end: a daily pass for each of two days. The document stored on the first is read there; the second day
 // finds the same document with its body fetched again and does not read it.
 func TestDailyDoesNotReadAPickupTwice(t *testing.T) {
 	ctx := context.Background()
@@ -272,7 +282,7 @@ func lineWith(t *testing.T, u Unit, sub string) norm.Line {
 	return norm.Line{}
 }
 
-// E2: in a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
+// in a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
 // a quote block, a chat excerpt and the hub's summary line never are.
 func TestAuthoredDocOwnLinesAreTheUsersAndQuotesAreNot(t *testing.T) {
 	u := authoredUnit(t, []string{"authored"}, "Hub summary: a herb bed plan.")
@@ -327,5 +337,99 @@ func TestAuthoredDocUnitIsTierOwn(t *testing.T) {
 		if d.Tier != tc.tier || d.Action != triage.Include {
 			t.Errorf("signals %v: tier %q action %q, want %q include", tc.signals, d.Tier, d.Action, tc.tier)
 		}
+	}
+}
+
+// A read of a day for a past date is not crowded by what the hub took in after it: the day's reads ask for what the
+// hub took in only up to the day's end (kbsrc.WithObservedUntil), on both ways of listing.
+type boundRecordingKB struct {
+	*syntheticKB
+	bounds []time.Time
+}
+
+func (b *boundRecordingKB) note(ctx context.Context) {
+	u, _ := kbsrc.ObservedUntil(ctx)
+	b.bounds = append(b.bounds, u)
+}
+
+func (b *boundRecordingKB) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry, error) {
+	b.note(ctx)
+	return b.syntheticKB.Recent(ctx, since, until)
+}
+
+func (b *boundRecordingKB) RecentForKinds(ctx context.Context, since, until time.Time, _ []string) ([]wire.KBEntry, error) {
+	b.note(ctx)
+	return b.syntheticKB.Recent(ctx, since, until)
+}
+
+func TestDayReadBoundsWhatTheHubTookInToTheDaysEnd(t *testing.T) {
+	kb := &boundRecordingKB{syntheticKB: docKB(docSpec{id: "d1", updated: obsDay1.Add(time.Hour), content: "Note about the orchard."})}
+	c := obsCurator(t, kb.syntheticKB)
+	c.Src = kb
+	ctx := context.Background()
+	if _, err := c.units(ctx, "2026-03-10"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.unitsWhereForKindsWithStats(ctx, "2026-03-10", []string{"docs"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(kb.bounds) != 2 {
+		t.Fatalf("%d listings, want 2", len(kb.bounds))
+	}
+	for i, got := range kb.bounds {
+		if !got.Equal(obsDay2) {
+			t.Errorf("listing %d bounded to %v, want the day's end %v", i, got, obsDay2)
+		}
+	}
+}
+
+// A pickup the read found empty or refused (metadata only, no body synced yet) does not use up the day's quota of
+// pickups taken; but reads of pickups are bounded all the same.
+func TestShellPickupsDoNotUseTheDaysQuota(t *testing.T) {
+	var specs []docSpec
+	for i := 0; i < docObsPickupCap+10; i++ {
+		specs = append(specs, docSpec{id: fmt.Sprintf("a-shell-%03d", i), updated: obsOld, seen: obsDay1.Add(time.Hour), bodyState: "pending_sync"})
+	}
+	for i := 0; i < 10; i++ {
+		specs = append(specs, docSpec{id: fmt.Sprintf("b-real-%03d", i), updated: obsOld, seen: obsDay1.Add(2 * time.Hour), content: fmt.Sprintf("Real note %d about the orchard.", i)})
+	}
+	c := obsCurator(t, docKB(specs...))
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us) != 10 {
+		t.Errorf("read %d units, want the 10 real ones although %d shells came first", len(us), docObsPickupCap+10)
+	}
+}
+
+func TestPickupReadsAreBoundedEvenWhenAllAreShells(t *testing.T) {
+	var specs []docSpec
+	for i := 0; i < docObsPickupReads; i++ {
+		specs = append(specs, docSpec{id: fmt.Sprintf("a-shell-%03d", i), updated: obsOld, seen: obsDay1.Add(time.Hour), bodyState: "pending_sync"})
+	}
+	specs = append(specs, docSpec{id: "b-real", updated: obsOld, seen: obsDay1.Add(2 * time.Hour), content: "A real note past the bound."})
+	c := obsCurator(t, docKB(specs...))
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us) != 0 {
+		t.Errorf("read %d units past the bound on pickup reads", len(us))
+	}
+}
+
+// A document stored on the day, its body fetched after the day ended: the day still reads it (the hub's own listing
+// by observed_since knows it by the time it was first stored), and the later day does not read it again.
+func TestPickupWhoseBodyArrivedAfterTheDayBelongsToTheDayItWasStored(t *testing.T) {
+	spec := docSpec{id: "late-body", updated: obsOld, seen: obsDay1.Add(14 * time.Hour), fetched: obsDay2.Add(time.Hour), revision: 1, content: "Greenhouse notes written long before."}
+	c := obsCurator(t, docKB(spec))
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil || len(us) != 1 {
+		t.Fatalf("the day it was stored did not read it: %d units, err %v", len(us), err)
+	}
+	c.commitDocObserved("2026-03-10", docObservations(us))
+	if us, err = c.units(context.Background(), "2026-03-11"); err != nil || len(us) != 0 {
+		t.Errorf("the next day read it again: %d units, err %v", len(us), err)
 	}
 }

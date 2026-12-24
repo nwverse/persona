@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +25,10 @@ type observedHub struct {
 	list   func(p map[string]any) ([]wire.KBEntry, *ext.Error)
 	// refuse: parameter names a hub of an earlier version does not know, per method.
 	refuse map[string][]string
+	// pageSize, when set, cuts every answer into pages of that many items, with next_offset while more remain;
+	// stuck makes next_offset repeat the offset asked for (a hub that does not advance).
+	pageSize int
+	stuck    bool
 }
 
 type observedCall struct {
@@ -81,7 +86,25 @@ func (o *observedHub) connect(ctx context.Context) Hub {
 			if eerr != nil {
 				out.Error = eerr
 			} else {
-				out.Result, _ = json.Marshal(map[string]any{"items": items})
+				res := map[string]any{}
+				if o.pageSize > 0 {
+					off := 0
+					if f, ok := params["offset"].(float64); ok {
+						off = int(f)
+					}
+					off = min(off, len(items))
+					end := min(off+o.pageSize, len(items))
+					if end < len(items) {
+						next := end
+						if o.stuck {
+							next = off
+						}
+						res["next_offset"] = next
+					}
+					items = items[off:end]
+				}
+				res["items"] = items
+				out.Result, _ = json.Marshal(res)
 			}
 			send(out)
 		}
@@ -296,16 +319,206 @@ func TestRecentObservedTransientErrorIsReported(t *testing.T) {
 	}
 }
 
-func TestObservedAtIsTheLatestOfTheThreeTimes(t *testing.T) {
+// ObservedAt is the time kb.list's observed_since filters on: the later of the entry's own time and when it was first
+// stored. The time its body was fetched is not in it.
+func TestObservedAtIsWhatTheHubFiltersOn(t *testing.T) {
 	e := wire.KBEntry{Updated: longAgo, Seen: dayStart, BodyFetchedAt: dayStart.Add(time.Hour)}
-	if got := ObservedAt(e); !got.Equal(dayStart.Add(time.Hour)) {
-		t.Errorf("ObservedAt = %v", got)
-	}
-	e.BodyFetchedAt = time.Time{}
 	if got := ObservedAt(e); !got.Equal(dayStart) {
-		t.Errorf("ObservedAt without fetch = %v", got)
+		t.Errorf("ObservedAt = %v, want the first-stored time, not the body fetch", got)
+	}
+	e.Seen = longAgo.Add(-time.Hour)
+	if got := ObservedAt(e); !got.Equal(longAgo) {
+		t.Errorf("ObservedAt of an entry stored before its own time = %v", got)
 	}
 	if got := ObservedAt(wire.KBEntry{Updated: dayStart}); !got.Equal(dayStart) {
 		t.Errorf("ObservedAt of an entry never observed = %v", got)
+	}
+}
+
+var dayEnd = dayStart.AddDate(0, 0, 1)
+
+// listObservedSince answers kb.list like the hub: the entries of the kind whose later of own time and first-stored
+// time is not before observed_since.
+func listObservedSince(all []wire.KBEntry) func(p map[string]any) ([]wire.KBEntry, *ext.Error) {
+	return func(p map[string]any) ([]wire.KBEntry, *ext.Error) {
+		since, err := time.Parse(time.RFC3339, fmt.Sprint(p["observed_since"]))
+		if err != nil {
+			return nil, &ext.Error{Code: wire.KBErrorCodeInvalidParams, Message: "observed_since missing"}
+		}
+		var out []wire.KBEntry
+		for _, e := range all {
+			if e.Kind == p["kind"] && !ObservedAt(e).Before(since) {
+				out = append(out, e)
+			}
+		}
+		return out, nil
+	}
+}
+
+// A read of a past day (a backfill, a rerun, a pass that ran late) on a hub without by_observed: more than the cap of
+// documents were taken in after the day, and they must not crowd out the day's own.
+func TestObservedFallbackIsBoundedToTheDayBeforeTheCap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var all []wire.KBEntry
+	for i := 0; i < 10; i++ {
+		all = append(all, entryOf("docs", fmt.Sprintf("day-%02d", i), longAgo, dayStart.Add(time.Duration(i+1)*time.Hour)))
+	}
+	for i := 0; i < ObservedBackfillCap+15; i++ {
+		all = append(all, entryOf("docs", fmt.Sprintf("later-%02d", i), longAgo, dayEnd.Add(time.Duration(i+1)*time.Hour)))
+	}
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(all)}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	h := oh.connect(ctx)
+	got, err := h.RecentForKinds(WithObservedUntil(ctx, dayEnd), dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := ids(got)
+	for i := 0; i < 10; i++ {
+		if !have[fmt.Sprintf("docs/day-%02d", i)] {
+			t.Errorf("the day's own document day-%02d was crowded out: %d entries", i, len(have))
+		}
+	}
+	for k := range have {
+		if strings.HasPrefix(k, "docs/later-") {
+			t.Errorf("a document taken in after the day came with it: %s", k)
+		}
+	}
+}
+
+// Without a bound (the call as before) the fallback keeps the newest observed, up to the cap.
+func TestObservedFallbackWithoutABoundKeepsTheNewest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var all []wire.KBEntry
+	for i := 0; i < ObservedBackfillCap+5; i++ {
+		all = append(all, entryOf("docs", fmt.Sprintf("n-%02d", i), longAgo, dayStart.Add(time.Duration(i+1)*time.Minute)))
+	}
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(all)}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	got, err := oh.connect(ctx).RecentForKinds(ctx, dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != ObservedBackfillCap {
+		t.Errorf("%d entries, want the cap %d", len(got), ObservedBackfillCap)
+	}
+}
+
+// A document stored in the day whose body the hub fetched after the day: the hub's listing knows it by the time it was
+// first stored, so the day must keep it (the next day's listing does not return it).
+func TestObservedFallbackKeepsADocumentWhoseBodyCameAfterTheDay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	late := entryOf("docs", "late-body", longAgo, dayStart.Add(14*time.Hour))
+	late.BodyFetchedAt = dayEnd.Add(time.Hour)
+	all := []wire.KBEntry{late}
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(all)}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	h := oh.connect(ctx)
+	got, err := h.RecentForKinds(WithObservedUntil(ctx, dayEnd), dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ids(got)["docs/late-body"] {
+		t.Errorf("the document stored in the day was dropped for its late body fetch: %v", ids(got))
+	}
+	next, err := h.RecentForKinds(WithObservedUntil(ctx, dayEnd.AddDate(0, 0, 1)), dayEnd, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids(next)["docs/late-body"] {
+		t.Errorf("the hub's listing for the next day cannot return it, yet the test hub did")
+	}
+}
+
+// On a hub with by_observed the bound goes to that query alone: the plain query stays open-ended (chats are read by
+// day, whenever they were active since the day began).
+func TestObservedUntilBoundsOnlyTheByObservedQuery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oh := &observedHub{t: t}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	if _, err := oh.connect(ctx).RecentForKinds(WithObservedUntil(ctx, dayEnd), dayStart, time.Time{}, []string{"chats", "docs"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range oh.snapshot() {
+		_, hasUntil := c.params["until"]
+		switch {
+		case byObserved(c.params) && c.params["until"] != dayEnd.Format(time.RFC3339):
+			t.Errorf("the by_observed query is not bounded to the day's end: %v", c.params)
+		case !byObserved(c.params) && hasUntil:
+			t.Errorf("the plain query got a bound: %v", c.params)
+		}
+	}
+	if oh.count("kb.recent", byObserved) != 1 {
+		t.Errorf("by_observed queries = %d, want 1", oh.count("kb.recent", byObserved))
+	}
+}
+
+func lateDocs(n int) []wire.KBEntry {
+	var all []wire.KBEntry
+	for i := 0; i < n; i++ {
+		all = append(all, entryOf("docs", fmt.Sprintf("p-%03d", i), longAgo, dayStart.Add(time.Duration(i+1)*time.Minute)))
+	}
+	return all
+}
+
+func listCalls(oh *observedHub, kind string) int {
+	return oh.count("kb.list", func(p map[string]any) bool { return p["kind"] == kind })
+}
+
+// kb.list is read page by page through next_offset.
+func TestObservedFallbackPagesThroughKBList(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(lateDocs(20)), pageSize: 7}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	got, err := oh.connect(ctx).RecentForKinds(ctx, dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 20 {
+		t.Errorf("%d entries over the pages, want all 20", len(got))
+	}
+	if n := listCalls(oh, "docs"); n != 3 {
+		t.Errorf("%d kb.list calls for docs, want 3 pages", n)
+	}
+}
+
+// The paging stops after observedBackfillPages pages whatever the hub still has.
+func TestObservedFallbackStopsAtThePageLimit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(lateDocs(60)), pageSize: 2}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	got, err := oh.connect(ctx).RecentForKinds(ctx, dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := listCalls(oh, "docs"); n != observedBackfillPages {
+		t.Errorf("%d kb.list calls, want the limit %d", n, observedBackfillPages)
+	}
+	if len(got) != observedBackfillPages*2 {
+		t.Errorf("%d entries, want %d (the pages read)", len(got), observedBackfillPages*2)
+	}
+}
+
+// A hub whose next_offset does not move past the offset asked for must not be asked again.
+func TestObservedFallbackStopsWhenNextOffsetDoesNotAdvance(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oh := &observedHub{t: t, refuse: map[string][]string{"kb.recent": {"by_observed"}}, list: listObservedSince(lateDocs(10)), pageSize: 2, stuck: true}
+	oh.recent = func(p map[string]any) ([]wire.KBEntry, *ext.Error) { return nil, nil }
+	got, err := oh.connect(ctx).RecentForKinds(ctx, dayStart, time.Time{}, []string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := listCalls(oh, "docs"); n != 1 {
+		t.Errorf("%d kb.list calls, want 1 (next_offset did not advance)", n)
+	}
+	if len(got) != 2 {
+		t.Errorf("%d entries, want the first page's 2", len(got))
 	}
 }

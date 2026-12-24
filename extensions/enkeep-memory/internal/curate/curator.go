@@ -814,16 +814,20 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
 	var entries []wire.KBEntry
+	// What the hub took in is listed up to the day's end only: chats and the like are read open-ended (by day), but
+	// the documents and meetings it took in after this day belong to the days after it, and listed here they would
+	// crowd out the day's own once the per-read cap cuts the newest first.
+	rctx := kbsrc.WithObservedUntil(ctx, end)
 	if len(kinds) > 0 {
 		if kr, ok := c.Src.(interface {
 			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
 		}); ok {
-			storeIOOf(ctx).do(func() { entries, err = kr.RecentForKinds(ctx, start, time.Time{}, kinds) })
+			storeIOOf(ctx).do(func() { entries, err = kr.RecentForKinds(rctx, start, time.Time{}, kinds) })
 		} else {
-			entries, err = c.src(ctx).Recent(ctx, start, time.Time{})
+			entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
 		}
 	} else {
-		entries, err = c.src(ctx).Recent(ctx, start, time.Time{})
+		entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("kb.recent: %w", err)
@@ -831,7 +835,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	var out []Unit
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
-	pickups, pickupsCapped, pickupsUnchanged := 0, 0, 0
+	pickups, pickupReads, pickupsCapped, pickupsUnchanged := 0, 0, 0, 0
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -840,25 +844,28 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 		}
 		// A document or meeting the hub listed only because it took it in on or after this day, though it was written
 		// before the day began (a pickup): it belongs to the day it was taken in, is not read again while it stays as
-		// it was read, and no more than docObsPickupCap are read of a day that have never been read.
+		// it was read, and no more than docObsPickupCap are taken of a day that have never been read. What counts
+		// against the cap is a pickup that gave a unit, not one the read found empty or refused; reads are bounded all
+		// the same (docObsPickupReads), so a hub full of such shells cannot flood the day either.
 		pickup := isDocPickup(kind, e, start)
 		var fp string
+		var rec *docObsRecord
 		if pickup {
 			if !kbsrc.ObservedAt(e).Before(end) {
 				continue // taken in on a later day: that day reads it
 			}
 			fp = entryFingerprint(e)
-			rec := c.docObsOf(kind + "/" + e.ID)
+			rec = c.docObsOf(kind + "/" + e.ID)
 			if rec != nil && rec.fp == fp && rec.day != day {
 				pickupsUnchanged++
 				continue
 			}
 			if rec == nil {
-				if pickups >= docObsPickupCap {
+				if pickups >= docObsPickupCap || pickupReads >= docObsPickupReads {
 					pickupsCapped++
 					continue
 				}
-				pickups++
+				pickupReads++
 			}
 		} else if slices.Contains(kbsrc.ObservedKinds, kind) {
 			fp = entryFingerprint(e)
@@ -891,6 +898,9 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			}
 		}
 		if ok {
+			if pickup && rec == nil {
+				pickups++
+			}
 			out = append(out, u)
 		}
 	}
@@ -990,7 +1000,9 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		for i, l := range rendered {
 			line := norm.Line{N: i + 1, Body: l}
 			if authored && own[i] {
-				line.Speaker = norm.Me
+				// An agent's draft that the user kept in the document (voice.Relabel: a trace of its tool, a pasted
+				// write-up, a relay of the user) is not the user's own words.
+				line.Speaker = voice.Relabel(norm.Line{Speaker: norm.Me, Body: strings.TrimPrefix(l, "正文：")}).Speaker
 			}
 			u.Lines = append(u.Lines, line)
 		}
