@@ -1281,7 +1281,26 @@ class Connector:
             "guest": {"version": 1, "sender_id": m["sender"], "chat_id": m["chat"],
                       "trigger": trigger, "request_id": m["id"]},
         }
+        topic_root = self._verified_guest_topic_root(m)
+        if topic_root:
+            # Routing metadata only: the hub uses it as the owner-channel thread key. It never grants authority,
+            # and older hubs ignore the unknown field.
+            message["topic_root"] = topic_root
         threading.Thread(target=self._hand_over_guest, args=(m, message), daemon=True).start()
+
+    def _verified_guest_topic_root(self, m):
+        """The existing topic root a verified in-topic guest request was written under, or "" when there is none.
+
+        Uses the same predicate as the refusal/answer delivery (`root` non-empty, non-"0" and `_in_topic`). The root
+        must also be a message this connector stored in the same private chat; an unverifiable or cross-chat root is
+        omitted so the hub falls back to the request id, which roots the answer topic. A main-stream quote has a
+        positive position and is not an existing topic, so its root is never reported here."""
+        root = str(m.get("root") or "").strip()
+        if root in ("", "0") or not self._in_topic(m, root):
+            return ""
+        if self._same_chat_message(m["chat"], root) is None:
+            return ""
+        return root
 
     def _hand_over_guest(self, m, message):
         for wait in AGENT_RETRY_SECONDS + [None]:
