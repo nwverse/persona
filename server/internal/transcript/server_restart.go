@@ -32,9 +32,12 @@ var (
 	restartEmptySubagentRe   = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
 	restartDoneErrorPrefixRe = lazyre.New(`(?i)^(?:error:|failed to\b)`)
 	restartSentMessageRe     = lazyre.New(`(?i)^Message sent to (?:"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))\.?$`)
-	restartSentChildrenRe    = lazyre.New(`(?is)^Message sent to [1-9][0-9]*(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
+	restartSentZeroRe        = lazyre.New(`(?i)^Message sent to 0(?: of [1-9][0-9]*)? subagents?\b`)
+	restartSentChildrenRe    = lazyre.New(`(?is)^Message sent to ([1-9][0-9]*)(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
+	restartShortTaskIDRe     = lazyre.New(`^task-[0-9]+$`)
 	restartEmbeddedUUIDRe    = lazyre.New(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	restartGenericHeaderRe   = lazyre.New(`^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+`)
+	restartOutputHeaderRe    = lazyre.New(`(?i)^Output:\r?\n`)
 )
 
 func isWordByte(b byte) bool {
@@ -130,15 +133,44 @@ func HasTrailingServerRestartNoticeAfterTurnEnd(items []proto.Item) bool {
 }
 
 func isTerminalTaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(status)), "cortex_step_status_")
+	switch norm {
 	case "completed", "failed", "stopped", "killed", "canceled", "cancelled", "done", "error", "finished":
 		return true
 	}
 	return false
 }
 
+func deleteRunningTask(runningTasks map[string]bool, id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	if runningTasks[id] {
+		delete(runningTasks, id)
+		return
+	}
+	if !restartShortTaskIDRe.MatchString(id) {
+		return
+	}
+	suffix := "/" + id
+	match := ""
+	for k := range runningTasks {
+		if strings.HasSuffix(k, suffix) {
+			if match != "" {
+				return // ambiguous short ID across multiple prefixes: fail closed
+			}
+			match = k
+		}
+	}
+	if match != "" {
+		delete(runningTasks, match)
+	}
+}
+
 func stripGenericHeaders(text string) string {
-	return strings.TrimSpace(restartGenericHeaderRe.ReplaceAllString(strings.TrimSpace(text), ""))
+	s := strings.TrimSpace(restartGenericHeaderRe.ReplaceAllString(strings.TrimSpace(text), ""))
+	return strings.TrimSpace(restartOutputHeaderRe.ReplaceAllString(s, ""))
 }
 
 func cutBackgroundTaskStart(out string) (string, bool) {
@@ -220,6 +252,7 @@ type restartManageCall struct {
 	taskID    string
 	convIDs   []string
 	recipient string
+	children  bool
 }
 
 func decodeToolInputMap(raw any) map[string]any {
@@ -256,7 +289,14 @@ func inputString(m map[string]any, key string) string {
 		return ""
 	}
 	s, _ := m[key].(string)
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, `"`) {
+		var decoded string
+		if json.Unmarshal([]byte(s), &decoded) == nil {
+			s = strings.TrimSpace(decoded)
+		}
+	}
+	return s
 }
 
 func inputStringSlice(m map[string]any, key string) []string {
@@ -343,7 +383,10 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 				if it.ToolUseID != "" {
 					m := decodeToolInputMap(it.ToolInput)
 					rec := strings.ToLower(inputString(m, "Recipient"))
-					if restartUUIDExactRe.MatchString(rec) {
+					switch {
+					case rec == "@children":
+						manageCalls[it.ToolUseID] = restartManageCall{name: name, children: true}
+					case restartUUIDExactRe.MatchString(rec):
 						manageCalls[it.ToolUseID] = restartManageCall{name: name, recipient: rec}
 					}
 				}
@@ -374,14 +417,24 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 				}
 			}
 
+			truncated := it.FullSize > 0 || strings.Contains(out, "The tool's output was truncated")
+			parsedChildren := false
 			if !isErr {
 				if m := restartSentMessageRe.FindStringSubmatch(out); m != nil {
 					if id := strings.ToLower(m[1] + m[2]); id != "" {
 						runningAgents[id] = true
 					}
 				} else if m := restartSentChildrenRe.FindStringSubmatch(out); m != nil {
-					for _, id := range restartEmbeddedUUIDRe.FindAllString(m[1], -1) {
-						runningAgents[strings.ToLower(id)] = true
+					parsedChildren = true
+					expected, _ := strconv.Atoi(m[1])
+					seenIDs := map[string]bool{}
+					for _, id := range restartEmbeddedUUIDRe.FindAllString(m[2], -1) {
+						low := strings.ToLower(id)
+						seenIDs[low] = true
+						runningAgents[low] = true
+					}
+					if truncated || len(seenIDs) < expected {
+						unknownAgent = true
 					}
 				}
 			}
@@ -395,7 +448,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 				unknownAgent = false
 			}
 			if m := restartTaskStatusRe.FindStringSubmatch(out); m != nil && isTerminalTaskStatus(m[2]) {
-				delete(runningTasks, strings.TrimSpace(m[1]))
+				deleteRunningTask(runningTasks, m[1])
 			}
 			if it.ToolUseID != "" {
 				if mc, ok := manageCalls[it.ToolUseID]; ok {
@@ -403,7 +456,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 					if !isErr {
 						switch {
 						case mc.name == "manage_task" && mc.action == "kill" && mc.taskID != "":
-							delete(runningTasks, mc.taskID)
+							deleteRunningTask(runningTasks, mc.taskID)
 						case mc.name == "manage_subagents" && mc.action == "kill_all":
 							clear(runningAgents)
 							unknownAgent = false
@@ -413,6 +466,10 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 							}
 						case mc.name == "send_message" && mc.recipient != "":
 							runningAgents[mc.recipient] = true
+						case mc.name == "send_message" && mc.children:
+							if !parsedChildren && (truncated || !restartSentZeroRe.MatchString(out)) {
+								unknownAgent = true
+							}
 						}
 					}
 				}
@@ -429,7 +486,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 					}
 				}
 			} else if it.Task.Kind == "task" && it.Task.TaskID != "" && isTerminalTaskStatus(it.Task.Status) {
-				delete(runningTasks, it.Task.TaskID)
+				deleteRunningTask(runningTasks, it.Task.TaskID)
 			} else if it.Task.Kind == "agent" && it.Task.TaskID != "" && isTerminalTaskStatus(it.Task.Status) {
 				delete(runningAgents, strings.ToLower(it.Task.TaskID))
 			}
