@@ -1098,6 +1098,8 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	wireMethod := method
+	method = devicewire.SessionPolicyMethod(method)
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1371,7 +1373,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
 			d := del

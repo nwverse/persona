@@ -427,7 +427,9 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 		return acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
+	if err := s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded, nil); err != nil {
+		return acceptResult{}, err
+	}
 	completeDismissal()
 	s.signal(superviseSignal{
 		Todo: id, Kind: sigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
@@ -486,6 +488,9 @@ func (s *Service) checkDecisionID(ctx context.Context, id string, ask acceptAsk)
 // result means the round is over. errDecisionOption: no such option; another delivery error leaves the round retryable.
 // A recurring check's decision (Check) goes to the supervisor, not the Agent, whichever option it is (checkDecided).
 func (s *Service) chooseOption(ctx context.Context, id, asked, label string) (acceptResult, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return acceptResult{}, err
+	}
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
 	return s.chooseOptionLocked(ctx, id, asked, label)
@@ -537,8 +542,9 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		}
 		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i))
 	}
+	settlement, relay := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 	switch {
-	case label == a.Recommend && label != "":
+	case label == a.Recommend && label != "" && (!relay || a.Check != ""):
 		return s.acceptTryAsDismissalLocked(ctx, id, "", a.AskedAt, false)
 	case i < 0:
 		return acceptResult{}, errDecisionOption
@@ -550,13 +556,23 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	l := s.botLang(ctx)
 	s.deadlineAnswered(ctx, id, a.AskedAt) // their own answer: no default at its deadline, even if the send fails
 	msg := decisionformat.RelayChosen(l, cmp.Or(a.Headline, a.Reason), label, a.WhyOwner, a.Options, a.OptionLeadsFull)
-	if a.Check == "" && !supervisorDecisionSettlement(ctx) {
-		at := decisionNow()
-		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
-			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
-			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
-		result, decisionID, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, msg, label)
+	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
+		Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
+		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+		Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage}
+	if a.Check == "" {
+		var result acceptResult
+		decisionID := row.ID
+		if relay {
+			if label == a.Recommend {
+				msg = decisionformat.RelayRecommended(l, cmp.Or(a.Headline, a.Reason), label, a.WhyOwner, a.Options, a.OptionLeadsFull, false)
+			}
+			row.CreatedAt = settlement.at.UTC()
+			row = ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)
+			result, err = s.observeDecision(ctx, t, a, row, label, msg, true)
+		} else {
+			result, decisionID, err = s.takeRecordedDecisionAnswer(ctx, id, t, a, row, msg, label)
+		}
 		if err != nil {
 			return acceptResult{}, err
 		}
@@ -564,55 +580,26 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		completeDismissal()
 		return result, nil
 	}
-	var sendErr error
-	if a.Check == "" { // a recurring check's decision goes to the supervisor instead (checkDecided)
-		if err := s.requireUnrecordedDecision(ctx, id, a.AskedAt); err != nil {
-			return acceptResult{}, err
-		}
-		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
-		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, label, func(cur Todo) bool {
-			return cur.DoneAt == nil && !acceptAskStale(a, cur)
-		}); err != nil {
-			s.logf("task %s: decision to agent: %v", id, err)
-			if !decisionWaitsForSupervisor(err) {
-				return acceptResult{}, err
-			}
-			sendErr = err
-		}
-	}
 	decisionID := projection.DecisionAskID(a.AskedAt)
 	if st := s.todoDB(); st != nil {
-		at, dec := decisionNow(), "dec_"+randomHex(8)
-		row := db.TodoDecisionRow{ID: dec, TodoID: id,
-			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
-			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
+		row.CreatedAt = decisionNow()
 		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
-			decisionID = dec
-			s.ownerDecided(id, dec, a.WhyOwner)
-			s.decisionsChanged(ctx, id, at)
+			decisionID = row.ID
+			s.ownerDecided(id, row.ID, a.WhyOwner)
+			s.decisionsChanged(ctx, id, row.CreatedAt)
 		}
 	}
-	result := acceptSucceeded()
-	switch {
-	case a.Check != "":
-		err = s.checkDecided(ctx, t, a, label, false)
-	case sendErr != nil:
-		result, err = s.decisionNotDelivered(ctx, id, a.AskedAt, label, sendErr)
-	default:
-		if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-			return acceptResult{}, wordsSent{err}
-		}
-	}
-	if err != nil {
+	if err := s.checkDecided(ctx, t, a, label, false); err != nil {
 		return acceptResult{}, err
 	}
 	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
-	s.endAsk(ctx, id, a.AskedAt, "", label)
+	if err := s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, "", nil); err != nil {
+		return acceptResult{}, err
+	}
 	completeDismissal()
-	return result, nil
+	return acceptSucceeded(), nil
 }
 
 // routeDecisionAnswer is an explicitly addressed chat answer, not an inference from arbitrary conversation text.
@@ -737,80 +724,64 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		return FeedItem{}, acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	var item FeedItem
-	var sendErr error
 	at := decisionNow()
-	ref, proof := relayedDecisionRef(ctx), ownerChatDecisionProof(ctx) // task_decided's words name their source (#33302)
+	ref, proof := relayedDecisionRef(ctx), ownerChatDecisionProof(ctx)
 	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
 		Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(text),
 		Reason: proof.Reason, Source: db.DecisionManual, SourceMachine: ref.MachineID, SourceSession: ref.SessionID,
-		SourceMessage: cmp.Or(proof.SourceMessage, item.ID), CreatedAt: at}
+		SourceMessage: proof.SourceMessage, CreatedAt: at}
 	if a.Check == "" {
 		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
 		if err != nil {
 			return FeedItem{}, acceptResult{}, err
 		}
 		completeDismissal()
+		var item FeedItem
 		if answered, _ := s.storedDecisionAnswer(ctx, id, a.AskedAt.Format(timeKeyLayout)); answered != nil && answered.Answer != nil {
 			item.ID = answered.Answer.FeedItemID
 		}
 		return item, result, nil
 	}
 	if _, err := s.insertDecision(ctx, st, row); err != nil {
-		if a.Check == "" && sendErr == nil { // The Agent already has the words.
-			err = wordsSent{err}
-		}
 		return FeedItem{}, acceptResult{}, err
 	}
 	completeDismissal()
 	s.decisionsChanged(ctx, id, at)
-	result := acceptSucceeded()
-	delivery := decisionTextAgent
-	switch {
-	case a.Check != "":
-		delivery = decisionTextRecorded
-		if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
-			return FeedItem{}, acceptResult{}, err
-		}
-	case sendErr != nil:
-		delivery = decisionTextRecorded
-		result, err = s.decisionNotDelivered(ctx, id, a.AskedAt, text, sendErr)
-		if err != nil {
-			return FeedItem{}, acceptResult{}, err
-		}
-	default:
-		if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-			return FeedItem{}, acceptResult{}, wordsSent{err}
-		}
+	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
+		return FeedItem{}, acceptResult{}, err
 	}
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, delivery)
-	return item, result, nil
+	if err := s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded, nil); err != nil {
+		return FeedItem{}, acceptResult{}, err
+	}
+	return FeedItem{}, acceptSucceeded(), nil
 }
 
-// endAsk marks task id's decision asked at as answered (response: the fixed answer it got, or chosen: the option
-// taken that was not the recommended one), and redraws its cards.
-func (s *Service) endAsk(ctx context.Context, id string, asked time.Time, response, chosen string) {
-	s.endAskWithTextDelivery(ctx, id, asked, response, chosen, "")
-}
-
-// endAskWithTextDelivery persists the observed free-text outcome with the answer before redrawing any cards.
-func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery) {
+func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery, delivered *decisionAnswerReceipt) error {
 	b := &s.accept
 	b.mu.Lock()
 	a := b.asks[id]
-	if a == nil || !a.AskedAt.Equal(asked) {
+	if a == nil || !a.AskedAt.Equal(asked) || !a.AcceptedAt.IsZero() || !a.Answer.CanFinish(delivered) {
 		b.mu.Unlock()
-		return
+		return errAskStale
 	}
-	a.AcceptedAt, a.Response, a.Chosen, a.TextDelivery = time.Now().UTC(), response, chosen, delivery
-	// Only option/fixed-answer callers use endAsk; explicit text always supplies its delivery outcome.
-	a.OptionTaken = delivery == "" && response == "" && chosen != ""
-	s.saveAcceptLocked(ctx)
 	cp := *a
+	confirmed := time.Now().UTC()
+	cp.AcceptedAt, cp.Response, cp.Chosen, cp.TextDelivery = delivered.AnsweredAt(confirmed), response, chosen, delivery
+	cp.OptionTaken = delivery == "" && response == "" && chosen != ""
+	cp.Answer = delivered.Settled(confirmed)
+	b.asks[id] = &cp
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		b.asks[id] = a
+		b.mu.Unlock()
+		return fmt.Errorf("%w: %w", errAcceptStore, err)
+	}
+	saved := cp
 	b.mu.Unlock()
 	s.askChanged(ctx)
-	s.todoPushOver(id) // answered: its next push may ring
-	s.updateAskCards(ctx, id, cp)
+	s.todoPushOver(id)
+	s.updateAskCards(ctx, id, saved)
+	s.cleanupTemporaryDecisionLink(ctx, id, saved)
+	return nil
 }
 
 // ownerCannotAnswer: the owner answered task id's decision (asked: its round) with one of ownerResponses instead of an
@@ -886,8 +857,8 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 		}
 		b.mu.Unlock()
 		s.askChanged(ctx)
-	} else {
-		s.endAsk(ctx, id, a.AskedAt, response, "")
+	} else if err := s.endAskWithTextDelivery(ctx, id, a.AskedAt, response, "", decisionTextRecorded, nil); err != nil {
+		return false, err
 	}
 	ag := lastAgent(t)
 	s.workEvent(ag.MachineID, ag.SessionID, workOwnerCannot, map[string]any{"todo": id, "response": response,

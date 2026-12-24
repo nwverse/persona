@@ -36,8 +36,8 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 		return
 	}
 	var earlier []string
-	if old := b.asks[t.ID]; old != nil && (old.AskedAt.IsZero() || !old.Conclusion) && !acceptAskStale(old, t) &&
-		!(again && !old.AskedAt.IsZero() && !old.AcceptedAt.IsZero()) {
+	if old := b.asks[t.ID]; old != nil && !acceptAskStale(old, t) && (old.Answer.HandbackPending() ||
+		(old.AskedAt.IsZero() || !old.Conclusion) && !(again && !old.AskedAt.IsZero() && !old.AcceptedAt.IsZero())) {
 		b.mu.Unlock()
 		return
 	} else if old != nil && decisionOpen(old, t) {

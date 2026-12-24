@@ -179,7 +179,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	}
 	// Chat-typed settlement does not display the card's outbound preview; fail closed on composite grants. This is an
 	// internal delivery outcome, not a fresh owner press: a failed transport keeps the card waiting as before.
-	ctx = withSupervisorDecisionSettlement(ctx)
+	ctx = context.WithValue(ctx, supervisorDecisionSettlementKey{}, p)
 	if _, err := s.chooseOptionLocked(withoutCompositeOneShot(ctx), id, p.asked.UTC().Format(timeKeyLayout), label); err != nil {
 		s.logf("task %s: decision: deliver supervisor choice: %v", id, err)
 	}
@@ -291,6 +291,7 @@ const (
 )
 
 type supervisorSettle struct {
+	block   string // pipeline block observed when the owner spoke
 	todo    string
 	asked   time.Time // the round answered (its ask's AskedAt): it holds no other round's default and settles no other
 	at      time.Time // when the owner spoke: a round asked after it is not the one answered

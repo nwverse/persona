@@ -275,7 +275,7 @@ func TestTaskDecidedTakesTheOwnersOwnWords(t *testing.T) {
 				t.Fatalf("decisions %+v, %v", list, err)
 			}
 			s.supervise.mu.Lock()
-			g := s.supervise.pending[todo.ID+"|"+sigIdle]
+			g := s.supervise.pending[decisionHandbackSlot(todo.ID, "undelivered|"+asked.UTC().Format(time.RFC3339Nano))]
 			s.supervise.mu.Unlock()
 			got := sentToAgent(f)[sent:]
 			if a := askOf(s, todo.ID); a.AcceptedAt.IsZero() || listedAsk(t, s, todo.ID) != nil || via != "agent" && len(got) != 0 ||
@@ -320,5 +320,27 @@ func TestTaskDecidedPreservesExecutionCard(t *testing.T) {
 		if got, failed := tool(t, s, "task_decided", map[string]any{"todo_id": todo.ID, "option": "Keep read-only", "said": "Inspect only", "told_agent": told}); failed || listedAsk(t, s, todo.ID) != nil {
 			t.Fatalf("decline told=%v: %s", told, got)
 		}
+	}
+}
+
+func TestTaskDecidedOldRoundDoesNotWriteReplacementAsk(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	waitsForReview(t, s, f, todo.ID, "两种走法")
+	reviewTask(t, s, todo.ID, rolloutDecision())
+	old := askOf(s, todo.ID)
+	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "rework", "note": "Revise."}); err != nil {
+		t.Fatal(err)
+	}
+	waitsForReview(t, s, f, todo.ID, "重新考虑")
+	reviewTask(t, s, todo.ID, rolloutDecision())
+	round, sent := old.AskedAt.Format(timeKeyLayout), len(sentToAgent(f))
+	if res, err := s.chooseOption(context.Background(), todo.ID, round, "直接全量"); err != nil || res.taken {
+		t.Fatalf("stale option: %+v %v", res, err)
+	}
+	if _, res, err := s.answerDecisionTextLocked(context.Background(), &compositeDecisionStore{}, todoNow(s, todo.ID), round, "旧答案", true); err != nil || res.taken {
+		t.Fatalf("stale words: %+v %v", res, err)
+	}
+	if a := askOf(s, todo.ID); a == nil || a.AskedAt.Equal(old.AskedAt) || !a.AcceptedAt.IsZero() || len(sentToAgent(f)) != sent {
+		t.Fatalf("stale call wrote replacement: %+v", a)
 	}
 }

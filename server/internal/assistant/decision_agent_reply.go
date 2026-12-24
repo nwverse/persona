@@ -213,14 +213,15 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 }
 
 func (s *Service) handBackAgentDecision(ctx context.Context, id string, a acceptAsk) {
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		r := triageLatestReview(v)
 		if v.State != reviewNeedsUser || r == nil || r.At.After(a.AskedAt) || r.Verdict != reviewNeedsUser {
 			return false
 		}
 		v.State = reviewPending
 		return true
-	}); err != nil {
+	})
+	if err != nil {
 		s.logf("task %s: hand handled decision back to supervisor: %v", id, err)
 	}
 	s.askChanged(ctx)
@@ -350,8 +351,8 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 		s.logf("task %s: decision: persist agent reply: %v", id, err)
 	}
 	if label != "" && err == nil {
-		taken, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text)
-		if err == nil && taken {
+		result, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text, at)
+		if err == nil && result.taken {
 			return
 		}
 		if err != nil {

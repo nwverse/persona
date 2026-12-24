@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2417,15 +2418,16 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 }
 
 type todoAgentLinkMode struct {
-	allowDone   bool
-	recovered   *proto.Session // A recovered Agent must still be unlinked when the link commits.
-	started     bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
-	still       func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
-	planID      string
-	beforeWrite func() error
-	storeLink   func(time.Time) ([]string, error)
-	linkedAt    *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
-	handedOver  func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	allowDone     bool
+	recovered     *proto.Session // A recovered Agent must still be unlinked when the link commits.
+	started       bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
+	still         func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
+	planID        string
+	beforeWrite   func() error
+	storeLink     func(time.Time) ([]string, error)
+	linkedAt      *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
+	handedOver    func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	fixedLinkedAt time.Time       // Replay of a previously claimed collaboration seat uses its stored link identity.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2521,7 +2523,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		via = taskapp.ConversationVia
 	}
 	now := time.Now().UTC()
-	linkedAt := managerhost.EffectiveLinkTime(ctx, now)
+	linkedAt := cmp.Or(mode.fixedLinkedAt, managerhost.EffectiveLinkTime(ctx, now))
 	before, _ := s.todoNow(todoID)
 	leavesSomeday := mode.handedOver != nil && before.SomedayUntil != nil && mode.handedOver(before)
 	if mode.recovered != nil {

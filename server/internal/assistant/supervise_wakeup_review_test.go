@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -237,7 +238,7 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	wakeRound(s)
 	if got := idleDigestSends(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "use the safe option") {
 		s.supervise.mu.Lock()
-		merged := s.supervise.pending[todo.ID+"|"+sigIdle]
+		merged := s.supervise.pending[decisionHandbackSlot(todo.ID, "undelivered|"+now.Add(-time.Minute).UTC().Format(time.RFC3339Nano))]
 		s.supervise.mu.Unlock()
 		t.Fatalf("an ordinary idle replaced the undelivered decision: sends=%q merged=%+v", got, merged)
 	}
@@ -326,7 +327,7 @@ func TestUndeliveredDecisionIdleRestartIgnoresFutureWake(t *testing.T) {
 	turns.mu.Unlock()
 	askedAt := now.Add(-time.Minute)
 	s.decisionNotDelivered(ctx, todo.ID, askedAt, "use the safe option", errors.New("synthetic send failure"))
-	id := todo.ID + "|" + sigIdle
+	id := decisionHandbackSlot(todo.ID, "undelivered|"+askedAt.UTC().Format(time.RFC3339Nano))
 	s.supervise.mu.Lock()
 	handoff := s.supervise.pending[id]
 	s.supervise.mu.Unlock()
@@ -500,4 +501,22 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 	if got := idleWakeSends(f, "box", "s1", idle.Detail); len(got) != 1 || !strings.Contains(got[0], idle.Detail) {
 		t.Fatalf("the leader did not receive the idle after its wakeup expired: %q", got)
 	}
+}
+
+func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testing.T) {
+	t.Setenv("PERSONA_RELAY_ROW_WRITES", "0")
+	database := todoTestDB(t)
+	s, f, todo := newSupervisedServiceOn(t, database)
+	s.stopSuperviseTimers()
+	deliverytest.CheckOutbox(t, database, todo.ID, deliverytest.Outbox{
+		Decision: func(at time.Time, choice string) bool {
+			return s.handUndeliveredDecision(t.Context(), todo.ID, at, choice, "worker stopped")
+		},
+		Other: func(key, detail string) bool {
+			return s.signalReplacing(nil, superviseSignal{Todo: todo.ID, Kind: sigIdle, Handoff: true, Key: key, Detail: detail})
+		},
+		Restart: func() { simulateSupervisionRestart(t, s); s.restoreSupervisePending(t.Context()) },
+		Wake:    func() { wakeRound(s) },
+		Sent:    func() []string { return idleDigestSends(f, "conv1") },
+	})
 }
