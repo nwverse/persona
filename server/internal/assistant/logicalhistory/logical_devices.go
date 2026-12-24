@@ -267,6 +267,16 @@ func (s *Component) SwitchMachine(ctx context.Context, machine, session string) 
 	return root.MachineID, nil
 }
 
+// SwitchInputPending checks the same queue as the switch even when a saved
+// batch names the computer by a different id.
+func (s *Component) SwitchInputPending(ctx context.Context, st LogicalSwitchStore, machine, session string) (bool, error) {
+	root, err := s.SwitchMachine(ctx, machine, session)
+	if err != nil {
+		return false, err
+	}
+	return st.ConversationInputPending(ctx, root, session)
+}
+
 // SwitchSource also checks the durable rows before inspection or replay. Unlike the
 // live index, the store includes deleted roots and may already reflect a new segment.
 func (s *Component) SwitchSource(ctx context.Context, st LogicalConversationStore, machine, session string) (string, *db.LogicalConversation, error) {

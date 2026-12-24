@@ -853,8 +853,7 @@ func (s *Service) afterLogicalSwitchCancel(ctx context.Context, st logicalhistor
 // did not activate. If the switch was cancelled meanwhile (its source still active), it lifts the retirement again:
 // the cancel's own restore can run before that retire lands on the node, or meet the node busy with it, and nothing
 // else lifts the mark at the first epoch until the next send.
-func (s *Service) restoreAfterCancelledRetire(ctx context.Context, st logicalhistory.LogicalSwitchStore, root *db.LogicalConversation, operation string) {
-	machine, id := root.MachineID, root.SessionID
+func (s *Service) restoreAfterCancelledRetire(ctx context.Context, st logicalhistory.LogicalSwitchStore, machine, id, operation string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	op, err := st.ConversationSwitch(ctx, machine, id, operation)
@@ -1201,7 +1200,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 					return s.logicalHistory().RejectDirectionClear(ctx, st, c, code)
 				}
 				// The retire may still have landed on the node.
-				s.restoreAfterCancelledRetire(ctx, st, c, op.OperationID)
+				s.restoreAfterCancelledRetire(ctx, st, c.MachineID, c.SessionID, op.OperationID)
 				return err
 			}
 		}
@@ -1216,7 +1215,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 		}
 		if activationErr != nil {
 			if errors.Is(activationErr, db.ErrConversationEpoch) {
-				s.restoreAfterCancelledRetire(ctx, st, c, op.OperationID)
+				s.restoreAfterCancelledRetire(ctx, st, c.MachineID, c.SessionID, op.OperationID)
 			}
 			return activationErr
 		}
