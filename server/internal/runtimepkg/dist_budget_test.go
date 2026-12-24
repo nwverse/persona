@@ -832,7 +832,10 @@ func TestDistBudget(t *testing.T) {
 	// (`integrations/kiro/lib/{agentcopy,policy,runtime}.js`, +390 B) add 1,145 B, for 562,238 B measured with
 	// Go 1.27.5.
 	// Raise the ceiling to the exact measured size.
-	const budget = 562_238
+	// Antigravity MCP preload recovery (`integrations/antigravity/{src,lib}/acp.js`, #40043) brings the packed
+	// runtime packages from 562,175 B on main (9a51fdd209) to 563,404 B (+1,229 B, exact measured size
+	// with Go 1.27.4). Raised in its own PR per docs/operations/release.md before #40043 merges.
+	const budget = 563_404
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
