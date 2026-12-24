@@ -157,6 +157,40 @@ struct SDKTelemetryTests {
 
     // MARK: Requests, files and the network (#36371)
 
+    /// A file the system reads or writes (the keyboard's haptic patterns, text services' settings) is not sent; the app's
+    /// own files, in its container, its App Group's or its bundle, are, however the system names them (`/private` or not).
+    /// A file span with no path, and every other span, stay.
+    @Test func onlyTheAppsOwnFileSpansLeave() throws {
+        let own = SDKEnvelope.OwnFiles(roots: ["/private/var/mobile/Containers/Data/Application/APP",
+                                                "/private/var/mobile/Containers/Shared/AppGroup/GRP",
+                                                "/private/var/containers/Bundle/Application/BND/Persona.app"])
+        func file(_ op: String, _ path: String?) -> [String: Any] {
+            var s: [String: Any] = ["op": op, "description": (path as NSString?)?.lastPathComponent ?? ""]
+            if let path { s["data"] = ["file.path": path, "file.size": 0] }
+            return s
+        }
+        let spans: [[String: Any]] = [
+            file("file.read", "/System/Library/Haptics/Library/hapticpatternlibrary.plist"),
+            file("file.read", "/var/mobile/Containers/Data/Application/APP/Library/Caches/state/todos.json"),
+            file("file.write", "/private/var/mobile/Containers/Data/Application/APP/Documents/drafts.json"),
+            file("file.read", "/private/var/mobile/Containers/Shared/AppGroup/GRP/Pet/face-idle.png"),
+            file("file.read", "/var/containers/Bundle/Application/BND/Persona.app/Info.plist"),
+            file("file.read", "/private/var/Managed Preferences/mobile/com.apple.SystemConfiguration.plist"),
+            file("file.read", "/private/var/mobile/Containers/Data/Application/APPX/Library/other.plist"),
+            file("file.read", nil),
+            ["op": "http.client", "description": "GET https://hub.example.com/api/v1/tasks"],
+            ["op": "db.sql.query", "description": "SELECT 1"],
+        ]
+        let transaction: [String: Any] = ["type": "transaction", "transaction": "UITextSelectionInteraction", "spans": spans]
+        let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: own))
+        let left = try #require(try read(scrubbed).items.first?.1["spans"] as? [[String: Any]])
+        #expect(left.map { $0["op"] as? String } == ["file.read", "file.write", "file.read", "file.read", "file.read", "http.client", "db.sql.query"])
+        #expect(left.prefix(5).map { $0["description"] as? String } == ["*.json", "*.json", "*.png", "*.plist", "file.read"],
+                "the app's container (named with or without /private), its App Group, its bundle, and a file with no path")
+        #expect(left.count == spans.count - 3, "the system's haptic patterns and settings, and another app's container, are not sent")
+    }
+
     @Test func aRequestLeavesAsItsMethodRouteStatusAndSizesOnly() throws {
         let transaction: [String: Any] = [
             "type": "transaction", "transaction": "ChatView", "contexts": ["trace": ["op": "ui.load"]],
@@ -180,7 +214,8 @@ struct SDKTelemetryTests {
             ],
         ]
         let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
-        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+        // the picture is the app's own file (its container, here `/private/var/mobile/x`)
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: .init(roots: ["/private/var/mobile/x"])))
         let t = try #require(try read(scrubbed).items.first?.1)
         let spans = try #require(t["spans"] as? [[String: Any]])
         #expect(spans[0]["description"] as? String == "POST /api/v1/sessions/:id/:id/messages")
