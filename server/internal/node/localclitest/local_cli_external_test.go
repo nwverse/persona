@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -266,13 +267,8 @@ func startShell(t *testing.T, shell, name string, seed func(*harness) map[string
 	case <-time.After(10 * time.Second):
 		t.Fatal("the node did not load its state")
 	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(config.HookPath); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the node's local socket: %v", err)
-		}
-	}
+	poll(t, func() bool { _, err := os.Stat(config.HookPath); return err == nil },
+		func() string { return "the node has no local socket at " + config.HookPath })
 	h.register(launchers...)
 	return h
 }
@@ -295,6 +291,20 @@ func (h *harness) call(method string, params, out any) {
 	defer cancel()
 	if err := h.manager.Call(ctx, method, params, out); err != nil {
 		h.t.Fatalf("%s: %v", method, err)
+	}
+}
+
+// poll asks done every 20 ms until it holds, and fails with what after 20 s.
+func poll(t *testing.T, done func() bool, what func() string) {
+	t.Helper()
+	tick, deadline := time.NewTicker(20*time.Millisecond), time.After(20*time.Second)
+	defer tick.Stop()
+	for !done() {
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal(what())
+		}
 	}
 }
 
@@ -321,13 +331,10 @@ func (h *harness) runs() []run {
 
 func (h *harness) waitRuns(n int) []run {
 	h.t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-		if got := h.runs(); len(got) >= n {
-			return got
-		} else if time.Now().After(deadline) {
-			h.t.Fatalf("claude ran %d times, want %d", len(got), n)
-		}
-	}
+	var got []run
+	poll(h.t, func() bool { got = h.runs(); return len(got) >= n },
+		func() string { return fmt.Sprintf("claude ran %d times, want %d", len(got), n) })
+	return got
 }
 
 // chat sends a first message of a new main chat on launcher, as the hub does, and returns the conversation's id.
@@ -358,19 +365,20 @@ func (h *harness) send(launcher string, extra ...string) (string, error) {
 // ended waits for conversation id's turn to be over and returns the error it ended with, "" for none.
 func (h *harness) ended(id string) string {
 	h.t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		var res struct {
-			Sessions []proto.Session `json:"sessions"`
-		}
+	var res struct {
+		Sessions []proto.Session `json:"sessions"`
+	}
+	var turnError string
+	poll(h.t, func() bool {
 		h.call("sessions.list", map[string]any{}, &res)
 		i := slices.IndexFunc(res.Sessions, func(s proto.Session) bool { return s.SessionID == id })
-		if i >= 0 && res.Sessions[i].Status != proto.StatusWorking {
-			return res.Sessions[i].TurnError
+		if i < 0 || res.Sessions[i].Status == proto.StatusWorking {
+			return false
 		}
-		if time.Now().After(deadline) {
-			h.t.Fatalf("the turn of %s did not end: %+v", id, res.Sessions)
-		}
-	}
+		turnError = res.Sessions[i].TurnError
+		return true
+	}, func() string { return fmt.Sprintf("the turn of %s did not end: %+v", id, res.Sessions) })
+	return turnError
 }
 
 // launch is `personad launch <launcher> args…` typed in an interactive shell that has the function of that name, as in
@@ -438,10 +446,13 @@ func TestLocalLauncherRunsItsScriptAsTheShellWould(t *testing.T) {
 				l := local(name)
 				l.Args = []string{"--append-system-prompt=two words\nand a line", "--empty="}
 				h := start(t, name, l)
-				h.chat(name)
-				runs := h.waitRuns(1)
-				time.Sleep(300 * time.Millisecond)
-				if runs = h.runs(); len(runs) != 1 {
+				id := h.chat(name)
+				h.waitRuns(1)
+				if got := h.ended(id); got != "" { // every probe of a start runs before its turn
+					t.Fatalf("turn error %q", got)
+				}
+				runs := h.runs()
+				if len(runs) != 1 {
 					t.Fatalf("claude ran %d times: the script runs once, and nothing probes it", len(runs))
 				}
 				r := runs[0]
@@ -748,11 +759,8 @@ func TestLocalLauncherThatDoesNotAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for deadline := time.Now().Add(10 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
-				if time.Now().After(deadline) {
-					t.Fatalf("the script's child %d is still running", pid)
-				}
-			}
+			poll(t, func() bool { return syscall.Kill(pid, 0) != nil },
+				func() string { return fmt.Sprintf("the script's child %d is still running", pid) })
 		})
 	}
 }
