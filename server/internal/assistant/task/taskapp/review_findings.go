@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -221,6 +222,28 @@ func ValidFindingDropIDs(ids []string) bool {
 func FindingDropNames(question string) (string, bool) {
 	ids, ok := FindingDropIDs(question)
 	return strings.Join(ids, ", "), ok
+}
+
+func FindingDropScope(options []assistantwire.TodoDecisionOption) []string {
+	var scope []string
+	for _, option := range options {
+		scope = append(scope, option.DropsFindings...)
+	}
+	return scope
+}
+
+func FindingNotice(lang i18n.Lang, question string, options []assistantwire.TodoDecisionOption, row db.TodoDecisionRow, grantedDrop bool) string {
+	key := "assistant-reports.finding_drop_to_supervisor"
+	ids := row.DropsFindings
+	if !grantedDrop {
+		key = "assistant-reports.finding_keep_to_supervisor"
+		ids = FindingDropScope(options)
+	}
+	finding, _ := FindingDropNames(question)
+	if len(ids) > 0 {
+		finding = strings.Join(ids, ", ")
+	}
+	return i18n.T(lang, key, i18n.Args{"finding": finding, "decision": row.ID, "option": textfmt.Clip(textfmt.OneLine(row.Choice), 120)})
 }
 
 // OwnerFindingDrop reports whether d is decision dropID, still in force, in which a verified

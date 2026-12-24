@@ -127,21 +127,13 @@ func findingDropCard(question string, options []DecisionOption) bool {
 	return legacy
 }
 
-func findingDropScope(options []DecisionOption) []string {
-	var scope []string
-	for _, o := range options {
-		scope = append(scope, o.DropsFindings...)
-	}
-	return scope
-}
-
 // Recheck at settlement too. A new report can reuse an ID while a card is open.
 func validateFindingDropOptions(t Todo, options []DecisionOption, asked time.Time) error {
 	v := t.Supervision
 	if v == nil || v.Investigation == nil || !v.Investigation.current(t, v) {
 		return errors.New("drops_findings requires a current investigation report")
 	}
-	scope := findingDropScope(options)
+	scope := taskapp.FindingDropScope(options)
 	if !taskapp.ValidFindingDropIDs(scope) {
 		return errors.New("drops_findings requires at most 30 distinct valid finding IDs across the options")
 	}
