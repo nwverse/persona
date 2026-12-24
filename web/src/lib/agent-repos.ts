@@ -245,7 +245,8 @@ function buildRepos(sessions: Session[], machineId: string): RepoTree[] {
   }).sort(byName);
 }
 
-/** By name. What is in no repository has none and comes last, as By machine has its Other; the sidebar words it. */
+/** By name, and what is in no repository, which has none (the sidebar words it), after the rest. The orders by urgency
+ *  and by time then place it by its rows, as any repository. */
 const byName = (a: RepoTree, b: RepoTree) => Number(!a.name) - Number(!b.name) || a.name.localeCompare(b.name);
 
 /** Exact runtime placement always wins. Directory inference is allowed only for an unbound Agent and a unique
@@ -323,7 +324,8 @@ function repositoryWorkspace(s: Session, catalog: readonly HostWorkspace[], mana
   return candidate && catalogPath(candidate.cwd) === checkout ? candidate : undefined;
 }
 
-/** Older hubs still get title navigation for pinned Agents, without rendering or counting them twice. */
+/** Older hubs still get title navigation for pinned Agents, without rendering or counting them twice. What is in no
+ *  repository has no title to go to: its group is there only for rows of its own. */
 function legacyNavigationRepos(sessions: Session[], machineId: string, options: RepoCatalogOptions): RepoTree[] {
   if (!options.navigationSessions) return buildRepos(sessions, machineId);
   const navigation = options.navigationSessions.filter((s) => listed(s) && s.machine_id === machineId);
@@ -342,7 +344,7 @@ function legacyNavigationRepos(sessions: Session[], machineId: string, options: 
     }
     return w.tree;
   };
-  return buildRepos(navigation, machineId).map((repo) => ({ ...repo, count: repo.worktrees.flatMap(fill).length }));
+  return buildRepos(navigation, machineId).map((repo) => ({ ...repo, count: repo.worktrees.flatMap(fill).length })).filter((repo) => repo.name || repo.count);
 }
 
 /** Multi-root desktop projects give every root the project's name as its title: name colliding roots by their folder

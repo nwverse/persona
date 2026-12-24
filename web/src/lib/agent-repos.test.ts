@@ -199,7 +199,6 @@ describe("按仓库分组的树", () => {
     expect(buildRepoMachineTree([session("assistant", "/code/app", { assistant: true })], machines)).toEqual([]);
   });
 
-  // The phone puts it in the same place (apple/PersonaTests/AgentsMovedChatsTests.swift).
   it("移到 Agents 的助手对话在它那台电脑的「其他」里，不按助手自己的目录命名，也不进同目录的仓库或工作区", () => {
     const moved = (id: string, over: Partial<Session> = {}) => session(id, "/code/app", { assistant: true, listed_in_agents: true, origin: "lark_agent", ...over });
     const all = [session("agent", "/code/app"), moved("waits", { state: "needs_you", status: "needs_you" }), moved("read"), session("plain", "/code/app", { assistant: true }), moved("elsewhere", { machine_id: "machine-b" })];
@@ -215,7 +214,15 @@ describe("按仓库分组的树", () => {
     }
   });
 
-  it("没有目录的 Agent 不起名字，排在有名字的仓库后面（侧栏写成「其他」）", () => {
+  it("置顶了的移来对话和没有目录的 Agent 不留下空的「其他」；仓库的标题照旧留着", () => {
+    const pinned = [session("moved", "/code/app", { assistant: true, listed_in_agents: true }), session("nowhere", ""), session("agent", "/code/app")];
+    const names = (all: Session[]) => buildRepoMachineTree(all, machines, { workspaces: [], owner: "o", manager: "m", navigationSessions: [...pinned, ...all] }).map((m) => m.repos.map((r) => [r.name, r.count]));
+    expect(names([])).toEqual([[["app", 0]]]);
+    expect(names([session("later", "")])).toEqual([[["app", 0], ["", 1]]]);
+    expect(buildRepoMachineTree([], machines, { workspaces: [], owner: "o", manager: "m", navigationSessions: pinned.slice(0, 2) })).toEqual([]);
+  });
+
+  it("没有目录的 Agent 不起名字，按名字排时在有名字的仓库后面（侧栏写成「其他」）", () => {
     const all = [session("nowhere", ""), session("z", "/code/zeta"), session("a", "/code/app")];
     for (const options of [undefined, { workspaces: [], owner: "o", manager: "m", navigationSessions: all }]) {
       expect(buildRepoMachineTree(all, machines, options)[0]!.repos.map((r) => [r.name, ids(r.worktrees[0]!.sessions)])).toEqual([["app", ["a"]], ["zeta", ["z"]], ["", ["nowhere"]]]);
