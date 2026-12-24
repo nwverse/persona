@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DECISION_SHOWN_LIMIT, DECISION_SHOWN_STORAGE_KEY, decisionCards, decisionDots, decisionKey, decisionPosition, rememberDecisionShown, shownDecisionKeys, taskDecisionCards, withheldRowCards } from "./decision-pager";
+import { assistantEntries } from "./assistant-entries";
 import { blockedDecisionSkip, decisionSource } from "./decision-details";
 import type { Interaction, Item } from "./types";
 import { makeSessionLookup, type Todo } from "./todos";
@@ -75,14 +76,36 @@ describe("assistant decisions", () => {
     const input = { conversation: "assistant", conversationMachine: "machine", manager: "local", todos: [first, tied],
       interactions: [child, held], lookup, feed: [], plans: {} };
     expect(taskDecisionCards(input)).toEqual([{ interaction: child, taskTitle: tied.title }]);
-    // The other conversation's task is outside this pager; the request still belongs to this conversation's task
-    // that lists the agent, rather than being dropped because the other task came first in the card slots.
-    expect(taskDecisionCards({ ...input, main: "assistant", todos: [first, { ...tied, origin: "other-assistant" }] })).toEqual([
+    // An Agent works for one open task at a time and `Session.todo` names it. When that is another conversation's
+    // task, this conversation's row that still lists the Agent is behind, so the request is asked over there (#40465).
+    const elsewhere = { ...tied, origin: "other-assistant" };
+    expect(taskDecisionCards({ ...input, main: "assistant", todos: [first, elsewhere] })).toEqual([]);
+    expect(taskDecisionCards({ ...input, conversation: "other-assistant", todos: [first, elsewhere] })).toEqual([
+      { interaction: child, taskTitle: tied.title },
+    ]);
+    // A tie to a task that has ended holds nothing: the request stays with the open task that lists the Agent.
+    expect(taskDecisionCards({ ...input, main: "assistant", todos: [first, { ...elsewhere, done_at: time }] })).toEqual([
       { interaction: child, taskTitle: first.title },
     ]);
     const foldedIntoAssistant = question("task-agent", { manager: "local", folded_under: "assistant" });
     expect(taskDecisionCards({ ...input, interactions: [foldedIntoAssistant] })).toEqual([
       { interaction: foldedIntoAssistant, taskTitle: tied.title },
+    ]);
+  });
+
+  it("keeps a worker's request under this conversation's task when the conversation is itself a task's Agent", () => {
+    const time = "2026-11-24T11:00:00Z";
+    const task = (id: string, origin: string, session_id: string): Todo => ({
+      id, title: `Task ${id}`, origin, manager: "local", created_at: time, updated_at: time,
+      agents: [{ machine_id: "machine", session_id, linked_at: time }],
+    });
+    const todos = [task("whole", "main", "talk"), task("part", "talk", "worker")];
+    const ask = question("ask", { manager: "local", session_id: "worker", folded_under: "talk" });
+    const input = { conversation: "talk", conversationMachine: "machine", main: "main", manager: "local", todos,
+      interactions: [ask], feed: [], plans: {}, lookup: makeSessionLookup([]) };
+    expect(taskDecisionCards(input)).toEqual([{ interaction: ask, taskTitle: "Task part" }]);
+    expect(assistantEntries({ ...input, sessions: [] }).needsYou).toEqual([
+      expect.objectContaining({ kind: "task", key: "task:part", asks: [ask] }),
     ]);
   });
 
