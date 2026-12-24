@@ -343,6 +343,10 @@ var ModelPurposes = []ModelPurpose{
 	// A meeting's minutes (modules/recording/writers/minutes.go, #7980): Information processing's until they are given their own provider,
 	// model or effort.
 	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingMinutes, Group: "group_processing", Kind: "api"}, "kb"),
+	// Real-time auto-explainer during meetings: Information processing's direct API model until given its own.
+	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingExplainer, Group: "group_processing", Kind: "api"}, "kb"),
+	// Independent direct private Q&A during meetings: Information processing's direct API model until given its own.
+	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingPrivateAsk, Group: "group_processing", Kind: "api"}, "kb"),
 	// The next-message suggestion over an empty composer (suggest_next.go, #4644): one short call with no tools after a turn.
 	sharedModelPurpose(ModelPurpose{ID: PurposeSuggestNext, Group: "group_processing", Kind: "api"}, "kb"),
 	// Stateless outbound message composer: Processing's model until it is given its own provider, model, or effort.

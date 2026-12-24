@@ -1671,6 +1671,13 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   waiting count the switch carries, labels use `--text-submeta` on one line, glyphs are the sidebar's (`home`, `agent`,
   `at`, `gear`), and the bar gives its room to the composer while the keyboard is up. Who it serves: people who use
   Persona mainly as a console for their Agents and reach these four places with one thumb.
+- **Lean looks (web, opt-in, #16898)**: a template's `browser.main_chat: "plain"`, `agents_view: "active"`,
+  `settings_view: "short"` and `sidebar_view: "agents"` (`web/src/lib/looks.ts`, `docs/web/web.md` "Lean looks (#16898)")
+  take away what an Agent console does not use. The main chat keeps questions, replies and what waits on the owner;
+  Agents shows the Agents a terminal (herdr) still has a pane for, by computer; Settings v2 lists common categories
+  (General, Assistant, Models, Agents, Integrations, Hub) and ends with a **More settings** row; the Agents sidebar
+  hides the Pages and Persona chats sections. They hide things and add nothing in the default view, which stays
+  pixel-identical.
 - **A page's own bottom bar above a terminal (web, #24421)**: on a touch screen or a phone, the Terminal page (`/shell`,
   `web/src/views/terminal/ShellPage.tsx`) puts what it switches between at the bottom instead of the header: the computer
   switcher, the **My terminals** strip of tabs and **+**, in one row on `bg-page` with a hairline above, directly above
@@ -2909,6 +2916,14 @@ from the app, so it asks once (`askConfirm` on the web, a native alert with visi
 message saying decisions, questions and approvals stay for one-by-one answers, and a button that repeats the verb
 (**Accept all**). The button shows its busy state at once; the result toast says how many were accepted and how many
 are left to look at one by one. The hub decides which items qualify, so the client never widens the set.
+
+Applying a template (web, Settings › General › Templates, #16772, `docs/web/web.md` "Templates") changes many
+settings at once, some for every device on the hub, so it always goes through a preview first: the shared
+`Dialog`/sheet lists each item with its current and new value, what is already set, and what is skipped or refused and
+why, marks a template that came from a link, and says which items reach every device. **Apply** stays disabled while
+nothing would change; afterwards the same list says what happened to each item, and a toast names the template and any
+failures. The way back is another template (Default), not an Undo, because the items live in
+different places. Who it serves: owners who want a whole setup at once, or one a friend shared.
 
 Severity ladder to adopt:
 

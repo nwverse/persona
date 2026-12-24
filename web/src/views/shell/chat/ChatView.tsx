@@ -270,6 +270,8 @@ import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../../lib/model-fallback";
 import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
+import { usePlainMainChat } from "../../../lib/looks";
+import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
 import { displayLines, feedClearFloorAt, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
@@ -747,6 +749,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [anyCard]);
   const mainConversation = assistantInfo?.main;
   const isMain = Boolean(assistant && (mainCache || sid === mainConversation));
+  // The plain main chat (#16898, lib/looks.ts): questions and replies, without tray chips, route chips, permission
+  // pill, context meter, finished background rounds or briefing cards (lib/plain-chat.ts).
+  const plain = usePlainMainChat() && isMain;
   // Full Agent pages and non-main Persona conversations may offer a way back; side panels, Team panels and the main chat do not.
   const backPage = Boolean(!embedded && !chrome && (inPage || (assistant && !isMain)));
   // A conversation's hand-off strip wins over the Inbox item's when both are present; null keeps it hidden after ✕.
@@ -3513,8 +3518,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const hidden = new Set(unconfirmedEmpty ? unconfirmedEmpty.split("\n") : []);
     if (activeOutgoingLastKey) hidden.add(activeOutgoingLastKey);
     const unconfirmed = withoutEmptyResponses(rawTimeline, hidden);
-    return confirmingEmpty ? withoutTrailingEmptyResponse(unconfirmed) : unconfirmed;
-  }, [confirmingEmpty, rawTimeline, unconfirmedEmpty, activeOutgoingLastKey]);
+    const settled = confirmingEmpty ? withoutTrailingEmptyResponse(unconfirmed) : unconfirmed;
+    return plain ? plainChatLines(settled) : settled;
+  }, [confirmingEmpty, rawTimeline, unconfirmedEmpty, activeOutgoingLastKey, plain]);
 
   // --- Derivations shared by grouping and the render-time failed-bubble placement -----------------------------
   // Moved above groupAssistantLines so grouping breaks at the exact same `placed.before` anchors the render uses
@@ -3710,11 +3716,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
-    const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
+    const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom);
     return section
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
-  }, [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse]);
+  }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
@@ -4917,11 +4923,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // lists its own modes (#8261) gets the picker with those two, and no Plan mode. "Is this a Persona conversation" is
   // `isAssistantChat`, not the page's `assistant` prop: a direction leader's conversation and an embedded chat
   // (`session.assistant`, the Team/Sides panel) reach here without the prop and are Persona conversations all the same.
-  const modesOn = Boolean(session) && (isAssistantChat || (hasModes(session) && (activityOf(session!) !== "offline" || stoppedClaudeModes(session))));
+  const modesOn = Boolean(session) && !plain && (isAssistantChat || (hasModes(session) && (activityOf(session!) !== "offline" || stoppedClaudeModes(session))));
   const autoClassifierFailure = useMemo(() => detectAutoClassifierFailure(session, live.items), [session, live.items]);
   const [dismissedClassifierId, setDismissedClassifierId] = useState<string | null>(null);
   const showAutoClassifierBanner = Boolean(session && autoClassifierFailure && dismissedClassifierId !== autoClassifierFailure.id);
-  const listedOn = Boolean(session) && !isAssistantChat && (Boolean(listedModesOf(session)) || nativeCodexModes(session!)) && activityOf(session!) !== "offline";
+  const listedOn = Boolean(session) && !plain && !isAssistantChat && (Boolean(listedModesOf(session)) || nativeCodexModes(session!)) && activityOf(session!) !== "offline";
   const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={isAssistantChat} /> : null), [session, modesOn, listedOn, isAssistantChat]);
   const planMode = usePlanMode(modesOn ? session : undefined, isAssistantChat);
   // the model pill: an Agent's (#5032), a Persona conversation's (#5033, its pick kept for the conversation)
@@ -5233,6 +5239,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const statusProps = !stoppedLine && !readOnlyTakeover && session ? {
     session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
     onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
+    noContext: plain,
   } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
   const hubSupportsAssistantSegments = useStore((s) => hubHas(s.features, ASSISTANT_SEGMENTS_FEATURE));
@@ -5854,8 +5861,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
-              replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen} />
-            {!takeover && <RouteChip conversation={sid} />}
+              replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen}
+              plain={plain} />
+            {!takeover && <RouteChip conversation={sid} plain={plain} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
           </>

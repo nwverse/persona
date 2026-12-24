@@ -225,7 +225,7 @@ export const SidebarPageList = memo(function SidebarPageList({ list, reg, hover,
   };
   const heading = (id: string) => (movable && drop ? { drop: dragHeading(id), landing: drop.heading === id } : undefined);
   return (
-    <div data-page-list className="mb-1 flex flex-col gap-px">
+    <div data-page-list className="mb-1 flex flex-col gap-px empty:hidden">
       {list.top.map(row)}
       {list.groups.map((g) => (
         <PageFold key={g.id} id={g.id} title={g.title ?? g.id} pages={g.pages} activeKey={activeKey} onMenu={groupMenu(g)} drag={heading(g.id)}>{g.pages.map(row)}</PageFold>
