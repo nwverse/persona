@@ -224,7 +224,7 @@ for (const v of [{ mode: "desktop", viewport: DESKTOP }, { mode: "phone-390", vi
     const message = page.locator('[data-items~="sup#0"]').first();
     await message.hover();
     await shot(page, `supervision-message-turned-on-${v.mode}`);
-    await page.locator(".group\\/rewind", { has: message }).getByTestId("rewind-here").click(); // 1
+    await page.locator("[data-segment]", { has: message }).getByTestId("rewind-here").click(); // 1
     await page.getByTestId("rewind-confirm").click(); // 2
     await expect.poll(() => state.posts.at(-1)).toMatchObject({ target_item_id: "sup#0", restore: "conversation" });
   });
@@ -300,7 +300,7 @@ test("turned on, the list is in the chat's menu and a relayed message has Rewind
   const relayed = page.locator('[data-items~="relay#0"]').first();
   await relayed.hover();
   await shot(page, "relayed-message-hover-desktop-light");
-  await page.locator(".group\\/rewind", { has: relayed }).getByTestId("rewind-here").click();
+  await page.locator("[data-segment]", { has: relayed }).getByTestId("rewind-here").click();
   await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await rewindTo(page, "I can book it once you confirm the dates.");

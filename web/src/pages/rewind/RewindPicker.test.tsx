@@ -90,7 +90,7 @@ describe("RewindPicker", () => {
     expect(text).toContain(t("chat-rewind-list.not_undone"));
     expect(asked).toEqual([]);
     await click(button(t("chat-rewind-list.rewind")));
-    expect(asked).toEqual([{ itemId: "sup#0", text: "", stop: false, anyPoint: true, history: "h1" }]);
+    expect(asked).toEqual([{ kind: "point", itemId: "sup#0", text: "", stop: false, history: "h1" }]);
     expect(closed).toBe(1);
   });
 
@@ -127,7 +127,7 @@ describe("RewindPicker", () => {
     expect(text).toContain(t("chat-rewind-list.working", { name: "Persona" }));
     expect(text).toContain(t("chat-rewind-list.waiting", { count: 2 }));
     await click(button(t("chat-rewind-list.stop_and_rewind")));
-    expect(asked[0].stop).toBe(true);
+    expect(asked[0]).toMatchObject({ kind: "point", stop: true });
   });
 
   it("shows the earlier point a reply moves to and rewinds exactly there", async () => {
@@ -159,7 +159,7 @@ describe("RewindPicker", () => {
     expect(posts).toEqual([]);
     expect(document.querySelector("[data-rewind-confirm]")!.textContent).toContain(t("chat-rewind-list.removes", { count: 2 }));
     await click(button(t("chat-rewind-list.rewind")));
-    expect(asked[0]).toMatchObject({ itemId: "own#0", anyPoint: false, stop: false });
+    expect(asked[0]).toMatchObject({ kind: "own_message", itemId: "own#0" });
   });
 
   it("leads from a message's confirmation to the list of every turn", async () => {
@@ -244,8 +244,8 @@ describe("RewindPicker", () => {
     await click(rows().find((r) => r.dataset.rewindRow === "old#0")!.querySelector("button"));
     expect(document.querySelector("[data-rewind-confirm]")!.textContent).toContain(t("chat-rewind-list.removes", { count: 4 }));
     await click(button(t("chat-rewind-list.rewind")));
-    expect(asked[0]).toMatchObject({ itemId: "old#0", anyPoint: false, history: "h1" });
-    expect(rewindTargetForItem(asked[0].items!, "old#0")).toMatchObject({ prompt: "an early question", occurrence: 1, targetItemId: "old#0" });
+    expect(asked[0]).toMatchObject({ kind: "own_message", itemId: "old#0", history: "h1" });
+    expect(asked[0].kind === "own_message" && rewindTargetForItem(asked[0].items, "old#0")).toMatchObject({ prompt: "an early question", occurrence: 1, targetItemId: "old#0" });
     expect(rewindTargetForItem(newest, "old#0")).toBeNull(); // the chat's window alone cannot name it
   });
 

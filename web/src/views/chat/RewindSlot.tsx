@@ -1,14 +1,16 @@
-// Where "Rewind to here" sits on a message Persona drew without a menu. A chunk of its own, loaded once the entry is turned on.
+// Where "Rewind to here" sits on a message Persona drew without a menu. A chunk of its own.
+import type { UserMessage } from "../../lib/turns";
+import { useChatContext } from "./chat-context";
 import { RewindHere } from "./RewindHere";
 
-/** `corner`: over the top corner of a message that is drawn in full, taking no room in the chat; it shows with the pointer or the
- *  focus on the message (`group/rewind`), and always on a touch screen. Otherwise a line of its own inside the opened row. */
-export function RewindSlot({ itemId, corner }: { itemId?: string; corner: boolean }) {
+/** Comes right after the message. A message drawn in full has it over its lower right corner, taking no room; one drawn as a row (a
+ *  supervision card, a promoted relay), whose own controls are there, and one in a trace have it on a line below. */
+export function RewindSlot({ msg, trace }: { msg: UserMessage; trace?: boolean }) {
+  const { collaborationRoles } = useChatContext();
+  const row = trace || msg.promotedRelay || (collaborationRoles && msg.source?.kind === "supervision" && !msg.compactAutomated);
   return (
-    <div className={corner
-      ? "absolute top-0 right-0 z-10 rounded-control bg-surface group-hover/rewind:opacity-100 focus-within:opacity-100 [@media(hover:hover)]:opacity-0"
-      : "-ml-2 self-start"}>
-      <RewindHere itemId={itemId} />
+    <div className={row ? "-ml-2 self-start empty:hidden" : "relative -mt-3.5 h-0 empty:hidden"}>
+      <RewindHere itemId={msg.id} over={!row} />
     </div>
   );
 }

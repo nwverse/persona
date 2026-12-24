@@ -696,7 +696,7 @@ export const SegmentView = memo(function SegmentView({
   // short-lived owner. Reserve its collapsed height until the permanent row takes over.
   const mounted = !preparingWindow || !internalReview || live;
   const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
-  const rewindsHere = Boolean(useChatActions()?.rewind?.onMessages);
+  const rewindsHere = Boolean(useChatActions()?.rewind?.open);
   useReveal(scope, internalReview ? revealIds : [], () => {
     if (reviewOpen) return;
     setReviewOpen(true);
@@ -708,24 +708,18 @@ export const SegmentView = memo(function SegmentView({
       {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
     </>
   );
-  // A message the owner did not type has no menu of its own. Drawn in full, "Rewind to here" goes over its corner; drawn as a row (a
-  // supervision card, a promoted relay, a round in a trace) it is inside, once opened.
-  const automated = seg.user && (seg.user.source || seg.user.injected || seg.user.from || isLoopTick(seg.user));
-  const inside = seg.user?.promotedRelay || Boolean(collaborationRoles && seg.user?.source?.kind === "supervision" && !seg.user.compactAutomated);
-  const corner = !inside && !trace;
-  const rewindHere = rewindsHere && automated && !approvalResult
-    ? <Suspense fallback={null}><RewindSlot itemId={seg.user?.id} corner={corner} /></Suspense> : null;
-  const rewindable = (message: ReactNode) => (rewindHere && corner ? <div className="group/rewind relative min-w-0">{message}{rewindHere}</div> : message);
+  // A message the owner did not type has no menu of its own: "Rewind to here" goes with it (RewindSlot).
+  const rewindHere = rewindsHere && !approvalResult && seg.user && !isOwnMessage(seg.user) && <Suspense fallback={null}><RewindSlot msg={seg.user} trace={trace} /></Suspense>;
   const segmentBody = (
     <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {engineSwitch && <EngineSwitchDivider sw={engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
-      {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? rewindable(
+      {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
           approvalResult || seg.user.injected?.kind === "extension_event" && !seg.user.promotedRelay
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
           : seg.user.source ? (
             <Suspense fallback={<div aria-hidden="true" className={seg.user.promotedRelay ? "h-10" : "h-24"} />}>
-              <SourceMessage msg={seg.user} mid={mid} sid={sid} rewindHere={inside && !trace ? rewindHere : undefined} roleActivity={collaborationRoles && seg.user.source.kind === "supervision" && !seg.user.compactAutomated ? {
+              <SourceMessage msg={seg.user} mid={mid} sid={sid} roleActivity={collaborationRoles && seg.user.source.kind === "supervision" && !seg.user.compactAutomated ? {
                 live, failed: seg.cut === true, launcher: seg.engineSwitch?.to ?? launcher, model: seg.replyModel?.answered,
               } : undefined} />
             </Suspense>
@@ -736,7 +730,7 @@ export const SegmentView = memo(function SegmentView({
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={(live || seg.turnWaiting === true) && !seg.steps.length && !seg.answer} />))}
-      {trace && rewindHere}
+      {rewindHere}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}

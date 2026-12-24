@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { rewindActions, rewindTarget } from "../shell/chat/ReplyBar";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
-import { RefusedTurnRecovery } from "./RefusedTurnRecovery";
+import { RefusedTurnRecovery } from "./RefusalNotice";
 import { RewindHere } from "./RewindHere";
 import { projectRewind, REWIND_REGION, REWIND_TURN, rewindPlacementBinding } from "./rewind-placements";
 
@@ -56,7 +56,7 @@ describe("Rewind to here outside a message's menu", () => {
   });
 
   it("works for the error over the composer, which has no chat context", () => {
-    show(<RefusedTurnRecovery itemId="refusal#0" onRewindTo={(id) => { opened.push(id); }} />, null);
+    show(<RefusedTurnRecovery itemId="refusal#0" open={(id) => { opened.push(id); }} />, null);
     act(() => buttons()[0].click());
     expect(opened).toEqual(["refusal#0"]);
   });

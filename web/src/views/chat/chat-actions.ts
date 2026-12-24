@@ -6,7 +6,6 @@ import type { ShareSelectionInput } from "../../lib/share-image";
 import type { MessagePick } from "../../lib/message-pick";
 import type { RewindRestore } from "../../lib/rewind";
 import type { UserMessage } from "../../lib/turns";
-import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { Item } from "../../lib/types";
 import type { CommentImagePicker, DraftQuote } from "../../lib/drafts";
 
@@ -47,8 +46,8 @@ export interface ChatActions {
      *  running turn itself (lib/rewind-points.ts). Opens the confirmation for an item, or the list of turns. `block` is then about
      *  editing alone. */
     open?: (itemId?: string) => void;
-    /** "Rewind to here" on messages without a menu is turned on: the form factor it is projected for. Unset while it is hidden. */
-    onMessages?: UIPlacementFormFactor;
+    /** A narrow window: known here once, so that no message has to watch the width for its own "Rewind to here". */
+    compact?: boolean;
   };
   /** In-place bubble editor controller (#18238): set on rewind-capable chats on the active branch. */
   inPlaceEdit?: {
