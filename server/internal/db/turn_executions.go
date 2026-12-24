@@ -481,11 +481,21 @@ func (d *DB) TurnRestartOwnsReply(ctx context.Context, machine, session, input s
 	return owns, err
 }
 
+// TurnExecutionForReply finds the ledger entry for a transcript input addressed
+// by either the logical conversation or its physical session.
+func (d *DB) TurnExecutionForReply(ctx context.Context, machine, session, input string) (*TurnExecution, error) {
+	return scanTurnExecution(d.pool.QueryRow(ctx, `SELECT `+turnExecutionColumns+` FROM conversation_turn_executions
+	 WHERE client_msg_id=$3 AND
+	   ((logical_machine=$1 AND logical_session=$2) OR (segment_machine=$1 AND segment_session=$2))
+	 ORDER BY (logical_machine=$1 AND logical_session=$2) DESC LIMIT 1`, machine, session, input))
+}
+
 // FinishTurnWithNotice commits the retry notice with the manual state. The
 // root lock orders this write against new inputs, Stop, and conversation deletion.
-func (d *DB) FinishTurnWithNotice(ctx context.Context, t TurnExecution, reason string, notice FeedRow) (bool, error) {
-	changed := false
-	err := conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
+// A notice already written by an earlier manager can settle the turn without
+// inserting a new feed item.
+func (d *DB) FinishTurnWithNotice(ctx context.Context, t TurnExecution, reason string, notice FeedRow) (settled, inserted bool, err error) {
+	err = conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
 		var epoch int64
 		err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2
 		 AND deleted_at IS NULL FOR UPDATE`, t.Machine, t.Session).Scan(&epoch)
@@ -510,13 +520,17 @@ func (d *DB) FinishTurnWithNotice(ctx context.Context, t TurnExecution, reason s
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		changed = true
-		_, err = tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body)
+		settled = true
+		tag, err = tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body)
 		 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
 			notice.ID, t.Session, notice.At, notice.Kind, notice.Ref, feedBody(notice))
+		inserted = tag.RowsAffected() == 1
 		return err
 	})
-	return changed && err == nil, err
+	if err != nil {
+		return false, false, err
+	}
+	return settled, inserted, nil
 }
 
 // TurnResumeCheckByToken re-reads all ownership fences from the claim token at

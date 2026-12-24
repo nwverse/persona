@@ -47,7 +47,8 @@ func (c *Component) SettledSession(ctx context.Context, machine, sid string) (se
 // input provenance instead. Missing or ambiguous evidence costs us a recovery, never a replay.
 func (c *Component) Recover(ctx context.Context, machine string, sess proto.Session) {
 	sid := sess.SessionID
-	if sid == "" || sess.IsDeleted() || Stopped(sess) ||
+	if ctx.Err() != nil || sid == "" || sess.IsDeleted() || Stopped(sess) ||
+		sess.Capabilities != nil && sess.Capabilities.StopCause == proto.StopRestart ||
 		len(sess.Queued) > 0 || todoruntime.BackgroundRunning(sess) || c.host.QueuedFor(sid) > 0 {
 		return
 	}
@@ -114,12 +115,20 @@ func (c *Component) Recover(ctx context.Context, machine string, sess proto.Sess
 	// Keep the notice if the client reloads. Its ID also covers an uncertain send
 	// that arrived and later ended without an answer.
 	text := i18n.T(lang, "injected.answer_again_failed")
-	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	writeCtx, writeCancel := context.WithTimeout(c.host.RunCtx(), 10*time.Second)
 	defer writeCancel()
 	if !c.replyInputCurrent(writeCtx, machine, sid, owner) {
 		return
 	}
-	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text}); err != nil {
+	var err error
+	if h, ok := c.host.(interface {
+		finishMissingReply(context.Context, string, string, proto.Item, string, string) error
+	}); ok {
+		err = h.finishMissingReply(writeCtx, machine, sid, owner, id, text)
+	} else {
+		_, err = c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text})
+	}
+	if err != nil {
 		c.host.Logf("assistant %s: could not record the missing reply notice", textfmt.Short(sid))
 	}
 }

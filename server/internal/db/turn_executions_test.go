@@ -63,8 +63,8 @@ func TestFinishTurnWithNoticeRollsBackAndPersistsOnce(t *testing.T) {
 	ctx := t.Context()
 	turn, _ := turnResumeTestRow(t, d, "owner-1")
 	notice := FeedRow{ID: "retry-owner-1", Conversation: turn.Session, At: time.Now().UTC(), Kind: "notice", Body: json.RawMessage(`{`)}
-	if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); changed || err == nil {
-		t.Fatalf("invalid notice committed: changed=%t err=%v", changed, err)
+	if settled, inserted, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); settled || inserted || err == nil {
+		t.Fatalf("invalid notice committed: settled=%t inserted=%t err=%v", settled, inserted, err)
 	}
 	rows, err := d.RecoverableTurns(ctx, turn.Machine, turn.Session, 10)
 	if err != nil || len(rows) != 1 || rows[0].State != TurnRecoverable {
@@ -72,8 +72,8 @@ func TestFinishTurnWithNoticeRollsBackAndPersistsOnce(t *testing.T) {
 	}
 	notice.Body = json.RawMessage(`{"text":"This turn was interrupted by a restart. Try sending your message again."}`)
 	for _, want := range []bool{true, false} {
-		if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); err != nil || changed != want {
-			t.Fatalf("finish with notice: changed=%t want=%t err=%v", changed, want, err)
+		if settled, inserted, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); err != nil || settled != want || inserted != want {
+			t.Fatalf("finish with notice: settled=%t inserted=%t want=%t err=%v", settled, inserted, want, err)
 		}
 	}
 	feed, err := d.Feed(ctx, turn.Session, time.Time{}, 10)
@@ -106,8 +106,8 @@ func TestFinishTurnWithNoticeRejectsObsoleteTurns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", FeedRow{ID: "stale", At: time.Now(), Kind: "notice"}); err != nil || changed {
-				t.Fatalf("stale notice: changed=%t err=%v", changed, err)
+			if settled, inserted, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", FeedRow{ID: "stale", At: time.Now(), Kind: "notice"}); err != nil || settled || inserted {
+				t.Fatalf("stale notice: settled=%t inserted=%t err=%v", settled, inserted, err)
 			}
 			if feed, err := d.Feed(ctx, turn.Session, time.Time{}, 10); err != nil || len(feed) != 0 {
 				t.Fatalf("stale turn leaked a feed notice: %v %v", feed, err)

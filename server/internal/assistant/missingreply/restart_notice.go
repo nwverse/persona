@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type restartReplyHost interface {
@@ -17,6 +18,11 @@ type restartReplyHost interface {
 
 type restartReplyStore interface {
 	TurnRestartOwnsReply(context.Context, string, string, string, time.Time) (bool, error)
+}
+
+type turnReplyNoticeStore interface {
+	TurnExecutionForReply(context.Context, string, string, string) (*db.TurnExecution, error)
+	FinishTurnWithNotice(context.Context, db.TurnExecution, string, db.FeedRow) (settled, inserted bool, err error)
 }
 
 // RestartOwnsReply keeps the ordinary retry and the restart scan from both
@@ -34,31 +40,51 @@ func (h funcHost) RestartOwnsReply(ctx context.Context, machine, session, input 
 // that moves a recoverable owner input to manual recovery.
 func RestartNotice(h platform.Base, publish func(context.Context, string, assistantwire.FeedItem)) func(context.Context, db.TurnExecution, string, string) (bool, error) {
 	return func(ctx context.Context, turn db.TurnExecution, reason, itemID string) (bool, error) {
+		store, ok := h.Store().(turnReplyNoticeStore)
+		if !ok {
+			return false, nil
+		}
 		id := replyNoticeID(turn.SegmentMachine, turn.SegmentSession, itemID)
 		if itemID == "" {
 			id = replyNoticeID(turn.Machine, turn.Session, "restart:"+turn.ClientMsgID)
 		}
-		body, err := json.Marshal(assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted")})
+		return finishTurnNotice(ctx, store, publish, turn, reason, id, i18n.T(h.Lang(ctx), "injected.restart_interrupted"))
+	}
+}
+
+func (h funcHost) finishMissingReply(ctx context.Context, machine, session string, owner proto.Item, id, text string) error {
+	if store, ok := h.Store().(turnReplyNoticeStore); ok && owner.ClientMsgID != "" {
+		turn, err := store.TurnExecutionForReply(ctx, machine, session, owner.ClientMsgID)
 		if err != nil {
-			return false, err
+			return err
 		}
-		at := time.Now().UTC()
-		store, ok := h.Store().(interface {
-			FinishTurnWithNotice(context.Context, db.TurnExecution, string, db.FeedRow) (bool, error)
-		})
-		if !ok {
-			return false, nil
+		if turn != nil {
+			if turn.State == db.TurnResuming || turn.CreatedAt.Before(h.e.started) {
+				return nil // the ordinary retry does not own this turn
+			}
+			_, err := finishTurnNotice(ctx, store, h.e.publishNotice, *turn, "missing reply retry exhausted", id, text)
+			return err
 		}
-		changed, err := store.FinishTurnWithNotice(ctx, turn, reason, db.FeedRow{
+	}
+	_, err := h.AppendFeedOnce(ctx, id, session, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text})
+	return err
+}
+
+func finishTurnNotice(ctx context.Context, store turnReplyNoticeStore, publish func(context.Context, string, assistantwire.FeedItem), turn db.TurnExecution, reason, id, text string) (bool, error) {
+	body, err := json.Marshal(assistantwire.FeedNoticeBody{Text: text})
+	if err != nil {
+		return false, err
+	}
+	at := time.Now().UTC()
+	settled, inserted, err := store.FinishTurnWithNotice(ctx, turn, reason, db.FeedRow{
+		ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Body: body,
+	})
+	if inserted && publish != nil {
+		publish(ctx, turn.Session, assistantwire.FeedItem{
 			ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Body: body,
 		})
-		if changed {
-			publish(ctx, turn.Session, assistantwire.FeedItem{
-				ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Body: body,
-			})
-		}
-		return changed, err
 	}
+	return settled, err
 }
 
 // ReplyAttempted reads the ordinary missing-reply claim before restart recovery

@@ -59,6 +59,7 @@ func New(h Host) *Component { return &Component{host: h} }
 // edges are the root-only capabilities the recovery needs beyond platform.Base and SessionLookup.
 type edges struct {
 	started        time.Time
+	publishNotice  func(context.Context, string, assistantwire.FeedItem)
 	AfterSettle    func(ctx context.Context, settled func(context.Context, string, string), machine, sid string)
 	AppendFeedOnce func(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error)
 	HeldBy         func(ctx context.Context, machine, session string) *proto.Interaction
@@ -72,6 +73,10 @@ type edges struct {
 type Option func(*edges)
 
 func WithManagerStart(started time.Time) Option { return func(e *edges) { e.started = started } }
+
+func WithNoticePublisher(publish func(context.Context, string, assistantwire.FeedItem)) Option {
+	return func(e *edges) { e.publishNotice = publish }
+}
 
 func WithAfterSettle(f func(ctx context.Context, settled func(context.Context, string, string), machine, sid string)) Option {
 	return func(e *edges) { e.AfterSettle = f }

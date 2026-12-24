@@ -188,6 +188,20 @@ func TestRestartFailureEndStillAllowsRecovery(t *testing.T) {
 	}
 }
 
+func TestSweepExpiresUnsettledOldTurn(t *testing.T) {
+	h := newResumeHarness()
+	now := time.Now()
+	h.fs.rows[rapidOwnerID].CreatedAt = now.Add(-3 * time.Hour)
+	// A recent update cannot turn an old input back into a resume candidate.
+	h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-time.Minute)
+	for range 2 {
+		New(h.host).Sweep(t.Context(), now)
+	}
+	if row := h.row(); row.State != db.TurnNeedsManual || h.sends() != 0 || len(h.fh.restartNotices) != 0 {
+		t.Fatalf("expired owner turn: state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
+	}
+}
+
 func TestSettleLedgerAcceptsVerifiedFinalAnswer(t *testing.T) {
 	h := newResumeHarness()
 	h.fh.items = append(h.fh.items, proto.Item{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "final answer"})
@@ -311,6 +325,7 @@ func TestSecondRestartAfterUncertainContinuationLeavesOneNotice(t *testing.T) {
 	}
 	expired := time.Now().Add(-time.Minute)
 	h.fs.rows[rapidOwnerID].ClaimExpiresAt = &expired
+	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-3 * time.Hour)
 	for range 2 {
 		New(h.host).Sweep(t.Context(), time.Now())
 	}

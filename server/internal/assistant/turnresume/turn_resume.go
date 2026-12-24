@@ -24,6 +24,7 @@ import (
 const (
 	turnResumeScanEvery = 15 * time.Second
 	turnResumeMinAge    = 8 * time.Second
+	turnResumeMaxAge    = 30 * time.Minute
 	turnResumeClaimTTL  = 2 * time.Minute
 	turnResumeBatch     = 50
 	// turnResumeStallAfterGone is how long a process-gone continuation with no
@@ -88,6 +89,7 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 		c.host.Logf("turn resume: scan: %v", err)
 		return
 	}
+	now := time.Now()
 	for i := range rows {
 		if ctx.Err() != nil {
 			return
@@ -96,10 +98,16 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 		// This startup worker only recovers inputs admitted by an earlier manager
 		// incarnation. A normal empty answer from the current process belongs to
 		// the existing missing-reply path, not a restart recovery.
-		if t.CreatedAt.After(started) {
+		if !t.CreatedAt.Before(started) {
 			continue
 		}
-		if time.Since(t.UpdatedAt) < turnResumeMinAge {
+		if t.State != db.TurnResuming && now.Sub(t.CreatedAt) > turnResumeMaxAge {
+			// A stale ledger row alone is not evidence of a restart interruption.
+			// Settle it so the oldest rows cannot pin the scan's entire batch.
+			c.finish(ctx, t, db.TurnNeedsManual, "restart recovery window elapsed")
+			continue
+		}
+		if now.Sub(t.UpdatedAt) < turnResumeMinAge {
 			continue
 		}
 		c.RecoverOne(ctx, t)

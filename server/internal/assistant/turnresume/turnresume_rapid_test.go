@@ -250,6 +250,7 @@ func newResumeHarness() *resumeHarness {
 	host := &rapidFenceHost{fakeTurnHost: fh, led: led}
 	h := &resumeHarness{conv: conv, fs: fs, fh: fh, led: led, host: host, comp: New(host)}
 	h.comp.RecordOwner(context.Background(), "m1", "s1", rapidOwnerID, "check logs", nil)
+	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-time.Minute)
 	return h
 }
 
@@ -497,7 +498,7 @@ func TestRapidSweepTimeFences(t *testing.T) {
 		updatedOld := rapid.Bool().Draw(t, "updatedOld")
 		row := h.fs.rows[rapidOwnerID]
 		if createdBeforeStart {
-			row.CreatedAt = started.Add(-time.Hour)
+			row.CreatedAt = started.Add(-time.Minute)
 		} else {
 			row.CreatedAt = started.Add(time.Minute)
 		}
