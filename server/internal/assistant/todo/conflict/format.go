@@ -1,9 +1,6 @@
 package conflict
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 // FormatPairs says which tasks of one repository declared or touched the same files, for the tool result that planned
 // them; labels names a task by its title.
@@ -40,8 +37,9 @@ func FormatPairs(conflicts []PairConflict, labels map[string]string) string {
 				guidance = "recommend running serially or setting force_parallel=true if write scopes are actually disjoint"
 			}
 		}
-		fmt.Fprintf(&b, "\n- %s <-> %s [repo=%s, layer=%s, action=%s] (%s): %s",
-			labelA, labelB, c.RepoKey, c.Layer, c.Action, strings.Join(details, "; "), guidance)
+		b.WriteString("\n- " + labelA + " <-> " + labelB +
+			" [repo=" + c.RepoKey + ", layer=" + c.Layer + ", action=" + c.Action + "] (" +
+			strings.Join(details, "; ") + "): " + guidance)
 	}
 	return b.String()
 }
