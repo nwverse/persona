@@ -508,7 +508,7 @@ public nonisolated struct PathMarkdown: Sendable {
     /// and a path whose link changes anything stays words.
     ///
     /// Most paths with a mark beside them need no reading: with a space on the marks' far side, or a sign at the path's edge
-    /// (`/work/…`), the marks read as before. What is read is counted (`weight`), not timed (a streaming reply does this on the
+    /// (`/work/…`), the marks read as before; nor does a paragraph whose marks are all alike (`pairedMarks`). What is read is counted (`weight`), not timed (a streaming reply does this on the
     /// main thread): the same words always have the same links. A path there was no room for stays words with
     /// a letter beyond its marks, where a link would undo them, and is a link with a sign there, where it hardly ever does.
     private static func keepingEmphasis(_ spots: [Spot], in source: String) -> [Spot] {
@@ -563,7 +563,9 @@ public nonisolated struct PathMarkdown: Sendable {
                 return out
             }
             var kept: [Spot] = []
-            if 2 * cost <= left, let written = emphasis([]) {
+            if let paired = pairedMarks(asked, in: ns, block: block) {
+                kept = paired
+            } else if 2 * cost <= left, let written = emphasis([]) {
                 // Marks with a path on both sides: either file may be missing on the computer, so each is tried without the other.
                 let shared = zip(asked, asked.dropFirst()).contains { a, b in (NSMaxRange(a.range)..<max(NSMaxRange(a.range), b.range.location)).allSatisfy(mark) }
                 if !shared, emphasis(asked) == written {
@@ -580,6 +582,45 @@ public nonisolated struct PathMarkdown: Sendable {
             out += here.filter { s in !asks(s) || kept.contains { $0.range == s.range } }
         }
         return out
+    }
+
+    /// The paths of `asked` whose links undo nothing, for a paragraph whose marks are all the same run of asterisks (`**`), every
+    /// first of two able to open and every second to close. Markdown then pairs them in that order and no other way, whatever else
+    /// they are able to do, so a link is fine where the marks beside it still can what they did. nil: the marks are not so plain.
+    private static func pairedMarks(_ asked: [Spot], in ns: NSString, block: NSRange) -> [Spot]? {
+        let text = ns.substring(with: block), u = Array(text.utf16)
+        guard !u.contains(0x5C), !u.contains(0x3C) else { return nil } // an escape, a tag
+        let code = codeSpans(u).map(\.whole), links = protectedRanges(in: text)
+        enum Side { case space, sign, letter }
+        func side(_ at: Int) -> Side {
+            guard at >= 0, at < u.count, let c = (text as NSString).substring(with: (text as NSString).rangeOfComposedCharacterSequence(at: at)).unicodeScalars.first else { return .space }
+            if c.isASCII { return c.properties.isWhitespace ? .space : CharacterSet.alphanumerics.contains(c) ? .letter : .sign }
+            return c.properties.generalCategory == .spaceSeparator ? .space : CharacterSet.punctuationCharacters.contains(c) ? .sign : .letter
+        }
+        func opens(_ before: Side, _ after: Side) -> Bool { after == .letter || after == .sign && before != .letter }
+        var runs: [NSRange] = [], i = 0
+        while i < u.count {
+            if let span = code.first(where: { $0.location == i }) { i = NSMaxRange(span); continue }
+            guard "*_~".utf16.contains(u[i]) else { i += 1; continue }
+            if u[i] == 0x5F, side(i - 1) == .letter, side(i + 1) == .letter { i += 1; continue } // `a_b` is a word
+            guard u[i] == 0x2A, !links.contains(where: { NSLocationInRange(i, $0) }) else { return nil }
+            let start = i
+            while i < u.count, u[i] == 0x2A { i += 1 }
+            runs.append(NSRange(location: start, length: i - start))
+            guard runs[0].length == i - start, i == u.count || !"_~".utf16.contains(u[i]), start == 0 || !"_~".utf16.contains(u[start - 1]) else { return nil }
+        }
+        /// Whether run `n` still does its part, with a link's bracket on the sides given.
+        func works(_ n: Int, before: Side? = nil, after: Side? = nil) -> Bool {
+            let b = before ?? side(runs[n].location - 1), a = after ?? side(NSMaxRange(runs[n]))
+            return n % 2 == 0 ? opens(b, a) : opens(a, b)
+        }
+        guard runs.count % 2 == 0, runs.indices.allSatisfy({ works($0) }) else { return nil }
+        return asked.filter { s in
+            let start = s.range.location - block.location, end = NSMaxRange(s.range) - block.location
+            return runs.indices.allSatisfy { n in
+                NSMaxRange(runs[n]) == start ? works(n, after: .sign) : runs[n].location == end ? works(n, before: .sign) : true
+            }
+        }
     }
 
     /// The lines around `at` that emphasis may go through: up to a blank one, a list's next item, a code block or a formula on each

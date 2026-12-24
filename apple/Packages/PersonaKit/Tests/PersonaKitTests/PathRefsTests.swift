@@ -352,6 +352,14 @@ struct ProtectedRangesTests {
         }
     }
 
+    /// Every item of a list has its links by the same rule, the last as the first.
+    @Test func aListIsLinkedAllTheWayDown() {
+        for (item, links) in [("- **修改**src/f$.ts 的入口", 1), ("- **src/f$.ts**说明", 0), ("- **src/f$.ts**：说明", 1), ("$. 跑 `make x`，**看 src/f$.ts**，再停", 1)] {
+            let list = (1...30).map { item.replacing("$", with: "\($0)") }.joined(separator: "\n")
+            #expect(PathMarkdown(list).spots.count == 30 * links, "\(item)")
+        }
+    }
+
     /// However long the paragraph, the same words have the same links every time: what is read is counted, not timed.
     @Test(arguments: [300, 1190, 2400, 7900]) func theSameWordsAlwaysHaveTheSameLinks(size: Int) {
         for (beyond, links) in [("里面。", 0), ("，里面。", 5)] {
