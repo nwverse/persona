@@ -604,6 +604,11 @@ const (
 	TurnErrorMediaBudgetExceeded = "media_budget_exceeded"
 	// TurnErrorContextStalled marks repeated timeouts without a confirmed reply in this segment.
 	TurnErrorContextStalled = "context_stalled"
+	// TurnErrorForegroundUnconfirmed marks an Antigravity foreground released at its deadline with an
+	// unconfirmed outcome (TurnErrorKind user, no automatic retry): the result is unknown, not a model
+	// service failure. While background work is still live the session shows that background work instead
+	// of a model error (#39600).
+	TurnErrorForegroundUnconfirmed = "foreground_unconfirmed"
 	// TurnErrorContextTooLong: the conversation's input (prompt, messages or tool history) exceeds the model or
 	// gateway's context-length ceiling, including gateway forms such as "prompt length <N> exceeds max length <M>"
 	// (#24951). Compacting the conversation or starting a new one is the recovery; the node also heals a trailing
@@ -728,6 +733,10 @@ const (
 	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
+	// CodeAgyModelInTerminal: an Antigravity conversation open in a wrapped external-terminal agy. Persona reaches
+	// the running agy for messages, but agy has no remote switch for model, effort or permission mode: change it there
+	// with /model and /effort.
+	CodeAgyModelInTerminal = "agy_model_in_terminal"
 	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
 	// the session yet, so it could not tell when that process exits.
 	CodeModesProcessUnknown = "modes_process_unknown"

@@ -244,16 +244,7 @@ func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlie
 }
 
 func fetchLastTurns(ctx context.Context, s *Service, machine, sid string, turns int) ([]proto.Item, []proto.Item, error) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": turns}, &res); err != nil {
-		return nil, nil, err
-	}
-	earlier, last := splitLastTurn(res.Items)
-	return earlier, last, nil
+	return turnread.FetchLastTurns(ctx, s, machine, sid, turns)
 }
 
 var splitLastTurn = turnread.SplitLastTurn

@@ -129,7 +129,7 @@ export function keychainStamp({ program = "/usr/bin/security", timeoutMs = 5e3 }
 }
 
 // The item's identity, read only after its dates changed. null when it cannot be read.
-export function keychainIdentity({
+function keychainIdentity({
   program = "/usr/bin/security",
   timeoutMs = 5e3,
 }: KeychainCommandOptions = {}): Promise<string | null> {
