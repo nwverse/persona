@@ -421,10 +421,6 @@ func foldGuestPath(p string) string {
 	return assistant.FoldGuestPath(p)
 }
 
-func guestPathCandidates(p string) []string {
-	return guestPathCandidatesIn(p, nil)
-}
-
 func guestPathResolver(pass *codexListPass) assistant.PathResolver {
 	if pass == nil {
 		return assistant.DefaultPathResolver()
@@ -452,24 +448,8 @@ func (n *Node) isOwnerAssistantOrSpacePath(cwd string) bool {
 	}, realPath, guestPathResolver(nil))
 }
 
-// isInsideOwnerAssistantDir reports whether cwd is equal to or nested inside one of this node's owner assistant or
-// space directories (never matching guest or guest-meeting directories).
-func (n *Node) isInsideOwnerAssistantDir(cwd string) bool {
-	return assistant.IsInsideOwnerAssistantDir(cwd, n.ownPersonaOf().dirs, identity.SpaceHealth, guestPathResolver(nil))
-}
-
 func pathEqualOrUnder(candidate, target string) bool {
 	return assistant.PathEqualOrUnder(candidate, target)
-}
-
-// guestRootSpellings are the name directory of each state root in dirs, as given and with its links resolved.
-func guestRootSpellings(dirs []string, name string, pass *codexListPass) []string {
-	return assistant.GuestRootSpellings(dirs, name, guestPathResolver(pass))
-}
-
-// anyFoldPrefix: some path of cands is one of roots or under it, each component compared with strings.EqualFold.
-func anyFoldPrefix(cands, roots [][]string) bool {
-	return assistant.AnyFoldPrefix(cands, roots)
 }
 
 // guestExtensionCwd reports whether cwd is (or is nested inside) this node's extension guest directory (.persona/guest
@@ -770,7 +750,7 @@ func (n *Node) isVisitorSession(id string) bool {
 // unsure, those it may be of. from is where in line a session may run; self is a runtime's own process, whose requests are
 // not a command's (0 none).
 func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
-	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 && !n.runsOwners(nodekit.VisitorProgram(line)) {
+	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 && !nodekit.OwnersRun(n.runtimes.sessionsIn(nodekit.VisitorProgram(line)), n.isVisitorSession) {
 		return nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
 	}
 	return session, unsure
@@ -779,12 +759,6 @@ func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []s
 // visitorRun answers a runtime what goes in front of the program of a session's own process (nodekit.VisitorRun).
 func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
 	return nodekit.VisitorRun(params, n.bin, n.awaitStateLoaded(ctx), n.isVisitorSession)
-}
-
-// runsOwners says whether a runtime has told that sessions run in process pid, and none of them is a visitor's.
-func (n *Node) runsOwners(pid int) bool {
-	sessions := n.runtimes.sessionsIn(pid)
-	return len(sessions) > 0 && !slices.ContainsFunc(sessions, n.isVisitorSession)
 }
 
 // visitorAbove is visitorIn by the sessions known to run in line.

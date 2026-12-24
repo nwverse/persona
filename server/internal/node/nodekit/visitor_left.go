@@ -30,6 +30,11 @@ func VisitorProgram(line []int) int {
 	return program
 }
 
+// OwnersRun says whether sessions, all that a runtime tells to run in a process, are the owner's.
+func OwnersRun(sessions []string, visitor func(session string) bool) bool {
+	return len(sessions) > 0 && !slices.ContainsFunc(sessions, visitor)
+}
+
 // VisitorRunFeature is the node hello feature of a node that answers runtime.visitor_run.
 const VisitorRunFeature = "visitor_run"
 
