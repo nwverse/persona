@@ -667,9 +667,9 @@ func estimateDueKey(brief TaskBrief) string {
 // estimateDueCurrent says whether key still names an eligible, unanswered explicit checkpoint deadline on t.
 // Only explicit expect_minutes overrides (from task_plan or task_scope) wake supervisors on estimate_due; automatic
 // (system_default / learned) estimates stay passive metadata for calibration and the fallback overdue clock (#21126).
-func (s *Service) estimateDueCurrent(t Todo, brief TaskBrief, key string) bool {
+func (s *Service) estimateDueCurrent(t Todo, brief TaskBrief, key string, queuedCopy bool) bool {
 	if t.Supervision == nil || t.DoneAt != nil || brief.EstimateSourceNow != briefEstimateOverride || brief.EstimateDueAt.IsZero() ||
-		brief.EstimateDueToldAt != nil || key == "" || key != estimateDueKey(brief) {
+		brief.EstimateDueToldAt != nil && !queuedCopy || key == "" || key != estimateDueKey(brief) {
 		return false
 	}
 	if tip := s.briefTip(brief.ID); tip != "" && tip != t.ID {
@@ -700,12 +700,9 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 	if !ok || now.Before(brief.EstimateDueAt) {
 		return
 	}
-	key := estimateDueKey(brief)
-	if !s.estimateDueCurrent(t, brief, key) {
-		return
+	if key := estimateDueKey(brief); s.estimateDueCurrent(t, brief, key, false) {
+		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())}, now)
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now,
-		Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())})
 }
 
 // estimateDueTold persists accepted delivery for every supervisor route (conversation, direct leader, resumed leader).

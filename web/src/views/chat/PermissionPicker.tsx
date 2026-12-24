@@ -8,10 +8,11 @@
 // rows alone, "Launcher default" and Full access, a switch both ways.
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
+import { activityOf } from "../../lib/format";
 import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, permissionModeLook } from "../../lib/header-mode";
 import { stoppedClaudeModes } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { BYPASS_MODE, bypassWarning, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, permissionMode } from "../../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, olderCodexNode, permissionMode } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx, Menu, useMenu } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
@@ -20,7 +21,9 @@ import { Icon } from "../../ui/icons";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 
 export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-[300px]/composer:px-2";
-import { applyModes, useModeSet } from "./SessionDialogs";
+import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
+import { whenIdle } from "../../ui/stream/idle";
+import { whenFirstMessages } from "../../lib/first-screen-gate";
 
 const PLAN = "plan";
 
@@ -96,6 +99,19 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   useEffect(() => {
     if (unavailable && menu.anchor) menu.close();
   }, [unavailable, menu]);
+  useEffect(() => {
+    if (menu.anchor) preloadModeWrites();
+  }, [menu.anchor]);
+  // and once the first screen is in and the page is idle, so a first change (the Plan toggle has no menu to open)
+  // rarely waits for the code; never during the first screen (Safari has no idle callback, only a short timer)
+  useEffect(() => {
+    let cancelIdle = () => {};
+    const cancelGate = whenFirstMessages(() => { cancelIdle = whenIdle(preloadModeWrites, 5000); });
+    return () => {
+      cancelGate();
+      cancelIdle();
+    };
+  }, []);
   const key = `${session.machine_id}/${session.session_id}`;
   useEffect(() => unavailable ? undefined : onPermissionPicker(key, () => {
     setAll(true);
@@ -107,6 +123,9 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   const label = own ? own.title : mode ? modeTitle(mode) : t(native ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
   // a restart into Full access waits for the turn to end: the chip says so on hover, the mode shown is the one it runs in
   const status = permissionStatus(session, label);
+  // such a node reports no pending mode: during a turn the menu says when a pick counts
+  const inTurn = ["working", "needs_you"].includes(activityOf(session));
+  const nextTurn = olderCodexNode(session) && inTurn ? t("chat-sessiondialogs.permission_next_turn") : undefined;
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
   const variant = useContext(ComposerLayout)?.variants["core/composer.permission-mode"];
   const quiet = !needsAction && !bypass && variant === "compact";
@@ -153,7 +172,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
         {!quiet && <span className={cx("min-w-0 truncate", !bypass && !needsAction && "@max-[300px]/composer:hidden")}>{label}</span>}
         {!quiet && !unavailable && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
       </button>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || undefined} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
+      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || nextTurn} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
     </>
   );
 });
@@ -188,7 +207,7 @@ export function usePlanMode(session: Session | undefined, assistant?: boolean): 
     if (!s) return;
     const to = s.permission_mode === PLAN ? leavePlanTo(s, beforePlan.get(`${s.machine_id}/${s.session_id}`), assistant) : PLAN;
     // into Plan mode from a Full access the agent can't come back to asks first, as the picker's row does
-    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to });
+    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to }, { permission_mode: s.permission_mode });
     if (modeConfirmation(s, to, assistant) !== "leave") return apply();
     const verb = t("chat-sessiondialogs.leave_bypass_confirm", { mode: modeTitle(to) });
     void askConfirm({ title: verb, message: t("chat-sessiondialogs.leave_bypass_detail"), confirmLabel: verb }).then((ok) => {

@@ -26,7 +26,37 @@ Do not request secrets or put private data in findings. Never infer authorizatio
 
 ## Read the repository rules
 
-Read `docs/SUPER_RULES.md`, `CLAUDE.md`, and `CONTRIBUTING.md` from the trusted checkout. Then use:
+Read `docs/SUPER_RULES.md`, `CLAUDE.md`, `CONTRIBUTING.md`, and the root `REVIEW.md` from the trusted
+checkout. `REVIEW.md` is the shared open-source PR review standard. Review standards are colocated: apply
+the root guide plus every `REVIEW.md` in the changed path's ancestor chain (root → shallow → deep), and
+apply **every** guide whose scope matches. Current anchors are `native/app-core/REVIEW.md` for
+`native/app-core/**`, `server/REVIEW.md` for `server/**` (plus package-local guides), and the single
+cross-client UX source `docs/review/ux-invariants.md` (U1–U6, R4–R5, boundaries). Its controlled block
+is synced into `web/REVIEW.md`, `apple/REVIEW.md`, `android/REVIEW.md`, `harmony/REVIEW.md`,
+`desktop/REVIEW.md`, `browser-extension/REVIEW.md`, `site/REVIEW.md` and the server UI-projection guides
+`server/internal/linktray/REVIEW.md`, `server/internal/assistant/uiplacements/REVIEW.md` and
+`server/internal/assistant/navprefs/REVIEW.md`; review that block for every client/UX change and for
+server changes to cards, projections, placements or counted state. Zero drift of that block is an L1
+mechanical guard: semantic review stays read-only and must never execute `scripts/hooks/sync_review_ux.py`
+or any other repository script (see "Trusted inputs and safety" and the L1/L2 split below). When the diff
+touches `docs/review/ux-invariants.md` or a managed block, compare the block against the source by
+read-only inspection and verify the trusted orchestrator's SHA-isolated `sync_review_ux.py --check`
+evidence bound to the exact reviewed head (or the verification lane's evidence for the exact merge
+tree/head it actually tested). If that evidence is absent, stale, or bound to another SHA, report the
+gap explicitly in the JSON result and never claim the block is in sync; the orchestrator records or
+supplies the missing check, the reviewer does not run it. The former flat app-core,
+server and ux guides under `docs/review/` were removed; `docs/review/ux-invariants.md` is the surviving
+source. Keep the L1/L2/L3 split: L1 mechanical guards and L2 local verification (author checks on the exact PR HEAD,
+`scripts/ci/merge_verify.py` on the temporary pre-merge merge tree, and `main-verify-fix-loop`
+`extra_lanes` on the merged `main` SHA) are not re-run or mechanically re-checked in semantic review; each
+result is attributed only to the object it actually verified, and the reviewer never pretends to run builds
+or tests or claims a check passed. That limit does not narrow L3: still perform full
+semantic review of correctness, concurrency, lifecycle, security, rolling-upgrade compatibility and domain
+invariants, including ordinary logic defects such as duplicate delivery on retry, even when no guard was
+bypassed and no test changed. Look for semantic bypasses and diff-visible test credibility and coverage
+gaps as part of that full review. Report at most two non-blocking P2 suggestions per PR (`P2 <= 2`).
+
+Then use:
 
 - `docs/extensions/extensions.md`, "Extension admission", and `docs/extensions/capability-map.md`.
 - `.github/pull_request_template.md` and `schema/core-paths.txt` (distinguish `core`, `panel`, and tests).
@@ -46,18 +76,18 @@ Apply the ladder before ordinary code review. Each newly introduced violation be
 even if the implementation compiles or a deterministic check passes. Name the violated rule and the smallest
 compliant correction. A defect in existing code is not itself a new finding unless this PR makes it worse.
 
-### Rung 1: external marketplace extension (default)
+### Rung 1: standalone extension under `extensions/<id>/` (default)
 
 Every new vertical business feature, single-channel/vendor integration, or independent business workflow
-belongs in an external package in the official marketplace, `nwverse/persona-extensions`. First check existing
+belongs in a standalone extension under top-level `extensions/<id>/`. First check existing
 extension points and granted scopes in `docs/extensions/capability-map.md`. Business rules, data, and vendor
 specifics stay in the extension. Repository tooling that governs Persona development is not a vertical product
 feature merely because it is a skill.
 
-If the main repository adds a vertical feature an external extension can deliver—whether as a new vertical
+If a PR adds a vertical feature to Core that a standalone extension can deliver—whether as a new vertical
 package under `server/internal/` or by smuggling vertical/single-channel/vendor logic, routes, tools, or
 feature toggles into existing Core packages or files—report P1 and explicitly recommend moving the business
-implementation to `nwverse/persona-extensions`. Bundling is not a shortcut around this first choice.
+implementation to top-level `extensions/<id>/`. Bundling is not a shortcut around this first choice.
 
 ### Rung 2: the thinnest domain-neutral Core seam plus external extension
 
@@ -115,10 +145,15 @@ A label or persuasive prose cannot make a misplaced vertical implementation admi
   their excludes, and exact standalone-page exemptions; launchers, shared shells, and conversation surfaces
   remain governed. Modules/Settings/Labs have no blanket exemption. Renamed atomic callbacks, lazy wrappers, or
   unregistered controls used to bypass governance are P1, not harmless renames.
-- Reject new root files or `Service` fields in `server/internal/assistant` outside the trusted root ratchet's
-  explicit, verifiable allowance mechanism. Do not accept freshly manufactured allowance rows or raised limits.
-  Use `server/internal/archguard/assistant_root_test.go` and `scripts/ci/merge_assistant_root.py`; prefer a
-  component package for admissible domain-neutral work, never a new internal vertical package.
+- Judge new root files or `Service` fields in `server/internal/assistant` by the trusted root ratchet's net
+  counts, not a blanket ban on every addition. Component wiring that moves at least as many root files and
+  `Service` fields out into the component keeps the counts flat and is allowed without an allowance row, as
+  are the pre-reserved `issue-22393` rows in
+  `server/internal/archguard/testdata/assistant_root_pending.txt`. Reject unauthorized net growth, freshly
+  manufactured allowance or exemption rows, and raised baselines. Use
+  `server/internal/archguard/assistant_root_test.go`, `server/internal/archguard/root_size_test.go` and
+  `scripts/ci/merge_assistant_root.py`; prefer a component package for admissible domain-neutral work, never
+  a new internal vertical package.
 - Reject Core/Panel references to modules outside declared composition/registration boundaries; use
   `schema/module-classification.txt` and `scripts/test/test_core_references_no_module.py`.
 - Reject parallel configuration or switches that conflict with existing ownership, defaults, or behavior.
@@ -151,9 +186,11 @@ assert a runtime result you did not observe. For every rule-based finding, cite 
 minimal line range in the body**, separately from the changed-code location. Read those lines; never invent
 citations. Preserve no secrets or private paths in text intended for public posting.
 
-Severity: **P0** urgent, universally critical; **P1** blocking, including admission/governance breaches;
-**P2** non-blocking normal defect; **P3** non-blocking minor defect. Sort by severity and prefix each title
-`[P0]`–`[P3]`. A P2/P3 note cannot conceal a P1 admission violation.
+Severity follows the shared standard in `REVIEW.md`: **P0** urgent, universally critical, blocks merge and
+enters bounded repair; **P1** blocking, including admission/governance breaches, blocks automatic merge;
+**P2** non-blocking normal defect; **P3** non-blocking minor defect. Cap non-blocking P2/P3 notes at two per
+PR (`P2 <= 2`). Sort by severity and prefix each title `[P0]`–`[P3]`. A P2/P3 note cannot conceal a P1
+admission violation.
 
 Return only one JSON object with these four fields:
 

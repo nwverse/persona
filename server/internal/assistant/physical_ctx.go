@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -57,6 +58,22 @@ func leasedPhysical(lease *logicalhistory.HeldLease) PhysicalCtx {
 	return PhysicalCtx{ctx: lease.LeaseCtx(), basis: physicalLeased, epoch: lease.LeaseEpoch(), lease: lease}
 }
 
+// logicalHistoryPhysicalCall is the single raw boundary from logical history's write port to a physical segment. It
+// rebuilds the root's PhysicalCtx basis from the port descriptor and the lease the component holds (any other
+// descriptor leaves it zero, which admit refuses).
+func (s *Service) logicalHistoryPhysicalCall(ctx context.Context, basis logicalhistory.PhysicalBasis, epoch int64, lease *logicalhistory.HeldLease, machine, method string, params any) (json.RawMessage, error) {
+	var pc PhysicalCtx
+	switch basis {
+	case logicalhistory.PhysicalSwitch:
+		pc = switchProtocolPhysical(ctx, epoch)
+	case logicalhistory.PhysicalLeased:
+		pc = leasedPhysical(lease)
+	case logicalhistory.PhysicalReadOnly:
+		pc = readOnlyPhysical(ctx)
+	}
+	return s.logicalPhysical(pc, machine, method, params)
+}
+
 // physicalMethods is what each basis may call besides a leased call, which may call anything.
 var physicalMethods = map[physicalBasis]map[string]bool{
 	physicalSwitchProtocol: {
@@ -65,7 +82,7 @@ var physicalMethods = map[physicalBasis]map[string]bool{
 		"session.watch": true, "session.unwatch": true,
 	},
 	physicalReadOnly: {
-		DeviceSessionItems: true, "session.item": true, "session.image": true, DeviceAssistantHandoff: true,
+		DeviceSessionItems: true, "session.item": true, "session.image": true, "session.visualization": true, DeviceAssistantHandoff: true,
 		"assistant.execution":            true,
 		"assistant.segment.turn":         true,
 		proto.MethodSessionInputPreviews: true, proto.MethodSessionItemsWindow: true, "assistant.segment.input": true,

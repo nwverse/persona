@@ -1325,6 +1325,7 @@ func (s *Service) handlePlanStart(w http.ResponseWriter, r *http.Request, review
 	}, s.writePlanStartErr)
 }
 func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) (permconfirm.PlanReview, error) {
+	ctx = s.withVisitorOrigin(ctx, p.Conversation)
 	if len(edits) > len(p.Tasks) {
 		return permconfirm.PlanReview{}, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
 	}
@@ -1361,7 +1362,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				}
 				starts.startable = func(id string) bool { return reason(id) != "unsupported" }
 				for _, pl := range []*placement{starts, plain} {
-					if m, ok, _ := s.recommendPlanMachine(ctx, cand, pl); ok {
+					if m, ok := s.recommendPlanMachine(ctx, cand, pl); ok {
 						cand.Machine = m.ID
 						break
 					}

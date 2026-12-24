@@ -15,6 +15,7 @@ import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { reportText } from "../../lib/supervision-more";
+import { taskInConversation } from "../../lib/task-cards";
 import type { TaskSummary } from "../../lib/task-core-wire";
 import { isClosedForHistory, mostUrgentAgent, todoRank, type Todo, type TodoStatus } from "../../lib/todos";
 import { TODO_LIST_SECTIONS } from "../../lib/todo-view-wire";
@@ -216,7 +217,7 @@ function useLiveRows(read: readonly Todo[], conversation: string, direction: str
       if (corePhase(todo) !== undefined) continue;
       if (direction && (todo.effective_direction_id || todo.direction_id) !== direction) continue;
       // the same ties TodoLinkList keeps for a hub without the related read
-      if (todo.origin === conversation || todo.conversation_id === conversation || todo.supervision?.supervisor === conversation) rows.push(todo);
+      if (taskInConversation(todo, conversation) || todo.conversation_id === conversation) rows.push(todo);
     }
     return rows;
   }, [read, todos, gone, conversation, direction, manager]);
@@ -350,7 +351,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
                 const session = mostUrgentAgent(todo, lookup)?.session;
                 const doing = todo.wait != null ? todo.wait.reason : reportText(todo.supervision, false) || progressOf(session)?.text || todo.start_error;
                 const summary = kind === "done" ? ago(todo.done_at ?? todo.updated_at) : doing;
-                const look = taskStateLook(todo, status, lookup);
+                const look = taskStateLook(todo, status, lookup, plans);
                 const link: Route = { ...route, id: todo.id, manager };
                 return (
                   <li key={todo.id}>
@@ -360,7 +361,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
                       markAttrs={{ "data-task-mark": status }}
                       mark={rpgIcons && (session || todo.agents?.length)
                         ? <rpgIcons.RpgRoleIcon role={rpgIcons.taskRpgRole(session, todo.agents, todos.some((child) => child.part_of === todo.id))} size={20} />
-                        : <TaskMark status={status} />}
+                        : <TaskMark status={status} starting={look.starting} />}
                       title={todo.title}
                       titleTooltip={todo.title}
                       line={summary ? <TaskRowLine title={summary}>{summary}</TaskRowLine> : undefined}

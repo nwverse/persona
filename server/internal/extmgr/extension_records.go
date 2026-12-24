@@ -16,9 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 )
 
-// recordInitializationRefs returns manager-generated pseudonyms. The storage
-// key is deliberately not an installation timestamp: explicit restore rebinds
-// the same stable space, so plugin business keys must remain readable.
+// recordInitializationRefs returns manager-generated stable data pseudonyms. The storage key is deliberately not an
+// installation timestamp: explicit restore rebinds the same stable space, so plugin business keys remain readable.
+// These values are not the current installation generation (db.ExtensionInstallationScope / quickInstallation), the
+// phone-visible deviceRelayInstallationID, or the process run checked by the RecordStore; each has its own lifetime.
 func recordInitializationRefs(managerID, storageKey string) (ownerRef, installationRef string) {
 	if managerID == "" {
 		managerID = "local"
@@ -56,6 +57,9 @@ func (ps *extensions) recordsCall(ctx context.Context, p *extension.Extension, m
 	}
 
 	write := method == "storage.records.commit"
+	if write && !ps.h.moduleCallAllowed(ctx, p, true) {
+		return nil, storeError(ctx, storage.ErrDenied)
+	}
 	release, err := ps.storageGate.Acquire(ctx, scope.Plugin, write)
 	if err != nil {
 		return nil, storeError(ctx, storage.MapRecordError(err))
@@ -268,8 +272,8 @@ func decodeRecordWireBytes(text string, limit int) ([]byte, error) {
 	return data, nil
 }
 
-func recordWire(item extension.StorageRecord) wire.Record {
-	return wire.Record{
+func recordWire(item extension.StorageRecord) wire.StorageRecord {
+	return wire.StorageRecord{
 		Key: string(item.Key), Revision: strconv.FormatInt(int64(item.Revision), 10),
 		Seq:        strconv.FormatInt(int64(item.Seq), 10),
 		SortKeyB64: base64.StdEncoding.EncodeToString(item.SortKey),
@@ -294,7 +298,7 @@ func recordGetWire(value extension.RecordGetResult) wire.RecordsGetResult {
 func recordScanWire(value extension.RecordScanResult) wire.RecordsScanResult {
 	out := wire.RecordsScanResult{
 		HighSeq: strconv.FormatInt(int64(value.HighSeq), 10), NextCursor: value.NextCursor, HasMore: value.HasMore,
-		Records: make([]wire.Record, 0, len(value.Records)),
+		Records: make([]wire.StorageRecord, 0, len(value.Records)),
 	}
 	for _, item := range value.Records {
 		out.Records = append(out.Records, recordWire(item))

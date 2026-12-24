@@ -1,5 +1,26 @@
 # Lessons: web UI and interactions
 
+## A task's plan says how it started, not what it does now (#40216)
+
+- A row from `GET /tasks` has no `view` and no Agents, but its `phase` says what the task is doing. A task keeps the
+  plan that started it, so a reader that finds the plan and no Agent calls finished work "Starting". `startInFlight`
+  asks the phase first; use it, and do not test `plan_id` or the plans on their own.
+- Test a list against the same tasks written both ways, with their old plans still on the page
+  (`narrow-task-rows.test.ts`). Without the plans the wrong rows look right.
+- The manager counts In progress and the web draws the rows it does not list at the foot. When the two file a task
+  differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
+  sides replay.
+
+## Saving a chat copies what is new (#39469)
+
+- A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
+  JSON and walked the result to measure it, in the page's main thread, and over 4 MiB it did so for about eleven tails to
+  find one that fits. In three chats side by side it became the most expensive thing the page did.
+- `cleanCacheItems` and the size counts now keep an item's copy and its size with the item (`WeakMap`), in memory and for
+  IndexedDB. That is safe because items and their copies are never written to: whoever changes one makes a new object.
+- An idle callback is no excuse for work that grows with the page: with a timeout it runs in the middle of typing, and
+  once it has begun nothing can interrupt it.
+
 ## An overlay over the macOS titlebar drags the window, whatever its z-index (#32694)
 
 Under the unified titlebar the window's top 44 px is a drag region (`-webkit-app-region: drag` on the sidebar's
@@ -292,6 +313,18 @@ Writing SVG path numbers as short as they go drops the separator before a number
 commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
 of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
 that happens to spell an address.
+
+## A module that arrives between a drawing and its effect is missed for good (#39882)
+
+`LaterNodes` drew an empty frame while the later icons loaded, and subscribed in an effect that began with
+`if (later) return`. When the icons came after the drawing and before the effect, nothing drew them again and the
+frame stayed empty. It was rare while only one module loaded late; once the table of file icons loaded on demand too,
+both modules landed together and most file links in a reply kept an empty icon in four runs of six.
+
+Use `onDemand(...).useModule()` (`web/src/lib/on-demand.ts`): `useSyncExternalStore` reads the value again when it
+subscribes, and a failed load is asked for again. A hand-written effect has to draw again when the value is already
+there. `Icon.later.test.tsx` holds React's scheduler tasks back (`setImmediate`, stubbed before `react-dom` loads) to
+put the arrival between the two every time.
 
 ## The first screen's icon list comes from what it draws, not from what its code names (#31830)
 
@@ -797,8 +830,10 @@ changes: merge it, keep its note, and append yours with a new pair.
 - It runs in a state updater, so React does it while it draws, and again for each waiting update when a draw is
   interrupted. With three such chats in the split stage the merges took longer than the items took to come. The waiting
   ones piled up, each draw had more to do than the last, and one frame reached 26 s.
-- A chat the page follows is cut to about its newest 128 items, but kept whole once an older item started a subagent or
-  is queued. The chats that do the most are the ones that only grow.
+- A chat the page follows is cut to about its newest 128 items, but was kept whole once an older item had started a
+  subagent or was queued. The chats that do the most were the ones that only grew. `followingWindowStart` now lets a
+  finished subagent go (#39468): what still needs its place keeps its own turn and all after it, never a hole, because
+  an older page is read from the window's first item.
 - `appendLive` (`web/src/lib/turns.ts`) now puts a batch at the end, or renews its items in place, and gives up for the
   whole merge when the batch may do anything else. `turns.live-merge.test.ts` holds both to the same result over
   thousands of made-up conversations, has one case for each condition, and counts how much of the chat is read.
@@ -2276,6 +2311,10 @@ with the all-account Refresh action: another provider's collector can time out a
 waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
 shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
 both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
+A browser's `no-store` does not invalidate the manager's merged usage cache (#33701). When an explicit check
+publishes a new snapshot, invalidate the merge even if another machine is still answering the collector round.
+Test both completion orders and distinguish a successful request from a current reading for each sign-in.
 
 ## New Agent directory labels are not launch paths (#21085)
 

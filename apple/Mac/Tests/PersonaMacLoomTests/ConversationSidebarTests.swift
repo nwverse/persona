@@ -582,6 +582,15 @@ final class ConversationSidebarTests: XCTestCase {
                        ["arrow.triangle.turn.up.right.diamond", "arrow.triangle.turn.up.right.diamond"])
     }
 
+    @MainActor
+    func testSettingsScreenDefaultsConversationTreeOn() throws {
+        let profile = try loadBundledProfile()
+        let libraries = profile.libraries()
+        let document = try Document(data: profile.compile("settings", libraries: libraries).encoded())
+        let runtime = LoomRuntime(document: document, libraries: libraries, trust: .app)
+        XCTAssertEqual(fields(runtime.value(of: "settings"))["conversationTree"], .bool(true))
+    }
+
     func testFoldedSessionsAreTheirParentsRowWhileItIsListedHere() throws {
         let rowsSent = try value(#"""
         [{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":2,"working":1,"needs_you":0}},

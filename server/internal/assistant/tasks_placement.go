@@ -68,7 +68,7 @@ func (t *PlanTask) canReroute() bool {
 
 func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from, alt Device) bool {
 	p := placementOf(ctx)
-	if key, args, err := s.machineMatchesPlacementConstraintsWith(ctx, task, alt, true); err != nil {
+	if key, args, err := s.machineMatchesPlacementConstraints(ctx, task, alt); err != nil {
 		p.hit(alt.ID, key, args)
 		return false
 	}
@@ -1173,6 +1173,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) || errors.As(err, &holdErr) || errors.Is(err, errLaunchClaimMismatch) {
 			return "", "", err
+		}
+		if params["visitor_bind"] != nil {
+			knownIDs = nil
 		}
 		attrLauncher := startLauncher
 		if t.startAttempt != nil && t.startAttempt.Launcher != "" {

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/updatelayers"
@@ -31,7 +32,7 @@ import (
 // back is not tried again automatically. Then the nodes follow, through deploy.go.
 
 const (
-	updateCheckEvery    = time.Hour // docs/operations/hub-update.md "Checking for updates" (hourly since 2026-11-07)
+	updateCheckEvery    = time.Duration(updateprogram.DefaultCheckIntervalMinutes) * time.Minute // docs/operations/hub-update.md "Checking for updates"
 	updateFirstCheck    = time.Minute
 	updateConfirmIn     = 2 * time.Minute
 	updateWatchFor      = 3 * time.Minute
@@ -56,15 +57,36 @@ const (
 
 var (
 	errNoUpdate    = i18n.Err("hub-selfupdate.err_no_update")
-	errNotRelease  = i18n.Err("hub-selfupdate.err_not_release")
+	errNotRelease  = updateprogram.ErrNotRelease
 	errUpdateBusy  = i18n.Err("hub-selfupdate.err_busy")
 	errUpdateAgain = i18n.Err("hub-selfupdate.err_auto_off")
 )
 
 type updateRecord = updateprogram.HistoryRecord
-type updateSettings updateprogram.Settings
+type updateSettings = updateprogram.Settings
 
-func (s updateSettings) auto() bool { return s.Auto == nil || *s.Auto }
+func (u *updater) checkIntervalLocked() time.Duration {
+	return updateprogram.CheckInterval(u.settings.CheckIntervalMinutes)
+}
+
+func (u *updater) checkInterval() time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.checkIntervalLocked()
+}
+
+func (u *updater) checkScheduleState() (time.Duration, time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.checkIntervalLocked(), u.lastCheck
+}
+
+func (u *updater) signalCheckSchedule() {
+	select {
+	case u.checkScheduleCh <- struct{}{}:
+	default:
+	}
+}
 
 // The busy codes say why a busy[] item blocks the restart. The set is closed (docs/assistant/manager-handover.md §11, the
 // hub layer's rows of the blocker codes); a client shows an unknown code as "other".
@@ -108,10 +130,12 @@ type updater struct {
 	mu       sync.Mutex
 	settings updateSettings
 	loaded   bool
-	state    string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
-	progress string
-	errText  string
-	release  *update.Published
+	// checkScheduleCh nudges the loop after an interval change; buffered and nil-safe for bare test updaters.
+	checkScheduleCh chan struct{}
+	state           string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
+	progress        string
+	errText         string
+	release         *update.Published
 	// layerSince, layerEpoch, layerRev and lastLayers: the status layers (manager-handover.md §11), when each item took
 	// its state, the epoch and revision they are reported at, and the last snapshot (selfupdate_layers.go).
 	layerSince  updatelayers.Since
@@ -167,13 +191,14 @@ func newUpdater(h *Hub) *updater {
 	// A file source uses the same manifest, checksum and ancestry checks as HTTPS.
 	transport.RegisterProtocol("file", http.NewFileTransport(http.Dir("/")))
 	u := &updater{h: h, dir: update.Dir(), client: &http.Client{Timeout: updateDownloadLimit, Transport: transport},
-		devRun: update.DevelopmentRequest,
+		checkScheduleCh: make(chan struct{}, 1),
+		devRun:          update.DevelopmentRequest,
 		exec: func(path string) error {
 			// The sockets systemd passed go on to the new binary (listen.go): it could not listen otherwise.
 			// The hub's arguments; `hub …` when it runs as persona-hub and path is personad (update.TargetArgs).
 			return execKeepingListeners(path, append([]string{path}, update.TargetArgs(os.Args, path)...), os.Environ())
 		},
-		startWatch: updateprogram.StartWatchdog, target: ServerBinary, self: runningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
+		startWatch: updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
 		manualIdle: updateManualIdle, state: "idle", confirmed: true,
 		notify: func(title, body string) {
 			h.push.send(map[string]any{"aps": map[string]any{
@@ -238,22 +263,12 @@ func (u *updater) slotExec(path string) error {
 	return u.h.slot.Switch(context.Background(), path, "", hubedge.KindRollback, 0)
 }
 
-func runningBinary() (string, error) { return updateprogram.RunningBinary() }
-
 // ServerBinary is the program that is the whole server: this one, unless it is persona-hub, which runs the hub
 // alone: then the personad beside it (docs/server/server.md "Programs"). The update's target goes by it (personad is
 // the release's main download; persona-hub is swapped as a program and the hub goes on as it: runAs), and so does
 // setup's service binary. What the hub runs goes by the program it runs as: the built-in manager it starts is
 // persona-manager beside persona-hub (managerBinary).
 func ServerBinary() (string, error) { return updateprogram.ResolveServerBinary() }
-
-// serverBinaryOf is ServerBinary for the running binary p. The personad beside persona-hub is resolved through
-// symlinks, as the running binary is: an update replaces the file, never a link to it (an install under the former
-// name keeps personad as a link to that file).
-func serverBinaryOf(p string) (string, error) { return updateprogram.ServerBinaryOf(p) }
-
-// isProgram says whether the binary at p is the program name (on Windows name.exe).
-func isProgram(p, name string) bool { return updateprogram.IsProgram(p, name) }
 
 // runAs is Pending.Run for an update that swapped programs beside personad: the persona-hub among them when the hub
 // runs as that persona-hub, so it goes on as the hub's own program; "" otherwise (it goes on as personad, the target).
@@ -372,6 +387,201 @@ func (u *updater) saveLocked(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// applyUpdateSettings runs PUT /api/v1/hub/update/settings's transaction. The HTTP layer in updateprogram decodes
+// the body and writes the returned refusal; status 0 means the settings were saved and the caller answers the view.
+func (u *updater) applyUpdateSettings(ctx context.Context, body updateprogram.SettingsBody) (int, error) {
+	if body.Source != nil && *body.Source != "release" && *body.Source != "web-dev" && *body.Source != update.ChannelBeta {
+		return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+	}
+	if body.CheckIntervalMinutes != nil && !updateprogram.ValidCheckInterval(*body.CheckIntervalMinutes) {
+		return http.StatusConflict, i18n.Err("hub-selfupdate.err_check_interval", i18n.Args{
+			"min": updateprogram.MinCheckIntervalMinutes, "max": updateprogram.MaxCheckIntervalMinutes,
+		})
+	}
+	if body.DevelopmentBackupDirectory != nil || body.DevelopmentBackupRetain != nil {
+		u.mu.Lock()
+		busy := u.updateActiveLocked() || u.checking
+		u.mu.Unlock()
+		if busy {
+			return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+		}
+	}
+	// The folder is checked with the backup command's own rules before any
+	// setting changes (IO, so outside the lock). An explicitly empty folder
+	// is the Web choice of the recommended one: it is stored as that path so
+	// it wins over hub.json's directory, while an omitted field keeps it.
+	var backupDir *string
+	if body.DevelopmentBackupDirectory != nil {
+		dir := *body.DevelopmentBackupDirectory
+		if dir == "" {
+			dir = backup.RecommendedDevelopmentBackupDir(u.h.cfg.dir)
+		}
+		validated, err := backup.ValidateOutputDirectory(u.h.cfg.dir, dir)
+		if err != nil {
+			return http.StatusConflict, i18n.Err("hub-selfupdate.err_development_backup_path", i18n.Args{"error": err.Error()})
+		}
+		backupDir = &validated
+	}
+	if body.DevelopmentBackupRetain != nil && (*body.DevelopmentBackupRetain < 1 || *body.DevelopmentBackupRetain > updateprogram.MaxDevelopmentBackupRetain) {
+		return http.StatusConflict, i18n.Err("hub-selfupdate.err_development_backup_retain", i18n.Args{"max": updateprogram.MaxDevelopmentBackupRetain})
+	}
+	var checkedCurrent string
+	var checkedOpGen uint64
+	var checkedRecovery bool
+	if backupDir != nil {
+		// Snapshots in the folder being left must not be stranded: the
+		// helper's coordination marker and its incomplete snapshots both
+		// stop any retry until someone looked at them.
+		u.mu.Lock()
+		if u.updateActiveLocked() || u.checking {
+			u.mu.Unlock()
+			return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+		}
+		checkedCurrent = u.developmentBackupConfigLocked().Directory
+		checkedOpGen = u.opGen
+		u.mu.Unlock()
+		if !backup.SamePath(*backupDir, checkedCurrent) {
+			if err := backup.UnrecoveredSnapshot(checkedCurrent); err != nil {
+				return http.StatusConflict, i18n.Err("hub-selfupdate.err_development_backup_recovery", i18n.Args{"error": err.Error()})
+			}
+			checkedRecovery = true
+		}
+		if hook := u.testAfterBackupRecoveryCheck; hook != nil {
+			hook()
+		}
+	}
+	u.mu.Lock()
+	if err := u.loadLocked(ctx); err != nil {
+		u.mu.Unlock()
+		return http.StatusServiceUnavailable, i18n.Err("http-status.unavailable")
+	}
+	prev := u.settings
+	if body.Source != nil && u.adoptionUnresolved() {
+		u.mu.Unlock()
+		return http.StatusConflict, i18n.Err("hub-selfupdate.err_development_recovery")
+	}
+	if body.Auto != nil && *body.Auto && (u.developmentLocked() || (body.Source != nil && *body.Source == "web-dev")) && !u.developmentAvailable() {
+		u.mu.Unlock()
+		return http.StatusConflict, u.developmentUnavailableErr()
+	}
+	if body.Source != nil && *body.Source != u.settings.Source {
+		if u.updateActiveLocked() || u.checking {
+			u.mu.Unlock()
+			return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+		}
+		if *body.Source == "web-dev" && !u.developmentAvailable() {
+			u.mu.Unlock()
+			return http.StatusConflict, u.developmentUnavailableErr()
+		}
+		if *body.Source == update.ChannelBeta {
+			if _, err := update.BetaFeed(u.h.updateURL()); err != nil {
+				u.mu.Unlock()
+				return http.StatusConflict, errInvalidBetaVersion
+			}
+		}
+	}
+	if backupDir != nil || body.DevelopmentBackupRetain != nil {
+		if u.updateActiveLocked() || u.checking {
+			u.mu.Unlock()
+			return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+		}
+		if backupDir != nil {
+			current := u.developmentBackupConfigLocked().Directory
+			sameAsChecked := current == checkedCurrent || backup.SamePath(current, checkedCurrent)
+			if !sameAsChecked || (!backup.SamePath(*backupDir, current) && !checkedRecovery) {
+				u.mu.Unlock()
+				return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+			}
+			if !backup.SamePath(*backupDir, current) {
+				// Re-check under u.mu so a failed update or helper marker
+				// created after the unlocked check cannot be stranded.
+				if err := backup.UnrecoveredSnapshot(current); err != nil {
+					u.mu.Unlock()
+					return http.StatusConflict, i18n.Err("hub-selfupdate.err_development_backup_recovery", i18n.Args{"error": err.Error()})
+				}
+			}
+			if u.opGen != checkedOpGen {
+				u.mu.Unlock()
+				return http.StatusConflict, i18n.Err("hub-selfupdate.err_busy")
+			}
+		}
+	}
+	if body.Source != nil && *body.Source != u.settings.Source {
+		u.settings.Source = *body.Source
+		u.settings.DevelopmentAuto = false // entering a channel never opts into automatic adoption
+		u.settings.DevelopmentBackup = nil
+	}
+	if body.AutoUpdateNodes != nil {
+		enabled := *body.AutoUpdateNodes
+		u.settings.AutoUpdateNodes = &enabled
+	}
+	if backupDir != nil {
+		u.settings.DevelopmentBackupDirectory = backupDir
+	}
+	if body.DevelopmentBackupRetain != nil {
+		u.settings.DevelopmentBackupRetain = *body.DevelopmentBackupRetain
+	}
+	if body.CheckIntervalMinutes != nil {
+		u.settings.CheckIntervalMinutes = *body.CheckIntervalMinutes
+	}
+	if body.Auto != nil {
+		a := *body.Auto
+		if u.developmentLocked() {
+			u.settings.DevelopmentAuto = a
+		} else {
+			u.settings.Auto = &a
+		}
+		u.settings.AutoNoticeSeen = true // they chose: no need to tell them again
+	}
+	if body.AutoNoticeSeen != nil {
+		u.settings.AutoNoticeSeen = *body.AutoNoticeSeen
+	}
+	if body.HideUpdateNotice != nil {
+		u.settings.HideUpdateNotice = *body.HideUpdateNotice
+	}
+	checkIntervalChanged := body.CheckIntervalMinutes != nil && u.settings.CheckIntervalMinutes != prev.CheckIntervalMinutes
+	err := u.saveLocked(ctx)
+	publishStatusChange := false
+	if err != nil {
+		// Not saved: an update waiting for idle and the view sent to the apps keep acting on the stored choice.
+		u.settings = prev
+	} else {
+		if checkIntervalChanged {
+			publishStatusChange = true
+		}
+		if u.settings.HideUpdateNotice != prev.HideUpdateNotice {
+			publishStatusChange = true
+		}
+		if u.settings.Source != prev.Source {
+			u.opGen++
+			u.discardDevelopmentStageLocked(nil)
+			u.release, u.blocked, u.lastCheck = nil, nil, time.Time{}
+			u.upgradeFor, u.upgradeProblem = nil, ""
+			u.releaseRead, u.refreshTried = time.Time{}, time.Time{}
+			u.setLocked("idle", "", "")
+			u.androidNote, u.behindNote = "", ""
+			if u.upgradeStatus != nil {
+				publishStatusChange = true
+				u.setUpgradeStatusLocked("", nil, u.upgradeStatus.Attempt)
+			}
+		}
+	}
+	u.mu.Unlock()
+	if err != nil {
+		return http.StatusServiceUnavailable, i18n.Err("http-status.unavailable")
+	}
+	if checkIntervalChanged {
+		u.signalCheckSchedule()
+	}
+	if body.AutoUpdateNodes != nil {
+		u.h.queueDevicesConfig(*body.AutoUpdateNodes)
+	}
+	if publishStatusChange {
+		u.broadcastStatus()
+	}
+	return 0, nil
 }
 
 func (u *updater) record(ctx context.Context, r updateRecord) error {
@@ -725,7 +935,7 @@ func (u *updater) whyNotReason(l i18n.Lang) string {
 
 func (u *updater) whyNotKey() (string, i18n.Args) {
 	privateOnly := u.h.cfg != nil && u.h.cfg.Security.PrivateNetworkOnly
-	return updateprogram.WhyNotKey(u.h.build, u.h.version, func() error { return u.h.updateSource().urlErr }, privateOnly)
+	return updateprogram.WhyNotKey(u.h.build, u.h.version, func() error { return u.h.updateSource().URLErr }, privateOnly)
 }
 
 // su is a hub-selfupdate text in l.
@@ -778,10 +988,11 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 }
 
 func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, nodes []updatelayers.NodeInput) updateView {
+	settings := updateprogram.Settings(u.settings)
+	settings.CheckIntervalMinutes = updateprogram.EffectiveCheckIntervalMinutes(settings.CheckIntervalMinutes)
 	in := updateprogram.ViewInput{
-		Lang: l, Version: u.h.version, Build: u.h.build, SelfUpdates: u.h.selfUpdates(), Source: u.h.updateSource().program(),
-		Settings: updateprogram.Settings(u.settings), Confirmed: u.confirmed,
-		State: u.state, Progress: u.progress, Error: u.errText, Busy: u.busy,
+		Lang: l, Version: u.h.version, Build: u.h.build, SelfUpdates: u.h.selfUpdates(), Source: u.h.updateSource(),
+		Settings: settings, Confirmed: u.confirmed, State: u.state, Progress: u.progress, Error: u.errText, Busy: u.busy,
 		Attempt: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		LastCheck: u.lastCheck, NewestImage: u.newestImage, NodesEnabled: u.nodesEnabledLocked(), Process: u.h.process(time.Now()),
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
@@ -798,7 +1009,7 @@ func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, 
 		WhyNot:                func() string { return u.whyNotReason(l) },
 		BetaSource: func() (updateprogram.Source, error) {
 			s, err := u.releaseSourceLocked()
-			return s.program(), err
+			return s, err
 		},
 		ConfirmClientCompat: u.confirmationTokenLocked,
 		Text:                func(name string, args ...i18n.Args) string { return su(l, name, args...) },
@@ -819,22 +1030,6 @@ func (client requestClient) incompatibility(minAppBuild, minClientProtocol int) 
 }
 
 func installState(dir string) installupgrade.InstallState { return updateprogram.InstallState(dir) }
-
-func matchesAttempt(status installupgrade.InstallStatus, p update.Pending) bool {
-	return updateprogram.MatchesAttempt(status, p)
-}
-
-func admitEdgeStart(dir, binary string, build int64) (controlled bool, err error) {
-	return updateprogram.AdmitEdgeStart(dir, binary, build)
-}
-
-func admitEdgeSwitch(ctx context.Context, dir string, m hubedge.Msg) error {
-	return updateprogram.AdmitEdgeSwitch(ctx, dir, m)
-}
-
-func claimEdgeRollback(dir string, build int64, controlled bool) error {
-	return updateprogram.ClaimEdgeRollback(dir, build, controlled)
-}
 
 // AdmitDirectSwitch protects an operator using a new CLI against an Edge started by an older build.
 func AdmitDirectSwitch(ctx context.Context, binary string, allowClientIncompat bool) error {
