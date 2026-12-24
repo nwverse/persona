@@ -8,9 +8,9 @@ import { navigate, routePath, type Route } from "../lib/router";
 import { isPersonalTodosAddress, probeTodosTarget, readPersonalItem, todosLinkFailure, todosSplitTarget, usePersonalTodosReady, type TodosRoute } from "../lib/todos-split";
 import { PageLoading } from "../ui/atoms";
 
-const PersonalTodosStarting = lazyPage(() => import("./PersonalTodosStarting").then((m) => m.PersonalTodosStarting), { listed: false, page: true });
-const LegacyTodosPage = lazyPage(() => import("./TodosLinkPages").then((m) => m.LegacyTodosPage), { listed: false, page: true });
-const TodosLinkNotice = lazyPage(() => import("./TodosLinkPages").then((m) => m.TodosLinkNotice), { listed: false, page: true });
+const PersonalTodosStarting = lazyPage(() => import("./PersonalTodosStarting").then((m) => m.PersonalTodosStarting), { listed: false });
+const LegacyTodosPage = lazyPage(() => import("./TodosLinkPages").then((m) => m.LegacyTodosPage), { listed: false });
+const TodosLinkNotice = lazyPage(() => import("./TodosLinkPages").then((m) => m.TodosLinkNotice), { listed: false });
 
 export function TodosSplitGate({ route, onToggleSidebar }: { route: TodosRoute; onToggleSidebar?: () => void }) {
   const roster = useRoster();

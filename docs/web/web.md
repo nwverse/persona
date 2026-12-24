@@ -521,10 +521,12 @@ one stylesheet.
   `:has()` never leaves a rule out. Keyframes, custom properties and rules without a class always stay.
 - **When the whole file comes** (`src/lib/rest-styles.ts`). With the rest of the client catalog (`i18nRest` in
   `src/i18n/index.ts`): after the main conversation's first messages, or at the first click or key. The page of an
-  address (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so none is drawn without its rules. A piece of
+  address (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so it is not drawn without its rules. A piece of
   the drawn page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole
   file applies, the part stays in the page. So a new page of an address that the conversation can open must name its
-  `routes`, or say `page: true`. Sign-in goes on with the part, as a dialog does.
+  `routes`, or say `page: true`. Sign-in, a report opened from a chat and the small pages of
+  `src/views/TodosSplitGate.tsx` do not: the part has all but a few paddings of what they draw, so they open even when
+  the file cannot be had.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.
