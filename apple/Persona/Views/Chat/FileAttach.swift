@@ -482,12 +482,13 @@ struct FileAttachmentCard: View {
     private var failed: Bool { item.step == .failed }
 
     var body: some View {
+        let tint = failed ? Theme.danger : FileGlyph(item.name).tint
         HStack(spacing: Theme.Space.s) {
             ZStack {
                 RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill((failed ? Theme.danger : Theme.accent).opacity(0.14))
+                    .fill(tint.map { AnyShapeStyle($0.opacity(0.14)) } ?? AnyShapeStyle(Theme.Fill.chip))
                 ThemedIcon(failed ? Theme.Icon.error : FileViewer.symbol(for: item.name)).font(Theme.Font.secondary)
-                    .foregroundStyle(failed ? Theme.danger : Theme.accent)
+                    .foregroundStyle(tint ?? Color.secondary)
             }
             .scaledFrame(width: Theme.Size.well, height: Theme.Size.well)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {

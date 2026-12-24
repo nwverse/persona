@@ -726,7 +726,7 @@ struct ToolDetail: View {
             if let openFile {
                 Button { openFile(p) } label: {
                     HStack(spacing: Theme.Space.xs) {
-                        ThemedIcon(FileViewer.symbol(for: p)).font(Theme.Font.label)
+                        ThemedIcon(FileViewer.symbol(for: p)).font(Theme.Font.label).foregroundStyle(FileGlyph(p).tint ?? Theme.accent)
                         Text(p).lineLimit(2).truncationMode(.head)
                         ThemedIcon(Theme.Icon.openDocument).font(Theme.Font.label)
                     }
@@ -1175,7 +1175,7 @@ struct DiffFileHeader: View {
 
     var body: some View {
         let header = HStack(spacing: Theme.Space.sm) {
-            ThemedIcon(FileViewer.symbol(for: path)).font(Theme.Font.label).foregroundStyle(.secondary)
+            ThemedIcon(FileViewer.symbol(for: path)).font(Theme.Font.label).foregroundStyle(FileGlyph(path).tint ?? Color.secondary)
             Text((path as NSString).lastPathComponent).font(Theme.Font.captionStrong).foregroundStyle(.primary).lineLimit(1)
                 .layoutPriority(1) // the folder gives way first: at the largest sizes the two cut each other to a letter
             Text((path as NSString).deletingLastPathComponent).font(Theme.Font.caption).foregroundStyle(.secondary)
