@@ -151,6 +151,21 @@ func TestArchivedHistoricalPeerDoesNotHoldSettlement(t *testing.T) {
 			if !tc.wantSettled && !strings.Contains(holders, "Previous worker") {
 				t.Fatalf("active previous session must keep holding settlement, got %q", holders)
 			}
+			reviewErr := ResumedReviewError("task", rows, CurrentTaskAgents(rows, gone), nil, len(active),
+				func(i int) (string, string, string, bool) {
+					c := rows[active[i]]
+					return c.MachineID, c.SessionID, c.Title, false
+				},
+				func(c proto.Session) (bool, bool, bool) { return settledIn(nil, c), false, false })
+			if reviewErr == nil {
+				t.Fatal("ResumedReviewError must keep its refusal detail")
+			}
+			if tc.wantSettled && strings.Contains(reviewErr.Error(), "Previous worker") {
+				t.Fatalf("refusal still names the archived predecessor: %v", reviewErr)
+			}
+			if !tc.wantSettled && !strings.Contains(reviewErr.Error(), "Previous worker") {
+				t.Fatalf("refusal must name the unsafe predecessor: %v", reviewErr)
+			}
 		})
 	}
 }
