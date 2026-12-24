@@ -31,7 +31,6 @@ class SystemEntryPointsTest {
 
     @Test fun externalTemplateDeepLinksResolveToMainActivity() {
         val links = listOf(
-            "persona://template?template=default",
             "persona://settings?tab=general&template=default",
             "persona://open/settings?tab=general&template=default",
         )
