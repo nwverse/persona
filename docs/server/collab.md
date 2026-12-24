@@ -58,6 +58,10 @@ answers carry no references yet, so in practice the owner's evidence note is wha
 out of time or budget offers no round either. The time the owner takes between rounds counts toward the run's limit. The group's detail reports
 `next_round` (`available`, and the `limit` in the way), and clients only show it.
 
+On the Web, Another round and the chair's suggestion are Interface layout entries
+(`core/messages.collaboration-next-round`, `core/messages.collaboration-chair-advice`) that start hidden; the owner turns
+them on. The summary is always there.
+
 ## The review panel
 
 `Engine.RunReviewPanel(ctx, collabwire.ReviewPanelRequest)` asks two or three heterogeneous reviewers to judge the

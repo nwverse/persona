@@ -12,11 +12,8 @@ import type { Interaction, Session } from "../../lib/types";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { seatCandidates, seatMember } from "./CollabGroupModal";
 import { CollabThread, mentionsIn, turnApproval } from "./CollabThread";
-import {
-  MESSAGES_COLLABORATION_CHAIR_ADVICE,
-  MESSAGES_COLLABORATION_NEXT_ROUND,
-  MESSAGES_WORKSPACE_TOOLBAR_REGION,
-} from "./messages-workspace-placements";
+import { MESSAGES_WORKSPACE_TOOLBAR_REGION } from "./messages-workspace-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND } from "./roundtable-placements";
 
 const placements = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
 vi.mock("../../lib/ui-placements-client", async (original) => ({

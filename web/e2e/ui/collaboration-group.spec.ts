@@ -18,6 +18,15 @@ const codingKey = `coding:${MACHINE.id}/${AGENT_SESSION.session_id}`;
 const personalKey = `ensemble:${personal.id}`;
 const collabSettings = "/settings?tab=messaging#messages-collab";
 const roomPath = "/messages/source/collab/room";
+const layoutOwner = { kind: "hub_public", hub_scope: "demo-hub", manager_id: "demo" };
+const layoutHub = { features: ["ui_placements_v1"], hello: { ui_placements_owner: layoutOwner } };
+/** The owner's Interface layout, with these hidden-by-default message actions turned on. */
+const layoutWith = (...ids: string[]) => {
+  const bucket = { scope: "global", region_id: "core/messages.workspace-toolbar",
+    entries: ids.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })) };
+  return { layout: { owner: layoutOwner, revision: "1", baseline: [bucket], overrides: [] },
+    recommendation: { digest: "d", baseline: [bucket] } };
+};
 const card = {
   machine_id: "", session_id: "", tool_name: "collab_send", kind: "permission",
   private: true, always_honored: false, no_hand_back: true, decision_class: "in_person", outward_write: true,
@@ -452,7 +461,9 @@ for (const [theme, language, width] of screens) {
       round: 1, epoch: 1, position, revision: 1, sender_id: id, sender_name: name, sender_kind: "persona_agent", kind: "statement", text, created_at: AT });
     await openApp({
       path: roomPath, theme, viewport: { width, height: 844 }, storage: { "persona.language": language, "messages.home": "1" },
+      ...layoutHub,
       apiOverride(path, req) {
+        if (path === "/navigation/placements") return layoutWith("core/messages.collaboration-next-round", "core/messages.collaboration-chair-advice");
         if (path === "/settings/collab") return { enabled: true, writable: true };
         if (path === "/messaging") return { sources: [source] };
         if (path === "/messaging/collab/status") return { configured: true, signed_in: true, connected: true };

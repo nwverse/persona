@@ -41,11 +41,10 @@ import { NARROW, useMedia } from "../../ui/media-query";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
-  MESSAGES_COLLABORATION_CHAIR_ADVICE,
-  MESSAGES_COLLABORATION_NEXT_ROUND,
   MESSAGES_COLLABORATION_QUARANTINE,
   projectMessagesWorkspaceToolbar,
 } from "./messages-workspace-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, projectRoundtable } from "./roundtable-placements";
 import {
   COLLAB_QUARANTINE_BTN_CLASS,
   COLLAB_QUARANTINE_TRAY_CLASS,
@@ -160,8 +159,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
     [publicPlacements, narrow],
   );
   const mentionsVis = readOnly ? "hidden" : toolbarPlacement.visibility[MESSAGES_COLLABORATION_MENTIONS];
-  const nextRoundVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_NEXT_ROUND];
-  const adviceVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_CHAIR_ADVICE];
+  const table = projectRoundtable(toolbarPlacement);
   const quarantineVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_QUARANTINE];
   const endRef = useRef<HTMLDivElement>(null);
   const lastRead = useRef(0);
@@ -269,7 +267,8 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
       nextRound: () => void control("next-round", () => startCollabNextRound(conversationId, run.id)),
     } : undefined;
   // The server says whether another round is possible. It is mentioned only where the owner turned these actions on.
-  const nextRound = nextRoundVis === "hidden" && adviceVis === "hidden" ? undefined : detail.next_round;
+  const nextRound = table.nextRound || table.advice ? detail.next_round : undefined;
+  const canGoOn = Boolean(nextRound?.available);
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -320,13 +319,13 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
           {summaryRequest && (
             <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
               <span className="text-submeta text-ink-2">{roundPrompt(nextRound)}</span>
-              {nextRound?.available && nextRoundVis !== "hidden" && (
+              {canGoOn && table.nextRound && (
                 /* projected collaboration-next-round action: the owner's decision */
                 <Button data-ui-placement={MESSAGES_COLLABORATION_NEXT_ROUND} tone="secondary" busy={busy === "next-round"} disabled={!!busy} onClick={summaryRequest.nextRound}>
                   {t("messages.collab_next_round")}
                 </Button>
               )}
-              {nextRound?.available && adviceVis !== "hidden" && (
+              {canGoOn && table.advice && (
                 /* projected collaboration-chair-advice action: the chair only suggests */
                 <Button data-ui-placement={MESSAGES_COLLABORATION_CHAIR_ADVICE} tone="secondary" busy={busy === "advice"} disabled={!!busy} onClick={summaryRequest.advice}>
                   {t("messages.collab_advice")}
