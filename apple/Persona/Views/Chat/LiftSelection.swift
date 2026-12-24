@@ -954,11 +954,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     /// What the system's own actions take, the selection (Share, Translate, Look Up) and the words up to it and after it (Look Up
     /// reads them too): without the room kept beside code and for a file's icon. Any other range is as laid out.
     override func text(in range: UITextRange) -> String? {
-        givenOut(range) ? ReplyText.withoutRoom(part(range)).string : super.text(in: range)
-    }
-
-    override func attributedText(in range: UITextRange) -> NSAttributedString {
-        givenOut(range) ? ReplyText.withoutRoom(part(range)) : super.attributedText(in: range)
+        givenOut(range) ? ReplyText.withoutRoom(part(range)) : super.text(in: range)
     }
 
     private func givenOut(_ range: UITextRange) -> Bool {
@@ -1332,10 +1328,10 @@ enum ReplyText {
     }
 
     /// Without the characters that copy as nothing: the room beside code and for a file's icon.
-    static func withoutRoom(_ part: NSAttributedString) -> NSAttributedString {
-        let out = NSMutableAttributedString(attributedString: part)
-        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length), options: .reverse) { value, range, _ in
-            if value as? String == "" { out.deleteCharacters(in: range) }
+    static func withoutRoom(_ part: NSAttributedString) -> String {
+        var out = ""
+        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
+            if value as? String != "" { out += (part.string as NSString).substring(with: range) }
         }
         return out
     }

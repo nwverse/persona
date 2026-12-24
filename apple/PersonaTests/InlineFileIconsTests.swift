@@ -89,7 +89,6 @@ struct InlineFileIconsTests {
         }
         v.selectedRange = NSRange(location: 0, length: length)
         #expect(try v.text(in: range(0, length)) == "看 a.md 里")
-        #expect(try v.attributedText(in: range(0, length)).string == "看 a.md 里")
         #expect(try v.text(in: range(0, length - 1)) == String(line.dropLast()), "any other range is as it is laid out")
         // Look Up reads the words up to the selection and after it too.
         v.selectedRange = NSRange(location: length - 1, length: 1)
