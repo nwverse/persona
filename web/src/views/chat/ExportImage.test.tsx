@@ -481,6 +481,10 @@ describe("Share-Image Studio UI (#26357)", () => {
 
     // Add custom blocked term & check persistence
     const termInput = document.querySelector<HTMLInputElement>("[data-term-input]")!;
+    act(() => setInputValue(termInput, "Neb"));
+    // the Enter that accepts an input method's candidate adds nothing
+    act(() => void termInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true })));
+    expect(termInput.value).toBe("Neb");
     act(() => setInputValue(termInput, "Nebula"));
     act(() => document.querySelector<HTMLButtonElement>("[data-term-add]")!.click());
     expect(sheet().textContent).not.toContain("Nebula");

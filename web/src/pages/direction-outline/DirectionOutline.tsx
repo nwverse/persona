@@ -21,6 +21,7 @@ import {
   type OutlineSection,
   type OutlineView,
 } from "../../lib/overview-outline";
+import { composing } from "../../lib/send-history";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
@@ -675,6 +676,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
   };
   const key = (e: KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
+    if (composing(e.nativeEvent)) return;
     if (e.key === "Enter") save();
     if (e.key === "Escape") stop();
   };

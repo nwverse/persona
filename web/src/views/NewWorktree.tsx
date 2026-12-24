@@ -3,6 +3,7 @@ import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../lib/api";
 import { defaultManager, useKnownDefault } from "../lib/manager-choice";
 import { openNewAgent } from "../lib/new-agent";
+import { composing } from "../lib/send-history";
 import { getState, useStore } from "../lib/store";
 import type { Machine } from "../lib/types";
 import { useWorkspaceCatalog, type HostWorkspace, type WorkspaceCatalogSnapshot } from "../lib/workspace-catalog";
@@ -514,7 +515,7 @@ function Select({ label, value, onChange, children, hint }: { label: string; val
 function Input({ label, value, onChange, placeholder, hint, multiline, onEnter }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; hint?: string; multiline?: boolean; onEnter?: () => void }) {
   const id = useId();
   const props = { id, className: control, value, placeholder, "aria-describedby": hint ? `${id}-hint` : undefined,
-    autoComplete: "off", spellCheck: false, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter" && onEnter) { e.preventDefault(); onEnter(); } } };
+    autoComplete: "off", spellCheck: false, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter" && onEnter && !composing(e.nativeEvent)) { e.preventDefault(); onEnter(); } } };
   return <div className="min-w-0"><label className="mb-1 block text-xs font-medium text-ink-2" htmlFor={id}>{label}</label>
     {multiline ? <textarea {...props} rows={3} onChange={(e) => onChange(e.target.value)} /> : <input {...props} autoCapitalize="off" onChange={(e) => onChange(e.target.value)} />}
     {hint && <p id={`${id}-hint`} className="mt-1 text-xs text-ink-3">{hint}</p>}

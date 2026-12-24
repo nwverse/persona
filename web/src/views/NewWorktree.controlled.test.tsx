@@ -287,6 +287,12 @@ describe("NewWorktree controlled mode", () => {
     expect(onPrepare).toHaveBeenCalledWith(request.target, expect.objectContaining({ composer: true }));
     await setField(t("worktree-composer.name"), "Feature shell");
     await setField(t("worktree-composer.search_source"), "shell");
+    // the Enter that accepts an input method's candidate does not search
+    const sourceField = [...document.querySelectorAll("label")].find((l) => l.textContent === t("worktree-composer.search_source"))!;
+    await act(async () => {
+      document.getElementById(sourceField.htmlFor)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
+    });
+    expect(onSearchSources).not.toHaveBeenCalled();
     await act(async () => { button(t("worktree-composer.search"))!.click(); });
     await flush();
     expect(onSearchSources).toHaveBeenCalledWith(request.target, "shell", expect.any(AbortSignal));

@@ -357,6 +357,21 @@ describe("editing titles in place", () => {
     expect(q('[data-outline-node="a"] [data-outline-open]')?.textContent).toBe("Item a");
   });
 
+  it("leaves Enter and Esc to an input method while it composes", async () => {
+    const f = fakeClient();
+    await render({ client: f.client });
+    await press(q('[data-outline-node="a"] [aria-label="Rename"]'));
+    const input = q<HTMLInputElement>("[data-outline-title-field]")!;
+    await typeInto(input, "新标题");
+    for (const k of ["Enter", "Escape"]) {
+      await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: k, isComposing: true, bubbles: true, cancelable: true })); });
+    }
+    expect(f.edits).toEqual([]);
+    expect(q<HTMLInputElement>("[data-outline-title-field]")?.value).toBe("新标题");
+    await key(input, "Enter");
+    expect(f.edits).toEqual([{ id: "a", edit: { title: "新标题" }, manager: undefined }]);
+  });
+
   it("edits a group or a row on a double press of the whole row, and a double press inside the field keeps what is typed", async () => {
     const f = fakeClient();
     const onOpen = vi.fn();

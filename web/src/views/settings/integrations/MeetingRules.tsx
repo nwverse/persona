@@ -10,6 +10,7 @@ import { errorText } from "../../../lib/api";
 import { clock } from "../../../lib/format";
 import type { MeetingBooking, MeetingRuleKind, MeetingRuleSet } from "../../../lib/meetings-wire";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
+import { composing } from "../../../lib/send-history";
 import { usePublicUIPlacements, type PublicPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { PHONE, useMedia } from "../../../lib/viewport";
@@ -321,7 +322,7 @@ function KeywordsRow({ label, hint, words, placeholder, disabled, save, autoFocu
             setText(e.target.value);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !composing(e.nativeEvent)) {
               e.preventDefault();
               void send();
             }

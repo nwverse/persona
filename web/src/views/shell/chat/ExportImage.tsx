@@ -17,6 +17,7 @@ import { forwardDraftOf } from "../../../lib/forward-draft";
 import { managerOf, useRoster } from "../../../lib/managers";
 import { agentLabel } from "../../../lib/mentions";
 import { exportMessages, exportSubtitle, pageHeight, pagePlan, type ExportMessage, type Slice } from "../../../lib/pick-export";
+import { composing } from "../../../lib/send-history";
 import type { ShareImageSelectionSource, ShareImageSource } from "../../../lib/share-image";
 import {
   anonymizeSpeaker,
@@ -1897,7 +1898,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
                         data-term-input
                         onChange={(e) => setTermInput(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") {
+                          if (e.key === "Enter" && !composing(e.nativeEvent)) {
                             e.preventDefault();
                             addCustomTerms(termInput);
                             setTermInput("");

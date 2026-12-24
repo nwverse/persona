@@ -520,6 +520,14 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     // 1. Alias search: "百分比" -> finds Context Meter
     await setQuery("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
+    // Enter and Escape that belong to an input method neither pick the result nor clear the words
+    for (const key of ["Enter", "Escape"]) {
+      await act(async () => {
+        searchInput.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true }));
+      });
+    }
+    expect(searchInput.value).toBe("百分比");
+    expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
 
     // 2. Alias search: "分支" -> finds Workspace & Branch; "额度" -> finds Quota; "权限" -> finds Permission Mode
     await setQuery("分支");

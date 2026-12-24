@@ -26,6 +26,7 @@ import { openPaletteWith } from "../../lib/palette";
 import { href, type Route } from "../../lib/router";
 import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
+import { composing } from "../../lib/send-history";
 import { rememberSessionRow, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -154,6 +155,7 @@ export function AgentFilterChips({
               onChange={(e) => onChange({ ...filters, customPlanCode: e.target.value })}
               onBlur={() => setEditingPlan(false)}
               onKeyDown={(e) => {
+                if (composing(e.nativeEvent)) return;
                 if (e.key === "Enter" || e.key === "Escape") setEditingPlan(false);
               }}
               className="min-w-0 flex-1 bg-transparent font-mono text-ink outline-none"

@@ -27,6 +27,7 @@ import {
 } from "../../features/external-sources/api";
 import { itemRoute } from "../../lib/inbox";
 import { href, navigate, onLinkClick } from "../../lib/router";
+import { useComposition } from "../../lib/ime";
 import { composing } from "../../lib/send-history";
 import { todoStageIndex } from "../../lib/todo-stage";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
@@ -629,6 +630,7 @@ export function TaskDetailView({
 
   // Loop 3: Ask reply & manual decision recording
   const [askReplyText, setAskReplyText] = useState("");
+  const askIme = useComposition();
   const [dismissReceipt, setDismissReceipt] = useState<{ dismissalId: string; reviewAt: string } | null>(null);
   const [decisionFormOpen, setDecisionFormOpen] = useState(false);
   const [decisionQuestion, setDecisionQuestion] = useState("");
@@ -2577,8 +2579,10 @@ export function TaskDetailView({
                               value={askReplyText}
                               placeholder={t("tasks-core.ask_reply_placeholder")}
                               onChange={(e) => setAskReplyText(e.target.value)}
+                              {...askIme.handlers}
+                              onBlur={askIme.onBlur}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter" && askReplyText.trim()) {
+                                if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
                                   e.preventDefault();
                                   answerAskText();
                                 }

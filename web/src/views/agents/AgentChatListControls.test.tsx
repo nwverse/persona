@@ -206,6 +206,16 @@ describe("Agents list Filter menu (#4397) on the title row, the search in ⌘K (
     await chooseRow(t("lib-agent-filter.search_in"));
     await chooseRow(t("lib-agent-filter.search_as_code"));
     expect(host.querySelector('[data-testid="search-as-code-plan"]')).not.toBeNull();
+    // the plan's editor stays open on an input method's own Enter and closes on a plain one
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="search-as-code-plan"] button')!.click());
+    const planInput = () => host.querySelector<HTMLInputElement>('[data-testid="search-as-code-input"]');
+    const planEnter = (isComposing: boolean) => act(async () => {
+      planInput()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing, bubbles: true, cancelable: true }));
+    });
+    await planEnter(true);
+    expect(planInput()).not.toBeNull();
+    await planEnter(false);
+    expect(planInput()).toBeNull();
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="search-as-code-off"]')!.click();
     });

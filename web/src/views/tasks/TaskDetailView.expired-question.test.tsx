@@ -143,4 +143,23 @@ describe("an expired ask_user question on the task page", () => {
     const askPath = `/api/v1/tasks/todo_ask_q1/asks/${encodeURIComponent(`todo:decision@${asked}`)}/answer`;
     expect(posts).toEqual([{ path: askPath, body: { text: "Custom note" } }]);
   });
+
+  it("sends a typed reply on Enter, but not on the Enter that accepts an input method's candidate", async () => {
+    await renderExpiredAsk();
+    const input = card().querySelector<HTMLInputElement>("input")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const enter = async (init: KeyboardEventInit = {}) => {
+      await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })); });
+      await flush();
+    };
+    await act(async () => {
+      setter.call(input, "先等等");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await enter({ isComposing: true });
+    await enter({ keyCode: 229 });
+    expect(posts).toEqual([]);
+    await enter();
+    expect(posts.map((p) => p.body)).toEqual([{ text: "先等等" }]);
+  });
 });

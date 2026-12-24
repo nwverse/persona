@@ -196,6 +196,20 @@ describe("auto-join rules", () => {
     expect(sw(t("settings-feishubot.rules_title"))?.getAttribute("aria-checked")).toBe("true");
   });
 
+  it("saves keywords on Enter, but not on the Enter that accepts an input method's candidate", async () => {
+    answer("GET /meetings/rules", { sets: [withRule(OFF, "title", { on: true, keywords: ["Review"] })] });
+    await show();
+    const input = field(t("settings-feishubot.rules_keywords"));
+    const enter = (init: KeyboardEventInit = {}) => act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }));
+    });
+    await act(async () => typeInto(input, "Review, 周会"));
+    await enter({ isComposing: true });
+    expect(puts()).toEqual([]);
+    await enter();
+    expect(puts()).toHaveLength(1);
+  });
+
   it("refuses a keyword list the hub would refuse before sending it", async () => {
     await show();
     const input = field(t("settings-feishubot.rules_exclude"));
