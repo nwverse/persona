@@ -245,7 +245,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 		// says to choose one.
 		managed := false
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				managed = true
 				compatible = MessagesAPI(l.API) || modelRunAgentSupported(l.AgentType()) && (p.MachineID == "" || c.ScopeReason(l, p.MachineID) == "")
 				break
@@ -311,7 +311,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	}
 	if compatible && p.Kind == "launcher" && p.MachineID != "" {
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				compatible = c.ScopeReason(l, p.MachineID) == ""
 				break
 			}

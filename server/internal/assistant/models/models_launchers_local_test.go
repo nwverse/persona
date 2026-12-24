@@ -2,20 +2,57 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Launchers that are the computer's own CLI (#4406). Names here are made up: nothing decides by a name, so every rule
 // runs under two unrelated ones.
 var localNames = []string{"mycc", "alt-wrapper"}
 
-// localFixture is the assistant's computer whose shell has a function of each name in localNames and a runtime's
-// launcher of its own.
+// localDevs is a device layer that knows which computers are reachable and run local launchers.
+type localDevs struct {
+	DeviceLayer
+	offline, old map[string]bool
+}
+
+func (d localDevs) Summary(id string) (devices.Summary, bool) {
+	kind := "link"
+	if id == "server" {
+		kind = "local"
+	}
+	return devices.Summary{ID: id, Kind: kind, Reachable: !d.offline[id]}, id == "server" || id == "mac"
+}
+
+func (d localDevs) NodeAnnounced(id, capability string) bool {
+	return !d.offline[id] && !d.old[id] && capability == nodeproto.LocalLaunchers
+}
+
+func (d localDevs) Canonical(id string) string   { return id }
+func (d localDevs) Has(id string) bool           { return id == "server" || id == "mac" }
+func (d localDevs) ConnectedAt(string) time.Time { return time.Time{} }
+func (d localDevs) List() []devices.Summary      { return nil }
+
+func setLocalDevs(f *serviceHost, d localDevs) {
+	f.mu.Lock()
+	f.devs = d
+	f.mu.Unlock()
+}
+
+// localFixture is the assistant's computer and "mac", whose shells have a function of each name in localNames and a
+// runtime's launcher of its own, both on a node that runs local launchers.
 func localFixture(t *testing.T) (*Component, *serviceHost) {
 	t.Helper()
 	f := newFakeHub().withMachine()
@@ -27,6 +64,7 @@ func localFixture(t *testing.T) (*Component, *serviceHost) {
 	}
 	list = append(list, proto.Launcher{Name: "runtime-one", Source: "dsh"})
 	f.zshrc = map[string][]proto.Launcher{"server": list, "mac": list}
+	setLocalDevs(f, localDevs{})
 	return newTestService(t, f), f
 }
 
@@ -124,5 +162,159 @@ func TestValidProgram(t *testing.T) {
 		if validProgram(program) != want {
 			t.Errorf("validProgram(%q) = %v", program, !want)
 		}
+	}
+}
+
+// localLaunchHost is the fake hub as launch resolution asks it.
+type localLaunchHost struct{ *serviceHost }
+
+func (localLaunchHost) AgentStartListTimeout() time.Duration { return time.Second }
+
+// saveLocal registers name as this computer's CLI for the machine "server" only.
+func saveLocal(t *testing.T, s *Component, name, more string) {
+	t.Helper()
+	savedLauncherView(t, s, "POST", "/api/v1/launchers",
+		`{"name":"`+name+`","local":true,"program":"`+name+`","share":"selected","scope_machines":["server"]`+more+`}`)
+}
+
+func sources(list []proto.Launcher, name string) (out []string) {
+	for _, l := range list {
+		if l.Name == name {
+			out = append(out, l.Source)
+		}
+	}
+	return out
+}
+
+func TestLocalLauncherIsRegisteredOnlyInItsScope(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, _ := localFixture(t)
+			ctx := t.Context()
+			saveLocal(t, s, name, "")
+			for machine, want := range map[string]string{"server": "persona", "mac": "zshrc"} {
+				list, err := s.MachineLaunchers(ctx, machine)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sources(list, name); !slices.Equal(got, []string{want}) {
+					t.Fatalf("%s lists %s as %v, want %s", machine, name, got, want)
+				}
+				if err := s.LauncherScopeErr(ctx, machine, name); err != nil {
+					t.Fatalf("%s: %v", machine, err)
+				}
+				if !s.LauncherOn(ctx, machine, name) {
+					t.Fatalf("%s should have %s", machine, name)
+				}
+			}
+			if _, ok := s.ManagedOn(ctx, "mac", name); ok {
+				t.Fatal("out of its scope the name is the computer's own")
+			}
+			var shown []string
+			for _, v := range s.LauncherViews(ctx) {
+				if v.Name == name {
+					shown = append(shown, v.Source+":"+strings.Join(v.Machines, ","))
+				}
+			}
+			if !slices.Equal(shown, []string{"persona:", "zshrc:mac"}) {
+				t.Fatalf("views of %s: %v", name, shown)
+			}
+			for machine, want := range map[string]string{"": "persona", "server": "persona", "mac": "zshrc"} {
+				if v := savedLauncherView(t, s, "GET", "/api/v1/launchers/"+name+"?machine="+machine, ""); v.Source != want {
+					t.Fatalf("GET for %q: %s, want %s", machine, v.Source, want)
+				}
+			}
+
+			stored, keys := s.StoredLaunchers(ctx), []MachineKey(nil)
+			catalog, legacy, err := s.NodeLaunchersFor(ctx, stored, keys, "server")
+			if err != nil || len(catalog) != 1 || len(legacy) != 1 || !catalog[0].Local || catalog[0].Program != name {
+				t.Fatalf("server is told %+v / %+v (%v)", catalog, legacy, err)
+			}
+			if catalog, legacy, _ := s.NodeLaunchersFor(ctx, stored, keys, "mac"); len(catalog)+len(legacy) != 0 {
+				t.Fatalf("mac is told %+v / %+v", catalog, legacy)
+			}
+			var re *rpc.Error
+			if _, err := s.PullLauncher(ctx, "mac", []byte(`{"name":"`+name+`"}`)); !errors.As(err, &re) || re.Code != proto.CodeLauncherOutOfScope {
+				t.Fatalf("mac pulls: %v", err)
+			}
+			if _, err := s.PullLauncher(ctx, "server", []byte(`{"name":"`+name+`"}`)); err != nil {
+				t.Fatalf("server pulls: %v", err)
+			}
+		})
+	}
+}
+
+// Nothing runs in the place of a local launcher whose computer needs an update: every way to pick or start it says so.
+func TestLocalLauncherOnAnOutdatedComputer(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, f := localFixture(t)
+			ctx := t.Context()
+			saveLocal(t, s, name, "")
+			f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {WaitSeconds: 1, Fallbacks: map[string][]string{name: {"claude"}}}}
+			setLocalDevs(f, localDevs{old: map[string]bool{"server": true}})
+			refused := func(what string, err error) {
+				t.Helper()
+				if !LocalNodeRefused(err) {
+					t.Fatalf("%s: %v, want the computer to need an update", what, err)
+				}
+			}
+			refused("start", s.LauncherScopeErr(ctx, "server", name))
+			_, err := s.PullLauncher(ctx, "server", []byte(`{"name":"`+name+`"}`))
+			refused("pull", err)
+			if catalog, legacy, _ := s.NodeLaunchersFor(ctx, s.StoredLaunchers(ctx), nil, "server"); len(catalog)+len(legacy) != 0 {
+				t.Fatalf("an old node is told %+v / %+v", catalog, legacy)
+			}
+			list, err := s.MachineLaunchers(ctx, "server")
+			if err != nil || len(sources(list, name)) != 0 {
+				t.Fatalf("lists %v (%v): neither it nor the computer's own by that name can start", sources(list, name), err)
+			}
+			explicit := s.ExplicitLauncherRefusal(ctx, "server", name)
+			refused("explicit pick", explicit)
+			if !StoredPickRefused(explicit) {
+				t.Fatal("a stored pick keeps the code")
+			}
+			fit := s.MainChatFitState(ctx, "server", name, false)
+			if fit.Fit != MainChatRefused {
+				t.Fatalf("main chat fit %v", fit.Fit)
+			}
+			refused("main chat", fit.refusal)
+			params := map[string]any{"launcher": name}
+			_, err = s.FinishMainChatModel(ctx, "server", "assistant", params, false)
+			refused("main chat with a recovery fallback", err)
+			if params["launcher"] != name {
+				t.Fatalf("switched to %v", params["launcher"])
+			}
+			refused("a carried launcher's send", s.CheckSendLauncherFit(ctx, "server", "", name, map[string]any{}, false, false, i18n.Lang("en")))
+			s.host = localLaunchHost{f}
+			_, _, err = s.ResolveLaunch(ctx, LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: "server"}, DraftFn: launchadapt.DraftFromAgentStart,
+				SpaceDefaults: &assistantwire.LaunchDefaultsInput{Launcher: name}})
+			refused("a default launcher", err)
+
+			for what, got := range map[string][]UnavailableLauncher{
+				"main chat panel": s.mainChatUnavailable(ctx, "server", nil, nil, i18n.Lang("en")),
+				"New Agent":       s.ownServiceSkipped(ctx, "server", nil, i18n.Lang("en")),
+			} {
+				if len(got) != 1 || got[0].Name != name || got[0].Code != proto.CodeNodeOutdated || !strings.Contains(got[0].Reason, "updated") {
+					t.Fatalf("%s: %+v", what, got)
+				}
+			}
+			// The other computer is not registered: its own launcher by that name is as before.
+			if err := s.LauncherScopeErr(ctx, "mac", name); err != nil {
+				t.Fatal(err)
+			}
+
+			// Offline, the computer is not called old: a start waits for it. Nothing is sent to it meanwhile.
+			setLocalDevs(f, localDevs{offline: map[string]bool{"server": true}})
+			if err := s.LauncherScopeErr(ctx, "server", name); err != nil {
+				t.Fatalf("offline: %v", err)
+			}
+			if catalog, legacy, _ := s.NodeLaunchersFor(ctx, s.StoredLaunchers(ctx), nil, "server"); len(catalog)+len(legacy) != 0 {
+				t.Fatalf("an offline node is told %+v / %+v", catalog, legacy)
+			}
+			// Back online on the old version: the queued start is refused then.
+			setLocalDevs(f, localDevs{old: map[string]bool{"server": true}})
+			refused("back online", s.LauncherScopeErr(ctx, "server", name))
+		})
 	}
 }

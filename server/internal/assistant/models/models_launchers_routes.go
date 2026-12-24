@@ -56,8 +56,12 @@ func (c *Component) LauncherRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		name := r.PathValue("name")
-		if l, ok := c.ManagedNamed(ctx, name); ok {
-			c.writeGatewayLauncherView(w, ctx, l, false)
+		// ?machine=<id>: the launcher that computer runs by this name. A local one stored for other computers is not it.
+		machine := r.URL.Query().Get("machine")
+		stored, isStored := c.ManagedNamed(ctx, name)
+		own := isStored && !c.RegisteredOn(stored, machine)
+		if isStored && !own {
+			c.writeGatewayLauncherView(w, ctx, stored, false)
 			return
 		}
 		if b, ok := c.builtinClaude(ctx, c.ZshrcLaunchers(ctx, false)); ok && name == b.Name {
@@ -65,7 +69,7 @@ func (c *Component) LauncherRoutes() {
 			return
 		}
 		for _, v := range c.withKeyMachines(ctx, c.LauncherViews(ctx)) {
-			if v.Name != name {
+			if v.Name != name || own && (compat.Source(v.Source) == "persona" || !slices.Contains(v.Machines, machine)) {
 				continue
 			}
 			if MachineSource(v.Source) {

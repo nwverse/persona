@@ -360,7 +360,7 @@ func (c *Component) DefaultLauncherModel(ctx context.Context, machine, launcher 
 			}
 		}
 	}
-	if l, ok := c.ManagedNamed(ctx, launcher); ok {
+	if l, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		return strings.TrimSpace(l.Model)
 	}
 	return ""

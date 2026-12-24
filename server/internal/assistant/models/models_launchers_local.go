@@ -2,6 +2,9 @@ package models
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,7 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A launcher that is the computer's own CLI (proto.ManagedLauncher.Local, docs/integrations/launchers.md "This
@@ -18,6 +23,74 @@ import (
 // that, never the launcher's name.
 
 func (in LauncherInput) local() bool { return in.Local != nil && *in.Local }
+
+// RegisteredOn says whether l is registered for machine. A local launcher exists only on the computers in its scope:
+// elsewhere its name is the computer's own launcher's, as if nothing were stored. Every other launcher is registered
+// everywhere (its scope refuses it).
+func (c *Component) RegisteredOn(l StoredLauncher, machine string) bool {
+	return !l.Local || machine == "" || l.Share != ShareNone && (l.Share != ShareSelected || c.inScopeList(l.ScopeMachines, machine))
+}
+
+// ManagedOn is ManagedNamed for a use on machine: a local launcher not registered there is none.
+func (c *Component) ManagedOn(ctx context.Context, machine, name string) (StoredLauncher, bool) {
+	l, ok := c.ManagedNamed(ctx, name)
+	if !ok || !c.RegisteredOn(l, machine) {
+		return StoredLauncher{}, false
+	}
+	return l, true
+}
+
+// localNodeAnnounced says whether machine's connected node runs local launchers. A node that does not would ignore
+// Local and start it as a gateway launcher with no gateway. Offline and unknown count as no.
+func (c *Component) localNodeAnnounced(machine string) bool {
+	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+		NodeAnnounced(id, capability string) bool
+	})
+	return ok && nodes.NodeAnnounced(machine, nodeproto.LocalLaunchers)
+}
+
+// localNodeOutdated: machine's node is connected and does not run local launchers. An offline one is not called old:
+// what it runs is known when it is back, and asked again before anything starts there.
+func (c *Component) localNodeOutdated(machine string) bool {
+	nodes := c.host.PhysicalDeviceLayer()
+	if nodes == nil {
+		return false
+	}
+	d, ok := nodes.Summary(machine)
+	return ok && d.Reachable && !c.localNodeAnnounced(machine)
+}
+
+// scopeNodeOutdated is ScopeReason's answer for a local launcher on a computer whose Persona is too old for it.
+const scopeNodeOutdated = "err_scope_node_outdated"
+
+// scopeRefusal is ScopeReason's answer key as the error a pick, a start or a pull gets.
+func (c *Component) scopeRefusal(ctx context.Context, lang i18n.Lang, key string, l StoredLauncher, machine string) *rpc.Error {
+	err := &rpc.Error{Code: scopeCode(key), Message: c.scopeText(ctx, lang, key, l, machine)}
+	if key == scopeNodeOutdated {
+		err.Data, _ = json.Marshal(map[string]string{"capability": nodeproto.LocalLaunchers, "delivered": "none"})
+	}
+	return err
+}
+
+func scopeCode(key string) string {
+	if key == scopeNodeOutdated {
+		return proto.CodeNodeOutdated
+	}
+	return proto.CodeLauncherOutOfScope
+}
+
+// LocalNodeRefused: err refuses a local launcher because the computer's Persona is too old for it. The user is asked to
+// update it: no other launcher runs in its place.
+func LocalNodeRefused(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeNodeOutdated {
+		return false
+	}
+	var data struct {
+		Capability string `json:"capability"`
+	}
+	return json.Unmarshal(re.Data, &data) == nil && data.Capability == nodeproto.LocalLaunchers
+}
 
 // checkLocal is Check for a local launcher: a name, Claude Code, and nothing that names a gateway or a credential.
 // The model is optional (none passes no --model).

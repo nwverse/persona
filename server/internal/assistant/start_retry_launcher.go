@@ -271,7 +271,7 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 			"launcher": name, "machine": machine, "reason": r.Error, "launchers": alternatives()})}
 	}
 	agent := models.StartAgent{Agent: resolved.Runtime, AutoAccept: resolved.Runtime == "claude"}
-	if l, ok := s.models().ManagedNamed(ctx, name); ok {
+	if l, ok := s.models().ManagedOn(ctx, m.ID, name); ok {
 		agent.Source, agent.AutoAccept = "persona", agent.AutoAccept || l.AgentType() == "claude"
 	}
 	t.Resolved = nil
