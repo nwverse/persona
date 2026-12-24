@@ -25,7 +25,7 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 	}
 	able := true
 	runs := func(_ context.Context, _, launcher string) (string, string, bool) {
-		if able && slices.Contains([]string{"hermes", "kiro"}, launcher) {
+		if able && slices.Contains([]string{"hermes", "kiro", "paseo"}, launcher) {
 			return launcher, "", false
 		}
 		return launcher, "", launcher != "claude"
@@ -47,6 +47,9 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 		{"an Agent on Hermes", start, "hermes", map[string]any{"launcher": "hermes"}},
 		{"an Agent on Kiro", start, "kiro", map[string]any{"launcher": "kiro", "visitor_runtime": "said by the caller"}},
 		{"a conversation on Kiro", send, "kiro", map[string]any{"launcher": "kiro"}},
+		{"Claude Code in Paseo", start, "paseo", map[string]any{"launcher": "claude", "host": "paseo"}},
+		{"Codex in Paseo", start, "paseo", map[string]any{"launcher": "codex", "host": "paseo"}},
+		{"Pi in Paseo", start, "paseo", map[string]any{"launcher": "pi", "host": "paseo"}},
 	} {
 		s, h := world()
 		key, _ := startIDField(c.method)
@@ -101,9 +104,9 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 	refused("a start under an id already known", "root", start, map[string]any{"launcher": "hermes", "session_id": "owner"}, before)
 	refused("a conversation on a runtime that has none", "root", send, map[string]any{"launcher": "hermes"}, before)
 	refused("a start in a terminal", "root", start, map[string]any{"launcher": "kiro", "in_pane": "p1"}, before)
-	refused("a start in another engine", "root", start, map[string]any{"launcher": "hermes", "host": "paseo"}, before)
+	refused("a start in another engine", "root", start, map[string]any{"launcher": "hermes", "host": "cindy"}, before)
 	able = false
-	for _, p := range []map[string]any{{"launcher": "hermes"}, {"launcher": "kiro"}} {
+	for _, p := range []map[string]any{{"launcher": "hermes"}, {"launcher": "kiro"}, {"launcher": "claude", "host": "paseo"}} {
 		if _, _, err := s.KeepStart(ctx, "root", "parent", "box", start, p, runs, before); !errors.Is(err, ErrNodeNeedsVisitorUpdate) {
 			t.Errorf("%v on a computer that cannot hold it to its id: %v", p, err)
 		}

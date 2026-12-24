@@ -765,6 +765,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				map[string]any{"retryable": false, "reason": "inbox_direct_runtime_send_forbidden"},
 			), true
 		}
+		if proto.RuntimeTakesSessionID(h.id()) && n.isVisitorSession(p.SessionID) && !n.runtimes.startsVisitor(h, p.SessionID) {
+			return nil, nodekit.ErrVisitorSystem, true
+		}
 		n.invalidateRuntimeReadFlights(p.SessionID)
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		if !caps.Send {

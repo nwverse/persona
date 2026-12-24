@@ -4,6 +4,7 @@ package planstarttest_test
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -501,6 +502,17 @@ func localRequests(t *testing.T) (lines []string) {
 
 const refusedLocally = "this conversation cannot use this command"
 
+// saysAVisitorIsOpen says whether answer tells that a visitor's session is open in runtime ("": in any), and what to do.
+func saysAVisitorIsOpen(answer, runtime string) bool {
+	text := i18n.T(i18n.Default, "assistant-tool_visibility.visitor_open", i18n.Args{"runtime": cmp.Or(runtime, "|")})
+	for _, part := range strings.Split(text, "|") {
+		if !strings.Contains(answer, part) {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *toolHub) checkLocal(p *testProc, refused bool, when string) {
 	t := p.procs.t
 	t.Helper()
@@ -509,7 +521,7 @@ func (w *toolHub) checkLocal(p *testProc, refused bool, when string) {
 		if strings.Contains(line, nodeclient.LarkCLIReadonlyKind) {
 			says = i18n.T(i18n.Default, "node-larkgate.runtime_denied")
 		}
-		if strings.Contains(answer, says) != refused {
+		if (strings.Contains(answer, says) || saysAVisitorIsOpen(answer, "")) != refused {
 			t.Errorf("%s: %s, asked by %s, was answered %s", when, line, p.name, answer)
 		}
 	}

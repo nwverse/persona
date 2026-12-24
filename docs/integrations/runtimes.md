@@ -627,20 +627,32 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 
 ### Visitor sessions
 
-A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
-conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+A private-chat visitor's session can run on Hermes, Kiro and Paseo (`proto.RuntimeTakesSessionID`): Agents on all
+three, conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
 visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
 start that would go to another runtime, and records the visitor mark and the process the session will run in before it
 asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`). A session answered under another ID is
 stopped and the start refused.
 
 The node tells which session a command is of by its process and that process's parents, as [for Pi](pi.md#visitor-sessions).
-These runtimes run each session in a process of its own and tell the node which: `rt.sessionPid(sessionId, pid)`
+Hermes and Kiro run each session in a process of its own and tell the node which: `rt.sessionPid(sessionId, pid)`
 (`runtime.session_pids`), `0` once it is retired. The node keeps the process as that session's until it exits, by its ID
 and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
 session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
 was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
 gets Persona's tools only when it names that session.
+
+Paseo runs all its Agents below its daemon and does not say which process is whose. Its bridge tells the daemon:
+`rt.agentsPid(pid)` (`runtime.agents_pid`), and the node believes only the bridge it started.
+While that process is not known, a visitor's start in Paseo, and a message to a visitor's session there, are refused. While
+a visitor's session is open in Paseo, or an Agent it started there, **the owner's own Agents in Paseo cannot use Persona's
+tools and commands** (#40319). They are answered an error that says why and what to do: close the visitor's session in
+Paseo (`visitor_open` in `assistant-tool_visibility.json`). A tool list is answered with that error too, not empty; the MCP
+server keeps asking and lists the tools once they are back.
+
+That ends by itself (`nodekit/session_processes.go`): once Paseo lists none of these sessions as open, or once the daemon
+they ran below has ended. When the bridge is gone, or tells another daemon, while the old daemon still runs, nothing would
+tell that a session has been closed, so it counts for ten more minutes and no longer.
 
 On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
 refused there (`visitor_system_unsupported`). The visitor is told why in their language.

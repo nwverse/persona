@@ -50,7 +50,7 @@ async function setup(t, o = {}) {
   const home = mkdtempSync(join(os.tmpdir(), 'ppaseo-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   // Where Paseo's own CLI finds its daemon: the address in the home's paseo.pid.
-  writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: process.pid, listen: `127.0.0.1:${fake.port}` }))
+  writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: o.daemonPid ?? process.pid, listen: `127.0.0.1:${fake.port}` }))
   const logs = []
   const paseo = new PaseoClient({ home, retryMin: 30, retryMax: 100, pingEvery: o.pingEvery, silentFor: o.silentFor, log: (m) => logs.push(m) })
   // The fake node answers a card at once, as no person can: such a dismissal is taken for a person's unless a test
@@ -67,6 +67,14 @@ async function setup(t, o = {}) {
 }
 
 const call = (node, method, params) => node.peer.call(method, params)
+
+test('the daemon its agents run below is told to the node, and again once Paseo is back as another', async (t) => {
+  const { node, fake, paseo } = await setup(t, { daemonPid: 4100 })
+  await until('the daemon', () => node.last('runtime.agents_pid')?.pid === 4100)
+  writeFileSync(join(paseo.home, 'paseo.pid'), JSON.stringify({ pid: 4200, listen: `127.0.0.1:${fake.port}` }))
+  fake.drop()
+  await until('the new daemon', () => node.last('runtime.agents_pid')?.pid === 4200)
+})
 
 test("Paseo's agents are the engine's sessions: Claude Code's by its session and transcript, the others by agent", async (t) => {
   const { node, a, rows } = await setup(t)

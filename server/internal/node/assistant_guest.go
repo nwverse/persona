@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -896,6 +897,21 @@ func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[st
 	}, nil
 }
 
+// noteVisitorsAgents keeps as a visitor's each session of rows, h's list, that one of theirs started: an Agent in Paseo can
+// start others there, which may go on after it.
+func (n *Node) noteVisitorsAgents(h *runtimeConn, rows []proto.Session) {
+	for again := proto.RuntimeHostsAgentsElsewhere(h.id()); again; {
+		again = false
+		for i := range rows {
+			s := &rows[i]
+			if parent := cmp.Or(s.ParentSessionID, s.AskingParentSessionID()); n.isVisitorSession(parent) && !n.isVisitorSession(s.SessionID) {
+				_ = n.noteUnisolatedVisitorStart(nil, true, s, nil, h.label())
+				again = again || n.isVisitorSession(s.SessionID)
+			}
+		}
+	}
+}
+
 // visitors are the records of the visitors' sessions.
 func (s *stateFile) visitors() map[string]sessionState {
 	if s == nil {
@@ -906,13 +922,36 @@ func (s *stateFile) visitors() map[string]sessionState {
 	return nodekit.Select(s.Sessions, func(st sessionState) bool { return st.Visitor })
 }
 
-// bindRequest makes req, a request for tools from c, one of the visitor's session it comes from, whatever it names; false
-// when it may be of a visitor's and does not name that one.
-func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bool {
+// visitorOpen is what a request that may be one of these visitors' sessions, or the owner's, is answered: why it is
+// refused, and what ends that ("" none).
+func (n *Node) visitorOpen(unsure []string) string {
+	if len(unsure) == 0 {
+		return ""
+	}
+	st, _ := n.state.get(unsure[0])
+	name := cmp.Or(proto.EngineNames[st.EngineRuntime], st.Launcher)
+	if _, h, _ := n.runtimes.rowOf(unsure[0]); h != nil {
+		name = h.label()
+	}
+	return i18n.T(i18n.Default, "assistant-tool_visibility.visitor_open", i18n.Args{"runtime": name})
+}
+
+// refusedHere is what a command at c that is no owner's is answered.
+func (n *Node) refusedHere(c net.Conn) string { return cmp.Or(n.cannotTell(c), asideScriptRefusal) }
+
+// cannotTell is visitorOpen for a command at c.
+func (n *Node) cannotTell(c net.Conn) string {
+	_, unsure := n.requestOf(c, 1)
+	return n.visitorOpen(unsure)
+}
+
+// bindRequest makes req, a request for tools from c, one of the visitor's session it comes from, whatever it names; it
+// answers why not when it may be of a visitor's and does not name that one ("" bound, or the owner's).
+func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) string {
 	if req.Kind != "mcp.tools" && req.Kind != "mcp.call" && req.Kind != "cli.call" {
-		return true
+		return ""
 	} else if n.awaitStateLoaded(ctx) != nil {
-		return req.Kind == "mcp.tools" // which says itself that the records are not there
+		return i18n.T(i18n.Default, "assistant-tool_visibility.refused")
 	}
 	id, unsure := n.requestOf(c, 0)
 	if len(unsure) == 1 && req.SessionID == unsure[0] {
@@ -927,7 +966,7 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 			req.CodexThreadID = ""
 		}
 	}
-	return len(unsure) == 0
+	return n.visitorOpen(unsure)
 }
 
 // runtimeMayAsk says whether runtime h may ask for tools as session: inside a visitor's session, only as that one; and

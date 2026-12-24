@@ -320,7 +320,7 @@ func validNetMachineID(id nodeproto.NetMachineID) bool {
 // so tunnel bytes on net.dial are never read or discarded by serveSock.
 func (n *Node) serveNetSock(ctx context.Context, c net.Conn, r *bufio.Reader, line []byte) {
 	if !n.localOwner(ctx, c) {
-		_ = writeNetSockReply(c, netSockFailure(nodeproto.NetCodeFailed, asideScriptRefusal))
+		_ = writeNetSockReply(c, netSockFailure(nodeproto.NetCodeFailed, n.refusedHere(c)))
 		return
 	}
 	var req nodeproto.NetSockRequest

@@ -72,27 +72,28 @@ func TestVisitorStartsRunOnlyUnderTheHubsID(t *testing.T) {
 		{Launcher: proto.Launcher{Name: "paseo-claude", Source: "paseo", Agent: "claude"}}}
 	w.hub.vmu.Unlock()
 	w.restart(w.db) // the launchers the hub lists for server now
-	refused := func(t *testing.T, machine, how string) {
+	refused := func(t *testing.T, machine, how, why string) {
 		t.Helper()
 		starts := len(w.hub.agentStarts())
 		out, refused := full.Call("agent_start", `{"machine":"`+machine+`","cwd":"/home/u/work/elsewhere","prompt":"build it",`+how+`}`)
-		if !refused || !strings.Contains(out, "picks its own") || len(w.hub.agentStarts()) != starts {
+		if !refused || !strings.Contains(out, why) || len(w.hub.agentStarts()) != starts {
 			t.Errorf("a visitor's Agent on %s with %s: %s", machine, how, out)
 		}
-		if out, _ := owner.Call("agent_start", `{"machine":"`+machine+`","cwd":"/home/u/work/elsewhere","prompt":"build it",`+how+`}`); strings.Contains(out, "picks its own") {
+		if out, _ := owner.Call("agent_start", `{"machine":"`+machine+`","cwd":"/home/u/work/elsewhere","prompt":"build it",`+how+`}`); strings.Contains(out, why) {
 			t.Errorf("the owner's Agent on %s with %s: %s", machine, how, out)
 		}
 	}
 	t.Run("where the id is not taken", func(t *testing.T) {
-		for _, how := range []string{`"launcher":"claude-desktop"`, `"launcher":"paseo-claude"`, `"launcher":"claude","host":"paseo"`} {
-			refused(t, "server", how)
+		refused(t, "server", `"launcher":"claude-desktop"`, "picks its own")
+		for _, how := range []string{`"launcher":"paseo-claude"`, `"launcher":"claude","host":"paseo"`} { // Paseo takes it, on a newer node
+			refused(t, "server", how, "needs an update")
 		}
 	})
 	t.Run("on a node that does not say it takes it", func(t *testing.T) {
 		w.devices = func() assistant.Devices { return oldNode{&fleetTestDevices{hub: w.hub.fleetTestHub}, "box"} }
 		w.restart(w.db)
 		defer func() { w.devices = nil; w.restart(w.db) }()
-		refused(t, "box", `"launcher":"claude"`)
+		refused(t, "box", `"launcher":"claude"`, "picks its own")
 		w.open(w.full, "agent_start") // on server, whose node takes it
 	})
 	t.Run("an answer under another id", func(t *testing.T) {

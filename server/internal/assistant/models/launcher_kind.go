@@ -168,6 +168,9 @@ func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, eng
 	agent := c.LauncherAgent(ctx, machine, name)
 	if agent != "agy" {
 		source := c.LauncherRuntimeSource(ctx, machine, name)
+		if name == proto.EnginePaseo { // the host itself, whatever it runs there
+			source = name
+		}
 		if proto.RuntimeTakesSessionID(source) {
 			return source, engine, old || !given
 		}

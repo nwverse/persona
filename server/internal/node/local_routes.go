@@ -124,8 +124,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
 		resp = result
-	} else if !n.bindRequest(ctx, c, &req) {
-		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolVisibilityDenied()}[req.Kind == "mcp.tools"]
+	} else if why := n.bindRequest(ctx, c, &req); why != "" {
+		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}, "error": why}, false: proto.TextResult(why, true)}[req.Kind == "mcp.tools"]
 	} else {
 		switch req.Kind {
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
@@ -177,19 +177,19 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 		case "ask": // personad ask (scriptcli.go)
 			if !n.localOwner(ctx, c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant_guest.go)
-				resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
+				resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: n.refusedHere(c)}
 				break
 			}
 			resp = n.handleAsk(ctx, req)
 		case "notify": // personad notify (scriptcli.go)
 			if !n.localOwner(ctx, c) {
-				resp = nodeclient.NotifyReply{Error: asideScriptRefusal}
+				resp = nodeclient.NotifyReply{Error: n.refusedHere(c)}
 				break
 			}
 			resp = n.handleNotify(ctx, req)
 		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert": // personad create-direction / write-progress / quiet-send / daemon-alert
 			if !n.localOwner(ctx, c) {
-				resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+				resp = map[string]any{"status": "unavailable", "error": n.refusedHere(c)}
 				break
 			}
 			var out map[string]any
@@ -202,19 +202,19 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 		case nodeclient.DirectionFileKind, nodeclient.DirectionFilingKind: // personad file-session (and its --get read)
 			if !n.localOwner(ctx, c) {
-				resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+				resp = map[string]any{"status": "unavailable", "error": n.refusedHere(c)}
 				break
 			}
 			resp = n.handleDirectionFile(ctx, req)
 		case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 			if !n.localOwner(ctx, c) {
-				resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
+				resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: n.refusedHere(c)}
 				break
 			}
 			resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
 		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
-				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
+				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: n.refusedHere(c)}
 				break
 			}
 			resp = n.handleKBCLI(ctx, req)
@@ -222,7 +222,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				p, ok := n.localGuestLauncherBootstrap(ctx, c, req.Name)
 				if !ok {
-					resp = map[string]any{"error": asideScriptRefusal}
+					resp = map[string]any{"error": n.refusedHere(c)}
 					break
 				}
 				if refused := n.launchKeyRefusal(req); refused != nil {
@@ -230,7 +230,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					break
 				}
 				if !p.guestLaunchDone.CompareAndSwap(false, true) {
-					resp = map[string]any{"error": asideScriptRefusal}
+					resp = map[string]any{"error": n.refusedHere(c)}
 					break
 				}
 				resp = n.launcherEnv(req.Name)
@@ -239,13 +239,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			resp = n.launcherEnvFor(req)
 		case "launcher.pi": // pi's Persona extension: the providers pi can use here (pi_providers.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-				resp = map[string]any{"error": asideScriptRefusal}
+				resp = map[string]any{"error": n.refusedHere(c)}
 				break
 			}
 			resp = n.piProvidersFor(ctx, req)
 		case "secret.env": // personad launch --ticket (secretenv.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-				resp = map[string]any{"error": asideScriptRefusal}
+				resp = map[string]any{"error": n.refusedHere(c)}
 				break
 			}
 			resp = n.secretEnvFor(req)
@@ -567,7 +567,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			resp = res
 		default:
 			if strings.HasPrefix(req.Kind, "bundle_update.") && (n.guestOrUnloadedAssistantSockCaller(ctx, c)) {
-				resp = map[string]any{"ok": false, "error": asideScriptRefusal}
+				resp = map[string]any{"ok": false, "error": n.refusedHere(c)}
 				break
 			}
 			if bundleResp, bundlePostWrite, handled := handleBundleSockRequest(ctx, n.reload, req); handled {

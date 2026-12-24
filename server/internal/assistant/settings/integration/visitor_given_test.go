@@ -19,14 +19,14 @@ func (noGivenIDDevices) NodeAnnounced(_, capability string) bool {
 	return capability != nodeproto.VisitorGivenID
 }
 
-// A visitor's conversation on Kiro, and the Agents it starts on Hermes and Kiro, run under the ids they are
+// A visitor's conversation on Kiro, and the Agents it starts on Hermes, Kiro and in Paseo, run under the ids they are
 // given: the visitor's before the computer is asked, with none of the owner's tools, also after a restart.
 func TestVisitorsOnRuntimesThatTakeAnID(t *testing.T) {
 	w := newVisitorWorld(t)
 	on := func(name, source, agent string, conversations bool) proto.Launcher {
 		return proto.Launcher{Name: name, Source: source, Agent: agent, Assistant: conversations, PromptOptional: true}
 	}
-	launchers := []proto.Launcher{on("kiro", "kiro", "kiro", true), on("hermes", "hermes", "hermes", false)}
+	launchers := []proto.Launcher{on("kiro", "kiro", "kiro", true), on("hermes", "hermes", "hermes", false), on("my-codex", "paseo", "codex", false)}
 	w.hub.fleetTestHub.mu.Lock()
 	w.hub.launchers["server"] = append(w.hub.launchers["server"], launchers...)
 	w.hub.fleetTestHub.mu.Unlock()

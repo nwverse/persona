@@ -243,7 +243,7 @@ func startIDField(method string) (key string, agentStart bool) {
 // conversation), when root's tree makes it ("" none): it names the id the hub gives the session (session_id,
 // new_session_id), kept as root's before the computer is asked, and answers the root it is kept under ("" none: no
 // visitor's start). Claude Code takes that id. Pi starts empty and takes its first input
-// only after the id it returns is kept too. Hermes and Kiro take the id (visitor_runtime names the one asked, for
+// only after the id it returns is kept too. Hermes, Kiro and Paseo take the id (visitor_runtime names the one asked, for
 // its node), and a session they answer under another id is stopped, and the start refused. Built-in Codex on a capable node uses the
 // assigned id for tools until KeepAnswer can also verify and keep the native thread.
 // The verified Antigravity companion must bind its native ID before loading tools.
@@ -282,7 +282,9 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	host, _ := p["host"].(string)
 	own := host == "" && !ownID && proto.RuntimeTakesSessionID(agent) // the launcher's own runtime, wherever others start
 	if method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) && !own {
-		launcher, ownID = cmp.Or(host, engine), true
+		if launcher, ownID = cmp.Or(host, engine), true; proto.RuntimeTakesSessionID(launcher) {
+			agent, _, ownID = runs(ctx, machine, launcher)
+		}
 	}
 	given := !ownID && root != Unsure && !strings.HasPrefix(root, startedFrom) && takesGivenID(key, agentStart, agent, p)
 	if given {
@@ -302,7 +304,7 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		if root == Unsure {
 			return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "whose conversation this start is for cannot be told yet (what says so cannot be read), and %s "+
 				"picks its own session id, so it could not be kept before it starts; nothing was started, try again shortly", cmp.Or(launcher, kind))
-		} else if host == "" && takesGivenID(key, agentStart, agent, p) { // its runtime would, were its computer able to hold it to the id
+		} else if takesGivenID(key, agentStart, cmp.Or(agent, launcher), p) { // its runtime would, were its computer able to hold it to the id
 			return "", nil, ErrNodeNeedsVisitorUpdate
 		}
 		return "", nil, refusedAs(codeVisitorUnsupported, "a visitor's conversations and Agents need a launcher that takes the hub's session id or prepares "+

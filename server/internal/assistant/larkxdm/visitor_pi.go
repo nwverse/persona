@@ -19,7 +19,7 @@ func piStartRoute(method, launcher string) bool {
 }
 
 func piLauncher(p map[string]any) bool {
-	return p["launcher"] == "pi" || p["launcher"] == "pi-web"
+	return p["visitor_runtime"] == nil && (p["launcher"] == "pi" || p["launcher"] == "pi-web") // not a Paseo provider of that name
 }
 
 // reservePi checks the placeholder against both books under the same lock.

@@ -40,8 +40,12 @@ func RuntimeEngine(engine string) bool {
 // RuntimeTakesSessionID: runtime runs a session under the id its start gives (session_id), and answers with it. A
 // private-chat visitor's start on one is kept as theirs under that id before the runtime is asked.
 func RuntimeTakesSessionID(runtime string) bool {
-	return runtime == "hermes" || runtime == "kiro"
+	return runtime == "hermes" || runtime == "kiro" || runtime == EnginePaseo
 }
+
+// RuntimeHostsAgentsElsewhere: runtime only speaks for its sessions, which run below another program's process: it says
+// which (runtime.agents_pid).
+func RuntimeHostsAgentsElsewhere(runtime string) bool { return runtime == EnginePaseo }
 
 // EngineNames are the engines a machine may use, with the names the app shows.
 var EngineNames = map[string]string{

@@ -202,6 +202,7 @@ func (n *Node) setOmpSetting(key string, value any) error {
 	return writeConfigFile(path, []byte(text), 0o600)
 }
 
+// yamlSimpleParse reads the values of a simple two-level YAML file, by dotted key.
 func yamlSimpleParse(text string) map[string]any {
 	out := map[string]any{}
 	var section string
@@ -241,92 +242,5 @@ func yamlSimpleParse(text string) map[string]any {
 }
 
 func yamlSimpleSet(text, key string, value any) string {
-	eol := "\n"
-	if strings.Contains(text, "\r\n") {
-		eol = "\r\n"
-	}
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	joinLines := func(ls []string) string {
-		return strings.Join(ls, eol) + eol
-	}
-	remove := value == nil || value == ""
-	parent, child, nested := strings.Cut(key, ".")
-	if !nested {
-		for i, line := range lines {
-			if indent, k, _, ok := agentutil.YAMLLine(line); ok && indent == 0 && k == key {
-				if remove {
-					lines = append(lines[:i], lines[i+1:]...)
-				} else {
-					lines[i] = key + ": " + agentutil.YAMLFormatScalar(value)
-				}
-				return joinLines(lines)
-			}
-		}
-		if !remove {
-			lines = append(lines, key+": "+agentutil.YAMLFormatScalar(value))
-		}
-		return joinLines(lines)
-	}
-
-	secIdx := -1
-	secFlowEmpty := false
-	for i, line := range lines {
-		if indent, k, v, ok := agentutil.YAMLLine(line); ok && indent == 0 && k == parent && (v == "" || v == "{}") {
-			secIdx = i
-			secFlowEmpty = v == "{}"
-			break
-		}
-	}
-	if secIdx >= 0 {
-		if secFlowEmpty {
-			if remove {
-				return joinLines(lines)
-			}
-			lines[secIdx] = parent + ":"
-			next := append([]string{}, lines[:secIdx+1]...)
-			next = append(next, "  "+child+": "+agentutil.YAMLFormatScalar(value))
-			next = append(next, lines[secIdx+1:]...)
-			return joinLines(next)
-		}
-		endIdx := len(lines)
-		childIndent := 0 // the section's own indent, so a 4-space block stays 4-space
-		for j := secIdx + 1; j < len(lines); j++ {
-			indent, k, _, ok := agentutil.YAMLLine(lines[j])
-			if !ok {
-				continue
-			}
-			if indent == 0 {
-				endIdx = j
-				break
-			}
-			if childIndent == 0 {
-				childIndent = indent
-			}
-			if indent == childIndent && k == child {
-				if remove {
-					lines = append(lines[:j], lines[j+1:]...)
-				} else {
-					lines[j] = strings.Repeat(" ", indent) + child + ": " + agentutil.YAMLFormatScalar(value)
-				}
-				return joinLines(lines)
-			}
-		}
-		if childIndent == 0 {
-			childIndent = 2
-		}
-		if !remove {
-			next := append([]string{}, lines[:endIdx]...)
-			next = append(next, strings.Repeat(" ", childIndent)+child+": "+agentutil.YAMLFormatScalar(value))
-			next = append(next, lines[endIdx:]...)
-			lines = next
-		}
-		return joinLines(lines)
-	}
-	if !remove {
-		lines = append(lines, parent+":", "  "+child+": "+agentutil.YAMLFormatScalar(value))
-	}
-	return joinLines(lines)
+	return agentutil.YAMLSimpleSet(text, key, value)
 }

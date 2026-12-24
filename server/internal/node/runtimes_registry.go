@@ -384,6 +384,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	}
 	for _, o := range stale {
 		o.superseded = true
+		b.processes.Left(o.proc)
 		b.drainConnWorkersLocked(o)
 	}
 	if hello.Instance != "" {
@@ -400,7 +401,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	}
 	b.drainConnWorkersLocked(h)
 	h.mu.Lock()
-	h.hello, h.ready, h.proc = hello, true, proc
+	h.hello, h.ready, h.proc = hello, true, proc.RunsIn(hello.Runtime, 0)
 	h.mu.Unlock()
 	if isAgyDesktopRuntimeHello(hello) {
 		for sid := range b.unclaimed {
@@ -995,6 +996,20 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 		return ""
 	}
 	return sid
+}
+
+// setAgentsPID takes the process h's sessions run below from now on (runtime.agents_pid), and records them there.
+func (b *runtimeRegistry) setAgentsPID(h *runtimeConn, pid int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h.mu.Lock()
+	b.processes.Left(h.proc) // the list below says which are still there
+	h.proc = h.proc.RunsIn(h.hello.Runtime, pid)
+	rows, listed := h.sessions, h.sessionsListed
+	h.mu.Unlock()
+	if listed {
+		b.recordProcessesLocked(h, rows)
+	}
 }
 
 // startsVisitor records that a visitor's session is asked of h now; false when it is not known where it would run.
@@ -2280,6 +2295,9 @@ func (b *runtimeRegistry) remove(h *runtimeConn) []string {
 	bumpDesktop := !h.ready || isAgyDesktopRuntimeHello(h.hello)
 	h.mu.Unlock()
 	delete(b.conns, h.serial)
+	if !h.superseded {
+		b.processes.Left(h.proc)
+	}
 	if bumpDesktop {
 		b.desktopMembershipRev++
 	}

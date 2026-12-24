@@ -3,6 +3,7 @@
 package planstarttest_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ type givenRuntime struct {
 	mu    sync.Mutex
 	start func(p map[string]any) string // the id it answers with
 	asked []string                      // "method session" of what it was asked but starts
+	leave func()
 }
 
 func (r *givenRuntime) onStart(start func(p map[string]any) string) {
@@ -56,6 +58,11 @@ func (r *givenRuntime) tell(t *testing.T, event string, params any) {
 }
 
 func (w *toolHub) givenRuntime(p *testProc, runtime string, caps ...string) *givenRuntime {
+	return w.givenRuntimeIn(p, runtime, 0, caps...)
+}
+
+// givenRuntimeIn is givenRuntime for one that says its sessions run below process agents (0: it does not say).
+func (w *toolHub) givenRuntimeIn(p *testProc, runtime string, agents int, caps ...string) *givenRuntime {
 	t := p.procs.t
 	t.Helper()
 	if answer := p.order(procOrder{Do: "dial", Sock: filepath.Join(w.h.sockDir, "r.sock")}); answer != "ok" {
@@ -68,7 +75,7 @@ func (w *toolHub) givenRuntime(p *testProc, runtime string, caps ...string) *giv
 		t.Fatalf("%s never dialled", p.name)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	r := &givenRuntime{Peer: rpc.New(runtime, conn)}
+	r := &givenRuntime{Peer: rpc.New(runtime, conn), leave: func() { _ = conn.Close() }}
 	r.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		var p map[string]any
 		_ = json.Unmarshal(raw, &p)
@@ -89,10 +96,19 @@ func (w *toolHub) givenRuntime(p *testProc, runtime string, caps ...string) *giv
 	for _, c := range caps {
 		can[c] = true
 	}
-	hello := map[string]any{"runtime": runtime, "name": runtime, "version": "1.0.0", "protocol": 1, "launcher": runtime,
+	hello := map[string]any{"runtime": runtime, "name": cmp.Or(proto.EngineNames[runtime], runtime), "version": "1.0.0", "protocol": 1, "launcher": runtime,
 		"launchers": []map[string]any{{"name": runtime, "agent": runtime, "prompt_optional": true}}, "caps": can}
+	if runtime == proto.EnginePaseo { // an engine, which the computer has to use
+		if _, err := w.h.call("engine.use", map[string]any{"hosts": []string{"herdr", "paseo"}, "default": "herdr"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := r.Call(t.Context(), "runtime.hello", hello, nil); err != nil {
 		t.Fatal(err)
+	}
+	if agents > 0 {
+		r.tell(t, "runtime.agents_pid", map[string]any{"pid": agents})
+		_ = r.Call(t.Context(), "test.taken", nil, nil) // refused, after the node has taken it
 	}
 	return r
 }

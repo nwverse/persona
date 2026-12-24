@@ -220,3 +220,115 @@ func TestSessionsOwnProcess(t *testing.T) {
 		t.Errorf("keeps %d, of which one runs", len(s.own))
 	}
 }
+
+// A session asked for is recorded before it is listed, below the process its runtime tells when that is not its own.
+func TestSessionProcessOfOneThatStartsElsewhere(t *testing.T) {
+	daemon, next := testProcess(t), testProcess(t)
+	listed := func(ids ...string) func(func([]proto.Session)) {
+		var rows []proto.Session
+		for _, id := range ids {
+			rows = append(rows, proto.Session{SessionID: id, Status: proto.StatusIdle})
+		}
+		return listOf(rows)
+	}
+	in := func(s *SessionProcesses, session string) int {
+		pid, _ := VisitorProcessRunning(s.Where(session, ""))
+		return pid
+	}
+	bridge := NewRuntimeProcess([]int{testProcess(t), os.Getpid()})
+	for _, c := range []struct {
+		runtime string
+		p       RuntimeProcess
+		at      int
+	}{{"kiro", bridge.RunsIn("kiro", 0), bridge.line[0]}, {"kiro", bridge.RunsIn("kiro", daemon), bridge.line[0]}, {"paseo", bridge.RunsIn("paseo", daemon), daemon},
+		{"paseo", bridge.RunsIn("paseo", 0), 0}, {"paseo", bridge.RunsIn("paseo", 1), 0}, {"paseo", NewRuntimeProcess([]int{next, bridge.line[0], os.Getpid()}).RunsIn("paseo", daemon), 0}} {
+		var s SessionProcesses
+		if ok := s.Start(c.p, "s"); ok != (c.at > 0) || in(&s, "s") != c.at {
+			t.Errorf("%s: starts %v in %d, want %d", c.runtime, ok, in(&s, "s"), c.at)
+		}
+		s.List(c.p, false, listed("other"))
+		if in(&s, "s") != c.at {
+			t.Errorf("%s: a list from before it took it away", c.runtime)
+		}
+		s.List(c.p, false, listed("s"))
+		s.NotStarted("s")
+		if in(&s, "s") != c.at {
+			t.Errorf("%s: taken back once it is listed", c.runtime)
+		}
+		s.List(c.p, false, listed())
+		if in(&s, "s") != 0 {
+			t.Errorf("%s: still there once it is listed no more", c.runtime)
+		}
+		s.Start(c.p, "s")
+		if s.NotStarted("s"); in(&s, "s") != 0 {
+			t.Errorf("%s: still there though it did not start", c.runtime)
+		}
+	}
+	var s SessionProcesses
+	s.List(bridge.RunsIn("paseo", daemon), false, listed("s"))
+	s.List(bridge.RunsIn("paseo", 0), false, listed("s"))
+	if in(&s, "s") != daemon {
+		t.Error("forgotten while its process is not told")
+	}
+	s.List(bridge.RunsIn("paseo", next), false, listed("s"))
+	if in(&s, "s") != next {
+		t.Errorf("in %d, not the process told since", in(&s, "s"))
+	}
+}
+
+// A session below another program than its runtime, or one whose start was not answered, does not count as running for good
+// when nothing tells of it any more. One in its runtime's own process does while that runs.
+func TestSessionProcessOfOneNothingTellsOf(t *testing.T) {
+	daemon, next, own := testProcess(t), testProcess(t), testProcess(t)
+	bridge := NewRuntimeProcess([]int{testProcess(t), os.Getpid()})
+	inDaemon, inNext, pi := bridge.RunsIn("paseo", daemon), bridge.RunsIn("paseo", next), NewRuntimeProcess([]int{own, 1})
+	rows, none := listOf([]proto.Session{{SessionID: "s", Status: proto.StatusIdle}}), listOf(nil)
+	for _, c := range []struct {
+		name        string
+		do          func(s *SessionProcesses)
+		kept        string
+		soon, later int
+	}{
+		{"its bridge left", func(s *SessionProcesses) { s.List(inDaemon, false, rows); s.Left(inDaemon) }, "", daemon, 0},
+		{"its bridge is back with it", func(s *SessionProcesses) {
+			s.List(inDaemon, false, rows)
+			s.Left(inDaemon)
+			s.List(inDaemon, false, rows)
+		}, "", daemon, daemon},
+		{"its bridge is back without it", func(s *SessionProcesses) {
+			s.List(inDaemon, false, rows)
+			s.Left(inDaemon)
+			s.List(inDaemon, false, none)
+		}, "", 0, 0},
+		{"the daemon is another, which has it", func(s *SessionProcesses) {
+			s.List(inDaemon, false, rows)
+			s.Left(inDaemon)
+			s.List(inNext, false, rows)
+		}, "", next, next},
+		{"the daemon is another, which has it not", func(s *SessionProcesses) {
+			s.List(inDaemon, false, rows)
+			s.Left(inDaemon)
+			s.List(inNext, false, none)
+		}, "", daemon, 0},
+		{"kept from before the node started", func(*SessionProcesses) {}, inDaemon.kept(false), daemon, 0},
+		{"kept from before, listed since", func(s *SessionProcesses) { s.Where("s", inDaemon.kept(false)); s.List(inDaemon, false, rows) }, inDaemon.kept(false), daemon, daemon},
+		{"asked for, and never told of", func(s *SessionProcesses) { s.Start(inDaemon, "s"); s.List(inDaemon, false, none) }, "", daemon, 0},
+		{"asked for, and listed", func(s *SessionProcesses) { s.Start(inDaemon, "s"); s.List(inDaemon, false, rows) }, "", daemon, daemon},
+		{"in its runtime's own process, which left", func(s *SessionProcesses) { s.List(pi, true, rows); s.Left(pi) }, "", own, own},
+		{"in its runtime's own process, kept from before", func(*SessionProcesses) {}, pi.kept(true), own, own},
+	} {
+		now := time.Now()
+		s := SessionProcesses{now: func() time.Time { return now }}
+		c.do(&s)
+		in := func() int { pid, _ := VisitorProcessRunning(s.Where("s", c.kept)); return pid }
+		if got := in(); got != c.soon {
+			t.Errorf("%s: in %d, want %d", c.name, got, c.soon)
+		}
+		now = now.Add(unlistedFor)
+		for range 2 {
+			if got := in(); got != c.later {
+				t.Errorf("%s, a while later: in %d, want %d", c.name, got, c.later)
+			}
+		}
+	}
+}

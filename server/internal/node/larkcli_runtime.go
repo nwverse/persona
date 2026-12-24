@@ -64,7 +64,9 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 			return refuse("node-larkgate.runtime_denied")
 		}
 	}
-	if req.Guest || !n.localOwner(ctx, c) ||
+	if why := n.cannotTell(c); why != "" {
+		return nodeproto.CLIApproval{Reason: why}
+	} else if req.Guest || !n.localOwner(ctx, c) ||
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
 	}

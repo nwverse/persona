@@ -442,6 +442,9 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		out = append(out, s)
 	}
 	clear(list[len(out):]) // the rows left out hold no strings
+	if n != nil {
+		n.noteVisitorsAgents(h, out) // before anything sees them
+	}
 	return out
 }
 

@@ -102,7 +102,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if checkErr != nil {
 		return nil, nil, checkErr
 	}
-	piStart := visitor && p.Resume == "" && (p.Launcher == "pi-web" || p.Launcher == piAgent || h.agent() == piAgent)
+	given := visitor && nodekit.VisitorRuntime(ctx) != "" // under the id it is given, whatever kind of agent it runs
+	piStart := visitor && !given && p.Resume == "" && (p.Launcher == "pi-web" || p.Launcher == piAgent || h.agent() == piAgent)
 	if piStart && (!h.canPreparePiVisitor(p.Launcher) || p.Prompt != "" || len(p.Images) > 0) {
 		return nil, nil, nodekit.ErrVisitorMismatch
 	}

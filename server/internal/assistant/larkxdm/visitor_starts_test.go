@@ -89,7 +89,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 		}
 	}
 	refused := map[string]map[string]any{"conflicting launcher": {"launcher": "codex", "agent_type": "claude"}, "an agent_type": {"agent_type": "codex"}, "unknown launcher": {"launcher": "mystery"},
-		"Claude's desktop app": {"launcher": "claude-desktop"}, "a runtime engine's host": {"launcher": "claude", "host": "paseo"}}
+		"Claude's desktop app": {"launcher": "claude-desktop"}, "a runtime engine's host": {"launcher": "claude", "host": "cindy"}}
 	for name, p := range refused {
 		if err := start(s, "full", "session.start", p); err == nil || !strings.Contains(err.Error(), "picks its own") || p["session_id"] != nil {
 			t.Errorf("a visitor's start on %s was not refused: %v", name, err)
