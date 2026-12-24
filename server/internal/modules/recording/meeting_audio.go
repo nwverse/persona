@@ -555,6 +555,9 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	if rec.Kind == recordingwire.RecordingDay {
+		meta := newDayAudioPutLog(id, len(raw))
+		w = meta.wrap(w)
+		defer func() { s.logf("%s", meta.line()) }()
 		if !s.meetingWritable(r.Context(), e) {
 			apierr.WriteCode(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, i18n.Err("assistant-kb_routes.read_only"))
 			return
@@ -564,12 +567,18 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 			writeMeetingError(w, recordingwire.ErrBadAudio)
 			return
 		}
-		held, err := writersOf(e).PutDayAudio(id, int64(from), raw)
+		meta.fromSample = int64(from)
+		held, until, err := writersOf(e).PutDayAudioWithDeadline(id, int64(from), raw)
+		meta.audioUntil = dayAudioUntilRFC3339(until)
 		if err != nil {
 			writeMeetingError(w, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"held": held})
+		meta.heldSpans = len(held)
+		apierr.WriteJSON(w, map[string]any{
+			"held":        held,
+			"audio_until": dayAudioUntilRFC3339(until),
+		})
 		return
 	}
 	at, ok := audioAt(query.Get("at"))
