@@ -328,6 +328,10 @@ type LaunchResolveReq struct {
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
 	DeferUnhealthyKinds                                                                                                                                                                []string
+	// ExcludeFamilies restricts tier and fallback selection to candidates outside those model families.
+	ExcludeFamilies []string
+	// ExcludeLauncher and ExcludeModel exclude a failed Turn-1 (launcher, model) candidate during automatic failover.
+	ExcludeLauncher, ExcludeModel string
 	// KeepLegacyDefaults preserves launch defaults for dedicated review, repair, and recovery starts.
 	KeepLegacyDefaults bool
 	// RequireCompatibleEffort applies task effort preflight to dispatch entries that don't use tier quota routing.
@@ -689,7 +693,7 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 			return a
 		}
 	} // a provider Persona stores names its own kind below, which proves it
-	if managed, ok := c.ManagedNamed(ctx, launcher); ok {
+	if managed, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		k := managed.AgentType()
 		return StartAgent{Agent: k, Snapshot: k, Source: "persona"}
 	}
@@ -995,6 +999,25 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			modelDefs.Model, modelDefs.Effort = resolved.Model, resolved.Effort
 		}
 	}
+	if modelDefs.Launcher != "" && len(req.ExcludeFamilies) > 0 && !explicitSel && !spaceSel && pick == nil {
+		effModel := cmp.Or(modelDefs.Model, c.cachedLauncherDefaultModel(ctx, targetMachine, modelDefs.Launcher))
+		if familyExcluded(CandidateFamily(c.LauncherAgent(ctx, targetMachine, modelDefs.Launcher), effModel), req.ExcludeFamilies) {
+			if cands, cerr := c.LauncherCandidates(WithPoolMachine(ctx, targetMachine), fallbackPurpose); cerr == nil {
+				for _, cand := range cands {
+					candL, isL := strings.CutPrefix(strings.TrimSpace(cand.Provider), "launcher.")
+					if !isL || candL == "" || proto.IsExternalLauncher(candL) {
+						continue
+					}
+					candM := strings.TrimSpace(cand.Model)
+					candEff := cmp.Or(candM, c.cachedLauncherDefaultModel(ctx, targetMachine, candL))
+					if !familyExcluded(CandidateFamily(c.LauncherAgent(ctx, targetMachine, candL), candEff), req.ExcludeFamilies) {
+						modelDefs.Launcher, modelDefs.Model, modelDefs.Effort = candL, candM, strings.TrimSpace(cand.Effort)
+						break
+					}
+				}
+			}
+		}
+	}
 	if effLauncher := cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher); proto.IsExternalLauncher(effLauncher) {
 		return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("external-adapter.purpose_unsupported")
 	} else if slices.ContainsFunc(c.StoredLaunchers(ctx), func(sl StoredLauncher) bool {
@@ -1149,6 +1172,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	} else if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); defL != "" && targetMachine != "" && !hostRuntime && len(swapNotes) == 0 {
+		if scopeErr := c.LauncherScopeErr(ctx, targetMachine, defL); LocalNodeRefused(scopeErr) {
+			return assistantwire.ResolvedLaunchWire{}, pick, scopeErr // update that computer: no other launcher runs in its place
+		}
 		if mr, ok := d.Machines[targetMachine]; ok && (mr.Known || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) &&
 			(!launcherPresent(mr, defL) || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) {
 			c.host.PlacementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": defL})
@@ -1391,6 +1417,14 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	}
+	if len(req.ExcludeFamilies) > 0 {
+		effLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
+		effModel := cmp.Or(wire.EffectiveModel(), c.cachedLauncherDefaultModel(ctx, targetMachine, effLauncher))
+		if family := CandidateFamily(cmp.Or(wire.Agent, wire.Runtime, c.LauncherAgent(ctx, targetMachine, effLauncher)), effModel); familyExcluded(family, req.ExcludeFamilies) {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-start.candidate_family_excluded",
+				i18n.Args{"candidate": i18n.Verbatim(cmp.Or(effModel, effLauncher)), "family": i18n.Verbatim(family)})
+		}
+	}
 	return wire, pick, nil
 }
 
@@ -1515,6 +1549,8 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	if requestedPreset != "" || useDefaultRole {
 		facts := TierFacts{
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
+			ExcludeFamilies: req.ExcludeFamilies,
+			excludeLauncher: strings.TrimSpace(req.ExcludeLauncher), excludeModel: strings.TrimSpace(req.ExcludeModel),
 			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
 			runtimeOverride: strings.TrimSpace(draftIn.Runtime), channelOverride: strings.TrimSpace(draftIn.Channel),
 			launchRejected: rejected,

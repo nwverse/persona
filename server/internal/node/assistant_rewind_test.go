@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -362,20 +363,13 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	n.claudeV.set("2.1.322")
 
 	// Supervision round target is rejected as unsupported.
-	_, err := n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "sup1#0",
-		Restore:      RestoreConversation,
-	})
+	_, err := n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "sup1#0", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "Only your own messages") {
 		t.Fatalf("expected %s for supervision round, got %q (%v)", rewindUnsupported, code, err)
 	}
 
 	// Expected history mismatch is rejected with rewind_mismatch.
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID:    "u2#0",
-		ExpectedHistory: "stale.history.token",
-		Restore:         RestoreConversation,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", ExpectedHistory: "stale.history.token", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindMismatch {
 		t.Fatalf("expected %s for stale history, got %q (%v)", rewindMismatch, code, err)
 	}
@@ -385,10 +379,7 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	n.mu.Lock()
 	n.processes.Register(roundConversation, "", busyProc)
 	n.mu.Unlock()
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreConversation,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindBusy {
 		t.Fatalf("expected %s for busy process, got %q (%v)", rewindBusy, code, err)
 	}
@@ -398,10 +389,7 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	busyProc.busy = false
 	busyProc.written = []assistantInput{{text: "queued follow-up", queued: true, at: time.Now()}}
 	busyProc.mu.Unlock()
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreConversation,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindBusy {
 		t.Fatalf("expected %s for queued input, got %q (%v)", rewindBusy, code, err)
 	}
@@ -410,10 +398,7 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	n.mu.Unlock()
 
 	// code_and_conversation is rejected for assistant conversations.
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreCodeAndConv,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreCodeAndConv})
 	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "conversation-only rewind") {
 		t.Fatalf("expected %s for code_and_conversation, got %q (%v)", rewindUnsupported, code, err)
 	}
@@ -423,10 +408,7 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 		st.SegmentRetired = true
 		return true
 	})
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreConversation,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != proto.CodeRewindRetiredSegment {
 		t.Fatalf("expected %s for retired segment, got %q (%v)", proto.CodeRewindRetiredSegment, code, err)
 	}
@@ -439,25 +421,26 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	st, _ := n.state.get(roundConversation)
 	st.Guest = []string{"kb_search"}
 	n.state.put(roundConversation, st)
-	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreConversation,
-	})
+	_, err = n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "Guest conversations") {
 		t.Fatalf("expected %s for guest conversation, got %q (%v)", rewindUnsupported, code, err)
 	}
 	st.Guest = nil
 	n.state.put(roundConversation, st)
 
-	// Older Claude Code (< 2.1.322) is rejected with rewind_unsupported.
-	nOld, _, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.300"), false)
-	nOld.claudeV.set("2.1.300")
-	_, err = nOld.rewind(context.Background(), roundConversation, rewindOpts{
-		TargetItemID: "u2#0",
-		Restore:      RestoreConversation,
-	})
-	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "2.1.322") {
-		t.Fatalf("expected %s for old Claude version, got %q (%v)", rewindUnsupported, code, err)
+	// Older Claude Code (< 2.1.322) is rejected with rewind_unsupported, by the transcript's version or, without one, by
+	// the installed one: 2.1.322 was read long ago, so a current version is waited for before anything is saved.
+	withClaudeVersion(t, "2.1.300")
+	for _, inTranscript := range []string{"2.1.300", ""} {
+		nOld, _, _ := claudeRewindTestNode(t, rewindAssistantTranscript(inTranscript), false)
+		synctest.Test(t, func(*testing.T) { nOld.claudeV.set("2.1.322") }) // in the year 2000
+		_, err = nOld.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation})
+		if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "2.1.322") {
+			t.Fatalf("expected %s for old Claude version, got %q (%v)", rewindUnsupported, code, err)
+		}
+		if st, _ := nOld.state.get(roundConversation); st.PendingRewindAnchor != "" || st.PendingRewindCutUUID != "" {
+			t.Fatalf("a refused rewind was saved: %+v", st)
+		}
 	}
 }
 

@@ -292,40 +292,42 @@ func ownerTextRequestsRecurringEdit(text, targetID, targetTitle, cronExpr string
 // Task so no-op detection and stale-edit checks ignore runtime-only timestamps
 // (LastRun, LastStatus, etc.) while catching any real schedule/prompt change.
 type taskDefinitionSnapshot struct {
-	Tags               []string      `json:"tags,omitempty"`
-	Title              string        `json:"title,omitempty"`
-	Prompt             string        `json:"prompt,omitempty"`
-	Repeat             string        `json:"repeat,omitempty"`
-	Time               string        `json:"time,omitempty"`
-	Weekdays           []int         `json:"weekdays,omitempty"`
-	Cron               string        `json:"cron,omitempty"`
-	EveryMinutes       int           `json:"every_minutes,omitempty"`
-	At                 time.Time     `json:"at,omitzero"`
-	Enabled            bool          `json:"enabled"`
-	Report             bool          `json:"report,omitempty"`
-	Push               string        `json:"push,omitempty"`
-	Inbox              string        `json:"inbox,omitempty"`
-	Until              time.Time     `json:"until,omitzero"`
-	CatchUpMinutes     int           `json:"catch_up_window_minutes,omitempty"`
-	RunIf              *RoutineCheck `json:"run_if,omitempty"`
-	FreshEachRun       bool          `json:"fresh_each_run,omitempty"`
-	TodoID             string        `json:"todo_id,omitempty"`
-	StallPolicy        string        `json:"stall_policy,omitempty"`
-	PageID             string        `json:"page_id,omitempty"`
-	Tier               string        `json:"tier,omitempty"`
-	Delivery           *TaskDelivery `json:"delivery,omitempty"`
-	SessionID          string        `json:"session_id,omitempty"`
-	PromptSelections   bool          `json:"prompt_selections,omitempty"`
-	ExecutionMachineID string        `json:"execution_machine_id,omitempty"`
-	Cwd                string        `json:"cwd,omitempty"`
-	Launcher           string        `json:"launcher,omitempty"`
-	Model              string        `json:"model,omitempty"`
-	PermissionMode     string        `json:"permission_mode,omitempty"`
-	Effort             string        `json:"effort,omitempty"`
-	Space              string        `json:"space,omitempty"`
-	Facts              bool          `json:"facts,omitempty"`
-	WakeOn             *TaskWakeOn   `json:"wake_on,omitempty"`
-	Visitor            bool          `json:"visitor,omitempty"`
+	Tags               []string                   `json:"tags,omitempty"`
+	Title              string                     `json:"title,omitempty"`
+	Mode               string                     `json:"mode,omitempty"`
+	Script             *proto.ScheduledScriptSpec `json:"script,omitempty"`
+	Prompt             string                     `json:"prompt,omitempty"`
+	Repeat             string                     `json:"repeat,omitempty"`
+	Time               string                     `json:"time,omitempty"`
+	Weekdays           []int                      `json:"weekdays,omitempty"`
+	Cron               string                     `json:"cron,omitempty"`
+	EveryMinutes       int                        `json:"every_minutes,omitempty"`
+	At                 time.Time                  `json:"at,omitzero"`
+	Enabled            bool                       `json:"enabled"`
+	Report             bool                       `json:"report,omitempty"`
+	Push               string                     `json:"push,omitempty"`
+	Inbox              string                     `json:"inbox,omitempty"`
+	Until              time.Time                  `json:"until,omitzero"`
+	CatchUpMinutes     int                        `json:"catch_up_window_minutes,omitempty"`
+	RunIf              *RoutineCheck              `json:"run_if,omitempty"`
+	FreshEachRun       bool                       `json:"fresh_each_run,omitempty"`
+	TodoID             string                     `json:"todo_id,omitempty"`
+	StallPolicy        string                     `json:"stall_policy,omitempty"`
+	PageID             string                     `json:"page_id,omitempty"`
+	Tier               string                     `json:"tier,omitempty"`
+	Delivery           *TaskDelivery              `json:"delivery,omitempty"`
+	SessionID          string                     `json:"session_id,omitempty"`
+	PromptSelections   bool                       `json:"prompt_selections,omitempty"`
+	ExecutionMachineID string                     `json:"execution_machine_id,omitempty"`
+	Cwd                string                     `json:"cwd,omitempty"`
+	Launcher           string                     `json:"launcher,omitempty"`
+	Model              string                     `json:"model,omitempty"`
+	PermissionMode     string                     `json:"permission_mode,omitempty"`
+	Effort             string                     `json:"effort,omitempty"`
+	Space              string                     `json:"space,omitempty"`
+	Facts              bool                       `json:"facts,omitempty"`
+	WakeOn             *TaskWakeOn                `json:"wake_on,omitempty"`
+	Visitor            bool                       `json:"visitor,omitempty"`
 }
 
 func canonicalTaskDefinition(t Task) []byte {
@@ -338,6 +340,8 @@ func canonicalTaskDefinition(t Task) []byte {
 	raw, _ := json.Marshal(taskDefinitionSnapshot{
 		Tags:               t.Tags,
 		Title:              t.Title,
+		Mode:               t.Mode,
+		Script:             t.Script,
 		Prompt:             t.Prompt,
 		Repeat:             t.Repeat,
 		Time:               t.Time,

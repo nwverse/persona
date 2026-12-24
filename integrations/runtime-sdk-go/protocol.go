@@ -553,6 +553,7 @@ type DriverModelsResult struct {
 
 // DriverInvokeRequest is the optional request payload for driver.invoke.
 type DriverInvokeRequest struct {
+	Launcher  string            `json:"launcher,omitempty"`
 	Model     string            `json:"model,omitempty"`
 	Prompt    string            `json:"prompt"`
 	System    string            `json:"system,omitempty"`
