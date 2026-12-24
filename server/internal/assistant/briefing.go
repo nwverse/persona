@@ -153,7 +153,9 @@ func (s *Service) briefAsked(f *briefFacts, shown []string) {
 		for _, id := range shown {
 			if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
 				a.RemindedAt = time.Now().UTC()
-				a.ForBriefing = false // one that waited for a briefing is put to the owner on this card (decision_wait.go)
+				if a.ForBriefing { // put to the owner on this card: the wait ends, and it stays theirs for a while (WithOwner)
+					a.ForBriefing, a.PushedAt = false, time.Now().UTC()
+				}
 			}
 		}
 		s.saveAcceptLocked(ctx)

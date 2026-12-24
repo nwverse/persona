@@ -50,7 +50,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
-    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-update", "hub-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site", "workflow-board",
+    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site", "workflow-board",
   ]],
   ["models", { category: "models" }, [
     "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-execution-channels", "settings-model-groups", "model-profiles",
@@ -60,7 +60,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
     "hide-dispatched-agents",
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
-    "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions",
+    "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions", "hide-dispatched-agents",
   ]],
   ["knowledge", { category: "knowledge" }, [
     "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
@@ -136,6 +136,7 @@ describe("Settings v2 search destinations", () => {
     ["settings-assistantsettings.dictation_engine", "voice", "voice-dictation"],
     ["settings-assistantsettings.meeting_attendance", "recording", "meetings"],
     ["settings-assistantsettings.meeting_transcription_title", "recording", "meetings"],
+    ["settings-assistantsettings.meeting_companion_title", "recording", "meeting-companion"],
     ["settings-assistantsettings.meeting_quiet_reminder", "recording", "meeting-reminders"],
     ["settings-assistantsettings.recordings_title", "recording", "recordings"],
   ])("opens %s in its capability detail", (key, module, anchor) => {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -29,10 +30,10 @@ import (
 // costs; anything less is refused and the supervisor decides, sends the work back or closes it. The hub, not the
 // model, adds where the task came from and where it stands. A decision that can be undone takes its recommendation
 // after decisionDefaultAfter unless the review set its own deadline (decision_deadline.go); one that cannot, or that
-// other people will see, is never taken and is raised again once a day. One older than decisionRecheckAfter goes back
-// to its supervisor once to confirm its facts (recheck), and a needs_user task with nothing the owner can answer goes
-// back once to be restated (undecidable). Besides its options every decision takes three fixed answers that say the
-// owner cannot answer it; each goes to the supervisor as a signal (owner_cannot_answer) and is counted.
+// other people will see, is never taken. One older than decisionRecheckAfter goes back to its supervisor once to confirm
+// its facts (recheck), never before the owner was told of it (decision_wait.go), and a needs_user task with nothing the
+// owner can answer goes back once to be restated (undecidable). Besides its options every decision takes three fixed
+// answers that say the owner cannot answer it; each goes to the supervisor as a signal (owner_cannot_answer) and is counted.
 
 // Why only the owner can decide (task_review why_owner).
 const (
@@ -988,9 +989,10 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 	return eligible
 }
 
-// sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once. Until a fresh review
-// re-issues one, its old facts leave every owner queue and cannot be answered, defaulted or pushed again. A persisted
-// recheck from an older release gets the matching review marker without another signal.
+// sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once, one that waited for a
+// briefing not before the owner was told of it and had time to answer (WithOwner). Until a fresh review re-issues one,
+// its old facts leave every owner queue and cannot be answered, defaulted or pushed again. A persisted recheck from an
+// older release gets the matching review marker without another signal.
 func (s *Service) sweepDecisionAges(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1003,7 +1005,7 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
 			continue
 		}
-		if !decisionRecheckDue(&a, now) {
+		if !decisionRecheckDue(&a, now) || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now) {
 			continue
 		}
 		if t, ok := s.todoNow(w.todo); ok && s.reporterStopped(ctx, t.Origin) {

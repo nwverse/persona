@@ -573,3 +573,78 @@ func TestClaimPromotedDirectionRevalidatesConcurrentTransferToMain(t *testing.T)
 		t.Fatalf("raced task ended in contradictory state: supervisor=%q direction_id=%q, want (main-0001, \"\")", racedSup, racedDir)
 	}
 }
+
+func TestMakeDirectionAttachesSupervisionToClaimedUnsupervisedAgentTask(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", []string{"dir-a"})
+	now := time.Now().UTC().Truncate(time.Second)
+	g.Put(t, st, settings.DirectionsKey, map[string]any{
+		"dir-a": map[string]any{"machine_id": "mac", "by": "user", "at": now.Add(-time.Hour), "name": "Dir A"},
+	})
+
+	// Seed an open unsupervised quiet task with an idle finished linked worker, plus a plain unsupervised checklist
+	// to-do with no linked agent.
+	for _, row := range []db.TodoRow{
+		{ID: "todo_unsup_agent", Title: "Finished quiet worker", Origin: "side-0001", Quiet: true, DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_unsup_plain", Title: "Plain checklist item", Origin: "side-0001", DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_unsup_agent", "mac", "done-worker", "Worker", "/repo", "claude", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	idleWorker := codingAgent("done-worker", proto.StatusIdle)
+	idleWorker.State = proto.StateIdle
+	svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("side-0001"), idleWorker)
+
+	doJSON(t, svc, http.MethodPost, "/api/v1/assistant/directions/side-0001/make", `{"title":"Promoted Side"}`, http.StatusOK)
+
+	if dir, _ := todoDirInStore(t, st, "todo_unsup_agent"); dir != "side-0001" {
+		t.Fatalf("todo_unsup_agent direction = %q, want side-0001", dir)
+	}
+	if dir, _ := todoDirInStore(t, st, "todo_unsup_plain"); dir != "side-0001" {
+		t.Fatalf("todo_unsup_plain direction = %q, want side-0001", dir)
+	}
+
+	st.tmu.Lock()
+	agentSup, hasAgentSup := st.sups["todo_unsup_agent"]
+	_, hasPlainSup := st.sups["todo_unsup_plain"]
+	st.tmu.Unlock()
+	if !hasAgentSup || agentSup.Supervisor != "side-0001" || agentSup.SupervisorSource != "plan" {
+		t.Fatalf("claimed unsupervised agent task supervision = (ok=%v, %+v), want supervisor=side-0001 source=plan", hasAgentSup, agentSup)
+	}
+	if hasPlainSup {
+		t.Fatal("claimed plain checklist to-do without active agents should stay unsupervised")
+	}
+
+	// Verify startup backfill also attaches supervision to a stranded unsupervised agent task for an active direction
+	// (created strictly before dir-a's promotion timestamp).
+	strandedAt := now.Add(-2 * time.Hour)
+	if err := st.CreateTodo(ctx, db.TodoRow{
+		ID: "todo_stranded_agent", Title: "Stranded worker before promotion", Origin: "dir-a", Quiet: true,
+		DirectionID: "", DirectionStored: true, CreatedAt: strandedAt, UpdatedAt: strandedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_stranded_agent", "mac", "done-worker-2", "Worker 2", "/repo", "claude", "", "", "", strandedAt); err != nil {
+		t.Fatal(err)
+	}
+	idleWorker2 := codingAgent("done-worker-2", proto.StatusIdle)
+	idleWorker2.State = proto.StateIdle
+	svc2, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("side-0001"), idleWorker, idleWorker2)
+	doJSON(t, svc2, http.MethodGet, "/api/v1/todos", "", http.StatusOK)
+
+	if dir, _ := todoDirInStore(t, st, "todo_stranded_agent"); dir != "dir-a" {
+		t.Fatalf("backfilled todo_stranded_agent direction = %q, want dir-a", dir)
+	}
+	st.tmu.Lock()
+	strandedSup, hasStrandedSup := st.sups["todo_stranded_agent"]
+	st.tmu.Unlock()
+	if !hasStrandedSup || strandedSup.Supervisor != "dir-a" || strandedSup.SupervisorSource != "plan" {
+		t.Fatalf("backfilled unsupervised agent task supervision = (ok=%v, %+v), want supervisor=dir-a source=plan", hasStrandedSup, strandedSup)
+	}
+}

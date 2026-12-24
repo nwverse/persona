@@ -113,8 +113,8 @@ type acceptAsk struct {
 	// (checkDecided).
 	Check string `json:"check,omitempty"`
 	// ForBriefing: a decision that can wait (#4930, decision_wait.go), raised without a push and without a card, while
-	// it waits for a briefing to bring it to the owner; cleared once one did, or once it was pushed after all, at
-	// PushedAt: its card is due from then (retryAcceptance).
+	// it waits for a briefing to bring it to the owner; cleared once one did, or once it was pushed after all, either way
+	// at PushedAt: a pushed one's card is due from then (retryAcceptance), and it stays the owner's for a while (WithOwner).
 	ForBriefing bool      `json:"for_briefing,omitempty"`
 	PushedAt    time.Time `json:"pushed_at,omitzero"`
 	// RaisedBy: while a decision is held for a briefing, the conversation that raised it when the main conversation is
