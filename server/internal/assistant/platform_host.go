@@ -236,7 +236,7 @@ func (h settingsHost) PrepareTemplateSetting(ctx context.Context, key, action st
 	title := settingCardTitle(o, l)
 	ch, err := h.s.prepareOwnSettingAction(ctx, o, action, value)
 	if err != nil {
-		return settings.NewTemplateAction(title, "", nil, nil), true, true, err
+		return settings.NewTemplateAction(title, "", nil, nil), true, !settings.IsTemplatePrepareFailure(ctx, h.s.store(), o.Key, err, errAssistantSettingsUnread), err
 	}
 	if ch == nil || ch.apply == nil {
 		var summary string
