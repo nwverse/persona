@@ -514,7 +514,7 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 				}
 			}
 		} else if cfg != nil {
-			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes))
+			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)
 		}
 		if len(r.Drops) > 0 {
 			ps.logf("plugin %s: memory.entries: ignored undecodable applicability dimensions (entries kept): %s",

@@ -3,18 +3,15 @@ package kbtools
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const semanticSearchTimeout = 1500 * time.Millisecond
@@ -52,9 +49,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if query == "" {
 		return nil
 	}
-	space, known := "", true
+	space := ""
 	if caller != nil {
-		space, known = caller.Space, caller.Known
+		space = caller.Space
 	}
 	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
 	defer cancel()
@@ -66,30 +63,17 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	for _, read := range reads {
 		sources = append(sources, memoryapp.ReadSource(read.Extension, read.Contribution, read.Dataset, read.Name, read.Pages, read.Drops, read.SceneMatched, read.Err != nil))
 	}
-	merged := memoryapp.MergeSources(sources)
-	if len(merged.Entries()) == 0 {
-		return nil
-	}
-	visible := make([]proto.AssistantEntry, 0, len(merged.Entries()))
-	for _, entry := range merged.Entries() {
-		visible = append(visible, entry.Assistant(""))
-	}
-	candidates := memoryapp.RecallCandidates(merged.Entries(), visible)
-	selected := memrecall.Automatic(query).InSpace(space, known, candidates).Select(
-		memrecall.RecallSNREnabled(os.Getenv), candidates, "", "", nil, "", semanticSearchMaxBytes, normalizeSearchText)
-	byID := make(map[string]memoryapp.Entry, len(merged.Entries()))
-	for _, entry := range merged.Entries() {
-		byID[memoryapp.ExtensionEntryIDPrefix+entry.ID()] = entry
-	}
-	remaining := semanticSearchMaxBytes
+	merged := memoryapp.MergeSearchSources(sources)
+	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
 	seen := make(map[string]bool)
 	var out []assistantwire.KBSemanticMatch
-	for _, picked := range selected {
-		entry, ok := byID[picked.ID()]
-		if !ok || !searchSourceMatches(entry.SourceRef(), kind, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
+	for _, entry := range merged.Entries() {
+		picked := entry.Assistant("")
+		if picked.OriginSpace != space || len(picked.Category) != 0 ||
+			!searchSourceMatches(entry.SourceRef(), kind, space, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
 			continue
 		}
-		match := assistantwire.KBSemanticMatch{Engine: picked.Extension(), ID: proto.AssistantEntryID(picked.ID()), Text: picked.Text()}
+		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
 		key := normalizeSearchText(match.Text)
 		if seen[key] {
 			continue
@@ -108,7 +92,10 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	return out
 }
 
-func searchSourceMatches(ref, kind string, messages bool) bool {
+func searchSourceMatches(ref, kind, space string, messages bool) bool {
+	if sourceKind, _, ok := kb.SummarySourceEntity(ref); ok {
+		return space == "" && (kind == "" || kind == sourceKind)
+	}
 	if kb.SearchPathMatches(ref, kind, messages) {
 		return true
 	}
@@ -162,6 +149,10 @@ func normalizeSearchText(text string) string {
 func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if e == nil {
 		return false
+	}
+	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
+		sensitive, category, exists := e.EntitySensitivity(kind, id)
+		return exists && !kb.DocSensitive(sensitive, category)
 	}
 	if docID, ok := strings.CutPrefix(ref, "remember-"); ok && safeOpaqueSegment(docID) {
 		sensitive, category, _ := e.EntitySensitivity(kb.KindDoc, docID)

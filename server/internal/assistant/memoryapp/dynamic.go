@@ -128,7 +128,13 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 
 // BatchOf validates and orders one source. A missing classification is
 // trusted only when every page promises to supply it.
-func BatchOf(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, standingBytes int, drops map[string]int) {
+func BatchOf(pages []wire.MemoryEntriesResult) ([]Entry, bool, int, map[string]int) {
+	entries, tagged, standingBytes, drops := validatedBatch(pages)
+	orderEntriesForAssembly(entries)
+	return entries, tagged, standingBytes, drops
+}
+
+func validatedBatch(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, standingBytes int, drops map[string]int) {
 	tagged = len(pages) > 0
 	seen := map[string]bool{}
 	for _, p := range pages {
@@ -144,8 +150,11 @@ func BatchOf(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, st
 			entries = append(entries, e)
 		}
 	}
-	memrecall.OrderForAssembly(entries, func(e Entry) bool { return e.record.Standing }, func(e Entry) int { return e.record.Rank })
 	return entries, tagged, standingBytes, drops
+}
+
+func orderEntriesForAssembly(entries []Entry) {
+	memrecall.OrderForAssembly(entries, func(e Entry) bool { return e.record.Standing }, func(e Entry) int { return e.record.Rank })
 }
 
 // RecallCandidates uses the source text for relevance, and the guarded text

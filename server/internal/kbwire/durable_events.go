@@ -30,7 +30,7 @@ type DurableSourceRef struct {
 	Day            string         `json:"day,omitempty"`
 	Digest         string         `json:"digest"`
 	ObservedAt     time.Time      `json:"observed_at"`
-	// Kind distinguishes chat archive segments from explicit owner remembers. Empty means chat, the original shape.
+	// Kind distinguishes chat archive segments, owner remembers, and user-edited summaries. Empty means chat.
 	Kind string `json:"kind,omitempty"`
 	// DocID and Revision locate a memory_remember document. Chat refs leave them empty.
 	DocID    DocID `json:"doc_id,omitempty"`
@@ -48,6 +48,8 @@ const (
 	DurableSourceChat = "chat"
 	// SourceRemember is an explicit owner memory document. Its revision increases with each user-visible edit.
 	SourceRemember = "memory_remember"
+	// SourceSummary is a user-edited summary of a project or chat.
+	SourceSummary = "kb_summary"
 )
 
 type SourceEventKind string

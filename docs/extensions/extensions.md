@@ -1865,8 +1865,8 @@ has its own timeout and backoff. Disabling or removing an installation withdraws
 changing the approved permissions requires a matching grant. Restart the manager after editing its configuration.
 An explicit empty selection stops scoped reads without restoring implicit discovery.
 
-**Experimental primary archive retain.** The manager may also deliver committed chat archive events to the primary
-memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
+**Experimental primary archive retain.** The manager may also deliver committed knowledge-base source events to the
+primary memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
 `owner_id` (an opaque namespace agreed with the engine), the main space in `spaces` (`""`), and
 `"assistant_only"` in `write_visibility`. The contribution must declare `retain` in its `memory_sources.methods`.
 This is a private host experiment using the existing optional method declaration. Legacy readers and supplemental
@@ -1889,8 +1889,14 @@ exponential retry delay. Replay checks the current archive identity, retained ma
 epoch. Deleting a source removes its staged retry metadata as well, including for a stopped writer. A dataset with an
 outstanding deletion receipt cannot receive retain calls. Source collection and compression continue independently.
 Disabling the writer stops the consumer and keeps its checkpoint. Restart the manager after editing the configuration.
-The initial event coverage is the live chat archive and its committed source updates. Existing durable receipts can
-be replayed under the current grant.
+Source events cover live chat archives, explicit `memory_remember` documents, and project or chat summaries directly
+edited through `kb_update` in the owner's main space. Summary events identify the file revision, and the checkpoint
+keeps only its reference and size. The consumer reloads the file and its current classification before dispatch.
+Superseded, deleted, and sensitive summaries are skipped. Later revisions of a summary use the same provider document
+identity. Existing durable receipts can be replayed under the current grant.
+
+`kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
+and source sensitivity. It packs deduplicated matches in the provider's relevance order within a 3 KiB JSON budget.
 
 Each entry (`MemoryEntry`):
 

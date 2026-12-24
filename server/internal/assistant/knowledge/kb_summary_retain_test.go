@@ -1,0 +1,113 @@
+package knowledge
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+func TestMemoryRetainDeliversOnlyCurrentProjectSummary(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC()
+	var delivered []kbwire.RetainMaterial
+	var positions []kbwire.EventPosition
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(event kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		delivered = append(delivered, material)
+		positions = append(positions, event.Position)
+		if len(delivered) == 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "bridge", "Desk testing is underway.", nil)
+	stream := sourceEventHead(t, e, 1)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stage original revision: settled=%d, %v", n, err)
+	}
+	state, err := store.KBRetainCheckpoint(t.Context(), stream, p.consumer)
+	if err != nil || state.Progress == nil || state.Progress.Pending == nil || state.Progress.Pending.Metadata != "" || state.Progress.Pending.Content != "" {
+		t.Fatalf("pending summary must keep only the reference: %+v, %v", state, err)
+	}
+	putRetainSummary(t, e, "bridge", "Field testing has started.", nil)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now.Add(time.Minute)); n != 2 || err != nil {
+		t.Fatalf("settle original and updated revision: %d, %v", n, err)
+	}
+	if !slices.Equal(positions, []kbwire.EventPosition{1, 2}) || len(delivered) != 2 ||
+		delivered[1].Content != "Field testing has started.\n" || delivered[1].Categories == nil || len(delivered[1].Categories) != 0 ||
+		delivered[1].Ref.SourceID != delivered[0].Ref.SourceID || delivered[1].Ref.SourceEpoch != delivered[0].Ref.SourceEpoch {
+		t.Fatalf("original summary replayed or updated document changed identity: positions=%v materials=%+v", positions, delivered)
+	}
+	state, err = store.KBRetainCheckpoint(t.Context(), stream, p.consumer)
+	if err != nil || state.Position != 2 || state.Progress != nil {
+		t.Fatalf("updated summary was not acknowledged: %+v, %v", state, err)
+	}
+}
+
+func TestMemoryRetainSkipsClassifiedAndDeletedKBSummaries(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var checked [][]string
+	p := &retainTestProvider{configured: true, consumer: "writer", allow: func(cats []string) bool {
+		checked = append(checked, slices.Clone(cats))
+		return true
+	}, write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		t.Fatalf("provider received an ineligible summary: %s", m.Ref.SourceID)
+		return nil
+	}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "restricted", "A restricted report.", []string{"health"})
+	putRetainSummary(t, e, "reclassified", "A report later marked sensitive.", nil)
+	if _, err := e.ApplyUser(kb.KindProject, "reclassified", kb.UserUpdate{SensitiveCategories: []string{"finance"}}); err != nil {
+		t.Fatal(err)
+	}
+	putRetainSummary(t, e, "removed", "An obsolete report.", nil)
+	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stream := sourceEventHead(t, e, 3)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 3 || err != nil {
+		t.Fatalf("settle ineligible receipts: %d, %v", n, err)
+	}
+	if len(checked) != 2 || !slices.Equal(checked[0], []string{"health"}) || !slices.Equal(checked[1], []string{"finance"}) {
+		t.Fatalf("retain did not check the current classification: %v", checked)
+	}
+	if position, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || position != 3 {
+		t.Fatalf("ineligible receipts blocked the queue: %d, %v", position, err)
+	}
+}
+
+func TestMemoryRetainChatSummaryKeepsConnectorOwnership(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	id := kb.ChatID("example", "thread")
+	if err := e.Store.PutChat(&kb.Chat{ID: id, Name: "Example", Source: "example", SourceID: "thread", Connector: "example-connector"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUserWithRetain(kb.KindChat, id, kb.UserUpdate{Update: kb.Update{Summary: "An owner-written summary."}}); err != nil {
+		t.Fatal(err)
+	}
+	var got kbwire.RetainMaterial
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		got = material
+		return nil
+	}}
+	c.BindExtensions(p)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 1 || err != nil {
+		t.Fatalf("consume chat summary: %d, %v", n, err)
+	}
+	if got.Ref.SourceID != kbwire.SourceID("chat:"+id) || got.Ref.ChatID != kbwire.ArchiveChatID(id) ||
+		got.Connector != "example-connector" || got.ArchiveSource != "example" || got.Content != "An owner-written summary.\n" {
+		t.Fatalf("unexpected chat summary material: %+v", got)
+	}
+}
+
+func putRetainSummary(t *testing.T, e *kb.Engine, id, text string, cats []string) {
+	t.Helper()
+	if _, err := e.ApplyUserWithRetain(kb.KindProject, id, kb.UserUpdate{Update: kb.Update{Summary: text}, SensitiveCategories: cats}); err != nil {
+		t.Fatal(err)
+	}
+}

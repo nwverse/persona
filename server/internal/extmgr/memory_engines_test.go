@@ -317,6 +317,18 @@ func waitMemorySignal(t *testing.T, c <-chan struct{}, label string) {
 	}
 }
 
+func TestPrimaryMemorySearchBudgetFollowsProviderRank(t *testing.T) {
+	read := MemorySourceRead{Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "old-rule", Rank: 900, Standing: true, Status: "active", Text: "old rule"},
+		{ID: "decision", Rank: 1000, Status: "active", Text: "decision"},
+	}}}}
+	used := trimMemoryEngineRead(&read, "", len("decision"), false)
+	if used != len("decision") {
+		t.Fatalf("read consumed %d bytes", used)
+	}
+	assertMemoryText(t, []MemorySourceRead{read}, "decision")
+}
+
 func TestMemoryEnginePriorityAndBudgetIgnoreCompletionOrder(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	for _, id := range []string{"qa-primary", "qa-overlay"} {

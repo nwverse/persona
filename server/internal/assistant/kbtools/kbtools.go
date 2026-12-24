@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -364,7 +365,11 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if a.Kind == kb.KindProject {
 			undo = e.TreeUndo(a.ID, a.UserUpdate)
 		}
-		id, err := e.ApplyUser(a.Kind, a.ID, a.UserUpdate)
+		apply := e.ApplyUser
+		if !a.NotOwner && canRetainSummary(ctx) {
+			apply = e.ApplyUserWithRetain
+		}
+		id, err := apply(a.Kind, a.ID, a.UserUpdate)
 		if err != nil {
 			// The tombstones are already durable. The root turns a non-nil tool error into the model-visible failure
 			// text from err.Error(), so carry the retire receipt on the error instead of dropping it (S4): the model
@@ -393,6 +398,14 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		return out, nil
 	}
 	return "", fmt.Errorf("unknown tool %s", name)
+}
+
+func canRetainSummary(ctx context.Context) bool {
+	if !memoryPersonal(ctx) || requestrole.Outward(ctx) || meetingtools.IsRoomScope(ctx) {
+		return false
+	}
+	caller := kbrel.CallerFromContext(ctx)
+	return caller == nil || caller.Known && !caller.Guest && !caller.NoKBWrite && caller.Space == ""
 }
 
 // kbUpdateHasOtherFields reports whether the kb_update payload carries any field besides kind, id and

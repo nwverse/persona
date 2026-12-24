@@ -2,12 +2,23 @@ package kbtools
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
 )
+
+type semanticReadFunc func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult
+
+func (semanticReadFunc) PrimaryMemoryConfigured() bool { return true }
+func (f semanticReadFunc) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, params wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+	return []extmgr.MemorySourceRead{{Extension: "example-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true, Pages: f(params)}}
+}
 
 type semanticMemoryReader struct{}
 
@@ -33,6 +44,109 @@ func TestKBSearchIncludesPrimarySemanticResults(t *testing.T) {
 	if !strings.Contains(out, `"semantic_results"`) || !strings.Contains(out, "Hindsight semantic result") {
 		t.Fatalf("semantic result missing: %s", out)
 	}
+}
+
+func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
+	h := newHost(t)
+	const second = "The warehouse sign-off arrived Tuesday."
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "decision", Text: strings.Repeat("Use the west gate. ", 26), Rank: 1000, SourceRef: "docs/decision.json", Status: "active"},
+			{ID: "escaped", Text: strings.Repeat(`"`, 1600), Rank: 999, SourceRef: "docs/big.json", Status: "active"},
+			{ID: "sign-off", Text: second, Rank: 998, SourceRef: "docs/sign-off.json", Status: "active"},
+			{ID: "duplicate", Text: strings.ReplaceAll(strings.ToUpper(second), " ", "  "), Rank: 997, SourceRef: "docs/duplicate.json", Status: "active"},
+			{ID: "old-rule", Text: strings.Repeat("Release procedure. ", 145), Rank: 996, Standing: true, SourceRef: "docs/old-rules.json", Status: "active"},
+		}}}
+	})
+	out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := semanticResults(t, out)
+	if len(matches) != 2 || !strings.HasSuffix(string(matches[0].ID), "/decision") || !strings.HasSuffix(string(matches[1].ID), "/sign-off") {
+		t.Fatalf("semantic order or deduplication changed: %+v", matches)
+	}
+}
+
+func TestKBSearchSemanticKeepsSpaceAndSourcePermissions(t *testing.T) {
+	h := newHost(t)
+	for _, project := range []struct {
+		id         string
+		categories []string
+	}{
+		{id: "ordinary"},
+		{id: "restricted", categories: []string{"health"}},
+	} {
+		if _, err := h.e.ApplyUser(kb.KindProject, project.id, kb.UserUpdate{SensitiveCategories: project.categories}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const space = "studio"
+	reads := 0
+	reader := semanticReadFunc(func(params wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+		reads++
+		if params.Space != space {
+			t.Fatalf("provider queried in space %q, want %q", params.Space, space)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "other-space", Text: "Other space", SourceRef: "projects/ordinary/summary.md", OriginSpace: "outside", Status: "active"},
+			{ID: "main-space", Text: "Main space", SourceRef: "projects/ordinary/summary.md", Status: "active"},
+			{ID: "main-summary", Text: "Main summary ref marked as other space", SourceRef: "project:ordinary", OriginSpace: space, Status: "active"},
+			{ID: "sensitive-path", Text: "Sensitive source path", SourceRef: "projects/restricted/summary.md", OriginSpace: space, Status: "active"},
+			{ID: "sensitive-provider", Text: "Classified by provider", SourceRef: "projects/ordinary/summary.md", OriginSpace: space, Categories: []string{"health"}, Status: "active"},
+			{ID: "wrong-kind", Text: "A document", SourceRef: "docs/ordinary.json", OriginSpace: space, Status: "active"},
+			{ID: "allowed", Text: "Visible in this space", SourceRef: "projects/ordinary/summary.md", OriginSpace: space, Status: "active"},
+		}}}
+	})
+	component := NewWithSync(h, reader)
+	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: space})
+	args := []byte(`{"query":"studio notes","kind":"projects","limit":1}`)
+	out, err := component.Tool(ctx, "kb_search", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := semanticResults(t, out)
+	if len(matches) != 1 || matches[0].Text != "Visible in this space" {
+		t.Fatalf("semantic read crossed a permission boundary: %+v", matches)
+	}
+	for _, denied := range []context.Context{
+		kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: space, Guest: true}),
+		kbrel.WithCaller(t.Context(), kbrel.Caller{Space: space}),
+		WithMemoryPersonal(ctx, false),
+	} {
+		out, err := component.Tool(denied, "kb_search", args)
+		if err != nil || len(semanticResults(t, out)) != 0 {
+			t.Fatalf("restricted caller received semantic results: %s, %v", out, err)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("restricted callers queried the memory provider: %d calls", reads)
+	}
+	if searchSourceNotSensitive(h.e, "project:restricted") || searchSourceNotSensitive(h.e, "project:missing") || !searchSourceNotSensitive(h.e, "project:ordinary") {
+		t.Fatal("entity summary source ID did not resolve to the current project classification")
+	}
+}
+
+func semanticResults(t *testing.T, output string) []assistantwire.KBSemanticMatch {
+	t.Helper()
+	header, _, _ := strings.Cut(output, "\n")
+	var parsed struct {
+		Matches json.RawMessage `json:"semantic_results"`
+	}
+	if err := json.Unmarshal([]byte(header), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Matches) == 0 {
+		return nil
+	}
+	if len(parsed.Matches) > semanticSearchMaxBytes {
+		t.Fatalf("semantic_results used %d encoded bytes", len(parsed.Matches))
+	}
+	var matches []assistantwire.KBSemanticMatch
+	if err := json.Unmarshal(parsed.Matches, &matches); err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }
 
 func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {

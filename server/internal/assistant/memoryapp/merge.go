@@ -42,7 +42,16 @@ func (m Merged) Failed() bool                  { return m.failed }
 
 // MergeSources preserves the first occurrence of each validated id and keeps failed sources out of the pool.
 func MergeSources(reads []SourceRead) Merged {
-	if slices.ContainsFunc(reads, func(r SourceRead) bool { return r.namespace != "" }) {
+	return mergeSources(reads, true)
+}
+
+// MergeSearchSources validates and deduplicates search results in provider relevance order.
+func MergeSearchSources(reads []SourceRead) Merged {
+	return mergeSources(reads, false)
+}
+
+func mergeSources(reads []SourceRead, assemblyOrder bool) Merged {
+	if assemblyOrder && slices.ContainsFunc(reads, func(r SourceRead) bool { return r.namespace != "" }) {
 		// Assembly spends from the end. Configured providers arrive highest priority first.
 		reads = slices.Clone(reads)
 		slices.Reverse(reads)
@@ -56,7 +65,10 @@ func MergeSources(reads []SourceRead) Merged {
 			failed = true
 			continue
 		}
-		entries, tagged, budget, drops := BatchOf(r.pages)
+		entries, tagged, budget, drops := validatedBatch(r.pages)
+		if assemblyOrder {
+			orderEntriesForAssembly(entries)
+		}
 		out.drops = MergeDrops(out.drops, PrefixDrops(r.extension, r.drops))
 		sourceDrops := PrefixDrops(r.extension, drops)
 		semantic = MergeDrops(semantic, sourceDrops)

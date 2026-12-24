@@ -155,8 +155,11 @@ func retainRetryDelay(attempt int) time.Duration {
 }
 
 func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
-	if ref.Kind == kbwire.SourceRemember {
+	switch ref.Kind {
+	case kbwire.SourceRemember:
 		return c.retainRememberMaterial(ctx, e, consumer, ref, pending)
+	case kbwire.SourceSummary:
+		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending)
 	}
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
@@ -173,16 +176,10 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	default:
 		return nil, kbwire.ErrSourceEventGap
 	}
-	cats := make([]string, 0, len(chat.SensitiveCategories))
-	for _, category := range chat.SensitiveCategories {
-		category = strings.ToLower(strings.TrimSpace(category))
-		if !kbwire.IsSensitiveCategory(category) {
-			return nil, nil
-		}
-		cats = append(cats, category)
+	cats, valid := retainCategories(chat.SensitiveCategories)
+	if !valid {
+		return nil, nil
 	}
-	slices.Sort(cats)
-	cats = slices.Compact(cats)
 	allowed, err := c.memoryRetainer.MemoryRetainAllowed(ctx, consumer, cats)
 	if err != nil || !allowed {
 		return nil, err
@@ -234,16 +231,10 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if item != nil {
 		stored = item.SensitiveCategories
 	}
-	cats := make([]string, 0, len(stored))
-	for _, category := range stored {
-		category = strings.ToLower(strings.TrimSpace(category))
-		if !kbwire.IsSensitiveCategory(category) {
-			return nil, nil
-		}
-		cats = append(cats, category)
+	cats, valid := retainCategories(stored)
+	if !valid {
+		return nil, nil
 	}
-	slices.Sort(cats)
-	cats = slices.Compact(cats)
 	allowed, err := c.memoryRetainer.MemoryRetainAllowed(ctx, consumer, cats)
 	if err != nil || !allowed {
 		return nil, err
@@ -272,10 +263,55 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
+func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
+	material, status, err := e.Store.ReadSummaryRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case kbwire.SourceUnavailable, kbwire.SourceSuperseded:
+		return nil, nil
+	case kbwire.SourceAvailable:
+	default:
+		return nil, kbwire.ErrSourceEventGap
+	}
+	cats, valid := retainCategories(material.Categories)
+	if !valid {
+		return nil, nil
+	}
+	allowed, err := c.memoryRetainer.MemoryRetainAllowed(ctx, consumer, cats)
+	// Entity summary delivery is limited to non-sensitive material.
+	if err != nil || !allowed || len(cats) != 0 {
+		return nil, err
+	}
+	if pending != nil && (!pending.Ref.Equal(ref) || pending.Bytes != len(material.Content) ||
+		pending.ArchiveSource != material.ArchiveSource || pending.Connector != material.Connector || !slices.Equal(pending.Categories, cats)) {
+		return nil, errRetainChanged
+	}
+	material.Categories = cats
+	return &material, nil
+}
+
+func retainCategories(stored []string) ([]string, bool) {
+	cats := make([]string, 0, len(stored))
+	for _, category := range stored {
+		category = strings.ToLower(strings.TrimSpace(category))
+		if !kbwire.IsSensitiveCategory(category) {
+			return nil, false
+		}
+		cats = append(cats, category)
+	}
+	slices.Sort(cats)
+	return slices.Compact(cats), true
+}
+
 func pendingRetainMaterial(material kbwire.RetainMaterial) *kbwire.RetainPending {
 	content := material.Content
 	material.Content = ""
 	pending := &kbwire.RetainPending{RetainMaterial: material, Bytes: len(content)}
+	if material.Ref.Kind == kbwire.SourceSummary {
+		return pending // The exact summary can be read again while its revision is still current.
+	}
 	if material.Ref.Day == "" {
 		pending.Metadata = content
 		return pending

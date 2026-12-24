@@ -24,8 +24,8 @@ type RetainMaterial struct {
 
 // RetainPending identifies the exact attempted revision. The ordered line
 // digests can reconstruct its bytes from still-retained lines after an append
-// or late arrival. Only a source metadata event carries its small metadata
-// value, which has no separate immutable day file.
+// or late arrival. A summary can be re-read while its exact revision is
+// current, so it needs neither line digests nor a metadata snapshot.
 type RetainPending struct {
 	RetainMaterial
 	Bytes       int    `json:"bytes"`

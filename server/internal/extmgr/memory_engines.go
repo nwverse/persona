@@ -215,7 +215,7 @@ func (ps *extensions) bindMemoryFeedback(ctx context.Context, cfg *memoryEngineC
 
 // trimMemoryEngineRead keeps complete entries, highest priority first. It
 // also enforces the read grant on every record, including legacy pool replies.
-func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int) int {
+func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prioritizeStanding bool) int {
 	var entries []wire.MemoryEntry
 	for _, page := range read.Pages {
 		if page.Tagged {
@@ -227,7 +227,7 @@ func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int) int 
 		}
 	}
 	slices.SortStableFunc(entries, func(a, b wire.MemoryEntry) int {
-		if a.Standing != b.Standing {
+		if prioritizeStanding && a.Standing != b.Standing {
 			if a.Standing {
 				return -1
 			}

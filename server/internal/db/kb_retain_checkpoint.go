@@ -32,9 +32,19 @@ func (d *DB) SaveKBRetainProgress(ctx context.Context, stream kbwire.EventStream
 			len(progress.Pending.LineDigests) > kbwire.RetainLineDigestMost || len(progress.Pending.Metadata) > kbwire.RetainContentMost)) {
 		return errors.New("invalid retain checkpoint")
 	}
-	if pending := progress.Pending; pending != nil && ((pending.Ref.Day != "" && pending.Metadata != "") ||
-		(pending.Ref.Day == "" && (len(pending.LineDigests) != 0 || len(pending.Metadata) != pending.Bytes))) {
-		return errors.New("invalid retain material reference")
+	if pending := progress.Pending; pending != nil {
+		var valid bool
+		switch {
+		case pending.Ref.Kind == kbwire.SourceSummary:
+			valid = pending.Ref.Day == "" && pending.Metadata == "" && len(pending.LineDigests) == 0
+		case pending.Ref.Day == "":
+			valid = len(pending.LineDigests) == 0 && len(pending.Metadata) == pending.Bytes
+		default:
+			valid = pending.Metadata == ""
+		}
+		if !valid {
+			return errors.New("invalid retain material reference")
+		}
 	}
 	raw, err := json.Marshal(progress)
 	if err != nil {
