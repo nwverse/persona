@@ -29,7 +29,15 @@ const (
 // A nearly full conversation is compacted by its own runtime first, as agent_send asks (#11137, #32334).
 func SendAgentWaitWake(ctx context.Context, host platform.Base, target proto.Session, id, text string, retry bool) error {
 	wait := wakeSendWait
-	params := map[string]any{"session_id": target.SessionID, "text": text, "client_msg_id": id}
+	params := map[string]any{
+		"session_id":    target.SessionID,
+		"text":          text,
+		"client_msg_id": id,
+		// The wake is Persona's own automated input, never the owner typing in the Agent chat:
+		// attach its provenance so a pending decision is not withdrawn by the wake. The text is
+		// localized for deploy skips, so the source is explicit rather than inferred from a header.
+		"message_source": &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"},
+	}
 	// Older companions and busy task sessions still receive ordinary wakes.
 	agyTask := target.Agent == "agy" && !target.Assistant
 	canAsk := !agyTask || (target.Capabilities != nil && target.Capabilities.IdleCompactIfFull)

@@ -32,7 +32,7 @@ import (
 // answering and change nothing. When multiple cards are open, an exact option label is not settled silently: only the
 // matched cards are handed back, leaving unrelated open cards untouched.
 func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text, clientMsgID string) {
-	if !supervisorOwnerText(text) {
+	if !ownerAttestedInput(ctx) && !supervisorOwnerText(text) {
 		return
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {

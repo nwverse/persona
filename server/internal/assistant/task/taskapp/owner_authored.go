@@ -32,12 +32,13 @@ func OwnerAuthoredDecisionText(text string) bool {
 	if prompts.IsSideConversation(text) {
 		return false
 	}
+	// ItemSource maps injected text that carries a MessageSource kind and, for older messages
+	// without metadata, the manager's own automated notices (forwarded Inbox events, wait-until
+	// and PR-event wakes). Plain scheduled follow-ups, inbox/lost-tasks/ask_later notices and the
+	// <persona-wake>/<persona-inbox> forms still have no source, so reject them explicitly.
 	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); src != nil && src.Kind != "" {
 		return false
 	}
-	// ItemSource only maps injected text that carries a MessageSource kind. Plain scheduled
-	// follow-ups, inbox/lost-tasks/ask_later notices and the <persona-wake>/<persona-inbox>
-	// forms have none, so reject every remaining Persona-written injection explicitly.
 	if prompts.ParseInjected(text) != nil {
 		return false
 	}

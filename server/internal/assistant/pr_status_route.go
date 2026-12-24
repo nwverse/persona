@@ -397,9 +397,10 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRouted
 			return todoNodeReceipt{}, machineOffline(cmp.Or(am.Name, c.MachineID))
 		}
 		params := map[string]any{
-			"session_id":    c.SessionID,
-			"text":          prompt,
-			"client_msg_id": msgID,
+			"session_id":     c.SessionID,
+			"text":           prompt,
+			"client_msg_id":  msgID,
+			"message_source": &proto.MessageSource{Kind: proto.SourceNotice, Title: "PR event"},
 		}
 		wait := 90 * time.Second
 		if c.Status == proto.StatusOffline {

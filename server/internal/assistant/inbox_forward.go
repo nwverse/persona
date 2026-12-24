@@ -1301,6 +1301,9 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 		"session_id":    c.SessionID,
 		"text":          text,
 		"client_msg_id": clientMsgID,
+		// The forwarded Inbox event is an external, automated input, not the owner answering a
+		// pending decision; persist its provenance with the send (#12383 family).
+		"message_source": &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"},
 	}
 	if err := s.call(sctx, c.MachineID, DeviceSessionSend, params, nil); err != nil {
 		if sendUnknown(err) {
@@ -1385,9 +1388,10 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *InboxItem,
 			return stayUncertain(err.Error())
 		}
 		params := map[string]any{
-			"session_id":    matched.SessionID,
-			"text":          envelope,
-			"client_msg_id": clientMsgID,
+			"session_id":     matched.SessionID,
+			"text":           envelope,
+			"client_msg_id":  clientMsgID,
+			"message_source": &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"},
 		}
 		if _, err := s.resumeAndSend(ctx, supervisorSelf, am, *matched, params, resumeWhy, envelope, "", nil); err != nil {
 			return stayUncertain(err.Error())
@@ -1405,9 +1409,10 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *InboxItem,
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	params := map[string]any{
-		"session_id":    matched.SessionID,
-		"text":          envelope,
-		"client_msg_id": clientMsgID,
+		"session_id":     matched.SessionID,
+		"text":           envelope,
+		"client_msg_id":  clientMsgID,
+		"message_source": &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"},
 	}
 	if err := s.call(sctx, matched.MachineID, DeviceSessionSend, params, nil); err != nil {
 		return stayUncertain(err.Error())

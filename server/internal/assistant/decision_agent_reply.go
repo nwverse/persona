@@ -271,10 +271,25 @@ func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision r
 	return label, nil
 }
 
+// ownerAttestedKey marks a user_spoke event whose text the hub authenticated as the owner's own
+// app send (Sender=person on the app route). The event reaches the manager before SendParams adds
+// the author=user paste guard, so this identity is the only reliable proof that text quoting a
+// system template is the owner's words rather than an automated forward (#12383 family).
+type ownerAttestedKey struct{}
+
+func withOwnerAttestedInput(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerAttestedKey{}, true)
+}
+
+func ownerAttestedInput(ctx context.Context) bool {
+	v, _ := ctx.Value(ownerAttestedKey{}).(bool)
+	return v
+}
+
 // agentDecisionSpoke settles only an exact owner choice; anything else pauses for the supervisor.
 // The same action lock as the deadline's final check fences a default already collected by a sweep.
 func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text string) {
-	if !taskapp.OwnerAuthoredDecisionText(text) {
+	if !ownerAttestedInput(ctx) && !taskapp.OwnerAuthoredDecisionText(text) {
 		// A side conversation, relay or other non-owner input must never settle or withdraw a
 		// pending decision card, even if an older node reported it with prompt_source=user.
 		return
