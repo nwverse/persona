@@ -183,6 +183,7 @@ reference agent_placements.task_id
 reference assistant_conversation_topics.todo_id
 reference assistant_custody.todo_id
 reference checkpoint_forks.parent_todo_id
+reference code_handoffs.todo_id
 reference dispatch_wait_records.todo_id
 reference dispatch_wait_wake_outbox.todo_id
 reference interactions.todo_id

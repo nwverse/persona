@@ -186,10 +186,10 @@ type CodeHandoffPackage struct {
 	// Remote is the address of the repository's remote without any sign-in, "" when it has none.
 	Remote       string   `json:"remote,omitempty"`
 	Dirs         []string `json:"dirs,omitempty"`
-	Files          int           `json:"files"`
-	Bytes          int64         `json:"bytes"`
-	Omitted        int           `json:"omitted,omitempty"`
-	OmittedNames   []string      `json:"omitted_names,omitempty"`
+	Files        int      `json:"files"`
+	Bytes        int64    `json:"bytes"`
+	Omitted      int      `json:"omitted,omitempty"`
+	OmittedNames []string `json:"omitted_names,omitempty"`
 	// ContentDigest is the state of the copy that was collected; deleting it later requires the same state.
 	ContentDigest string `json:"content_digest,omitempty"`
 	Changed       int    `json:"changed,omitempty"`
