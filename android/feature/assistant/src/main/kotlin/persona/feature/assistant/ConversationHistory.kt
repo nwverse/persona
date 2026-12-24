@@ -161,7 +161,7 @@ internal class ConversationHistory(private val management: AssistantManagement?,
         }
         val selected = activeTag
         if (selected != null && !repository.assistant.value.conversationTagFilters.customized &&
-            tagged(sessions).none { it.tags?.contains(selected) == true }) activeTag = null
+            tagged(sessions).none { !it.isSideChat && it.tags?.contains(selected) == true }) activeTag = null
     }
 
     private fun clearRemovedSelection(entries: List<String>?) {
