@@ -336,10 +336,12 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 // pushed, at most once in RemindEvery until it is answered.
 func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, _, _ := conclusionService(t, false)
+		s, f, todo, _, _ := conclusionServiceOn(t, &memStore{}, false)
 		immersive := func() bool { // and whether the hub takes the next push
 			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
-			_ = s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)})
+			if err := s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)}); err != nil {
+				rt.Fatal(err)
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
