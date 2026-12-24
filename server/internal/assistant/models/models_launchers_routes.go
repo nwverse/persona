@@ -742,7 +742,7 @@ func (c *Component) MachineLauncherRoutes() {
 		out := map[string]any{"launchers": shown, "default": def}
 		if purpose == "assistant" {
 			// Match the separate assistant.main request, which resolves the default without a picker list.
-			out["main_default"] = c.assistantPickerDefaultFor(ctx, nil, PurposeMain)
+			out["main_default"] = c.assistantPickerDefaultFor(ctx, mid, nil, PurposeMain)
 		}
 		if unavailable != nil {
 			out["unavailable"] = unavailable

@@ -19,6 +19,7 @@ type claudeDirInput struct {
 	Home string
 
 	Managed          bool
+	Local            bool // a local launcher: its script may set a directory of its own
 	ManagedConfigDir string
 	ManagedConfigSet bool
 
@@ -58,6 +59,9 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 	if in.Managed {
 		if in.ManagedConfigSet {
 			return AbsConfigDir(in.ManagedConfigDir, in.Home)
+		}
+		if in.Local {
+			return "", false
 		}
 		return shell()
 	}

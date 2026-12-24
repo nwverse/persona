@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -465,6 +467,103 @@ func TestLocalLauncherIsTestedOnItsComputer(t *testing.T) {
 			if i := slices.IndexFunc(s.StoredLaunchers(t.Context()), func(l StoredLauncher) bool { return l.Name == name }); i < 0 ||
 				canSyncGatewayModels(s.StoredLaunchers(t.Context())[i]) {
 				t.Fatalf("gateway models are synced for %s", name)
+			}
+		})
+	}
+}
+
+// A local launcher has no gateway to call: a background use answers through its CLI, on a computer it is registered
+// for. Elsewhere the name is that computer's own launcher.
+func TestLocalLauncherAnswersBackgroundUsesByItsCLI(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, f := localFixture(t)
+			ctx := t.Context()
+			binding := assistantwire.ModelBinding{Provider: "launcher." + name}
+			use := ModelPurpose{ID: "fixture.use", Kind: "api", MachineID: "server"}
+			row := ModelProvider{ID: binding.Provider, Kind: "launcher", Source: "persona", Agent: "claude"}
+			usable := func() bool { return s.ModelProviderCompatible(use, row, s.StoredLaunchers(ctx)) }
+			run := func() {
+				t.Helper()
+				cfg, err := s.ApiConfig(ctx, binding)
+				if err != nil || cfg.RunLauncher != name || cfg.ViaMachine != "server" || !cfg.Configured() {
+					t.Fatalf("background use: %+v, %v", cfg, err)
+				}
+			}
+			saveLocal(t, s, name, "")
+			run()
+			if !usable() {
+				t.Fatal("not offered on its computer")
+			}
+			setLocalDevs(f, localDevs{old: map[string]bool{"server": true}})
+			if usable() {
+				t.Fatal("offered on a computer too old to run it")
+			}
+			setLocalDevs(f, localDevs{})
+			savedLauncherView(t, s, "PUT", "/api/v1/launchers/"+name, `{"name":"`+name+`","scope_machines":["mac"],"share":"selected"}`)
+			run() // the assistant's computer has its own launcher of the name
+			f.zshrc["server"] = nil
+			_ = s.ZshrcLaunchers(ctx, true)
+			if cfg, err := s.ApiConfig(ctx, binding); err == nil {
+				t.Fatalf("ran a launcher the computer does not have: %+v", cfg)
+			}
+		})
+	}
+}
+
+// The meeting room takes Claude Code only: a record registered on another computer says nothing of this computer's
+// launcher of the name.
+func TestLocalLauncherElsewhereDoesNotDescribeThisComputers(t *testing.T) {
+	s, _ := localFixture(t)
+	name := localNames[0]
+	saveLocal(t, s, name, "")
+	other := assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: name, Agent: "codex"}}
+	room := ModelPurpose{ID: kb.PurposeMeetingRoom, Kind: "launcher", MachineID: "mac"}
+	if s.ModelLauncherCompatible(room, other, s.StoredLaunchers(t.Context())) {
+		t.Fatal("another computer's codex launcher was taken for Claude Code")
+	}
+}
+
+// A local registration on one computer says nothing of the launcher of that name on another: it is still discovered
+// there, can be allowed there, and keeps its own default model.
+func TestLocalLauncherLeavesOtherComputersOfTheName(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, _ := localFixture(t)
+			ctx := t.Context()
+			saveLocal(t, s, name, `,"model":"opus","models":[{"id":"fixture-model"},{"id":"fixture-second"}]`)
+
+			listed := func(machine string) bool {
+				return slices.ContainsFunc(s.DiscoveredToolsView(ctx, machine).Tools, func(v proto.DiscoveredToolView) bool { return v.Launcher == name })
+			}
+			if !listed("mac") || listed("server") {
+				t.Fatalf("discovered: mac %v, server %v, want true, false", listed("mac"), listed("server"))
+			}
+			raw := json.RawMessage(`{"machine":"mac","launcher":"` + name + `","enabled":false}`)
+			if _, err := s.PrepareDiscoveredOptInSetting(ctx, raw); err != nil {
+				t.Fatalf("switching off mac's own launcher: %v", err)
+			}
+
+			if !s.managedChannelOffersModel(ctx, "server", name, "fixture-model") || s.managedChannelOffersModel(ctx, "mac", name, "fixture-model") {
+				t.Fatal("the registered models were offered for another computer's launcher")
+			}
+			if !s.IsMultiModelQuotaLauncher(ctx, "server", name, "claude") || s.IsMultiModelQuotaLauncher(ctx, "mac", name, "claude") {
+				t.Fatal("the registered models made another computer's launcher a multi-model one")
+			}
+
+			if err := s.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{Provider: "launcher." + name}); err != nil {
+				t.Fatal(err)
+			}
+			for machine, want := range map[string]string{"server": "opus", "mac": "glm-5"} {
+				r := httptest.NewRequest(http.MethodGet, "/api/v1/machines/"+machine+"/launchers?purpose=assistant", nil)
+				r.SetPathValue("mid", machine)
+				picker := []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: name, Agent: "claude", Model: "glm-5"}}}
+				if machine == "server" {
+					picker[0].Source = "persona"
+				}
+				if got := s.PickerDefault(ctx, r, picker); got["model"] != want {
+					t.Fatalf("%s: picker default %v, want model %s", machine, got, want)
+				}
 			}
 		})
 	}

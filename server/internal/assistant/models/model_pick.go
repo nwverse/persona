@@ -927,12 +927,12 @@ func (c *Component) ResolvePickedModelEffort(ctx context.Context, machine, launc
 		return empty, nil
 	case len(res.Models) == 0 && !takesTypedModel(res):
 		return empty, i18n.Err("assistant-model_pick.err_no_model", i18n.Args{"launcher": launcher})
-	case c.managedChannelOffersModel(ctx, launcher, model):
+	case c.managedChannelOffersModel(ctx, machine, launcher, model):
 		return empty, nil
 	}
 	avail := availableAgentModelIDs(res.Models)
 	if len(avail) == 0 {
-		if ch, ok := c.managedChannelSupply(ctx, launcher); ok {
+		if ch, ok := c.managedChannelSupply(ctx, machine, launcher); ok {
 			avail = availableChannelModelIDs(ch.Models)
 		}
 	}
@@ -961,8 +961,8 @@ func (c *Component) pickedModelRefusal(ctx context.Context, machine, launcher, m
 	return nil
 }
 
-func (c *Component) managedChannelSupply(ctx context.Context, launcher string) (proto.ChannelSupply, bool) {
-	l, managed := c.ManagedNamed(ctx, launcher)
+func (c *Component) managedChannelSupply(ctx context.Context, machine, launcher string) (proto.ChannelSupply, bool) {
+	l, managed := c.ManagedOn(ctx, machine, launcher)
 	if !managed {
 		return proto.ChannelSupply{}, false
 	}
@@ -986,8 +986,8 @@ func (c *Component) managedChannelSupply(ctx context.Context, launcher string) (
 	}, true
 }
 
-func (c *Component) managedChannelOffersModel(ctx context.Context, launcher, model string) bool {
-	ch, ok := c.managedChannelSupply(ctx, launcher)
+func (c *Component) managedChannelOffersModel(ctx context.Context, machine, launcher, model string) bool {
+	ch, ok := c.managedChannelSupply(ctx, machine, launcher)
 	if !ok || len(ch.Models) == 0 {
 		return false
 	}
@@ -999,7 +999,7 @@ func (c *Component) managedFixedChannelModelRefusal(ctx context.Context, machine
 	if model == "" {
 		return nil // An effort-only choice follows the launcher's default.
 	}
-	ch, ok := c.managedChannelSupply(ctx, launcher)
+	ch, ok := c.managedChannelSupply(ctx, machine, launcher)
 	if !ok {
 		return nil
 	}

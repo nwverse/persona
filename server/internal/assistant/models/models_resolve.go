@@ -156,8 +156,10 @@ var (
 func (c *Component) modelRunView(ctx context.Context, name, machine string) modelRunViewStatus {
 	// Catalog reconciliation resolves model bindings and can reach this check again.
 	views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), c.StoredLaunchers(ctx))
+	saved, ok := c.ManagedNamed(ctx, name)
+	elsewhere := ok && !c.RegisteredOn(saved, machine) // the name is machine's own launcher there
 	for _, v := range views {
-		if v.Name != name {
+		if v.Name != name || elsewhere && v.Source == "persona" {
 			continue
 		}
 		if v.Source == "persona" {
@@ -358,7 +360,7 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 						}
 					}
 				}
-				if l.Kind != "api" && !MessagesAPI(l.API) {
+				if l.Local || l.Kind != "api" && !MessagesAPI(l.API) {
 					break // no gateway the manager can call: its CLI answers on a computer (models_run.go)
 				}
 				if err := checkAPITransport(l.Kind, l.API, l.Proxy, l.NoProxy, l.HeadersSealed != ""); err != nil {

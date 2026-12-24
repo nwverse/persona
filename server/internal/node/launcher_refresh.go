@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,35 +91,6 @@ func parseProcessEnviron(raw []byte) map[string]string {
 	return env
 }
 
-// For a pre-upgrade process, the node can verify only values which the launcher controls. Inherited proxy bypasses
-// and variables removed from the provider's arbitrary Env have no reliable provenance in an old process.
-func legacyManagedConfigDiffers(env map[string]string, l proto.ManagedLauncher) bool {
-	want := providerEnv(l, "", "", false)
-	for _, key := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"} {
-		if env[key] != want[key] {
-			return true
-		}
-	}
-	for _, key := range netdiag.ProxyVars {
-		if value, set := want[key]; set && env[key] != value {
-			return true
-		}
-	}
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		if value, set := want[key]; set && env[key] != value {
-			if !mergesNoProxy(l) || mergeNoProxy(env[key], value) != env[key] {
-				return true
-			}
-		}
-	}
-	for _, kv := range launcherEnvVars(l.Env) {
-		if got, ok := env[kv[0]]; !ok || got != want[kv[0]] {
-			return true
-		}
-	}
-	return false
-}
-
 func (n *Node) managedLauncherProcess(id string) (pid int, start string) {
 	pid, start = n.agentProcess(id)
 	if pid > 0 && start == "" { // older session files do not record a platform-specific process start
@@ -182,7 +153,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		if process == config && (settings == "" || settings == config) {
 			return false, nil
 		}
-	} else if !legacyManagedConfigDiffers(env, l) {
+	} else if !modelswitch.LegacyManagedConfigDiffers(env, l) {
 		return false, nil
 	}
 	if n.switchBusy(pctx, id) != "" {

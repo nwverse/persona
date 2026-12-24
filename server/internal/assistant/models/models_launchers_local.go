@@ -40,6 +40,14 @@ func (c *Component) ManagedOn(ctx context.Context, machine, name string) (Stored
 	return l, true
 }
 
+// storedOn answers whether a name is a stored launcher's on machine: a local one only where it is registered.
+func (c *Component) storedOn(ctx context.Context) func(machine, name string) bool {
+	stored := c.StoredLaunchers(ctx)
+	return func(machine, name string) bool {
+		return slices.ContainsFunc(stored, func(l StoredLauncher) bool { return l.Name == name && c.RegisteredOn(l, machine) })
+	}
+}
+
 // localNodeAnnounced says whether machine's connected node runs local launchers. A node that does not would ignore
 // Local and start it as a gateway launcher with no gateway. Offline and unknown count as no.
 func (c *Component) localNodeAnnounced(machine string) bool {

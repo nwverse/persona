@@ -799,6 +799,19 @@ func TestLocalLauncherCheckNamesTheModelThatAnswered(t *testing.T) {
 	}
 }
 
+// A background use answers through the script: model.run starts it and reads what it prints.
+func TestLocalLauncherAnswersModelRun(t *testing.T) {
+	name := names[0]
+	h := start(t, name, local(name))
+	fakeexe.WriteMode(t, h.script, "#!/bin/sh\ncat >/dev/null\n"+
+		`echo '{"type":"result","subtype":"success","result":"from-the-script","modelUsage":{"m":{}}}'`+"\n", 0o700)
+	var res proto.ModelRunAnswer
+	h.call("model.run", proto.ModelRunParams{Launcher: name, Prompt: "hi", Configured: true}, &res)
+	if res.Text != "from-the-script" {
+		t.Fatalf("answer = %q", res.Text)
+	}
+}
+
 // The same under zsh, a Mac's shell: its function of the name is not what runs, so nothing recurses.
 func TestLocalLauncherUnderZsh(t *testing.T) {
 	zsh, err := exec.LookPath("zsh")
