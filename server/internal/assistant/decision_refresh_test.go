@@ -308,6 +308,24 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	back("a day after its turn", true)
 }
 
+// A connected computer that has not said yet what runs on it, as after a restart, may have the Agent at work; one that is
+// off has not.
+func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
+	s, _, d := boxInventory()
+	now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	for _, c := range []struct {
+		name                 string
+		unlisted, away, want bool
+	}{{"listed", false, false, true}, {"not listed yet", true, false, false}, {"off", true, true, true}} {
+		d.mu.Lock()
+		d.machines["box"].unlisted, d.machines["box"].away = c.unlisted, c.away
+		d.mu.Unlock()
+		if got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now); got != c.want {
+			t.Errorf("%s: comes back %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // Let lie by its supervisor, a round is the owner's again in the stored state too, and takes their answer.
 func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
 	s, f, todo := newSupervisedServiceOn(t, todoTestDB(t))
