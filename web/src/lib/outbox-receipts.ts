@@ -1,9 +1,10 @@
 // What the hub's receipt of a sent message (GET /api/v1/ops/{id}) means for its bubble, and which messages the hub took
 // after it. Loaded when a message waits on its receipt, to stay off the first screen; without it the bubble just stays.
 import { t } from "../i18n";
-import { api, ApiError, credentialOwner, sessionPath } from "./api";
+import { api, ApiError, credentialOwner, getToken, isWriteBlockedByCompat, sessionPath } from "./api";
 import type { Seen } from "./echo";
-import { isUUID } from "./format";
+import { activityOf, isUUID } from "./format";
+import { getState, onHubEvent, subscribe } from "./store";
 import { checkOutbox, clearFailure, CLOCK_SLACK_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
@@ -112,6 +113,88 @@ export async function runReceiptAction(mid: string, sid: string, entry: OutboxEn
   };
   if (resend) await resendOutbox(mid, sid, entry.id, notify);
   else notify(await checkOutbox(mid, sid, entry.id));
+}
+
+const RECHECK_DELAY_MS = 250;
+/** Coalesce recovery signals across conversations, including ones whose bubbles are off screen. */
+export function watchReceipts(
+  read: (mid: string, sid: string, id: string, refresh: boolean) => Promise<OutboxCheck>,
+  refresh: (key: string) => void,
+  eligible: (entry: OutboxEntry) => boolean,
+  inFlight: (entry: OutboxEntry) => boolean,
+  asked: Set<string>,
+): () => void {
+  const firstAsk = (entry: OutboxEntry) => Boolean(entry.restored) && !asked.has(entry.id);
+  const awaitsRead = (entry: OutboxEntry) => Boolean(entry.delivered && !entry.cancelled && entry.state === "failed");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let scanAll = false;
+  let previous = getState().outbox;
+  const schedule = (all: boolean) => {
+    if (!Object.keys(previous).length) return;
+    scanAll ||= all;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const includeChecked = scanAll;
+      scanAll = false;
+      if (!getToken() || navigator.onLine === false || isWriteBlockedByCompat()) return;
+      const owner = credentialOwner();
+      for (const [key, entries] of Object.entries(getState().outbox)) {
+        const split = key.indexOf("/");
+        if (split <= 0) continue;
+        const mid = key.slice(0, split), sid = key.slice(split + 1);
+        const jobs = entries
+          .filter((entry) => eligible(entry) && !entry.cancelled && !inFlight(entry)
+            && (firstAsk(entry) || (entry.state === "failed" && (includeChecked || (!entry.checkFailed && !entry.delivered)))))
+          .map((entry) => {
+            if (entry.restored) asked.add(entry.id);
+            // One already known to be unread changes nothing on the page unless it was read since: no reread for it.
+            return read(mid, sid, entry.id, false).then((result) => entry.delivered && result === "unread" ? "stale" : result);
+          });
+        // A burst can include several messages from the same chat. Read its open transcript once.
+        if (jobs.length) void Promise.all(jobs).then((results) => {
+          if (credentialOwner() === owner && results.some((result) => result !== "stale")) refresh(key);
+        });
+      }
+    }, RECHECK_DELAY_MS);
+  };
+  const recover = () => schedule(true);
+  const foreground = () => { if (document.visibilityState === "visible") recover(); };
+  const offHello = onHubEvent("hello", recover);
+  // The chats with an unread message that were at work: the end of the turn is when a queued one was read or lost.
+  const busy = new Set<string>();
+  const turnEnded = (outbox: typeof previous): boolean => {
+    let ended = false;
+    for (const [key, entries] of Object.entries(outbox)) {
+      if (!entries.some(awaitsRead)) { busy.delete(key); continue; }
+      const split = key.indexOf("/");
+      const row = getState().sessions?.[key.slice(0, split)]?.find((s) => s.session_id === key.slice(split + 1));
+      if (row && activityOf(row) === "working") busy.add(key);
+      else if (row && busy.delete(key)) ended = true;
+    }
+    return ended;
+  };
+  const offOutbox = subscribe(() => {
+    const next = getState().outbox;
+    if (Object.keys(next).length && turnEnded(next) && document.visibilityState === "visible") schedule(true);
+    if (next === previous) return;
+    const added = Object.entries(next).some(([key, entries]) =>
+      entries.some((entry) => eligible(entry) && (firstAsk(entry) || (entry.state === "failed" && !entry.checkFailed && !entry.delivered)) && !previous[key]?.includes(entry)));
+    previous = next;
+    // A send can become uncertain without a disconnect. This also picks up messages restored when a chat opens.
+    if (added && document.visibilityState === "visible") schedule(false);
+  });
+  window.addEventListener("online", recover);
+  window.addEventListener("focus", foreground);
+  document.addEventListener("visibilitychange", foreground);
+  recover();
+  return () => {
+    clearTimeout(timer);
+    offHello();
+    offOutbox();
+    window.removeEventListener("online", recover);
+    window.removeEventListener("focus", foreground);
+    document.removeEventListener("visibilitychange", foreground);
+  };
 }
 
 /** One read per id: a receipt's time never changes. */
