@@ -21,6 +21,7 @@
   "fallback_badge": "トランシーバー切替",
   "fallback_reply_placeholder": "短い返信を入力…",
   "fallback_send": "送信",
+  "fallback_send_failed": "返信を送信できませんでした：{error}",
   "fallback_hangup": "切る",
   "feedback_question": "この通話は電話する価値がありましたか？",
   "feedback_worth_it": "電話でよかった",
