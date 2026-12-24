@@ -30,11 +30,13 @@ nonisolated enum SDKEnvelope {
                                              "constrained"]
 
     /// What a request's, a file's and a database's span keeps of its data (the SDK's keys and `SDKRequests`'): its
-    /// method, status and sizes, its times, its connection, which thread and whether it blocked the main one; never a
-    /// URL but its template, a query, a fragment or a path.
+    /// method, status and sizes, its times, its connection, which thread, whether it blocked the main one and the frames
+    /// drawn while it ran (how many, how many slow or frozen, how late: #40918); never a URL but its template, a query,
+    /// a fragment or a path.
     static let keptSpanData: Set<String> = [
         "http.request.method", "http.response.status_code", "http.response_content_length", "http.request_content_length",
-        "file.size", "blocked_main_thread", "thread.id", "thread.name", "frames.delay", "db.system", "db.operation",
+        "file.size", "blocked_main_thread", "thread.id", "thread.name", "frames.delay", "frames.total", "frames.slow",
+        "frames.frozen", "db.system", "db.operation",
         "read_count", "url", "url.path", "http.error_code", "http.request.tries", "http.request.redirect_count",
         "http.request.fetch_start", "http.request.domain_lookup_start", "http.request.domain_lookup_end",
         "http.request.connect_start", "http.request.secure_connection_start", "http.request.connection_end",
@@ -47,6 +49,11 @@ nonisolated enum SDKEnvelope {
 
     /// The span operations whose description and data name a host, a path or a query: kept only as `span` makes them.
     static let scrubbedSpanOps = ["http", "file", "db"]
+
+    /// What the SDK adds to the app's own operations' data and they keep (#40918): the frames drawn while they ran and the
+    /// thread they started on.
+    static let sdkOperationData: Set<String> = ["frames.total", "frames.slow", "frames.frozen", "frames.delay", "thread.id",
+                                                "thread.name"]
 
     /// The headers a session replay keeps of a request to the app's own API and of its answer (the web app's lists,
     /// `web/src/lib/sentry/scrub.ts`): what kind of body it was and how big, how to cache it, when to ask again and the
@@ -160,6 +167,14 @@ nonisolated enum SDKEnvelope {
             if let response = contexts["response"] as? [String: Any] {
                 contexts["response"] = response.filter { ["status_code", "body_size"].contains($0.key) && $0.value is NSNumber }
             }
+            // The app's own operations (#40918) leave with their listed keys only, and the SDK's frame and thread data.
+            if let name = e["transaction"] as? String, SDKOperations.allowed[name] != nil,
+               var trace = contexts["trace"] as? [String: Any], let data = trace["data"] as? [String: Any] {
+                var kept = SDKOperations.sanitized(name, data)
+                for (k, v) in data where sdkOperationData.contains(k) && (v is NSNumber || v is String) { kept[k] = v }
+                trace["data"] = kept
+                contexts["trace"] = trace
+            }
             e["contexts"] = contexts
         }
         if var exception = e["exception"] as? [String: Any], var values = exception["values"] as? [[String: Any]] {
@@ -268,6 +283,15 @@ nonisolated enum SDKEnvelope {
     /// its operation, each with only `keptSpanData`; any other span as it is.
     static func span(_ s: [String: Any]) -> [String: Any] {
         let op = s["op"] as? String ?? ""
+        // A data landing (#40918): its listed keys only; it was made after the fact, so the SDK's frame data on it is not
+        // its own and goes too.
+        if op == "push.land" {
+            var out = s
+            out.removeValue(forKey: "tags")
+            out["data"] = SDKOperations.sanitized(op, s["data"] as? [String: Any] ?? [:])
+            out["description"] = SDKOperations.closed("land", s["description"] as? String ?? "") ?? "other"
+            return out
+        }
         guard let kind = scrubbedSpanOps.first(where: { op == $0 || op.hasPrefix($0 + ".") }) else { return s }
         var out = s
         out.removeValue(forKey: "tags")

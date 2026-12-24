@@ -854,6 +854,8 @@ final class TodoStore {
             for row in list {
                 routesByID[row.id] = api.manager(managers.naming(row.manager)).taskRouteFeatures
             }
+            let landing = SDKOperations.beginLanding("read", "todos")
+            let revisionsBefore = (todosRevision, viewsRevision)
             let prepared = Self.prepareCoreRows(list, previousByID: previousByID, previousViews: previousViews,
                                                 pageViews: page.views, routesByID: routesByID,
                                                 interactions: interactions)
@@ -870,6 +872,9 @@ final class TodoStore {
             // offline says the time the hub last answered, not the last time a view changed.
             if readAtKept.map({ at.timeIntervalSince($0) >= 60 }) ?? true { persistView() }
             recount()
+            SDKOperations.endLanding(landing, changed: Set([todosRevision != revisionsBefore.0 ? "todos" : nil,
+                                                            viewsRevision != revisionsBefore.1 ? "views" : nil].compactMap { $0 }),
+                                     rows: rows.count)
             error = nil
             viewsRead = true
             coveredPushSettled(by: readNumber, succeeded: true)
