@@ -381,6 +381,10 @@ type Store struct {
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
 	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
 	mutationVersion atomic.Uint64
+	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
+	// (source_catalog_cache.go): leaf locks.
+	chatFactsIdx chatFactsIndex
+	sources      sourceCatalogCache
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.

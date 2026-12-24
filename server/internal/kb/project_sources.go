@@ -128,7 +128,12 @@ func (e *Engine) projectSourceUpdate(id string, u *UserUpdate) error {
 }
 
 // sourceCatalog resolves a canonical URL from current archive facts, shared across a list.
+// Through Store.sourceCatalog it is also shared across calls until the store changes; readers never change the map.
 func (e *Engine) sourceCatalog() map[string]kbwire.ProjectSource {
+	return e.Store.sourceCatalog(e.buildSourceCatalog)
+}
+
+func (e *Engine) buildSourceCatalog() map[string]kbwire.ProjectSource {
 	out := map[string]kbwire.ProjectSource{}
 	for _, c := range e.Store.allChatSourceFacts() {
 		id, link := canonicalSourceURL(c.sourceURL)
@@ -175,6 +180,10 @@ func (e *Engine) projectSources(p *Project, catalog func() map[string]kbwire.Pro
 		if source.URL != "" {
 			if observed, ok := catalog()[source.ID]; ok {
 				source = observed
+				if at := observed.DeliveryAt; at != nil { // the catalog is shared: never hand out its pointer
+					copied := *at
+					source.DeliveryAt = &copied
+				}
 			}
 		}
 		if ref != "" {
