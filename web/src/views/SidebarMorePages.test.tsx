@@ -16,6 +16,7 @@ import { getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
 import { SidebarPagesGroup } from "./settings/SidebarPages";
+import { arrangePageList, SidebarPageList } from "./SidebarPageList";
 import { NavGrid, Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -368,5 +369,46 @@ describe("设置 › 通用 › 侧栏", () => {
     expect(railNav.querySelectorAll("a")).toHaveLength(0);
     expect(railNav.querySelectorAll("button")).toHaveLength(0);
     expect(await headMenuRows()).toContain("设置");
+  });
+
+  it("omits hidden destinations (New group, Top, More) from an extension page's Move menu in Agents-only mode (#40459)", async () => {
+    setLook("sidebar_view", "agents");
+    const extA = { k: "p:ext-a/home", label: "Ext A", icon: "plug" as const, to: { name: "home" as const } };
+    const extB = { k: "p:ext-b/home", label: "Ext B", icon: "plug" as const, to: { name: "home" as const } };
+    const singleGroupList = arrangePageList([{ id: "ext-a", title: "Ext A Group", pages: [extA] }], []);
+    const twoGroupList = arrangePageList(
+      [
+        { id: "ext-a", title: "Ext A Group", pages: [extA] },
+        { id: "ext-b", title: "Ext B Group", pages: [extB] },
+      ],
+      [],
+    );
+
+    // Single extension group: no Move to group submenu (no other visible destination).
+    act(() => root.render(<SidebarPageList list={singleGroupList} reg={() => () => {}} hover={() => {}} activeKey="" go={() => () => {}} />));
+    await flush();
+    const singleRow = host.querySelector<HTMLAnchorElement>('[data-page-group="ext-a"] a')!;
+    act(() => singleRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    await flush();
+    expect(menuRows().some((r) => r.includes("移动到分组"))).toBe(false);
+    await closeMenu();
+
+    // Two extension groups: Move to group lists only visible extension groups, never New group / Top / More.
+    act(() => root.render(<SidebarPageList list={twoGroupList} reg={() => () => {}} hover={() => {}} activeKey="" go={() => () => {}} />));
+    await flush();
+    const rowA = host.querySelector<HTMLAnchorElement>('[data-page-group="ext-a"] a')!;
+    act(() => rowA.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    await flush();
+    const moveItem = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((el) => el.textContent?.includes("移动到分组"))!;
+    expect(moveItem).toBeDefined();
+    act(() => moveItem.click());
+    await flush();
+    const subItems = menuRows();
+    expect(subItems).toContain("Ext A Group");
+    expect(subItems).toContain("Ext B Group");
+    expect(subItems.some((r) => r.includes("新建分组"))).toBe(false);
+    expect(subItems).not.toContain("更多");
+    expect(subItems).not.toContain("顶部");
+    await closeMenu();
   });
 });
