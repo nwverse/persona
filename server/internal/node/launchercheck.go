@@ -67,7 +67,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if model != "" && !proto.ValidModelID(model) {
 		return proto.LauncherCheck{Error: "invalid model"}
 	}
-	if name != "claude" && !validNodeLauncherName(name) {
+	if name != "claude" && !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return proto.LauncherCheck{Error: fmt.Sprintf("invalid launcher %q", name)}
 	}
 	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings

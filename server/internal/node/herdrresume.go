@@ -462,7 +462,7 @@ func (d resumeBuildDeps) UpdateClaudeStoredMode(id, storedMode string) {
 		if st.Launcher == "" {
 			return false
 		}
-		changed := preserveOrClearPlanThen(st, "", storedMode)
+		changed := preserveOrClearPlanThen(st, "", storedMode, storedMode == "plan")
 		if st.AppMode != storedMode || !st.AppModeExplicit {
 			st.AppMode, st.AppModeExplicit, changed = storedMode, true, true
 		}

@@ -129,7 +129,7 @@
   "revoke": "取り消し",
   "revoke_other_browsers": "ほかのブラウザーを取り消し",
   "confirm_revoke_other_browsers": "すべて取り消す",
-  "revoked_other_browsers_toast": "{count}件のブラウザーを取り消しました",
+  "revoked_other_browsers_toast_other": "{count}件のブラウザーを取り消しました",
   "devices_title": "デバイス {count}",
   "devices_group_browsers": "ブラウザー {count}",
   "devices_group_links": "コンピューター {count}",
@@ -237,5 +237,7 @@
   "cursor_default_permission_mode_title": "権限設定",
   "cursor_default_permission_mode_label": "デフォルトの権限モード",
   "cursor_default_permission_mode_hint": "権限モードを明示せずに新しい Cursor セッションを開始するときに適用されます。既存セッションは再開時に元のモードを維持します。",
-  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました"
+  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました",
+  "more_settings": "その他の設定",
+  "more_settings_hint_other": "ほかに {count} 個のカテゴリ"
 }

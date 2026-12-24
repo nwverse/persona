@@ -441,7 +441,7 @@
   "cap_inspect_skill_source_extension": "拡張機能",
   "cap_inspect_skill_source_user": "ユーザー",
   "cap_inspect_skill_source_cli": "ローカル CLI",
-  "cap_inspect_files_total": "{count} ファイル · {size}",
+  "cap_inspect_files_total_other": "{count} ファイル · {size}",
   "cap_inspect_files_label": "スキルファイル一覧",
   "cap_inspect_view_mode_label": "表示モード",
   "cap_inspect_view_rendered": "レンダリング",
