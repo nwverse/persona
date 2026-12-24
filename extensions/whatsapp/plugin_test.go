@@ -56,11 +56,16 @@ func TestManifestIsWhatTheProgramDeclares(t *testing.T) {
 		}
 	}
 	// Verify every declared MCP tool and action has a valid embedded schema.
-	if got := len(conn.Tools()); got != len(spec.ReadTools) {
-		t.Fatalf("read tools: got %d, want %d", got, len(spec.ReadTools))
+	if got := len(conn.Tools()); got != len(spec.ReadTools)+1 {
+		t.Fatalf("tools: got %d, want %d", got, len(spec.ReadTools)+1)
 	}
 	if got := len(conn.Actions()); got != len(spec.WriteActions) {
 		t.Fatalf("write actions: got %d, want %d", got, len(spec.WriteActions))
+	}
+	// Verify whatsapp_agent_reply is NOT exposed in the read-only catalog.
+	sources, err := conn.Catalog(t.Context())
+	if err != nil || len(sources) != 1 || len(sources[0].Tools) != len(spec.ReadTools) {
+		t.Fatalf("catalog: err=%v sources=%+v", err, sources)
 	}
 	// Verify inbox contract and standard triage_rules setting.
 	if in, err := pluginkit.CheckManifest(raw); err != nil || !in.Fallback(spec.ID) {

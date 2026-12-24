@@ -1,0 +1,275 @@
+package wa
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Stopping an /agent request (matching the existing Feishu extension's /agent):
+// "/stop", "/停止", or "/停" sent by the owner stops the quoted request (or the latest active
+// request in the same chat when not quoting), interrupts the Hub conversation and delegated tasks,
+// retires any live progress bubble, and replies with a summary.
+
+var agentStopWords = []string{"/stop", "/停止", "/停"}
+
+func whatsappAgentStop(m Message, suffix string) bool {
+	if !m.Mine || m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
+		return false
+	}
+	if agentReplyText(m.Text, suffix) {
+		return false
+	}
+	text := strings.TrimSpace(stripLeadingMentions(strings.TrimSpace(m.Text)))
+	text = strings.TrimRight(text, " 。.!！")
+	for _, w := range agentStopWords {
+		if strings.EqualFold(text, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopTarget locates the run targeted by a /stop message; caller holds a.mu.
+// When the /stop quotes a specific message, only a run matching that request or one of its replies
+// is targeted. When unquoted in WhatsApp's flat chat, the latest open run in that chat is targeted.
+func (a *agentRunner) stopTargetLocked(chatJID string, m Message) *AgentRun {
+	sameChat := func(r *AgentRun) bool { return r != nil && a.sameChatID(r.ChatJID, chatJID) }
+	if m.ReplyToID != "" {
+		q := m.ReplyToID
+		return a.findLocked(func(r *AgentRun) bool {
+			return sameChat(r) && (r.MessageID == q ||
+				(r.ReplyID != "" && r.ReplyID == q) ||
+				(r.LiveMessageID != "" && r.LiveMessageID == q) ||
+				slices.Contains(r.ReplyIDs, q))
+		})
+	}
+	return a.findLocked(func(r *AgentRun) bool {
+		return sameChat(r) && r.isOpen()
+	})
+}
+
+func (a *agentRunner) stopEvent(chatJID string, m Message) bool {
+	if !whatsappAgentStop(m, a.cfg().agentReplySuffix()) {
+		return false
+	}
+	now := a.now()
+	if m.At.Before(a.since) || now.Sub(m.At) > agentMaxMessageAge {
+		return true
+	}
+	a.mu.Lock()
+	if a.isHandledLocked(chatJID, m.ID) {
+		a.mu.Unlock()
+		return true
+	}
+	a.markHandledLocked(chatJID, m.ID, now)
+	run := a.stopTargetLocked(chatJID, m)
+	a.mu.Unlock()
+	a.save()
+	if run == nil {
+		return true
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.stop(a.bgCtx(), run, m)
+	}()
+	return true
+}
+
+type stopResult struct {
+	Conversation bool `json:"conversation"`
+	Tasks        []struct {
+		Title string `json:"title"`
+	} `json:"tasks"`
+	Already bool `json:"already"`
+}
+
+func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
+	a.mu.Lock()
+	state, machine, session := run.State, run.MachineID, run.SessionID
+	tookReplies := run.takesReplies()
+	var others []*AgentRun
+	if tookReplies {
+		now := a.now().UTC()
+		run.State, run.EndedAt = "stopped", &now
+		run.PendingFallbackBody, run.PendingFallbackError = "", ""
+		others = a.stopOthersLocked(run, now)
+	}
+	a.mu.Unlock()
+
+	var text string
+	switch {
+	case state == "stopped":
+		text = "这个请求已经停止了。"
+	case !tookReplies:
+		text = "这个请求已经结束了。"
+	case session == "":
+		a.save()
+		text = "已停止，还没开始处理。"
+	default:
+		a.save()
+		res, err := a.stopAtHub(ctx, machine, session)
+		switch {
+		case err != nil:
+			a.logf("whatsapp agent: stop %s: %s", run.MessageID, safeHubMessage(err))
+			text = formatStopError(err)
+		case res.Already:
+			text = "已经结束了，没有还在做的事；之后也不会再回复。"
+		default:
+			text = stoppedText("已停止", res)
+		}
+	}
+	a.retireLiveProgress(ctx, run)
+	for _, r := range others {
+		a.retireLiveProgress(ctx, r)
+	}
+	a.answerStop(ctx, m, text)
+}
+
+func (a *agentRunner) stopOthersLocked(run *AgentRun, cut time.Time) []*AgentRun {
+	if run.SessionID == "" {
+		return nil
+	}
+	var stopped []*AgentRun
+	for _, r := range a.runs {
+		if r == nil || r == run || r.MachineID != run.MachineID || r.SessionID != run.SessionID ||
+			!r.takesReplies() || !r.StartedAt.Before(cut) {
+			continue
+		}
+		ended := cut
+		r.State, r.EndedAt = "stopped", &ended
+		r.PendingFallbackBody, r.PendingFallbackError = "", ""
+		stopped = append(stopped, r)
+	}
+	return stopped
+}
+
+func (a *agentRunner) stopAtHub(ctx context.Context, machine, session string) (stopResult, error) {
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	var res stopResult
+	err := a.hub.call(cctx, http.MethodPost, "/api/v1/assistant/conversations/"+url.PathEscape(session)+"/stop", map[string]any{}, &res)
+	var he *hubError
+	notReporter := errors.As(err, &he) && he.status == http.StatusNotFound
+	if err == nil || (!notReporter && !strings.Contains(err.Error(), "not a reporting conversation") && !strings.Contains(err.Error(), "404")) {
+		return res, err
+	}
+	var list struct {
+		Sessions []hubSession `json:"sessions"`
+	}
+	q := url.Values{"machine_id": {machine}, "session_id": {session}}
+	if err := a.hub.call(cctx, http.MethodGet, "/api/v1/sessions", q, &list); err != nil {
+		return res, err
+	}
+	for _, s := range list.Sessions {
+		if s.MachineID == machine && s.SessionID == session && (s.Status == "working" || s.Starting) {
+			if err := a.hub.call(cctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(machine)+"/"+url.PathEscape(session)+"/interrupt", map[string]any{}, nil); err != nil {
+				return res, err
+			}
+			res.Conversation = true
+		}
+	}
+	res.Already = !res.Conversation
+	return res, nil
+}
+
+func stoppedText(head string, res stopResult) string {
+	var b strings.Builder
+	b.WriteString(head)
+	if !res.Conversation && len(res.Tasks) == 0 {
+		b.WriteString("。")
+		return b.String()
+	}
+	b.WriteString("：")
+	if res.Conversation {
+		b.WriteString("\n- 这次 /agent 的处理")
+	}
+	for _, t := range res.Tasks {
+		b.WriteString("\n- 派出去的任务「" + clipRunes(oneLine(t.Title), 60) + "」")
+	}
+	return b.String()
+}
+
+func (a *agentRunner) answerStop(ctx context.Context, m Message, text string) {
+	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
+		a.logf("whatsapp agent: cannot answer /stop %s: disconnected", m.ID)
+		return
+	}
+	chunks := splitWhatsAppReply(text, a.cfg().agentReplySuffix(), whatsappAgentChunkRunes)
+	quote := m
+	for _, chunk := range chunks {
+		rec, err := a.conn.backend.SendText(ctx, m.ChatJID, chunk, &quote)
+		if err != nil {
+			a.logf("whatsapp agent: answer /stop %s: %v", m.ID, err)
+			return
+		}
+		a.recordSentID(m.ChatJID, rec.ID)
+		a.recordLocalSent(m.ChatJID, rec, chunk, &quote)
+	}
+}
+
+func (a *agentRunner) stoppedInApp(ctx context.Context) {
+	a.mu.Lock()
+	hasCandidate := false
+	cut := a.now().Add(-agentKeep)
+	for _, r := range a.runs {
+		if r != nil && r.takesReplies() && r.SessionID != "" && r.StartedAt.After(cut) {
+			hasCandidate = true
+			break
+		}
+	}
+	a.mu.Unlock()
+	if !hasCandidate || a.hub == nil {
+		return
+	}
+	var list struct {
+		Reporters []struct {
+			SessionID string     `json:"session_id"`
+			StoppedAt *time.Time `json:"stopped_at"`
+			StoppedBy string     `json:"stopped_by"`
+		} `json:"reporters"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	err := a.hub.call(cctx, http.MethodGet, "/api/v1/assistant/reporters", nil, &list)
+	cancel()
+	if err != nil {
+		return
+	}
+	var stopped, others []*AgentRun
+	a.mu.Lock()
+	for _, rep := range list.Reporters {
+		if rep.StoppedAt == nil || rep.StoppedBy != "app" {
+			continue
+		}
+		r := a.findLocked(func(r *AgentRun) bool {
+			return r != nil && r.SessionID == rep.SessionID && r.StartedAt.Before(*rep.StoppedAt)
+		})
+		if r == nil || !r.takesReplies() {
+			continue
+		}
+		now := a.now().UTC()
+		r.State, r.EndedAt = "stopped", &now
+		r.PendingFallbackBody, r.PendingFallbackError = "", ""
+		stopped = append(stopped, r)
+		others = append(others, a.stopOthersLocked(r, *rep.StoppedAt)...)
+	}
+	a.mu.Unlock()
+	if len(stopped) == 0 {
+		return
+	}
+	a.save()
+	for _, r := range others {
+		a.retireLiveProgress(ctx, r)
+	}
+	for _, r := range stopped {
+		a.retireLiveProgress(ctx, r)
+		if _, err := a.replyInChat(ctx, r, "已在助手端停止，之后不会再回复。", a.cfg().agentReplySuffix()); err != nil {
+			a.logf("whatsapp agent: say %s was stopped in app: %v", r.MessageID, err)
+		}
+	}
+}

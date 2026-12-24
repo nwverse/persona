@@ -53,12 +53,21 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	}
 
 	rawSender := CanonicalJIDFromTypes(info.Sender)
-	if IsLID(rawSender) && !info.SenderAlt.IsEmpty() && IsPhoneJID(CanonicalJIDFromTypes(info.SenderAlt)) {
-		rawSender = CanonicalJIDFromTypes(info.SenderAlt)
+	rawSenderAlt := CanonicalJIDFromTypes(info.SenderAlt)
+	senderAlt := rawSenderAlt
+	if IsLID(rawSender) && !info.SenderAlt.IsEmpty() && IsPhoneJID(rawSenderAlt) {
+		senderAlt = rawSender
+		rawSender = rawSenderAlt
 	}
 	senderJID := CanonicalizeChatJID(rawSender, r)
+	if senderAlt == "" && IsLID(rawSender) && senderJID != rawSender {
+		senderAlt = rawSender
+	}
+	if senderAlt == senderJID {
+		senderAlt = ""
+	}
 
-	msg := unwrapMessage(evt.Message)
+	msg, flags := unwrapMessageWithFlags(evt.Message)
 	if msg == nil {
 		return ExtractedEvent{Kind: "ignore", LIDPairs: pairs}
 	}
@@ -100,9 +109,17 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	if msgType == "" && text == "" && media == nil {
 		return ExtractedEvent{Kind: "ignore", LIDPairs: pairs}
 	}
+	if hasInnerViewOnce(msg) {
+		flags.viewOnce = true
+	}
+	if ctxInfo != nil && ctxInfo.GetExpiration() > 0 {
+		flags.ephemeral = true
+	}
 
 	var replyID, replySender, replyText string
 	mentionedMe := false
+	mentionsSelf := false
+	var selfMentionTokens []string
 	if ctxInfo != nil {
 		if sid := strings.TrimSpace(ctxInfo.GetStanzaID()); sid != "" {
 			replyID = sid
@@ -116,31 +133,39 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 				mentionedMe = true
 			}
 		}
-		if info.IsGroup && !info.IsFromMe && !mentionedMe {
-			for _, mJID := range ctxInfo.GetMentionedJID() {
-				if matchesSelf(mJID, selfPN, selfLID, r) {
+		for _, mJID := range ctxInfo.GetMentionedJID() {
+			if matchesSelf(mJID, selfPN, selfLID, r) {
+				mentionsSelf = true
+				if tok := mentionTokenForJID(mJID); tok != "" {
+					selfMentionTokens = append(selfMentionTokens, tok)
+				}
+				if info.IsGroup && !info.IsFromMe {
 					mentionedMe = true
-					break
 				}
 			}
 		}
 	}
 
 	rec := Message{
-		ChatJID:       chatJID,
-		ID:            info.ID,
-		SenderJID:     senderJID,
-		SenderName:    strings.TrimSpace(info.PushName),
-		Mine:          info.IsFromMe,
-		Type:          msgType,
-		Text:          text,
-		At:            info.Timestamp.UTC(),
-		ReplyToID:     replyID,
-		ReplyToSender: replySender,
-		ReplyToText:   replyText,
-		MentionedMe:   mentionedMe,
-		Edited:        evt.IsEdit,
-		Media:         media,
+		ChatJID:           chatJID,
+		ID:                info.ID,
+		SenderJID:         senderJID,
+		SenderAltJID:      senderAlt,
+		SenderName:        strings.TrimSpace(info.PushName),
+		Mine:              info.IsFromMe,
+		Type:              msgType,
+		Text:              text,
+		At:                info.Timestamp.UTC(),
+		ReplyToID:         replyID,
+		ReplyToSender:     replySender,
+		ReplyToText:       replyText,
+		MentionedMe:       mentionedMe,
+		MentionsSelf:      mentionsSelf,
+		SelfMentionTokens: selfMentionTokens,
+		Ephemeral:         flags.ephemeral,
+		ViewOnce:          flags.viewOnce,
+		Edited:            evt.IsEdit || flags.edited,
+		Media:             media,
 	}
 	return ExtractedEvent{
 		Kind:     "message",
@@ -150,31 +175,76 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	}
 }
 
+type unwrapFlags struct {
+	ephemeral bool
+	viewOnce  bool
+	edited    bool
+}
+
 func unwrapMessage(m *waE2E.Message) *waE2E.Message {
+	unwrapped, _ := unwrapMessageWithFlags(m)
+	return unwrapped
+}
+
+func unwrapMessageWithFlags(m *waE2E.Message) (*waE2E.Message, unwrapFlags) {
+	var flags unwrapFlags
 	for range 4 {
 		if m == nil {
-			return nil
+			return nil, flags
 		}
 		switch {
 		case m.GetDeviceSentMessage() != nil && m.GetDeviceSentMessage().GetMessage() != nil:
 			m = m.GetDeviceSentMessage().GetMessage()
 		case m.GetEphemeralMessage() != nil && m.GetEphemeralMessage().GetMessage() != nil:
+			flags.ephemeral = true
 			m = m.GetEphemeralMessage().GetMessage()
 		case m.GetViewOnceMessage() != nil && m.GetViewOnceMessage().GetMessage() != nil:
+			flags.viewOnce = true
 			m = m.GetViewOnceMessage().GetMessage()
 		case m.GetViewOnceMessageV2() != nil && m.GetViewOnceMessageV2().GetMessage() != nil:
+			flags.viewOnce = true
 			m = m.GetViewOnceMessageV2().GetMessage()
 		case m.GetViewOnceMessageV2Extension() != nil && m.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			flags.viewOnce = true
 			m = m.GetViewOnceMessageV2Extension().GetMessage()
 		case m.GetDocumentWithCaptionMessage() != nil && m.GetDocumentWithCaptionMessage().GetMessage() != nil:
 			m = m.GetDocumentWithCaptionMessage().GetMessage()
 		case m.GetEditedMessage() != nil && m.GetEditedMessage().GetMessage() != nil:
+			flags.edited = true
 			m = m.GetEditedMessage().GetMessage()
 		default:
-			return m
+			return m, flags
 		}
 	}
-	return m
+	return m, flags
+}
+
+func hasInnerViewOnce(m *waE2E.Message) bool {
+	if m == nil {
+		return false
+	}
+	if im := m.GetImageMessage(); im != nil && im.GetViewOnce() {
+		return true
+	}
+	if vm := m.GetVideoMessage(); vm != nil && vm.GetViewOnce() {
+		return true
+	}
+	if am := m.GetAudioMessage(); am != nil && am.GetViewOnce() {
+		return true
+	}
+	return false
+}
+
+func mentionTokenForJID(raw string) string {
+	norm := NormalizeJID(raw)
+	if norm == "" {
+		return ""
+	}
+	j, err := types.ParseJID(norm)
+	if err != nil || j.User == "" {
+		return ""
+	}
+	return "@" + j.User
 }
 
 func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxInfo *waE2E.ContextInfo) {

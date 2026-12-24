@@ -596,6 +596,25 @@ func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *
 	return SendReceipt{ID: resp.ID, At: ts.UTC()}, nil
 }
 
+func (w *waClient) EditText(ctx context.Context, chatJID, messageID, text string) error {
+	cli, err := w.activeClient()
+	if err != nil {
+		return err
+	}
+	to, err := ParseCanonicalJID(chatJID)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("message id is required")
+	}
+	edit := cli.BuildEdit(to, types.MessageID(messageID), &waE2E.Message{
+		Conversation: proto.String(text),
+	})
+	_, err = cli.SendMessage(ctx, to, edit)
+	return err
+}
+
 func (w *waClient) SendReaction(ctx context.Context, chatJID, messageID, senderJID string, fromMe bool, emoji string) error {
 	cli, err := w.activeClient()
 	if err != nil {

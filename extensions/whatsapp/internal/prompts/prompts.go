@@ -10,10 +10,56 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"text/template"
 )
 
-//go:embed mcp/*.md
+//go:embed mcp/*.md agent_chat.md
 var files embed.FS
+
+// AgentChatInput holds template fields rendered into the /agent opening or follow-up prompt.
+type AgentChatInput struct {
+	Title         string
+	Prefix        string
+	Suffix        string
+	Task          string
+	Context       string
+	RequestID     string
+	Launcher      string
+	Machine       string
+	Sender        string
+	Resumed       bool
+	DirectSession bool
+	Restarted     string
+}
+
+var agentChatTmpl = loadAgentChatTemplate()
+
+func loadAgentChatTemplate() *template.Template {
+	raw, err := files.ReadFile("agent_chat.md")
+	if err != nil {
+		panic("prompts: " + err.Error())
+	}
+	return template.Must(template.New("agent_chat.md").Funcs(template.FuncMap{
+		"ctx": sanitizeContextInline,
+	}).Parse(strings.ReplaceAll(string(raw), "\r\n", "\n")))
+}
+
+func sanitizeContextInline(s string) string {
+	s = strings.ReplaceAll(s, "<persona-context", "&lt;persona-context")
+	s = strings.ReplaceAll(s, "</persona-context>", "&lt;/persona-context&gt;")
+	s = strings.ReplaceAll(s, "<jarvis-context", "&lt;jarvis-context")
+	s = strings.ReplaceAll(s, "</jarvis-context>", "&lt;/jarvis-context&gt;")
+	return strings.TrimSpace(s)
+}
+
+// RenderAgentChat renders the WhatsApp /agent prompt template for in.
+func RenderAgentChat(in AgentChatInput) string {
+	var b bytes.Buffer
+	if err := agentChatTmpl.Execute(&b, in); err != nil {
+		panic("prompts: render agent_chat: " + err.Error())
+	}
+	return b.String()
+}
 
 // MCPTool is one MCP tool definition exposed to the assistant and subscriptions catalog.
 type MCPTool struct {
