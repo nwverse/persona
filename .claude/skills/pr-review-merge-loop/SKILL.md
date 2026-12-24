@@ -48,13 +48,14 @@ HEAD. None of those limits narrows L3: semantic review still covers correctness,
 security, rolling-upgrade compatibility and domain invariants in full, including ordinary logic defects
 such as duplicate delivery on retry, even when no guard was bypassed and no test changed, and also looks
 for semantic bypasses and diff-visible test credibility and coverage gaps. Under the shared standard P0
-blocks merge with bounded repair and P1 blocks automatic merge. `pr_watch_review.py` now loads the root and
+blocks merge with bounded repair and P1 blocks automatic merge. `pr_watch_review.py` loads the root and
 applicable ancestor `REVIEW.md` guides from the trusted base commit and fails closed when an applicable
-guide is unavailable or exceeds the guide budget. The shipped `pr_watch.py` still blocks only on P0 and
-treats P1/P2 as published notes; P1 blocking parity remains a planned #39657 follow-up, not landed, so the
-watcher's note policy is never evidence that P1 is resolved. Architecture,
-admission or product P1 findings stop for the author or maintainers and are never waived. Report at most
-two non-blocking P2 suggestions per PR (`P2 <= 2`).
+guide is unavailable or exceeds the guide budget. The shipped `pr_watch.py` blocks on P0 and P1 findings
+and publishes P2 findings as notes (at most two per PR), matching `ma-review`'s blocking policy;
+automatic repair is limited to P0 findings and local code/test P1 findings, while architecture,
+admission or product P1 findings stop for the author or maintainers, are never sent to automatic
+repair, and are never waived.
+Report at most two non-blocking P2 suggestions per PR (`P2 <= 2`).
 
 ## Persona Core UI review
 
@@ -177,8 +178,10 @@ They never contain a real username, host, token, proxy, repository checkout or r
   `PR_WATCH_REPAIR_ENV_FOO=bar` reaches the child as `FOO=bar`. Set one variable per required value. Never put
   credentials in these environment variables or tracked JSON files.
 
-Keep the repository's existing watcher as the only review, repair and merge policy. P0 findings block and enter bounded
-semantic repair; P1/P2 remain published notes. In an explicitly configured `semantic_only` repository, verification is
+Keep the repository's existing watcher as the only review, repair and merge policy. P0 and P1 findings block automatic
+merge and enter bounded semantic repair; review-only configurations stop after publishing them, and P2 remains
+published notes (`P2 <= 2`). In an explicitly
+configured `semantic_only` repository, verification is
 limited to those lightweight repository guards: do not repeat full build/vet, cross-platform, build-tag or full-test
 lanes, and do not start CI failure repair. Success comments must disclose that full CI was not run. In the other
 profiles, verification failures continue only when the same failed lane and concrete signature reproduce independently

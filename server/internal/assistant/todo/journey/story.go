@@ -57,13 +57,13 @@ func buildStory(in Input, projected assistantwire.TodoJourney) *assistantwire.To
 		Criteria:             []assistantwire.TodoStoryCriterion{},
 		Blockers:             []assistantwire.TodoStoryBlocker{},
 		PriorDecisions:       []assistantwire.TodoStoryDecision{},
-		Relations:            storyRelations(t, projected.Graph),
 		RelationsKnown:       !projected.Graph.Truncated,
 		RelationsTruncated:   projected.Graph.Truncated,
 	}
 	out.CriteriaKnown, out.Criteria = storyCriteria(t)
 	out.Blockers = storyBlockers(in.Blockers)
 	out.PriorDecisions = storyDecisions(in.Decisions)
+	out.Relations = storyRelations(t, projected.Graph, out.PriorDecisions, out.Criteria)
 	if in.PendingDecision != nil && taskOpen(t) {
 		pending := *in.PendingDecision
 		pending.Evidence = []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceAsk, Ref: string(pending.AskID)}}
@@ -440,7 +440,7 @@ func storyDecisions(rows []Decision) []assistantwire.TodoStoryDecision {
 	return out
 }
 
-func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph) []assistantwire.TodoStoryRelation {
+func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph, decisions []assistantwire.TodoStoryDecision, criteria []assistantwire.TodoStoryCriterion) []assistantwire.TodoStoryRelation {
 	out := []assistantwire.TodoStoryRelation{}
 	currentID := assistantwire.TodoJourneyNodeID("todo:" + string(t.ID))
 	if t.PlanID != "" {
@@ -461,6 +461,25 @@ func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph) []assistantwir
 			}
 		}
 		out = append(out, assistantwire.TodoStoryRelation{From: edge.From, To: edge.To, Relation: edge.Relation, Evidence: evidence})
+	}
+	// Decision and criterion records belong to this task. These explicit record links let clients
+	// draw real causal context instead of inventing edges between prose labels.
+	for _, decision := range decisions {
+		ref := "decision:" + string(decision.ID)
+		out = append(out, assistantwire.TodoStoryRelation{From: currentID, To: assistantwire.TodoJourneyNodeID(ref),
+			Relation: assistantwire.TodoJourneyRelationDecision, Evidence: []assistantwire.TodoStoryEvidence{
+				storyTaskEvidence(t.ID), {Kind: assistantwire.TodoStoryEvidenceDecision, Ref: ref},
+			}})
+	}
+	for _, criterion := range criteria {
+		for _, evidence := range criterion.Evidence {
+			if evidence.Kind != assistantwire.TodoStoryEvidenceCriterion || evidence.Ref == "" {
+				continue
+			}
+			out = append(out, assistantwire.TodoStoryRelation{From: currentID, To: assistantwire.TodoJourneyNodeID(evidence.Ref),
+				Relation: assistantwire.TodoJourneyRelationCriterion, Evidence: []assistantwire.TodoStoryEvidence{storyTaskEvidence(t.ID), evidence}})
+			break
+		}
 	}
 	return out
 }

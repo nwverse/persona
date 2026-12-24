@@ -14,7 +14,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "general" }, [
     "general-basics", "language", "account-language", "reply-motion", "starred-messages", "needs-you-auto-open",
     "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-auto", "translate-model",
-    "translate-reply-display", "about-persona",
+    "translate-reply-display", "templates", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
   ["general", { category: "agents" }, ["agent-preferences", "agent-open", "agent-details"]],

@@ -12,6 +12,7 @@ import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
 import { CLIENT_FEATURES, CLIENT_HEADERS, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
+import { settleSidebarConversationTreeMigration } from "./sidebar-conversation-tree";
 import { thumbEpoch } from "./thumb-epoch";
 
 export { CLIENT_FEATURES, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, MIN_HUB_PROTOCOL, READ_TIMEOUT_MS } from "./early-contract";
@@ -236,6 +237,7 @@ export function getToken(): string {
 }
 
 export function setToken(token: string, tokenId?: string, reason?: SignOutReason, diagnostics?: SignOutDiagnostics) {
+  if (token) settleSidebarConversationTreeMigration();
   if (token !== getToken() || !token) clearFeedCache();
   if (!token) clearTemporaryViewToken();
   storeCredentials(token, tokenId, undefined, reason, diagnostics);
@@ -244,6 +246,7 @@ export function setToken(token: string, tokenId?: string, reason?: SignOutReason
 
 /** A successful sign-in is a new owner even if the hub returned the same token. */
 export function setPairedToken(token: string, tokenId?: string) {
+  if (token) settleSidebarConversationTreeMigration();
   credentialOwner();
   clearTemporaryViewToken();
   storeCredentials(token, tokenId);

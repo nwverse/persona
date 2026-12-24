@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -223,6 +224,28 @@ func FindingDropNames(question string) (string, bool) {
 	return strings.Join(ids, ", "), ok
 }
 
+func FindingDropScope(options []assistantwire.TodoDecisionOption) []string {
+	var scope []string
+	for _, option := range options {
+		scope = append(scope, option.DropsFindings...)
+	}
+	return scope
+}
+
+func FindingNotice(lang i18n.Lang, question string, options []assistantwire.TodoDecisionOption, row db.TodoDecisionRow, grantedDrop bool) string {
+	key := "assistant-reports.finding_drop_to_supervisor"
+	ids := row.DropsFindings
+	if !grantedDrop {
+		key = "assistant-reports.finding_keep_to_supervisor"
+		ids = FindingDropScope(options)
+	}
+	finding, _ := FindingDropNames(question)
+	if len(ids) > 0 {
+		finding = strings.Join(ids, ", ")
+	}
+	return i18n.T(lang, key, i18n.Args{"finding": finding, "decision": row.ID, "option": textfmt.Clip(textfmt.OneLine(row.Choice), 120)})
+}
+
 // OwnerFindingDrop reports whether d is decision dropID, still in force, in which a verified
 // owner dropped this finding after it was reported. Only legacy rows use the question
 // and English label. Never widen a stored scope by parsing the display text.
@@ -263,14 +286,33 @@ func FindingDoneWhenHas(doneWhen []string, next string) bool {
 	return slices.ContainsFunc(doneWhen, func(criterion string) bool { return SameCriterion(criterion, next) })
 }
 
+func criterionFreshForCycle(c db.TodoCriterion, reopenedAt, resumedAt *time.Time) bool {
+	if c.ReturnPending {
+		return false
+	}
+	if reopenedAt != nil && (c.At == nil || c.At.Before(*reopenedAt)) {
+		return false
+	}
+	if resumedAt != nil && (c.At == nil || c.At.Before(*resumedAt)) {
+		return false
+	}
+	return true
+}
+
 // FindingCriteriaSupervisorMet reports whether every criterion is marked met with supervisor evidence.
 func FindingCriteriaSupervisorMet(criteria []db.TodoCriterion) bool {
+	return FindingCriteriaSupervisorMetSince(criteria, nil, nil)
+}
+
+// FindingCriteriaSupervisorMetSince reports whether every criterion is marked met with supervisor evidence
+// that is fresh for the current reopen/resume cycle.
+func FindingCriteriaSupervisorMetSince(criteria []db.TodoCriterion, reopenedAt, resumedAt *time.Time) bool {
 	if len(criteria) == 0 {
 		return false
 	}
 	for _, criterion := range criteria {
 		if criterion.State != "met" || strings.TrimSpace(criterion.Evidence) == "" ||
-			!strings.HasPrefix(criterion.By, "supervisor:") {
+			!strings.HasPrefix(criterion.By, "supervisor:") || !criterionFreshForCycle(criterion, reopenedAt, resumedAt) {
 			return false
 		}
 	}
@@ -279,9 +321,15 @@ func FindingCriteriaSupervisorMet(criteria []db.TodoCriterion) bool {
 
 // FindingActionMet reports whether criteria contains a supervisor-verified met entry for next.
 func FindingActionMet(criteria []db.TodoCriterion, next string) bool {
+	return FindingActionMetSince(criteria, next, nil, nil)
+}
+
+// FindingActionMetSince reports whether criteria contains a supervisor-verified met entry for next
+// that is fresh for the current reopen/resume cycle.
+func FindingActionMetSince(criteria []db.TodoCriterion, next string, reopenedAt, resumedAt *time.Time) bool {
 	return slices.ContainsFunc(criteria, func(c db.TodoCriterion) bool {
 		return SameCriterion(c.Criterion, next) && c.State == "met" && strings.TrimSpace(c.Evidence) != "" &&
-			strings.HasPrefix(c.By, "supervisor:")
+			strings.HasPrefix(c.By, "supervisor:") && criterionFreshForCycle(c, reopenedAt, resumedAt)
 	})
 }
 
