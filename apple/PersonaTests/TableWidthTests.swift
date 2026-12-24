@@ -70,7 +70,7 @@ struct TableWidthTests {
 
     /// The table's drawn bounds once they hold, and the sideways scroll views drawn, in the window (the host at its origin).
     private func draw(_ container: Container, width: CGFloat, typeSize: DynamicTypeSize)
-        async throws -> (tables: [CGRect], scrolls: [CGRect]) {
+        async throws -> (tables: [CGRect], scrolls: [CGRect], offered: CGFloat?) {
         let previous = FittedTable.recentWidth
         defer { FittedTable.recentWidth = previous }
         let drawn = Drawn()
@@ -94,7 +94,7 @@ struct TableWidthTests {
             view.subviews.forEach(visit)
         }
         visit(window)
-        return (drawn.tables, scrolls)
+        return (drawn.tables, scrolls, FittedTable.recentWidth) // the width the table was offered, before it is put back
     }
 
     /// A table that does not scroll is drawn inside the reply's text width (its box's, in Persona's boxed reply); one too
@@ -102,11 +102,11 @@ struct TableWidthTests {
     @Test(arguments: Container.allCases, [CGFloat(330), 358])
     func aTableStaysInsideItsReply(container: Container, width: CGFloat) async throws {
         for typeSize in [DynamicTypeSize.large, .accessibility3] {
-            let (tables, scrolls) = try await draw(container, width: width, typeSize: typeSize)
+            let (tables, scrolls, offered) = try await draw(container, width: width, typeSize: typeSize)
             let edge = width - (container.boxed ? Theme.Space.l : 0)
             let table = try #require(tables.first, "no table drawn (\(container), \(width) pt, \(typeSize))")
             if table.maxX <= edge + 0.5 { continue }
-            #expect(!scrolls.isEmpty, "drawn \(table.maxX) pt wide past the reply's \(edge) pt, and it does not scroll (\(container), \(width) pt, \(typeSize))")
+            #expect(!scrolls.isEmpty, "drawn to \(table.maxX) pt (from \(table.minX), \(table.width) wide, offered \(offered ?? -1)) past the reply's \(edge) pt, and it does not scroll (\(container), \(width) pt, \(typeSize))")
             for s in scrolls {
                 #expect(s.maxX <= edge + 0.5, "its scroll view runs to \(s.maxX) pt, past \(edge) pt (\(container), \(width) pt, \(typeSize))")
             }
