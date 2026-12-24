@@ -95,6 +95,7 @@ func assertScopedHandoff(t *testing.T, prompt string) {
 // caller neither edits what it changes nor polls it (#12995).
 func assertHandoffContract(t *testing.T, prompt string) {
 	t.Helper()
+	assertScopedHandoff(t, prompt)
 	for _, want := range []string{"only to hand a separate part of this assignment", "never hand over all of it", "do the rest yourself",
 		"works in your directory with your permissions", "reports to your supervisor, not to you", "leave the files it changes alone",
 		"do not poll it, read its transcript or wait for it"} {
@@ -117,24 +118,25 @@ func assertTerminalOwnTools(t *testing.T, prompt string) {
 	}
 }
 
-func TestTaskHandoffCodexProductionEntrypoints(t *testing.T) {
-	for _, tool := range []string{"task_plan", "agent_start"} {
-		t.Run(tool, func(t *testing.T) {
-			s, f, h := taskHandoffTestFixture(t, "codex")
-			prompt := taskHandoffTestStart(t, s, f, tool)
-			// The MCP names and repository guidance are not Codex's, nor a bare personad on its PATH, nor a leader's
-			// task_plan / task_review for an Agent that does not lead its task.
+func TestTaskHandoffCLIProductionEntrypoints(t *testing.T) {
+	for _, tc := range []struct{ agent, engine, tool string }{
+		{"codex", "", "task_plan"}, {"codex", "", "agent_start"},
+		{"claude", proto.EngineT3Code, "task_plan"}, {"claude", proto.EngineT3Code, "agent_start"},
+	} {
+		t.Run(tc.agent+"/"+tc.tool, func(t *testing.T) {
+			s, f, h := taskHandoffTestFixture(t, tc.agent)
+			f.devices = []Device{{ID: "server", Online: true, Reachable: true}, {ID: "box", Online: true, Reachable: true, Engine: tc.engine}}
+			prompt := taskHandoffTestStart(t, s, f, tc.tool)
 			for _, unsupported := range []string{"use `task_spawn`", "todo_repositories_get", "todo_repository_links_add", "personad tool",
 				"`tool task_plan`", "`tool task_review`"} {
 				if strings.Contains(prompt, unsupported) {
-					t.Errorf("Codex was told to call %q: %s", unsupported, prompt)
+					t.Errorf("%s was told to call %q: %s", tc.agent, unsupported, prompt)
 				}
 			}
 			if !strings.Contains(prompt, h.info["box"].Executable) || !strings.Contains(prompt, "tool task_spawn") {
 				t.Errorf("assignment has no verified executable and scoped arguments: %s", prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -154,7 +156,6 @@ func TestTaskHandoffClaudeKeepsMCPWithoutMetadata(t *testing.T) {
 			if len(h.infoCalls) != 0 || taskHandoffTestExecutable(t, prompt) != "" || strings.Contains(prompt, "The same entry runs") {
 				t.Fatal("MCP handoff unnecessarily queried or advertised a terminal executable")
 			}
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -170,7 +171,6 @@ func TestTaskHandoffOtherTerminalFamilies(t *testing.T) {
 				t.Fatalf("unsupported instructions for %s: %s", agent, prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -274,7 +274,6 @@ func TestTaskHandoffSlowNodeInfoKeepsExecutable(t *testing.T) {
 				t.Fatalf("executable = %q, want %q: %s", got, exe, prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 			if asked := h.nodeInfoAsked(); len(asked) != 0 {
 				t.Fatalf("node.info was asked again of %v", asked)

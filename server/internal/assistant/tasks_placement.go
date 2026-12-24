@@ -749,10 +749,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
-		entryHost, _ := params["host"].(string)
-		if t.inPane != "" && entryHost == "" {
-			entryHost = proto.EngineHerdr
-		}
+		entryHost := models.TaskEntryHost(m, params, t.inPane != "")
 		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
 	entry.Readonly = t.Readonly

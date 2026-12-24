@@ -41,8 +41,8 @@ func (s *Service) adoptedTaskEntry(ctx context.Context, machine string, c proto.
 
 // A CLI entry needs the node's absolute executable. Missing metadata never implies MCP.
 func (s *Service) taskEntryFor(ctx context.Context, machine string, entry models.TaskToolEntry) prompts.TaskHandoff {
-	h := prompts.TaskHandoff{Language: answerLanguage(s.hello(ctx).Locale), MCP: entry == models.TaskMCP}
-	if entry == models.TaskCLI {
+	h := prompts.TaskHandoff{Language: answerLanguage(s.hello(ctx).Locale), MCP: entry.UsesMCP()}
+	if entry.NeedsExecutable() {
 		h.Executable = s.nodeExecutable(ctx, machine)
 	}
 	return h
