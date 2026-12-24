@@ -60,7 +60,7 @@ import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed,
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
 import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered } from "../../../lib/message-send";
-import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../../lib/own-sends";
+import { claimRestore, noteOwnSend, ownSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
@@ -3551,7 +3551,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   // failed messages where they were sent: before the first message written after them, scoped to the loaded history
   // window (lib/outbox.ts placeFailed)
-  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom), [lines, outboxInWindow, historyFrom]);
+  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom, (id) => ownSend(`${mid}/${sid}`, id)?.at), [lines, outboxInWindow, historyFrom, mid, sid]);
   const failedAnchorIds = useMemo(() => new Set(placed.before.keys()), [placed]);
   // Review turns that lack positive closure (answer or successful terminal tool) or sit by an error, computed on the
   // error-aware raw projection before emptyResponse is cleared. This is state-independent so stale / needs_you /

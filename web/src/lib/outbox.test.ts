@@ -329,7 +329,7 @@ describe("sending from another page", () => {
       [url, new Headers(init?.headers).get("X-Persona-Op-Id"), JSON.parse(String(init?.body))]);
     const expected = [path, id, { ...draft, ...picks, client_msg_id: id }];
     expect(attempts).toEqual(receipt === "done" ? [expected] : [expected, expected]);
-    expect(outbox()["m/s"]).toMatchObject([{ id, ...draft, ...picks, state: "sent" }]);
+    expect(outbox()["m/s"]).toMatchObject([{ id, ...draft, ...picks, ...(receipt === "done" ? { state: "failed", inDoubt: true, delivered: true } : { state: "sent" }) }]);
   });
 
   it.each([
@@ -424,9 +424,9 @@ describe("sending from another page", () => {
     vi.stubGlobal("fetch", fetcher);
     const recheck = vi.fn();
     mountedRecheck("m", "s", recheck);
-    expect(await checkOutbox("m", "s", id)).toBe("applied");
+    expect(await checkOutbox("m", "s", id)).toBe("unread");
     expect(recheck).toHaveBeenCalledOnce();
-    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "sent", inDoubt: undefined });
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", inDoubt: true, delivered: true });
     expect(fetcher).toHaveBeenCalledOnce();
     settleOutbox("m", "s", [{ id: "line-1", client_msg_id: id, text: "原消息已到", images: [] }]);
     expect(outbox()["m/s"]).toBeUndefined();
@@ -499,7 +499,7 @@ describe("checking an uncertain send", () => {
   });
 
   it.each([
-    { delivery: "yes", result: "applied", entryState: "sent" },
+    { delivery: "yes", result: "unread", entryState: "failed" },
     { delivery: "none", result: "not_applied", entryState: "failed" },
     { delivery: "unknown", result: "unknown", entryState: "failed" },
   ])("uses the saved delivery outcome $delivery even on an unknown operation", async ({ delivery, result, entryState }) => {
@@ -520,7 +520,7 @@ describe("checking an uncertain send", () => {
   });
 
   it.each([
-    { state: "done", wanted: "applied", entry: { state: "sent", inDoubt: undefined } },
+    { state: "done", wanted: "unread", entry: { state: "failed", inDoubt: true, delivered: true } },
     { state: "failed", wanted: "not_applied", entry: { state: "failed", inDoubt: false, newId: true } },
   ])("accepts the hub's decoded target for an escaped session id: $state", async ({ state, wanted, entry }) => {
     const sid = "row/with/slashes", key = `m/${sid}`;
@@ -542,8 +542,8 @@ describe("checking an uncertain send", () => {
     const sid = "row%2Fwith", key = `m/${sid}`;
     keepFailed("m", sid, { id, text: "literal percent", images: [], at: 1000 }, new ApiError(502, "x", { delivered: "unknown" }));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ id, kind: "message", target: { path: "/api/v1/sessions/m/row%2Fwith/messages" }, state: "done" })));
-    expect(await checkOutbox("m", sid, id)).toBe("applied");
-    expect(outbox()[key][0]).toMatchObject({ id, state: "sent", inDoubt: undefined });
+    expect(await checkOutbox("m", sid, id)).toBe("unread");
+    expect(outbox()[key][0]).toMatchObject({ id, state: "failed", inDoubt: true, delivered: true });
   });
 
   it("keeps literal percent escapes intact and still accepts the encoded compatibility target", async () => {
@@ -555,8 +555,8 @@ describe("checking an uncertain send", () => {
     vi.stubGlobal("fetch", fetcher);
     expect(await checkOutbox("m", sid, id)).toBe("unknown");
     expect(outbox()[key][0]).toMatchObject({ id, state: "failed", inDoubt: true });
-    expect(await checkOutbox("m", sid, id)).toBe("applied");
-    expect(outbox()[key][0]).toMatchObject({ id, state: "sent", inDoubt: undefined });
+    expect(await checkOutbox("m", sid, id)).toBe("unread");
+    expect(outbox()[key][0]).toMatchObject({ id, state: "failed", inDoubt: true, delivered: true });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -736,7 +736,7 @@ describe("automatic delivery checks", () => {
     expect(fetcher.mock.calls.map(([path, init]) => [path, init.method ?? "GET"])).toEqual([
       ["/api/v1/ops/first", "GET"], ["/api/v1/ops/second", "GET"],
     ]);
-    expect(outbox()["m/a"][0]).toMatchObject({ id: "first", state: "sent", inDoubt: undefined });
+    expect(outbox()["m/a"][0]).toMatchObject({ id: "first", state: "failed", inDoubt: true, delivered: true });
     expect(outbox()["m/other/chat"][0]).toMatchObject({ id: "second", state: "failed", inDoubt: false, newId: true });
     expect(outbox()["m/a"][1]).toMatchObject({ id: "refused", state: "failed" });
     expect(toast).not.toHaveBeenCalled();
@@ -787,35 +787,6 @@ describe("automatic delivery checks", () => {
     expect(arrived({ ...sent, images: [...sent.images, ...sent.images] }, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(false);
   });
 
-  it("lets go of a message the hub delivered once a later one is in the transcript, instead of sending it to the end for ever", async () => {
-    const at = Date.now();
-    keepFailed("m", "a", { id: "first", text: "An earlier question", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "first", "done"))));
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ id: "first", state: "sent" });
-    // The loaded page starts after it: only a question written minutes later is there.
-    settleOutbox("m", "a", [{ id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() }]);
-    expect(outbox()["m/a"]).toBeUndefined();
-  });
-
-  it("keeps a message no receipt confirms, and a delivered one nothing later has followed", async () => {
-    const at = Date.now();
-    const later = { id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() };
-    keepFailed("m", "a", { id: "lost", text: "Never delivered", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "lost", "pending"))));
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    settleOutbox("m", "a", [later]);
-    expect(outbox()["m/a"]).toHaveLength(1);
-
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "lost", "done"))));
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    settleOutbox("m", "a", [{ ...later, ts: new Date(at + 1000).toISOString() }, { ...later, id: "relay", source: { kind: "supervision" } }]);
-    expect(outbox()["m/a"]).toHaveLength(1);
-  });
-
   // The hub stamps every receipt with one clock (client_ops.created_at), whatever the computers' clocks say.
   const first = "11111111-1111-4111-8111-111111111111", second = "22222222-2222-4222-8222-222222222222";
   const stamped = (id: string, state: string, created: string, extra: object = {}) =>
@@ -827,8 +798,8 @@ describe("automatic delivery checks", () => {
   };
   const doubt = (id: string, text: string, at: number) =>
     keepFailed("m", "a", { id, text, images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
-  const kept = (id: string, text: string, at: number, acceptedAt: number) => {
-    const stored = new Map([[`outbox-msg:m/a/${id}`, JSON.stringify({ id, text, at, acceptedAt, state: "sent", images: 1 })]]);
+  const kept = (id: string, text: string, at: number, acceptedAt: number, images = 1) => {
+    const stored = new Map([[`outbox-msg:m/a/${id}`, JSON.stringify({ id, text, at, acceptedAt, state: "sent", images })]]);
     vi.stubGlobal("localStorage", {
       get length() { return stored.size; }, key: (i: number) => [...stored.keys()][i] ?? null,
       getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
@@ -838,15 +809,104 @@ describe("automatic delivery checks", () => {
     restoreOutbox("m", "a");
   };
 
-  it.each([["still counts as just sent", 1000], ["is long past its minute", 20 * 60_000]])("asks for the receipt of a message a reload brought back at once, when it %s", async (_name, ago) => {
-    const at = Date.now() - ago;
+  const seg = (id: string, ts: number, client?: string): ChatLine =>
+    ({ kind: "segment", id, seg: { user: { id, client_msg_id: client, ts: new Date(ts).toISOString(), text: id, images: [] } } }) as unknown as ChatLine;
+  const later = (at: number, client: string | undefined = second) => [{ id: "line-9", client_msg_id: client, text: "A later question", images: [], ts: new Date(at).toISOString() }];
+
+  it.each([["the hub says the model has not been seen to read it", { model_input: "unconfirmed" }], ["the hub does not say (an older one)", {}]])("keeps a delivered message where it was sent, however many follow, when %s", async (_name, extra) => {
+    const at = Date.now() - 20 * 60_000;
     page.visibilityState = "visible";
-    const fetcher = receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z") });
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", extra), [second]: stamped(second, "done", "2026-12-24T10:00:09Z") });
     kept(first, "An earlier question", at, at);
     await vi.advanceTimersByTimeAsync(250);
-    expect(fetcher).toHaveBeenCalledOnce();
-    settleOutbox("m", "a", [{ id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() }]);
+    for (const ms of [9000, 300_000, 600_000]) { settleOutbox("m", "a", later(at + ms)); await vi.advanceTimersByTimeAsync(1000); }
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(outbox()["m/a"][0]).toMatchObject({ id: first, state: "failed", inDoubt: true, delivered: true });
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.delivered_unread"));
+    const { before, rest } = placeFailed([seg("q-later", at + 300_000)], outbox()["m/a"]);
+    expect(before.get("q-later")?.map((e) => e.id)).toEqual([first]);
+    expect(rest).toEqual([]);
+  });
+
+  it("lets go of a message once the model read it, with nothing after it and its copy not loaded", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" }) });
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
     expect(outbox()["m/a"]).toBeUndefined();
+  });
+
+  it("keeps a cancelled message and calls it cancelled, not unread", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const fetcher = receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) });
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    settleOutbox("m", "a", later(at + 300_000));
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledOnce(); // that answer is final
+  });
+
+  it.each([["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "idle", status: "idle" }] };
+    storeEvents.changes.forEach((listener) => listener());
+  }]])("asks again at %s and lets go once it was read, without polling", async (_name, wake) => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "working", status: "working" }] };
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "unconfirmed" }) };
+    const fetcher = receipts(all);
+    kept(first, "An earlier question", at, at);
+    const reload = vi.fn();
+    mountedRecheck("m", "a", reload);
+    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetcher).toHaveBeenCalledOnce();
+    reload.mockClear();
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    wake();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(outbox()["m/a"]).toBeUndefined();
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = {};
+  });
+
+  it("puts a kept message before one sent seconds later, by this tab's clock or by the hub's", async () => {
+    const at = Date.now() - 20 * 60_000;
+    const lines = [seg("q-before", at - 5000, "33333333-3333-4333-8333-333333333333"), seg("q-later", at + 9000, second)];
+    const lost: OutboxEntry = { id: first, text: "Never delivered", images: [], at, state: "failed" };
+    expect([...placeFailed(lines, [lost], undefined, (id) => id === second ? at + 8000 : undefined).before.keys()]).toEqual(["q-later"]);
+    // another tab sent it: the hub's receipts tell the order
+    page.visibilityState = "visible";
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z"), [second]: stamped(second, "done", "2026-12-24T10:00:09Z"),
+      "33333333-3333-4333-8333-333333333333": stamped("33333333-3333-4333-8333-333333333333", "done", "2026-12-24T09:59:55Z") });
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    settleOutbox("m", "a", [{ id: "q-before", client_msg_id: "33333333-3333-4333-8333-333333333333", text: "x", images: [], ts: new Date(at - 5000).toISOString() }, ...later(at + 9000)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...placeFailed(lines, outbox()["m/a"]).before.keys()]).toEqual(["q-later"]);
+  });
+
+  it("sends an unread message again only when asked, as a new message", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const posts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((_path: string, init: RequestInit = {}) => {
+      if (init.method === "POST") { posts.push(JSON.parse(String(init.body)).client_msg_id); return Promise.resolve(response({ ok: true })); }
+      return Promise.resolve(stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "unconfirmed" }));
+    }));
+    kept(first, "An earlier question", at, at, 0);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(posts).toEqual([]);
+    const sent = resendOutbox("m", "a", first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await sent).toBe(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).not.toBe(first);
   });
 
   it("asks once for a message a reload brought back, and keeps it when the hub does not confirm it", async () => {
@@ -860,19 +920,6 @@ describe("automatic delivery checks", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(outbox()["m/a"]).toHaveLength(1);
     expect(outbox()["m/a"][0]).toMatchObject({ id: first, state: "sent" });
-  });
-
-  it("lets go of a delivered message when the hub took a later one seconds after it", async () => {
-    const at = Date.now();
-    doubt(first, "An earlier question", at);
-    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z"), [second]: stamped(second, "done", "2026-12-24T10:00:09Z") });
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    const seen = [{ id: "line-9", client_msg_id: second, text: "A later question", images: [], ts: new Date(at + 9000).toISOString() }];
-    settleOutbox("m", "a", seen);
-    await vi.advanceTimersByTimeAsync(0);
-    settleOutbox("m", "a", seen);
-    expect(outbox()["m/a"]).toBeUndefined();
   });
 
   it("never lets a message without a receipt go because a later one is in", async () => {
@@ -928,24 +975,6 @@ describe("automatic delivery checks", () => {
     expect(outbox()["m/a"].map((e) => e.id)).toEqual([second]);
   });
 
-  it("does not make a delivered message look newly sent again at every focus", async () => {
-    const at = Date.now();
-    keepFailed("m", "a", { id: "first", text: "An earlier question", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
-    const fetcher = vi.fn(() => Promise.resolve(receipt("a", "first", "done")));
-    vi.stubGlobal("fetch", fetcher);
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    await vi.advanceTimersByTimeAsync(SENT_GRACE_MS);
-    settleOutbox("m", "a", []);
-    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true });
-    page.visibilityState = "visible";
-    browser.dispatchEvent(new Event("focus"));
-    hubHello();
-    await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true });
-    expect(fetcher).toHaveBeenCalledOnce();
-  });
-
   it("tries an inconclusive receipt again on a later recovery", async () => {
     sendInDoubt("a", "first");
     const fetcher = vi.fn((_input: string, _init: RequestInit) => Promise.resolve(receipt("a", "first", "done")))
@@ -957,7 +986,7 @@ describe("automatic delivery checks", () => {
 
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ state: "sent", inDoubt: undefined, checkFailed: undefined });
+    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true, delivered: true, checkFailed: undefined });
     expect(fetcher.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["GET", "GET"]);
   });
 });
@@ -1349,7 +1378,7 @@ describe("messages kept across a reload", () => {
     expect(isFastSettleCommand({ text: "Check /compact docs", images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "/compact", images: [{ mime: "image/png", data: "AA==" }] })).toBe(false);
 
-    // 1. resend-after-delivered: GET /ops/:id reports done -> transitions back to sent, 0 POST /messages
+    // 1. resend-after-delivered: GET /ops/:id reports done -> says it was delivered and unread, 0 POST /messages
     const deliveredId = "11111111-1111-4111-8111-111111111111";
     degradePendingToUnconfirmed("m", "s", {
       id: deliveredId, text: "Already delivered", images: [], at: Date.now(), acceptedAt: Date.now(),
@@ -1363,10 +1392,10 @@ describe("messages kept across a reload", () => {
     vi.stubGlobal("fetch", doneFetch);
     const doneChecks: string[] = [];
     expect(await resendOutbox("m", "s", deliveredId, (r) => doneChecks.push(r))).toBe(false);
-    expect(doneChecks).toEqual(["applied"]);
+    expect(doneChecks).toEqual(["unread"]);
     expect(doneFetch).toHaveBeenCalledTimes(1);
     expect(String(doneFetch.mock.calls[0][0])).toContain(`/ops/${deliveredId}`);
-    expect(outbox()["m/s"]).toMatchObject([{ id: deliveredId, state: "sent", inDoubt: undefined, unconfirmedEcho: undefined }]);
+    expect(outbox()["m/s"]).toMatchObject([{ id: deliveredId, state: "failed", inDoubt: true, delivered: true, unconfirmedEcho: true }]);
 
     // 2. pending receipt -> never re-posts silently; keeps bubble and reports unknown
     const pendingId = "22222222-2222-4222-8222-222222222222";

@@ -1565,10 +1565,13 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 A sent bubble goes once the transcript shows its copy, but the copy can be on a page that is not loaded, or written
 differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
 back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
-drawn as finished (`outgoing > 0`). A receipt plus a later message of the owner's in the transcript is enough to let the
-bubble go; without a receipt it always stays (`settle` in `web/src/lib/outbox.ts`). Tell "later" by the receipts'
-`created_at`, one clock at the hub, before comparing the browser's time with the computer's; and ask for the receipt as soon
-as a reload brings a message back, not after its minute runs out.
+drawn as finished (`outgoing > 0`).
+
+Delivered is not read. The receipt says the computer took the message, and it can still be lost in the runtime's queue when
+the process ends, so neither the receipt nor a later message lets the bubble go: only its copy, or the hub's word that the
+model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox.ts`; no field means unconfirmed). What keeps it
+from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
+`created_at`, one clock at the hub, and it no longer counts as on its way.
 
 ## Composer cleared only after delivery (#1176)
 

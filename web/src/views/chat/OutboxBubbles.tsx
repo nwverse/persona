@@ -29,12 +29,13 @@ function matchesInboxHandoff(raw: string, entry: OutboxEntry): boolean {
 }
 
 /** Drops non-failed outbox entries already represented in Session.queued (1-to-1) so a queued follow-up never shows as
- *  both a QueuePanel row and a duplicate faded bubble in the chat stream (#14871). Failed entries always stay visible. */
+ *  both a QueuePanel row and a duplicate faded bubble in the chat stream (#14871). Failed entries stay visible, except a delivered one
+ *  the runtime still has in its queue. */
 export function dedupeQueuedOutbox(entries: OutboxEntry[], queued?: string[]): OutboxEntry[] {
   if (!entries.length || !queued?.length) return entries;
   const remaining = queued.slice();
   return entries.filter((entry) => {
-    if (entry.state === "failed") return true;
+    if (entry.state === "failed" && !entry.delivered) return true;
     const i = remaining.findIndex((raw) => matchesInboxHandoff(raw, entry) || matchesQueuedEntry(raw, { raw: entry.text, images: entry.images }));
     if (i === -1) return true;
     remaining.splice(i, 1);
@@ -61,6 +62,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
       // A Check that found nothing new says so: a button that seems to do nothing leaves the owner unsure it ran
       const result = await checkOutbox(mid, sid, e.id);
       if (result === "unavailable") toast(t("lib-outbox.delivery_check_failed"), "error");
+      else if (result === "unread") toast(t("lib-outbox.delivered_unread"), "info");
       else if (result === "unknown") toast(t(heldOnComputer(e) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
     } finally {
       checkLock.current = false;
@@ -79,6 +81,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
     try {
       await resendOutbox(mid, sid, e.id, (result) => {
         if (result === "unavailable") toast(t("lib-outbox.delivery_check_failed"), "error");
+        else if (result === "unread") toast(t("lib-outbox.delivered_unread"), "info");
         else if (result === "unknown") toast(t(heldOnComputer(e) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
       });
     } finally {
@@ -119,7 +122,8 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
               // An uncertain one is no failure: its reason alone, in the caution color ("not sent: not sure it arrived"
               // contradicted itself); a definite one says it did not go, in red
               <div role={e.inDoubt ? "status" : "alert"} data-in-doubt={e.inDoubt ? (heldOnComputer(e) ? "held" : "unknown") : undefined} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
-                <span className={`min-w-0 break-words ${e.inDoubt ? (e.unconfirmedEcho && !e.checkFailed ? "text-ink-3" : "text-orange") : "text-red"}`}>{e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}</span>
+                <span className={`min-w-0 break-words ${e.inDoubt ? (e.unconfirmedEcho && !e.checkFailed ? "text-ink-3" : "text-orange") : "text-red"}`}>{e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
+                  {e.delivered && !e.cancelled && canRetry && !e.lostImages ? ` · ${t("chat-outboxbubbles.may_repeat")}` : ""}</span>
                 {!e.inDoubt && e.code === "dialog_open" && target && (
                   <button type="button" onClick={() => navigate({ name: "session", ...target, view: "term", standalone: true })} className="touch-hit whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t("chat-outboxbubbles.open_terminal")}
@@ -130,7 +134,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && e.checkFailed && (
+                {e.inDoubt && (e.checkFailed || (e.delivered && !e.cancelled)) && (
                   <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
                   </button>

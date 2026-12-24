@@ -257,12 +257,12 @@ describe("ChatView edge auth interception and delivery feedback", () => {
         expect(outboxRow?.textContent).not.toContain(t("lib-outbox.delivery_unknown"));
         expect(outboxRow?.textContent).not.toContain(t("chat-outboxbubbles.check"));
 
-        // resend-after-delivered: clicking Resend checks /ops/:id first, sees done, converts to sent, and NEVER duplicates POST.
+        // resend-after-delivered: clicking Resend checks /ops/:id first, sees done and says it is unread, and NEVER duplicates POST.
         opState = "done";
         await act(async () => { resendBtn!.click(); });
         await flush();
         expect(posted).toHaveLength(1);
-        expect(host.querySelector('[data-in-doubt="unknown"]')).toBeNull();
+        expect(host.querySelector("[data-outbox]")?.textContent).toContain(t("lib-outbox.delivered_unread"));
       }
     },
   );

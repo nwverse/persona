@@ -114,6 +114,7 @@
   "chat-outboxbubbles.copy",
   "chat-outboxbubbles.delete",
   "chat-outboxbubbles.failed",
+  "chat-outboxbubbles.may_repeat",
   "chat-outboxbubbles.open_terminal",
   "chat-outboxbubbles.resend",
   "chat-outboxbubbles.retry",

@@ -986,7 +986,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
       await Promise.resolve();
     });
     await flush();
-    expect(getState().outbox["hub/c1"]?.[0]).toMatchObject({ id, state: "sent" });
+    expect(getState().outbox["hub/c1"]?.[0]).toMatchObject({ id, state: "failed", delivered: true });
     expect(getState().outbox["hub/c2"]).toBeUndefined();
     expect(localStorage.getItem("draft:hub/c2")).toBe("新会话的草稿");
     expect(transcript.reload).not.toHaveBeenCalled();
@@ -2222,4 +2222,26 @@ describe("local outbox while the transcript is loading or windowed", () => {
     expect(localStorage.getItem(`outbox-msg:${key}/before-reload-clear`)).toBeNull();
     expect(localStorage.getItem(`outbox-msg:${key}/after-reload-clear`)).not.toBeNull();
   }, 20_000);
+});
+
+describe("a delivered message nothing says was read", () => {
+  afterEach(() => { transcript.items = []; });
+  it("stands where it was sent, while the running turn after it stays a running turn", async () => {
+    const now = Date.now();
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", assistant: true, state: "working", status: "working",
+      state_since: new Date(now - 70_000).toISOString(), capabilities: { send: true, interrupt: true } } as Session;
+    transcript.items = [
+      { id: "q#0", seq: 1, role: "user", kind: "text", text: "A later question", ts: new Date(now - 70_000).toISOString() },
+      { id: "t#0", seq: 2, role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: "call", tool_input: { command: "example" }, ts: new Date(now - 60_000).toISOString() },
+    ] as Item[];
+    act(() => setOutbox(outboxKey("hub", "c1"), [{ id: "11111111-1111-4111-8111-111111111111", text: "An earlier question", images: [], at: now - 20 * 60_000,
+      state: "failed", inDoubt: true, delivered: true, unconfirmedEcho: true, error: t("lib-outbox.delivered_unread") }]));
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();
+    const words = host.querySelector("[data-chat-content]")!.textContent!;
+    expect(words).toContain(t("lib-outbox.delivered_unread"));
+    expect(words.indexOf("An earlier question")).toBeLessThan(words.indexOf("A later question"));
+    expect(words).not.toMatch(/已工作|Worked for/);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
 });
