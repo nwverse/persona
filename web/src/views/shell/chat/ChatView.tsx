@@ -1115,10 +1115,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // background_working alone is not proof the foreground is idle; pickupStateForWait only demotes it while this turn
   // has no foreground activity yet, so a live turn keeps the real working state (review P1).
   const foregroundActive = Boolean(live.streaming || lastSeg?.answer ||
-    lastSeg?.steps.some((step) => step.kind === "thinking" || (step.kind === "tool" && !step.result)));
+    (!lastSeg?.closed && lastSeg?.steps.some((step) => step.kind === "thinking" || (step.kind === "tool" && !step.result))));
   // An open tool call in the last segment is the transcript's proof that the foreground turn still runs: the hub's
-  // background flag (or a stale view) must not fold the turn while the tool result has not arrived (#40410).
-  const foregroundToolPending = Boolean(lastSeg?.steps.some((step) => step.kind === "tool" && !step.result));
+  // background flag (or a stale view) must not fold the turn while the tool result has not arrived (#40410). A closing
+  // record (Interrupted notice / turn_duration) wins over a resultless tool left by an interrupt (#40411 follow-up).
+  const foregroundToolPending = Boolean(!lastSeg?.closed && lastSeg?.steps.some((step) => step.kind === "tool" && !step.result));
   const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
   const inputKey = lastSeg?.user ? `${mid}/${sid}/${lastSeg.user.id}` : undefined;
   const status = {

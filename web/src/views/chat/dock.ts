@@ -109,14 +109,14 @@ export function isTaskNoticeStep(step: Step): boolean {
 }
 
 export function awaitingTurn(
-  last: Pick<Segment, "user" | "steps" | "answer"> | undefined,
+  last: Pick<Segment, "user" | "steps" | "answer" | "closed"> | undefined,
   state: AgentState,
   now: number,
   /** The session's failure, if it has one: when its state last changed (the turn the host stopped, botmux). */
   failure?: { since?: string },
   settled = false,
 ): boolean {
-  if (!last?.user || last.answer || settled) return false;
+  if (!last?.user || last.answer || settled || last.closed) return false;
   // Opening a completed exchange must not revive it. Background task notices are not assistant work,
   // and an unanswered tool/thought can precede the hub's working state.
   const assistantSteps = last.steps.filter((s) => !isTaskNoticeStep(s));

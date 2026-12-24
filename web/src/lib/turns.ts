@@ -154,6 +154,9 @@ export interface Segment {
   /** The exchange ended in a model API error or an interruption after everything in it (turnLines, lineError): its last
    *  words are not a finished reply, and say so (cindy's "This reply did not complete", #5314). */
   cut?: boolean;
+  /** The turn has an explicit closing record (the Interrupted notice or a turn_duration item): a tool call without a
+   *  result left by an interrupt is not live work anymore (#40411 follow-up). */
+  closed?: boolean;
   /** The turn is still running and a later segment owns its live activity. */
   turnContinues?: true;
   /** The turn is still running and no later segment has work or a reply yet. */
@@ -857,6 +860,9 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur.start = it.ts;
     }
     if (it.ts) cur.end = it.ts;
+    // An explicit close record ends the turn even when an interrupted tool call has no result: the missing result is
+    // then a leftover of a stopped turn, not proof the foreground is still running (#40411 follow-up).
+    if (isInterruptNotice(it) || (it.kind as string) === "turn_duration") cur.closed = true;
     countUsage(cur, it);
     if (cur.ttftMs === undefined && typeof it.ttft_ms === "number" && Number.isFinite(it.ttft_ms) && it.ttft_ms >= 0) {
       cur.ttftMs = it.ttft_ms;

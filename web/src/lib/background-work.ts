@@ -75,7 +75,7 @@ export interface BackgroundActivity {
   outgoing: boolean;
   awaiting: boolean;
   /** The current segment still has a tool call whose result has not arrived: the foreground turn is demonstrably
-   *  running, even when the hub's background flag or a stale view says otherwise (#issue). */
+   *  running, even when the hub's background flag or a stale view says otherwise (#40410). */
   toolPending?: boolean;
 }
 
