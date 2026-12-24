@@ -143,7 +143,7 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 	if launcher != "" {
 		return launcher
 	}
-	if b, err := c.ResolveModel(ctx, "agent.new"); err == nil {
+	if b, err := c.ResolveModel(ctx, AgentDefaultPurpose(ctx)); err == nil {
 		if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok && name != "" {
 			return name
 		}
@@ -658,7 +658,9 @@ func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bo
 	if c.LauncherScopeErr(ctx, machine, launcher) != nil {
 		return false
 	}
-	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool { return l.Name == launcher && l.Kind != "api" }) {
+	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool {
+		return l.Name == launcher && l.Kind != "api" && c.RegisteredOn(l, machine)
+	}) {
 		return true
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)

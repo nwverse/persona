@@ -4,6 +4,7 @@
 import type { ReactNode } from "react";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { FileGlyph } from "../session/files/file-glyph";
 import { StatusMark } from "../../ui/StatusMark";
 import { TRAY_VISUAL_DOT, type AssistantTray } from "../assistant/Tasks";
 import { GOAL_BAR_BASE } from "./GoalBar";
@@ -138,7 +139,7 @@ export function TurnChangesHeaderFace({ title, add, del, reviewLabel }: {
 export function TurnChangesFileFace({ shown, add, del }: { shown: string; add?: number; del?: number }) {
   return (
     <>
-      <Icon name="file" size={15} className="shrink-0 text-ink-2" />
+      <FileGlyph name={shown} size={15} className="shrink-0 text-ink-2" />
       <span className="min-w-0 flex-1 truncate text-meta text-ink">{shown}</span>
       {((add ?? 0) > 0 || (del ?? 0) > 0) && (
         <span className="shrink-0 font-mono text-label whitespace-nowrap tabular-nums">
@@ -228,11 +229,13 @@ export function permissionChipClass({ tone, bypass, quiet, className }: {
 } = {}): string {
   return cx(
     PERMISSION_CHIP_BASE,
-    quiet && "px-2",
+    quiet && "shrink-0 px-2",
     tone === "danger"
-      ? "text-red"
+      ? cx("text-red", quiet && "bg-danger-wash")
       : bypass
-        ? "border-line/60 bg-field text-ink-2 hover:text-ink"
+        ? quiet
+          ? "border-orange/40 bg-orange-tint text-orange"
+          : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
         : tone === "accent"
           ? "text-mode-acts"
           : "text-ink",
@@ -249,8 +252,8 @@ export function PermissionChipFace({ icon, label, quiet, alwaysShowLabel = false
   return (
     <>
       <Icon name={icon} size={14} stroke={2} className="shrink-0" />
-      {!quiet && <span className={cx("min-w-0 truncate", !alwaysShowLabel && "@max-[300px]/composer:hidden")}>{label}</span>}
-      {!quiet && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
+      {!quiet && <span className={cx("min-w-0 truncate", !alwaysShowLabel && "@max-[600px]/composer:hidden")}>{label}</span>}
+      {!quiet && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[600px]/composer:hidden" />}
     </>
   );
 }

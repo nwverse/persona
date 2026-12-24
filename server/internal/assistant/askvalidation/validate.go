@@ -62,7 +62,7 @@ func Parse(args json.RawMessage, now time.Time) (Call, DeadlineArgs, Deadline, *
 			if hasPersonalUnlockCue(args) {
 				r.AddText("personal unlocks must use owner_action=personal_unlock, never provide a private key")
 			} else {
-				a.DecisionScope = "internal"
+				a.DecisionScope, a.ScopeOmitted = "internal", true
 			}
 		case "owner":
 			a.WhyOwner = "only_owner_knows"
@@ -99,6 +99,9 @@ func Parse(args json.RawMessage, now time.Time) (Call, DeadlineArgs, Deadline, *
 		(a.OwnerAction != "" || a.WhyOwner == ownerwait.WhyIrreversible) {
 		r.AddText("personal actions, spending and irreversible decisions cannot take a default")
 	}
+	if !deadline.At.IsZero() && deadline.Reversible && askround.RecommendsGrant(da) {
+		r.AddText("a recommended option with grants_execute is never taken by default: reversible must be false (the owner is only reminded at the deadline)")
+	}
 
 	// Answers come back keyed by question text: two questions with the same text would lose one answer.
 	asked := make([]proto.Question, len(a.Questions))
@@ -130,6 +133,15 @@ func Parse(args json.RawMessage, now time.Time) (Call, DeadlineArgs, Deadline, *
 
 	r.SetHint(ModeHint(a))
 	return a, da, deadline, r
+}
+
+// ForOwner is a, asked in a turn the owner started, with the default of a call that did not say whose decision it is:
+// the owner's, as decision_scope=owner without a reason is. A call that said so keeps what it said.
+func ForOwner(a Call) Call {
+	if a.ScopeOmitted {
+		a.DecisionScope, a.WhyOwner, a.ScopeOmitted = "owner", "only_owner_knows", false
+	}
+	return a
 }
 
 // SetHint sets the closing required-combination line.

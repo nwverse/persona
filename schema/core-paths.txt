@@ -34,6 +34,9 @@
 #   headless <path>               client code with no UI (a directory, a file or a glob; `*` stays inside one path segment): tier core. Proven by the test
 #                                 above, so a file with a UI import cannot be listed.
 #   guard <path>                  tier core, but a test file in it counts too: the path is itself a guard or a gate
+#   exempt <name>                 a file named exactly <name> at the root or any depth is tier other: never core,
+#                                 panel or module (is_core False). The exact file name only: REVIEW.md.bak, myREVIEW.md,
+#                                 REVIEW.md.go and files under a directory named REVIEW.md keep their location's tier.
 #
 # Test-only changes do not count as a core change; tests may be added freely. A file is test-only when it is
 #   Go     *_test.go, or anything under testdata/
@@ -41,6 +44,14 @@
 #   Android  a source set of tests under a project: a directory named test, androidTest, testFixtures or *Test(s)
 #            (src/test, src/androidTest, src/testFixtures, src/integrationTest, ... or beside src/)
 #   Apple  a path with a directory named *Tests (PersonaTests, PersonaUITests), or a file *Tests.swift / *Test.swift
+#   Rust   under native/app-core only: a *.rs file in a Cargo integration-test directory
+#          (native/app-core/tests/**/*.rs or native/app-core/crates/<crate>/tests/**/*.rs, tests and their helpers), or
+#          native/app-core/src/**/tests.rs or native/app-core/crates/<crate>/src/**/tests.rs (a module declared
+#          `#[cfg(test)] mod tests;`; test_core_paths.py proves every tracked one is, ignoring comments and strings).
+#          Everything else stays tier core, including Cargo.toml, Cargo.lock, build.rs, production .rs files (src/lib.rs,
+#          src/foo.rs, src/foo_test_helper.rs), tests/ directories under src/, scripts/, examples/ or benches/, the C ABI
+#          smoke test native/app-core/tests/c_abi_smoke.c, non-Rust files and the packaging test scripts
+#          native/app-core/scripts/test_*.py.
 # unless a `guard` line names the path. Fixtures a test reads sit in these places too (testdata/, test directories).
 
 classified core go server sdk/go
@@ -160,3 +171,9 @@ guard scripts/test/test_core_change_check.py
 guard scripts/test/test_merge_pr_sh.py
 guard scripts/test/fake_gh.py
 guard .github/CODEOWNERS
+
+# --- Colocated review standards (tier other) ----------------------------------------------------------------------
+# A review standard next to the code it judges (#39657) is documentation, not code: any depth is exempt from the
+# code-level core-change check and core ownership. .github/CODEOWNERS protects every REVIEW.md and /docs/review/ in
+# its own generated persona-review-arbiters block.
+exempt REVIEW.md

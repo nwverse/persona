@@ -1939,6 +1939,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var pendingInput: Bool? = nil
     /// Manager-owned visibility; active supervised tasks are exempt.
     var hiddenByDirectory: Bool? = nil
+    /// Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686).
+    var hiddenInAgents: Bool? = nil
     /// The assistant's space it belongs to (the hub's `space`, docs/assistant/health.md): `healthSpace` for a health conversation,
     /// nil for the assistant's own. Not a host's space (`spaceKind` / `spaceID` are herdr's and Orca's).
     var assistantSpace: String? = nil
@@ -2126,6 +2128,15 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The extension whose token opened an assistant conversation (protocol.md「Origin of assistant chats」); nil for any
     /// other. Such a chat never attends a meeting (#2981).
     var openedBy: String? = nil
+    /// The owner moved this Lark conversation to the Agents section (`listed_in_agents`, #37843): it is in All Chats and
+    /// no longer in the sidebar's Recent. Nil from older hubs and for every other chat.
+    var listedInAgents: Bool? = nil
+    /// A side chat asked beside one of Persona's conversations (protocol.md "Assistant side chats"): it belongs to that
+    /// conversation and is in no list of conversations.
+    var isAsideChat: Bool { assistant && origin == "aside" }
+    /// The owner's labels on one of Persona's conversations (`tags`, #9719), in their order; the sidebar's groups are
+    /// tags too (`ConversationGroups`). Nil for a chat without any and from hubs that keep none.
+    var tags: [String]? = nil
     /// What of `origin` opened it (`origin_ref`): for Lark /agent and another extension's, that extension's id, which the
     /// rows draw the icon of when `openedBy` is not there (`ConversationOpener`, #10358). Nil from hubs that do not say.
     var originRef: String? = nil
@@ -2531,6 +2542,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case workspaceCWD = "workspace_cwd"
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
+        case hiddenInAgents = "hidden_in_agents"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
         case pendingSwitch = "pending_switch", engineHistory = "engine_history"
@@ -2559,7 +2571,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", activitySummary = "activity_summary", activityOriginal = "activity_original", checklist = "plan", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
              attentionReason = "attention_reason", failureReason = "failure_reason",
-             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", compaction, work,
+             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", listedInAgents = "listed_in_agents", tags, compaction, work,
              runtime, runtimeFallback = "runtime_fallback", manager, modelFallback = "model_fallback", modelRestore = "model_restore"
     }
 
@@ -2650,6 +2662,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
         hiddenByDirectory = try c.decodeIfPresent(Bool.self, forKey: .hiddenByDirectory)
+        hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -2724,6 +2737,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         channels = try c.decodeIfPresent([String].self, forKey: .channels)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
         openedBy = try c.decodeIfPresent(String.self, forKey: .openedBy)
+        listedInAgents = try? c.decodeIfPresent(Bool.self, forKey: .listedInAgents) // an odd one never drops the session
+        tags = try? c.decodeIfPresent([String].self, forKey: .tags) // an odd one never drops the session
         originRef = try? c.decodeIfPresent(String.self, forKey: .originRef) // an odd one never drops the session
         compaction = try? c.decodeIfPresent(CompactionRun.self, forKey: .compaction) // an odd one never drops the session
         work = try? c.decodeIfPresent(WorkState.self, forKey: .work) // an odd one never drops the session
@@ -2853,6 +2868,9 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 
     static let agentHoldFeature = "agent_message_hold"
     static let backgroundTasksBlocker = "background_tasks"
+    /// The `reason`s of a message that goes in by itself, with nothing in doubt: the conversation is still moving to
+    /// another connection, or the message is next in its queue.
+    static let queuedReasons: Set<String> = ["switch_pending", "queued"]
     static let maxBackgroundTasksListed = 3
 
     init(
@@ -2927,7 +2945,7 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
     }
 
     var gaveUp: Bool { state == "failed" }
-    var isQueued: Bool { queued == true && !gaveUp }
+    var isQueued: Bool { (queued == true || reason.map(Self.queuedReasons.contains) == true) && !gaveUp }
     var canRetry: Bool { gaveUp && deleteOnly != true }
 
     /// True when this waiting assistant message is blocked only by running background tasks or monitors (#25101).
@@ -3517,6 +3535,8 @@ nonisolated extension Session {
         row.queuedUnconfirmed = old.queuedUnconfirmed
         row.queuedRelayed = old.queuedRelayed
         if row.withdrawnQueuedIDs == nil { row.withdrawnQueuedIDs = old.withdrawnQueuedIDs }
+        // Not known here, or a hub that leaves them out of a summary; a chat that lost its last tag says `[]` (#38511).
+        if row.tags == nil { row.tags = old.tags }
         if var loop = row.loop, (loop.prompt ?? "").isEmpty, let oldPrompt = old.loop?.prompt, !oldPrompt.isEmpty {
             loop.prompt = oldPrompt
             row.loop = loop
@@ -4287,6 +4307,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     /// kind == .notice: a model switch recorded in the transcript (#26534), drawn as "Switched to …" on the next reply
     /// instead of a user `/model` message bubble. Older hubs omit this field.
     var modelSwitch: String? = nil
+    var turnModel: String? = nil
     /// Text belonging to the work summary, including when the node sends it unfolded.
     var narration: Bool? = nil
     /// A generated heartbeat acknowledgement from a DONT_NOTIFY envelope.
@@ -4317,7 +4338,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case withdrawn
-        case modelRefusal = "model_refusal", modelSwitch = "model_switch", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
+        case modelRefusal = "model_refusal", modelSwitch = "model_switch", turnModel = "turn_model", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"

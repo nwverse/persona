@@ -49,7 +49,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, "avatar_motion")
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
-	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork")
+	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "outbound_doc_prepare")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -71,6 +71,10 @@ func TestMCPLegacyBytes(t *testing.T) {
 
 func TestMCPWorkspaceForkGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_fork.json", "workspace_fork")
+}
+
+func TestMCPOutboundDocPrepareGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_outbound_doc_prepare.json", "outbound_doc_prepare")
 }
 
 func TestMCPScheduleRunQuietGoldens(t *testing.T) {
@@ -519,7 +523,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "175a35b73e689c029626e64876b531161bfc3bd0dc2c1d2c8fea67e1d631e532"
+	const want = "7ab126236fa6a6eb51c658aca0c4dfe8d0c42c5fda639f466922d3d20cceb86f"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

@@ -312,3 +312,25 @@ func TestALateSummaryIsToldOnASettledItem(t *testing.T) {
 		t.Fatalf("a cancellation, and an item under way: %+v", others)
 	}
 }
+
+func TestSummaryTargetRegisteredUnderAlias(t *testing.T) {
+	ctx := t.Context()
+	c := NewWithMachines(fakeHost{platformtest.NewBase(t)}, func(a, b string) bool {
+		return a == b || a == "server" && b == "former" || a == "former" && b == "server"
+	})
+	var state ConversationSwitchState
+	submit(t, c, &state, queuedBatch("a", "one"))
+	for _, m := range []string{"former", "other"} {
+		target := c.SummaryTarget(ctx, m, "one", "a-one")
+		if (target.operation == "a-one") != (m == "former") {
+			t.Errorf("summary target via %s: %+v", m, target)
+		}
+	}
+	for _, m := range []string{"other", "former"} { // and so is a summary written after the switch went on
+		c.RecordLateSummary(ctx, m, "one", "a-one", proto.HandoffSummaryModel, "")
+		state, _, err := c.Load(ctx)
+		if got := state.batch("a").Items[0].SummarySource; err != nil || (got == proto.HandoffSummaryModel) != (m == "former") {
+			t.Errorf("late summary via %s: told %q, %v", m, got, err)
+		}
+	}
+}

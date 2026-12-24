@@ -52,7 +52,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "machine_offline", machineOffline(m.Name)
 	}
 	if err := s.models().LauncherScopeErr(ctx, m.ID, req.Launcher); err != nil {
-		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_out_of_scope", err
+		return ownerTodoHandoffPlan{}, http.StatusConflict, models.ScopeRefusalCode(err), err
 	}
 
 	// Unresolved approval, unknown-agent-state, and permission-escalation checks run before anything touches the predecessor.
@@ -154,6 +154,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 }
 
 func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, req todoHandoffPostRequest) (*TodoContextHandoff, int, string, error) {
+	markUnchanged := s.todos.marks.Unchanged(todoID)
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, http.StatusServiceUnavailable, "todos_unavailable", errTodosUnavailable
 	}
@@ -213,6 +214,9 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, status, code, err
 	}
 	task := &plan.task
+	if req.ownerTakesUp {
+		task.handedOver = func(Todo) bool { return markUnchanged() } // a mark put on since the owner asked stays
+	}
 	if req.Rerun {
 		original, err := s.todoRerunPrompt(ctx, todo)
 		if err != nil {

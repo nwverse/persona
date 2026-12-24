@@ -105,9 +105,12 @@ let fetcher: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promis
 // An agent's header loads its compare menu lazily (ChatView: import("../../lib/compare-runs")) and finished replies
 // load their bar lazily (MessageActions: import("../shell/chat/ReplyBar")), each drawing again when it arrives. Loaded here first,
 // neither arrives mid-test under a full parallel run and counts as a render caused by pushes or turn transitions.
+// Stop sends its request through a lazily loaded module (ChatView: import("../../../lib/interrupt-agent"), #39367); loaded
+// here, the first Stop's POST goes out inside its own test, not into the next test's fetch.
 beforeAll(async () => {
   await import("../../lib/compare-runs");
   await import("../shell/chat/ReplyBar");
+  await import("../../lib/interrupt-agent");
 });
 
 beforeEach(() => {
@@ -406,17 +409,28 @@ it("active task ownership suppresses a stale completed association", async () =>
   expect(host.querySelector("[data-completed-todo]")).toBeNull();
 });
 
-it("a stopped closed-task session says why and does not promise it can receive messages", async () => {
-  const reason = "Stopped because its to-do was closed. Resume from the terminal to continue.";
+it("a stopped resumable closed-task session keeps the standard composer and non-resumable closed-task session stays read-only", async () => {
   act(() => applyCompleteSessions([row({
-    status: "offline", state: "offline", read_only_reason: reason,
+    status: "offline", state: "offline",
     capabilities: { read: true, terminal: true },
     completed_todo: { id: "done-task", title: "Disposable task", cancelled: true },
   })]));
   act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
   await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 6; i++) await settle();
-  expect(host.querySelector("[data-stopped-agent]")?.textContent).toContain(reason);
+  expect(host.querySelector("[data-stopped-agent]")).toBeNull();
+  expect(host.querySelector("[data-completed-todo]")?.textContent).toContain(t("chat-closed.continue"));
+  expect(host.querySelector("textarea")).not.toBeNull();
+
+  const reason = "The terminal is no longer available.";
+  act(() => applyCompleteSessions([row({
+    status: "offline", state: "offline", read_only_reason: reason,
+    capabilities: { read: true, terminal: false },
+    completed_todo: { id: "done-task", title: "Disposable task", cancelled: true },
+  })]));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  for (let i = 0; i < 6; i++) await settle();
+  expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain(reason);
   expect(host.querySelector("[data-completed-todo]")?.textContent).not.toContain(t("chat-closed.continue"));
   expect(host.querySelector("textarea")).toBeNull();
 });

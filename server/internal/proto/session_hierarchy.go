@@ -168,6 +168,9 @@ type SessionHierarchy struct {
 	// ListedInAgents marks an eligible Lark-originated assistant conversation moved from Persona chats into the Agents
 	// sidebar section (#37843); encoded as top-level "listed_in_agents" when true.
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while remaining reachable under
+	// its owning conversation and task (#40686); encoded as top-level "hidden_in_agents" when true.
+	HiddenInAgents bool `json:"hidden_in_agents,omitempty"`
 	// ScheduledRun is a runtime hint about a structured scheduler launch, never a session identity.
 	ScheduledRun bool `json:"scheduled_run,omitempty"`
 	// RuntimeDispatch is a one-turn worker template corroborated by its independent title.
@@ -352,7 +355,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
@@ -413,6 +416,51 @@ func (s *Session) SetHiddenByDirectory(hidden bool) {
 	h := s.hierarchy()
 	h.HiddenByDirectory = hidden
 	s.setHierarchy(h)
+}
+
+// TodoIDs are the to-dos the row names, each once: the one it is on, open or completed, and those it was started for (CreationID)
+// and archived with (ArchiveSource).
+func (s *Session) TodoIDs() []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if s.Todo != nil {
+		add(s.Todo.ID)
+	}
+	if done := s.CompletedTodo(); done != nil {
+		add(done.ID)
+	}
+	add(s.CreationID())
+	if src := s.ArchiveSource(); src != nil {
+		add(string(src.TodoID))
+	}
+	return ids
+}
+
+// WithTodos is the row naming only the to-dos named says of (TodoIDs), and whether it is not the row itself: one on another to-do
+// reads as one on none, neither started for one nor archived with one. The row itself is not changed.
+func (s Session) WithTodos(named func(id string) bool) (_ Session, changed bool) {
+	if s.Todo != nil && !named(s.Todo.ID) {
+		s.Todo, changed = nil, true
+	}
+	if done := s.CompletedTodo(); done != nil && !named(done.ID) {
+		s.SetCompletedTodo(nil)
+		changed = true
+	}
+	if id := s.CreationID(); id != "" && !named(id) {
+		s.SetCreationID("")
+		changed = true
+	}
+	if src := s.ArchiveSource(); src != nil && src.TodoID != "" && !named(string(src.TodoID)) {
+		src = src.Clone()
+		src.TodoID = ""
+		s.SetArchiveSource(src)
+		changed = true
+	}
+	return s, changed
 }
 
 // CompletedTodo is the last completed association for navigation, never active work.
@@ -739,6 +787,22 @@ func SessionNamesID(row Session, id string) bool {
 	return slices.Contains(row.Aliases(), id)
 }
 
+// UniqueSessionNamed resolves an exact ID or alias on its original machine.
+// Multiple different sessions claiming the same name are inconclusive.
+func UniqueSessionNamed(rows []Session, machine, id string) (Session, bool) {
+	var found Session
+	for _, row := range rows {
+		if row.MachineID != machine || row.SessionID == "" || !SessionNamesID(row, id) {
+			continue
+		}
+		if found.SessionID != "" && found.SessionID != row.SessionID {
+			return Session{}, false
+		}
+		found = row
+	}
+	return found, found.SessionID != ""
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
@@ -879,6 +943,21 @@ func (s *Session) SetListedInAgents(listed bool) {
 	}
 	h := s.hierarchy()
 	h.ListedInAgents = listed
+	s.setHierarchy(h)
+}
+
+// IsHiddenInAgents reports whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) IsHiddenInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.HiddenInAgents
+}
+
+// SetHiddenInAgents sets whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) SetHiddenInAgents(hidden bool) {
+	if s.IsHiddenInAgents() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.HiddenInAgents = hidden
 	s.setHierarchy(h)
 }
 

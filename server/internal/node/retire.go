@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -1006,9 +1008,26 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 	}
 	var argv []string
 	var ok bool
-	argv, ok = n.codexLauncher(ctx, st.Launcher)
+	if st.Launcher == "" {
+		return refusal(codexResumeRefused, "Cannot resume Codex thread safely: no verified Codex launcher is available.", nil)
+	}
+	if filepath.IsAbs(st.Launcher) && codexCLIExecutable(st.Launcher) {
+		argv, ok = []string{st.Launcher}, true
+	} else {
+		argv, ok = n.codexLauncher(ctx, st.Launcher)
+	}
 	if !ok {
 		return fmt.Errorf("启动器「%s」不再运行 Codex，没法接着这个会话", st.Launcher)
+	}
+	// An ordinary session Persona started through a script it could not verify goes back through the same script, to the home it was made in.
+	doubt, _ := n.codexWrapperDoubt(st.Launcher, argv, false)
+	if doubt != nodekit.CodexWrapperUnverified || !n.state.ownsLaunch(id) || st.Visitor || st.DispatchReadonly || codexModeIsReadOnly(st.AppMode) || launchhook.Configured(os.Environ()) {
+		if argv, err = n.codexResumeSafeArgv(argv); err != nil {
+			return err
+		}
+		if doubt, script := n.codexWrapperDoubt(st.Launcher, argv, false); doubt != "" {
+			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, script, "")
+		}
 	}
 	if st.Visitor {
 		st.AppMode = proto.ModePlan
@@ -1053,7 +1072,7 @@ var codexResumeWait = 60 * time.Second
 // switch between engines, engine_switch.go) it runs there once its shell is at rest.
 func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string, st sessionState, argv []string, prompt, ws, tabName string) error {
 	if st.Visitor {
-		if codexOnRemote(argv) {
+		if codexOnRemote(argv) || n.codexScriptRemote(st.Launcher, argv) {
 			return errors.New("cannot resume a visitor on a remote Codex server")
 		}
 		argv = insertBeforeDashDash(argv, agentexec.VisitorCodexArgs(n.bin, n.dir, id, false))
@@ -1073,7 +1092,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 			}
 		}()
 	}
-	if codexOnRemote(argv) {
+	if codexOnRemote(argv) || n.codexScriptRemote(st.Launcher, argv) {
 		argv = append(argv, "-C", st.Cwd)
 	}
 	thread := id
@@ -1144,7 +1163,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 				// Codex may come up behind its own update offer, whose default is Update now: the next Enter (a
 				// message, a /compact) would install it and quit Codex (#11316). Skipped as a new start skips it.
 				n.settleCodexStartup(wait, pane)
-				n.state.confirmPaneRun(id, pane, n.bootAt)
+				n.state.confirmPaneRun(id, pane, n.boot.node)
 				keepReports = true
 				return nil
 			}

@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -50,7 +51,8 @@ func TestCollabA2APauseQuarantinesLateReply(t *testing.T) {
 		}
 		close(sent)
 		<-ctx.Done()
-		cancelled = live(context.WithoutCancel(ctx)) != nil
+		cancelled = errors.Is(live(context.WithoutCancel(ctx)), collabwire.ErrOwnerTookOver) &&
+			errors.Is(context.Cause(ctx), collabwire.ErrOwnerTookOver)
 		return collabwire.TurnDispatchOutput{Text: "@verifier late Codex patch ready"}, nil
 	}
 	mux := h.routes()
@@ -144,6 +146,82 @@ func TestCollabRequiresFreshOwnerApproval(t *testing.T) {
 			h.collab.executor.Wait()
 			if cards != 1 {
 				t.Fatalf("asked %d times", cards)
+			}
+		})
+	}
+}
+
+// The approval card outlives the run's five-minute limit: the owner's time is not the Agent's.
+func TestCollabApprovalCardOutlivesTheRunLimit(t *testing.T) {
+	h := newTestManager(t)
+	h.store = newMemStore()
+	t.Cleanup(h.stopCollab)
+	tok := deviceToken("phone", roleFull)
+	yes := true
+	var open time.Duration
+	h.opts.Ask = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
+		open = time.Until(ix.ExpiresAt)
+		return proto.Resolution{Allow: &yes}, nil
+	}
+	h.opts.DispatchCollabTurn = func(ctx context.Context, _ collabwire.TurnDispatchRequest, live func(context.Context) error) (collabwire.TurnDispatchOutput, error) {
+		if due, ok := ctx.Deadline(); !ok || time.Until(due) > 5*time.Minute {
+			t.Errorf("the member's turn is due %v, want within the run's five minutes", due)
+		}
+		return collabwire.TurnDispatchOutput{Text: "done"}, live(ctx)
+	}
+	mux := h.routes()
+	call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":true}`)
+	_, created := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, `{"name":"Review","members":[{"participant_id":"lead","display_name":"Lead","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation","conversation_id":"c-lead"}}]}`)
+	groupID := created["group"].(map[string]any)["id"].(string)
+	if code, out := call(t, mux, http.MethodPost, "/api/v1/messaging/collab/conversations/"+groupID+"/messages", tok, `{"client_id":"start","text":"@lead review this"}`); code != http.StatusOK {
+		t.Fatalf("send: %d %v", code, out)
+	}
+	h.collab.executor.Wait()
+	if open < 14*time.Minute {
+		t.Fatalf("the card stays open for %v, want about fifteen minutes", open)
+	}
+}
+
+// Turning collaboration off, or stopping the manager, ends the wait for a late reply.
+func TestCollabStopsListeningWhenTurnedOffOrStopped(t *testing.T) {
+	for name, end := range map[string]func(*testing.T, *Manager, http.Handler, string){
+		"off": func(t *testing.T, _ *Manager, mux http.Handler, tok string) {
+			call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":false}`)
+		},
+		"stopped": func(_ *testing.T, h *Manager, _ http.Handler, _ string) { h.collab.stopping.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestManager(t)
+			h.store = newMemStore()
+			t.Cleanup(h.stopCollab)
+			tok := deviceToken("phone", roleFull)
+			approveCollab(t, h)
+			sent, listening, ended, after := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			h.opts.DispatchCollabTurn = func(ctx context.Context, _ collabwire.TurnDispatchRequest, live func(context.Context) error) (collabwire.TurnDispatchOutput, error) {
+				close(sent)
+				<-ctx.Done()
+				if err := live(context.WithoutCancel(ctx)); !errors.Is(err, collabwire.ErrOwnerTookOver) {
+					t.Errorf("live after the takeover = %v", err)
+				}
+				close(listening)
+				<-ended
+				after <- live(context.WithoutCancel(ctx))
+				return collabwire.TurnDispatchOutput{}, ctx.Err()
+			}
+			mux := h.routes()
+			call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":true}`)
+			_, created := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, `{"name":"Review","members":[{"participant_id":"lead","display_name":"Lead","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation","conversation_id":"c-lead"}}]}`)
+			groupID := created["group"].(map[string]any)["id"].(string)
+			call(t, mux, http.MethodPost, "/api/v1/messaging/collab/conversations/"+groupID+"/messages", tok, `{"client_id":"start","text":"@lead review this"}`)
+			<-sent
+			if code, out := call(t, mux, http.MethodPost, "/api/v1/collab/groups/"+groupID+"/takeover", tok, ``); code != http.StatusOK {
+				t.Fatalf("takeover: %d %v", code, out)
+			}
+			<-listening
+			end(t, h, mux, tok)
+			close(ended)
+			if err := <-after; err == nil || errors.Is(err, collabwire.ErrOwnerTookOver) {
+				t.Fatalf("live once collaboration ended = %v, want a refusal", err)
 			}
 		})
 	}

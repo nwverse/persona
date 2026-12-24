@@ -9,6 +9,7 @@ package meeting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -25,11 +26,16 @@ import (
 const (
 	defaultPollInterval    = 5 * time.Second
 	defaultQAPollInterval  = 500 * time.Millisecond
+	calendarRefreshLead    = 5 * time.Minute
 	dedupFingerprintWindow = 15 * time.Second
 	dedupRetentionWindow   = 30 * time.Minute
 	maxDedupEntries        = 4000
 	echoRetentionWindow    = 30 * time.Minute
 	maxEchoEntries         = 64
+
+	externalEventRetention   = 24 * time.Hour
+	maxExternalEventEntries  = 2000
+	codeMeetingAlreadyHasBot = 121007 // Feishu allows only one bot per meeting at a time
 
 	maxInitialTranscriptLines = 120
 	maxInitialTranscriptChars = 12000
@@ -38,21 +44,50 @@ const (
 	qaTurnTimeout             = 90 * time.Second
 )
 
+// CalendarTokenRefresher refreshes an expiring/missing calendar user access token for bot
+// using its persisted refresh token, returning the refreshed token pair.
+type CalendarTokenRefresher func(ctx context.Context, bot store.BotConfig) (feishu.UserOAuthToken, error)
+
+// ScanSummary summarizes one calendar auto-join scan pass across all bots.
+type ScanSummary struct {
+	EnabledAutoJoinBots int      `json:"enabled_auto_join_bots"`
+	ScannedBots         int      `json:"scanned_bots"`
+	Joined              int      `json:"joined"`
+	RefreshedBots       int      `json:"refreshed_bots"`
+	MissingAuthBots     []string `json:"missing_auth_bots,omitempty"`
+	AuthErrorBots       []string `json:"auth_error_bots,omitempty"`
+}
+
+// BotScanStatus captures the last calendar scan outcome for one bot (redacted, safe for UI/MCP).
+type BotScanStatus struct {
+	LastScanAt time.Time `json:"last_scan_at,omitzero"`
+	Status     string    `json:"status,omitempty"` // ok | missing_auth | auth_expired | error | joined
+	Joined     int       `json:"joined,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+}
+
 // Manager owns active meeting sessions across all configured bots.
 type Manager struct {
 	store *store.Store
 	hub   *hub.Client
 	logf  func(string, ...any)
 
-	now            func() time.Time
-	pollInterval   time.Duration
-	qaPollInterval time.Duration
+	now              func() time.Time
+	pollInterval     time.Duration
+	qaPollInterval   time.Duration
+	calendarRefresh  CalendarTokenRefresher
+	tokenRefusedCode map[int]bool
 
-	mu              sync.Mutex
-	activeByMeeting map[string]*activeSession // meetingNo or meetingID -> session
-	activeByBot     map[string]*activeSession // botID -> session
-	seenEvents      map[string]time.Time      // calendar eventID -> joined at
-	botIdentities   map[string]botIdentity    // botID -> Feishu open_id & app_name
+	mu                sync.Mutex
+	activeByMeeting   map[string]*activeSession // meetingNo or meetingID -> session
+	activeByBot       map[string]*activeSession // botID -> session
+	joiningByMeeting  map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
+	joiningByBot      map[string]string         // botID -> lockKey currently executing join RPC
+	seenEvents        map[string]time.Time      // calendar eventID -> joined at
+	seenExternalEvts  map[string]time.Time      // external event_key -> processed at
+	inFlightExtEvents map[string]struct{}       // external event_key currently being processed
+	botIdentities     map[string]botIdentity    // botID -> Feishu open_id & app_name
+	lastScanByBot     map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
 }
 
 type botIdentity struct {
@@ -108,17 +143,50 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		logf = func(string, ...any) {}
 	}
 	return &Manager{
-		store:           st,
-		hub:             hc,
-		logf:            logf,
-		now:             time.Now,
-		pollInterval:    defaultPollInterval,
-		qaPollInterval:  defaultQAPollInterval,
-		activeByMeeting: map[string]*activeSession{},
-		activeByBot:     map[string]*activeSession{},
-		seenEvents:      map[string]time.Time{},
-		botIdentities:   map[string]botIdentity{},
+		store:          st,
+		hub:            hc,
+		logf:           logf,
+		now:            time.Now,
+		pollInterval:   defaultPollInterval,
+		qaPollInterval: defaultQAPollInterval,
+		tokenRefusedCode: map[int]bool{
+			99991661: true,
+			99991663: true,
+			99991664: true,
+			99991668: true,
+			99991677: true,
+		},
+		activeByMeeting:   map[string]*activeSession{},
+		activeByBot:       map[string]*activeSession{},
+		joiningByMeeting:  map[string]string{},
+		joiningByBot:      map[string]string{},
+		seenEvents:        map[string]time.Time{},
+		seenExternalEvts:  map[string]time.Time{},
+		inFlightExtEvents: map[string]struct{}{},
+		botIdentities:     map[string]botIdentity{},
+		lastScanByBot:     map[string]BotScanStatus{},
 	}
+}
+
+// SetCalendarTokenRefresher configures how ScanAutoJoin refreshes expiring calendar OAuth tokens.
+func (m *Manager) SetCalendarTokenRefresher(fn CalendarTokenRefresher) {
+	m.mu.Lock()
+	m.calendarRefresh = fn
+	m.mu.Unlock()
+}
+
+// LastScanStatus returns the most recent calendar scan status recorded for botID.
+func (m *Manager) LastScanStatus(botID string) (BotScanStatus, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.lastScanByBot[strings.TrimSpace(botID)]
+	return st, ok
+}
+
+func (m *Manager) recordBotScan(botID string, st BotScanStatus) {
+	m.mu.Lock()
+	m.lastScanByBot[botID] = st
+	m.mu.Unlock()
 }
 
 // SetBotIdentity records a bot's Feishu open_id and app_name for self-echo
@@ -204,14 +272,35 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		m.mu.Unlock()
 		return existing.record, fmt.Errorf("bot %q is already attending meeting %s", bot.ID, existing.record.MeetingID)
 	}
+	if _, joining := m.joiningByBot[bot.ID]; joining {
+		m.mu.Unlock()
+		return store.MeetingRecord{}, fmt.Errorf("bot %q is already joining a meeting", bot.ID)
+	}
 	if lockKey != "" {
 		if holder := m.activeByMeeting[lockKey]; holder != nil {
 			m.mu.Unlock()
 			return holder.record, fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)
 		}
+		if holderBot, joining := m.joiningByMeeting[lockKey]; joining {
+			m.mu.Unlock()
+			return store.MeetingRecord{}, fmt.Errorf("meeting %s is already being joined by bot %q (single-bot arbitration)", lockKey, holderBot)
+		}
+	}
+	m.joiningByBot[bot.ID] = lockKey
+	if lockKey != "" {
+		m.joiningByMeeting[lockKey] = bot.ID
 	}
 	id := m.botIdentities[bot.ID]
 	m.mu.Unlock()
+
+	releaseReservation := func() {
+		m.mu.Lock()
+		delete(m.joiningByBot, bot.ID)
+		if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
+			delete(m.joiningByMeeting, lockKey)
+		}
+		m.mu.Unlock()
+	}
 
 	meetingID, err := client.BotJoinMeeting(ctx, callID, meetingNo, password)
 	rec := store.MeetingRecord{
@@ -223,6 +312,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		JoinedAt:  m.now().UTC(),
 	}
 	if err != nil {
+		releaseReservation()
 		rec.Status = "failed"
 		rec.Error = err.Error()
 		rec.EndedAt = m.now().UTC()
@@ -254,6 +344,10 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	}
 
 	m.mu.Lock()
+	delete(m.joiningByBot, bot.ID)
+	if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
+		delete(m.joiningByMeeting, lockKey)
+	}
 	m.activeByBot[bot.ID] = sess
 	m.activeByMeeting[meetingID] = sess
 	if meetingNo != "" {
@@ -324,32 +418,117 @@ func (m *Manager) Leave(ctx context.Context, botID, meetingID string) error {
 // ScanAutoJoin checks each auto-join-enabled bot's upcoming Feishu calendar meetings
 // and joins any meeting starting within [-15m, +2m] that matches the bot's title rules.
 func (m *Manager) ScanAutoJoin(ctx context.Context, bots []store.BotConfig, clientOf func(store.BotConfig) *feishu.Client) int {
+	return m.ScanAutoJoinWithSummary(ctx, bots, clientOf).Joined
+}
+
+// ScanAutoJoinWithSummary runs calendar auto-join across all enabled bots, refreshing expiring
+// OAuth user tokens when a refresher is configured, and returns structured diagnostics.
+func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotConfig, clientOf func(store.BotConfig) *feishu.Client) ScanSummary {
 	now := m.now().UTC()
 	from := now.Add(-15 * time.Minute)
 	to := now.Add(3 * time.Minute)
-	joined := 0
+	var summary ScanSummary
+
+	m.mu.Lock()
+	refresher := m.calendarRefresh
+	m.mu.Unlock()
 
 	for _, bot := range bots {
 		if !bot.Enabled || !bot.Meeting.AutoJoin {
 			continue
 		}
-		if strings.TrimSpace(bot.Meeting.CalendarUserToken) == "" {
+		summary.EnabledAutoJoinBots++
+
+		userToken := strings.TrimSpace(bot.Meeting.CalendarUserToken)
+		refreshToken := strings.TrimSpace(bot.Meeting.CalendarRefreshToken)
+		if userToken == "" && refreshToken == "" {
+			summary.MissingAuthBots = append(summary.MissingAuthBots, bot.ID)
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "missing_auth",
+				Detail:     "尚未授权飞书日历",
+			})
 			continue
 		}
+		if store.IsSealed(userToken) || store.IsSealed(refreshToken) || (m.store != nil && m.store.BotSecretError(bot.ID) != "") {
+			summary.AuthErrorBots = append(summary.AuthErrorBots, bot.ID)
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "error",
+				Detail:     "日历凭据已锁定，请检查加密密钥",
+			})
+			continue
+		}
+
+		// Refresh proactively when access token is missing or expiring within calendarRefreshLead.
+		needsRefresh := refreshToken != "" && (userToken == "" || (!bot.Meeting.CalendarTokenExpiresAt.IsZero() && !bot.Meeting.CalendarTokenExpiresAt.After(now.Add(calendarRefreshLead))))
+		if needsRefresh && refresher != nil {
+			refreshedBot, ok := m.refreshCalendarToken(ctx, bot, refresher, now)
+			if !ok {
+				summary.AuthErrorBots = append(summary.AuthErrorBots, bot.ID)
+				continue
+			}
+			bot = refreshedBot
+			userToken = strings.TrimSpace(bot.Meeting.CalendarUserToken)
+			summary.RefreshedBots++
+		}
+		if userToken == "" {
+			summary.MissingAuthBots = append(summary.MissingAuthBots, bot.ID)
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "missing_auth",
+				Detail:     "日历访问令牌缺失，请重新授权",
+			})
+			continue
+		}
+
 		client := clientOf(bot)
 		if client == nil {
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "error",
+				Detail:     "缺少应用凭据，无法创建飞书客户端",
+			})
 			continue
 		}
-		calID, err := client.PrimaryCalendarIDAsUser(ctx, bot.Meeting.CalendarUserToken)
+
+		summary.ScannedBots++
+		calID, err := client.PrimaryCalendarIDAsUser(ctx, userToken)
+		if err != nil && !needsRefresh && refreshToken != "" && refresher != nil && m.isTokenRefused(err) {
+			if refreshedBot, ok := m.refreshCalendarToken(ctx, bot, refresher, now); ok {
+				bot = refreshedBot
+				userToken = strings.TrimSpace(bot.Meeting.CalendarUserToken)
+				summary.RefreshedBots++
+				calID, err = client.PrimaryCalendarIDAsUser(ctx, userToken)
+			} else {
+				summary.AuthErrorBots = append(summary.AuthErrorBots, bot.ID)
+				continue
+			}
+		}
 		if err != nil {
 			m.logf("feishu-bots [%s]: calendar primary error: %v", bot.ID, err)
+			summary.AuthErrorBots = append(summary.AuthErrorBots, bot.ID)
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "error",
+				Detail:     "读取主日历失败：" + err.Error(),
+			})
 			continue
 		}
-		upcoming, err := client.UpcomingMeetingsAsUser(ctx, bot.Meeting.CalendarUserToken, calID, from, to)
+
+		upcoming, err := client.UpcomingMeetingsAsUser(ctx, userToken, calID, from, to)
 		if err != nil {
 			m.logf("feishu-bots [%s]: calendar upcoming error: %v", bot.ID, err)
+			summary.AuthErrorBots = append(summary.AuthErrorBots, bot.ID)
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "error",
+				Detail:     "读取日历会议失败：" + err.Error(),
+			})
 			continue
 		}
+
+		botJoined := 0
 		for _, mt := range upcoming {
 			if !MatchesTitle(bot.Meeting, mt.Summary) {
 				continue
@@ -371,11 +550,85 @@ func (m *Manager) ScanAutoJoin(ctx context.Context, bots []store.BotConfig, clie
 			m.mu.Lock()
 			m.seenEvents[mt.EventID] = now
 			m.mu.Unlock()
-			joined++
+			botJoined++
+			summary.Joined++
 			break // one meeting per bot at a time
 		}
+		if botJoined > 0 {
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "joined",
+				Joined:     botJoined,
+				Detail:     fmt.Sprintf("已自动加入 %d 场会议", botJoined),
+			})
+		} else {
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "ok",
+				Detail:     fmt.Sprintf("已扫描 %d 场日程，暂无待加入会议", len(upcoming)),
+			})
+		}
 	}
-	return joined
+	return summary
+}
+
+func (m *Manager) isTokenRefused(err error) bool {
+	var apiErr *feishu.APIError
+	if errors.As(err, &apiErr) {
+		return m.tokenRefusedCode[apiErr.Code]
+	}
+	return false
+}
+
+func (m *Manager) refreshCalendarToken(ctx context.Context, bot store.BotConfig, refresher CalendarTokenRefresher, now time.Time) (store.BotConfig, bool) {
+	tok, err := refresher(ctx, bot)
+	if err != nil {
+		m.logf("feishu-bots [%s]: calendar token refresh failed: %v", bot.ID, err)
+		if feishu.IsInvalidGrant(err) {
+			// Refresh token expired/revoked/rotated: clear dead tokens and record a clear re-auth state
+			// so subsequent scans do not loop indefinitely against Feishu's token endpoint.
+			msg := "飞书日历授权已失效，请重新点击一键授权飞书日历（" + err.Error() + "）"
+			if m.store != nil {
+				if cleared, cerr := m.store.ClearBotCalendarAuth(bot.ID); cerr == nil {
+					cleared.Meeting.CalendarAuthError = msg
+					_, _ = m.store.UpsertBot(cleared)
+				}
+			}
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "auth_expired",
+				Detail:     msg,
+			})
+		} else {
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "error",
+				Detail:     "刷新飞书日历令牌失败：" + err.Error(),
+			})
+		}
+		return bot, false
+	}
+
+	updated := bot
+	if m.store != nil {
+		if latest, ok := m.store.GetBot(bot.ID); ok {
+			updated = latest
+		}
+	}
+	updated.Meeting.CalendarUserToken = strings.TrimSpace(tok.AccessToken)
+	if strings.TrimSpace(tok.RefreshToken) != "" {
+		updated.Meeting.CalendarRefreshToken = strings.TrimSpace(tok.RefreshToken)
+	}
+	updated.Meeting.CalendarTokenExpiresAt = tok.ExpiresAt.UTC()
+	updated.Meeting.CalendarAuthError = ""
+	if m.store != nil {
+		if saved, serr := m.store.UpsertBot(updated); serr != nil {
+			m.logf("feishu-bots [%s]: persist refreshed calendar token failed: %v", bot.ID, serr)
+		} else {
+			updated = saved
+		}
+	}
+	return updated, true
 }
 
 func (m *Manager) watchLoop(ctx context.Context, sess *activeSession) {

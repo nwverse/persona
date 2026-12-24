@@ -839,7 +839,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		s.origins.holds.Begin(p.NewSessionID) // a start known not to have reached its computer takes the note back
 		defer func() { s.originRelease(context.WithoutCancel(ctx), p.NewSessionID) }()
 		if err = s.noteOrigin(ctx, p.NewSessionID, convOrigin{MachineID: machine, Origin: p.Origin, Ref: p.OriginRef, Visitor: p.Visitor, DM: p.DMVisitor}); err != nil {
-			return proto.Session{}, err
+			return proto.Session{}, larkxdm.RecordsUnavailable(err)
 		}
 	}
 	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
@@ -908,12 +908,12 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	}
 	if guestID != "" && sess.SessionID != guestID {
 		if !guestRuntime || sess.SessionID == "" {
-			return sess, errors.New("the node did not start the guest under its registered session id")
+			return sess, larkxdm.GuestUnbound(p.GuestLarkxDM, nil)
 		}
 		// A verified guest-isolated runtime uses its own runtime-prefixed session ID; mirror guest ownership onto
 		// it and keep the placeholder mapping so node-side MCP callbacks continue resolving (#20011).
 		if err := s.guestAdoptRuntime(ctx, machine, guestID, sess.SessionID); err != nil {
-			return sess, err
+			return sess, larkxdm.GuestUnbound(p.GuestLarkxDM, err)
 		}
 		guestAdopted = true
 	}
@@ -922,7 +922,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		return sess, err
 	}
 	if err = s.noteOrigin(ctx, sess.SessionID, origin); err != nil && p.DMVisitor != "" {
-		return sess, err // a visitor's is noted theirs, or its start fails
+		return sess, larkxdm.RecordsUnavailable(err) // a visitor's is noted theirs, or its start fails
 	}
 	if err = finishProfile(s.canonical(sess.MachineID), sess.SessionID, nil); err != nil {
 		return sess, err
@@ -1095,6 +1095,26 @@ func (s *Service) commitMain(ctx context.Context, sess proto.Session, op proto.S
 		return nil
 	})
 	return err
+}
+
+// handoffMain keeps its name in the root: archguard's start paths opt it out by that name.
+func (s *Service) handoffMain(ctx context.Context) (string, error) {
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	s.main.mu.Lock()
+	defer s.main.mu.Unlock()
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	// Reserve the main chat on a fresh installation without sending a turn to its model.
+	if _, err := s.startMainLocked(ctx, StartParams{}); err != nil {
+		return "", err
+	}
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	return "", errors.New("main conversation was not saved")
 }
 
 func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {
@@ -1431,7 +1451,7 @@ func (s *Service) findSession(ctx context.Context, id, preferred string) (string
 	}
 	for _, m := range machines {
 		if c, ok := s.session(ctx, m, id); ok {
-			return m, c, true
+			return s.rootMachine(m, id), c, true
 		}
 	}
 	return "", proto.Session{}, false
@@ -2110,7 +2130,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
-	putMainCompactWindow(cfg, p, leader || role == "space")
+	putMainCompactWindow(cfg, p, leader || role != "")
 	supervisor := leader || s.isBackground(ctx, sid)
 	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
 		return err

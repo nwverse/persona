@@ -157,6 +157,9 @@ type Host interface {
 	Prompts() PromptPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
 	OwnerUtterances() OwnerUtterancePort
+	// Schedules serves the declared built-in schedules slot for this module:
+	// live consumer registration and manager/owner-scoped owned tasks.
+	Schedules() SchedulePort
 	// Records is the module's isolated structured-record store. It is always safe to call; every collection must
 	// be declared in Info.RecordCollections, and calls fail with ErrRecordCollectionDenied when none are declared.
 	Records() RecordsPort
@@ -242,6 +245,14 @@ func WithImpliedOff(off []string) []string {
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
 	return []string{"execution-pools", "health", "personal-todos", "recording", "task-workspace"}
+}
+
+// OptInUpgradePreserveModules lists the opt-in built-in modules that were previously default-on before
+// becoming opt-in ("default": "off"). Existing deployments upgrading without an explicit owner choice
+// inherit enabled once so prior workflows are not silently disabled, while fresh installations stay off.
+// Every id here must be in OptInModules (kept in sync by internal/modules/all).
+func OptInUpgradePreserveModules() []string {
+	return []string{"health", "recording"}
 }
 
 // TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.

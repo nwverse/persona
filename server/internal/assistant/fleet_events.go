@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -534,7 +535,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			return out, true, nil
 		}
-		out := s.sessionMCPToolsSince(ctx, machine, session, p.Assistant, p.Guest, p.Revision)
+		out := s.sessionMCPToolsSince(phonetools.ForQuery(ctx, p), machine, session, p.Assistant, p.Guest, p.Revision)
 		visibility, _ := out["tool_visibility"].(assistantwire.ToolVisibilityDecision)
 		if exttools.PrepareDiscoveryReply(out, p) {
 			return out, true, nil
@@ -591,12 +592,25 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return nil, true, err
 		}
-		ctx = withNodeCallerCwd(sessionauth.WithRouterAttestation(ctx, p.SessionProfile(), p.RouterStartOpID(), p.RouterPreassignedSession()), machine, p.SessionID(), p.CallerCwd())
+		ctx = sessionauth.WithRouterAttestation(ctx, p.SessionProfile(), p.RouterStartOpID(), p.RouterPreassignedSession())
+		name := compat.MCPToolIdentity(p.Name())
+		if candidate := p.ReadScopeSessionID().String(); candidate != "" && p.SessionID() == "" && !p.Assistant() && !p.Guest() && !p.VisibilityUnattributed() {
+			scoped := withNodeCallerCwd(ctx, machine, candidate, p.CallerCwd())
+			if _, ok := readAccess(s).ForCall(scoped, s.canonical(machine), candidate, name, false); ok {
+				// Logical callers must enter with their session ID so the outer route can verify
+				// the active segment before dispatch.
+				if _, _, logical, err := s.logicalCaller(ctx, machine, candidate); err != nil || logical != nil {
+					return proto.TextResult("unknown tool "+name, true), true, nil
+				}
+				p = p.WithReadScopeSession()
+			}
+		}
+		ctx = withNodeCallerCwd(ctx, machine, p.SessionID(), p.CallerCwd())
 		ctx = devicewire.WithSourcePermission(ctx, proto.SourcePermission{})
 		if sp := p.SourcePermission(); sp.Matches(p.SessionID(), p.Name(), p.Args()) {
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
-		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		p = p.WithName(name)
 		if p.CodeWriteHash() != "" && !s.codeWriteAllowed(ctx, machine, p) {
 			return proto.ErrorResult("write_not_allowed", "This tool is unavailable for Code Mode writes in this conversation.", 0), true, nil
 		}
