@@ -208,3 +208,48 @@ func TestCompareByDueAndFormatLine(t *testing.T) {
 		}
 	}
 }
+
+func TestClaimPromotedDirectionIDs(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	endedAt := t0.Add(30 * time.Minute)
+	promotedAt := t0.Add(time.Hour)
+
+	candidates := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "", "side", t0.UnixNano(), t0.UnixNano()),
+		NewClaimCandidate("t_sup_child", "t_sup", "main", "", "", "", t0.Add(time.Minute).UnixNano(), t0.Add(time.Minute).UnixNano()),
+		NewClaimCandidate("t_sup_child_other_sup", "t_sup", "side", "", "", "main", t0.Add(time.Minute).UnixNano(), t0.Add(time.Minute).UnixNano()),
+		NewClaimCandidate("t_unsup_origin", "", "side", "", "", "", t0.Add(5*time.Minute).UnixNano(), t0.Add(5*time.Minute).UnixNano()),
+		NewClaimCandidate("t_unsup_conv", "", "main", "side", "", "", t0.Add(6*time.Minute).UnixNano(), t0.Add(6*time.Minute).UnixNano()),
+		NewClaimCandidate("t_unsup_conv_moved", "", "side", "other", "", "", t0.Add(7*time.Minute).UnixNano(), t0.Add(7*time.Minute).UnixNano()),
+		NewClaimCandidate("t_handed_back", "", "side", "", "", "main", t0.Add(8*time.Minute).UnixNano(), t0.Add(8*time.Minute).UnixNano()),
+		NewClaimCandidate("t_other_dir", "", "side", "", "lead_other", "side", t0.Add(9*time.Minute).UnixNano(), t0.Add(9*time.Minute).UnixNano()),
+		NewClaimCandidate("t_after_end", "", "side", "", "", "", endedAt.Add(time.Minute).UnixNano(), endedAt.Add(time.Minute).UnixNano()),
+		NewClaimCandidate("t_after_end_child", "t_after_end", "main", "", "", "", endedAt.Add(2*time.Minute).UnixNano(), endedAt.Add(2*time.Minute).UnixNano()),
+		NewClaimCandidate("t_cleared_after_promo", "", "side", "", "", "side", t0.UnixNano(), promotedAt.Add(time.Minute).UnixNano()),
+		NewClaimCandidate("t_created_after_promo", "", "side", "", "", "side", promotedAt.Add(time.Minute).UnixNano(), promotedAt.Add(time.Minute).UnixNano()),
+	}
+
+	// First-time promotion claims all owned unassigned tasks and their unassigned descendants,
+	// while skipping main-supervised tasks, other-direction tasks, and tasks moved to another conversation.
+	gotFirst := ClaimPromotedDirectionIDs("side", candidates, 0, 0)
+	wantFirst := []string{"t_after_end", "t_after_end_child", "t_cleared_after_promo", "t_created_after_promo", "t_sup", "t_sup_child", "t_unsup_conv", "t_unsup_origin"}
+	if !slices.Equal(gotFirst, wantFirst) {
+		t.Fatalf("first promotion = %v, want %v", gotFirst, wantFirst)
+	}
+
+	// Reopening an ended direction skips pre-end unsupervised tasks (and pre-end unsupervised children) whose labels
+	// were cleared on end, claims post-end tasks + their children, and never reclaims tasks handed back to main.
+	gotReopen := ClaimPromotedDirectionIDs("side", candidates, endedAt.UnixNano(), 0)
+	wantReopen := []string{"t_after_end", "t_after_end_child", "t_cleared_after_promo", "t_created_after_promo", "t_sup"}
+	if !slices.Equal(gotReopen, wantReopen) {
+		t.Fatalf("reopen promotion = %v, want %v", gotReopen, wantReopen)
+	}
+
+	// Startup reconciliation for an already-promoted direction only claims tasks created before promotion
+	// and not edited after promotion, preserving explicit post-promotion direction_id clears.
+	gotReconcile := ClaimPromotedDirectionIDs("side", candidates, 0, promotedAt.UnixNano())
+	wantReconcile := []string{"t_after_end", "t_after_end_child", "t_sup", "t_sup_child", "t_unsup_conv", "t_unsup_origin"}
+	if !slices.Equal(gotReconcile, wantReconcile) {
+		t.Fatalf("startup reconcile = %v, want %v", gotReconcile, wantReconcile)
+	}
+}

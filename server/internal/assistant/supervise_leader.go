@@ -495,6 +495,15 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 		if _, err := s.leaderList(ctx, s.settings(ctx), in); err != nil {
 			return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
 		}
+		// Snapshot prior ended_at for any newly added leader before updateProfile/directionsSync clears it.
+		priorEnded := map[string]time.Time{}
+		for _, id := range list {
+			if !slices.Contains(before, id) {
+				if d, known, ok := s.directionSnapshot(ctx, id); ok && known && d.EndedAt != nil {
+					priorEnded[id] = *d.EndedAt
+				}
+			}
+		}
 		if _, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 			if !sameLeaders(v.Leaders, before) {
 				return fmt.Errorf("assistant.leaders changed after the card was shown, so nothing was saved: get it and set it again for a new card (%w)", approvalops.ErrStale)
@@ -516,6 +525,12 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 			if !slices.Contains(list, id) {
 				s.preserveDirectionTitle(ctx, id)
 				handed += s.handBackDirectionTasks(context.WithoutCancel(ctx), id)
+			}
+		}
+		// Adding a lead claims open unassigned tasks that already belong to that conversation.
+		for _, id := range list {
+			if !slices.Contains(before, id) {
+				s.claimPromotedDirectionTodos(context.WithoutCancel(ctx), id, priorEnded[id], time.Time{})
 			}
 		}
 		s.settingsChanged(ctx)

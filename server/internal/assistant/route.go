@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -217,6 +218,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 			}
 		}
 	}
+	var previouslyEndedAt time.Time
 	now := time.Now().UTC()
 	b := &s.directions
 	b.mu.Lock()
@@ -233,6 +235,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 			d.MachineID = machine
 		}
 		if d.EndedAt != nil { // a direction again: since now, keeping its name, project and last progress
+			previouslyEndedAt = *d.EndedAt
 			d.At = now
 		}
 	}
@@ -247,6 +250,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	view := leaderView{By: d.By, At: d.At}
 	view.ID, view.Project = id, d.Project
 	b.mu.Unlock()
+	if added {
+		s.claimPromotedDirectionTodos(context.WithoutCancel(ctx), id, previouslyEndedAt, time.Time{})
+	}
 	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
@@ -435,6 +441,107 @@ func (s *Service) clearEndedDirectionLabels(ctx context.Context, id string) {
 		if _, err := s.editTodo(ctx, tid, db.TodoEdit{DirectionID: &none}); err != nil {
 			s.logf("direction %s ended: to-do %s keeps its label: %v", short(id), tid, err)
 		}
+	}
+}
+
+// claimPromotedDirectionTodos assigns direction_id = id to unassigned open to-dos that already belong to conversation id
+// when it is promoted to a direction (makeDirection / leadersChange), or during startup reconciliation of directions that
+// were promoted before this backfill existed (promotedAt non-zero).
+//
+// Ending a direction hands its supervised tasks back to main and clears labels on its unsupervised tasks; reopening that
+// direction passes previouslyEndedAt so pre-end unsupervised tasks stay cleared while tasks handed to main stay with main.
+// Explicit manual direction_id clears performed after promotion are preserved because startup reconciliation checks
+// CreatedAt < promotedAt && UpdatedAt <= promotedAt, and re-invoking makeDirection on an already-active leader is a no-op.
+func (s *Service) claimPromotedDirectionTodos(ctx context.Context, id string, previouslyEndedAt, promotedAt time.Time) int {
+	if id == "" || !s.isLeader(ctx, id) {
+		return 0
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("direction %s promoted: open to-dos could not be read: %v", short(id), err)
+		return 0
+	}
+	return s.claimPromotedDirectionTodosLoaded(ctx, id, previouslyEndedAt, promotedAt)
+}
+
+func (s *Service) claimPromotedDirectionTodosLoaded(ctx context.Context, id string, previouslyEndedAt, promotedAt time.Time) int {
+	if id == "" || !s.isLeader(ctx, id) {
+		return 0
+	}
+	all := s.treeTodos()
+	owners := s.directionOwners(all)
+	candidates := make([]tododir.ClaimCandidate, 0, len(all))
+	for _, item := range all {
+		t := item.Todo
+		if isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) || t.closedForGood() || t.Cancelled() {
+			continue
+		}
+		sup := supervisorOf(t)
+		if _, _, ref := parseLeaderRef(sup); ref {
+			// Resolve task-leader workers through their unique conversation supervisor so workers of a task leader
+			// supervised by id are claimed together, while ambiguous/other-supervisor workers keep a non-matching owner.
+			if resolved := owners.taskOwner(t); resolved != "" {
+				sup = resolved
+			}
+		}
+		var createdNS, updatedNS int64
+		if !t.CreatedAt.IsZero() {
+			createdNS = t.CreatedAt.UnixNano()
+		}
+		if !t.UpdatedAt.IsZero() {
+			updatedNS = t.UpdatedAt.UnixNano()
+		}
+		candidates = append(candidates, tododir.NewClaimCandidate(
+			t.ID, t.PartOf, t.Origin, t.ConversationID, t.DirectionID, sup, createdNS, updatedNS,
+		))
+	}
+	var endedNS, promotedNS int64
+	if !previouslyEndedAt.IsZero() {
+		endedNS = previouslyEndedAt.UnixNano()
+	}
+	if !promotedAt.IsZero() {
+		promotedNS = promotedAt.UnixNano()
+	}
+	ids := tododir.ClaimPromotedDirectionIDs(id, candidates, endedNS, promotedNS)
+	if len(ids) == 0 {
+		return 0
+	}
+	claimed := 0
+	dir := id
+	for _, tid := range ids {
+		cur, ok := s.todoNow(tid)
+		if !ok || cur.closedForGood() || cur.Cancelled() || strings.TrimSpace(cur.DirectionID) != "" {
+			continue
+		}
+		if _, err := s.editTodo(ctx, tid, db.TodoEdit{DirectionID: &dir}); err != nil {
+			s.logf("direction %s promoted: to-do %s kept unassigned direction: %v", short(id), tid, err)
+			continue
+		}
+		claimed++
+	}
+	if claimed > 0 {
+		s.logf("direction %s promoted: claimed %d open to-do(s)", short(id), claimed)
+	}
+	return claimed
+}
+
+// backfillPromotedDirectionTodos reconciles open to-dos stranded with an empty direction_id when their conversation was
+// promoted to a direction before makeDirection/leadersChange backfilled ownership. It runs once on to-do load and only
+// touches rows created strictly before and untouched after the direction's promotion timestamp (direction.At), so any
+// task explicitly cleared by the user after promotion keeps its empty direction_id.
+func (s *Service) backfillPromotedDirectionTodos(ctx context.Context) {
+	cfg := s.settings(ctx)
+	if len(cfg.Leaders) == 0 {
+		return
+	}
+	for _, id := range cfg.Leaders {
+		if id == "" || id == cfg.Main {
+			continue
+		}
+		d, known, loaded := s.directionSnapshot(ctx, id)
+		if !loaded || !known || d.Outside != nil || d.EndedAt != nil || d.At.IsZero() {
+			continue
+		}
+		s.claimPromotedDirectionTodosLoaded(ctx, id, time.Time{}, d.At)
 	}
 }
 
