@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // canStopClaudeWriter reports whether this platform can signal a takeover
@@ -113,4 +116,60 @@ func stopClaudeTakeoverWriter(w claudeTakeoverWriter, ctx context.Context, id, p
 	default:
 		return err
 	}
+}
+
+// canStopOutsideClaudeProc reports whether an outside interactive Claude CLI
+// process has verifiable process identity and can be terminated safely with
+// SIGTERM without affecting its host terminal shell.
+func canStopOutsideClaudeProc(c claude.BgProc) bool {
+	if !canStopClaudeWriter || c.Pid() <= 1 || c.Entrypoint() != "cli" || c.Spare() || c.ParkedJobID() != "" ||
+		(c.Kind() != "" && c.Kind() != "interactive") {
+		return false
+	}
+	port := takeoverWriterPort{}
+	start := port.StartMark(c.Pid())
+	w := claude.NewTakeoverWriter(
+		c.Pid(),
+		start,
+		c.Entrypoint(),
+		true,
+		claude.WriterStartMatches(start, port.FileStart(c.ProcStart()), c.StartedAt()),
+	)
+	return w.CanStop(port)
+}
+
+// closeOutsideClaudeCLI stops a live external Claude CLI process (source_kind
+// claude_cli) by sending SIGTERM only to that verified Claude process, leaving
+// its host shell running. It refuses other outside sources (claude_bg,
+// claude_desktop) with close_not_in_terminal instead of falling through to
+// idempotent closeAfterExit on an unrelated stale state record, and returns
+// (false, nil) when id is not an outside Claude session so the caller can
+// continue with its ordinary terminal close path.
+func (n *Node) closeOutsideClaudeCLI(ctx context.Context, id string) (bool, error) {
+	c, ok := n.outsideClaude(id)
+	if !ok {
+		return false, nil
+	}
+	if n.outsideSource(c) != proto.SourceClaudeTerminal {
+		return true, failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
+	}
+	profile := filepath.Dir(c.dir)
+	if profile == "" || profile == "." {
+		return true, failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
+	}
+	writer, err := n.claudeTakeoverWriter(id, profile)
+	if err != nil {
+		return true, err
+	}
+	if writer.PID() == 0 {
+		return true, nil
+	}
+	if !canStopClaudeTakeoverWriter(writer) {
+		return true, failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
+	}
+	if err := stopClaudeTakeoverWriter(writer, ctx, id, profile); err != nil {
+		return true, err
+	}
+	n.readonlyRegistry().RevokeSession(id)
+	return true, nil
 }

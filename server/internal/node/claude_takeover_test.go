@@ -218,6 +218,79 @@ func TestClaudeTakeoverOffersForkForDesktopAndBackground(t *testing.T) {
 	}
 }
 
+func TestOutsideClaudeCLICloseCapabilityAndStop(t *testing.T) {
+	t.Run("verified blocked claude_cli advertises close and stops on session.close", func(t *testing.T) {
+		n, f, profile, cwd, _ := claudeTakeoverFixture(t)
+		noPaneEnv(t)
+		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+		w, exited := startClaudeTakeoverWriter(t, profile, startID, cwd, "cli", "interactive", "waiting")
+		row := byID(listSessions(t, n))[startID]
+		if row.SourceKind != proto.SourceClaudeTerminal || row.Status != proto.StatusBlocked {
+			t.Fatalf("outside claude_cli row = %+v", row)
+		}
+		if row.Capabilities == nil || !row.Capabilities.Read || row.Capabilities.Terminal || row.Capabilities.Approve ||
+			row.Capabilities.Close == nil || !*row.Capabilities.Close {
+			t.Fatalf("outside claude_cli capabilities = %+v, want read=true close=true terminal=false approve=false", row.Capabilities)
+		}
+		res, err := request(t, n, "session.close", map[string]any{"session_id": startID})
+		if err != nil || res["ok"] != true {
+			t.Fatalf("session.close on outside claude_cli: %v, %v", res, err)
+		}
+		if err := <-exited; err != nil {
+			t.Fatalf("outside claude_cli did not exit cleanly after SIGTERM: %v", err)
+		}
+		if sameProcess(w.Process.Pid, "") {
+			t.Fatal("outside claude_cli process still alive after session.close")
+		}
+	})
+
+	t.Run("unverified claude_cli does not advertise close and refuses session.close", func(t *testing.T) {
+		n, f, profile, cwd, _ := claudeTakeoverFixture(t)
+		noPaneEnv(t)
+		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+		w, _ := startClaudeTakeoverWriter(t, profile, startID, cwd, "cli", "interactive", "waiting")
+		writeClaudeTakeoverRegistry(t, profile, w.Process.Pid, startID, cwd, "cli", "interactive", "waiting", false)
+		row := byID(listSessions(t, n))[startID]
+		if row.SourceKind != proto.SourceClaudeTerminal || row.Capabilities == nil ||
+			(row.Capabilities.Close != nil && *row.Capabilities.Close) {
+			t.Fatalf("unverified claude_cli unexpectedly advertised close: %+v", row.Capabilities)
+		}
+		if _, err := request(t, n, "session.close", map[string]any{"session_id": startID}); refusalCode(err) != "close_not_in_terminal" {
+			t.Fatalf("session.close on unverified claude_cli = %v, want close_not_in_terminal", err)
+		}
+		if !sameProcess(w.Process.Pid, "") {
+			t.Fatal("unverified claude_cli process was signalled")
+		}
+	})
+
+	t.Run("claude_bg and claude_desktop do not advertise close", func(t *testing.T) {
+		for _, tc := range []struct {
+			entrypoint, kind, source string
+		}{
+			{"cli", "bg", proto.SourceClaudeBg},
+			{"claude-desktop", "interactive", proto.SourceClaudeDesktop},
+		} {
+			t.Run(tc.source, func(t *testing.T) {
+				n, f, profile, cwd, _ := claudeTakeoverFixture(t)
+				noPaneEnv(t)
+				f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+				w, _ := startClaudeTakeoverWriter(t, profile, startID, cwd, tc.entrypoint, tc.kind, "waiting")
+				row := byID(listSessions(t, n))[startID]
+				if row.SourceKind != tc.source || row.Capabilities == nil ||
+					(row.Capabilities.Close != nil && *row.Capabilities.Close) {
+					t.Fatalf("%s unexpectedly advertised close: %+v", tc.source, row.Capabilities)
+				}
+				if _, err := request(t, n, "session.close", map[string]any{"session_id": startID}); refusalCode(err) != "close_not_in_terminal" {
+					t.Fatalf("session.close on %s = %v, want close_not_in_terminal", tc.source, err)
+				}
+				if !sameProcess(w.Process.Pid, "") {
+					t.Fatalf("%s process was signalled", tc.source)
+				}
+			})
+		}
+	})
+}
+
 func startClaudeTakeoverWriter(t *testing.T, profile, id, cwd, entrypoint, kind, status string) (*exec.Cmd, <-chan error) {
 	t.Helper()
 	if !canStopClaudeWriter {

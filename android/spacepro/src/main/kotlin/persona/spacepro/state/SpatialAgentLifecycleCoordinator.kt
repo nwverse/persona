@@ -85,29 +85,39 @@ object SpatialAgentLifecycleModel {
     fun canDelete(session: Session): Boolean =
         !isReadOnlySwarmStub(session) && !session.assistant && !session.archived && session.canDelete
 
+    private fun isUnanswerableExternalClaude(session: Session): Boolean =
+        (session.sourceKind == "claude_bg" || session.sourceKind == "claude_cli") &&
+            session.status == "blocked" && session.pendingInteractions == 0 &&
+            session.capabilities?.terminal != true && session.capabilities?.approve != true
+
     /**
      * Exact parity with `AgentArchivesState.kt` `Session.canArchiveAgent` and `AgentsScreen.kt`:
-     * active foreground/background work or ANY pending interaction blocks archiving.
+     * active foreground/background work or ANY pending interaction blocks archiving, while
+     * unanswerable blocked external Claude sessions (`claude_bg` / `claude_cli`) stay archivable.
      */
     fun canArchive(
         session: Session,
         archivesSupported: Boolean,
         hasPendingInteraction: Boolean = false,
-    ): Boolean = archivesSupported &&
-        !isReadOnlySwarmStub(session) &&
-        !hasPendingInteraction &&
-        !session.assistant &&
-        !session.archived &&
-        !session.starting &&
-        session.status !in ACTIVE_ARCHIVE_BLOCKED_STATUSES &&
-        session.state !in ACTIVE_ARCHIVE_BLOCKED_STATES &&
-        !session.awaitsReply &&
-        session.pendingInteractions == 0 &&
-        session.backgroundWorking != true &&
-        session.backgroundCount == 0 &&
-        (session.runningWorkflowsCount ?: 0) == 0 &&
-        (session.runningSubagents ?: 0) == 0 &&
-        session.subagents.orEmpty().none { it.running }
+    ): Boolean {
+        val unanswerable = isUnanswerableExternalClaude(session)
+        return archivesSupported &&
+            !isReadOnlySwarmStub(session) &&
+            !hasPendingInteraction &&
+            !session.assistant &&
+            !session.archived &&
+            !session.starting &&
+            session.status != "working" &&
+            session.state != "working" &&
+            (unanswerable || (session.status !in ACTIVE_ARCHIVE_BLOCKED_STATUSES && session.state !in ACTIVE_ARCHIVE_BLOCKED_STATES)) &&
+            !session.awaitsReply &&
+            session.pendingInteractions == 0 &&
+            session.backgroundWorking != true &&
+            session.backgroundCount == 0 &&
+            (session.runningWorkflowsCount ?: 0) == 0 &&
+            (session.runningSubagents ?: 0) == 0 &&
+            session.subagents.orEmpty().none { it.running }
+    }
 
     fun operationKey(kind: String, key: SessionKey): String = "$kind:${key.path}"
 
