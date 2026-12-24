@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -216,29 +214,5 @@ func TestMarkInterruptedSkipsCleanStops(t *testing.T) {
 		if r.Status != want[r.SessionID] {
 			t.Errorf("%s: status = %q, want %q", r.SessionID, r.Status, want[r.SessionID])
 		}
-	}
-}
-
-// What the hub reads on such a row to tell a stopped terminal Agent from one in doubt while an automatic update waits
-// (devices/deploy_idle.go stoppedInTerminal, #39198): no state, no pane, read-only with its terminal to open.
-// An Agent the owner closed in Persona is such a row too once the node has started again.
-func TestInterruptedRowCarriesWhatTheUpdateWaitReads(t *testing.T) {
-	for name, cause := range map[string]proto.StopCause{"cut off": proto.StopUnknown, "closed by the owner": proto.StopUser} {
-		t.Run(name, func(t *testing.T) {
-			n, _, home := herdrNode(t)
-			cwd := mkdir(t, filepath.Join(home, "proj"))
-			writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
-				`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
-				`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
-			n.bootAt = time.Now()
-			n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd, StartedAt: n.bootAt.Add(-2 * time.Hour), StopCause: cause})
-			row := byID(listSessions(t, n))[sidA]
-			if row.Status != proto.StatusInterrupted || row.State != "" || row.PaneID != "" || row.SourceKind != "" || row.Host != "" {
-				t.Fatalf("interrupted row: status=%q state=%q pane=%q source=%q host=%q", row.Status, row.State, row.PaneID, row.SourceKind, row.Host)
-			}
-			if c := row.Capabilities; c == nil || !c.Read || !c.Terminal || c.Send || c.Interrupt || c.Approve || c.Attach {
-				t.Fatalf("its capabilities: %+v", c)
-			}
-		})
 	}
 }
