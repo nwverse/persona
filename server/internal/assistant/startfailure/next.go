@@ -1,5 +1,24 @@
 package startfailure
 
+// StartingAgain is why a to-do whose Agent is starting is left alone by a new plan and by task_retry alike.
+const StartingAgain = "its agent is starting again already (a Retry, or a new agent on it): wait for how that start ends"
+
+// PlanRefusal is why a new plan cannot take a to-do whose planned start has not brought up an Agent, "" when it can.
+// It names task_retry only for a start task_retry takes (NextStep).
+func PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued bool, retries, most int) string {
+	retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
+	switch {
+	case wait:
+		return StartingAgain
+	case retry && (keyed || reconnect):
+		return "this to-do already has an unresolved Agent start: use task_retry"
+	case retry:
+		return "its start is being remedied in the tab its computer keeps: use task_retry"
+	default:
+		return ""
+	}
+}
+
 // NextStep is what may be done with a planned start that has not brought up an Agent. task_plan and task_retry both go
 // by it, so neither sends its caller to the other for a start the other one refuses.
 //

@@ -18,7 +18,10 @@ func TestNextStep(t *testing.T) {
 		for retries := range most + 1 {
 			retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
 			taken := keyed || reconnect || remedied && retries < most
+			why := PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
 			switch {
+			case (why != "") != (retry || wait), strings.Contains(why, "use task_retry") != retry, wait && why != StartingAgain:
+				t.Errorf("%06b, %d retries: retry %v, wait %v, but a plan is refused with %q", bits, retries, retry, wait, why)
 			case retry && wait:
 				t.Errorf("%06b, %d retries: both retry and wait", bits, retries)
 			case retry && (!taken || inFlight || gated):

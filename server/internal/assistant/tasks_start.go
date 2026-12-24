@@ -904,12 +904,10 @@ func (s *Service) reusableTodo(ctx context.Context, conversation, id string, tak
 	if s.pendingPlacementPending(ctx, t) {
 		return nil, notReusable(id, "a start for this to-do is already queued for automatic machine placement")
 	}
-	if retry, wait, err := s.nextOfStart(ctx, t, taking); err != nil {
+	if why, err := s.heldByStart(ctx, t, taking); err != nil {
 		return nil, err
-	} else if wait {
-		return nil, notReusable(id, errStartingAgain)
-	} else if retry {
-		return nil, notReusable(id, "this to-do already has an unresolved Agent start: use task_retry")
+	} else if why != "" {
+		return nil, notReusable(id, why)
 	}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -936,23 +934,22 @@ func (s *Service) reusableTodo(ctx context.Context, conversation, id string, tak
 
 // errStartingAgain is why a to-do whose agent is starting again (a Retry, task_retry, a new agent after stopped
 // ones, another plan taking it over: tasksState.retrying) is not taken by a plan.
-const errStartingAgain = "its agent is starting again already (a Retry, or a new agent on it): wait for how that start ends"
+const errStartingAgain = startfailure.StartingAgain
 
-// nextOfStart is what t's planned start leaves to do (startfailure.NextStep). A start is remedied in the tab its computer
-// keeps (start_remedy.go), or as a failed start task_retry marked; a mark left on neither remedies nothing. taking: the
-// caller holds the start claim itself.
-func (s *Service) nextOfStart(ctx context.Context, t Todo, taking bool) (retry, wait bool, _ error) {
+// heldByStart is why t's planned start keeps a new plan off it (startfailure.PlanRefusal), "" when it does not. A start is
+// remedied in the tab its computer keeps (start_remedy.go), or as a failed start task_retry marked; a mark left on
+// neither remedies nothing. taking: the caller holds the start claim itself.
+func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) (string, error) {
 	idle := t.Origin != "" && !todoHasActiveAgent(t)
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if !idle && err != nil || errors.Is(err, errTaskNotInPlan) {
-		return false, false, nil
+		return "", nil
 	} else if err != nil {
-		return false, false, err
+		return "", err
 	}
 	pt, r := p.Tasks[i], cmp.Or(p.Tasks[i].Start, &StartRemedy{})
-	retry, wait = startfailure.NextStep(!taking && s.taskStartInFlight(t.ID), s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
-		t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.failedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries)
-	return retry, wait, nil
+	return startfailure.PlanRefusal(!taking && s.taskStartInFlight(t.ID), s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
+		t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.failedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries), nil
 }
 
 // todoAgentStopped: nothing runs agent a now, so a new agent may take over its to-do: its session is listed stopped
