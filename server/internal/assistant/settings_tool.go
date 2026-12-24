@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
@@ -50,17 +51,7 @@ import (
 // persona_settings routes reads and changes to their owner. Manager writes use an approval card
 // or an audited reversible change. The hub's settings app handles its own approvals.
 
-// personaSettingsInput is the complete built-in call, shared by direct and exact-batch execution.
-type personaSettingsInput struct {
-	Action string          `json:"action"`
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value"`
-	ID     string          `json:"id"` // remove's, as the hub's own settings take it
-	// Reason and UserQuote are what the approval card shows besides the change (settingcard): why the
-	// assistant asks, and the owner's own words that asked for it. Optional; never the setting's value.
-	Reason    string `json:"reason,omitempty"`
-	UserQuote string `json:"user_quote,omitempty"`
-}
+type personaSettingsInput = settings.ToolInput
 
 // ownSetting is one of the assistant's own settings persona_settings offers.
 type ownSetting struct {
@@ -739,6 +730,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	}
 	own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.RecordingDayAudioUploadKey, getSet), get: settings.RecordingDayAudioUploadGet(s.Store), set: settings.RecordingDayAudioUploadSet(s.Store, adaptSettingsChange, s.settingsChanged)}, ownSetting{Setting: settings.ManagerEntry(settings.MemoryDreamLeadersKey, getSet), get: settings.MemoryDreamLeadersGet(s.Store), set: settings.MemoryDreamLeadersSet(s.Store, adaptSettingsChange, s.settingsChanged)})
 	own = append(own, s.inboxRunSettings()...)
+	if layout := s.layoutSetting(); layout.UsageAvailable(ctx) {
+		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsUsageKey, []string{"get"})})
+	}
 	if layout := s.layoutSetting(); layout.Available(ctx) {
 		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsKey, []string{"get", "set", "reset"}), get: layout.Get,
 			change: func(ctx context.Context, action string, v json.RawMessage) (*ownChange, error) {
@@ -916,23 +910,7 @@ func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall
 }
 
 func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args json.RawMessage) proto.ToolResult {
-	if batchReq, isBatch, err := settings.ParseBatchRequest(args); err != nil {
-		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
-	} else if isBatch {
-		call.Arguments = args
-		return s.runBatchPersonaSettings(ctx, call, batchReq)
-	}
-	var a personaSettingsInput
-	if err := json.Unmarshal(args, &a); err != nil {
-		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
-	}
-	if a.Action == "remove" && len(a.Value) == 0 && a.ID != "" {
-		a.Value, _ = json.Marshal(a.ID)
-	}
-	call.Arguments = args
-	return settings.Tool(ctx, settingsHost{s, s}, call, a.Action, func() (proto.ToolResult, bool) {
-		return s.managedSettingTool(ctx, call, a)
-	})
+	return settings.RunTool(ctx, settingsHost{s, s}, call, args, s.runBatchPersonaSettings, s.managedSettingTool)
 }
 
 func settingCardTitle(o ownSetting, l i18n.Lang) string {
@@ -1005,7 +983,7 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 }
 
 func missingManagedSettingErr(key string) error {
-	if key == settings.UIPlacementsKey {
+	if key == settings.UIPlacementsKey || key == settings.UIPlacementsUsageKey {
 		return uiplacementshttp.ErrUnavailable
 	}
 	if key == settings.RetiredModelLedBundleKey {
@@ -1155,6 +1133,12 @@ func (s *Service) ownSettingAction(ctx context.Context, call ToolCall, o ownSett
 // Without a grant the ordinary approval path is byte-for-byte unchanged.
 func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ownSetting, action string, value json.RawMessage, execution *ownerActionExecution) (string, error) {
 	if action == "get" {
+		if o.Key == settings.UIPlacementsUsageKey {
+			mcpdedup.PrivateReceipt(ctx)
+			return s.layoutSetting().GetUsage(ctx, value, func() ([]string, bool) {
+				return s.schedule().VerifiedOwnerTurnTexts(ctx, call.MachineID, call.SessionID)
+			})
+		}
 		return o.get(ctx)
 	}
 	change, err := s.prepareOwnSettingAction(ctx, o, action, value)

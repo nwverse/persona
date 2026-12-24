@@ -9,6 +9,20 @@
 
 For example, list with `{"action":"list","category":"notifications","query":"low_distraction"}` and read with `{"action":"get","key":"notifications.low_distraction"}`. After reading, use `set` with the key and its documented `value` for a requested change. Report the value after the tool confirms it. If the owner catalog is unavailable, say what you could read and leave unverified values alone.
 
+## Control counts
+
+Read counts only when the owner directly asks in this turn. A general layout request grants no access to usage.
+For “Show my control usage”, call `persona_settings` with
+`{"action":"get","key":"appearance.ui_placements_usage","value":{"owner":"hub_public","scope":"web:regular","window":"30d"}}`.
+Use `web:compact` for compact Web controls and `7d` for the past seven UTC dates including today. Use
+`assistant_private` only for an explicit request about this assistant’s saved prompt counts. Never infer a different
+owner or retry a denied read as another scope. The tool accepts a direct request in English, Chinese or Japanese.
+
+Each row contains an entry ID and separate direct and overflow counts. Only observed controls appear. Collection
+can be incomplete. An absent entry does not mean zero. If needed, narrow by `region_id` or pass `next` back as
+`after`. Report the scope, date range and counts, and discuss any changes first. Reading counts never authorizes
+editing a layout. Use the existing Interface Layout approval flow for a separately requested change.
+
 ## Layout entries
 
 First call `persona_settings` with `{"action":"list","query":"ui_placements"}`, then `{"action":"get","key":"appearance.ui_placements"}`. Find the requested layout in `locations` and the matching surface in `surfaces`. Copy its `scope` and `region_id` and the entry's exact `id`. Compare the effective and recommended states and use only the listed choices.
