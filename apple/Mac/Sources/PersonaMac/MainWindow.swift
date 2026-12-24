@@ -58,7 +58,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebarItem = NSSplitViewItem(sidebarWithViewController: side)
         sidebarItem.minimumThickness = 240
         sidebarItem.maximumThickness = 320
-        detail.view = NSView(frame: NSRect(x: 0, y: 0, width: 996, height: 800))
+        let screenHost = ScreenHostView(frame: NSRect(x: 0, y: 0, width: 996, height: 800))
+        detail.view = screenHost
         // The web panel is a 544 pt column beside the page, which keeps at least 440 pt (web/src/views/SidePanel.tsx).
         let side2 = NSViewController()
         side2.view = NSView(frame: NSRect(x: 0, y: 0, width: 550, height: 800))
@@ -67,6 +68,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         panelItem.canCollapse = true
         panelItem.isCollapsed = true
         super.init()
+        screenHost.onSubmitKey = { [weak self] in self?.current?.view.handleTaking("submitKey") ?? false }
         split.addSplitViewItem(sidebarItem)
         let page = NSSplitViewItem(viewController: detail)
         page.minimumThickness = 440
