@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { buildRepoMachineTree, gitPlaceOf, repoOf, sessionWorkspace, showsWorktreeLevel, type RepoTree } from "./agent-repos";
-import { t } from "../i18n";
 import type { AgentState, Machine, Session } from "./types";
 import type { HostWorkspace } from "./workspace-catalog";
 
@@ -208,16 +207,19 @@ describe("按仓库分组的树", () => {
     for (const options of [undefined, { workspaces: inventory, owner: "o", manager: "m" }, { workspaces: [], owner: "o", manager: "m", navigationSessions: all }]) {
       const built = buildRepoMachineTree(all, machines, options);
       expect(built.map((m) => [m.machine.id, m.repos.map((r) => [r.name, r.count, ids(r.worktrees.flatMap((w) => w.tree))])])).toEqual([
-        ["machine-b", [[t("sidebar.other"), 1, ["elsewhere"]]]],
-        ["machine-a", [["app", 1, ["agent"]], [t("sidebar.other"), 2, ["waits", "read"]]]],
+        ["machine-b", [["", 1, ["elsewhere"]]]],
+        ["machine-a", [["app", 1, ["agent"]], ["", 2, ["waits", "read"]]]],
       ]);
       expect(built[1]!.needs).toBe(1);
       expect(built[1]!.repos.every((r) => !showsWorktreeLevel(r))).toBe(true);
     }
   });
 
-  it("没有目录的 Agent 也在「其他」里，标题不再是空的", () => {
-    expect(onMachineA([session("nowhere", "")]).map((r) => [r.name, ids(r.worktrees[0]!.sessions)])).toEqual([[t("sidebar.other"), ["nowhere"]]]);
+  it("没有目录的 Agent 不起名字，排在有名字的仓库后面（侧栏写成「其他」）", () => {
+    const all = [session("nowhere", ""), session("z", "/code/zeta"), session("a", "/code/app")];
+    for (const options of [undefined, { workspaces: [], owner: "o", manager: "m", navigationSessions: all }]) {
+      expect(buildRepoMachineTree(all, machines, options)[0]!.repos.map((r) => [r.name, ids(r.worktrees[0]!.sessions)])).toEqual([["app", ["a"]], ["zeta", ["z"]], ["", ["nowhere"]]]);
+    }
   });
 });
 

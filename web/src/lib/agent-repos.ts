@@ -1,4 +1,3 @@
-import { t } from "../i18n";
 import { baseName, byAttention, stateOf } from "./format";
 import { summaryState, type ChildStates } from "./herdr-tree";
 import type { Machine, Session } from "./types";
@@ -195,7 +194,7 @@ function buildRepos(sessions: Session[], machineId: string): RepoTree[] {
     let bucket = repos.get(key);
     if (!bucket) {
       bucket = {
-        tree: { key, machineId, name: where.name || t("sidebar.other"), repo: where.repo, count: 0, worktrees: [], ...(where.apart && { apart: true }) },
+        tree: { key, machineId, name: where.name, repo: where.repo, count: 0, worktrees: [], ...(where.apart && { apart: true }) },
         orca: Boolean(where.spaceId),
         git: Boolean(where.git),
         bySpace: new Map(),
@@ -243,8 +242,11 @@ function buildRepos(sessions: Session[], machineId: string): RepoTree[] {
     const worktrees = nestWorktrees(tree.worktrees, bucket.bySpace)
       .sort((a, b) => Number(b.main) - Number(a.main) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
     return { ...tree, name: bucket.orca && !bucket.git ? orcaProjectName(tree.worktrees) : tree.name, worktrees };
-  }).sort((a, b) => a.name.localeCompare(b.name));
+  }).sort(byName);
 }
+
+/** By name. What is in no repository has none and comes last, as By machine has its Other; the sidebar words it. */
+const byName = (a: RepoTree, b: RepoTree) => Number(!a.name) - Number(!b.name) || a.name.localeCompare(b.name);
 
 /** Exact runtime placement always wins. Directory inference is allowed only for an unbound Agent and a unique
  *  deepest containing directory, inside its Git working tree when the node reports one: a folder above that tree (the
@@ -502,7 +504,7 @@ function catalogRepos(sessions: Session[], machineId: string, options: RepoCatal
     shared.count += repo.count;
   }
   return [...repos.values(), ...sessionOnly]
-    .sort((a, b) => byWorkspacePin(a, b) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+    .sort((a, b) => byWorkspacePin(a, b) || byName(a, b) || a.key.localeCompare(b.key));
 }
 
 /**
@@ -548,7 +550,7 @@ function joinApart(repos: RepoTree[], sessions: readonly Session[], home?: strin
     into.count += r.count;
     if (r.leadingPin !== undefined && r.leadingPin > (into.leadingPin ?? -Infinity)) into.leadingPin = r.leadingPin;
   }
-  return out.sort((a, b) => byWorkspacePin(a, b) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+  return out.sort((a, b) => byWorkspacePin(a, b) || byName(a, b) || a.key.localeCompare(b.key));
 }
 
 export function buildRepoMachineTree(all: Session[], machines: Machine[], options?: RepoCatalogOptions): RepoMachine[] {
