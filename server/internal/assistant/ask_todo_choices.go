@@ -25,14 +25,15 @@ func (s *Service) askTodoQuestions(ctx context.Context, a askTodo) []proto.Quest
 
 // lateGrant is the card expired question a came from, and the owner's answer to it as that live card would have resolved,
 // when choices still grant execution (askround.LateGrant). Only the owner's own press does, and only on the read-only
-// work they were asked about: the task is open, and its Agent and its read-only dispatch are from before the card.
+// work they were asked about: the task is open, and its Agent, its read-only dispatch and its last reopening are from
+// before the card.
 func (s *Service) lateGrant(ctx context.Context, a askTodo, choices []askChoice) (card proto.Interaction, r proto.Resolution, ok bool) {
 	if st, _ := s.store().(interactionRecorder); ctx.Value(ownerDecisionCardKey{}) == true {
 		card = askround.ExpiredCard(ctx, st, a)
 	}
 	t, open := s.todoNow(string(card.TodoID))
 	if pred, linked := s.todoPredecessor(ctx, t); open && t.DoneAt == nil && linked && pred.executionNeedsApproval() {
-		r, ok = askround.LateGrant(card, choices, askround.MaxTime(pred.agent.LinkedAt, s.todoStages(ctx)[t.ID].ReadonlyAt))
+		r, ok = askround.LateGrant(card, choices, askround.MaxTime(pred.agent.LinkedAt, s.todoStages(ctx)[t.ID].ReadonlyAt), t.ReopenedAt)
 	}
 	return card, r, ok
 }
@@ -157,6 +158,7 @@ func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option s
 	if len(questions) == 0 || option != "" && answers != nil {
 		return acceptResult{}, errDecisionOption
 	}
+	named := option != "" || answers != nil // a press that names nothing takes the recommendation, and grants nothing
 	if answers == nil {
 		if len(questions) != 1 || questions[0].MultiSelect {
 			return acceptResult{}, errDecisionOption
@@ -213,7 +215,7 @@ func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option s
 		return acceptResult{}, err
 	}
 	accepted = true
-	if grants {
+	if grants && named {
 		s.recordCardTodoDecisions(context.WithoutCancel(ctx), card, resolution, "resolved")
 	}
 	return acceptSucceeded(), nil

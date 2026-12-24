@@ -24,6 +24,7 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 		unbound      bool          // the card was bound to no task
 		asked        time.Duration // when it was asked, from the Agent's dispatch
 		press        bool          // the owner's own press on the to-do
+		reopened     bool          // the task was closed and reopened since
 		grants       bool
 	}{
 		{name: "the owner allows it", option: allow, asked: time.Millisecond, press: true, grants: true},
@@ -31,6 +32,8 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 		{name: "not the owner's own press", option: allow, asked: time.Millisecond},
 		{name: "asked before this Agent had the task", option: allow, asked: -time.Hour, press: true},
 		{name: "bound to no task", option: allow, asked: time.Millisecond, press: true, unbound: true},
+		{name: "a press that names no option", asked: time.Millisecond, press: true},
+		{name: "the task was reopened since", option: allow, asked: time.Millisecond, press: true, reopened: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub := newPermTestHub()
@@ -52,10 +55,15 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 			if err := json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/todos", nil, "", http.StatusOK), &list); err != nil || len(list.Todos) != 1 || len(list.Todos[0].Agents) != 1 {
 				t.Fatalf("todos: %v %+v", err, list)
 			}
+			for _, done := range []bool{true, false} {
+				if tc.reopened {
+					permHTTP(t, svc, http.MethodPatch, "/api/v1/todos/"+list.Todos[0].ID, map[string]any{"done": done}, "", http.StatusOK)
+				}
+			}
 			svc.Close() // the card and its to-do are what an earlier run of the server left
 			task := list.Todos[0].ID
 			card := proto.Interaction{ID: "ix_late", MachineID: "box", SessionID: "ro000001", Kind: proto.IxQuestion, ToolName: "ask_user", TodoID: wireids.TodoID(task),
-				CreatedAt: list.Todos[0].Agents[0].LinkedAt.Add(tc.asked).UTC().Truncate(time.Microsecond), Questions: []proto.Question{{Question: question, Options: []proto.QuestionOption{{Label: allow, GrantsExecute: true}, {Label: "Keep reading"}}}}}
+				CreatedAt: list.Todos[0].Agents[0].LinkedAt.Add(tc.asked).UTC().Truncate(time.Microsecond), Questions: []proto.Question{{Question: question, Recommend: allow, Options: []proto.QuestionOption{{Label: allow, GrantsExecute: true}, {Label: "Keep reading"}}}}}
 			if tc.unbound {
 				card.TodoID = ""
 			}
@@ -71,7 +79,10 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 			}
 			svc = newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
 			t.Cleanup(svc.Close)
-			path, body := "/api/v1/todos/"+string(record.TodoID)+"/accept", map[string]any{"asked_at": card.CreatedAt.Format(time.RFC3339Nano), "option": tc.option}
+			path, body := "/api/v1/todos/"+string(record.TodoID)+"/accept", map[string]any{"asked_at": card.CreatedAt.Format(time.RFC3339Nano)}
+			if tc.option != "" {
+				body["option"] = tc.option
+			}
 			if tc.press {
 				permHTTP(t, svc, http.MethodPost, path, body, "", http.StatusOK)
 			} else if code, raw := permStatus(svc, path, body); code != http.StatusOK {
