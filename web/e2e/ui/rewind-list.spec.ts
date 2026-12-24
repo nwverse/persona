@@ -163,7 +163,7 @@ for (const v of [
   });
 
   test(`a refused last turn offers the way out, ${v.mode}`, async ({ openApp }) => {
-    const { state, api } = hubFor({ refused: true });
+    const { state, api } = hubFor({ refused: true, preview: { target_item_id: "bad#0", moved: true } }); // the server cuts where the turn starts
     const page = await openApp({ theme: v.theme, viewport: v.viewport, api });
     const back = page.getByTestId("rewind-refused").last();
     await expect(back).toBeVisible();
@@ -171,6 +171,7 @@ for (const v of [
     await back.click();
     await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
     expect(state.posts[0]).toEqual({ target_item_id: "badA#0", restore: "preview" });
+    await expect(page.locator("[data-rewind-point]")).toHaveAttribute("data-rewind-point", "bad#0");
     await shot(page, `refused-confirm-${v.mode}`);
     // the cause may be an earlier turn: the confirmation leads further back
     await page.getByTestId("rewind-choose").click();
