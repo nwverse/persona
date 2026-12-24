@@ -5,6 +5,7 @@
 
 import { formatDate, t } from "../i18n";
 import { isCompleteSessionRow } from "./complete-session-rows";
+import { sessionTaskOutcomes } from "./session-task-outcomes";
 import type { BackgroundTask, Item, LoopInfo, Session, Subagent, TaskNote } from "./types";
 import type { Step } from "./turns";
 import type { AgentStatus } from "./work-groups";
@@ -57,10 +58,28 @@ export function backgroundRowEvidence(session: Session | undefined): BackgroundR
   return { complete: true, background: session.background, updated_at: session.updated_at };
 }
 
-export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?: BackgroundRowEvidence): TaskIndex {
+/** The chat, its earlier stretches and the background transcript share confirmed outcomes across row updates. */
+export function buildSessionTaskIndex(items: Item[], mid: string, sid: string, session: Session | undefined): TaskIndex {
+  const row = session?.machine_id === mid && session.session_id === sid ? session : undefined;
+  const outcomes = sessionTaskOutcomes(mid, sid);
+  return buildTaskIndex(items, row?.background_ended, backgroundRowEvidence(row), outcomes);
+}
+
+/** Keep the first specific outcome in evidence order, falling back to a generic end. */
+function preferOutcome(first: TaskNote | undefined, next: TaskNote | undefined): TaskNote | undefined {
+  if (!first || (next && first.status === "ended" && next.status !== "ended")) return next;
+  return first;
+}
+
+function rememberOutcome(outcomes: Map<string, TaskNote> | undefined, id: string, note: TaskNote) {
+  const previous = outcomes?.get(id);
+  if (previous?.status === note.status && previous.exit_code === note.exit_code && previous.kind === note.kind) return;
+  outcomes?.set(id, { kind: note.kind, status: note.status, task_id: id, exit_code: note.exit_code });
+}
+
+export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?: BackgroundRowEvidence, outcomes?: Map<string, TaskNote>): TaskIndex {
   const x = emptyTaskIndex();
   const byTask = new Map<string, string>();
-  const taskOfCall = new Map<string, string>();
   const uses = new Map<string, Item>();
   const describe = (call: string) => {
     const use = uses.get(call);
@@ -75,7 +94,6 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?
       const id = launchedBy(it);
       if (id) {
         byTask.set(id, it.tool_use_id);
-        taskOfCall.set(it.tool_use_id, id);
         x.started.add(it.tool_use_id);
       }
     }
@@ -97,47 +115,43 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?
       x.reports.set(call, [...(x.reports.get(call) ?? []), it]);
     }
   }
-  const terminalNoteFor = (call: string): TaskNote | undefined => {
-    const last = [...(x.notes.get(call) ?? [])].reverse().find((n) => n.status !== "event");
-    return last && RETAINED_OUTCOME_STATUSES.has(last.status ?? "") ? last : undefined;
-  };
-  // Retained outcomes only settle a call whose loaded items show no terminal notice yet. An outcome without a call
-  // in the window is never attached to another call; a terminal notice already in items wins over the row.
+  if (!ended.length && !row?.complete && !outcomes) return x;
+  const retained = new Map<string, TaskNote>();
   for (const t of ended) {
-    if (!t.id || !RETAINED_OUTCOME_STATUSES.has(t.status ?? "")) continue;
-    const call = byTask.get(t.id);
-    if (!call || terminalNoteFor(call)) continue;
-    describe(call);
+    if (!t.id || !t.status || !RETAINED_OUTCOME_STATUSES.has(t.status)) continue;
     const note: TaskNote = {
       kind: t.kind || "task",
-      status: t.status!,
+      status: t.status,
       title: t.description || t.command?.split("\n")[0] || "",
       task_id: t.id,
       exit_code: t.exit_code,
       output_file: t.output_file,
     };
-    x.notes.set(call, [...(x.notes.get(call) ?? []), note]);
-  }
-  // The node retains only the last few ended outcomes, so an old stopped task can age out of `background_ended`.
-  // A complete, current row that no longer lists its id is evidence it is gone; without a terminal status we can
-  // only say "ended", never "completed". Summary/delta rows, stale rows and unknown row age prove nothing.
-  if (row?.complete) {
-    const updated = Date.parse(row.updated_at ?? "");
-    const running = new Set((row.background ?? []).map((t) => t.id));
-    for (const call of x.started) {
-      if (terminalNoteFor(call)) continue;
-      const id = taskOfCall.get(call);
-      if (!id || running.has(id)) continue;
-      const launchedAt = Date.parse(x.startedAt.get(call) ?? "");
-      if (!Number.isFinite(updated) || !Number.isFinite(launchedAt) || updated < launchedAt) continue;
-      const use = uses.get(call);
-      if (use?.tool_name !== "Bash" && use?.tool_name !== "Monitor") continue;
-      describe(call);
-      x.notes.set(call, [
-        ...(x.notes.get(call) ?? []),
-        { kind: use?.tool_name === "Monitor" ? "monitor" : "shell", status: "ended", task_id: id, title: "" },
-      ]);
+    retained.set(t.id, note);
+    // Keep a retained outcome even if the launch first appears when an earlier transcript window loads.
+    if (outcomes && !byTask.has(t.id)) {
+      const previous = outcomes.get(t.id);
+      if (note.status !== "ended" || !previous) rememberOutcome(outcomes, t.id, note);
     }
+  }
+  const updated = row?.complete ? Date.parse(row.updated_at ?? "") : NaN;
+  const running = Number.isFinite(updated) ? new Set((row?.background ?? []).map((t) => t.id)) : undefined;
+  for (const [id, call] of byTask) {
+    const notes = x.notes.get(call) ?? [];
+    const notice = notes.findLast((n) => RETAINED_OUTCOME_STATUSES.has(n.status));
+    let outcome = preferOutcome(preferOutcome(notice, retained.get(id)), outcomes?.get(id));
+    // The node's retained outcomes can age out. Only a complete, current running list can prove a task is absent.
+    if (!outcome && running && !running.has(id)) {
+      const launchedAt = Date.parse(x.startedAt.get(call) ?? "");
+      const tool = uses.get(call)?.tool_name;
+      if (launchedAt <= updated && (tool === "Bash" || tool === "Monitor")) {
+        outcome = { kind: tool === "Monitor" ? "monitor" : "shell", status: "ended", task_id: id };
+      }
+    }
+    if (!outcome) continue;
+    describe(call);
+    rememberOutcome(outcomes, id, outcome);
+    if (outcome !== notes.findLast((n) => n.status !== "event")) x.notes.set(call, [...notes, outcome]);
   }
   return x;
 }

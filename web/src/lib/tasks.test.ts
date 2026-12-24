@@ -134,7 +134,7 @@ describe("buildTaskIndex", () => {
     expect(backgroundRowEvidence(undefined)).toBeUndefined();
     expect(backgroundRowEvidence({ ...({ machine_id: "m", session_id: "s" } as Session), waiting: true })).toBeUndefined();
     // An unmarked row object (e.g. a legacy list or delta replacement) is not complete evidence either.
-    const plain = { machine_id: "m", session_id: "s", background: [], updated_at: "2026-12-24T13:59:00Z" } as Session;
+    const plain: Session = { machine_id: "m", session_id: "s", title: "Demo", cwd: "/demo", status: "idle", background: [], updated_at: "2026-12-24T13:59:00Z" };
     expect(backgroundRowEvidence(plain)).toBeUndefined();
     const x = buildTaskIndex(items, [], backgroundRowEvidence(plain));
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");

@@ -24,6 +24,7 @@ import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATU
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
 import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
+import { clearSessionTaskOutcomes } from "./session-task-outcomes";
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
@@ -845,7 +846,8 @@ export function applyCompleteSessions(rows: Session[], remove: string[] = [], al
   }
   for (const row of rows) {
     const records = machine(row.machine_id);
-    if (!sameValue(records.get(row.session_id), row)) { records.set(row.session_id, row); changed = true; }
+    const previous = records.get(row.session_id);
+    if (!isCompleteSessionRow(previous) || !sameValue(previous, row)) { records.set(row.session_id, row); changed = true; }
   }
   if (!changed) {
     if (Object.keys(also).length) set(also);
@@ -2038,7 +2040,7 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       delete merged.running_workflows;
       delete merged.background_tasks_count;
       delete merged.workflow_progress;
-      if (isCompleteSessionRow(x) || isCompleteSessionRow(s)) markCompleteSessionRow(merged);
+      if (isCompleteSessionRow(s)) markCompleteSessionRow(merged);
       merged.background = s.background;
       merged.background_ended = s.background_ended;
       merged.subagents = s.subagents;
@@ -2788,6 +2790,7 @@ function clearAssistantReads() {
   shownAssistantRead = undefined;
 }
 onCredentialChange(clearAssistantReads);
+onCredentialChange(clearSessionTaskOutcomes);
 
 // refresh() calls, numbered the same way: one that started before the last one applied, or before reset(), is older
 // than what the page shows and is dropped whole.
@@ -3720,6 +3723,7 @@ export function reset() {
   resetSeenVisit();
   disconnect();
   clearConversationDeletions();
+  clearSessionTaskOutcomes();
   resetMessageFeedback();
   cursor = NO_CURSOR; // another login: another stream
   hubAway = false; // and its own first connection
