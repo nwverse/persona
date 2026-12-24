@@ -272,7 +272,7 @@ func TestMessagePreviewForCallsNeedsExactlyOneCall(t *testing.T) {
 	}
 }
 
-// The preview is display-only: computing it must not change the verdict that decides the gate.
+// Computing the preview must not change the verdict that decides the gate.
 func TestMessagePreviewNeverChangesVerdict(t *testing.T) {
 	cmd := `lark-cli im +messages-send --chat-id oc_1 --text "hi"`
 	before := classifyLark(cmd, nil, "", nil)
