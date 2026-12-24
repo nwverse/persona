@@ -148,7 +148,7 @@ func TestMainContextReadsNoInventory(t *testing.T) {
 				if _, sent, shown := message(t, s, "main"); sent != 1 || shown != 0 {
 					t.Errorf("devices.list calls: %d for the message and %d for its context, want 1 and 0", sent, shown)
 				}
-				time.Sleep(3 * time.Second) // on the bubble's clock
+				time.Sleep(3 * time.Second) // sleep-ok: on the bubble's clock, past the kept list's 3 seconds
 				if shown := contextInventoryReads(t, s, "main"); shown != 1 {
 					t.Errorf("devices.list calls for a context 3 seconds later: %d, want 1", shown)
 				}
