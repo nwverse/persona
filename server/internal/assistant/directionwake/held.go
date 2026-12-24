@@ -18,6 +18,11 @@ const (
 	// FallbackAfter: with no facts briefing on, a held decision is told to main once after this
 	// long (#33596 B), still without a phone push.
 	FallbackAfter = 2 * time.Hour
+	// RaiseAgainAfter: a decision sent back to its supervisor for its age is the owner's again when the supervisor
+	// neither raised it anew nor ended it for this long. This and RemindEvery are defaults to tune here, nowhere else.
+	RaiseAgainAfter = 24 * time.Hour
+	// RemindEvery: a decision that is the owner's again is pushed once, then at most once in this long until answered.
+	RemindEvery = 3 * 24 * time.Hour
 )
 
 // Why a can_wait decision is pushed all the same, in the words task_review answers with.
@@ -108,6 +113,26 @@ func WaitOver(d DecisionFacts, briefed bool, now time.Time) string {
 		return "no briefing brought it to the owner within 13 hours and nothing is taken for them"
 	case !d.deadline.IsZero() && d.dueAt.IsZero() && !now.Before(d.deadline.Add(-WaitNotice)):
 		return "no briefing brought it to the owner and its deadline is within 11 hours"
+	}
+	return ""
+}
+
+// RaiseAgain says a decision its supervisor has had back since returnedAt (zero: it was not sent back) is the owner's
+// again at now, though its facts were not confirmed: nobody else is going to bring it up.
+func RaiseAgain(returnedAt, now time.Time) bool {
+	return !returnedAt.IsZero() && now.Sub(returnedAt) >= RaiseAgainAfter
+}
+
+// RemindDue says why a decision that is the owner's again since raisedAt (zero: it is not) is pushed at now ("": it is
+// not due). putAt is its last push that went out.
+func RemindDue(raisedAt, putAt, now time.Time) string {
+	switch {
+	case raisedAt.IsZero():
+		return ""
+	case putAt.Before(raisedAt):
+		return "its supervisor had it back for a day and did not raise it again"
+	case now.Sub(putAt) >= RemindEvery:
+		return "the owner has not answered it for 3 days"
 	}
 	return ""
 }

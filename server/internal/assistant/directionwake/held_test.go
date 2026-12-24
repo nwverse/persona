@@ -107,3 +107,38 @@ func TestNoWaitReason(t *testing.T) {
 		}
 	}
 }
+
+// A decision its supervisor had back for a day without a word is the owner's again: pushed then, or as soon as the hub
+// takes it, and every three days after that.
+func TestRaiseAgainAndRemindDue(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name     string
+		returned time.Time
+		want     bool
+	}{
+		{"not sent back", time.Time{}, false},
+		{"sent back 23 hours ago", now.Add(-23 * time.Hour), false},
+		{"sent back a day ago", now.Add(-RaiseAgainAfter), true},
+	} {
+		if got := RaiseAgain(c.returned, now); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		name        string
+		raised, put time.Time
+		due         bool
+	}{
+		{"never raised again", time.Time{}, now.Add(-30 * 24 * time.Hour), false},
+		{"raised again now, never pushed", now, time.Time{}, true},
+		{"raised again, last pushed before", now.Add(-time.Hour), now.Add(-2 * 24 * time.Hour), true},
+		{"pushed an hour ago", now.Add(-time.Hour), now.Add(-time.Hour), false},
+		{"pushed under three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery + time.Minute), false},
+		{"pushed three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery), true},
+	} {
+		if got := RemindDue(c.raised, c.put, now) != ""; got != c.due {
+			t.Errorf("%s: due %v, want %v", c.name, got, c.due)
+		}
+	}
+}

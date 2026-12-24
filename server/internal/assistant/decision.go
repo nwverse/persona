@@ -952,18 +952,22 @@ func agedTaskDecision(a *acceptAsk, now time.Time) bool {
 }
 
 // decisionRecheckDue says a complete decision is old enough that it must not be pushed again before its supervisor
-// confirms the facts. The sweep persists the hand-back; owner projections also honor an already-persisted marker.
+// confirms the facts, once: one raised again since (RaisedAt) stays the owner's. The sweep persists the hand-back; owner
+// projections also honor an already-persisted marker.
 func decisionRecheckDue(a *acceptAsk, now time.Time) bool {
-	return agedTaskDecision(a, now) && a.Recommend != "" && a.Check != parkDelayCheck
+	return agedTaskDecision(a, now) && a.Recommend != "" && a.Check != parkDelayCheck && a.RaisedAt.IsZero()
 }
 
 // ---- old and unanswerable decisions ----
 
-// markDecisionRecheck records the owner-facing hand-back on the same review round. A newer review that has not yet
-// replaced its ask cannot be marked by an older sweep. The ask write follows; if that write fails, the projection fails
-// closed (hidden) and the next sweep retries it before any signal goes out.
+// markDecisionRecheck records the owner-facing hand-back at at on the same review round, or takes it back (at zero). A
+// newer review that has not yet replaced its ask cannot be marked by an older sweep. The ask write follows; if that write
+// fails, the projection fails closed (hidden) and the next sweep retries it before any signal or push goes out.
 func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at time.Time) bool {
-	eligible := true
+	eligible, guard := true, db.TodoSupervisionGuard{}
+	if !at.IsZero() {
+		guard.AnswerAskID = projection.DecisionAskID(asked)
+	}
 	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
 		n := len(v.Reviews)
 		if v.State != reviewNeedsUser || n == 0 {
@@ -976,12 +980,12 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 			eligible = false
 			return false
 		}
-		if r.RecheckAt.IsZero() {
+		changed := r.RecheckAt.IsZero() != at.IsZero()
+		if changed {
 			r.RecheckAt = at
-			return true
 		}
-		return false
-	}, db.TodoSupervisionGuard{AnswerAskID: projection.DecisionAskID(asked)})
+		return changed
+	}, guard)
 	if err != nil {
 		s.logf("task %s: decision: recheck review: %v", id, err)
 		return false
@@ -991,8 +995,9 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 
 // sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once, one that waited for a
 // briefing not before the owner was told of it and had time to answer (WithOwner). Until a fresh review re-issues one,
-// its old facts leave every owner queue and cannot be answered, defaulted or pushed again. A persisted recheck from an
-// older release gets the matching review marker without another signal.
+// its old facts leave every owner queue and cannot be answered, defaulted or pushed again; one its supervisor leaves
+// there comes back to the owner as it was (RaiseAgain), without a default, and is pushed by sweepWaitingDecisions. A
+// persisted recheck from an older release gets the matching review marker without another signal.
 func (s *Service) sweepDecisionAges(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1001,28 +1006,37 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		if !decideAsk(&a) || a.AgentReply != nil {
 			continue
 		}
-		if !a.RecheckAt.IsZero() {
+		at := now.UTC()
+		switch again := directionwake.RaiseAgain(a.RecheckAt, now); {
+		case again:
+			at = time.Time{}
+		case !a.RecheckAt.IsZero():
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
 			continue
-		}
-		if !decisionRecheckDue(&a, now) || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now) {
+		case !decisionRecheckDue(&a, now) || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now):
 			continue
+		default:
+			if t, ok := s.todoNow(w.todo); ok && s.reporterStopped(ctx, t.Origin) {
+				continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
+			}
 		}
-		if t, ok := s.todoNow(w.todo); ok && s.reporterStopped(ctx, t.Origin) {
-			continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
-		}
-		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, now.UTC()) {
+		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, at) {
 			continue
 		}
 		b := &s.accept
 		b.mu.Lock()
 		cur := b.asks[w.todo]
-		if cur == nil || !cur.AskedAt.Equal(a.AskedAt) || !cur.AcceptedAt.IsZero() || cur.AgentReply != nil || !cur.RecheckAt.IsZero() {
+		if cur == nil || !cur.AskedAt.Equal(a.AskedAt) || !cur.AcceptedAt.IsZero() || cur.AgentReply != nil || !cur.RecheckAt.Equal(a.RecheckAt) {
 			b.mu.Unlock()
 			continue
 		}
 		prev := *cur
-		cur.RecheckAt = now.UTC()
+		if cur.RecheckAt = at; at.IsZero() {
+			cur.RaisedAt, cur.DueAt = now.UTC(), now.UTC() // nothing is taken or reminded at its old deadline
+			if cur.Reversible {
+				cur.Deadline = time.Time{}
+			}
+		}
 		if err := s.saveAcceptErrLocked(ctx); err != nil {
 			*cur = prev
 			b.mu.Unlock()
@@ -1031,6 +1045,10 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		}
 		b.mu.Unlock()
 		s.askChanged(ctx)
+		if at.IsZero() {
+			s.logf("task %s: its decision was with its supervisor for %s and was not raised again: back in Needs you", w.todo, schedule.HumanDuration(now.Sub(a.RecheckAt)))
+			continue
+		}
 		s.todoPushOver(w.todo)
 		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, schedule.HumanDuration(now.Sub(a.AskedAt)))
 		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano),

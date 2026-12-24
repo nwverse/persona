@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -226,7 +227,7 @@ func TestDecisionRefreshRecheckCannotTakeDefault(t *testing.T) {
 	}
 }
 
-// The grace after a recheck is not permission to re-push the facts being checked. A genuinely fresh needs_user review
+// The day after a recheck is not permission to re-push the facts being checked. A genuinely fresh needs_user review
 // replaces that round and becomes answerable, while the old recheck signal stays one-shot across manager restarts.
 func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
@@ -243,6 +244,13 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 	if a := askOf(s, todo.ID); a == nil || !a.RaisedAt.IsZero() {
 		t.Errorf("the unrefreshed round was raised to the owner: %+v", a)
+	}
+	// Nothing for a day: the owner has it back as it was, and it is pushed once.
+	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	requireRefreshOwnerFacing(t, s, todo.ID)
+	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter + time.Hour))
+	if got := len(decidePushes(t, f)); got != pushes+1 || slices.Contains(pendingKinds(s, todo.ID), sigRecheck) {
+		t.Errorf("%d pushes, want %d, and no second recheck: %v", got, pushes+1, pendingKinds(s, todo.ID))
 	}
 
 	again := dropTableDecision()

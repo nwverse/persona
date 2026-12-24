@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 // can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily
 // briefing on is not due while the owner would still have 12 hours to answer (the answer says why:
 // testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is
-// held: TestDecisionThatCanWaitIsPushedBeforeItGoesBack.)
+// held: TestUnansweredDecisionReachesTheOwner.)
 func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	needsLarkLayer(t)
 	on := func(s *Service) { briefingOn(s, true) }
@@ -326,25 +327,36 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	}
 }
 
-// A decision that can wait is in Needs you at once and leaves it for its supervisor only after the owner was told of it
-// and had WaitNotice to answer, whatever its deadline and recommendation, with the briefing on, off or switched
-// meanwhile, and with pushes the hub does not take. It is pushed once at most, and not in its first 13 hours.
-func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
+// Until the owner answers it, a decision is in Needs you or was pushed to them at least once, whatever its deadline and
+// recommendation, held or not, with the briefing on, off or switched, and with pushes the hub does not take. It goes to
+// its supervisor only after the owner was told of it, with WaitNotice to answer one that waited; let lie there, it is
+// back in Needs you a day later, without a default, and pushed at most once in RemindEvery until it is answered.
+func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, posts, _ := conclusionService(t, false)
+		s, f, todo, _, _ := conclusionService(t, false)
 		on := rapid.Bool().Draw(rt, "a briefing is on")
 		briefingOn(s, on)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
-		args, days := waitingDecision(), rapid.IntRange(0, 4).Draw(rt, "days to its own deadline")
-		if grant := rapid.Bool().Draw(rt, "recommends a grant"); grant { // never taken by default
+		args, days := rolloutDecision(), rapid.IntRange(0, 4).Draw(rt, "days to its own deadline")
+		args["can_wait"] = rapid.Bool().Draw(rt, "can wait")
+		if rapid.Bool().Draw(rt, "recommends a grant") { // never taken by default
 			args["options"] = []map[string]any{{"label": "先灰度 10%", "leads_to": "x", "grants_execute": true}, {"label": "直接全量", "leads_to": "y"}}
 		} else if days > 0 {
 			args["deadline"], args["reversible"] = fmt.Sprint(24*days, "h"), true
 		}
 		reviewTask(t, s, todo.ID, args)
-		var told time.Time
-		for h := range 24 * 5 {
-			now := askOf(s, todo.ID).AskedAt.Add(time.Duration(h) * time.Hour)
+		first := askOf(s, todo.ID)
+		start, pushes := first.AskedAt, deadlinePushes(f, todo.ID)
+		if first.ForBriefing != (pushes == 0) {
+			rt.Fatalf("held %v with %d pushes", first.ForBriefing, pushes)
+		}
+		told, last, back, raised := start, start, time.Time{}, false
+		if first.ForBriefing {
+			told, last = time.Time{}, time.Time{}
+		}
+		answered := rapid.IntRange(0, 24*14).Draw(rt, "the hour the owner looks and answers")
+		for h := range 24 * 14 {
+			now := start.Add(time.Duration(h) * time.Hour)
 			if rapid.IntRange(0, 9).Draw(rt, "the briefing is switched") == 0 {
 				on = !on
 				briefingOn(s, on)
@@ -353,23 +365,46 @@ func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
 			f.mu.Unlock()
 			s.sweepDecisionDeadlines(now)
-			a, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
-			if pushes > 0 && told.IsZero() {
-				told = now
-			}
+			a, n := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
 			_, listed := s.todoAsks(context.Background())[todo.ID]
-			switch back := !a.RecheckAt.IsZero(); {
-			case !a.AcceptedAt.IsZero():
-				return // its default was taken
-			case back == listed, back && (told.IsZero() || now.Sub(told) < directionwake.WaitNotice):
-				rt.Fatalf("hour %d: back with its supervisor %v, in Needs you %v, the owner told at %v", h, back, listed, told)
-			case pushes > 1, h < 13 && (pushes > 0 || len(cardsWith(posts(), rolloutReason)) > 0):
-				rt.Fatalf("hour %d: %d pushes", h, pushes)
-			case back:
+			if !a.AcceptedAt.IsZero() {
+				if raised {
+					rt.Fatalf("hour %d: a default was taken after it was raised again", h)
+				}
+				return
+			}
+			if n > pushes {
+				if n != pushes+1 || h < 13 || raised && last.After(back) && now.Sub(last) < directionwake.RemindEvery {
+					rt.Fatalf("hour %d: %d pushes more, the last at %v", h, n-pushes, last)
+				}
+				pushes, last = n, now
+				if told.IsZero() {
+					told = now
+				}
+			}
+			switch returned := !a.RecheckAt.IsZero(); {
+			case returned == listed, !listed && told.IsZero():
+				rt.Fatalf("hour %d: with its supervisor %v, in Needs you %v, the owner told at %v", h, returned, listed, told)
+			case returned && back.IsZero():
+				if back = now; first.ForBriefing && now.Sub(told) < directionwake.WaitNotice {
+					rt.Fatalf("hour %d: back with its supervisor %v after its push", h, now.Sub(told))
+				}
+			case returned && (raised || now.Sub(back) >= directionwake.RaiseAgainAfter):
+				rt.Fatalf("hour %d: with its supervisor since %v, raised again %v", h, back, raised)
+			case !returned && !back.IsZero():
+				raised = true
+			}
+			if h >= answered && listed {
+				if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
+					rt.Fatalf("hour %d: not answerable: %d %s", h, rec.Code, rec.Body.String())
+				}
+				s.sweepDecisionDeadlines(now.Add(10 * 24 * time.Hour))
+				if _, listed := s.todoAsks(context.Background())[todo.ID]; listed || deadlinePushes(f, todo.ID) != pushes {
+					rt.Fatal("still in Needs you or pushed after the answer")
+				}
 				return
 			}
 		}
-		rt.Fatal("nobody answered it for five days and it never went back")
 	})
 }
 

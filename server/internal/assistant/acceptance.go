@@ -78,7 +78,7 @@ type acceptAsk struct {
 	// A decision's own (#3804, decision.go). WhyOwner: why only the owner can decide; Options: what they choose from, the
 	// recommended first, each with what it leads to; CostOfWaiting: what waiting costs. From and Stands are the hub's:
 	// where the task came from and where it stood when the decision was asked. RecheckAt: when it went back to its
-	// supervisor for having waited long; RaisedAt: when one never taken by default was last raised to the owner again;
+	// supervisor for having waited long; RaisedAt: when it came back to the owner because the supervisor let it lie;
 	// Response: the fixed answer the owner gave instead of an option (ownerResponses).
 	WhyOwner          string                 `json:"why_owner,omitempty"`
 	Options           []DecisionOption       `json:"options,omitempty"`
