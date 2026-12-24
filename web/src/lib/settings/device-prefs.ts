@@ -1,4 +1,5 @@
 import { DEFAULT_LANGUAGE_PREFERENCE, languagePreference, setLanguagePreference } from "../../i18n";
+import { readSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../sidebar-conversation-tree";
 import { DEFAULT_TEXT_SIZE, DEFAULT_THEME } from "./appearance-prefs";
 import { devicePrefCallID, parseDevicePrefKey, type DevicePrefKey, type DevicePrefReceipt, type DevicePrefResult, type DevicePrefValue } from "./device-prefs-wire";
 import { DEFAULT_SETTINGS_SCROLL_MODE, readSettingsScrollMode, writeSettingsScrollMode } from "./scroll-mode";
@@ -212,6 +213,18 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.pwa_install": gesture,
     "device.notification_permission": gesture,
 
+    // Graduated browser-local Labs kept on the wire for A6 rolling-upgrade compatibility (#40233).
+    // Always reports "on" (default "on") without touching localStorage so older hubs/CLIs never receive invalid.
+    "device.labs.staged_new_agent": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "on", default: "on" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "on") return { status: "conflict" };
+      if (change.after === "on") return { status: "ok", value: "on" };
+      return { status: "unconfirmed" };
+    },
+
     // Browser-local Labs switches (keep first-screen bundle light by writing storage + dispatching StorageEvent).
     "device.labs.terminal_local_output": preference(ON_OFF, "off", flagOn1("persona.labs.terminal_local_output")),
     "device.labs.graph_narrow": preference(ON_OFF, "off", flagOn1("persona.labs.graph_narrow")),
@@ -257,7 +270,12 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.sidebar_icons": preference(["monochrome", "colored"] as const, "monochrome", localEnum("persona.sidebar-icons", ["monochrome", "colored"] as const, "monochrome")),
     "device.phone_nav": preference(["switch", "tabs"] as const, "switch", localEnum("persona.phone-nav", ["switch", "tabs"] as const, "switch")),
     "device.nav_rail_side": preference(["right", "left"] as const, "right", localEnum("persona.nav-rail-side", ["right", "left"] as const, "right")),
-    "device.sidebar_conversation_tree": preference(ON_OFF, "off", flagOn1("persona.sidebar-conversation-tree")),
+    "device.sidebar_conversation_tree": preference(ON_OFF, "on", {
+      read: () => onOffValue(readSidebarConversationTreeEnabled()),
+      write: (value) => {
+        if (!writeSidebarConversationTreeEnabled(value === "on")) throw new Error("storage write unconfirmed");
+      },
+    }),
     "device.sidebar_directions_order": preference(["manual", "recent"] as const, "manual", localEnum("persona.sidebar-directions-order", ["manual", "recent"] as const, "manual")),
     "device.sidebar_time_sort": preference(["off", "minute", "hour", "day"] as const, "off", localEnum("persona.sidebar-time-sort", ["off", "minute", "hour", "day"] as const, "off")),
     "device.sidebar_usage_mode": preference(["off", "attention", "always"] as const, "attention", {
