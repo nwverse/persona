@@ -176,7 +176,7 @@ struct UploadRow: View {
     var boxed = true
 
     var body: some View {
-        AttachmentRow(symbol: Theme.Icon.file, name: item.name,
+        AttachmentRow(symbol: FileViewer.symbol(for: item.name), symbolTint: FileGlyph(item.name).tint, name: item.name,
                       status: item.waiting ? String(localized: "Waiting [File Attach 26c8cf]") : "\(item.sent.storageText) / \(item.size.storageText)",
                       progress: item.size > 0 ? Double(min(item.sent, item.size)) / Double(item.size) : 0,
                       removeLabel: String(localized: "Cancel upload of \(item.name)"), boxed: boxed) { uploads.cancel(item.id) }
@@ -188,6 +188,8 @@ struct UploadRow: View {
 /// an input box; off, a form's row (New Agent's attachments, #2321).
 struct AttachmentRow: View {
     var symbol: String
+    /// The symbol's own color (a file's kind, `FileGlyph.tint`).
+    var symbolTint: Color? = nil
     var name: String
     var status: String
     var progress: Double?
@@ -208,7 +210,7 @@ struct AttachmentRow: View {
 
     private var row: some View {
         HStack(spacing: Theme.Space.m) {
-            ThemedIcon(symbol).font(Theme.Font.body).foregroundStyle(.secondary)
+            ThemedIcon(symbol).font(Theme.Font.body).foregroundStyle(symbolTint ?? Color.secondary)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack {
                     Text(name).font(Theme.Font.secondary).lineLimit(1).truncationMode(.middle)

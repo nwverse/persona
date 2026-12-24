@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AUDIO_EXTS, VIDEO_EXTS } from "../../../lib/file-panels";
 import { OFFICE_CONVERTED, OFFICE_RENDERED } from "../../../lib/files";
 import { BY_EXT } from "../../../lib/files-syntax";
-import { fileKind } from "./file-kinds";
+import { BY_EXT as KNOWN, fileKind } from "./file-kinds";
 import shared from "../../../../../spec/fixtures/file-kinds/kinds.json";
 
 // Every extension the table names, with its icon and color ("": the color of its place).
@@ -42,8 +42,7 @@ describe("fileKind", () => {
       return only!.icon;
     });
     expect(new Set([...icons, "file"]).size).toBe(shared.kinds.length + 1);
-    const listed = new Set(shared.kinds.flatMap(({ extensions }) => extensions));
-    for (const [icon, , exts] of TABLE) if (icon !== "file") for (const ext of exts.split(" ")) expect(listed.has(ext), ext).toBe(true);
+    expect([...KNOWN.keys()].sort()).toEqual(shared.kinds.flatMap(({ extensions }) => extensions).sort());
     for (const name of shared.other) expect(fileKind(name), name).toEqual({ icon: "file" });
   });
 

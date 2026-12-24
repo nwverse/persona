@@ -21,8 +21,9 @@ everywhere, and no other meaning uses `doc.on.doc`.
 - **App Shortcuts take only a literal** (`AppShortcut(systemImageName:)` must be a compile-time constant), so
   `PersonaShortcuts.swift` writes the names with `// icon:`; they match the `Theme.Icon` entries of the same meaning.
 - **Files are one table.** `FileGlyph` (`apple/Persona/Code/FileGlyph.swift`) gives a file its symbol and color by its
-  name in the files list, a sent or attached file, a reply's files, changed files, an archive and the Info sheet
-  (#39885); the web has the same kinds and extensions (`spec/fixtures/file-kinds`). PDF is red, documents indigo
+  name wherever the app lists one: the files list, a sent or attached file, the `@` list, a reply's files, changed and
+  reviewed files, an archive and the Info sheet (#39885); a sent video's or recording's card keeps its Play mark.
+  The web has the same kinds and extensions (`spec/fixtures/file-kinds`). PDF is red, documents indigo
   (`Theme.Hue.document`), slides orange, sheets green, pictures teal, video purple and sound pink; every other kind takes
   the color of its place, gray on a file's card. The color says the kind, never a state, and each colored kind has its own
   shape. An unknown extension is `Theme.Icon.file`, never code. Feishu's files and Lark's attachments keep

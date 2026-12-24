@@ -46,7 +46,7 @@ nonisolated enum FileGlyph: CaseIterable {
     }
 
     /// A plain file is never wrong: it is what an unknown extension gets, and `key`, a Keynote deck or a private key.
-    private static let byExtension: [String: FileGlyph] = {
+    static let byExtension: [String: FileGlyph] = {
         let table: [(FileGlyph, String)] = [
             (.pdf, "pdf"),
             (.document, "md markdown mdx mkd txt rst log rtf doc docx docm dot dotx odt pages wps wpd"),
