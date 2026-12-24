@@ -204,7 +204,8 @@ const (
 
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
-// ordinary detail rendering. It never carries or changes a gate decision.
+// ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
+// assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
 	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
 	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`

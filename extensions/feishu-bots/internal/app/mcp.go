@@ -244,6 +244,7 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 	type meetingStatusSummary struct {
 		AutoJoin            bool   `json:"auto_join"`
 		AcceptInvites       bool   `json:"accept_invites"`
+		MeetingLauncherURL  string `json:"meeting_launcher_url,omitempty"`
 		HasCalendarAuth     bool   `json:"has_calendar_auth"`
 		HasCalendarRefresh  bool   `json:"has_calendar_refresh"`
 		CalendarAuthStatus  string `json:"calendar_auth_status"`
@@ -280,6 +281,9 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 			HasCalendarRefresh: strings.TrimSpace(b.Meeting.CalendarRefreshToken) != "",
 			CalendarAuthStatus: calStatus,
 			CalendarAuthError:  b.Meeting.CalendarAuthError,
+		}
+		if b.AppID != "" {
+			ms.MeetingLauncherURL = feishu.MeetingLauncherURL(b.Domain, b.AppID)
 		}
 		if !b.Meeting.CalendarTokenExpiresAt.IsZero() {
 			ms.CalendarTokenExpiry = b.Meeting.CalendarTokenExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
@@ -571,6 +575,7 @@ func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (
 		AppID                *string  `json:"app_id"`
 		EnableGroupAllMsg    bool     `json:"enable_group_all_msg"`
 		EnableMeeting        bool     `json:"enable_meeting"`
+		EnableCalendar       bool     `json:"enable_calendar"`
 		MeetingAutoJoin      *bool    `json:"meeting_auto_join"`
 		MeetingAcceptInvites *bool    `json:"meeting_accept_invites"`
 		MeetingTitleKeywords []string `json:"meeting_title_keywords"`
@@ -648,6 +653,7 @@ func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (
 		AppID:             appID,
 		EnableGroupAllMsg: in.EnableGroupAllMsg,
 		EnableMeeting:     enableMeeting,
+		EnableCalendar:    in.EnableCalendar,
 	})
 	if err != nil {
 		return wire.MCPToolCallResult{}, err
@@ -664,6 +670,7 @@ func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (
 		"interval_sec":           red.IntervalSec,
 		"enable_group_all_msg":   red.EnableGroupAllMsg,
 		"enable_meeting":         red.EnableMeeting,
+		"enable_calendar":        red.EnableCalendar,
 		"meeting_auto_join":      cfg.Meeting.AutoJoin,
 		"meeting_accept_invites": cfg.Meeting.AcceptInvites,
 		"meeting_title_keywords": cfg.Meeting.TitleKeywords,

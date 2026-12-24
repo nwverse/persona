@@ -386,14 +386,14 @@ var hopHeaders = map[string]bool{"Connection": true, "Keep-Alive": true, "Te": t
 
 // strippedRelayHeaders are never forwarded from callers: only the authenticated hub supplies caller metadata,
 // and hub credentials (Authorization, Cookie, CSRF tokens) never leave the hub boundary.
-var strippedRelayHeaders = []string{
+var strippedRelayHeaders = append([]string{
 	"Authorization", "Cookie", "X-Persona-Csrf", compat.HeaderName("X-Persona-CSRF"),
 	assistantwire.RoleHeader, assistantwire.ExtensionHeader, assistantwire.AdminHeader,
 	assistantwire.DeviceNameHeader, assistantwire.DeviceIDHeader, assistantwire.ClientHeader, assistantwire.PersonHeader,
 	assistantwire.UIPlacementHubHeader, assistantwire.HealthCatalogHeader, assistantwire.ConversationPinsHeader,
 	extwire.HeaderVoiceOriginDevice,
 	"Traceparent", "Tracestate", causaltrace.HeaderLineageID,
-}
+}, assistantwire.ProjectTodoHeaders...)
 
 // forwardHTTP passes r on to manager id as http.request and writes its answer.
 func (h *Hub) forwardHTTP(w http.ResponseWriter, r *http.Request, id string) {
@@ -635,6 +635,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if p.Role == roleExtension {
 		set(assistantwire.ExtensionHeader, p.Extension)
 	}
+	p.ptc.RelayHeaders(p.Manager, set)
 	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: hdr, Body: body, RouteScopes: p.Scopes, RouteScopesKnown: p.Role == roleScoped || p.Role == roleExtension}
 	readReply := readsBusReply(w, r)
 	// Check actual size too: an upload without a declared length may still go through http.request_streamed.
