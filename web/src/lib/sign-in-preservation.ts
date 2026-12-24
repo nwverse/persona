@@ -104,7 +104,7 @@ export function preserveForSignInReload(): boolean {
   publish({ required: true, saving: pending.length > 0, persistenceFailed: writeFailed, generation: epoch });
   if (pending.length) {
     void Promise.allSettled(pending).then((results) => {
-      if (epoch !== generation) return;
+      if (epoch !== generation || !snapshot.required || snapshot.generation !== epoch) return;
       publish({ saving: false, persistenceFailed: pendingWriteFailed(results, writeFailed) });
     });
   }
@@ -113,8 +113,10 @@ export function preserveForSignInReload(): boolean {
 
 /** For the notice's explicit action: finish durable writes. False means a write failed and reload must stay blocked. */
 export async function finishSignInPreservation(): Promise<boolean> {
+  const epoch = generation;
   const { pending, writeFailed } = flushAll();
   const results = pending.length ? await Promise.allSettled(pending) : [];
+  if (epoch !== generation || !snapshot.required) return true; // recovered or dismissed while writes were in flight
   const failed = pendingWriteFailed(results, writeFailed);
   publish({ required: true, saving: false, persistenceFailed: failed });
   return !failed;

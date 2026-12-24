@@ -5,7 +5,7 @@ vi.mock("./edge-auth", async (original) => ({ ...(await original<typeof import("
 import { api, apiBlob, ApiError, credentialOwner, errorText, getToken, handleUnauthorized, isEdgeAuthError, setPairedToken, setToken } from "./api";
 import { EDGE_AUTH_ERROR_CODE, reloadForSignIn } from "./edge-auth";
 import { t } from "../i18n";
-import { preserveForSignInReload, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
+import { dismissSignInRequired, preserveForSignInReload, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
 
 let answer: (response: Response) => void;
 beforeEach(() => {
@@ -14,6 +14,13 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
 });
 afterEach(() => { handleUnauthorized(() => {}); setToken(""); vi.unstubAllGlobals(); });
+
+function armDeferredNotice() {
+  const unregister = registerSignInPreserver({ hasWork: () => true });
+  preserveForSignInReload();
+  expect(signInPreservationState().required).toBe(true);
+  return () => { unregister(); dismissSignInRequired(); };
+}
 
 it.each(["html 401", "redirect"])("reloads for current owned %s but not for a retired generation", async (kind) => {
   const response = () => kind === "html 401"
@@ -96,14 +103,45 @@ it.each([
 });
 
 it("clears a deferred sign-in notice after any response that reaches the hub", async () => {
-  const unregister = registerSignInPreserver({ hasWork: () => true });
-  preserveForSignInReload();
-  expect(signInPreservationState().required).toBe(true);
+  const cleanup = armDeferredNotice();
   const pending = api("/machines", { token: getToken(), timeout: 0 });
   answer(Response.json({ machines: [] }));
   await pending;
   expect(signInPreservationState().required).toBe(false);
-  unregister();
+  cleanup();
+});
+
+it.each([
+  { label: "proxy HTML 401", status: 401, body: "<html>sign in</html>" },
+  { label: "proxy empty 403", status: 403, body: "" },
+  { label: "proxy HTML 502", status: 502, body: "<html>bad gateway</html>" },
+])("does not clear the notice for $label", async ({ status, body }) => {
+  const cleanup = armDeferredNotice();
+  const pending = api("/machines", { token: getToken(), timeout: 0 }).catch((error: unknown) => error);
+  answer(new Response(body, { status, headers: { "Content-Type": body ? "text/html" : "" } }));
+  await pending;
+  expect(signInPreservationState().required).toBe(true);
+  cleanup();
+});
+
+it("does not clear the notice for a stale auth context or an unreadable error body", async () => {
+  const staleCleanup = armDeferredNotice();
+  const stale = api("/machines", { token: getToken(), isAuthContextCurrent: () => false, timeout: 0 });
+  answer(Response.json({ machines: [] }));
+  await stale;
+  expect(signInPreservationState().required).toBe(true);
+  staleCleanup();
+
+  const readCleanup = armDeferredNotice();
+  const broken = new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"code":')); },
+    pull(controller) { controller.error(new TypeError("connection lost")); },
+  }), { status: 403 });
+  const pending = api("/machines", { token: getToken(), timeout: 0 }).catch((error: unknown) => error);
+  answer(broken);
+  await pending;
+  expect(signInPreservationState().required).toBe(true);
+  readCleanup();
 });
 
 it("does not misclassify an interrupted 403 body stream as edge sign-in interception", async () => {

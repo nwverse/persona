@@ -60,6 +60,17 @@ describe("sign-in reload preservation", () => {
     expect(signInPreservationState()).toMatchObject({ required: true, persistenceFailed: true });
   });
 
+  it("does not republish a required notice when recovery lands while writes are finishing", async () => {
+    let finishWrite!: (ok: boolean) => void;
+    registerSignInPreserver({ hasWork: () => true, pending: () => new Promise<boolean>((resolve) => { finishWrite = resolve; }) });
+    preserveForSignInReload();
+    const finishing = finishSignInPreservation();
+    dismissSignInRequired();
+    finishWrite(true);
+    expect(await finishing).toBe(true);
+    expect(signInPreservationState().required).toBe(false);
+  });
+
   it("publishes notice changes and can be dismissed", () => {
     const listener = vi.fn();
     const unsubscribe = subscribeSignInPreservation(listener);

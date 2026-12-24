@@ -635,7 +635,7 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
     if (k.state === "sent" && !k.applied && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS) {
       // A lost-image marker means the asynchronous picture read has not settled. Never fast-delete it before that
       // read can prove whether this was an image-bearing command.
-      if (!k.lostImages && (isFastSettleCommand({ text: k.text, images: k.images }) || now - k.at >= FAILED_RETENTION_MS)) {
+      if ((!k.lostImages && isFastSettleCommand({ text: k.text, images: k.images })) || now - k.at >= FAILED_RETENTION_MS) {
         forgetOutgoing(key, k.id);
         return false;
       }

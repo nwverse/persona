@@ -1587,11 +1587,12 @@ export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast
   const id = ++toastId;
   // Make room without evicting a sticky recovery notice: ordinary errors yield first, even when the notice is oldest.
   const active = toasts.filter((t) => !t.leaving);
+  let excess = Math.max(0, active.length - 2);
   for (const item of active) {
-    if (active.length < 3) break;
+    if (excess <= 0) break;
     if (item.action?.sticky) continue;
     dropToast(item.id);
-    active.splice(active.indexOf(item), 1);
+    excess--;
   }
   toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
   // One with a button stays long enough to reach it.

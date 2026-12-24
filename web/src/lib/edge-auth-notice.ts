@@ -34,7 +34,7 @@ export function watchEdgeAuthPreservation(): () => void {
   const recover = () => {
     void (async () => {
       const preserved = await finishSignInPreservation();
-      if (epoch !== watchGeneration) return;
+      if (epoch !== watchGeneration || !signInPreservationState().required) return;
       if (!preserved) {
         retire();
         toast(t("app.edge_auth_save_failed"), "error");

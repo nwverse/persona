@@ -86,16 +86,16 @@ function recordKey(namespace: string, id: string) {
   return JSON.stringify([namespace, id]);
 }
 
-function enqueue(namespace: string, id: string, write: () => Promise<void>): Promise<void> {
+function enqueue(namespace: string, id: string, write: () => Promise<void>, recordFailure = true): Promise<void> {
   const key = recordKey(namespace, id);
   const previous = tails.get(key) ?? Promise.resolve();
   const next = previous.catch(() => {}).then(async () => {
     await write();
     failedRecords.delete(key);
   }).catch((error) => {
-    // Keep the failure observable. The returned tail still resolves so fire-and-forget callers cannot create an
-    // unhandled rejection; flushPayloadImages reports the accumulated failure to the reload coordinator.
-    failedRecords.set(key, error);
+    // Failed deletes do not block a reload: the record is no longer needed for recovery.
+    if (recordFailure) failedRecords.set(key, error);
+    else failedRecords.delete(key);
   });
   tails.set(key, next);
   void next.then(() => { if (tails.get(key) === next) tails.delete(key); });
@@ -103,11 +103,8 @@ function enqueue(namespace: string, id: string, write: () => Promise<void>): Pro
 }
 
 export function savePayloadImages(namespace: string, id: string, images: readonly PayloadImage[]): Promise<void> {
+  if (!images.length) return deletePayloadImages(namespace, id);
   return enqueue(namespace, id, async () => {
-    if (!images.length) {
-      await deletePayloadImagesNow(namespace, id);
-      return;
-    }
     const record: ImageRecord = {
       namespace,
       id,
@@ -129,7 +126,8 @@ async function deletePayloadImagesNow(namespace: string, id: string): Promise<vo
 }
 
 export function deletePayloadImages(namespace: string, id: string): Promise<void> {
-  return enqueue(namespace, id, () => deletePayloadImagesNow(namespace, id));
+  failedRecords.delete(recordKey(namespace, id));
+  return enqueue(namespace, id, () => deletePayloadImagesNow(namespace, id), false);
 }
 
 /** Reads after any queued write for the same record, so a flush followed by a reload observes the latest payload. */
@@ -151,6 +149,14 @@ export async function readPayloadImages<T extends PayloadImage = PayloadImage>(n
 /** Deletes one exact namespace (a conversation's quote images), never a prefix shared by sibling conversations. */
 export async function deletePayloadImageNamespace(namespace: string): Promise<void> {
   await flushPayloadImages();
+  for (const key of [...failedRecords.keys()]) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed[0] === namespace) failedRecords.delete(key);
+    } catch {
+      // Ignore an unrecognised diagnostics key.
+    }
+  }
   try {
     await transaction("readwrite", (store, done) => {
       const request = store.openCursor();
@@ -180,6 +186,7 @@ export function payloadImageWriteFailureCount(): number {
 /** Credential changes drop every private image payload. Durable text/metadata may still recover as lost-image records. */
 export async function clearPayloadImages(): Promise<void> {
   await flushPayloadImages();
+  failedRecords.clear();
   try {
     await transaction("readwrite", (store, done) => {
       const request = store.clear();

@@ -277,14 +277,17 @@ function putDraft(key: string, images: Attachment[]): ImageDraft {
 }
 
 // A later mutation supersedes both reads and writes, even if the draft is empty again by the time the read returns.
-function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>): Promise<boolean> {
+function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<boolean | void>): Promise<boolean> {
   const run = (async () => {
     const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
     draft.pending++;
     let ok = true;
     try {
       const store = await loadDisk();
-      if (current()) await work(store, current);
+      if (current()) {
+        const saved = await work(store, current);
+        if (saved === false) ok = false;
+      }
     } catch {
       ok = false;
       // Storage is optional. The live draft is still usable.
@@ -470,7 +473,10 @@ registerSignInPreserver({
   hasWork() {
     return preparingDrafts.size > 0 || [...drafts.values()].some((draft) => draft.images.length > 0) || imageDraftMarkers().length > 0;
   },
-  pending: () => Promise.allSettled([...diskWrites]).then(() => undefined),
+  pending: async () => {
+    const results = await Promise.allSettled([...diskWrites]);
+    return results.some((result) => result.status === "rejected" || result.value === false) ? false : true;
+  },
 });
 
 if (typeof window === "undefined") onCredentialChange(clearOwner);

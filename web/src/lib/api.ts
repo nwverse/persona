@@ -672,10 +672,28 @@ function throwIntercepted(method: string, path: string, res: Response, owner: st
   );
 }
 
+/** Clear a deferred edge-sign-in notice only after a response that both belongs to this auth context and carries
+ *  evidence that it reached the hub. Proxy HTML errors, unread bodies, opted-out HTML and stale request generations do
+ *  not prove recovery. */
+function noteHubResponseRecovered(
+  res: Response,
+  options: {
+    notModified?: boolean;
+    isJson?: boolean;
+    readFailed: boolean;
+    allowHtmlResponse?: boolean;
+    owner: string | undefined;
+    token: string | undefined;
+    isAuthContextCurrent?: () => boolean;
+  },
+): void {
+  const { notModified = false, isJson = false, readFailed, allowHtmlResponse, owner, token, isAuthContextCurrent } = options;
+  if (readFailed || allowHtmlResponse || !authMatches(owner, token, true, isAuthContextCurrent)) return;
+  const fromHub = res.ok || notModified || isJson || Boolean(hubRequestId(res)) || hubAuthRejected(res);
+  if (fromHub) noteSignInRecovered();
+}
+
 function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {
-  // A response that reached the hub proves the edge sign-in layer is healthy again, even when the hub then refuses
-  // the request. Intercepted responses never reach this parser.
-  noteSignInRecovered();
   try {
     const nonEmpty = text.trim() !== "";
     const data = nonEmpty ? JSON.parse(text) : {};
@@ -734,6 +752,10 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
           throwIntercepted(method, path, res, owner, init.token);
         }
+        noteHubResponseRecovered(res, {
+          notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token,
+          isAuthContextCurrent: init.isAuthContextCurrent,
+        });
         if (!res.ok && !notModified) {
           throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token);
         }
@@ -780,6 +802,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (binary && res.ok) {
+    noteHubResponseRecovered(res, { readFailed: false, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
     onResponse?.(res.headers, res.status);
     return (await (readBlob ? readBlob(res, init.signal) : res.blob().catch((e: unknown) => { throw isAbort(e) ? e : unreachable(e); }))) as T;
   }
@@ -788,6 +811,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
+  noteHubResponseRecovered(res, { notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
   if (!res.ok && !notModified) {
     throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token, isAuthContextCurrent);
   }
