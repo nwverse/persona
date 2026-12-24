@@ -96,7 +96,8 @@ final class WebPane: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
         NSLayoutConstraint.activate([
             column.leadingAnchor.constraint(equalTo: leadingAnchor),
             column.trailingAnchor.constraint(equalTo: trailingAnchor),
-            column.topAnchor.constraint(equalTo: topAnchor),
+            // below the window's title bar, which would cover the bar and take its clicks
+            column.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor),
             column.bottomAnchor.constraint(equalTo: bottomAnchor),
             bar.widthAnchor.constraint(equalTo: column.widthAnchor),
             rule.widthAnchor.constraint(equalTo: column.widthAnchor),
