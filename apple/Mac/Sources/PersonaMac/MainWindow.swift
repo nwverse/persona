@@ -26,6 +26,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private var activeCompatibilityGuide: HubCompatibilityGuide?
     private(set) var currentRoute: AppRoute = .persona
     private var appearanceObservation: NSKeyValueObservation?
+    private var overlayMonitor: Any?
     private var promptTarget: PromptTarget?
     private var promptTargetRevision = 0
 
@@ -93,6 +94,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
                 if name == "openPath" { self?.controller.open(path: target) }
             }
         }
+        watchSidebarOverlay()
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor in
                 self?.sidebar?.followAppearance()
@@ -100,6 +102,20 @@ final class MainWindow: NSObject, NSWindowDelegate {
                 self?.panel?.followAppearance()
                 self?.compatibilityGuideView?.needsDisplay = true
             }
+        }
+    }
+
+    /// Closes the sidebar's usage popover on a click anywhere else in the window.
+    private func watchSidebarOverlay() {
+        overlayMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let view = self.sidebar?.view, event.window === self.window else { return }
+                let inSidebar = view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+                if SidebarOverlay.closes(open: view.runtime.value(of: "usageOpen")?.isTruthy == true, clickInSidebar: inSidebar) {
+                    self.sidebar?.set("usageOpen", .bool(false))
+                }
+            }
+            return event
         }
     }
 
