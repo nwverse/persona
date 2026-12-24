@@ -38,6 +38,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = "Persona"
+        // Every screen draws its own header up to the window's top edge: the system's bar would cover it.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.setFrameAutosaveName("PersonaMain")
         window.isReleasedWhenClosed = false
         window.center()
