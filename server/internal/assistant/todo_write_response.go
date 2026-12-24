@@ -144,4 +144,6 @@ func todoWriteCounts(rows []listedTodo, p todoProjection) assistantwire.TodoBoar
 	return boardCountsFromSections(counted, p.counts())
 }
 
-var subtractBoardCounts = lifecycleapi.SubtractBoardCounts
+func subtractBoardCounts(a, b assistantwire.TodoBoardCounts) assistantwire.TodoBoardCounts {
+	return lifecycleapi.SubtractBoardCounts(a, b)
+}
