@@ -512,7 +512,7 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
 function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, conversations, renderConversation, arrangeConversationDown, preloadConversationArrange, ...actions }: { tree: RepoTree; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn; selected?: string; conversations?: readonly Session[]; renderConversation?: (s: Session) => React.ReactElement } & WorkspaceTreeActions & ConversationArrangeProps) {
   const [folded, toggle] = useFolded(tree.key, false, { holds: holdsConversation(conversations, activeKey) || tree.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected)) });
   const row = (s: Session) => {
-    const key = sessionRowKey(s.machine_id, s.session_id);
+    const key = rowKey(s);
     return <SessionRow key={key} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />;
   };
   // A lone main checkout, or a lone tree named like its repository, needs no extra level. A host's workspace drawn so

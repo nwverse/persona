@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { buildRepoMachineTree, gitPlaceOf, repoOf, sessionWorkspace, showsWorktreeLevel, type RepoTree } from "./agent-repos";
+import { t } from "../i18n";
 import type { AgentState, Machine, Session } from "./types";
+import type { HostWorkspace } from "./workspace-catalog";
 
 const machines: Machine[] = [
   { id: "machine-b", name: "电脑 B", online: true },
@@ -196,6 +198,26 @@ describe("按仓库分组的树", () => {
 
   it("助手会话不进树", () => {
     expect(buildRepoMachineTree([session("assistant", "/code/app", { assistant: true })], machines)).toEqual([]);
+  });
+
+  // The phone puts it in the same place (apple/PersonaTests/AgentsMovedChatsTests.swift).
+  it("移到 Agents 的助手对话在它那台电脑的「其他」里，不按助手自己的目录命名，也不进同目录的仓库或工作区", () => {
+    const moved = (id: string, over: Partial<Session> = {}) => session(id, "/code/app", { assistant: true, listed_in_agents: true, origin: "lark_agent", ...over });
+    const all = [session("agent", "/code/app"), moved("waits", { state: "needs_you", status: "needs_you" }), moved("read"), session("plain", "/code/app", { assistant: true }), moved("elsewhere", { machine_id: "machine-b" })];
+    const inventory: HostWorkspace[] = [{ id: "w", machine_id: "machine-a", source: "directory", source_id: "w", cwd: "/code/app", title: "app", online: true, available: true }];
+    for (const options of [undefined, { workspaces: inventory, owner: "o", manager: "m" }, { workspaces: [], owner: "o", manager: "m", navigationSessions: all }]) {
+      const built = buildRepoMachineTree(all, machines, options);
+      expect(built.map((m) => [m.machine.id, m.repos.map((r) => [r.name, r.count, ids(r.worktrees.flatMap((w) => w.tree))])])).toEqual([
+        ["machine-b", [[t("sidebar.other"), 1, ["elsewhere"]]]],
+        ["machine-a", [["app", 1, ["agent"]], [t("sidebar.other"), 2, ["waits", "read"]]]],
+      ]);
+      expect(built[1]!.needs).toBe(1);
+      expect(built[1]!.repos.every((r) => !showsWorktreeLevel(r))).toBe(true);
+    }
+  });
+
+  it("没有目录的 Agent 也在「其他」里，标题不再是空的", () => {
+    expect(onMachineA([session("nowhere", "")]).map((r) => [r.name, ids(r.worktrees[0]!.sessions)])).toEqual([[t("sidebar.other"), ["nowhere"]]]);
   });
 });
 
