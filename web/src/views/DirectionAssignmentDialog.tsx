@@ -274,6 +274,12 @@ function DirectionAssignmentDialogView({
       setEndingCleanupId(null);
     }
   };
+  const onCancel = () => setConfirmCleanupId(null);
+  const onConfirm = (d: Direction) => () => void handleEndCleanupDirection(d);
+  const onExpand = (id: string) => () => {
+    setConfirmCleanupId(id);
+    setError("");
+  };
 
   const handleOpenDetails = () => {
     if (!session || busy) return;
@@ -667,7 +673,7 @@ function DirectionAssignmentDialogView({
                                         size="sm"
                                         tone="quiet"
                                         disabled={Boolean(endingCleanupId)}
-                                        onClick={() => setConfirmCleanupId(null)}
+                                        onClick={onCancel}
                                         className="whitespace-nowrap"
                                       >
                                         {t("common.cancel")}
@@ -678,7 +684,7 @@ function DirectionAssignmentDialogView({
                                         busy={isEnding}
                                         disabled={Boolean(endingCleanupId)}
                                         data-direction-cleanup-confirm={d.id}
-                                        onClick={() => void handleEndCleanupDirection(d)}
+                                        onClick={onConfirm(d)}
                                         className="whitespace-nowrap"
                                       >
                                         {t("direction-sessions.assign_cleanup_confirm")}
@@ -690,10 +696,7 @@ function DirectionAssignmentDialogView({
                                       tone="quiet"
                                       disabled={busy || Boolean(endingCleanupId)}
                                       data-direction-cleanup-end={d.id}
-                                      onClick={() => {
-                                        setConfirmCleanupId(d.id);
-                                        setError("");
-                                      }}
+                                      onClick={onExpand(d.id)}
                                       className="shrink-0 whitespace-nowrap text-red"
                                     >
                                       {t("direction-sessions.assign_cleanup_end")}

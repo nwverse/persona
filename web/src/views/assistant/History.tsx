@@ -202,8 +202,14 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
     for (const r of said.answer?.results ?? []) if (r.hits[0] && !r.title_match) byId.set(r.session_id, r.hits[0]);
     return { hits: merged.map((m) => m.chat), saidBy: byId };
   }, [all, originShown, query, filter, background, taskChats, leaderSet, said.answer, assistant?.main, archivedView]);
-  // the sources there are (#3264): "All" · "Mine" · one per kind of automatic conversation, when there are any
-  const sources = useMemo(() => autoConversations(all, assistant?.main, background, taskChats).groups, [all, assistant?.main, background, taskChats]);
+  // the sources there are (#3264, #40229): "All" · "Mine" · "Directions" (when active) · one per kind of automatic conversation
+  const sources = useMemo(() => {
+    const groups = autoConversations(all, assistant?.main, background, taskChats).groups as Array<{ origin: OriginFilter; count: number }>;
+    if (activeDirectionCount > 0 || filter === "directions") {
+      return [{ origin: "directions" as OriginFilter, count: activeDirectionCount }, ...groups];
+    }
+    return groups;
+  }, [all, assistant?.main, background, taskChats, activeDirectionCount, filter]);
   const needsActionUnarchived = useMemo(() => originShown.filter((s) => !s.archived && hasTopicsNeedsAction(s)).length, [originShown]);
   const needsActionAny = useMemo(() => originShown.filter(hasTopicsNeedsAction).length, [originShown]);
   const needsActionChipCount = needsActionUnarchived > 0 ? needsActionUnarchived : needsActionAny;
@@ -334,13 +340,13 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
 
           <HealthArchiveLink />
 
-          {(sources.length > 0 || filter !== "all" || activeDirectionCount > 0 || showTopicsFilter || archivedCount > 0 || archivedView) && (
+          {(sources.length > 0 || filter !== "all" || showTopicsFilter || archivedCount > 0 || archivedView) && (
             <div className="-mt-2 mb-5 flex flex-wrap items-center gap-1.5">
               {/* Source origins + active directions + the dedicated Archived view share one filter-chip group (#21060, #40229). The Archived chip is a
                   view switch to /history/archived, not an origin filter; its count follows the current scope. */}
               <div role="group" aria-label={t("assistant-history.filter_chips")} className="flex flex-wrap gap-1.5">
                 {/* External (the phone tab bar's, lib/phone-nav.ts) is a chip only while it is the filter, so the default list is unchanged */}
-                {(["all", "mine", ...(activeDirectionCount > 0 || filter === "directions" ? ["directions"] : []), ...(filter === "external" ? ["external"] : []), ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
+                {(["all", "mine", ...(filter === "external" ? ["external"] : []), ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
                   <Chip key={f} on={!archivedView && filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
                     {f === "all"
                       ? t("assistant-conversations.origin_all")
@@ -356,8 +362,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
                           : f === "external"
                             ? t("shellswitch.external")
                             : originLabel(f)}
-                    {f === "directions" && <span className="ml-1 tabular-nums opacity-60">{activeDirectionCount}</span>}
-                    {f !== "all" && f !== "mine" && f !== "directions" && f !== "external" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
+                    {f !== "all" && f !== "mine" && f !== "external" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
                   </Chip>
                 ))}
                 <Chip on={archivedView} onClick={() => navigate({ name: "history", origin: archivedView ? undefined : ARCHIVED_ROUTE }, true)}>
