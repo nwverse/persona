@@ -22,8 +22,8 @@ const unknownUser = "Mattermost user"
 // namer titles channels for one view or tool call, looking each person up at most once.
 //
 // A direct channel has no display name: its name is its two members' IDs joined by "__". The namer titles it with the
-// other member's name, the way post authors are shown. A lookup that fails never fails the list; the channel is then
-// titled direct, the caller's words for a direct message.
+// other member's name, the way post authors are shown. A lookup that fails or outlasts the view's name budget never
+// fails the list; the channel is then titled direct, the caller's words for a direct message.
 type namer struct {
 	app    *app
 	client *client
@@ -31,10 +31,27 @@ type namer struct {
 	direct string
 	me     string
 	asked  bool
+	until  time.Time // when this view's name lookups stop; zero before the first one
 }
+
+// nameBudget is how long one view's name lookups may take together. The names are an extra: the list is already
+// fetched, and a slow profile endpoint must not turn it into a timeout.
+var nameBudget = 4 * time.Second
 
 func (a *app) namer(c *client, direct string) *namer {
 	return &namer{app: a, client: c, users: map[string]user{}, direct: direct}
+}
+
+// lookup is ctx bounded by what is left of the view's name budget; ok is false once the budget is spent.
+func (n *namer) lookup(ctx context.Context) (bounded context.Context, cancel context.CancelFunc, ok bool) {
+	if n.until.IsZero() {
+		n.until = time.Now().Add(nameBudget)
+	}
+	if !time.Now().Before(n.until) {
+		return nil, nil, false
+	}
+	bounded, cancel = context.WithDeadline(ctx, n.until)
+	return bounded, cancel, true
 }
 
 func (n *namer) title(ctx context.Context, item channel) string {
@@ -45,6 +62,11 @@ func (n *namer) title(ctx context.Context, item channel) string {
 	if !ok || !validID(first) || !validID(second) {
 		return n.direct
 	}
+	ctx, cancel, ok := n.lookup(ctx)
+	if !ok {
+		return n.direct
+	}
+	defer cancel()
 	if !n.asked {
 		n.asked = true
 		if me, err := n.client.currentUser(ctx); err == nil {

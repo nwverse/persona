@@ -30,7 +30,14 @@ type directFake struct {
 	srv    *httptest.Server
 	mu     sync.Mutex
 	hits   map[string]int
-	meDown bool
+	meDown bool // /users/me answers 500
+	stall  bool // user lookups hang until the caller gives up
+}
+
+func (f *directFake) set(change func(*directFake)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change(f)
 }
 
 func newDirectFake(t *testing.T) *directFake {
@@ -49,8 +56,12 @@ func newDirectFake(t *testing.T) *directFake {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4")
 		f.mu.Lock()
 		f.hits[path]++
-		down := f.meDown
+		down, stall := f.meDown, f.stall
 		f.mu.Unlock()
+		if stall && strings.HasPrefix(path, "/users/") && !strings.HasPrefix(path, "/users/me/") {
+			<-r.Context().Done()
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case path == "/users/me":
@@ -172,7 +183,7 @@ func TestChannelListSaysEachTypeInTheViewersLanguage(t *testing.T) {
 // A failed lookup costs the name, never the list.
 func TestDirectMessageNamesFallBackWhenTheReaderCannotBeRead(t *testing.T) {
 	f := newDirectFake(t)
-	f.meDown = true
+	f.set(func(f *directFake) { f.meDown = true })
 	a := f.app()
 	v, err := a.page(t.Context(), &ext.UIRequest{UIParams: wire.UIParams{Locale: "zh-Hans", UIVersion: 6}}, pageState{Mode: "channels", TeamID: "team-1"})
 	if err != nil {
@@ -184,6 +195,37 @@ func TestDirectMessageNamesFallBackWhenTheReaderCannotBeRead(t *testing.T) {
 	}
 	if n := f.count("/users/me"); n != 1 {
 		t.Errorf("asked who the reader is %d times after it failed, want 1", n)
+	}
+}
+
+// The names are an extra on a list that is already fetched: a profile endpoint that hangs costs the view its name
+// budget once, not a timeout.
+func TestSlowNameLookupsDoNotHoldTheListPastTheirBudget(t *testing.T) {
+	old := nameBudget
+	nameBudget = 150 * time.Millisecond
+	t.Cleanup(func() { nameBudget = old })
+	f := newDirectFake(t)
+	f.set(func(f *directFake) { f.stall = true })
+	a := f.app()
+	start := time.Now()
+	v, err := a.page(t.Context(), &ext.UIRequest{UIParams: wire.UIParams{Locale: "en", UIVersion: 6}}, pageState{Mode: "channels", TeamID: "team-1"})
+	if err != nil {
+		t.Fatalf("the channel list failed with the name lookups: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the list took %s with four direct channels and a hanging profile endpoint", took)
+	}
+	rows := rowsByKey(v)
+	for _, id := range []string{"ch-alice", "ch-bob", "ch-self", "ch-gone"} {
+		if rows[id][0] != "Direct message" {
+			t.Errorf("row %s is titled %q", id, rows[id][0])
+		}
+	}
+	if rows["ch-town"][0] != "Town Square" {
+		t.Errorf("rows %v", rows)
+	}
+	if n := f.count("/users/me"); n != 1 {
+		t.Errorf("asked who the reader is %d times, want once and then no more lookups", n)
 	}
 }
 
