@@ -301,6 +301,8 @@ describe("multiline line continuations and literal git commit heredocs", () => {
       "git push origin -d feat/old",
       "git push origin :feat/old",
       "git push origin +:feat/old",
+      "git push origin :refs/heads/*",
+      "git push origin +:refs/heads/*",
     ]) {
       const ix: Interaction = { ...card, tool_input: { command } };
       expect(approvalAction(ix), command).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
@@ -319,12 +321,31 @@ describe("multiline line continuations and literal git commit heredocs", () => {
       "git push --force-if-includes origin feat/x",
       "git push origin +main",
       "git push origin +HEAD:refs/heads/main",
+      "git push origin +refs/heads/*:refs/heads/*",
+      "git push --force origin feat/*",
     ]) {
       const ix: Interaction = { ...card, tool_input: { command } };
       expect(approvalAction(ix), command).toEqual({ verbs: ["push"], impact: "irreversible", complex: false });
       expect(approvalImpact(ix), command).toBe("irreversible");
       expect(confirmationImpact(ix), command).toBe("irreversible");
     }
+  });
+
+  it("joins split tokens across POSIX backslash-newline line continuations without hiding destructive flags", () => {
+    const splitFind = "find . -del\\\nete";
+    const findIx: Interaction = { ...card, tool_input: { command: splitFind } };
+    expect(approvalAction(findIx)).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(findIx)).toBe("irreversible");
+
+    const splitBranch = "git branch -\\\nD feat/old";
+    const branchIx: Interaction = { ...card, tool_input: { command: splitBranch } };
+    expect(approvalAction(branchIx)).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(branchIx)).toBe("irreversible");
+
+    const splitPushForce = "git push --for\\\nce origin feat/x";
+    const pushIx: Interaction = { ...card, tool_input: { command: splitPushForce } };
+    expect(approvalAction(pushIx)).toEqual({ verbs: ["push"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(pushIx)).toBe("irreversible");
   });
 
   it("fails closed on git push --exec and --receive-pack", () => {

@@ -16,8 +16,8 @@ const restartPane = "w1:p1"
 
 func TestMarkInterrupted(t *testing.T) {
 	n, _ := testNode(t)
-	n.bootAt = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	before, after := n.bootAt.Add(-time.Hour), n.bootAt.Add(time.Hour)
+	n.boot.node = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	before, after := n.boot.node.Add(-time.Hour), n.boot.node.Add(time.Hour)
 	n.state.Sessions["cut-off"] = sessionState{Pane: "pane-1", StartedAt: before}
 	n.state.Sessions["ended-on-its-own"] = sessionState{Pane: "pane-2", StartedAt: after}
 	n.state.Sessions["no-pane"] = sessionState{StartedAt: before}
@@ -39,8 +39,8 @@ func TestMarkInterrupted(t *testing.T) {
 
 func TestMarkInterruptedLeavesRunningRows(t *testing.T) {
 	n, _ := testNode(t)
-	n.bootAt = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	n.state.Sessions["busy"] = sessionState{Pane: "pane-1", StartedAt: n.bootAt.Add(-time.Hour)}
+	n.boot.node = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	n.state.Sessions["busy"] = sessionState{Pane: "pane-1", StartedAt: n.boot.node.Add(-time.Hour)}
 	rows := []proto.Session{{SessionID: "busy", Status: proto.StatusWorking}, {SessionID: "busy2", Status: proto.StatusBlocked}}
 	n.markInterrupted(rows, nil)
 	if rows[0].Status != proto.StatusWorking || rows[1].Status != proto.StatusBlocked {
@@ -50,11 +50,11 @@ func TestMarkInterruptedLeavesRunningRows(t *testing.T) {
 
 func TestMarkInterruptedRecordsARestartStop(t *testing.T) {
 	n, _ := testNode(t)
-	n.bootAt = time.Date(2026, 11, 19, 18, 12, 0, 0, time.UTC)
-	started := n.bootAt.Add(-48 * time.Hour)
-	n.state.Sessions["ran-until-restart"] = sessionState{Pane: "p1", StartedAt: started, RanAt: n.bootAt.Add(-3 * time.Minute).Unix()}
-	n.state.Sessions["ran-long-before"] = sessionState{Pane: "p2", StartedAt: started, RanAt: n.bootAt.Add(-4 * time.Hour).Unix()}
-	n.state.Sessions["user-stopped"] = sessionState{Pane: "p3", StartedAt: started, RanAt: n.bootAt.Add(-time.Minute).Unix(), StopCause: proto.StopUser}
+	n.boot.node = time.Date(2026, 11, 19, 18, 12, 0, 0, time.UTC)
+	started := n.boot.node.Add(-48 * time.Hour)
+	n.state.Sessions["ran-until-restart"] = sessionState{Pane: "p1", StartedAt: started, RanAt: n.boot.node.Add(-3 * time.Minute).Unix()}
+	n.state.Sessions["ran-long-before"] = sessionState{Pane: "p2", StartedAt: started, RanAt: n.boot.node.Add(-4 * time.Hour).Unix()}
+	n.state.Sessions["user-stopped"] = sessionState{Pane: "p3", StartedAt: started, RanAt: n.boot.node.Add(-time.Minute).Unix(), StopCause: proto.StopUser}
 	n.state.Sessions["never-seen"] = sessionState{Pane: "p4", StartedAt: started}
 	rows := []proto.Session{
 		{SessionID: "ran-until-restart", Status: proto.StatusOffline}, {SessionID: "ran-long-before", Status: proto.StatusOffline},
@@ -68,7 +68,7 @@ func TestMarkInterruptedRecordsARestartStop(t *testing.T) {
 			t.Errorf("%s: stop cause %q, want %q", id, got, cause)
 		}
 	}
-	if ranUntilRestart(n.bootAt.Add(time.Minute).Unix(), n.bootAt) || ranUntilRestart(0, n.bootAt) || !ranUntilRestart(n.bootAt.Add(-restartWindow).Unix(), n.bootAt) {
+	if ranUntilRestart(n.boot.node.Add(time.Minute).Unix(), n.boot.node) || ranUntilRestart(0, n.boot.node) || !ranUntilRestart(n.boot.node.Add(-restartWindow).Unix(), n.boot.node) {
 		t.Fatal("ranUntilRestart")
 	}
 }
@@ -98,7 +98,7 @@ func TestRestartIsRecordedFromTheHubsCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, _ := testNode(t)
-	n.bootAt = time.Unix(sent.RanAt, 0).Add(2 * time.Minute)
+	n.boot.node = time.Unix(sent.RanAt, 0).Add(2 * time.Minute)
 	n.state.merge(loaded)
 	rows := []proto.Session{{SessionID: "cut-off", Status: proto.StatusOffline}}
 	n.markInterrupted(rows, nil)
@@ -153,8 +153,8 @@ func TestNoteResumeFailed(t *testing.T) {
 
 func TestMarkInterruptedSkipsCleanStops(t *testing.T) {
 	n, _ := testNode(t)
-	n.bootAt = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	before, recent, stale := n.bootAt.Add(-time.Hour), n.bootAt.Add(-2*time.Minute).Unix(), n.bootAt.Add(-3*time.Hour).Unix()
+	n.boot.node = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	before, recent, stale := n.boot.node.Add(-time.Hour), n.boot.node.Add(-2*time.Minute).Unix(), n.boot.node.Add(-3*time.Hour).Unix()
 	cases := []struct {
 		id     string
 		st     sessionState
@@ -186,9 +186,9 @@ func TestMarkInterruptedSkipsCleanStops(t *testing.T) {
 func restartedNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	n, f, home := herdrNode(t)
-	n.bootAt = time.Now().UTC()
+	n.boot.node = time.Now().UTC()
 	n.state.Sessions[sidA] = sessionState{Launcher: "claude", Cwd: home, Pane: restartPane,
-		StartedAt: n.bootAt.Add(-2 * time.Hour), RanAt: n.bootAt.Add(-time.Minute).Unix()}
+		StartedAt: n.boot.node.Add(-2 * time.Hour), RanAt: n.boot.node.Add(-time.Minute).Unix()}
 	bgTranscript(t, home, home, sidA, "deploy")
 	return n, f, home
 }
@@ -293,7 +293,7 @@ func TestHotRestartVsHerdrRestartBoundary(t *testing.T) {
 	n, f, home := herdrNode(t)
 	now := time.Now().UTC()
 	oldHost := now.Add(-6 * time.Hour)
-	n.hostBootAt, n.bootAt = oldHost, now
+	n.boot.host, n.boot.node = oldHost, now
 	if err := os.Chtimes(f.sock, oldHost, oldHost); err != nil {
 		t.Fatal(err)
 	}

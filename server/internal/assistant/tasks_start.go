@@ -948,7 +948,7 @@ func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) (string,
 		return "", err
 	}
 	pt, r := p.Tasks[i], cmp.Or(p.Tasks[i].Start, &StartRemedy{})
-	return startfailure.PlanRefusal(!taking && s.taskStartInFlight(t.ID), s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
+	return startfailure.PlanRefusal(!taking && s.taskStartInFlight(t.ID), pt.RequestGate != "" || s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
 		t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.failedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries), nil
 }
 
