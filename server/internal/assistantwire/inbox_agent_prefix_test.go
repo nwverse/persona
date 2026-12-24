@@ -173,6 +173,25 @@ func TestParseAgentPrefixConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("extracts agent_model_aliases prefixes from objects and legacy strings", func(t *testing.T) {
+		raw := json.RawMessage(`{
+			"agent": true,
+			"agent_prefix": "/ask",
+			"agent_model_aliases": [
+				{"prefix": "/fast", "launcher": "cli"},
+				"/deep=launcher=cli,model=pro"
+			]
+		}`)
+		prefixes, active, err := ParseAgentPrefixConfig(raw, raw)
+		if err != nil || !active {
+			t.Fatalf("got (%v, %v, %v), want active", prefixes, active, err)
+		}
+		want := []string{"/deep", "/fast", "/ask"}
+		if !slices.Equal(prefixes, want) {
+			t.Fatalf("prefixes = %v, want %v", prefixes, want)
+		}
+	})
+
 	t.Run("malformed saved config returns error even when effective has schema defaults", func(t *testing.T) {
 		defaults := json.RawMessage(`{"agent":false,"agent_prefix":"/agent"}`)
 		for _, bad := range []string{
