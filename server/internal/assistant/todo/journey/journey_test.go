@@ -386,7 +386,7 @@ func TestBuildStoryTaskFixtures(t *testing.T) {
 				if !story.RelationsKnown || story.RelationsTruncated {
 					t.Fatalf("complete Story topology is marked truncated: %+v", story)
 				}
-				for _, relation := range []assistantwire.TodoJourneyRelation{assistantwire.TodoJourneyRelationPlanOrigin, assistantwire.TodoJourneyRelationPartOf} {
+				for _, relation := range []assistantwire.TodoJourneyRelation{assistantwire.TodoJourneyRelationPlanOrigin, assistantwire.TodoJourneyRelationPartOf, assistantwire.TodoJourneyRelationCriterion} {
 					if !slices.ContainsFunc(story.Relations, func(candidate assistantwire.TodoStoryRelation) bool { return candidate.Relation == relation }) {
 						t.Errorf("typed relation %s missing from %+v", relation, story.Relations)
 					}
@@ -433,6 +433,13 @@ func TestBuildStoryTaskFixtures(t *testing.T) {
 				if len(story.PriorDecisions) != 2 || story.PriorDecisions[0].InEffect || !story.PriorDecisions[1].InEffect ||
 					story.PriorDecisions[0].Verification != assistantwire.TodoStoryVerificationReported || story.PriorDecisions[1].Verification != assistantwire.TodoStoryVerificationRecorded {
 					t.Fatalf("prior decisions = %+v", story.PriorDecisions)
+				}
+				for _, id := range []string{"decision-1", "decision-2"} {
+					if !slices.ContainsFunc(story.Relations, func(relation assistantwire.TodoStoryRelation) bool {
+						return relation.Relation == assistantwire.TodoJourneyRelationDecision && relation.To == assistantwire.TodoJourneyNodeID("decision:"+id)
+					}) {
+						t.Fatalf("decision record relation %s missing: %+v", id, story.Relations)
+					}
 				}
 			}},
 		{name: "decision pending", input: decision, status: "open", action: assistantwire.TodoJourneyActionAnswerDecision,
@@ -749,5 +756,31 @@ func assertStoryEvidence(t *testing.T, story *assistantwire.TodoStory) {
 		if len(relation.Evidence) == 0 {
 			t.Errorf("relation evidence missing: %+v", relation)
 		}
+	}
+}
+
+func TestBuildStoryCannotConclusionPendingDecision(t *testing.T) {
+	cannot := PendingDecision(assistantwire.TodoDecisionAsk{Outcome: "cannot", AskedAt: t2, Verdict: "Could not deliver",
+		Summary: "The upstream service is unavailable"})
+	if cannot == nil || cannot.AskID != assistantwire.TodoAskID("todo:decision@"+t2.Format(time.RFC3339Nano)) {
+		t.Fatalf("cannot conclusion ask was dropped: %+v", cannot)
+	}
+	in := Input{Now: t3, Todo: Todo{ID: "cannot-task", Title: "Cannot task", CreatedAt: t0, UpdatedAt: t2},
+		PendingDecision: cannot, PendingDecisionKnown: true, AskWaiting: true, AskAskedAt: t2}
+	story := Build(in).Story
+	if story == nil || !story.PendingDecisionKnown || story.PendingDecision == nil || story.PendingDecision.Ask.Outcome != "cannot" {
+		t.Fatalf("open cannot conclusion lost its pending decision: %+v", story)
+	}
+	if story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision ||
+		story.LatestChange == nil || story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
+		story.LatestChange.Verification != assistantwire.TodoStoryVerificationRecorded {
+		t.Fatalf("cannot conclusion next action or latest change = %+v / %+v", story.NextAction, story.LatestChange)
+	}
+	assertStoryEvidence(t, story)
+	closed := in
+	closed.Todo.DoneAt = t3
+	closedStory := Build(closed).Story
+	if closedStory.PendingDecision != nil || closedStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+		t.Fatalf("closed task exposed a cannot conclusion: %+v", closedStory)
 	}
 }
