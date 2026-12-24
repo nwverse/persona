@@ -5,6 +5,8 @@
 // `/`, the home folder or above it. The conversation's folder counts only when it is absolute (`~` read against the
 // home folder), the computer's home folder is known, and it is none of those. The computer checks the same read again
 // with links followed (file/download's `within`, given the roots' folders). Pure; html-read-scope.test.ts.
+// With no read scope, unscopedPageFolder and unscopedRef say where a page reads, a page named from an unknown home folder
+// as written (`~/…`).
 
 /** The file extensions a page may load, lower case: the iPhone's HTMLPageSite.types. */
 export const PAGE_FILE_TYPES: ReadonlySet<string> = new Set([

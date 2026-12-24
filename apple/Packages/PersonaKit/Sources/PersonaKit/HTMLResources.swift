@@ -12,7 +12,8 @@ public nonisolated enum HTMLResources {
     public static let maxFileBytes = 8 << 20
     public static let maxTotalBytes = 24 << 20
 
-    /// Reads a file on the machine by its absolute path; nil when it is not there.
+    /// Reads a file on the machine by its path (absolute, or written from the home folder, `~/…`, for a page read with no
+    /// read scope and the home folder unknown); nil when it is not there.
     public typealias Fetch = @Sendable (String) async -> Data?
 
     public struct Result: Sendable, Equatable {

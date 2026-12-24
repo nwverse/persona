@@ -41,13 +41,13 @@ struct HTMLFileView: View {
                 .padding(.vertical, Theme.Space.s)
             if let page, page.open == open {
                 IsolatedWebView(html: page.result.html, scripts: scripts, network: network, site: site, onLink: onLink)
-                    .id([String(scripts), String(network), path]) // the settings apply when a web view is made
+                    .id([String(scripts), String(network), path, home ?? ""]) // the settings (and the page address) apply when a web view is made
                     .accessibilityIdentifier("file-html")
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: [html, String(open)]) {
+        .task(id: [html, String(open), home ?? ""]) { // the home folder decides a `~/…` page's folder
             let scope = open ? HTMLReadScope(page: path, cwd: cwd, home: home) : nil
             guard let result = await Self.readIn(html, dir: dir, scope: scope, fetch: fetch(scope?.folders ?? [])) else { return }
             page = Shown(result: result, open: scope != nil)
