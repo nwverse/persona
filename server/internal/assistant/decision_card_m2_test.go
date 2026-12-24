@@ -497,8 +497,7 @@ func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 	decisioncard.AssertStyledDecisionPanelAndCardLimits(t, js, true)
 }
 
-// The Web Journey route and Feishu ask use the same story revision and fields. A lost first
-// response followed by a manager-state reload retries that snapshot under the original delivery key.
+// Web Journey and Feishu share one story revision; after a lost response, manager reload retries the same delivery key.
 func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
@@ -756,11 +755,8 @@ func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
 	}
 }
 
-// TestDecisionTightOptionAndCostBudgets verifies 80-rune caps on leads_to and cost_of_waiting:
-// concise <=80-rune values pass through verbatim, while longer inputs split safely on word/sentence
-// boundaries without mid-word truncation and keep their full text in dedicated overflow fields
-// (OptionLeadsFull/CostOfWaitingFull) so even a near-2000-rune evidence_detail never truncates
-// localized option/cost details in the collapsible panel or Web/API views.
+// TestDecisionTightOptionAndCostBudgets verifies 80-rune word/sentence-safe caps: concise values stay verbatim,
+// while long evidence never truncates full option/cost text in OptionLeadsFull/CostOfWaitingFull, panels or Web/API.
 func TestDecisionTightOptionAndCostBudgets(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -1368,13 +1364,9 @@ func dbWorkBlocked(machine, session, did string) db.SessionWork {
 	}
 }
 
-// TestDecisionCardDirectTodoLinkAndNoDeadOverflow verifies:
-//   - Direct clickable Persona to-do PageBtn (open_url + desktop SidebarURL) appears on decision cards in BOTH pending
-//     and resolved states across en/zh-Hans/ja when the hub has a valid http(s) public_url (including sub-paths);
-//   - The Persona to-do button is omitted when public_url is unset or non-http(s);
-//   - External evidence a.Link renders as a distinct open_url LinkBtn (deduplicated when equal to the to-do URL, omitted
-//     when non-http(s)) and NEVER appears inside a callback overflow with multi_url/"_open";
-//   - Pre-button visible runes remain <= decisionCardFirstScreenMaxRunes and 4+ options overflow remains callback-only.
+// TestDecisionCardDirectTodoLinkAndNoDeadOverflow covers safe direct to-do links in pending/resolved cards
+// across en/zh-Hans/ja (including public_url sub-paths), omits unset/unsafe URLs, deduplicates equal evidence links,
+// and keeps evidence out of callback overflow while enforcing the pre-button rune budget and 4+ option overflow.
 func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 	needsLarkLayer(t)
 	const extURL = "https://example.invalid/team/service-alpha/merge_requests/42"

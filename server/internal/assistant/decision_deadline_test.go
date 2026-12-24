@@ -444,6 +444,15 @@ func TestTimedOutDefaultSendIsStillRecorded(t *testing.T) {
 
 type deadlineDecisionStore struct{ *heldRestartStore }
 
+func (s *deadlineDecisionStore) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if row, ok := s.todos[id]; ok {
+		return &row, nil
+	}
+	return nil, db.ErrTodoNotFound
+}
+
 func (*deadlineDecisionStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
 
 func TestTimeoutAutoDefaultNeverGrantsExecute(t *testing.T) {

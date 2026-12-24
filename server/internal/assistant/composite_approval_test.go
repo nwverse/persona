@@ -25,12 +25,16 @@ import (
 
 type compositeDecisionStore struct {
 	*outboundMemoryStore
-	todoStore // nil: only decision methods are invoked on the in-memory fixture
+	todoStore // nil: only decision methods and GetTodo are invoked on the in-memory fixture
 	decMu     sync.Mutex
 	decisions []db.TodoDecisionRow
 }
 
 var _ todoStore = (*compositeDecisionStore)(nil)
+
+func (st *compositeDecisionStore) GetTodo(context.Context, string) (*db.TodoRow, error) {
+	return nil, nil
+}
 
 func (st *compositeDecisionStore) InsertTodoDecision(_ context.Context, row db.TodoDecisionRow) (bool, error) {
 	st.decMu.Lock()
@@ -219,16 +223,9 @@ func (e *compositeTestEnv) assertMessageSendPopsCard(t *testing.T, machine, sess
 	return card
 }
 
-// TestCompositeOneShotHappyPathCardPreviewAndSingleUse verifies the complete end-to-end
-// lifecycle across both recommended and non-recommended options:
-//  1. task_review(needs_user) with follow_up_message reorders recommend to index 0 in lockstep.
-//  2. Feishu decision card and Web/App todoAsks transparently preview channel, bot identity,
-//     exact oc_ target, and exact message text BEFORE the owner approves.
-//  3. Before approval, message_send still pops a confirmation card.
-//  4. After manual owner approval, downstream message_send with exact parameters sends
-//     WITHOUT popping a second card, writes a SentAsUser composite_one_shot audit row,
-//     and records 0 owner_message_send streak events for M3a rule suggestion.
-//  5. A second identical send MUST pop a confirmation card (single-use atomically consumed).
+// TestCompositeOneShotHappyPathCardPreviewAndSingleUse covers both recommendation layouts and the never-default notice:
+// task_review reorders the recommendation; Feishu and Web/App preview the exact channel, bot, target and text before approval.
+// The approved exact send writes its audit with a zero rule streak; a second identical send asks again (single-use).
 func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	needsLarkLayer(t)
 	const (
