@@ -4,7 +4,7 @@
 // are in lib/task-more.ts, which loads with them.
 
 import { formatDate, t } from "../i18n";
-import type { Item, LoopInfo, Subagent, TaskNote } from "./types";
+import type { BackgroundTask, Item, LoopInfo, Subagent, TaskNote } from "./types";
 import type { Step } from "./turns";
 import type { AgentStatus } from "./work-groups";
 import { launchedBy } from "./task-association";
@@ -33,7 +33,12 @@ export function emptyTaskIndex(): TaskIndex {
   return { notes: new Map(), reports: new Map(), calls: new Map(), started: new Set(), descriptions: new Map(), startedAt: new Map() };
 }
 
-export function buildTaskIndex(items: Item[]): TaskIndex {
+/** Terminal outcomes the node retains per session. A stop can kill the Claude process before its task-notification
+ *  is projected as an item: the transcript keeps that notification only as a queue-operation line (#…), so the
+ *  session row's `background_ended` is the authoritative outcome the call badge must fall back to. */
+const RETAINED_OUTCOME_STATUSES = new Set(["completed", "failed", "killed", "stopped", "ended"]);
+
+export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = []): TaskIndex {
   const x = emptyTaskIndex();
   const byTask = new Map<string, string>();
   const uses = new Map<string, Item>();
@@ -70,6 +75,26 @@ export function buildTaskIndex(items: Item[]): TaskIndex {
     if (agent && !isLaunchReceipt(it) && (it.kind === "tool_result" ? it.text?.trim() : n?.detail?.trim())) {
       x.reports.set(call, [...(x.reports.get(call) ?? []), it]);
     }
+  }
+  // Retained outcomes only settle a call whose loaded items show no terminal notice yet. An outcome without a call
+  // in the window is never attached to another call; a terminal notice already in items wins over the row.
+  for (const t of ended) {
+    if (!t.id || !RETAINED_OUTCOME_STATUSES.has(t.status ?? "")) continue;
+    const call = byTask.get(t.id);
+    if (!call) continue;
+    const notes = x.notes.get(call) ?? [];
+    const last = [...notes].reverse().find((n) => n.status !== "event");
+    if (last && RETAINED_OUTCOME_STATUSES.has(last.status ?? "")) continue;
+    describe(call);
+    const note: TaskNote = {
+      kind: t.kind || "task",
+      status: t.status!,
+      title: t.description || t.command?.split("\n")[0] || "",
+      task_id: t.id,
+      exit_code: t.exit_code,
+      output_file: t.output_file,
+    };
+    x.notes.set(call, [...notes, note]);
   }
   return x;
 }

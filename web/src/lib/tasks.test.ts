@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAPIError } from "./api-errors";
 import { agentStatus, attachedAgentNotices, buildTaskIndex, isLaunchReceipt, loopCadence, loopLabel, loopNext, loopShortLabel, stableSubagents, taskBadge, taskPill, terminalCalls, wakeSummary } from "./tasks";
 import { agentSummary, loopTask, modelChipLabel, subagentEnded } from "./task-more";
-import type { Item, Subagent } from "./types";
+import type { BackgroundTask, Item, Subagent } from "./types";
 import type { Step } from "./turns";
 import * as tasksModule from "./tasks";
 
@@ -46,6 +46,43 @@ describe("buildTaskIndex", () => {
     expect(taskBadge([]).text).toBe("后台 · 进行中");
     expect(taskBadge([{ kind: "monitor", status: "event" }, { kind: "monitor", status: "event" }]).text).toBe("后台 · 2 个事件");
     expect(taskBadge([{ kind: "shell", status: "failed", exit_code: 1 }])).toEqual({ text: "后台 · 失败", failed: true });
+  });
+
+  it("uses the node's retained outcome when the stop notification only reached the queue", () => {
+    // Real shutdown transcript (#background-label-stale): Claude Code was killed with the turn, so the
+    // <task-notification status="killed"> line stayed a queue-operation record and never became a notice item.
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "assistant", kind: "tool_use", tool_use_id: "call1", tool_name: "Bash", tool_input: { command: "sleep 55", description: "后台等待", run_in_background: true } },
+      { id: "r1#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "call1", text: "Command running in background with ID: bn1. Output is being written to: /tmp/bn1.output" },
+    ];
+    const ended: BackgroundTask[] = [
+      { id: "bn1", kind: "shell", description: "后台等待", command: "sleep 55", output_file: "/tmp/bn1.output", started_at: "2026-12-24T13:48:00Z", ended_at: "2026-12-24T13:48:03Z", status: "killed" },
+    ];
+    const x = buildTaskIndex(items, ended);
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已停止");
+  });
+
+  it("keeps a running call running when no terminal outcome is retained", () => {
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "assistant", kind: "tool_use", tool_use_id: "call1", tool_name: "Bash", tool_input: { command: "sleep 55", run_in_background: true } },
+      { id: "r1#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "call1", text: "Command running in background with ID: bn1." },
+    ];
+    const x = buildTaskIndex(items, []);
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
+    // An outcome for a task the loaded window does not contain must not invent a note for another call.
+    const other = buildTaskIndex(items, [{ id: "bx", kind: "shell", status: "killed", ended_at: "2026-12-24T13:48:03Z" }]);
+    expect(other.notes.has("call1")).toBe(false);
+  });
+
+  it("prefers an existing terminal notice over the retained outcome", () => {
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "assistant", kind: "tool_use", tool_use_id: "call1", tool_name: "Bash", tool_input: { command: "sleep 1", run_in_background: true } },
+      { id: "r1#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "call1", text: "Command running in background with ID: bn1." },
+      { id: "n1#0", seq: 3, role: "system", kind: "notice", task: { kind: "shell", status: "completed", task_id: "bn1", title: "sleep 1" } },
+    ];
+    const ended: BackgroundTask[] = [{ id: "bn1", kind: "shell", status: "killed", ended_at: "2026-12-24T13:48:03Z" }];
+    const x = buildTaskIndex(items, ended);
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已完成");
   });
 });
 

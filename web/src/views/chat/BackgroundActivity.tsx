@@ -264,7 +264,7 @@ function ActivityBody({ mid, sid, updatedAt, rev, live, collaborationRoles, focu
   };
 
   const bodyRef = useRef<HTMLDivElement>(null);
-  const tasks = useMemo(() => buildTaskIndex(mergedTranscript), [mergedTranscript]);
+  const tasks = useMemo(() => buildTaskIndex(mergedTranscript, session?.background_ended), [mergedTranscript, session?.background_ended]);
   const ctx = useMemo<ChatContextValue>(() => ({ tasks, subagents: NO_SUBAGENTS, scope: `${mid}/${sid}:background:`, workflowCalls: NO_WORKFLOW_CALLS, collaborationRoles }), [tasks, mid, sid, collaborationRoles]);
   const focusedRoundId = useMemo(() => {
     if (!focusTarget?.itemId) return undefined;
