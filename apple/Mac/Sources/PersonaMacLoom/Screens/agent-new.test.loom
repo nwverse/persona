@@ -69,3 +69,17 @@ test "cancel goes back to the Agents list" {
     tap("cancel")
     expectCall("app.open", args: ["/agents"], count: 1)
 }
+
+test "Control or Command with Return starts it, and does nothing without a folder" {
+    handle("appear")
+    advance(20)
+    type("prompt", "Run the tests")
+    handle("submitKey")
+    advance(10)
+    expectCall("hub.post", args: ["/api/v1/sessions", ["machine_id": "server", "cwd": "/home/me/shop-api", "prompt": "Run the tests"]], count: 1)
+    expectCall("app.open", args: ["/s/server/s-new"], count: 1)
+    set(cwd: "  ")
+    handle("submitKey")
+    advance(10)
+    expectCall("hub.post", count: 1)
+}
