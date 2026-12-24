@@ -187,15 +187,12 @@ func (s *Service) sendQuietNotice(id string) {
 		return
 	}
 	c, ok := s.session(ctx, machine, to)
-	safetyHeld := ok && s.relays.setup.SafetyHold().Blocks(c)
-	if !ok || c.Status == proto.StatusWorking || c.Starting || safetyHeld || s.relayWaits(to, msg) {
+	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if !s.queueNotice(id, n, to, msg) {
 			return
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if safetyHeld {
-			s.notifySafetyRefusalHold(ctx, machine, to)
-		} else if ok {
+		if ok {
 			if c.Status != proto.StatusWorking && !c.Starting {
 				s.drainRelays(machine, []proto.Session{c})
 			} else {

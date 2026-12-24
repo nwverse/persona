@@ -73,3 +73,52 @@ func TestScheduledFollowupHeldOnSafetyRefusalAndRunsAfterRecovery(t *testing.T) 
 		t.Fatal("one-off scheduled follow-up should be consumed after delivery")
 	}
 }
+
+func TestNotDueScheduleNotCountedAndFreshEachRunNotHeld(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	refused := proto.Session{
+		SessionID: "conv-source",
+		MachineID: "mac",
+		Status:    proto.StatusDone,
+		TurnError: "The model's safeguards flagged this request.",
+		Cwd:       "/repo",
+		UpdatedAt: now,
+	}
+	c, _, _ := newBusyScheduleHarness(t, "later-1", refused)
+	c.sched.Tasks = []Task{
+		{
+			ID:        "later-1",
+			Title:     "Future follow up",
+			Prompt:    "Later",
+			MachineID: "mac",
+			SessionID: "conv-source",
+			Repeat:    RepeatOnce,
+			At:        now.Add(48 * time.Hour),
+			Enabled:   true,
+		},
+		{
+			ID:                 "fresh-1",
+			Title:              "Fresh recurring",
+			Prompt:             "Run fresh",
+			Repeat:             RepeatInterval,
+			EveryMinutes:       60,
+			At:                 now.Add(-time.Minute),
+			FreshEachRun:       true,
+			ExecutionMachineID: "mac",
+			Cwd:                "/repo",
+			RunMachineID:       "mac",
+			RunSessionID:       "conv-source",
+			Enabled:            true,
+		},
+	}
+
+	c.RunDue(context.Background(), now)
+	c.sched.Inflight.Wait()
+
+	if held := c.HeldDueForConversation(context.Background(), "conv-source", now); held != 0 {
+		t.Fatalf("not-due follow-up and FreshEachRun task must count as 0 waiting, got %d", held)
+	}
+	if !c.sched.Tasks[1].At.After(now) {
+		t.Fatalf("FreshEachRun recurring task must not be held by its previous refused run; At=%v", c.sched.Tasks[1].At)
+	}
+}

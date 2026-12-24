@@ -283,12 +283,6 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 }
 
 func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string, msg *relayMsg) (kept bool, err error) {
-	if !msg.Owner {
-		if c, ok := s.session(ctx, machine, to); ok && s.relays.setup.SafetyHold().Blocks(c) {
-			s.notifySafetyRefusalHold(ctx, machine, to)
-			return false, supervisequeue.ErrSafetyRefusalHeld
-		}
-	}
 	if held, err := s.holdMainBackground(ctx, to, *msg); held {
 		return err == nil, err
 	}

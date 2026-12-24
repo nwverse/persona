@@ -165,8 +165,8 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 	}
 	items := slices.Clone(b.st.Later[id])
 	refused := safetyrefusal.SessionRefused(c)
-	if len(items) == 0 {
-		hasQueue := len(b.st.Queue[id]) > 0
+	hasQueue := len(b.st.Queue[id]) > 0
+	if len(items) == 0 || (refused && hasQueue) {
 		b.mu.Unlock()
 		if refused {
 			count := s.waitingUpdatesCount(ctx, id)
@@ -176,6 +176,7 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 				go s.drainConversations(machine, []string{id})
 			} else {
 				s.schedule().WakeSchedule()
+				s.a2aSignal()
 			}
 			return count, nil
 		}
@@ -191,7 +192,7 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 		}
 	}
 	carry := buildRelayLaterSend(items, s.location(ctx), answerLanguage(s.hello(ctx).Locale))
-	msg := relayMsg{Tool: keptwatch.Tool, FromTitle: "Persona", Text: carry.Text, At: now, QueuedAt: now, Owner: true, Depth: len(b.st.Queue[id]) + 1}
+	msg := relayMsg{Tool: keptwatch.Tool, FromTitle: "Persona", Text: carry.Text, At: now, QueuedAt: now, Owner: !refused, Depth: len(b.st.Queue[id]) + 1}
 	next := cloneRelayState(b.st)
 	next.Later, next.LaterSends = maps.Clone(b.st.Later), maps.Clone(b.st.LaterSends)
 	if consumed := scheduledrun.CollectConclusionOnceIDs(items, relayMsgTool, relayMsgOnceID); len(consumed) > 0 {

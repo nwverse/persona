@@ -837,11 +837,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		putUpstreamTurn(&list[i], upstream)
 		fleetstate.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
 		if list[i].Assistant && s.relays.setup.SafetyHold().Blocks(list[i]) {
-			count := v.UpdatesPausedCount
-			if count == 0 {
-				count = s.waitingUpdatesCount(context.Background(), list[i].SessionID)
-			}
-			list[i].SetUpdatesPaused(true, count)
+			list[i].SetUpdatesPaused(true, v.UpdatesPausedCount)
 		} else {
 			list[i].SetUpdatesPaused(false, 0)
 		}

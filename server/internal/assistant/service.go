@@ -1097,7 +1097,7 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
-func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+func (s *Service) call(ctx context.Context, device, method string, params, out any) (retErr error) {
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1214,6 +1214,21 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				if id != "" && id == cfg.Main && device == cfg.mainRouteMachine() {
 					p["is_main"] = true // internal sends must not restart main on ordinary-chat compaction settings
 				}
+			}
+		}
+	}
+	claimedSafetyRelease := ""
+	defer func() {
+		if claimedSafetyRelease != "" && supervisequeue.ShouldRefundSafetyRelease(retErr) {
+			s.relays.setup.SafetyHold().RefundRelease(claimedSafetyRelease)
+		}
+	}()
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || a2aDeliveryMethod(method)) {
+		if id, _ := p["session_id"].(string); id != "" {
+			if blocked, claimed := s.checkSafetyRefusalGate(ctx, device, id, p); blocked {
+				return beforeNodeWrite(method, supervisequeue.ErrSafetyRefusalHeld)
+			} else if claimed {
+				claimedSafetyRelease = id
 			}
 		}
 	}

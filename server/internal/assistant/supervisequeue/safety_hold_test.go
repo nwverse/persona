@@ -119,6 +119,48 @@ func TestClearSetupNoticeCodePreservesOtherCodes(t *testing.T) {
 	}
 }
 
+func TestSafetyHoldClaimRefundAndOwnerRelay(t *testing.T) {
+	var h SafetyHoldTracker
+	refused := proto.Session{
+		SessionID: "conv-1",
+		Status:    proto.StatusDone,
+		TurnError: "The model's safeguards flagged this request.",
+	}
+	if blocked, claimed := h.ClaimRelease(refused); !blocked || claimed {
+		t.Fatalf("without release: blocked=%v claimed=%v, want true/false", blocked, claimed)
+	}
+	h.AllowOnce("conv-1")
+	if blocked, claimed := h.ClaimRelease(refused); blocked || !claimed {
+		t.Fatalf("with AllowOnce: blocked=%v claimed=%v, want false/true", blocked, claimed)
+	}
+	// Pre-write / unsent failure refunds the credit so the Resume click is not wasted.
+	h.RefundRelease("conv-1")
+	if blocked, claimed := h.ClaimRelease(refused); blocked || !claimed {
+		t.Fatalf("after RefundRelease: blocked=%v claimed=%v, want false/true", blocked, claimed)
+	}
+	if blocked, claimed := h.ClaimRelease(refused); !blocked || claimed {
+		t.Fatalf("after second claim: blocked=%v claimed=%v, want true/false", blocked, claimed)
+	}
+	// Recovered row clears held mark immediately without needing Assistant flag.
+	normal := proto.Session{SessionID: "conv-1", Status: proto.StatusDone, LastText: "ok"}
+	if h.Blocks(normal) || h.IsHeld("conv-1") {
+		t.Fatal("settled non-refused row must immediately clear held state")
+	}
+	// Owner relay classification.
+	if !IsOwnerRelay("ask_answer", "todo_1", "approval-result-", "ask_answer", true, false) {
+		t.Fatal("owner answer must bypass safety hold")
+	}
+	if !IsOwnerRelay("conversation_send", "conv-main", "approval-result-", "ask_answer", false, true) {
+		t.Fatal("quoted owner words must bypass safety hold")
+	}
+	if !IsOwnerRelay("ask_answer", "approval-result-1", "approval-result-", "ask_answer", false, false) {
+		t.Fatal("durable approval result must bypass safety hold")
+	}
+	if IsOwnerRelay("task_notice", "todo_1", "approval-result-", "ask_answer", false, false) {
+		t.Fatal("automatic notice must not bypass safety hold")
+	}
+}
+
 // Property test (server/REVIEW.md): any sequence of refusal observations, owner single-attempt releases,
 // consumes, working turns, normal completions, and explicit clears preserves the single-attempt invariant
 // (at most one delivery per AllowOnce) and never holds a non-refused or working session.

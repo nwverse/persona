@@ -88,7 +88,8 @@ func (d *stopLossA2ADeps) SessionSpacePolicyBlocked(context.Context, string, str
 }
 func (d *stopLossA2ADeps) IsA2ASubagent(context.Context, Ref) bool { return false }
 func (d *stopLossA2ADeps) IsAssistantRow(c proto.Session) bool     { return c.Assistant }
-func (d *stopLossA2ADeps) OwnerTurnActive(string, time.Time) bool  { return false }
+func (d *stopLossA2ADeps) OwnerTurnActive(string, time.Time) bool                        { return false }
+func (d *stopLossA2ADeps) SafetyRefusalHeld(context.Context, string, proto.Session, bool) bool { return false }
 func (d *stopLossA2ADeps) PendingInteractionsForSession(string, string) []proto.Interaction {
 	return nil
 }

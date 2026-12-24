@@ -175,11 +175,16 @@ func TestSafetyRefusalHoldsTenAutomaticMessagesPostgres(t *testing.T) {
 	})
 	t.Cleanup(func() { svc.Close() })
 
-	// Repeated session updates must never wake the held conversation or send repeat owner alerts.
+	// Repeated session updates with raw node rows (Assistant unset, as nodes report them) must never wake the held
+	// conversation or send repeat owner alerts.
 	for range 3 {
-		svc.SessionsChanged(context.Background(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-		time.Sleep(50 * time.Millisecond)
+		rows := hub.cloneSessions()
+		for i := range rows {
+			rows[i].Assistant = false
+		}
+		svc.SessionsChanged(context.Background(), assistant.DeviceSessions{MachineID: "server", Sessions: rows})
 	}
+	waitUntil(t, "owner notified once", func() bool { return len(hub.pushSnapshot()) == 1 })
 
 	if got := hub.attemptCount("conv_refused"); got != 0 {
 		t.Fatalf("expected 0 turns started on safety-refused conversation after 10 automatic messages, got %d", got)
@@ -234,7 +239,7 @@ func TestSafetyRefusalOwnerMessageAlwaysGoesThroughAndNormalTurnReleasesPostgres
 
 	ctx := context.Background()
 	svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, "hold observed", func() bool { return len(hub.pushSnapshot()) == 1 })
 	if got := hub.attemptCount("conv_refused"); got != 0 {
 		t.Fatalf("expected 0 automatic turns while held, got %d", got)
 	}
@@ -323,7 +328,7 @@ func TestSafetyRefusalReleaseByRewindPostgres(t *testing.T) {
 
 	ctx := context.Background()
 	svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, "rewind test hold observed", func() bool { return len(hub.pushSnapshot()) == 1 })
 	if got := hub.attemptCount("conv_refused"); got != 0 {
 		t.Fatalf("expected 0 turns while held, got %d", got)
 	}
@@ -386,7 +391,7 @@ func TestSafetyRefusalResumeButtonAndRepeatedRefusalNoLoopPostgres(t *testing.T)
 
 	ctx := context.Background()
 	svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, "resume test hold observed", func() bool { return len(hub.pushSnapshot()) == 1 })
 	if got := hub.attemptCount("conv_refused"); got != 0 {
 		t.Fatalf("expected 0 turns before Resume updates, got %d", got)
 	}
@@ -429,7 +434,6 @@ func TestSafetyRefusalResumeButtonAndRepeatedRefusalNoLoopPostgres(t *testing.T)
 	}
 	for range 3 {
 		svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: sessions})
-		time.Sleep(50 * time.Millisecond)
 	}
 	if got := hub.attemptCount("conv_refused"); got != 1 {
 		t.Fatalf("repeated refusal must hold immediately after the single attempt with no loop; attempts=%d, want 1", got)
@@ -477,7 +481,7 @@ func TestSafetyRefusalSurvivesServerRestartPostgres(t *testing.T) {
 		Logf:     func(string, ...any) {},
 	})
 	svc1.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, "svc1 owner notified once", func() bool { return len(hub.pushSnapshot()) == 1 })
 	if hub.attemptCount("conv_refused") != 0 {
 		t.Fatalf("svc1 started a turn during hold")
 	}
@@ -497,7 +501,6 @@ func TestSafetyRefusalSurvivesServerRestartPostgres(t *testing.T) {
 	t.Cleanup(func() { svc2.Close() })
 
 	svc2.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-	time.Sleep(100 * time.Millisecond)
 	if hub.attemptCount("conv_refused") != 0 {
 		t.Fatalf("restarted svc2 must keep holding based on recorded turn state; attempts=%d", hub.attemptCount("conv_refused"))
 	}
@@ -520,7 +523,6 @@ func TestSafetyRefusalSurvivesServerRestartPostgres(t *testing.T) {
 	})
 	// Additional session ticks must never re-deliver.
 	svc2.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: sessions})
-	time.Sleep(80 * time.Millisecond)
 	if got := hub.attemptCount("conv_refused"); got != 1 {
 		t.Fatalf("duplicate delivery after restart recovery: attempts=%d, want 1", got)
 	}
@@ -751,8 +753,8 @@ func TestSafetyRefusalHeldMainTellsOwnerOnceAndNeverRedirectsPostgres(t *testing
 
 	for range 3 {
 		svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
-		time.Sleep(50 * time.Millisecond)
 	}
+	waitUntil(t, "held main notifies owner once", func() bool { return len(hub.pushSnapshot()) == 1 })
 
 	if got := hub.attemptCount("conv_main"); got != 0 {
 		t.Fatalf("held main must start 0 turns, got %d", got)

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/undelivered"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -184,7 +185,7 @@ func relayLaterItems(queued []relayMsg, loc *time.Location) []prompts.RelayLater
 	for _, m := range queued {
 		items = append(items, prompts.RelayLaterItem{
 			FromID: m.From, FromTitle: m.FromTitle, At: m.At.In(loc).Format("01-02 15:04"),
-			Text: m.Text, External: m.Tool == externalQuietTool,
+			Text: m.Text, External: m.Tool == externalQuietTool || m.Tool == extensionEventTool || m.Tool == assistantwire.DaemonAlertTool,
 		})
 	}
 	return items

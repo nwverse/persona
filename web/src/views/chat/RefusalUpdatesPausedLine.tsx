@@ -21,7 +21,6 @@ export function RefusalUpdatesPausedLine({
   const count = Math.max(0, session.updates_paused_count ?? 0);
   const pausedLabel = t("chat-refusal.updates_paused");
   const waitingLabel = count > 0 ? t("chat-refusal.updates_waiting", { count }) : "";
-  const fullLabel = waitingLabel ? `${pausedLabel} · ${waitingLabel}` : pausedLabel;
   const recover = async () => {
     if (resuming) return;
     setResuming(true);
@@ -41,19 +40,19 @@ export function RefusalUpdatesPausedLine({
     <div
       role="status"
       data-testid="refusal-updates-paused"
-      className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-surface px-3 py-1.5 text-label text-ink-2 shadow-hairline"
+      className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-card bg-surface px-3 py-1.5 text-label text-ink-2 shadow-hairline"
     >
-      <span className="flex min-w-0 flex-1 items-center gap-1.5" title={fullLabel}>
+      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 leading-snug">
         <Icon name="warning" size={13} className="shrink-0 text-attention" />
-        <span className="min-w-0 truncate">{pausedLabel}</span>
+        <span data-testid="refusal-paused-label">{pausedLabel}</span>
         {waitingLabel && (
           <span data-testid="refusal-waiting-count" className="shrink-0 whitespace-nowrap font-medium text-ink">
             · {waitingLabel}
           </span>
         )}
       </span>
-      {/* Dedicated action cluster leaving room for a sibling rewind action beside Resume updates. */}
-      <span data-testid="refusal-updates-actions" className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+      {/* Dedicated action cluster leaving room for a sibling rewind action beside Resume updates; wraps cleanly when narrow. */}
+      <span data-testid="refusal-updates-actions" className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
         {canEdit && (
           <Button
             size="sm"

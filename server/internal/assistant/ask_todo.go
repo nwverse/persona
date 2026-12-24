@@ -203,15 +203,12 @@ func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg) 
 		return err
 	}
 	c, ok := s.session(ctx, machine, to)
-	safetyHeld := !msg.Owner && ok && s.relays.setup.SafetyHold().Blocks(c)
-	if !ok || c.Status == proto.StatusWorking || c.Starting || safetyHeld || s.relayWaits(to, msg) {
+	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) == 0 {
 			return errors.New("the relay queue can't be read")
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if safetyHeld {
-			s.notifySafetyRefusalHold(ctx, machine, to)
-		} else if ok {
+		if ok {
 			if c.Status != proto.StatusWorking && !c.Starting {
 				s.drainRelays(machine, []proto.Session{c})
 			} else {
@@ -270,7 +267,7 @@ func (s *Service) relayAskDecision(ctx context.Context, row db.TodoDecisionRow, 
 // returnAskTodoAnswer is the manual decision form's background delivery. Inline choices instead commit their entire
 // answer, completion and relay together (commitExpiredQuestionAnswer), before starting delivery.
 func (s *Service) returnAskTodoAnswer(ctx context.Context, a askTodo, title string, choices []askChoice, runs ...*db.TodoRun) error {
-	if err := s.tellAsker(ctx, a, title, askround.AnswerTo(a, s.location(ctx), choices, false, false, false)); err != nil {
+	if err := s.relayToAsker(ctx, a, "待办「"+title+"」", askround.AnswerTo(a, s.location(ctx), choices, false, false, false), true); err != nil { // i18n-ignore: existing relay label
 		return err
 	}
 	return askround.FinishAnswer(

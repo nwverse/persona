@@ -129,12 +129,13 @@ type dueTask struct {
 }
 
 type dueChecks struct {
-	lang      func() i18n.Lang
-	blocked   func(Task) bool
-	backoff   func(Task) (bool, bool)
-	busy      func(*Task, map[string]time.Time) bool
-	ownerHold func(Task, time.Time) time.Duration
-	retire    func(Task) bool
+	lang       func() i18n.Lang
+	blocked    func(Task) bool
+	safetyHold func(Task) (machine, sid string, blocked bool)
+	backoff    func(Task) (bool, bool)
+	busy       func(*Task, map[string]time.Time) bool
+	ownerHold  func(Task, time.Time) time.Duration
+	retire     func(Task) bool
 }
 
 type dueBatch struct {
@@ -142,6 +143,7 @@ type dueBatch struct {
 	due                 []dueTask
 	skipped, ownerSkips []ScheduleRun
 	busy                map[string]struct{}
+	safetyHeld          [][2]string
 	changed             bool
 }
 
@@ -201,6 +203,18 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 	// nothing of it is consumed or recorded, and nextDue looks again when the hold ends.
 	held := map[string]time.Time{}
 	busyHeldActive := map[string]struct{}{}
+	var safetyHeld [][2]string
+	safetyHold := func(t *Task) bool {
+		if checks.safetyHold == nil {
+			return false
+		}
+		if m, sid, ok := checks.safetyHold(*t); ok {
+			held[t.ID] = now.Add(scheduleIdle)
+			safetyHeld = append(safetyHeld, [2]string{m, sid})
+			return true
+		}
+		return false
+	}
 	busyHold := func(t *Task) bool {
 		if checks.busy(t, held) {
 			busyHeldActive[t.ID] = struct{}{}
@@ -267,7 +281,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			first, next := t.CalendarDue(now, loc)
 			// A source conversation already running a turn (or starting one) holds the due task without consuming
 			// Enabled or advancing At; SessionsUpdated wakes this loop the moment the session goes idle.
-			if next.IsZero() || busyHold(t) || (!t.LastRun.IsZero() && waits(t, first)) {
+			if next.IsZero() || safetyHold(t) || busyHold(t) || (!t.LastRun.IsZero() && waits(t, first)) {
 				continue
 			}
 			t.Started(now)
@@ -281,14 +295,14 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 					BackoffSkipped: next.Before(t.FailureBackoffUntil) || next.Before(emptyUntil)})
 			}
 		case RepeatOnce:
-			if t.At.After(now) || busyHold(t) || waits(t, t.At) {
+			if t.At.After(now) || safetyHold(t) || busyHold(t) || waits(t, t.At) {
 				continue
 			}
 			due = append(due, dueTask{t: *t, due: t.At})
 			t.Started(now)
 			t.Enabled, changed = false, true
 		case RepeatInterval:
-			if t.At.After(now) || busyHold(t) || waits(t, t.At) {
+			if t.At.After(now) || safetyHold(t) || busyHold(t) || waits(t, t.At) {
 				continue
 			}
 			due = append(due, dueTask{t: *t, due: t.At})
@@ -307,5 +321,5 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 		}
 		kept = append(kept, t)
 	}
-	return dueBatch{tasks: kept, due: due, skipped: skipped, ownerSkips: ownerSkips, busy: busyHeldActive, changed: changed}
+	return dueBatch{tasks: kept, due: due, skipped: skipped, ownerSkips: ownerSkips, busy: busyHeldActive, safetyHeld: safetyHeld, changed: changed}
 }

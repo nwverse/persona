@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,6 +191,15 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
 		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {
+			return nil
+		}
+		if errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
+			s.clearExternalWatchWake(string(watch.SessionID))
+			s.queueRelay(string(watch.SessionID), relayMsg{
+				From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title, "Watch"), Tool: noticeTool,
+				Text: params["text"].(string), At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox},
+			})
+			s.publish(ctx)
 			return nil
 		}
 		if !schedule.TaskSourceDefinitelyUnsent(err, string(watch.SessionID)) {

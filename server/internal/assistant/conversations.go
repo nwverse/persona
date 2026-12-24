@@ -1033,7 +1033,11 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		s.clearDeliveryFollowupTurn(to)
 	}
 	steerIssuedAt := time.Now().UTC()
-	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
+	callCtx := ctx
+	if isOwnerRelay(msg) {
+		callCtx = supervisequeue.WithOwnerSafetyBypass(ctx)
+	}
+	if err := s.call(callCtx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
 			go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
@@ -1835,27 +1839,20 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		at := msg.Due.In(s.location(ctx))
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s", name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
-	safetyHeld := s.relays.setup.SafetyHold().Blocks(c)
-	interject := !safetyHeld && effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
+	interject := effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
 		!s.relayReplacing(c.SessionID) && !s.relayHasUnresolvedSupervision(c.SessionID) &&
 		!s.logicalHistory().DirectionClearInProgress(ctx, c.MachineID, c.SessionID) &&
 		relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(c.SessionID, time.Now()), quote != nil)
 	running := c.Status == proto.StatusWorking || c.Starting
-	if !interject && (running || safetyHeld || s.relayWaitsWith(c.SessionID, msg, cfg.UrgentRelay) || s.logicalHistory().DirectionClearInProgress(ctx, c.MachineID, c.SessionID)) {
+	if !interject && (running || s.relayWaitsWith(c.SessionID, msg, cfg.UrgentRelay) || s.logicalHistory().DirectionClearInProgress(ctx, c.MachineID, c.SessionID)) {
 		n := s.queueRelay(c.SessionID, msg)
 		if n == 0 {
 			return "", errors.New("not queued: the relay queue could not be read or saved; try again shortly")
 		}
 		fanoutAccepted = true
 		s.spawnReported(self, c.SessionID)
-		if !safetyHeld {
-			s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
-		}
+		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.publish(ctx) // the receiver shows it waiting above its composer
-		if safetyHeld {
-			s.notifySafetyRefusalHold(ctx, c.MachineID, c.SessionID)
-			return fmt.Sprintf("%q has automatic updates paused after a safety refusal: the message is queued (%d waiting) until updates resume.%s", name, n, back), nil
-		}
 		if running {
 			s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) for a tool result or delivery after the turn.%s", name, n, back), nil
@@ -1883,7 +1880,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && f != supervisequeue.FailureOriginUnavailable && !(interject && f == relayFailedBusy) {
 		return "", err
 	}
-	if !interject && msg.TriedAt.IsZero() {
+	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil {

@@ -22,6 +22,7 @@ const (
 	a2aWakeCoalescedWaitingReason    = relaypriority.WakeCoalescedWaitingReason
 	a2aTurnInterruptedWaitingReason  = relaypriority.TurnInterruptedWaitingReason
 	a2aWakeModelWaitingReason        = relaypriority.WakeModelWaitingReason
+	a2aSafetyRefusalWaitingReason    = relaypriority.SafetyRefusalWaitingReason
 )
 
 // Wake timing policy. The three windows/caps are constants; SenderMax is a
@@ -238,6 +239,9 @@ func (s *Engine) A2APlanDelivery(ctx context.Context, t *a2aTask, sess proto.Ses
 	to := t.Target()
 	if s.A2ATargetMachineOffline(ctx, to) {
 		return a2aComputerOfflineWaitingReason, true, nil
+	}
+	if s.d.SafetyRefusalHeld(ctx, to.Machine, sess, false) {
+		return a2aSafetyRefusalWaitingReason, false, nil
 	}
 	if sess.Assistant && s.A2AOwnerTurnActive(to.Session, now) && !(t.UrgentInterrupt && t.Interrupt && relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized)) {
 		return a2aOwnerTurnWaitingReason, false, nil

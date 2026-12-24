@@ -63,6 +63,7 @@ type a2aHopPorts struct {
 	CommitCardShownInTurnWake     func(to, id string, at time.Time)
 	UndoCardShownInTurn           func(to, id string, at, prevSince, prevInTurn time.Time) bool
 	OwnerTurnActive               func(sessionID string, now time.Time) bool
+	SafetyRefusalHeld             func(ctx context.Context, machine string, sess proto.Session, notify bool) bool
 	CheckHop                      func(ctx context.Context, from, to a2ahop.Ref, now time.Time, fromMain bool, maxHops int, verify a2ahop.HopVerifier) (hop int, answer bool, err error)
 	ConsumeHopAnswer              func(ctx context.Context, fromSession string)
 	RecordDeliveredHop            func(ctx context.Context, t *a2ahop.Task, e a2ahop.Event)
@@ -295,6 +296,13 @@ func (h a2aHopHost) UndoCardShownInTurn(to, id string, at, prevSince, prevInTurn
 
 func (h a2aHopHost) OwnerTurnActive(sessionID string, now time.Time) bool {
 	return h.a2aHopPorts.OwnerTurnActive(sessionID, now)
+}
+
+func (h a2aHopHost) SafetyRefusalHeld(ctx context.Context, machine string, sess proto.Session, notify bool) bool {
+	if h.a2aHopPorts.SafetyRefusalHeld == nil {
+		return false
+	}
+	return h.a2aHopPorts.SafetyRefusalHeld(ctx, machine, sess, notify)
 }
 
 func (h a2aHopHost) CheckHop(ctx context.Context, from, to a2ahop.Ref, now time.Time, fromMain bool, maxHops int, verify a2ahop.HopVerifier) (hop int, answer bool, err error) {

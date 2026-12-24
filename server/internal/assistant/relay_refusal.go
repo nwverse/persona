@@ -2,11 +2,7 @@ package assistant
 
 import (
 	"context"
-	"errors"
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"slices"
 	"strings"
 	"time"
 
@@ -52,37 +48,8 @@ func sendNotTaken(err error) bool {
 
 var relayErrCode = supervisequeue.ErrorCode
 
-// viewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
-// pending for retry, together with the localized waiting reason shown on the card.
 func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
-	if err == nil {
-		return false, ""
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, ErrNoDevice) {
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	}
-	code, coded := relayErrCode(err)
-	if !coded {
-		return false, ""
-	}
-	switch code {
-	case assistantwire.CodeConversationBusy, "adapter_busy":
-		if undeliveredbg.ErrReason(err) == logicalSwitchingReason {
-			return true, i18n.T(lang, "assistant-undelivered.switch_pending")
-		}
-		if blocker, tasks, count := undeliveredbg.ErrBackgroundTasks(err); blocker == proto.UndeliveredBlockerBackgroundTasks {
-			return true, undeliveredbg.BackgroundTasksReason(lang, tasks, count, time.Now().UTC())
-		}
-		return true, i18n.T(lang, "assistant-undelivered.busy")
-	case assistantwire.CodeConversationCompacting:
-		return true, i18n.T(lang, "assistant-undelivered.compacting")
-	case assistantwire.CodeUndeliveredAhead:
-		return true, i18n.T(lang, "assistant-undelivered.behind")
-	case CodeMachineOffline, assistantwire.CodeNoDevice, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", "handover":
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	default:
-		return false, ""
-	}
+	return undeliveredbg.ViewActionRetryable(lang, err, ErrNoDevice, relayErrCode, logicalSwitchingReason, CodeMachineOffline, time.Now().UTC())
 }
 
 // roleChangeBusy is the node's specific refusal to replace a still-working process after its task-follow-up role
@@ -192,7 +159,7 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 	return false, push
 }
 
-// moveRelay queues msg, which another conversation refused, for conversation to instead, once: a copy already
+// moveRelay queues msg, which another conversation refused, for conversation to instead, once.
 func (s *Service) moveRelay(to string, msg relayMsg) bool {
 	b := &s.relays
 	b.mu.Lock()
@@ -200,23 +167,14 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 	if !s.relayLocked(context.Background()) {
 		return false
 	}
-	msg.clearAttemptState() // no try of it went to to
-	id := relayMsgID(to, msg)
+	msg.clearAttemptState()
 	q := b.st.Queue[to]
-	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {
-		return true
-	}
 	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(q)+1
-	b.st.Queue[to] = supervisequeue.InsertQueued(q, msg, b.draining[to] || len(q) > 0 && isRelayHeadPinned(q[0]), relayQueueTier)
-	if s.saveRelayLocked() != nil {
-		b.st.Queue[to] = q
-		if len(q) == 0 {
-			delete(b.st.Queue, to)
-		}
-		return false
+	inserted, ok := supervisequeue.MoveRelayIntoQueue(b.st.Queue, to, msg, b.draining[to], len(q) > 0 && isRelayHeadPinned(q[0]), relayMsgID, relayQueueTier, s.saveRelayLocked)
+	if inserted {
+		go s.releaseHeldAsks(to)
 	}
-	go s.releaseHeldAsks(to) // as queueRelay: a turn to holds with its own question lets go of it for the answer
-	return true
+	return ok
 }
 
 // reportRelayRefused pushes the owner that conversation to refused a message of kind tool for good (code): it was not

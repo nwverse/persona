@@ -2802,11 +2802,13 @@ var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
 type safetyRefusalHoldHost interface {
 	SafetyRefusalBlocks(ctx context.Context, machine, id string) bool
-	ConsumeSafetyRefusalRelease(id string) bool
 	NotifySafetyRefusalHeld(ctx context.Context, machine, id string)
 }
 
 func taskSafetyRefusalTarget(task Task) (machine, sid string, ok bool) {
+	if task.startsFresh() {
+		return "", "", false
+	}
 	if task.ContinuesSource() && task.SessionID != "" {
 		return task.MachineID, task.SessionID, true
 	}
@@ -2816,30 +2818,55 @@ func taskSafetyRefusalTarget(task Task) (machine, sid string, ok bool) {
 	return "", "", false
 }
 
-func taskSafetyRefusalHeld(ctx context.Context, host Host, task Task, consume bool) bool {
+func taskSafetyRefusalBlocked(ctx context.Context, host Host, task Task) (machine, sid string, blocked bool) {
 	machine, sid, ok := taskSafetyRefusalTarget(task)
 	if !ok {
-		return false
+		return "", "", false
 	}
 	if h, ok := host.(safetyRefusalHoldHost); ok {
 		if h.SafetyRefusalBlocks(ctx, machine, sid) {
-			h.NotifySafetyRefusalHeld(ctx, machine, sid)
-			return true
+			return machine, sid, true
 		}
-		if consume {
-			if sess, found := host.Session(ctx, machine, sid); found && safetyrefusal.SessionRefused(sess) {
-				h.ConsumeSafetyRefusalRelease(sid)
-			}
-		}
-		return false
+		return "", "", false
 	}
 	if sess, found := host.Session(ctx, machine, sid); found && safetyrefusal.SessionRefused(sess) {
-		return true
+		return machine, sid, true
 	}
-	return false
+	return "", "", false
 }
 
-// HeldDueForConversation reports how many enabled scheduled tasks targeting conv are currently due or held.
+// rearmSafetyHeldTask restores an already-admitted scheduled task whose delivery was refused pre-write by the central
+// safety-refusal hold gate, so it stays waiting cleanly instead of failing as busy.
+func (c *Component) rearmSafetyHeldTask(ctx context.Context, t Task, due time.Time) {
+	sc, err := c.LockedSchedule(ctx)
+	if err != nil {
+		return
+	}
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(t.ID)
+	if i < 0 {
+		return
+	}
+	changed := false
+	switch sc.Tasks[i].Repeat {
+	case RepeatOnce:
+		if !sc.Tasks[i].Enabled {
+			sc.Tasks[i].Enabled = true
+			changed = true
+		}
+	case RepeatInterval:
+		if !due.IsZero() && sc.Tasks[i].At.After(due) {
+			sc.Tasks[i].At = due
+			changed = true
+		}
+	}
+	if changed {
+		_ = c.SaveLocked(sc, sc.Tasks)
+	}
+}
+
+// HeldDueForConversation reports how many enabled scheduled tasks targeting conv are currently due at now.
+// Future schedules that are not due yet are never counted as waiting updates.
 func (c *Component) HeldDueForConversation(ctx context.Context, conv string, now time.Time) int {
 	if conv == "" {
 		return 0
@@ -2857,10 +2884,6 @@ func (c *Component) HeldDueForConversation(ctx context.Context, conv string, now
 		}
 		_, sid, ok := taskSafetyRefusalTarget(t)
 		if !ok || sid != conv {
-			continue
-		}
-		if _, held := sc.held[t.ID]; held {
-			count++
 			continue
 		}
 		switch t.Repeat {
@@ -2891,31 +2914,25 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 		lang: func() i18n.Lang { return c.lang(ctx) },
 		blocked: func(task Task) bool {
 			return taskSpaceDisabled(c.host, task) ||
-				task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID) ||
-				taskSafetyRefusalHeld(ctx, c.host, task, false)
+				task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
+		},
+		safetyHold: func(task Task) (string, string, bool) {
+			return taskSafetyRefusalBlocked(ctx, c.host, task)
 		},
 		backoff:   func(task Task) (bool, bool) { return c.emptyHoldOf(ctx, task, now) },
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
 		ownerHold: ownerHold,
 		retire:    func(task Task) bool { return c.host.KeepWorkoutReceipt(ctx, task) == nil },
 	})
-	if h, ok := c.host.(safetyRefusalHoldHost); ok && len(batch.due) > 0 {
-		// Consume a one-shot safety-refusal release credit on the first admitted due task for each refused conversation.
-		for _, d := range batch.due {
-			if machine, sid, ok := taskSafetyRefusalTarget(d.t); ok {
-				if sess, found := c.host.Session(ctx, machine, sid); found && safetyrefusal.SessionRefused(sess) {
-					h.ConsumeSafetyRefusalRelease(sid)
-				}
-			}
-		}
-	}
 	c.pruneBusyHolds(batch.busy)
 	if !batch.changed {
 		sc.Mu.Unlock()
+		c.notifySafetyHeldTargets(ctx, batch.safetyHeld)
 		return
 	}
 	pendingDispatches, err := c.admitDueLocked(ctx, sc, batch, now)
 	sc.Mu.Unlock()
+	c.notifySafetyHeldTargets(ctx, batch.safetyHeld)
 	if err != nil {
 		c.logf("admit scheduled tasks: %v", err)
 		return
@@ -2941,6 +2958,21 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 			defer sc.endInflight()
 			_, _ = c.runTaskTracked(d.t, d.due, now, false, false, &scheduledDispatchTracker{ctx: ctx, occurrence: now})
 		}()
+	}
+}
+
+func (c *Component) notifySafetyHeldTargets(ctx context.Context, targets [][2]string) {
+	h, ok := c.host.(safetyRefusalHoldHost)
+	if !ok || len(targets) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for _, t := range targets {
+		if seen[t[1]] {
+			continue
+		}
+		seen[t[1]] = true
+		h.NotifySafetyRefusalHeld(ctx, t[0], t[1])
 	}
 }
 

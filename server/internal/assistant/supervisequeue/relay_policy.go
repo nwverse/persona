@@ -173,7 +173,7 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 	if strings.Contains(err.Error(), "is gone") {
 		return FailureGone
 	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, ErrSafetyRefusalHeld) {
 		return FailureNotNow
 	}
 	var re *rpc.Error
@@ -223,7 +223,7 @@ func SendNotTaken(err error, failure int, code, machineOfflineCode string) bool 
 	case FailureSetup, FailureGone, FailureOriginUnavailable:
 		return true
 	case FailureNotNow:
-		return unwritten || errors.Is(err, apierr.ErrOffline) || code == machineOfflineCode || code == devicewire.CodeNodeReconnecting
+		return unwritten || errors.Is(err, ErrSafetyRefusalHeld) || errors.Is(err, apierr.ErrOffline) || code == machineOfflineCode || code == devicewire.CodeNodeReconnecting
 	case FailureLocal:
 		return unwritten || !errors.Is(err, context.Canceled)
 	}
@@ -419,6 +419,15 @@ const UsageLimitUnknownRecheck = 5 * time.Minute
 // HoldForSessionInto applies HoldForSessionAt and records the earliest retry wait in held when bounded by a usage
 // limit reset (or UsageLimitUnknownRecheck when the reset timestamp is absent/unparseable).
 func HoldForSessionInto(held map[string]time.Duration, id string, row *proto.Session, supervision, continuation bool, now time.Time) bool {
+	return HoldForSessionIntoWithOwner(held, id, row, supervision, continuation, false, now)
+}
+
+// HoldForSessionIntoWithOwner is HoldForSessionInto with owner-message awareness: owner answers and quoted owner words
+// are never held by a provider safety refusal, while continuation-on-blocked and non-safety rules still apply.
+func HoldForSessionIntoWithOwner(held map[string]time.Duration, id string, row *proto.Session, supervision, continuation, owner bool, now time.Time) bool {
+	if owner && row != nil && safetyrefusal.SessionRefused(*row) {
+		return continuation && row.Status == proto.StatusBlocked
+	}
 	if !HoldForSessionAt(row, supervision, continuation, now) {
 		return false
 	}
