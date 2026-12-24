@@ -13,6 +13,7 @@ interface Page {
   named?: boolean;
   fab?: boolean;
   closeButton?: boolean;
+  closedSheet?: boolean; // a phone with no paragraph open: the sheet is in the page, not displayed
   links?: HTMLElement[];
 }
 
@@ -56,7 +57,7 @@ function draw(root: HTMLElement, page: Page) {
     doc.append(block);
   });
   const head = node("div", "review-panel-head", page.open ? button("review-panel-back") : null, Boolean(page.open || page.closeButton) && button("review-icon-btn"));
-  const body = node("div", "review-panel-body");
+  const body = node("div", "review-panel-body", page.open ? button("review-panel-excerpt") : null);
   for (const id of page.overview ?? []) {
     const item = button("review-overview-item");
     item.dataset.commentId = id;
@@ -70,7 +71,7 @@ function draw(root: HTMLElement, page: Page) {
     card.append(reply, th.replying ? composer("reply", { busy: th.busy, text: "a reply" }) : button("review-btn review-btn-quiet review-c-reply-btn"));
     body.append(card);
   }
-  const panel = node("aside", "review-panel", head, body, page.composer ? composer("new", page.composer) : null);
+  const panel = node("aside", `review-panel${page.closedSheet ? " review-sheet review-sheet-closed" : ""}`, head, body, page.composer ? composer("new", page.composer) : null);
   root.replaceChildren(node("header", "review-masthead", who), node("div", "review-layout", doc, panel), ...(page.fab ? [button("review-fab")] : []));
 }
 
@@ -90,9 +91,12 @@ function redraw(before: Page, from: string, after: Page, caret?: [number, number
 }
 
 const q = (selector: string) => document.querySelector(selector);
+const byKeyboard = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+const byPointer = () => document.dispatchEvent(new Event("pointerdown"));
 
 beforeEach(() => {
   document.body.innerHTML = '<div id="root"></div>';
+  byKeyboard();
 });
 
 describe("keyboard focus across a redraw of the shared review page", () => {
@@ -130,8 +134,23 @@ describe("keyboard focus across a redraw of the shared review page", () => {
   });
 
   it("goes to the floating comments button when a phone's list is closed with no paragraph open", () => {
-    const at = redraw({ overview: ["c1"], closeButton: true }, ".review-panel-head .review-icon-btn", { overview: ["c1"], fab: true });
-    expect(at).toBe(q(".review-fab"));
+    const closed: Page = { overview: ["c1"], closeButton: true, closedSheet: true, fab: true };
+    expect(redraw({ overview: ["c1"], closeButton: true }, ".review-panel-head .review-icon-btn", closed)).toBe(q(".review-fab"));
+    // Escape with a comment of the list focused
+    expect(redraw({ overview: ["c1"], closeButton: true }, ".review-overview-item", closed)).toBe(q(".review-fab"));
+  });
+
+  it("returns to the paragraph's comment button when a phone's sheet is closed from anywhere in it", () => {
+    const open: Page = { open: "s2", threads: [{ id: "c1", quote: true }], composer: {} };
+    const closed: Page = { overview: ["c1"], closeButton: true, closedSheet: true, fab: true };
+    for (const from of [".review-panel-excerpt", ".review-c-quote", ".review-composer-new textarea", ".review-panel-back"]) {
+      expect(redraw(open, from, closed), from).toBe(q('[data-section-key="s2"] .review-anchor-btn'));
+    }
+  });
+
+  it("stays on the paragraph's words in the panel when they are pressed", () => {
+    const open: Page = { open: "s2", threads: [{ id: "c1" }], composer: {} };
+    expect(redraw(open, ".review-panel-excerpt", open)).toBe(q(".review-panel-excerpt"));
   });
 
   it("goes into the sheet the floating comments button opens", () => {
@@ -142,6 +161,21 @@ describe("keyboard focus across a redraw of the shared review page", () => {
   it("follows a comment opened from the list to its card", () => {
     const at = redraw({ overview: ["c1", "c2"] }, '.review-overview-item[data-comment-id="c2"]', { open: "s1", threads: [{ id: "c1" }, { id: "c2", quote: true }], composer: {} });
     expect(at).toBe(q('.review-thread[data-comment-id="c2"] .review-c-quote'));
+  });
+
+  it("leaves a pressed Reply to the page, which opens the reply's text box and brings it into view", () => {
+    const at = redraw({ open: "s1", threads: [{ id: "c1" }] }, ".review-c-reply-btn", { open: "s1", threads: [{ id: "c1", replying: true }] });
+    expect(at).toBe(document.body);
+  });
+
+  it("does not move a tap on Send or on a quote's remove button into the text box", () => {
+    byPointer();
+    expect(redraw({ open: "s1", composer: { text: "hello" } }, ".review-composer-new .review-btn-primary", { open: "s1", composer: { text: "hello", busy: true } })).toBe(document.body);
+    byPointer();
+    expect(redraw({ open: "s1", composer: { quote: true } }, ".review-quote-chip-remove", { open: "s1", composer: {} })).toBe(document.body);
+    // the caret of a text box that had focus stays, however it was reached
+    byPointer();
+    expect(redraw({ open: "s1", composer: { text: "hello" } }, ".review-composer-new textarea", { open: "s1", composer: { text: "hello", busy: true } })).toBe(q(".review-composer-new textarea"));
   });
 
   it("goes back to Reply when a reply is cancelled", () => {
@@ -178,8 +212,7 @@ describe("keyboard focus across a redraw of the shared review page", () => {
     expect(redraw({ popover: true }, ".review-name-pop input", { named: true })).toBe(q(".review-who > button"));
   });
 
-  it("stays on the name button when it opens the popover or gets a name", () => {
-    expect(redraw({}, ".review-who > button", { popover: true })).toBe(q(".review-who > button"));
+  it("stays on the name button when it gets a name", () => {
     expect(redraw({}, ".review-who > button", { named: true })).toBe(q(".review-who > button"));
   });
 

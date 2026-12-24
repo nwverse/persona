@@ -36,6 +36,7 @@ function scopeOf(node: Element): Scope {
   if (node.closest(".review-name-pop")) return { name: "pop", selector: ".review-name-pop" };
   if (node.closest(".review-who")) return { name: "who", selector: ".review-who" };
   if (node.closest(".review-panel-head")) return { name: "head", selector: ".review-panel-head" };
+  if (node.closest(".review-panel")) return { name: "panel", selector: ".review-panel" };
   const block = node.closest<HTMLElement>(".review-block[data-section-key]");
   if (block) {
     const key = block.dataset.sectionKey ?? "";
@@ -54,7 +55,17 @@ function controls(root: Element, scope: Scope): HTMLElement[] {
 }
 
 function usable(node: HTMLElement | null | undefined): node is HTMLElement {
-  return Boolean(node) && !(node as HTMLButtonElement).disabled && !node!.hidden;
+  // a phone's closed sheet is still in the page, not displayed
+  return Boolean(node) && !(node as HTMLButtonElement).disabled && !node!.hidden && !node!.closest(".review-sheet-closed");
+}
+
+const isField = (node: Element) => node.tagName === "TEXTAREA" || node.tagName === "INPUT";
+
+// Focus moves into a text box from a button only for the keyboard: after a tap it would open the on-screen keyboard.
+let keyboard = false;
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", () => { keyboard = true; }, true);
+  document.addEventListener("pointerdown", () => { keyboard = false; }, true);
 }
 
 /** Call before the page is built again (building it already moves the document's nodes). */
@@ -96,11 +107,17 @@ function scopeFor(mark: FocusMark): Scope {
   if (kind === "pop") return { name: mark.scope, selector: ".review-name-pop" };
   if (kind === "who") return { name: mark.scope, selector: ".review-who" };
   if (kind === "head") return { name: mark.scope, selector: ".review-panel-head" };
+  if (kind === "panel") return { name: mark.scope, selector: ".review-panel" };
   return { name: mark.scope, selector: "" };
 }
 
 /** The control to focus in the new page for a mark taken in the old one; null when there is none. */
 export function focusTarget(root: Element, mark: FocusMark): HTMLElement | null {
+  const target = standIn(root, mark);
+  return target && isField(target) && !isField(mark.node) && !keyboard ? null : target;
+}
+
+function standIn(root: Element, mark: FocusMark): HTMLElement | null {
   if (root.contains(mark.node) && usable(mark.node)) return mark.node;
   const [kind, ...rest] = mark.scope.split(":");
   const id = rest.join(":");
@@ -122,6 +139,8 @@ export function focusTarget(root: Element, mark: FocusMark): HTMLElement | null 
   if (usable(same)) return same;
 
   if (kind === "thread") {
+    // Reply opens its own text box and brings it into view
+    if (mark.role.includes("review-c-reply-btn")) return null;
     // a reply on its way keeps the caret in its box; a closed reply leaves its Reply button
     return own.find((n) => n.tagName === "TEXTAREA" && usable(n))
       ?? own.find((n) => n.classList.contains("review-c-reply-btn") && usable(n))
@@ -131,7 +150,7 @@ export function focusTarget(root: Element, mark: FocusMark): HTMLElement | null 
   if (kind === "new") return own.find((n) => n.tagName === "TEXTAREA" && usable(n)) ?? panelDoor(root, mark);
   if (kind === "pop" || kind === "who") return first(".review-who > button");
   if (kind === "block") return anchorOf(root, id);
-  if (kind === "head") return own.find(usable) ?? panelDoor(root, mark);
+  if (kind === "head" || kind === "panel") return own.find(usable) ?? panelDoor(root, mark);
   // the floating comments button opens the sheet
   if (mark.role.includes("review-fab")) return first(".review-panel-head button") ?? first(".review-panel button");
   return null;
