@@ -77,8 +77,19 @@ func TestDispatchEndsAnOlderExternalWait(t *testing.T) {
 		{"external", WaitingKindExternal, ""},
 		{"owner", WaitingKindOwnerDecision, WaitingKindOwnerDecision},
 	} {
+		var before int64 // the revision the dispatch starts from
+		at0 := func(id string) error {
+			row, err := d.GetTodo(ctx, id)
+			if err == nil {
+				before = row.StateRevision
+			}
+			return err
+		}
 		for how, dispatch := range map[string]func(id string) (*TodoRow, *TodoRun, error){
 			"takeover": func(id string) (*TodoRow, *TodoRun, error) {
+				if err := at0(id); err != nil {
+					return nil, nil, err
+				}
 				row, run, err := d.TakeTodoRun(ctx, id, true, nil)
 				return row, &run, err
 			},
@@ -86,11 +97,17 @@ func TestDispatchEndsAnOlderExternalWait(t *testing.T) {
 				if _, err := d.QueueTodoRun(ctx, id, true, nil); err != nil {
 					return nil, nil, err
 				}
+				if err := at0(id); err != nil {
+					return nil, nil, err
+				}
 				row, run, err := d.TakeTodoRun(ctx, id, true, nil)
 				return row, &run, err
 			},
 			"retry": func(id string) (*TodoRow, *TodoRun, error) {
 				if _, err := d.FailTodo(ctx, id, "Launch failed", at.Add(time.Minute)); err != nil {
+					return nil, nil, err
+				}
+				if err := at0(id); err != nil {
 					return nil, nil, err
 				}
 				return d.RetryTodo(ctx, id, at.Add(2*time.Minute))
@@ -108,8 +125,15 @@ func TestDispatchEndsAnOlderExternalWait(t *testing.T) {
 				if err != nil || stored.WaitingKind != tc.left || (stored.WaitingOn == "") != (tc.left == "") {
 					t.Fatalf("stored wait = %q %q, %v; want %q", stored.WaitingKind, stored.WaitingOn, err, tc.left)
 				}
-				if row.WaitingKind != stored.WaitingKind || row.WaitingOn != stored.WaitingOn || row.StateRevision > stored.StateRevision {
+				if row.WaitingKind != stored.WaitingKind || row.WaitingOn != stored.WaitingOn || row.StateRevision != stored.StateRevision {
 					t.Fatalf("answered %+v, stored %+v", row, stored)
+				}
+				advanced := int64(1) // once for a dispatch that changed anything
+				if how == "takeover of a queued one" && tc.left != "" {
+					advanced = 0
+				}
+				if stored.StateRevision != before+advanced {
+					t.Fatalf("revision %d after %d, want one more only for a change", stored.StateRevision, before)
 				}
 				if got := readTodoState(t, d, id).State; got.ExecutionState != "queued" || got.RunEpoch != run.RunEpoch {
 					t.Fatalf("dispatched = %+v, run %+v", got, run)

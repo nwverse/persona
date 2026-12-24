@@ -475,16 +475,18 @@ func (d *DB) queueTodoRun(ctx context.Context, id string, restart bool, expected
 				change.Lifecycle = "open"
 			}
 		}
-		if change.ExecutionState != "" || putOff {
+		written := change.ExecutionState != "" || putOff
+		if written {
 			if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy}); err != nil {
 				return err
 			}
+			cur.StateRevision = edit.row.revision
 			run = edit.run()
 		}
 		if !take {
 			return nil
 		}
-		return endExternalWaitTx(ctx, tx, cur)
+		return endExternalWaitTx(ctx, tx, cur, written)
 	})
 	return row, run, err
 }
