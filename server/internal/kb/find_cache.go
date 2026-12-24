@@ -81,6 +81,10 @@ type findCache struct {
 	walk      *dirWalk
 	walkBytes int64        // under walkMu: retained pointer arrays in walk and scratch
 	scratch   [2][]*dirEnt // the files and days a walk gathers, reused by the next one
+	// staleChecked says whether this walkGen was scanned for listings from an older walk. Once none remain,
+	// same-generation eviction can take any key without another map-wide search for a stale one.
+	staleChecked    bool
+	staleCheckedGen uint64
 
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
 	reads atomic.Int64
@@ -155,10 +159,10 @@ func (c *findCache) trimToWalkBudgetLocked() {
 }
 
 // accountWalkLocked estimates the pointer arrays retained by the walk, its search order and the reusable scratch.
-func (c *findCache) accountWalkLocked(w *dirWalk) {
+func (c *findCache) accountWalkLocked() {
 	n := findWalkFixedBytes
 	adding := func(entries []*dirEnt) { n += int64(cap(entries)) * 8 }
-	if w != nil {
+	if w := c.walk; w != nil {
 		adding(w.files)
 		adding(w.days)
 		adding(w.all)
@@ -332,20 +336,22 @@ func (c *findCache) removeDirLocked(dir string) bool {
 // evictDirLocked removes one cached directory, preferring listings the current walk did not visit. exclude keeps the
 // listing being inserted when every other directory is already gone. It reports whether anything was removed.
 func (c *findCache) evictDirLocked(exclude string) bool {
-	var victim string
-	for dir, l := range c.dirs {
-		if dir == exclude {
-			continue
+	if !c.staleChecked || c.staleCheckedGen != c.walkGen {
+		for dir, l := range c.dirs {
+			if dir != exclude && l.gen != c.walkGen {
+				return c.removeDirLocked(dir)
+			}
 		}
-		if l.gen != c.walkGen {
-			victim = dir
-			break
-		}
-		if victim == "" {
-			victim = dir
+		c.staleChecked = true
+		c.staleCheckedGen = c.walkGen
+	}
+	// No older generation remains: the first other key is enough (O(1) map iteration for a non-empty map).
+	for dir := range c.dirs {
+		if dir != exclude {
+			return c.removeDirLocked(dir)
 		}
 	}
-	return victim != "" && c.removeDirLocked(victim)
+	return false
 }
 
 func (c *findCache) pruneDirsLocked(gen uint64) bool {

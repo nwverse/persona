@@ -24,7 +24,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { lazyDialog } from "../LazyOverlay";
 import { clock, loadTone, Quiet, Rule } from "./MorningParts";
 import { KBStatsSummary } from "./KBStatsSummary";
-import { kbCountsPending, type KBStats } from "./kb-stats";
+import { kbCountsPending, kbPendingRetryDelay, type KBStats } from "./kb-stats";
 import { FleetCpuChart } from "./charts/FleetCpuChart";
 import { PushGradingChart } from "./charts/PushGradingChart";
 import { TodoStatusChart } from "./charts/TodoStatusChart";
@@ -253,13 +253,20 @@ export function Knowledge() {
   useEffect(() => {
     if (!hasStats) return;
     let alive = true;
+    let pendingAttempt = 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const load = () => {
       void api<KBStats>("/kb/stats").then((r) => {
         if (!alive) return;
         setStats(r);
-        // A cold hub counts in the background; refresh this small summary until the first real counts arrive.
-        if (kbCountsPending(r)) retry = setTimeout(load, 3000);
+        // A cold hub counts in the background; poll this small summary until the first real counts arrive, with
+        // exponential backoff while the response remains explicitly not ready.
+        if (kbCountsPending(r)) {
+          retry = setTimeout(load, kbPendingRetryDelay(pendingAttempt));
+          pendingAttempt++;
+        } else {
+          pendingAttempt = 0;
+        }
       }, () => {});
     };
     load();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { kbCountLabel, kbCountsPending, type KBStats } from "./kb-stats";
+import { kbCountLabel, kbCountsPending, kbPendingRetryDelay, type KBStats } from "./kb-stats";
 
 const total = (count: number) => `${count} entries`;
 const label = (stats: Pick<KBStats, "entries" | "counts_ready" | "counts_pending">) =>
@@ -33,5 +33,9 @@ describe("knowledge overview count state", () => {
     const legacyZero: KBStats = { entries: { total: 0 } };
     expect(kbCountsPending(legacyZero)).toBe(false);
     expect(label(legacyZero)).toBe("0 entries");
+  });
+
+  it("backs off pending polling from 3 seconds to a 30-second ceiling", () => {
+    expect([0, 1, 2, 3, 4, 10].map(kbPendingRetryDelay)).toEqual([3000, 6000, 12000, 30000, 30000, 30000]);
   });
 });

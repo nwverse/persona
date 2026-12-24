@@ -110,6 +110,55 @@ func (idx *entryIndex) evictEntryRowsToLocked(rowBudget int64) {
 	}
 }
 
+// balanceEntryRowsLocked shrinks the larger side toward its fair half until both row sets fit their shared budget.
+// Shrinking the larger side first prevents an index that filled the cache earlier from permanently starving the
+// other one. s.metaMu is held.
+func (s *Store) balanceEntryRowsLocked(rowBudget int64) {
+	if rowBudget < 0 {
+		rowBudget = 0
+	}
+	for s.projectList.bytes+s.peopleList.bytes > rowBudget {
+		idx, other := &s.projectList, &s.peopleList
+		if other.bytes > idx.bytes {
+			idx, other = other, idx
+		}
+		if idx.bytes == 0 {
+			return
+		}
+		target := rowBudget / 2
+		if idx.bytes <= target {
+			target = rowBudget - other.bytes
+		}
+		if target < 0 {
+			target = 0
+		}
+		before := idx.bytes
+		idx.evictEntryRowsToLocked(target)
+		if idx.bytes == before {
+			other.evictEntryRowsToLocked(0)
+		}
+	}
+}
+
+// prepareEntryRowsForUpdateLocked makes room for an update to idx. If the other index exceeds its fair half, it
+// gives LRU rows back before idx is bounded, so a full first index cannot pin the second one at zero. It returns
+// the resulting byte allowance for idx. s.metaMu is held.
+func (s *Store) prepareEntryRowsForUpdateLocked(idx *entryIndex, rowBudget int64) int64 {
+	other := s.otherEntryIndex(idx)
+	fair := rowBudget / 2
+	if other.bytes > fair {
+		other.evictEntryRowsToLocked(fair)
+	}
+	ownBudget := rowBudget - other.bytes
+	if ownBudget < 0 {
+		ownBudget = 0
+	}
+	if idx.bytes > ownBudget {
+		idx.evictEntryRowsToLocked(ownBudget)
+	}
+	return ownBudget
+}
+
 // SetEntryIndexCacheBytes sets the shared byte-level LRU cap for the Store's people and project listing caches,
 // immediately evicting excess catalogs and rows. Non-positive values restore the default.
 func (s *Store) SetEntryIndexCacheBytes(maxBytes int64) {
@@ -117,16 +166,15 @@ func (s *Store) SetEntryIndexCacheBytes(maxBytes int64) {
 		maxBytes = defaultEntryIndexCacheBytes
 	}
 	s.entryBudget.maxBytes.Store(maxBytes)
-	s.projectList.budget = &s.entryBudget
-	s.peopleList.budget = &s.entryBudget
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	// Both indexes read their budget while metaMu is held; publishing the pointers inside the same critical
+	// section avoids a race with an in-flight indexedEntries call.
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
 	s.trimEntryCatalogsLocked(maxBytes)
 	rowBudget := maxBytes - s.projectList.catalogBytes - s.peopleList.catalogBytes
-	for _, idx := range []*entryIndex{&s.projectList, &s.peopleList} {
-		other := s.otherEntryIndex(idx)
-		idx.evictEntryRowsToLocked(rowBudget - other.bytes)
-	}
+	s.balanceEntryRowsLocked(rowBudget)
 }
 
 func entryBytes(en *Entry) int64 {
@@ -369,10 +417,6 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 	// Both indexes share row room after their catalog reserves. The other index cannot change during this function
 	// because s.metaMu is held, so budgeting against its current bytes keeps their sum under maxBytes.
 	rowBudget := maxBytes - idx.catalogBytes - other.catalogBytes
-	ownBudget := rowBudget - other.bytes
-	if ownBudget < 0 {
-		ownBudget = 0
-	}
 	ranked := make([]*Entry, 0, len(ids))
 	for _, id := range ids {
 		row := changes[id]
@@ -384,6 +428,9 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		}
 	}
 	sort.SliceStable(ranked, func(i, j int) bool { return rankedBefore(ranked[i], ranked[j]) })
+	// Make room only after the returned ranking was assembled: eviction may drop rows from the cache, not from this
+	// answer's complete page. The other index gives back excess above its fair half instead of starving this one.
+	ownBudget := s.prepareEntryRowsForUpdateLocked(idx, rowBudget)
 	for _, id := range ids {
 		if row := changes[id]; row != nil {
 			idx.removeRowLocked(id)
@@ -400,9 +447,6 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		}
 	}
 	idx.evictRowsLocked(ownBudget)
-	if other.bytes > rowBudget {
-		other.evictEntryRowsToLocked(rowBudget - idx.bytes)
-	}
 	idx.zone = zone
 	if len(idx.rows) == len(ids) {
 		idx.complete = true

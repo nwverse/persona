@@ -123,7 +123,7 @@ func (c *Component) maybeRefreshKBDisk(parent context.Context, e *kb.Engine, now
 	}
 	u.mu.Unlock()
 
-	go c.runKBDiskRefresh(rctx, e, done, measureFn, nowFn, maxYield)
+	go c.runKBDiskRefresh(rctx, e, done, cancel, measureFn, nowFn, maxYield)
 	return done
 }
 
@@ -131,12 +131,14 @@ func (c *Component) runKBDiskRefresh(
 	ctx context.Context,
 	e *kb.Engine,
 	done chan struct{},
+	cancel context.CancelFunc,
 	measureFn func(context.Context, *kb.Store, func(context.Context) error) (int64, int64, error),
 	nowFn func() time.Time,
 	maxYield time.Duration,
 ) {
 	u := &c.kbDisk
 	defer func() {
+		cancel() // release the child of the long-lived loop context even after a normal completion
 		u.mu.Lock()
 		if u.done == done {
 			u.refreshing = false

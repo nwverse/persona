@@ -18,6 +18,12 @@ export function kbCountsPending(stats: Pick<KBStats, "counts_ready" | "counts_pe
   return stats.counts_ready === false || stats.counts_pending === true;
 }
 
+/** Pending-count polling backoff: 3s, 6s, 12s, then a 30s ceiling. */
+export function kbPendingRetryDelay(attempt: number): number {
+  const delays = [3000, 6000, 12000, 30000] as const;
+  return delays[Math.min(Math.max(attempt, 0), delays.length - 1)]!;
+}
+
 /** The count part of the summary: an explicit counting state until ready, then the numeric total (including 0). */
 export function kbCountLabel(
   stats: Pick<KBStats, "entries" | "counts_ready" | "counts_pending">,

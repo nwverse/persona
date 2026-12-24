@@ -123,7 +123,7 @@ func (c *Component) maybeRefreshKBCounts(parent context.Context, e *kb.Engine, n
 	}
 	u.mu.Unlock()
 
-	go c.runKBCountsRefresh(rctx, e, done, measureFn, nowFn, maxYield)
+	go c.runKBCountsRefresh(rctx, e, done, cancel, measureFn, nowFn, maxYield)
 	return done
 }
 
@@ -138,12 +138,14 @@ func (c *Component) runKBCountsRefresh(
 	ctx context.Context,
 	e *kb.Engine,
 	done chan struct{},
+	cancel context.CancelFunc,
 	measureFn func(context.Context, *kb.Engine, func(context.Context) error) (map[string]int, error),
 	nowFn func() time.Time,
 	maxYield time.Duration,
 ) {
 	u := &c.kbCounts
 	defer func() {
+		cancel() // release the child of the long-lived loop context even after a normal completion
 		u.mu.Lock()
 		if u.done == done {
 			u.refreshing = false

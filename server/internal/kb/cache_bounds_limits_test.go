@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // EntryCountsWithYield reaches its cooperative checkpoint after 256 chats and propagates the yield's cancellation.
@@ -36,8 +37,9 @@ func TestEntryCountsWithYieldChecksDuringChatScan(t *testing.T) {
 	}
 }
 
-// The search hot working set keeps headroom above the observed ~35-40 MiB use; these caps prevent unbounded growth
-// without forcing cold rereads. The walk is retained when it fits rather than unloaded on an idle timer.
+// The search hot caches retain generous headroom for a large synthetic working set while preventing unbounded
+// growth. These are mechanism defaults, not deployment measurements; a fitting walk is kept instead of being
+// unloaded on an idle timer.
 func TestFindSearchCacheDefaultsProtectWarmReads(t *testing.T) {
 	if findCacheBytes < 56<<20 {
 		t.Fatalf("find text cap = %d, want >= 56 MiB", findCacheBytes)
@@ -121,6 +123,9 @@ func TestEntryIndexesShareOneByteBudget(t *testing.T) {
 	if s.projectList.complete || s.projectList.ranked != nil {
 		t.Fatal("evicted project index kept a complete ranking")
 	}
+	if s.projectList.bytes == 0 || s.peopleList.bytes == 0 {
+		t.Fatalf("unbalanced eviction starved one index: project=%d people=%d", s.projectList.bytes, s.peopleList.bytes)
+	}
 
 	ro, err := OpenReadOnly(t.TempDir())
 	if err != nil {
@@ -128,6 +133,30 @@ func TestEntryIndexesShareOneByteBudget(t *testing.T) {
 	}
 	if ro.projectList.budget != &ro.entryBudget || ro.peopleList.budget != &ro.entryBudget {
 		t.Fatal("read-only store did not use the shared entry-index budget")
+	}
+}
+
+// A first index that already filled the budget must yield its excess fair half when the other kind is queried, so
+// the second index is not permanently pinned at zero rows.
+func TestEntryIndexSecondSideGetsFairRoom(t *testing.T) {
+	s := &Store{}
+	s.entryBudget.maxBytes.Store(8192)
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	addSyntheticEntryRows(&s.projectList, "project", 20, 300) // 6000: fits the total but exceeds one fair half
+
+	s.metaMu.Lock()
+	ownBudget := s.prepareEntryRowsForUpdateLocked(&s.peopleList, 8192)
+	addSyntheticEntryRows(&s.peopleList, "person", 20, 300)
+	s.peopleList.evictEntryRowsToLocked(ownBudget)
+	s.metaMu.Unlock()
+
+	total := s.projectList.bytes + s.peopleList.bytes
+	if total > 8192 {
+		t.Fatalf("two indexes use %d bytes, want <= 8192", total)
+	}
+	if s.projectList.bytes == 0 || s.peopleList.bytes == 0 {
+		t.Fatalf("first/second index bytes = %d/%d, want both cached", s.projectList.bytes, s.peopleList.bytes)
 	}
 }
 
@@ -197,5 +226,14 @@ func TestItemAliasSnapshotByteCap(t *testing.T) {
 	a.publish(0, 0, map[string]string{"one": "doc-1"})
 	if snap := a.snapshot[0].Load(); snap == nil || len(snap.names) != 1 {
 		t.Fatal("small alias snapshot was not retained")
+	}
+	a.snapshot[1].Store(&itemAliasSnapshot{
+		at:    time.Now().Add(-itemAliasLookupTTL - time.Second),
+		names: map[string]string{"stale": "doc-stale"},
+		bytes: 128,
+	})
+	a.publish(0, 0, map[string]string{"two": "doc-2"})
+	if snap := a.snapshot[1].Load(); snap != nil {
+		t.Fatal("expired alias snapshot was not cleared")
 	}
 }

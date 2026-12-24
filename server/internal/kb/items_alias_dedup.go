@@ -79,14 +79,22 @@ func (a *itemAliasIndex) publish(kind int, generation uint64, names map[string]s
 	if limit <= 0 {
 		limit = defaultItemAliasCacheBytes
 	}
+	now := time.Now()
 	var total int64
 	for i := range a.snapshot {
 		if i == kind {
 			continue
 		}
-		if snap := a.snapshot[i].Load(); snap != nil {
-			total += snap.bytes
+		snap := a.snapshot[i].Load()
+		if snap == nil {
+			continue
 		}
+		if now.Sub(snap.at) >= itemAliasLookupTTL {
+			// Invalidation and publication share a.mu, so clearing under it cannot race a newer build's publish.
+			a.snapshot[i].Store(nil)
+			continue
+		}
+		total += snap.bytes
 	}
 	if total+size > limit {
 		a.snapshot[kind].Store(nil)
