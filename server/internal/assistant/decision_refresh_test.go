@@ -246,23 +246,22 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 		t.Errorf("the unrefreshed round was raised to the owner: %+v", a)
 	}
 	// Nothing for a day: the owner has it back as it was, and it is pushed once; neither while they put the task off.
-	later := recheckedAt.Add(directionwake.RaiseAgainAfter + time.Minute)
-	if _, err := s.setTodoSomeday(t.Context(), todo.ID, &later); err != nil {
-		t.Fatal(err)
+	putOff := func(until *time.Time) {
+		if _, err := s.setTodoSomeday(t.Context(), todo.ID, until); err != nil {
+			t.Fatal(err)
+		}
 	}
-	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	due, reminded := recheckedAt.Add(directionwake.RaiseAgainAfter), recheckedAt.Add(directionwake.RaiseAgainAfter+directionwake.RemindEvery+time.Hour)
+	later := reminded.Add(time.Minute)
+	putOff(&later)
+	s.sweepDecisionDeadlines(due)
 	requireRefreshNotOwnerFacing(t, s, todo.ID)
-	if _, err := s.setTodoSomeday(t.Context(), todo.ID, nil); err != nil {
-		t.Fatal(err)
-	}
-	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	putOff(nil)
+	s.sweepDecisionDeadlines(due)
 	requireRefreshOwnerFacing(t, s, todo.ID)
-	reminded := recheckedAt.Add(directionwake.RaiseAgainAfter + directionwake.RemindEvery + time.Hour)
-	later = reminded.Add(time.Minute)
-	if _, err := s.setTodoSomeday(t.Context(), todo.ID, &later); err != nil {
-		t.Fatal(err)
-	}
+	putOff(&later)
 	s.sweepDecisionDeadlines(reminded)
+	putOff(nil)
 	if got := len(decidePushes(t, f)); got != pushes+1 || slices.Contains(pendingKinds(s, todo.ID), sigRecheck) {
 		t.Errorf("%d pushes, want %d, and no second recheck: %v", got, pushes+1, pendingKinds(s, todo.ID))
 	}
