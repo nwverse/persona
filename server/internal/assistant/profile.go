@@ -356,10 +356,11 @@ type Settings struct {
 	// The reminders while a meeting records (#22603, meeting_guard_settings.go): after MeetingQuietMinutes with no speech
 	// (nil: 20, 0: never), at MeetingLimitMinutes of recording (nil: 180, 0: never); MeetingQuietAutoEnd ends a quiet
 	// meeting whose reminder nobody answered (nil: off, the owner's default).
-	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
-	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
-	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
-	MeetingRoomWebRead            *bool   `json:"meeting_room_web_read,omitempty"`
+	MeetingQuietMinutes *int  `json:"meeting_quiet_minutes,omitempty"`
+	MeetingLimitMinutes *int  `json:"meeting_limit_minutes,omitempty"`
+	MeetingQuietAutoEnd *bool `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingRoomWebRead  *bool `json:"meeting_room_web_read,omitempty"`
+	assistantwire.MeetingCompanionSettings
 	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
@@ -1477,10 +1478,11 @@ type assistantView struct {
 	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
 	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
 	// The meeting reminders in effect (#22603): minutes (0: never) and the auto-end.
-	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
-	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
-	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
-	MeetingRoomWebRead              bool   `json:"meeting_room_web_read"`
+	MeetingQuietMinutes int  `json:"meeting_quiet_minutes"`
+	MeetingLimitMinutes int  `json:"meeting_limit_minutes"`
+	MeetingQuietAutoEnd bool `json:"meeting_quiet_auto_end"`
+	MeetingRoomWebRead  bool `json:"meeting_room_web_read"`
+	assistantwire.MeetingCompanionView
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1646,6 +1648,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
+		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),

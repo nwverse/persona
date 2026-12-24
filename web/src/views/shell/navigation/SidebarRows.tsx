@@ -541,6 +541,8 @@ type SessionRowProps = { spawned?: boolean; menuLabel?: string; /** The mark at 
   alignDirectionEnd?: boolean;
   /** Allow dragging this eligible Lark-originated conversation from Persona chats into Agents (#37843). */
   moveToAgents?: boolean;
+  /** Running now (#16898): draw the herdr tab name on its own line above the Agent session name. */
+  stackPrefix?: boolean;
   /** What waits on you here when the list counts it itself, in place of the row's own cards: the main chat's count also
    *  takes in what is asked of you outside it, as on its sidebar row (PersonaRow `badge`). */
   waiting?: number };
@@ -589,7 +591,7 @@ function RowTitleEditor({ session, title, onDone }: { session: Session; title: s
   );
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, waiting }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, stackPrefix = false, waiting }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -675,7 +677,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // (the Agents page, wide) keep it at the end.
   const hoverCard = useContext(InSidebarRoot);
   const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
-  const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
+  const tail = [hintFull ? hint : "", stackPrefix ? "" : tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -824,8 +826,9 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const inlineTitleClass = hasInlineTitleMark ? "min-w-0 @max-[264px]:flex-1" : "flex-1";
   // a tab's name or a pane's code (#2, perf) after the title, not before it: the title is what a row is read by. A long
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
-  // truncated past that, and the title gives way
-  const after = prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
+  // truncated past that, and the title gives way. In stacked mode (#16898), the tab name sits on its own line above.
+  const stackedTab = stackPrefix && prefix ? <span data-herdr-tab-line title={prefix} className={prefixClass}>{prefix}</span> : null;
+  const after = !stackPrefix && prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
   // the title, or while it is renamed in place (#36309) the field in its place
   const named = (className: string) => editing
     ? <RowTitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} />
@@ -1078,6 +1081,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       {holdSides && <HoldSides mid={row.machine_id} sid={row.session_id} />}
       {ultra || detail.length > 0 || stall || undelivered || style !== "list" || (thin && subline) || !thin && (workflow || line || sideLine || childLine || plan) ? (
         <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
           {ultra ? (
             <span className="flex min-w-0 items-center gap-1">
               {named(cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : "text-ink-2", st === "unread" && !active && !usageLimitLabel(s) && "font-medium text-ink"))}
@@ -1168,6 +1172,11 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
         <span className={cx("flex items-baseline gap-1.5", inlineTitleClass, titleMin, titleFirst)}>
           {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
           {after}
+        </span>
+      ) : stackedTab ? (
+        <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
+          {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
         </span>
       ) : (
         named(cx(inlineTitleClass, "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))

@@ -229,7 +229,13 @@ export function detectModifiedCategories(
     }
     if (assistant.default_permission_mode && assistant.default_permission_mode !== "default") modified.add("safety");
     if (assistant.owner_reply_approval === true) modified.add("safety");
-    if (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off") modified.add("integrations");
+    if (
+      (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off")
+      || assistant.meeting_live_explainer === true
+      || (typeof assistant.meeting_live_explainer_context === "string" && assistant.meeting_live_explainer_context.trim() !== "")
+      || assistant.meeting_private_ask_enabled === false
+      || (typeof assistant.meeting_private_ask_mode === "string" && assistant.meeting_private_ask_mode !== "direct")
+    ) modified.add("integrations");
     if (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000) modified.add("models");
   }
   const decisions = Array.isArray(assistant?.features)

@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 // EchoTask is Echo for a plan task's persisted resolved-launch snapshot and settled permission mode.
@@ -144,12 +143,12 @@ func EchoLaunchPermission(params map[string]any, capability, resolvedLegacyMode 
 }
 
 // NativeClaims excludes external, folded, gated and outward-facing calls.
-func NativeClaims(ix proto.Interaction) (loop, write, read bool) {
+func NativeClaims(ix proto.Interaction) (loop, write, read, externalRead bool) {
 	if ix.Kind != proto.IxPermission || ix.OutwardWrite || ix.GatedCommand != nil || ix.Agent != "" || ix.MCPServerName != "" || ix.MCPConfigSource != "" {
-		return false, false, false
+		return false, false, false, false
 	}
 	bash := ix.ToolName == "Bash"
-	return ix.LoopPathsVerified && bash, ix.WorkspaceWriteVerified, ix.ReadPathsVerified && bash
+	return ix.LoopPathsVerified && bash, ix.WorkspaceWriteVerified, ix.ReadPathsVerified && bash, ix.ExternalReadVerified && bash
 }
 
 // BashInspection settles a native Bash permission request for the session level. ask leaves it to a person at every
@@ -157,11 +156,7 @@ func NativeClaims(ix proto.Interaction) (loop, write, read bool) {
 // not prove (loopProven covers fixed loop operands, readProven every path it names); its card says so. Otherwise
 // inspection says it only reads in its workspace, and anything else is a write.
 func BashInspection(ix proto.Interaction, loopProven, readProven bool) (inspection, ask, unconfirmed bool) {
-	if bashCommand(ix.ToolInput) == "" {
-		return false, true, false
-	}
-	inspection = !ix.OutwardWrite && ix.GatedCommand == nil && readonlycmd.SafeCard(ix.ToolInput, ix.Cwd, loopProven)
-	return inspection && readProven, inspection && !readProven, inspection && !readProven
+	return BashInspectionWithNodeProof(ix, loopProven, readProven, false)
 }
 
 // bashCommand is a Bash permission's command text, trimmed; empty when it has none.

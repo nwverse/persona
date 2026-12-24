@@ -285,6 +285,18 @@ const SHARED_INDEX: SearchGroup[] = [
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  {
+    tab: "integrations",
+    sub: "builtin_module:recording",
+    group: t("settings-assistantsettings.meeting_companion_title"),
+    hint: words(
+      t("settings-assistantsettings.meeting_live_explainer"),
+      t("settings-assistantsettings.meeting_live_explainer_context"),
+      t("settings-assistantsettings.meeting_private_ask_enabled"),
+      t("settings-assistantsettings.meeting_private_ask_mode"),
+    ),
+    anchor: "meeting-companion",
+  },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },

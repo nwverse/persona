@@ -1917,7 +1917,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
         markStaleWorking(rawId);
         promptFailures.set(rawId, { input: inputKey(rawId, exported), deadlineIndex: maxStepIndex(exported.steps), fields: {
           turn_error: unknownOutcomeText(),
-          turn_error_kind: "user", turn_error_after_work: promptWork(turn, []),
+          turn_error_kind: "user", turn_error_code: "foreground_unconfirmed", turn_error_after_work: promptWork(turn, []),
           ...stalled && stalledContextError,
         } });
         if (stalled) {
