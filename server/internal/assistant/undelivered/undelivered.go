@@ -965,6 +965,9 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	resolvedLauncher = paramString(params, "launcher")
 	params["session_id"] = k.Session
 	params["client_msg_id"] = k.ID
+	if delete(params, "recover_owner_input"); k.Human { // what the hub says of a message a person's own app sends now
+		params["recover_owner_input"] = true
+	}
 	if len(k.StoppedTasks) > 0 {
 		params["stopped_background_tasks"] = slices.Clone(k.StoppedTasks)
 	}

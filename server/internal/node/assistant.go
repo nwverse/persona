@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -214,6 +215,7 @@ type assistantProc struct {
 	// runs claude -p although interactive was asked for (the bridge fell back, or a recent fallback holds new starts
 	// off); "" when it runs as asked.
 	tui           bool
+	inputJournal  string // where its bridge tracks the owner's messages; "": it tracks none
 	tuiNote       string
 	stderrTail    []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
 	claudeVersion string   // the Claude Code its system/init named (claude_code_version), "" before it
@@ -2068,6 +2070,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var stoppedNote string
 	commit := func() {}
 	if hasInput {
+		n.passTUIInputs(ctx, p)
 		answer := <-snapc
 		timing.Mark("context_received", true)
 		if n.contextOlder(id, answer) { // an overlapping send went first with a newer read (assistant_context.go)
@@ -2288,6 +2291,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		timing.Mark("start_attempt_failed", false)
 		n.stopAssistantProcess(id)
+		tuisubmit.ReleaseOwner(p.inputJournal, in.recoverID) // written again below, or refused
 		if round.rewind {
 			// Fail closed: never silently fall back to plain --resume <id>, which would expose truncated history (#18238).
 			n.logf("assistant %s: rewind resume at anchor %s failed (%v); refusing without fallback", short(id), round.anchor, werr)

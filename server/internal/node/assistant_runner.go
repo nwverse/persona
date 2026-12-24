@@ -567,7 +567,7 @@ func (p *assistantProc) snapshot(cursor uint64, gp runnerLeases) runnerRecord {
 	r := p.runner
 	rec := runnerRecord{Conv: p.id, RunnerPID: r.meta.PID, RunnerStart: r.meta.StartTime, LastSeq: cursor, Launcher: p.launcher, Cwd: p.cwd,
 		Born: p.born.UTC(), PersonaMCPOnly: p.personaMCPOnly, CodexRoutine: p.codexRoutine, Categories: p.categories.value, CategoriesSet: p.categories.known, Guest: p.guest, Visitor: p.visitor,
-		WritePolicy: p.writeLaunchPolicy, Origin: p.origin, Endpoint: p.endpoint, TUI: p.tui, CacheBase: r.ends.CacheBase, Gate: r.ends.GateBase != ""}
+		WritePolicy: p.writeLaunchPolicy, Origin: p.origin, Endpoint: p.endpoint, TUI: p.tui, InputJournal: p.inputJournal, CacheBase: r.ends.CacheBase, Gate: r.ends.GateBase != ""}
 	p.mu.Lock()
 	rec.LastActive, rec.ParentTextAt = p.lastActive.UTC(), p.parentTextAt.UTC()
 	rec.Mode, rec.Effort, rec.Model, rec.Fingerprint, rec.ProcKey = p.mode, p.effort, p.model, p.fingerprint, p.procKey
@@ -789,7 +789,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
 		instructions: rec.Instructions, catalogDigest: rec.CatalogDigest, personaMCPOnly: rec.PersonaMCPOnly, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
 		writeLaunchPolicy: rec.WritePolicy,
-		guest:             rec.Guest, visitor: rec.Visitor, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint, tui: rec.TUI,
+		guest:             rec.Guest, visitor: rec.Visitor, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint, tui: rec.TUI, inputJournal: rec.InputJournal,
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
 		claudeVersion: rec.ClaudeVersion, replyModel: rec.ReplyModel, initSeen: rec.InitSeen, lifecycle: rec.Lifecycle,
 		pidStart: meta.ChildStartTime}

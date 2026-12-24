@@ -735,7 +735,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !writePolicy.IsZero() {
 		env = append(env, "PERSONA_MAIN_WRITE_BOUNDARY=1")
 	}
-	var tuiNote, tuiMode, tuiEffort string
+	var tuiNote, tuiMode, tuiEffort, inputJournal string
 	var tuiLine []byte
 	if proto.IsExternalLauncher(launcher) {
 		cmd, cleanupAdapter, err = n.externalCLICommand(startCtx, id, launcher, cwd, execution, args, env)
@@ -749,10 +749,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 			tuiMode, tuiEffort = n.tuiStartModes(id, wantMode, execution)
 			full := withStartModes(args, tuiMode, tuiEffort)
 			interactive := n.assistantCLICommand(shell, launcher, cwd, itself, tuiArgs(full), env)
+			inputJournal = n.tuiInputPath(id)
 			printCmd := n.assistantCLICommand(shell, launcher, cwd, itself, full, env)
 			cmd, tuiLine = n.assistantTUICommand(tuiSpec{Session: id, Cwd: cwd, Resume: resume, AcceptBypass: tuiMode == proto.ModeBypass,
 				ConfigDirs: slices.Compact(append([]string{envValue(env, "CLAUDE_CONFIG_DIR")}, n.claudeConfigDirs()...)), SubmitConfirm: execution.TUISubmitConfirm,
-				InputJournal: n.tuiInputPath(id)}, interactive, printCmd)
+				InputJournal: inputJournal}, interactive, printCmd)
 		}
 	}
 	cmd, err = n.confineClaudeStart(writePolicy, cwd, cmd)
@@ -806,7 +807,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		catalogDigest: catalog, instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
-		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
+		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, inputJournal: inputJournal, tuiNote: tuiNote,
 		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true
 	if cacheProxy != nil && !visitor && !router {

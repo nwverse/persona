@@ -23,3 +23,24 @@ func TestTUIMessageText(t *testing.T) {
 		t.Fatalf("image %q", b)
 	}
 }
+
+// Compact writes /compact as a plain string or text block; non-user and malformed lines are refused.
+func TestTUIUserContentTakesStringAndBlocks(t *testing.T) {
+	for _, line := range []string{
+		`{"type":"user","message":{"role":"user","content":"/compact"}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"/compact"}]}}`,
+	} {
+		content, ok := userContent([]byte(line))
+		if !ok {
+			t.Fatalf("%s: not a user message", line)
+		}
+		if text, err := MessageText(content, t.TempDir(), 1); err != nil || text != "/compact" {
+			t.Fatalf("%s: typed %q %v", line, text, err)
+		}
+	}
+	for _, line := range []string{`{"type":"control_request"}`, `{"type":"user","message":{"content":42}}`, `not json`} {
+		if _, ok := userContent([]byte(line)); ok {
+			t.Fatalf("%s taken as a user message", line)
+		}
+	}
+}

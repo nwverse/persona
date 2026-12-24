@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -58,10 +60,10 @@ const assistantTaskMaxIdle = 12 * time.Hour
 // assistantInterrupt stops the current turn. claude -p has no interrupt over stdin, so the process is killed;
 // the next message resumes the conversation from its transcript. Codex has turn/interrupt: the process stays.
 func (n *Node) assistantInterrupt(id string) error {
-	if err := n.stopTUIInputs(id); err != nil {
+	at := cmp.Or(n.state.stopped(id, proto.StopUser), time.Now().UnixNano())
+	if err := tuisubmit.StopInputs(n.tuiInputPath(id), time.Unix(0, at)); err != nil {
 		return err
 	}
-	n.state.stopped(id, proto.StopUser)
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
 	// recovery send that has not started gives up at once instead of holding Stop behind it (#3495).
 	n.cancelExternalStartups(id)

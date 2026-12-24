@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 		switch {
 		case err == nil:
 			defer journal.Close()
-			b.inputJournal, b.replayInputs = journal, replay
+			b.inputJournal, b.replayInputs = journal, tuisubmit.SentBefore(replay, b.spec.Started)
 			b.emitInputOutcomes(outcomes)
 			if journal.Quarantined() {
 				b.inputRecoveryWarning("preserved a damaged pending input journal")
@@ -83,6 +84,9 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 		}
 	}
 	defer b.shutdown()
+	if b.inputJournal != nil { // read by the process before while this one started
+		b.emitInputOutcomes(b.inputJournal.Reinspect())
+	}
 	b.out.emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
 	inputs := make(chan []byte, 256)
 	submitted := make(chan struct{})
@@ -157,107 +161,24 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	return true
 }
 
-// tuiUserLine is a user message the node writes: its content is a list of blocks (assistant.send) or a plain string
-// (the /compact of a compaction, assistant_compact.go and assistant_reap.go).
-type tuiUserLine struct {
-	Type    string `json:"type"`
-	Message struct {
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
+// submitter types what the node writes into Claude Code, replays first (tuisubmit.Submitter).
+func (b *tuiBridge) submitter() *tuisubmit.Submitter {
+	return &tuisubmit.Submitter{Journal: b.inputJournal, Path: b.spec.InputJournal, Pane: b.inputPane, Dir: b.dir, Stderr: b.stderr,
+		Type: b.typeIn, Outcomes: b.emitInputOutcomes, Undelivered: b.undelivered, Transcript: func() string {
+			path := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session)
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return cmp.Or(path, b.path)
+		}}
 }
 
-// tuiUserContent reads a line the node writes as a user message's content blocks; false for anything else, which is
-// said on stderr rather than dropped without a word.
-func tuiUserContent(l []byte) ([]map[string]any, bool) {
-	var u tuiUserLine
-	if json.Unmarshal(l, &u) != nil || u.Type != "user" {
-		return nil, false
-	}
-	var blocks []map[string]any
-	if json.Unmarshal(u.Message.Content, &blocks) == nil {
-		return blocks, true
-	}
-	var s string
-	if json.Unmarshal(u.Message.Content, &s) == nil {
-		return []map[string]any{{"type": "text", "text": s}}, true
-	}
-	return nil, false
-}
-
-// submitLoop types the messages into Claude Code one at a time, in order. A message it cannot type fails its turn
-// (undelivered), and so do the ones already waiting behind it: typed after it, they would be answered as if it had
-// been said.
 func (b *tuiBridge) submitLoop(ctx context.Context, inputs <-chan []byte) {
-	n := 0
-	for _, in := range b.replayInputs {
-		n++
-		if err := b.submitInput(ctx, in, n, true); err != nil {
-			if ctx.Err() == nil {
-				b.undelivered(err, 1+dropWaiting(inputs))
-			}
-			break
-		}
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case l := <-inputs:
-			n++
-			err := b.submitInput(ctx, l, n, false)
-			if err != nil && ctx.Err() == nil {
-				b.undelivered(err, 1+dropWaiting(inputs))
-			}
-		}
-	}
-}
-
-func (b *tuiBridge) submitInput(ctx context.Context, line []byte, index int, retry bool) error {
-	content, ok := tuiUserContent(line)
-	if !ok {
-		fmt.Fprintln(b.stderr, "assistant-tui: a line that is no user message was not typed")
-		return nil
-	}
-	text, err := tuisubmit.MessageText(content, b.dir, index)
-	if err != nil {
-		return err
-	}
-	if b.inputJournal != nil {
-		path := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session)
-		b.mu.Lock()
-		if path == "" {
-			path = b.path
-		}
-		b.mu.Unlock()
-		marker, send, err := b.inputJournal.StageLine(line, path, b.inputPane, retry)
-		if err != nil || !send {
-			return err
-		}
-		if marker != "" {
-			text += "\n\n" + marker
-		}
-	}
-	return b.typeIn(ctx, text)
+	b.submitter().Loop(ctx, b.replayInputs, inputs)
 }
 
 func (b *tuiBridge) emitInputOutcomes(outcomes []devicewire.ModelInputReport) {
 	for _, in := range outcomes {
 		b.out.emit(map[string]any{"type": "persona_input_delivery", "client_msg_id": in.ClientMsgID, "model_line": in.ModelLine, "state": in.State})
-	}
-}
-
-// dropWaiting empties inputs of the messages already waiting and counts them.
-func dropWaiting(inputs <-chan []byte) int {
-	count := 0
-	for {
-		select {
-		case l := <-inputs:
-			if _, ok := tuiUserContent(l); ok {
-				count++
-			}
-		default:
-			return count
-		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ type tuiPendingInput struct {
 	PaneStart string          `json:"pane_start,omitempty"`
 	PaneBoot  string          `json:"pane_boot,omitempty"`
 	Retried   bool            `json:"retried,omitempty"`
+	Waiting   bool            `json:"waiting,omitempty"` // accepted, never typed
 	Status    tuiInputStatus  `json:"status,omitempty"`
 	ModelLine string          `json:"model_line,omitempty"`
 }
@@ -82,12 +84,19 @@ func OpenInputJournalContext(ctx context.Context, path string) (*InputJournal, e
 // PrepareInputJournal leaves the bridge holding the journal only when it can
 // safely track new inputs. The bridge can start without recovery on error.
 func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
+	begun := time.Now()
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
+		if ctx.Err() == nil {
+			err = errors.Join(err, PassInputs(path, begun))
+		}
 		return nil, nil, nil, err
 	}
 	lines, outcomes, err := j.Recover(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			err = errors.Join(err, PassInputs(path, begun))
+		}
 		_ = j.Close()
 		return nil, nil, nil, err
 	}
@@ -163,12 +172,11 @@ func (j *InputJournal) save(inputs []tuiPendingInput) error {
 }
 
 func (j *InputJournal) stopped(in tuiPendingInput) bool {
-	raw, err := os.ReadFile(j.path + ".stop")
+	at, err := readInputMark(j.path + ".stop")
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist)
 	}
-	ns, err := strconv.ParseInt(string(raw), 10, 64)
-	return err != nil || !in.Sent.After(time.Unix(0, ns))
+	return !in.Sent.After(at)
 }
 
 // stage takes the replay budget durably before the first keystroke. If the
@@ -177,29 +185,54 @@ func (j *InputJournal) stopped(in tuiPendingInput) bool {
 func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.stopped(in) {
-		return false, nil
-	}
-	in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
-	in.Offset, in.Anchor = tuiTranscriptAnchor(path)
 	next := append([]tuiPendingInput(nil), j.inputs...)
-	for i, prior := range next {
-		if prior.ID != in.ID {
-			continue
-		}
-		if !in.Retried || prior.Retried || prior.Status != "" || prior.Token != in.Token {
+	i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
+	stopped := j.stopped(in)
+	switch {
+	case i < 0 && in.Retried:
+		// Cleanup can remove the original row while an earlier recovery still
+		// holds a replay candidate. Only an existing pending row authorizes a
+		// replay, or a message still accepted: that one was never typed, so
+		// this is its first try.
+		if held, ok := readAccepted(j.path, in.ID); !ok || held.Token != in.Token {
 			return false, nil
 		}
+		in.Retried = false
+	case i < 0:
+	case in.Retried:
+		if prior := next[i]; prior.Retried || prior.Status != "" || prior.Token != in.Token {
+			return false, nil
+		}
+	default:
+		// The same message again. It goes in only when its earlier copy was
+		// given up on without being typed, or the owner sent it again.
+		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting && prior.Token == in.Token) {
+			_ = os.Remove(acceptedFile(j.path, in.ID))
+			return false, nil
+		}
+	}
+	if stopped {
+		if i >= 0 && next[i].Status == tuiInputRead {
+			return false, nil
+		}
+		in.Status, in.Line, in.Waiting = tuiInputCancelled, nil, true
+	} else {
+		in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
+		in.Offset, in.Anchor = tuiTranscriptAnchor(path)
+	}
+	if i < 0 {
+		next = append(next, in)
+	} else {
 		next[i] = in
-		return true, j.save(next)
 	}
-	// Cleanup can remove the original row while an earlier recovery still
-	// holds a replay candidate. Only an existing pending row authorizes replay.
-	if in.Retried {
-		return false, nil
+	if err := j.save(next); err != nil {
+		return false, err
 	}
-	next = append(next, in)
-	return true, j.save(next)
+	_ = os.Remove(acceptedFile(j.path, in.ID))
+	if stopped {
+		return false, ErrInputStopped
+	}
+	return true, nil
 }
 
 func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) ([]tuiPendingInput, []tuiPendingInput, error) {
@@ -224,37 +257,78 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	var retry, outcomes []tuiPendingInput
-	next := unacknowledgedInputs(j.path, append([]tuiPendingInput(nil), j.inputs...))
-	changed := len(next) != len(j.inputs)
+	next := append([]tuiPendingInput(nil), j.inputs...)
+	changed := len(upgradeReads(next)) != 0
+	verdicts := make([]inputEvidence, len(next))
+	var lastRead time.Time
 	for i, in := range next {
 		if in.Status == "" {
-			if j.stopped(in) {
-				in.Status = tuiInputCancelled
-			} else {
-				read, cancelled, queued := in.inspect()
-				switch {
-				case read != "":
-					in.Status, in.ModelLine = tuiInputRead, read
-				case cancelled:
-					in.Status = tuiInputCancelled
-				case settled && queued && in.PanePID > 1 && !in.Retried:
-					in.Retried = true
-					retry = append(retry, in)
-					continue
-				default:
-					in.Status = tuiInputUnconfirmed
-				}
-			}
-			in.Line = nil
-			next[i], changed = in, true
+			verdicts[i].read, verdicts[i].cancelled, verdicts[i].queued = in.inspect()
 		}
-		outcomes = append(outcomes, in)
+		if (in.Status == tuiInputRead || verdicts[i].read != "") && in.Sent.After(lastRead) {
+			lastRead = in.Sent
+		}
 	}
-	if changed {
-		return retry, outcomes, j.save(next)
+	// A message never goes in after a newer one that was read.
+	late := func(in tuiPendingInput) bool { return j.passed(in) || in.Sent.Before(lastRead) }
+	var retry []tuiPendingInput
+	for i, in := range next {
+		if in.Status != "" {
+			continue
+		}
+		switch seen := verdicts[i]; {
+		case seen.read != "":
+			in.Status, in.ModelLine = tuiInputRead, seen.read
+		case seen.cancelled || j.stopped(in):
+			in.Status = tuiInputCancelled
+		case settled && seen.queued && in.PanePID > 1 && !in.Retried && !late(in):
+			in.Retried = true
+			retry = append(retry, in)
+			continue
+		default:
+			in.Status = tuiInputUnconfirmed
+		}
+		in.Line = nil
+		next[i], changed = in, true
 	}
-	return retry, outcomes, nil
+	var moved []string
+	for _, in := range j.accepted() {
+		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
+		switch {
+		case i >= 0 && (next[i].Status != tuiInputUnconfirmed || next[i].Token == in.Token):
+			moved = append(moved, in.ID)
+			continue
+		case j.stopped(in):
+			in.Status = tuiInputCancelled
+		case !settled || late(in):
+			in.Status = tuiInputUnconfirmed
+		default:
+			retry = append(retry, in)
+			continue
+		}
+		in.Line, changed, moved = nil, true, append(moved, in.ID)
+		if i >= 0 {
+			next[i] = in
+		} else {
+			next = append(next, in)
+		}
+	}
+	slices.SortStableFunc(retry, func(a, b tuiPendingInput) int { return a.Sent.Compare(b.Sent) })
+	kept := unacknowledgedInputs(j.path, slices.Clone(next))
+	if changed || len(kept) != len(next) {
+		if err := j.save(next); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, id := range moved {
+		_ = os.Remove(acceptedFile(j.path, id))
+	}
+	return retry, unreportedInputs(j.path, kept), nil
+}
+
+type inputEvidence struct {
+	read              string
+	cancelled, queued bool
 }
 
 func waitTUIRecovery(ctx context.Context, ready func() bool) bool {
@@ -452,7 +526,7 @@ func (j *InputJournal) observe(line []byte) []tuiPendingInput {
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	var outcomes []tuiPendingInput
 	for i, in := range next {
-		if in.Status == tuiInputRead || in.Status == tuiInputCancelled || j.stopped(in) {
+		if in.Status == tuiInputRead || in.Status == tuiInputCancelled {
 			continue
 		}
 		if id := row.modelLine("Persona delivery reference: " + in.Token); id != "" {
@@ -472,15 +546,11 @@ func (j *InputJournal) Close() error { return j.lock.Close() }
 // StageLine persists the input and then tells the bridge what identity to put
 // in the prompt. Messages without an owner delivery ID pass through unchanged.
 func (j *InputJournal) StageLine(line []byte, path string, pane InputPane, retry bool) (string, bool, error) {
-	var u struct {
-		ID   string    `json:"client_msg_id"`
-		UUID string    `json:"uuid"`
-		Sent time.Time `json:"sent_at"`
-	}
-	if json.Unmarshal(line, &u) != nil || u.ID == "" || u.UUID == "" || u.Sent.IsZero() {
+	in, ok := ownedInput(line)
+	if !ok {
 		return "", true, nil
 	}
-	in := tuiPendingInput{ID: u.ID, Token: u.UUID, Line: line, Sent: u.Sent, Retried: retry}
+	in.Retried = retry
 	send, err := j.stage(in, path, pane)
 	return tuiDeliveryMarker(in.Token), send, err
 }
@@ -514,14 +584,4 @@ func inputReports(inputs []tuiPendingInput) []devicewire.ModelInputReport {
 		}
 	}
 	return out
-}
-
-func StopInputs(path string) error {
-	if path == "" {
-		return nil
-	}
-	if _, err := os.Stat(path + ".lock"); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return writeTUIInputFile(path+".stop", []byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
 }

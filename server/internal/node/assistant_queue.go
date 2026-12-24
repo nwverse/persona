@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,13 +64,14 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 	}
 	message := map[string]any{"type": "user", "uuid": in.id,
 		"message": map[string]any{"role": "user", "content": in.content}}
-	p.mu.Lock()
-	tui := p.tui
-	p.mu.Unlock()
-	if tui && in.recoverID != "" {
-		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
-	}
 	line, _ := json.Marshal(message)
+	if p.inputJournal != "" && in.recoverID != "" {
+		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+		owned, _ := json.Marshal(message)
+		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
+			line = owned
+		} // else it goes in untracked, and its receipt stays unconfirmed
+	}
 	p.mu.Lock()
 	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > assistantInputKeep })
 	p.written = append(p.written, in)
@@ -78,6 +80,7 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 		p.mu.Lock()
 		p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return w.id == in.id })
 		p.mu.Unlock()
+		tuisubmit.ReleaseInput(p.inputJournal, line)
 		return err
 	}
 	return nil

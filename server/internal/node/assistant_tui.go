@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -63,6 +62,8 @@ type tuiSpec struct {
 	// nil means the dual-evidence confirmation default (on), false rolls back.
 	SubmitConfirm *bool  `json:"submit_confirm,omitempty"`
 	InputJournal  string `json:"input_journal,omitempty"`
+	// Started tells the replays an earlier process left from the messages accepted for this one, which come on stdin.
+	Started time.Time `json:"started,omitzero"`
 }
 
 // withStartModes are a start's flags with the permission mode and effort it starts in, for a process that takes no
@@ -77,7 +78,7 @@ func tuiArgs(args []string) []string { return assistant.TUIArgs(args) }
 // assistantTUICommand is the bridge's command for a conversation whose interactive start is tui and whose print-mode
 // start is print (both from assistantCLICommand), and the spec line to write first on its stdin.
 func (n *Node) assistantTUICommand(spec tuiSpec, tui, print *exec.Cmd) (*exec.Cmd, []byte) {
-	spec.TUI, spec.Print = tui.Args, print.Args
+	spec.TUI, spec.Print, spec.Started = tui.Args, print.Args, time.Now()
 	if spec.Cwd == "" {
 		spec.Cwd = print.Dir
 	}
@@ -105,6 +106,12 @@ func tuiCoolingDown(now time.Time) (string, bool) {
 		return tuiCooldown.reason, true
 	}
 	return "", false
+}
+
+func tuiCooldownLeft(now time.Time) time.Duration {
+	tuiCooldown.Lock()
+	defer tuiCooldown.Unlock()
+	return tuiCooldown.until.Sub(now)
 }
 
 func noteTUIFallback(reason string, now time.Time) {
@@ -224,7 +231,34 @@ func (n *Node) tuiInputPath(id string) string {
 	return filepath.Join(n.dir, "claude-inputs", id+".json")
 }
 
-func (n *Node) stopTUIInputs(id string) error { return tuisubmit.StopInputs(n.tuiInputPath(id)) }
+func (n *Node) stopTUIInputs(id string) error {
+	return tuisubmit.StopInputs(n.tuiInputPath(id), time.Now())
+}
+
+// passTUIInputs: the owner's message goes into a process that tracks none (print mode, a round, Codex). What waited
+// before it is not replayed after it.
+func (n *Node) passTUIInputs(ctx context.Context, p *assistantProc) {
+	path := n.tuiInputPath(p.id)
+	if ctx.Value(tuiOwnerInputKey{}) == nil || p.inputJournal != "" || !tuisubmit.HasInputs(path) {
+		return
+	}
+	if err := tuisubmit.PassInputs(path, time.Now()); err != nil {
+		n.logf("assistant %s: could not settle pending messages: %v", short(p.id), err)
+	}
+	go n.settleTUIInputs(nodekit.StartContext(n.firstPromptParent), p.id)
+}
+
+// settleTUIInputs reports what became of a session's messages and says whether any waits for a new process.
+func (n *Node) settleTUIInputs(ctx context.Context, id string) bool {
+	waiting, settled, quarantined, ok := tuisubmit.RecoverSession(ctx, n.tuiInputPath(id))
+	if quarantined {
+		n.warnTUIInputRecovery(id, nil)
+	}
+	if settled {
+		n.scheduleTUIInputReports(id)
+	}
+	return waiting && ok // else a resident bridge may still own it
+}
 
 func (n *Node) recoverTUIInputsAfterConfig(ctx context.Context) {
 	if n.dir == "" {
@@ -243,35 +277,25 @@ func (n *Node) recoverTUIInputsAfterConfig(ctx context.Context) {
 func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 	ctx = nodekit.StartContext(ctx)
 	path := n.tuiInputPath(id)
-	if path == "" || ctx.Err() != nil {
-		return
-	}
-	if _, err := os.Lstat(path); err != nil {
+	if ctx.Err() != nil || !tuisubmit.HasInputs(path) {
 		return
 	}
 	st, known := n.state.get(id)
 	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.tuiInputManaged() {
 		return
 	}
-	j, err := tuisubmit.OpenInputJournalContext(ctx, path)
-	if err != nil {
-		return // the resident bridge may still own it
+	if st.StopCause.UserStopped() && st.StopCauseAt > 0 { // a stop that wrote no mark: at its own time, never now
+		_ = tuisubmit.StopInputs(path, time.Unix(0, st.StopCauseAt))
 	}
-	if st.StopCause.UserStopped() {
-		_ = n.stopTUIInputs(id)
-	}
-	retry, outcomes, err := j.Recover(ctx)
-	_ = j.Close()
-	if err != nil {
+	if !n.settleTUIInputs(ctx, id) {
 		return
 	}
-	if j.Quarantined() {
-		n.warnTUIInputRecovery(id, nil)
-	}
-	if len(outcomes) != 0 {
-		n.scheduleTUIInputReports(id)
-	}
-	if len(retry) == 0 {
+	if left := tuiCooldownLeft(time.Now()); left > 0 { // a print-mode start now would replay nothing
+		select {
+		case <-time.After(left):
+			n.recoverTUIInputs(ctx, id)
+		case <-ctx.Done():
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
@@ -286,6 +310,15 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 	execution.OriginDecisionRequired = true
 	if _, err := n.assistantSend(ctx, id, "", launcher, "", nil, "", "", execution); err != nil {
 		n.logf("assistant %s: could not restart Claude Code for pending input: %v", short(id), err)
+		return
+	}
+	if p := n.localSessionProc(id); p != nil && p.inputJournal == "" {
+		p.mu.Lock()
+		round := p.round
+		p.mu.Unlock()
+		if !round { // a print-mode process replays nothing, and no later one may after it
+			n.passTUIInputs(context.WithValue(ctx, tuiOwnerInputKey{}, ""), p)
+		}
 	}
 }
 

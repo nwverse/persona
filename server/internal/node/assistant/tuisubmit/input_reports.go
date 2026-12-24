@@ -37,14 +37,20 @@ func ScheduleInputReport(ctx context.Context, id string) {
 	}
 }
 
-// ForEachInputJournal visits the session IDs with journal snapshots on disk.
+// ForEachInputJournal visits the sessions with a journal or accepted messages on disk.
 func ForEachInputJournal(ctx context.Context, dir string, visit func(string)) {
 	entries, _ := os.ReadDir(dir)
+	seen := map[string]bool{}
 	for _, file := range entries {
 		if ctx.Err() != nil {
 			return
 		}
-		if id, ok := strings.CutSuffix(file.Name(), ".json"); ok {
+		id, ok := strings.CutSuffix(file.Name(), ".json")
+		if !ok {
+			id, ok = strings.CutSuffix(file.Name(), ".accepted")
+		}
+		if ok && !seen[id] {
+			seen[id] = true
 			visit(id)
 		}
 	}
@@ -100,18 +106,27 @@ func writeInputAcks(path string, acks []devicewire.ModelInputReport) error {
 	return writeTUIInputFile(path+".acks", raw)
 }
 
-func unacknowledgedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
+func reportedInputs(path string) func(tuiPendingInput) bool {
 	acks, err := readInputAcks(path)
-	if len(acks) == 0 || err != nil {
-		return inputs
-	}
 	reported := make(map[devicewire.ModelInputReport]bool, len(acks))
 	for _, ack := range acks {
-		reported[ack] = true
+		reported[ack] = err == nil
 	}
+	return func(in tuiPendingInput) bool { return in.Status != "" && reported[in.report()] }
+}
+
+// unacknowledgedInputs drops what the hub has, except a recent unconfirmed input: it can still turn out read.
+func unacknowledgedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
+	reported := reportedInputs(path)
 	return slices.DeleteFunc(inputs, func(in tuiPendingInput) bool {
-		return reported[in.report()]
+		return reported(in) && (in.Status != tuiInputUnconfirmed || time.Since(in.Sent) > unconfirmedKeep)
 	})
+}
+
+// unreportedInputs are the settled inputs the hub does not have yet.
+func unreportedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
+	reported := reportedInputs(path)
+	return slices.DeleteFunc(slices.Clone(inputs), func(in tuiPendingInput) bool { return in.Status == "" || reported(in) })
 }
 
 // FlushInputReports records acknowledgements separately so a resident bridge

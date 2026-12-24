@@ -85,6 +85,50 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 	tuisubmittest.CheckLookedAt(t, n.tuiInputPath(id), p.stop)
 }
 
+func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
+	setup := func(t *testing.T) (*Node, *tuisubmittest.Session, func(context.Context, *tuisubmittest.Bridge)) {
+		n, _ := testNode(t)
+		s := tuisubmittest.NewSession(t, sidA, n.tuiInputPath(sidA))
+		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: t.TempDir()})
+		return n, s, func(ctx context.Context, k *tuisubmittest.Bridge) {
+			b := &tuiBridge{spec: tuiSpec{Session: sidA, ConfigDirs: []string{k.Config}}, out: &tuiOut{w: tuisubmittest.Notices(k)}, stderr: io.Discard,
+				dir: t.TempDir(), tr: tuisubmit.NewTranslator(), inputJournal: k.Journal, inputPane: k.Pane, replayInputs: k.Replay, typeText: k.TypeText}
+			b.submitLoop(ctx, k.Lines)
+		}
+	}
+	t.Run("stop", func(t *testing.T) {
+		n, s, submit := setup(t)
+		s.CheckSendAfterStop(func() { _ = n.assistantInterrupt(sidA) }, func() { n.recoverTUIInputs(t.Context(), sidA) }, submit)
+	})
+	t.Run("exit", func(t *testing.T) { _, s, submit := setup(t); s.CheckWaitingSurvives(submit) })
+	t.Run("failed replay", func(t *testing.T) { _, s, submit := setup(t); s.CheckFailedReplay(submit) })
+	t.Run("fallback", func(t *testing.T) {
+		n, s, _ := setup(t)
+		t.Setenv("PATH", t.TempDir()) // no tmux
+		s.CheckFallback(func(started time.Time, line []byte) {
+			b := &tuiBridge{spec: tuiSpec{Session: sidA, ConfigDirs: []string{s.Config()}, Print: []string{"/bin/sh", "-c", "read -r l"}, InputJournal: n.tuiInputPath(sidA),
+				Started: started}, out: &tuiOut{w: io.Discard}, stderr: io.Discard}
+			lines := make(chan []byte, 1)
+			lines <- line
+			b.run(t.Context(), lines, io.Discard)
+		})
+	})
+	t.Run("print mode", func(t *testing.T) {
+		n, s, _ := setup(t)
+		s.CheckPassed(func() {
+			n.passTUIInputs(context.WithValue(t.Context(), tuiOwnerInputKey{}, "newer"), &assistantProc{id: sidA})
+		})
+	})
+	t.Run("accepted before the send is answered", func(t *testing.T) {
+		n, _, _ := setup(t)
+		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
+		tuisubmittest.CheckAccepted(t, p.inputJournal, func(stdin io.WriteCloser) error {
+			p.stdin = stdin
+			return p.writeInput(assistantInput{recoverID: "owner", content: []map[string]any{{"type": "text", "text": "words"}}})
+		})
+	})
+}
+
 // Mode and effort are fixed at start; a fallen-back process accepts control requests again.
 func TestTUIProcessRestartsForModeAndEffort(t *testing.T) {
 	p := &assistantProc{agent: "claude", tui: true, mode: "bypassPermissions", effort: "high", canBypass: true}
@@ -242,27 +286,6 @@ func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
 	b.screenState(screen)
 	if !bytes.Contains(out.Bytes(), []byte(`"subtype":"background_tasks_changed"`)) {
 		t.Fatalf("initialize did not re-emit the unchanged snapshot: %s", out.Bytes())
-	}
-}
-
-// Compact writes /compact as a plain string or text block; non-user and malformed lines are refused.
-func TestTUIUserContentTakesStringAndBlocks(t *testing.T) {
-	for _, line := range []string{
-		`{"type":"user","message":{"role":"user","content":"/compact"}}`,
-		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"/compact"}]}}`,
-	} {
-		content, ok := tuiUserContent([]byte(line))
-		if !ok {
-			t.Fatalf("%s: not a user message", line)
-		}
-		if text, err := tuisubmit.MessageText(content, t.TempDir(), 1); err != nil || text != "/compact" {
-			t.Fatalf("%s: typed %q %v", line, text, err)
-		}
-	}
-	for _, line := range []string{`{"type":"control_request"}`, `{"type":"user","message":{"content":42}}`, `not json`} {
-		if _, ok := tuiUserContent([]byte(line)); ok {
-			t.Fatalf("%s taken as a user message", line)
-		}
 	}
 }
 
