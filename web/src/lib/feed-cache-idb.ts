@@ -110,7 +110,6 @@ function transact(db: IDBDatabase, mode: IDBTransactionMode, work: (store: IDBOb
 }
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
-const strings = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || typeof value[field] === "string");
 const numbers = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || (typeof value[field] === "number" && Number.isFinite(value[field])));
 
 function pageFromRecord(value: unknown): FeedCache | null {
