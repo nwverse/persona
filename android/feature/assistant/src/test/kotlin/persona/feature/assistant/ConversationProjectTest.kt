@@ -169,14 +169,24 @@ class ConversationProjectTest {
         var setHandler: suspend (SessionKey, String) -> ConversationProject = { session, project ->
             ConversationProject(conversationId = session.sessionId, project = project, name = project)
         },
+        var notesGetHandler: suspend (String) -> persona.core.contracts.api.DirectionLeader? = { null },
+        var notesSetHandler: suspend (String, String, String?) -> persona.core.contracts.api.DirectionNotesResult = { _, notes, _ ->
+            persona.core.contracts.api.DirectionNotesResult(notes = notes.trim(), notesAt = "2026-12-25T01:00:00Z")
+        },
     ) : AssistantManagement {
         val puts = mutableListOf<Pair<SessionKey, String>>()
+        val notePuts = mutableListOf<Triple<String, String, String?>>()
         override suspend fun warm() = Unit
         override suspend fun endConversation(session: SessionKey) = Unit
         override suspend fun conversationProject(session: SessionKey): ConversationProject? = getHandler(session)
         override suspend fun setConversationProject(session: SessionKey, project: String): ConversationProject {
             puts += session to project
             return setHandler(session, project)
+        }
+        override suspend fun directionNotes(id: String) = notesGetHandler(id)
+        override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): persona.core.contracts.api.DirectionNotesResult {
+            notePuts += Triple(id, notes, notesAt)
+            return notesSetHandler(id, notes, notesAt)
         }
         override suspend fun tasks(): List<ScheduledTask> = emptyList()
         override suspend fun saveTask(task: ScheduledTask): ScheduledTask = task
@@ -477,32 +487,33 @@ class ConversationProjectTest {
         }
         rule.waitForIdle()
 
-        // 1. Main conversation: Project… must NOT appear.
+        // 1. Main conversation: Project & notes… must NOT appear.
         rule.onNodeWithText("Persona").performClick()
         rule.waitForIdle()
-        rule.onAllNodesWithText("Project…").assertCountEquals(0)
+        rule.onAllNodesWithText("Project & notes…").assertCountEquals(0)
         rule.onNodeWithText("Details").performClick()
         rule.waitForIdle()
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         rule.waitForIdle()
 
-        // 2. Background supervisor conversation: Project… must NOT appear.
+        // 2. Background supervisor conversation: Project & notes… must NOT appear.
         target = bgKey
         rule.waitForIdle()
         rule.onNodeWithText("Persona").performClick()
         rule.waitForIdle()
-        rule.onAllNodesWithText("Project…").assertCountEquals(0)
+        rule.onAllNodesWithText("Project & notes…").assertCountEquals(0)
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         rule.waitForIdle()
 
-        // 3. Ordinary non-main conversation: Project… appears and opens ConversationProjectDialog.
+        // 3. Ordinary non-main conversation: Project & notes… appears and opens ConversationProjectDialog with notes editor.
         target = sideKey
         rule.waitForIdle()
         rule.onNodeWithText("Persona").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("Project…").assertIsDisplayed().performClick()
+        rule.onNodeWithText("Project & notes…").assertIsDisplayed().performClick()
         rule.waitUntil(5_000) { rule.onAllNodesWithTag("conversation-project-sheet").fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText("Japan trip").assertIsDisplayed()
         rule.onNodeWithText("Suggested").assertIsDisplayed()
+        rule.onNodeWithTag("conversation-notes-field").assertExists()
     }
 }
