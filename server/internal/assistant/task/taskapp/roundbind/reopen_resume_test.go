@@ -860,21 +860,21 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 	// 1. Clean ledger match (including trailing compaction notice at resumedAt).
 	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, withCompact,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("clean ledger match with trailing compaction notice must prove no new work")
 	}
 
 	// 2. Matched ledger turn taken up before a supervisor review boundary (hub clock <= hub clock).
 	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, false, time.Time{}, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, false, time.Time{}, false, RoundStart{}) {
 		t.Fatal("ledger-matched turn recorded before supervisor review must prove no new work")
 	}
 
 	// 3. Empty ledger with equal round-start baseline (RoundStart.Earlier) must NOT alone permit accept.
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
-		false, false, false, false, false, "", time.Time{}, false, time.Time{}, false,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false,
 		RoundStart{end: "turn-1#turn_duration", base: "turn-1#turn_duration", known: true}) {
 		t.Fatal("equal round-start baseline without a ledger match must not authorize accept")
 	}
@@ -882,39 +882,39 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 	// 4. Empty ledger + no round base must refuse even when node timestamps look earlier than review.
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
-		false, false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
 		t.Fatal("missing ledger and round base must not infer no-new-work from node timestamps")
 	}
 
 	// 5. Refuses on new turn at/after resumedAt, open turn, awaiting answer, interrupted turn, or ledger/round-base mismatch.
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-2#turn_duration", tResumed.Add(time.Second), false, false, closedItems,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("new closed turn after resumedAt must refuse")
 	}
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-2#turn_duration", tResumed.Add(-500*time.Millisecond), false, false, closedItems,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("different turn key with slow clock must refuse")
 	}
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, openItems,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("open turn after closed turn must refuse")
 	}
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, true, closedItems,
-		true, false, true, false, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("interrupted turn must refuse")
 	}
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, false, true, "reply:a1", tDone, false, false, closedItems[:2],
-		false, false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
 		t.Fatal("native-end runtime without turn_duration and without ledger match must refuse")
 	}
 	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-2#turn_duration", tDone, false, false, closedItems,
-		false, false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{end: "turn-2#turn_duration", base: "turn-1#turn_duration", known: true}) {
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{end: "turn-2#turn_duration", base: "turn-1#turn_duration", known: true}) {
 		t.Fatal("roundStart.Counts() must refuse")
 	}
 

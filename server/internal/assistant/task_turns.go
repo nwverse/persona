@@ -1453,9 +1453,9 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	e, known := s.turnOf(ctx, cur.ID)
 	progKind, progAt, _ := supervisionTimes(cur.Supervision)
 	checkWork, matches, checkCovered := maxTime(maxTime(taskWorkingSince(s, cur.ID), resumedAt), checkAt), known && e.of(target, end), checkCovers && (!closed || !end.At.After(checkAt)) && s.taskWorkCurrent(cur.ID, checkAt)
-	if forAccept && len(agents) > 1 && (matches || checkCovered) && roundbind.RecoveredPeersBlockClear(agents, target, resumedAt, checkCovers, checkAt, s.roundLink(ctx, cur), func(peer proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+	if forAccept && (len(agents) > 1 && (matches || checkCovered) && roundbind.RecoveredPeersBlockClear(agents, target, resumedAt, checkCovers, checkAt, s.roundLink(ctx, cur), func(peer proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
 		return readResumedTurn(ctx, s, peer)
-	}) {
+	}) || matches && !checkCovered && s.resumedRoundStop(ctx, cur, resumedAt).Refuses()) {
 		return
 	}
 	settleSID := roundbind.LinkedSessionID(target, len(cur.Agents), func(i int) (string, string, bool) {
@@ -1602,14 +1602,13 @@ func resumedSendAndTimerState(s *Service, t Todo) (extra []time.Time, timer bool
 		}
 	})
 	roundbind.RunLocked(&s.tasks.mu, func() {
-		for _, a := range t.Agents {
-			if canon := s.canonical(a.MachineID); a.active() {
-				_, _, _, has := s.tasks.settle.Lookup(SessionRef{MachineID: canon, SessionID: a.SessionID})
-				timer = timer || has
-				if o := s.tasks.sendsOut[[2]string{canon, a.SessionID}]; o != nil {
-					for _, n := range o.notes {
-						extra = append(extra, n.at)
-					}
+		for _, a := range activeUnsupersededAgents(t, nil) {
+			canon := s.canonical(a.MachineID)
+			_, _, _, has := s.tasks.settle.Lookup(SessionRef{MachineID: canon, SessionID: a.SessionID})
+			timer = timer || has
+			if o := s.tasks.sendsOut[[2]string{canon, a.SessionID}]; o != nil {
+				for _, n := range o.notes {
+					extra = append(extra, n.at)
 				}
 			}
 		}
@@ -1636,7 +1635,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 	_, unconf := unconfirmedStart(ctx, s, t.ID, "", false, false)
 	heard, settling := s.turnStartHeard(t.ID)
 	extra, hasTimer := resumedSendAndTimerState(s, t)
-	progKind, progAt, lastRev := supervisionTimes(t.Supervision)
+	_, _, lastRev := supervisionTimes(t.Supervision)
 	roundClosedAt, _ := roundClosed(ctx, s, t.ID, time.Time{})
 	checkCovers, checkAt := checkCoversTodo(t, &at)
 	return roundbind.ReviewNoNewWork(ctx, at, t.ReopenedAt, roundClosedAt, len(t.Supervision.Reviews),
@@ -1646,10 +1645,10 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 				recBy = r.Evidence.RecordedBy
 			}
 			return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WhyOwner, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
-		}, t.Supervision.FollowedUpAt, progKind, progAt, lastRev, extra,
+		}, t.Supervision.FollowedUpAt, lastRev, extra,
 		checkCovers && s.taskWorkCurrent(t.ID, checkAt), checkAt, s.taskStartInFlight(t.ID), settling, heard, hasTimer, unconf,
 		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == autoRunning,
-		known, e.State == turnBefore, e.State == turnDone, e.State == turnInterrupted,
+		known, e.State == turnBefore, e.State == turnDone,
 		e.Judged != nil && e.Judged.Err == "" && e.Judged.Skip == "" && e.JudgeFailures == 0 && e.deferredAction() == nil,
 		e.Machine, e.Session, e.Key, e.Work, e.At, e.judgedAt(), e.JudgeFailures, e.deferredAction() != nil,
 		len(active), func(i int) (string, string, time.Time) {
@@ -1664,6 +1663,8 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 		func(c proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
 			items, ok, key, endAt, closed, awaiting, interrupted := readResumedTurn(ctx, s, c)
 			return items, ok, key, endAt, closed, awaiting, interrupted, ok && e.sameUnnamed(c, items, turnClose{Key: key, At: endAt})
+		}, s.lastTurnItems, func(read func(context.Context, string, string) ([]proto.Item, bool)) bool {
+			return resumedRoundStopRead(ctx, s, t, at, read).Refuses()
 		}, s.roundLink(ctx, t),
 		func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, true) })
 }

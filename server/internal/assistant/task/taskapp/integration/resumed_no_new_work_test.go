@@ -1003,14 +1003,16 @@ func TestResumedNoNewWorkAllowsInactiveOrPriorInterruptedPeer(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		peerItems  []proto.Item
-		peerAt     time.Time
-		wantAccept bool
+		name             string
+		peerItems        []proto.Item
+		peerAt           time.Time
+		releasePeerAfter bool
+		wantAccept       bool
 	}{
 		{name: "peer_never_ran", peerItems: nil, peerAt: base, wantAccept: true},
 		{name: "peer_interrupted_before_resumed", peerItems: interruptedAt(base), peerAt: base, wantAccept: true},
 		{name: "peer_interrupted_after_resumed", peerItems: interruptedAt(tResumed.Add(time.Minute)), peerAt: tResumed.Add(time.Minute), wantAccept: false},
+		{name: "peer_interrupted_and_released_after_resumed", peerItems: interruptedAt(tResumed.Add(time.Minute)), peerAt: tResumed.Add(time.Minute), releasePeerAfter: true, wantAccept: false},
 		{name: "peer_unjudged_new_round", peerItems: closedClaudeItems(tResumed.Add(2*time.Minute), "peer-new", "New peer work."), peerAt: base, wantAccept: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1024,6 +1026,11 @@ func TestResumedNoNewWorkAllowsInactiveOrPriorInterruptedPeer(t *testing.T) {
 			}
 			if _, err := database.LinkTodoAgent(ctx, todoID, "box", peerSID, "Helper", "/code/app", "claude", "", linked); err != nil {
 				t.Fatal(err)
+			}
+			if tc.releasePeerAfter {
+				if err := database.ReleaseTodoAgent(ctx, todoID, "box", peerSID, tResumed.Add(2*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			reviewsRaw, _ := json.Marshal([]map[string]any{
 				{"at": tRework, "verdict": "rework", "round": 1},

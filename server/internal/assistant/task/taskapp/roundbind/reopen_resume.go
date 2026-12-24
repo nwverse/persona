@@ -850,6 +850,25 @@ func CheckStaleAcceptWithFallback(
 	return stillStopped, nil
 }
 
+// ResumedReviewStillCurrent reports whether a task's resumed-round review snapshot still holds at
+// the serialized write boundary (and, when strict is true, also checks that no start, settle timer,
+// unconfirmed start, auto-review, or follow-up send arrived since at).
+func ResumedReviewStillCurrent(
+	found, hasSup bool, curResumed *time.Time, at time.Time,
+	sameActive, sameArchive, startInFlight, settling, workCurrent, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
+	followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time,
+) bool {
+	if !found || !hasSup || curResumed == nil || !curResumed.Equal(at) ||
+		!sameActive || !sameArchive || startInFlight || settling || !workCurrent {
+		return false
+	}
+	if !strict {
+		return true
+	}
+	return !done && !cancelled && !heard && !timer && !unconf && !autoRunning &&
+		!LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(at)
+}
+
 // LinkedSessionID returns the active linked session ID matching c (including session aliases),
 // falling back to c.SessionID when no active link matches.
 func LinkedSessionID(c proto.Session, count int, at func(int) (machine, sid string, active bool)) string {
@@ -963,7 +982,7 @@ func ResumedTurnHasNoNewWork(
 	endAt time.Time,
 	awaitingAnswer, interrupted bool,
 	items []proto.Item,
-	ledgerMatchesSession, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerHasDeferred bool,
+	ledgerMatchesSession, ledgerBefore, ledgerDone, ledgerHasDeferred bool,
 	ledgerKey string,
 	ledgerAt time.Time,
 	ledgerJudgedClean bool,
@@ -985,9 +1004,6 @@ func ResumedTurnHasNoNewWork(
 		return false
 	}
 	if hasNativeEnd && transcript.HasOpenTurn(items) {
-		return false
-	}
-	if ledgerMatchesSession && !ledgerBefore && ledgerInterrupted && !ledgerAt.Before(resumedAt.Add(-time.Second)) {
 		return false
 	}
 	if checkCovers && !checkAt.IsZero() && (endAt.IsZero() || !endAt.After(checkAt)) && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond)) {
@@ -1055,8 +1071,10 @@ func RecoveredPeersBlockClear(
 }
 
 // ReviewNoNewWork evaluates all round, ledger, inventory, and transcript evidence to prove that
-// every active link of a resumed supervised task has stopped with no new work since resumedAt, and
-// wraps the write-boundary recheck predicate. Returns (nil, true) when any guard or proof fails.
+// every active link of a resumed supervised task has stopped with no new work since resumedAt,
+// gates on roundRefuses (taskapp.ResumedRoundStop, reusing active transcript reads and checking
+// released-after-resumedAt workers under its read bounds), and wraps the write-boundary recheck
+// predicate. Returns (nil, true) when any guard or proof fails.
 func ReviewNoNewWork(
 	ctx context.Context,
 	resumedAt time.Time,
@@ -1065,13 +1083,12 @@ func ReviewNoNewWork(
 	reviewCount int,
 	reviewInfo func(int) (at time.Time, supervisorBoundary, isRework bool),
 	followedUpAt *time.Time,
-	progKind string,
-	progAt, lastRev time.Time,
+	lastRev time.Time,
 	extraSends []time.Time,
 	checkCovers bool,
 	checkAt time.Time,
 	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning bool,
-	known, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerJudgedClean bool,
+	known, ledgerBefore, ledgerDone, ledgerJudgedClean bool,
 	ledgerMachine, ledgerSession, ledgerKey string,
 	ledgerWork, ledgerAt, ledgerJudgedAt time.Time,
 	ledgerFailures int,
@@ -1086,6 +1103,8 @@ func ReviewNoNewWork(
 	blocked, recheckBlocked func(proto.Session) bool,
 	settledIn func([]proto.Session, proto.Session) bool,
 	readTurn func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted, sameUnnamed bool),
+	readFallback func(context.Context, string, string) ([]proto.Item, bool),
+	roundRefuses func(read func(context.Context, string, string) ([]proto.Item, bool)) bool,
 	roundLink RoundLink,
 	recheckTask func() bool,
 ) (func() bool, bool) {
@@ -1114,16 +1133,34 @@ func ReviewNoNewWork(
 		anchorEndAt     time.Time
 		anchorUpdatedAt time.Time
 		pendingPeers    []deferredPeer
+		cachedItems     = map[[2]string][]proto.Item{}
 	)
 	check := taskapp.ReviewResumedNoNewWork(ctx, activeCount, resumedAt,
 		startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning,
-		InterruptedSinceResumed(known, ledgerInterrupted, ledgerAt, resumedAt, progKind, progAt),
+		func() bool {
+			if roundRefuses == nil {
+				return false
+			}
+			return roundRefuses(func(rctx context.Context, m, sid string) ([]proto.Item, bool) {
+				if items, ok := cachedItems[[2]string{m, sid}]; ok {
+					return items, true
+				}
+				return readFallback(rctx, m, sid)
+			})
+		},
 		LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(resumedAt),
 		UnjudgedResumedLedger(resumedAt, priorBound, known, ledgerDone, ledgerJudgedClean, ledgerWork, ledgerAt, ledgerFailures, ledgerHasDeferred),
 		link, list, lookup, fresh, epoch, queued, blocked, recheckBlocked, settledIn,
 		func(c proto.Session) bool {
 			items, read, endKey, endAt, closed, awaiting, interrupted, sameUnnamed := readTurn(c)
-			if !read || awaiting || transcript.HasOpenTurn(items) {
+			if !read {
+				return false
+			}
+			cachedItems[[2]string{c.MachineID, c.SessionID}] = items
+			for _, alias := range c.Aliases() {
+				cachedItems[[2]string{c.MachineID, alias}] = items
+			}
+			if awaiting || transcript.HasOpenTurn(items) {
 				return false
 			}
 			nativeKey, _ := transcript.LastTurnEnd(items)
@@ -1134,7 +1171,7 @@ func ReviewNoNewWork(
 			matchesSess := known && ledgerMachine == c.MachineID && proto.SessionNamesID(c, ledgerSession)
 			if ResumedTurnHasNoNewWork(resumedAt, reopenedAt, priorBound, checkCovers, checkAt,
 				taskapp.WritesNativeTurnEnd(c), nativeKey != "", closed, endKey, endAt, awaiting, interrupted, items,
-				matchesSess, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerHasDeferred, ledgerKey, ledgerAt, ledgerJudgedClean, ledgerJudgedAt, sameUnnamed, rs) {
+				matchesSess, ledgerBefore, ledgerDone, ledgerHasDeferred, ledgerKey, ledgerAt, ledgerJudgedClean, ledgerJudgedAt, sameUnnamed, rs) {
 				hasCleanDirect = true
 				anchorOK := checkCovers
 				if !anchorOK && matchesSess && !ledgerBefore && ledgerDone && (ledgerKey != "" && ledgerKey == endKey || sameUnnamed) {

@@ -144,11 +144,9 @@ func (s *Service) takeTaskAnswerRetry(machine, sid string) bool {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
 	ref := SessionRef{MachineID: machine, SessionID: sid}
-	if !s.tasks.awaitingAnswer[ref] {
-		return false
-	}
+	ok := s.tasks.awaitingAnswer[ref]
 	delete(s.tasks.awaitingAnswer, ref)
-	return true
+	return ok
 }
 
 func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
@@ -181,13 +179,9 @@ func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
 }
 
 func activeUnsupersededAgents(t Todo, gone map[[2]string]bool) []TodoAgent {
-	active := make([]TodoAgent, 0, len(t.Agents))
-	for _, a := range t.Agents {
-		if a.active() && !gone[[2]string{a.MachineID, a.SessionID}] {
-			active = append(active, a)
-		}
-	}
-	return active
+	return slices.DeleteFunc(slices.Clone(t.Agents), func(a TodoAgent) bool {
+		return !a.active() || gone[[2]string{a.MachineID, a.SessionID}]
+	})
 }
 
 func taskSettleHolders(t Todo, agents []proto.Session, proven map[[2]string]bool, unreachable map[string]bool) string {
@@ -212,14 +206,20 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 	if s.staleAcceptRefusalAtWork(t.ID, reviewAccepted, true, true, &at) == nil {
 		return nil, false
 	}
-	active, mark := activeUnsupersededAgents(t, nil), s.archiveMark()
+	active, mark, roundRefused := activeUnsupersededAgents(t, nil), s.archiveMark(), false
 	_, unconf := unconfirmedStart(ctx, s, t.ID, "", false, false) // read only, and used only when no agent is linked
-	check := taskapp.ReviewResumedStops(ctx, len(t.Agents), len(active), s.taskStartInFlight(t.ID), s.tasks.turns.settling(t.ID), unconf, func() bool { return s.resumedRoundStop(ctx, t, at).Refuses() },
+	check := taskapp.ReviewResumedStops(ctx, len(t.Agents), len(active), s.taskStartInFlight(t.ID), s.tasks.turns.settling(t.ID), unconf, func() bool {
+		roundRefused = s.resumedRoundStop(ctx, t, at).Refuses()
+		return roundRefused
+	},
 		func(i int) (string, string) { return active[i].MachineID, active[i].SessionID },
 		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.machineProofEpoch, s.queuedFor, func(c proto.Session) bool {
 			return limitTakenUp(c, time.Now()) || transientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		})
 	if check == nil {
+		if roundRefused {
+			return nil, true
+		}
 		return resumedNoNewWork(ctx, s, t)
 	}
 	current := func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, false) && check() }
@@ -228,30 +228,30 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 
 func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []TodoAgent, mark uint64, strict bool) bool {
 	cur, ok := s.todoNow(id)
-	if !ok || cur.Supervision == nil || cur.Supervision.ResumedAt == nil || !cur.Supervision.ResumedAt.Equal(at) ||
-		!slices.Equal(active, activeUnsupersededAgents(cur, nil)) || s.archiveMark() != mark ||
-		s.taskStartInFlight(id) || s.tasks.turns.settling(id) ||
-		!s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)) {
+	if !ok || cur.Supervision == nil {
 		return false
 	}
-	if !strict {
-		return true
+	var lastRev time.Time
+	var extra []time.Time
+	var curTimer, curHeard, curUnconf bool
+	if strict {
+		_, _, lastRev = supervisionTimes(cur.Supervision)
+		extra, curTimer = resumedSendAndTimerState(s, cur)
+		curHeard, _ = s.turnStartHeard(id)
+		roundbind.RunLocked(&s.tasks.turns.mu, func() { _, curUnconf = s.tasks.turns.doc.UnconfirmedStart[id] })
 	}
-	_, _, curLastRev := supervisionTimes(cur.Supervision)
-	curExtra, curTimer := resumedSendAndTimerState(s, cur)
-	curHeard, _ := s.turnStartHeard(id)
-	curUnconf := false
-	roundbind.RunLocked(&s.tasks.turns.mu, func() { _, curUnconf = s.tasks.turns.doc.UnconfirmedStart[id] })
-	return cur.DoneAt == nil && !cur.Cancelled() && !curHeard && !curTimer && !curUnconf &&
-		(cur.Supervision.AutoReview == nil || cur.Supervision.AutoReview.State != autoRunning) &&
-		!roundbind.LastSendAfterReview(cur.Supervision.FollowedUpAt, curLastRev, curExtra...).After(at)
+	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archiveMark() == mark, s.taskStartInFlight(id), s.tasks.turns.settling(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
 func (s *Service) resumedRoundStop(ctx context.Context, t Todo, at time.Time) taskapp.RoundStop {
+	return resumedRoundStopRead(ctx, s, t, at, s.lastTurnItems)
+}
+
+func resumedRoundStopRead(ctx context.Context, s *Service, t Todo, at time.Time, read func(context.Context, string, string) ([]proto.Item, bool)) taskapp.RoundStop {
 	e, known := s.turnOf(ctx, t.ID)
 	progKind, progAt, _ := supervisionTimes(t.Supervision)
 	return taskapp.ResumedRoundStop(ctx, roundbind.InterruptedSinceResumed(known, e.State == turnInterrupted, e.At, at, progKind, progAt), t.Agents,
-		func(a TodoAgent) (string, string, *time.Time) { return a.MachineID, a.SessionID, a.ReleasedAt }, s.lastTurnItems, s.readNodeSession, at)
+		func(a TodoAgent) (string, string, *time.Time) { return a.MachineID, a.SessionID, a.ReleasedAt }, read, s.readNodeSession, at)
 }
 
 func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {

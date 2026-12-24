@@ -140,13 +140,16 @@ func stoppedForNoNewWork(c proto.Session, now time.Time) bool {
 // ReviewResumedNoNewWork checks every active link against complete inventories
 // and readable session transcripts when resumed_at still holds on a stopped task.
 // It returns a write-boundary recheck closure only when every active link is
-// reachable, listed, stopped, not linked after resumedAt, and its readable
-// transcript positively proves no new work ran in the resumed round.
+// reachable, listed, stopped, not linked after resumedAt, its readable
+// transcript positively proves no new work ran in the resumed round, and
+// roundRefuses (ResumedRoundStop) does not refuse the round.
 func ReviewResumedNoNewWork(
 	ctx context.Context,
 	count int,
 	resumedAt time.Time,
-	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning, roundInterrupted, sendAfterResumed, unjudgedResumedLedger bool,
+	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning bool,
+	roundRefuses func() bool,
+	sendAfterResumed, unjudgedResumedLedger bool,
 	link func(int) (machine, sid string, linkedAt time.Time),
 	list func(context.Context, string) ([]proto.Session, map[string]bool, bool, error),
 	lookup func(string, string) (proto.Session, bool, error),
@@ -160,7 +163,7 @@ func ReviewResumedNoNewWork(
 ) func() bool {
 	if count == 0 || resumedAt.IsZero() || ctx.Err() != nil ||
 		startInFlight || settling || turnStartHeard || hasSettleTimer ||
-		unconfirmedStart || autoReviewRunning || roundInterrupted ||
+		unconfirmedStart || autoReviewRunning ||
 		sendAfterResumed || unjudgedResumedLedger {
 		return nil
 	}
@@ -214,6 +217,9 @@ func ReviewResumedNoNewWork(
 		if !settledIn(matchedRows, c) || !noNewWork(c) {
 			return nil
 		}
+	}
+	if roundRefuses != nil && roundRefuses() {
+		return nil
 	}
 	return func() bool {
 		if ctx.Err() != nil || !connections.Current(fresh, epoch) {

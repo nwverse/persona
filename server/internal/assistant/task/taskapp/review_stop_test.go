@@ -183,9 +183,9 @@ func TestReviewResumedNoNewWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	mk := func(startInFlight, settling, heard, timer, unconf, autoRun, interrupted, sendAfter, unjudged bool, linkedAt time.Time) func() bool {
+	mk := func(startInFlight, settling, heard, timer, unconf, autoRun, roundRefuses, sendAfter, unjudged bool, linkedAt time.Time) func() bool {
 		return ReviewResumedNoNewWork(ctx, 1, resumed,
-			startInFlight, settling, heard, timer, unconf, autoRun, interrupted, sendAfter, unjudged,
+			startInFlight, settling, heard, timer, unconf, autoRun, func() bool { return roundRefuses }, sendAfter, unjudged,
 			func(int) (string, string, time.Time) { return "box", "pane-1", linkedAt },
 			func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
 				return rows, nil, complete, nil
