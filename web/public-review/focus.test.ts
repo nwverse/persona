@@ -143,7 +143,7 @@ describe("keyboard focus across a redraw of the shared review page", () => {
   it("returns to the paragraph's comment button when a phone's sheet is closed from anywhere in it", () => {
     const open: Page = { open: "s2", threads: [{ id: "c1", quote: true }], composer: {} };
     const closed: Page = { overview: ["c1"], closeButton: true, closedSheet: true, fab: true };
-    for (const from of [".review-panel-excerpt", ".review-c-quote", ".review-composer-new textarea", ".review-panel-back"]) {
+    for (const from of [".review-panel-excerpt", ".review-c-quote", ".review-c-reply-btn", ".review-composer-new textarea", ".review-panel-back"]) {
       expect(redraw(open, from, closed), from).toBe(q('[data-section-key="s2"] .review-anchor-btn'));
     }
   });

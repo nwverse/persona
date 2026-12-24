@@ -16,7 +16,7 @@ export interface FocusMark {
   index: number;
   /** The paragraph whose comments were open. */
   section: string | null;
-  caret: [number, number] | null;
+  caret: [number, number, "forward" | "backward" | "none"] | null;
 }
 
 type Scope = { name: string; selector: string };
@@ -77,7 +77,7 @@ export function markFocus(root: Element, active: Element | null = document.activ
   let caret: FocusMark["caret"] = null;
   if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
     try {
-      if (active.selectionStart !== null && active.selectionEnd !== null) caret = [active.selectionStart, active.selectionEnd];
+      if (active.selectionStart !== null && active.selectionEnd !== null) caret = [active.selectionStart, active.selectionEnd, active.selectionDirection ?? "none"];
     } catch {
       // an input type without a caret
     }
@@ -140,7 +140,7 @@ function standIn(root: Element, mark: FocusMark): HTMLElement | null {
 
   if (kind === "thread") {
     // Reply opens its own text box and brings it into view
-    if (mark.role.includes("review-c-reply-btn")) return null;
+    if (mark.role.includes("review-c-reply-btn") && own.some((n) => n.tagName === "TEXTAREA")) return null;
     // a reply on its way keeps the caret in its box; a closed reply leaves its Reply button
     return own.find((n) => n.tagName === "TEXTAREA" && usable(n))
       ?? own.find((n) => n.classList.contains("review-c-reply-btn") && usable(n))
@@ -168,7 +168,7 @@ export function restoreFocus(root: Element, mark: FocusMark | null): void {
   if (mark.caret && roleOf(target) === mark.role && (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement)) {
     try {
       const end = target.value.length;
-      target.setSelectionRange(Math.min(mark.caret[0], end), Math.min(mark.caret[1], end));
+      target.setSelectionRange(Math.min(mark.caret[0], end), Math.min(mark.caret[1], end), mark.caret[2]);
     } catch {
       // an input type without a caret
     }
