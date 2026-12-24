@@ -81,11 +81,37 @@ func TestDocWriteInterceptProperty(t *testing.T) {
 			"inline_append",
 			"export_semicolon",
 			"export_and",
+			"export_and_echo_and",
+			"export_and_echo_semicolon",
+			"true_and_export_and",
 			"two_step_export",
 			"unexported_semicolon",
 			"export_then_unset",
 			"export_then_unexport",
 			"export_then_append",
+			"and_false_export_semicolon",
+			"or_true_export_semicolon",
+			"or_true_export_and",
+			"and_false_export_or",
+			"if_false_export_semicolon",
+			"while_false_export_semicolon",
+			"for_empty_export_semicolon",
+			"case_export_semicolon",
+			"bg_export_semicolon",
+			"export_then_or_unset",
+			"export_then_if_unset",
+			"while_backedge_unset",
+			"for_loop_var_kill",
+			"while_break_trailing_export",
+			"case_resume_sticky_unset",
+			"declare_unexport_kill",
+			"export_bad_flag_f",
+			"export_array_subscript",
+			"export_redirect_clamped",
+			"command_unset_kill",
+			"func_decl_unset_before_call",
+			"env_attached_unset",
+			"exec_combined_cl",
 			"env_valid",
 			"env_unset",
 			"env_ignore",
@@ -95,6 +121,7 @@ func TestDocWriteInterceptProperty(t *testing.T) {
 			"compound_covered_then_uncovered",
 			"compound_export_both",
 			"compound_export_unset_second",
+			"true_and_export_and_then_semicolon",
 		}).Draw(t, "idStyle")
 
 		var cmd string
@@ -116,6 +143,12 @@ func TestDocWriteInterceptProperty(t *testing.T) {
 			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd
 		case "export_and":
 			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && " + baseCmd
+		case "export_and_echo_and":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && echo ok && " + baseCmd
+		case "export_and_echo_semicolon":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && echo ok; " + baseCmd
+		case "true_and_export_and":
+			cmd = "true && export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && " + baseCmd
 		case "two_step_export":
 			cmd = "PERSONA_OUTBOUND_ACTION_ID=" + validID + "; export PERSONA_OUTBOUND_ACTION_ID; " + baseCmd
 		case "unexported_semicolon":
@@ -129,6 +162,75 @@ func TestDocWriteInterceptProperty(t *testing.T) {
 			wantUncovered = isBody
 		case "export_then_append":
 			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; export PERSONA_OUTBOUND_ACTION_ID+=x; " + baseCmd
+			wantUncovered = isBody
+		case "and_false_export_semicolon":
+			cmd = "false && export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd
+			wantUncovered = isBody
+		case "or_true_export_semicolon":
+			cmd = "true || export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd
+			wantUncovered = isBody
+		case "or_true_export_and":
+			cmd = "true || export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && " + baseCmd
+			wantUncovered = isBody
+		case "and_false_export_or":
+			cmd = "false && export PERSONA_OUTBOUND_ACTION_ID=" + validID + " || " + baseCmd
+			wantUncovered = isBody
+		case "if_false_export_semicolon":
+			cmd = "if false; then export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; fi; " + baseCmd
+			wantUncovered = isBody
+		case "while_false_export_semicolon":
+			cmd = "while false; do export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; done; " + baseCmd
+			wantUncovered = isBody
+		case "for_empty_export_semicolon":
+			cmd = "for x in ; do export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; done; " + baseCmd
+			wantUncovered = isBody
+		case "case_export_semicolon":
+			cmd = "case x in y) export PERSONA_OUTBOUND_ACTION_ID=" + validID + " ;; esac; " + baseCmd
+			wantUncovered = isBody
+		case "bg_export_semicolon":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + " & " + baseCmd
+			wantUncovered = isBody
+		case "export_then_or_unset":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; false || unset PERSONA_OUTBOUND_ACTION_ID; " + baseCmd
+			wantUncovered = isBody
+		case "export_then_if_unset":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; if true; then unset PERSONA_OUTBOUND_ACTION_ID; fi; " + baseCmd
+			wantUncovered = isBody
+		case "while_backedge_unset":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; while true; do " + baseCmd + "; unset PERSONA_OUTBOUND_ACTION_ID; done"
+			wantUncovered = isBody
+		case "for_loop_var_kill":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; for PERSONA_OUTBOUND_ACTION_ID in a b; do " + baseCmd + "; done"
+			wantUncovered = isBody
+		case "while_break_trailing_export":
+			cmd = "while true; do break; export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; done; " + baseCmd
+			wantUncovered = isBody
+		case "case_resume_sticky_unset":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; case x in a) unset PERSONA_OUTBOUND_ACTION_ID ;;& b) echo mid ;; c) " + baseCmd + " ;; esac"
+			wantUncovered = isBody
+		case "declare_unexport_kill":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; declare +x PERSONA_OUTBOUND_ACTION_ID; " + baseCmd
+			wantUncovered = isBody
+		case "export_bad_flag_f":
+			cmd = "export -f PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd
+			wantUncovered = isBody
+		case "export_array_subscript":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID[0]=" + validID + "; " + baseCmd
+			wantUncovered = isBody
+		case "export_redirect_clamped":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + " >/nonexistent/path; " + baseCmd
+			wantUncovered = isBody
+		case "command_unset_kill":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; command unset PERSONA_OUTBOUND_ACTION_ID; " + baseCmd
+			wantUncovered = isBody
+		case "func_decl_unset_before_call":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; f() { " + baseCmd + "; }; unset PERSONA_OUTBOUND_ACTION_ID; f"
+			wantUncovered = isBody
+		case "env_attached_unset":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; env -uPERSONA_OUTBOUND_ACTION_ID " + baseCmd
+			wantUncovered = isBody
+		case "exec_combined_cl":
+			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; exec -cl " + baseCmd
 			wantUncovered = isBody
 		case "env_valid":
 			cmd = "env PERSONA_OUTBOUND_ACTION_ID=" + validID + " " + baseCmd
@@ -153,6 +255,9 @@ func TestDocWriteInterceptProperty(t *testing.T) {
 			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd + " && " + secondBody
 		case "compound_export_unset_second":
 			cmd = "export PERSONA_OUTBOUND_ACTION_ID=" + validID + "; " + baseCmd + " && unset PERSONA_OUTBOUND_ACTION_ID && " + secondBody
+			wantUncovered = true
+		case "true_and_export_and_then_semicolon":
+			cmd = "true && export PERSONA_OUTBOUND_ACTION_ID=" + validID + " && " + baseCmd + "; " + secondBody
 			wantUncovered = true
 		}
 
@@ -306,7 +411,95 @@ func TestDocWriteInterceptSavedRegressions(t *testing.T) {
 		}
 	}
 
-	// 8. IsReadOnlyPrepareMCPTool matches ONLY outbound_doc_prepare (direct or folded).
+	// 8. Branch-sensitive conditional export & unset fail-closed checks (&&, ||, if, while, for,
+	//    case, background &, negation !, and unparseable fallback).
+	for _, uncovered := range []string{
+		"false && export PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"true || export PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"true || export PERSONA_OUTBOUND_ACTION_ID=" + id + " && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"false && export PERSONA_OUTBOUND_ACTION_ID=" + id + " || lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"if false; then export PERSONA_OUTBOUND_ACTION_ID=" + id + "; fi; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"if true; then echo ok; else export PERSONA_OUTBOUND_ACTION_ID=" + id + "; fi; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"while false; do export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"until true; do export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"for x in ; do export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"case x in y) export PERSONA_OUTBOUND_ACTION_ID=" + id + " ;; esac; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " & lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"! { false && export PERSONA_OUTBOUND_ACTION_ID=" + id + "; } && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"false && PERSONA_OUTBOUND_ACTION_ID=" + id + "; export PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"PERSONA_OUTBOUND_ACTION_ID=" + id + "; false && export PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; false || unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; true && unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; if true; then unset PERSONA_OUTBOUND_ACTION_ID; fi; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; while true; do unset PERSONA_OUTBOUND_ACTION_ID; break; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; echo hi | unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"false && export PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'; (",
+		// Loop back-edge kills, for-var clobber, and while/until break early exits.
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; while true; do lark-cli docs +update --doc doxcn1 --markdown 'x'; unset PERSONA_OUTBOUND_ACTION_ID; done",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; for x in a b; do lark-cli docs +update --doc doxcn1 --markdown 'x'; unset PERSONA_OUTBOUND_ACTION_ID; done",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; for PERSONA_OUTBOUND_ACTION_ID in a b; do lark-cli docs +update --doc doxcn1 --markdown 'x'; done",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; for PERSONA_OUTBOUND_ACTION_ID in a b; do echo ok; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"while true; do break; export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"until false; do break; export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; while true; do unset PERSONA_OUTBOUND_ACTION_ID; if test -f /tmp/x; then break; fi; export PERSONA_OUTBOUND_ACTION_ID=" + id + "; done; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		// Sticky ;;& resume across subsequent ;; and export ;;& arms.
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; case x in a) unset PERSONA_OUTBOUND_ACTION_ID ;;& b) echo mid ;; c) lark-cli docs +update --doc doxcn1 --markdown 'x' ;; esac",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; case x in a) unset PERSONA_OUTBOUND_ACTION_ID ;;& b) export PERSONA_OUTBOUND_ACTION_ID=" + id + " ;;& c) lark-cli docs +update --doc doxcn1 --markdown 'x' ;; esac",
+		// Non-export DeclClause kills, invalid export flags, array subscripts, and redirected export.
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; declare +x PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; declare PERSONA_OUTBOUND_ACTION_ID=bad; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; typeset +x PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export -f PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export -z PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export $FLAG PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID[0]=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"PERSONA_OUTBOUND_ACTION_ID[0]=" + id + "; export PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; PERSONA_OUTBOUND_ACTION_ID[0]=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " >/nonexistent/path; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " >/nonexistent/path && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		// Wrapped builtins (command/builtin unset & export -n), left-to-right bare assigns, FuncDecl,
+		// unparsed fallback with inheritedActionID, attached env -uVAR, and combined exec -cl.
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; command unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; builtin unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; command export -n PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; builtin export -n PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; PERSONA_OUTBOUND_ACTION_ID=bad X=$(lark-cli docs +update --doc doxcn1 --markdown 'x')",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; f() { lark-cli docs +update --doc doxcn1 --markdown 'x'; }; unset PERSONA_OUTBOUND_ACTION_ID; f",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " && sh -c 'command unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown x; ('",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; env -uPERSONA_OUTBOUND_ACTION_ID lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; exec -cl lark-cli docs +update --doc doxcn1 --markdown 'x'",
+	} {
+		if !HasUncoveredCLIDocWrite(uncovered) {
+			t.Fatalf("conditional export/unset escaped fail-closed detection: %q", uncovered)
+		}
+		if _, deny := EvaluateDocWriteIntercept(NewDocWriteInterceptCheck(proto.OutboundComposeModeEnforce, true, false, true, uncovered, "")); !deny {
+			t.Fatalf("enforce mode failed to intercept conditional write: %q", uncovered)
+		}
+	}
+	// Unparsed fallback with inheritedActionID must NOT carry inheritedActionID past non-matching chunks.
+	if !HasUncoveredCLIDocWriteWithActionID("command unset PERSONA_OUTBOUND_ACTION_ID; lark-cli docs +update --doc doxcn1 --markdown 'x'; (", id) {
+		t.Fatal("unparsed fallback carried inheritedActionID past non-matching chunk")
+	}
+	for _, covered := range []string{
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " && echo ok && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + " && echo ok; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; echo hi | cat; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x' >/tmp/out.log",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; for x in a b; do lark-cli docs +update --doc doxcn1 --markdown 'x'; done",
+		"export PERSONA_OUTBOUND_ACTION_ID=" + id + "; while test -f /tmp/ok; do lark-cli docs +update --doc doxcn1 --markdown 'x'; done",
+		"export -- PERSONA_OUTBOUND_ACTION_ID=" + id + "; lark-cli docs +update --doc doxcn1 --markdown 'x'",
+		"true && export PERSONA_OUTBOUND_ACTION_ID=" + id + " && lark-cli docs +update --doc doxcn1 --markdown 'x'",
+	} {
+		if HasUncoveredCLIDocWrite(covered) {
+			t.Fatalf("legitimate unconditional export chain falsely flagged uncovered: %q", covered)
+		}
+		if _, deny := EvaluateDocWriteIntercept(NewDocWriteInterceptCheck(proto.OutboundComposeModeEnforce, true, false, true, covered, "")); deny {
+			t.Fatalf("enforce mode falsely intercepted covered write: %q", covered)
+		}
+	}
+
+	// 9. IsReadOnlyPrepareMCPTool matches ONLY outbound_doc_prepare (direct or folded).
 	for _, tc := range []struct {
 		tool  string
 		input string

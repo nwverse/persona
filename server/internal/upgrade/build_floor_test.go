@@ -17,6 +17,10 @@ func TestBuildUnitKeyNormalization(t *testing.T) {
 	}{
 		{"Android", "Beta", "android/beta"},
 		{" ios ", "", "ios"},
+		{"ios-app", "", "ios"},
+		{"macos-app", "beta", "macos/beta"},
+		{"watchos-app", "", "watchos"},
+		{"visionos-app", "", "visionos"},
 		{"ios", "stable", "ios"},
 		{"android", "release", "android"},
 		{"harmony", "beta", "harmony/beta"},
@@ -130,11 +134,33 @@ func TestLegacyGlobalFloorProjectionUnchanged(t *testing.T) {
 		{"cli", 0, upgrade.ClientCompatible()},
 		{"web", 0, upgrade.ClientCompatible()},
 	} {
-		legacy := policy.CheckClient(proto.Protocol, int(tc.build), proto.MinClientProtocol, 1, upgrade.ApplyAppBuildFloor(tc.platform))
+		legacy := policy.CheckClient(proto.Protocol, tc.platform, "", int(tc.build), proto.MinClientProtocol, 1)
 		identity := policy.CheckClientIdentity(proto.Protocol,
 			upgrade.NewClientIdentity(tc.platform, "", tc.build, proto.MinClientProtocol, 1))
 		if legacy != tc.want || identity != tc.want || legacy != identity {
 			t.Fatalf("%s build=%d legacy=%v identity=%v want %v", tc.platform, tc.build, legacy, identity, tc.want)
+		}
+	}
+}
+
+// TestCheckClientInventoryIdentityThreadsPlatform proves the inventory
+// convenience check resolves per-unit floors from the platform it is given,
+// including the Apple "-app" surface suffix, instead of an empty identity.
+func TestCheckClientInventoryIdentityThreadsPlatform(t *testing.T) {
+	policy := upgrade.HubPolicy{}.WithBuildFloors(map[string]int64{"ios": 202612241200})
+	for _, tc := range []struct {
+		platform string
+		build    int
+		want     upgrade.ClientCompatibility
+	}{
+		{"ios", 202612241199, upgrade.ClientTooOld()},
+		{"ios-app", 202612241199, upgrade.ClientTooOld()},
+		{"ios-app", 202612241200, upgrade.ClientCompatible()},
+		{"android", 1, upgrade.ClientCompatible()}, // no android floor; protocol is satisfied
+	} {
+		got := policy.CheckClient(proto.Protocol, tc.platform, "", tc.build, proto.MinClientProtocol, 1)
+		if got != tc.want {
+			t.Errorf("CheckClient(%q, %d) = %v, want %v", tc.platform, tc.build, got, tc.want)
 		}
 	}
 }
@@ -161,6 +187,8 @@ func TestBuildFloorsDeclaredInPolicyJSON(t *testing.T) {
 		`{"format":1,"client":{"build_floors":{"IOS":1}}}`,      // uppercase key
 		`{"format":1,"client":{"build_floors":{"android/":1}}}`, // empty channel
 		`{"format":1,"client":{"build_floors":{"android/beta/x":1}}}`,
+		`{"format":1,"client":{"build_floors":{"ios/stable":1}}}`, // default-channel alias
+		`{"format":1,"client":{"build_floors":{"ios/release":1}}}`,
 		`{"format":1,"client":{"build_floors":{"ios":-1}}}`, // negative floor
 	} {
 		if _, err := upgrade.ParseHubPolicy([]byte(bad)); err == nil {

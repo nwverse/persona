@@ -524,10 +524,17 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
     public var source: String
     public var allowedModes: [String]
     public var reason: String?
+    /// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown
+    /// (its computer, launcher and workspace resolved but nothing proves which agent the launcher runs),
+    /// agent_settings (the agent's own settings decide its permission, so there is no mode Persona could grant),
+    /// computer_offline (its computer is not connected), target_unresolved (its computer, folder or launcher could
+    /// not be settled), card_outdated (the task's conversation or folder is no longer the one the card was raised
+    /// for). Omitted for any other reason; a client shows its generic sentence for a value it does not know.
+    public var unverifiedCause: String?
     public var workspace: String?
     public var roleLabel: String?
 
-    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
+    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, unverifiedCause: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
         self.revision = revision
         self.roleHandle = roleHandle
         self.machine = machine
@@ -538,6 +545,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.source = source
         self.allowedModes = allowedModes
         self.reason = reason
+        self.unverifiedCause = unverifiedCause
         self.workspace = workspace
         self.roleLabel = roleLabel
     }
@@ -553,6 +561,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         case source
         case allowedModes = "allowed_modes"
         case reason
+        case unverifiedCause = "unverified_cause"
         case workspace
         case roleLabel = "role_label"
     }
@@ -569,6 +578,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
         self.allowedModes = (try? c.decodeIfPresent([String].self, forKey: .allowedModes)) ?? []
         self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        self.unverifiedCause = try? c.decodeIfPresent(String.self, forKey: .unverifiedCause)
         self.workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
         self.roleLabel = try? c.decodeIfPresent(String.self, forKey: .roleLabel)
     }

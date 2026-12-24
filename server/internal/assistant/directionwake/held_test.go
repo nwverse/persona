@@ -29,3 +29,24 @@ func TestWaitOver(t *testing.T) {
 		}
 	}
 }
+
+// A grant whose own deadline keeps it from waiting is told that reason; every other reason, and a grant kept from waiting
+// by its why_owner alone, stays.
+func TestNoWaitReason(t *testing.T) {
+	at := time.Now().Add(30 * time.Hour)
+	for _, c := range []struct {
+		name, reason, want string
+		deadline           time.Time
+		grants             bool
+	}{
+		{"a grant's own deadline", NoWaitNeverDefault, NoWaitGrant, at, true},
+		{"a grant others will see", NoWaitNeverDefault, NoWaitNeverDefault, time.Time{}, true},
+		{"no grant", NoWaitNeverDefault, NoWaitNeverDefault, at, false},
+		{"another reason", NoWaitBriefingSoon, NoWaitBriefingSoon, at, true},
+		{"held", "", "", at, true},
+	} {
+		if got := NoWaitReason(c.reason, c.deadline, c.grants); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}

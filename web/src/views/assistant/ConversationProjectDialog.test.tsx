@@ -8,18 +8,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const hub = vi.hoisted(() => ({
   view: { conversation_id: "conv1", project: "", suggestions: [{ project: "release", name: "Release train" }] } as Record<string, unknown>,
   puts: [] as unknown[],
+  notesGetStatus: 200,
+  notesGet: { notes: "", notes_at: null as string | null },
+  notesPuts: [] as unknown[],
+  notesConflictOnce: null as { notes: string; notes_at: string | null } | null,
 }));
 vi.mock("../../lib/api", async (original) => {
   const real = await original<typeof import("../../lib/api")>();
   return {
     ...real,
-    api: vi.fn(async (path: string, init?: { method?: string; json?: { project: string } }) => {
-      if (path !== "/assistant/conversations/conv1/project") throw new real.ApiError(404, "not found", {});
-      if (init?.method === "PUT") {
-        hub.puts.push(init.json);
-        hub.view = { conversation_id: "conv1", project: init.json!.project, name: init.json!.project ? "Release train" : undefined };
+    api: vi.fn(async (path: string, init?: { method?: string; json?: Record<string, unknown> }) => {
+      if (path === "/assistant/conversations/conv1/project") {
+        if (init?.method === "PUT") {
+          hub.puts.push(init.json);
+          const proj = String(init.json!.project ?? "");
+          hub.view = { conversation_id: "conv1", project: proj, name: proj ? "Release train" : undefined };
+        }
+        return hub.view;
       }
-      return hub.view;
+      if (path === "/assistant/directions/conv1") {
+        if (hub.notesGetStatus !== 200) throw new real.ApiError(hub.notesGetStatus, "not found", { code: "direction_not_found" });
+        return hub.notesGet;
+      }
+      if (path === "/assistant/directions/conv1/notes" && init?.method === "PUT") {
+        if (hub.notesConflictOnce) {
+          const conflict = hub.notesConflictOnce;
+          hub.notesConflictOnce = null;
+          throw new real.ApiError(409, "notes changed", { code: "notes_changed", notes: conflict.notes, notes_at: conflict.notes_at });
+        }
+        hub.notesPuts.push(init.json);
+        const kept = String(init.json?.notes ?? "").trim();
+        hub.notesGet = { notes: kept, notes_at: "2026-12-25T01:00:00Z" };
+        return hub.notesGet;
+      }
+      throw new real.ApiError(404, "not found", {});
     }),
   };
 });
@@ -45,10 +67,18 @@ afterEach(() => {
   host.remove();
   document.body.innerHTML = "";
   hub.puts = [];
+  hub.notesGetStatus = 200;
+  hub.notesGet = { notes: "", notes_at: null };
+  hub.notesPuts = [];
+  hub.notesConflictOnce = null;
 });
 
 const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 const choices = () => Array.from(document.querySelectorAll<HTMLButtonElement>("[data-conversation-project-choices] button"));
+function setTextarea(el: HTMLTextAreaElement, value: string) {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
 
 describe("ConversationProjectDialog", () => {
   it("offers the suggestion first and binds it with one tap", async () => {
@@ -74,5 +104,31 @@ describe("ConversationProjectDialog", () => {
     await act(async () => { remove!.click(); });
     await flush();
     expect(hub.puts).toEqual([{ project: "" }]);
+  });
+
+  it("loads and saves standing notes for ordinary conversations and handles 404 fallback + 409 notes_changed conflict", async () => {
+    hub.notesGetStatus = 404;
+    act(() => root.render(<ConversationProjectDialog open conversationId="conv1" onClose={() => {}} projects={projects} />));
+    await flush();
+    const textarea = document.querySelector<HTMLTextAreaElement>("[data-conversation-notes-input]")!;
+    expect(textarea.value).toBe("");
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+
+    // Trigger 409 notes_changed on first save, then overwrite using the server's latest notes_at.
+    hub.notesConflictOnce = { notes: "Server edited note", notes_at: "2026-12-25T00:30:00Z" };
+    await act(async () => setTextarea(textarea, "  Check rollback plan  "));
+    const saveBtn = document.querySelector<HTMLButtonElement>("[data-conversation-notes-save]")!;
+    expect(saveBtn.disabled).toBe(false);
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    expect(document.querySelector("[data-conversation-notes-conflict]")).not.toBeNull();
+    const overwriteBtn = document.querySelector<HTMLButtonElement>("[data-conversation-notes-overwrite]")!;
+    await act(async () => { overwriteBtn.click(); });
+    await flush();
+
+    expect(hub.notesPuts).toEqual([{ notes: "  Check rollback plan  ", notes_at: "2026-12-25T00:30:00Z" }]);
+    expect(textarea.value).toBe("Check rollback plan");
+    expect(document.querySelector("[data-conversation-notes-conflict]")).toBeNull();
   });
 });

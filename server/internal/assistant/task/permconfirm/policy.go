@@ -189,14 +189,15 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 		Mode: cmp.Or(preview.Effective, preview.Requested, proto.ModeDefault), Source: preview.Source,
 		RoleLabel: preview.RoleLabel, RoleHandle: preview.RoleHandle, Machine: preview.Machine, Launcher: preview.Launcher,
 		Agent: preview.Agent, Host: preview.Host, Workspace: preview.Workspace, Reason: preview.Reason,
-		AllowedModes: preview.AllowedModes,
+		AllowedModes: preview.AllowedModes, UnverifiedCause: unverifiedCause(preview),
 	}
 	switch {
 	case preview.Source == "native":
 		// A new writable grant always needs a verifiable explicit mode.
 		offer.Reason, offer.AllowedModes = "unverified", []string{}
+		offer.UnverifiedCause = cmp.Or(preview.UnverifiedCause, CauseAgentSettings)
 	case offer.Mode == proto.ModePlan || offer.Reason == "readonly":
-		offer.Reason, offer.AllowedModes = "readonly", []string{}
+		offer.Reason, offer.AllowedModes, offer.UnverifiedCause = "readonly", []string{}, ""
 	case offer.Reason == "unsupported" && slices.Contains(offer.AllowedModes, proto.ModeDefault):
 		// A narrower alternative requires its own explicit selection.
 		offer.AllowedModes = []string{proto.ModeDefault}
@@ -222,7 +223,7 @@ func RefreshAskOptionOffers(ctx context.Context, todo string, options []assistan
 	for i, o := range cloned {
 		if o.ExecutionPermission != nil {
 			if offer == nil || offer.Workspace != o.ExecutionPermission.Workspace {
-				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", AllowedModes: []string{}}
+				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", UnverifiedCause: CauseCardOutdated, AllowedModes: []string{}}
 			} else {
 				cloned[i].ExecutionPermission = offer
 			}
@@ -401,6 +402,7 @@ func EvaluateResolvedPermission(
 		// (OwnerConfirmable), not a default guessed from the unproven agent; a read-only task's stays as it was.
 		if agentManagedFn() {
 			MarkAgentManaged(p)
+			p.UnverifiedCause = CauseAgentUnknown // a plan row starts as it is; a decision card's offer says why it cannot
 			return
 		}
 		if *p = Unverified(*p, CauseAgentUnknown); !readonlyIntent {

@@ -263,7 +263,10 @@ async function watch(params, signal) {
     watchChanged(id, true, { transcript: true })
     return { ok: true }
   }
-  const w = { last: since, history: params.history || prev?.history, catchingUp: true, held: prev?.held ?? [], pendingStream: current }
+  // A repeated watch on the same hub already received the preview. Replaying it
+  // after flushing a committed reply would bring the old text back.
+  const pendingStream = prev && !prev.transcript && current?.sentHubBacks === hubBacks ? prev.pendingStream : current
+  const w = { last: since, history: params.history || prev?.history, catchingUp: true, held: prev?.held ?? [], pendingStream }
   watched.set(id, w)
   watchChanged(id, true, { transcript: false })
   try{if(since>0){let after=since;for(let i=0;i<8;i++){const page=await driver.items({session_id:id,after_seq:after},readCtx);if(watched.get(id)!==w)return{ok:!0};const historyChanged=!!page.history&&w.history!==void 0&&page.history!==w.history;if((page.items?.length??0)>0||page.to_seq!==w.last||historyChanged||page.from_seq===0){const moreAfter=i===7&&page.more_after===!0,batchMore=page.more_after===!0;peer?.notify("session.items",{session_id:id,items:page.items??[],history:page.history,from_seq:page.from_seq??after,to_seq:page.to_seq,...page.committed_to_seq!==void 0?{committed_to_seq:page.committed_to_seq}:{},...batchMore?{batch_more:!0}:{},...moreAfter?{more_after:!0}:{}}),w.last=page.to_seq}if(page.history!==void 0&&(w.history=page.history),!page.more_after)break;after=page.to_seq}}else{const at=await cursorOf(id,readCtx),first=w.held.find(e=>e!==STREAM_END);w.last=at.seq,first&&(w.last=Math.min(w.last,first.fromSeq??Math.max(0,(first.items[0]?.seq??first.toSeq)-1))),w.history=at.history}}catch(err){log(`persona: catch up ${id}: ${err.message}`)}finally{if(watched.get(id)===w){w.catchingUp=!1;const held=w.held;w.held=[];for(const e of held)e===STREAM_END?sendStreamEnd(id,w):queue(id,w,e);w.pendingStream&&sendStream(id,w.pendingStream),w.pendingStream=void 0}}return{ok:!0}}
@@ -281,6 +284,7 @@ function sendStream(id, s) {
   s.timer = undefined
   if (w.batch) flush(id, w)
   s.sentAt = Date.now()
+  s.sentHubBacks = hubBacks
   peer.notify("session.delta", { session_id: id, text: s.text })
 }
 

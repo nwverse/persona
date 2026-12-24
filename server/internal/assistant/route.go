@@ -236,7 +236,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		}
 		previouslyEndedAt = convpins.ReopenDirectionFence(&d.EndedAt, &d.LastEndedAt, &d.At, now, true)
 	}
-	d.By = directionByUser
+	d.By, d.ConversationOnly = directionByUser, false
 	if project != "" {
 		d.Project = project
 	}
@@ -675,7 +675,7 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 			}); err != nil {
 				return err
 			}
-			b.m = nextDirs
+			b.m, b.loaded = nil, false
 			b.seats.Invalidate()
 			if archiveOld {
 				s.archived.mu.Lock()
