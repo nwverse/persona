@@ -178,7 +178,7 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 		return TopicOrganizeResult{}, fmt.Errorf("%w: a batch action goes alone", ErrInvalidOrganize)
 	case strings.TrimSpace(o.ExpectedFingerprint) == "":
 		return TopicOrganizeResult{}, fmt.Errorf("%w: expected_fingerprint (the topic's fingerprint from kb.get) is required", ErrInvalidOrganize)
-	case o.Parent == nil && len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) == 0:
+	case o.Parent == nil && o.MoveAcross == nil && len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) == 0:
 		return TopicOrganizeResult{}, fmt.Errorf("%w: no edits", ErrInvalidOrganize)
 	case len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > maxTopicEdits:
 		return TopicOrganizeResult{}, fmt.Errorf("%w: at most %d subtopic edits a call", ErrInvalidOrganize, maxTopicEdits)
@@ -225,6 +225,13 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 		}
 		return done(res, nil)
 	}
+	if o.MoveAcross != nil {
+		res, err := e.moveAcross(&l, topicImage{*t, f}, o, call)
+		if dirty {
+			err = errors.Join(err, s.writeOrganize(l, call.now))
+		}
+		return res, err
+	}
 	var join *organizeBatch
 	if o.Batch != "" {
 		join = l.find(o.Batch)
@@ -233,7 +240,7 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 			want = kbwire.TopicBatchPending
 		}
 		switch {
-		case join == nil || join.By != writer || join.State != want ||
+		case join == nil || join.SourceTree != "" || join.Transfer != nil || join.merge() != nil || join.moveAcrossEdit() != nil || join.By != writer || join.State != want ||
 			want == kbwire.TopicBatchApplied && join.Applier != writer: // a batch the user confirmed is the user's now
 			return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s is not an open %s batch of this writer", ErrInvalidOrganize, o.Batch, want))
 		case len(join.Edits) >= maxBatchEdits:

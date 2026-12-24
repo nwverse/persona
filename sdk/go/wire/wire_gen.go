@@ -9375,6 +9375,28 @@ type KBTopicMove struct {
 	To []string `json:"to,omitempty"`
 }
 
+// KBTopicMoveAcross: selected points moved to another topic, under a subtopic path there; empty is the target topic
+// itself.
+type KBTopicMoveAcross struct {
+	// The topic the points move to.
+	Target string `json:"target"`
+	// The target topic's fingerprint as kb.get showed it; stale when the target changed since.
+	ExpectedTargetFingerprint string           `json:"expected_target_fingerprint"`
+	Ids                       []KBTopicPointID `json:"ids"`
+	// The subtopic's path in the target topic; empty is the target itself.
+	To []string `json:"to,omitempty"`
+}
+
+// KBTopicBatchMoveAcross: A pending cross-topic move: selected points going to another topic, under a subtopic path
+// there.
+type KBTopicBatchMoveAcross struct {
+	// The topic the points move to.
+	Target string           `json:"target"`
+	Ids    []KBTopicPointID `json:"ids"`
+	// The subtopic's path in the target topic; empty is the target itself.
+	To []string `json:"to,omitempty"`
+}
+
 // KBTopicRename: A subtopic given a new name for its last level; what is under it moves along.
 type KBTopicRename struct {
 	Path []string `json:"path"`
@@ -9417,6 +9439,7 @@ const (
 	KBTopicOpKindNewGroup   KBTopicOpKind = "new_group"
 	KBTopicOpKindParent     KBTopicOpKind = "parent"
 	KBTopicOpKindMovePoints KBTopicOpKind = "move_points"
+	KBTopicOpKindMoveAcross KBTopicOpKind = "move_across"
 	KBTopicOpKindRenamePath KBTopicOpKind = "rename_path"
 	KBTopicOpKindFoldPath   KBTopicOpKind = "fold_path"
 	KBTopicOpKindMergeInto  KBTopicOpKind = "merge_into"
@@ -9425,12 +9448,12 @@ const (
 )
 
 // KBTopicOpKinds are the values of KBTopicOpKind, in order.
-var KBTopicOpKinds = []KBTopicOpKind{KBTopicOpKindNewGroup, KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic}
+var KBTopicOpKinds = []KBTopicOpKind{KBTopicOpKindNewGroup, KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindMoveAcross, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic}
 
 // Valid reports whether v is one of KBTopicOpKinds.
 func (v KBTopicOpKind) Valid() bool {
 	switch v {
-	case KBTopicOpKindNewGroup, KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic:
+	case KBTopicOpKindNewGroup, KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindMoveAcross, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic:
 		return true
 	}
 	return false
@@ -9566,6 +9589,8 @@ type KBTopicBatchEdit struct {
 	FoldPath   []KBTopicFold   `json:"fold_path,omitempty"`
 	// A whole-topic merge the user is asked about, never applied by a pass.
 	MergeInto string `json:"merge_into,omitempty"`
+	// A pending move of selected points to another topic; absent when not.
+	MoveAcross *KBTopicBatchMoveAcross `json:"move_across,omitempty"`
 }
 
 // KBTopicBatch: A batch of organizing edits: who made it, when, why, where it stands, and the edits it holds.
@@ -9784,6 +9809,9 @@ type KBUpdateParams struct {
 	Parent *string `json:"parent,omitempty"`
 	// Topics, organizing: points moved to a subtopic that exists or a new one.
 	MovePoints []KBTopicMove `json:"move_points,omitempty"`
+	// Topics, organizing: selected points moved to another topic, under a subtopic path there (empty: the target topic
+	// itself). A call of its own (with expected_fingerprint, why, dry_run, pending).
+	MoveAcross *KBTopicMoveAcross `json:"move_across,omitempty"`
 	// Topics, organizing: a subtopic given a new name.
 	RenamePath []KBTopicRename `json:"rename_path,omitempty"`
 	// Topics, organizing: a subtopic folded into the level above.
@@ -17268,6 +17296,8 @@ var newDef = map[string]func() any{
 	"KBProfileCommitment":                 func() any { return new(KBProfileCommitment) },
 	"KBIgnoredField":                      func() any { return new(KBIgnoredField) },
 	"KBTopicMove":                         func() any { return new(KBTopicMove) },
+	"KBTopicMoveAcross":                   func() any { return new(KBTopicMoveAcross) },
+	"KBTopicBatchMoveAcross":              func() any { return new(KBTopicBatchMoveAcross) },
 	"KBTopicRename":                       func() any { return new(KBTopicRename) },
 	"KBTopicFold":                         func() any { return new(KBTopicFold) },
 	"KBTopicGroup":                        func() any { return new(KBTopicGroup) },

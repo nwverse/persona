@@ -171,7 +171,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		return out, err
 	}
 	// Knowledge points from the forgotten chats, or from timeline lines that were theirs, go too (topics.go).
-	topics, err := e.forgetTopicSources(out.Chats, cut, unindex)
+	topics, err := e.forgetTopicSourcesLocked(out.Chats, cut, unindex)
 	if len(topics) > 0 {
 		out.Items[KindTopic] = topics
 	}

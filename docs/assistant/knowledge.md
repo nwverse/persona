@@ -1300,9 +1300,10 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 | `new_group` | `{name, note}`: the topic `id`, which is not there yet, made as a group: a topic with a name and one line and no points of its own, for other topics to sit under (below) |
 | `parent` | The topic to sit under, by slug (or name); `""` is the top level |
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
+| `move_across` | `{target, expected_target_fingerprint, ids, to}`: selected points moved to another topic, under `to` there (empty is the target itself); a call of its own; the destination carries the source's sensitive categories |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
 | `fold_path` | `[{path}]`: a subtopic folded into the level above |
-| `merge_into` | A whole-topic merge, in a call of its own: only ever proposed (below) |
+| `merge_into` | A whole-topic merge, in a call of its own: proposed for user confirmation (below) |
 
 - **Each edit is checked on its own** and a failing one is dropped with its reason, the others applied: ids the topic
   does not hold (`point_not_found`, naming them: one unknown id refuses the whole move), a path with no point at or
@@ -1382,12 +1383,33 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
     already confirmed answers as the first time did.
 
   Rejecting keeps it, `rejected`. A pending batch whose topics have all been removed turns `stale`.
-- **Merges are only proposed**: an extension's `merge_into` on a topic (with `expected_fingerprint`, and only `why`
+- **Merges require confirmation**: an extension's `merge_into` on a topic (with `expected_fingerprint`, and only `why`
   and `dry_run` besides) becomes a pending batch of its own (`proposed`, its id in the detail, flagged when either side
   has confirmed facts or held fields or the reason doubts itself). It is refused past 300 points together
   (`too_many_points`: set a parent instead), and when the same merge waits already or the user rejected it
-  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Applying a merge is not
-  available yet: the user can reject one or leave it. A proposal one side of which is removed turns `stale`.
+  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Confirming checks that both are still the same topics with the same parent and holder and
+  that together they stay within 300 points; points, candidates or links arriving while it waited move along (older
+  proposals without both checks turn stale). Points, candidates, child topics, aliases, links and confirmed facts
+  move together. Sensitive categories (what decides who may read the topic) are add-only: a merge or a cross-topic
+  move adds the source's categories to the destination, and an undo does not take them back, because points left in
+  the destination and categories found there since still need them. A write that adds a category writes the topic's
+  metadata first, before its points, so a stop between the files never leaves points a reader without the category
+  could see. Colliding point ids get fresh ids in order from the destination's Next. The destination's points
+  file is written whole, so a moved point found there unchanged means the destination was written already and every
+  planned id in it is the moved point's own (edited since or not); when none is there, a point holding a planned id
+  is another one, and the moved point is added under a free id instead (a copy more rather than one lost). The
+  private batch journal keeps only what moved, and forgetting a chat or a project scrubs its words from the journal
+  and any undo plan. A stop between writes leaves the batch applying. The daily merge settles a stopped transfer or
+  undo first (finishing it) before it changes any topic, and leaves the topics of one it cannot settle yet alone;
+  forgetting also settles it first, but even when it cannot settle it the forgotten source is removed all the same
+  and the journal's matching words are scrubbed (privacy comes first). An ordinary path or parent batch is settled
+  as before, by the next organizing call. A daily merge already waiting for the model checks again before it
+  writes. A settled write also repairs a topic whose summary or metadata lag behind its points file. Undo from the destination within the usual retention window records its plan as applying
+  before writing, puts back the unchanged moved items (the source first, the destination after, so a stop between is
+  finished by the next call, and a stopped undo is finished as an undo, not redone as a merge) and reports those
+  changed or added since; a merge that can restore nothing stays applied. Aliases, confirmed facts and the parent
+  the merge added are taken back when still as the merge left them; sensitive categories are not. A proposal one
+  side of which is removed turns `stale`.
 - **Reading back**: `kb.get` on a topic gives `organizing`, the pending, applying, stale and rejected batches that name
   it (merge proposals into it among them), so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
   every batch kept, newest first.

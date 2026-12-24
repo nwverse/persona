@@ -1,9 +1,6 @@
 package kb
 
-// Whole-topic merges an organizing pass proposes (docs/assistant/knowledge.md "Organizing topics"): never applied
-// here. A merge becomes a pending batch of its own, for the user to answer; one the user rejects is remembered apart
-// from the batches (organizeLog.Rejected), so a pass is told and does not propose it again however many batches come
-// after. Confirming a merge is not available until topics can be merged; until then the user can only reject one.
+// A pass may propose a merge. Only the user can confirm it.
 
 import (
 	"fmt"
@@ -119,8 +116,15 @@ func (e *Engine) ProposeTopicMerge(slug, into string, o TopicOrganize, writer st
 	if n := l.pendingBy(writer); n >= maxPendingPerWriter {
 		return done(TopicOrganizeResult{}, fmt.Errorf("%w: %d batches of this writer wait for the user already (at most %d)", ErrInvalidOrganize, n, maxPendingPerWriter))
 	}
+	dst, err := s.transferImage(target)
+	if err != nil {
+		return done(res, err)
+	}
+	if err := l.waits(target); err != nil {
+		return done(res, err)
+	}
 	id := newBatchID(now)
-	l.Batches = append(l.Batches, organizeBatch{TopicBatch: TopicBatch{ID: id, By: writer, At: now, Why: oneLine(o.Why),
+	l.Batches = append(l.Batches, organizeBatch{SourceTree: treeFingerprint(t), TargetTree: treeFingerprint(&dst.Meta), TopicBatch: TopicBatch{ID: id, By: writer, At: now, Why: oneLine(o.Why),
 		State: kbwire.TopicBatchPending, Edits: []TopicBatchEdit{{Topic: t.Slug, TreeFingerprint: treeFingerprint(t), MergeInto: target}}}})
 	if flags := res.Ops[0].Detail; flags != "" {
 		res.Ops[0].Detail = string(id) + " (" + flags + ")"

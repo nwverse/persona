@@ -426,8 +426,25 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 		return nil, nil
 	}
 	s := e.Store
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	return e.forgetTopicSourcesLocked(chats, projects, unindex)
+}
+
+// forgetTopicSourcesLocked is forgetTopicSources with applyMu held by the caller (forgetting a connector's source
+// holds it already). Before it changes any topic it settles a transfer a stop left unfinished, so a plan cannot write
+// forgotten words back later; a transfer that cannot be settled now is logged and the forgetting goes on, and the
+// plan's words are taken out of the log after (scrubLogTransfers).
+func (e *Engine) forgetTopicSourcesLocked(chats, projects []string, unindex func(string, []string) error) ([]string, error) {
+	if len(chats) == 0 && len(projects) == 0 {
+		return nil, nil
+	}
+	s := e.Store
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
+	if _, err := e.settleOrganizing(time.Now().UTC()); err != nil {
+		e.logf("settling organizing writes before forgetting sources: %v", err)
+	}
 	gone := func(src TopicSource) bool {
 		return src.Kind == KindChat && slices.Contains(chats, src.ID) || src.Kind == KindProject && slices.Contains(projects, src.ID)
 	}
@@ -488,6 +505,9 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 	}
 	// Pending organizing batches about nothing now (topic_organize_log.go). The topics are gone already: a failure here
 	// is logged and leaves the batches waiting, and the forgetting goes on.
+	if err := e.scrubLogTransfers(chats, projects); err != nil {
+		e.logf("forgetting topics %v: their organizing journal keeps their words: %v", removed, err)
+	}
 	if err := e.topicsRemoved(removed, now); err != nil {
 		e.logf("forgetting topics %v: their organizing batches stay as they are: %v", removed, err)
 	}

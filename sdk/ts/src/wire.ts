@@ -9743,6 +9743,30 @@ export interface KBTopicMove {
 }
 
 /**
+ * Selected points moved to another topic, under a subtopic path there; empty is the target topic itself.
+ */
+export interface KBTopicMoveAcross {
+  /** The topic the points move to. */
+  target: string;
+  /** The target topic's fingerprint as kb.get showed it; stale when the target changed since. */
+  expected_target_fingerprint: string;
+  ids: KBTopicPointID[];
+  /** The subtopic's path in the target topic; empty is the target itself. */
+  to?: string[];
+}
+
+/**
+ * A pending cross-topic move: selected points going to another topic, under a subtopic path there.
+ */
+export interface KBTopicBatchMoveAcross {
+  /** The topic the points move to. */
+  target: string;
+  ids: KBTopicPointID[];
+  /** The subtopic's path in the target topic; empty is the target itself. */
+  to?: string[];
+}
+
+/**
  * A subtopic given a new name for its last level; what is under it moves along.
  */
 export interface KBTopicRename {
@@ -9789,8 +9813,8 @@ export interface KBTopicOpResult {
  * The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back), new_group (a
  * group taken away again) or topic (a topic gone or made again).
  */
-export type KBTopicOpKind = "new_group" | "parent" | "move_points" | "rename_path" | "fold_path" | "merge_into" | "paths" | "topic";
-export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["new_group", "parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"];
+export type KBTopicOpKind = "new_group" | "parent" | "move_points" | "move_across" | "rename_path" | "fold_path" | "merge_into" | "paths" | "topic";
+export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["new_group", "parent", "move_points", "move_across", "rename_path", "fold_path", "merge_into", "paths", "topic"];
 
 /** A KBTopicOpKind this app does not know, kept as it came. */
 export interface UnknownKBTopicOpKind {
@@ -9924,6 +9948,8 @@ export interface KBTopicBatchEdit {
   fold_path?: KBTopicFold[];
   /** A whole-topic merge the user is asked about, never applied by a pass. */
   merge_into?: string;
+  /** A pending move of selected points to another topic; absent when not. */
+  move_across?: KBTopicBatchMoveAcross;
 }
 
 /**
@@ -10184,6 +10210,11 @@ export interface KBUpdateParams {
   parent?: string;
   /** Topics, organizing: points moved to a subtopic that exists or a new one. */
   move_points?: KBTopicMove[];
+  /**
+   * Topics, organizing: selected points moved to another topic, under a subtopic path there (empty: the target topic
+   * itself). A call of its own (with expected_fingerprint, why, dry_run, pending).
+   */
+  move_across?: KBTopicMoveAcross;
   /** Topics, organizing: a subtopic given a new name. */
   rename_path?: KBTopicRename[];
   /** Topics, organizing: a subtopic folded into the level above. */

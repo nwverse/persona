@@ -23,7 +23,6 @@ import (
 // When either fails, nothing is written and the batch turns stale, the answer naming the topics and edits that
 // stopped it; the pass proposes again from what is there now. Confirming a batch the user confirmed already answers
 // as the first time did, with nothing written (a confirmation a stop left is finished first: topic_organize_log.go).
-// A merge proposal cannot be confirmed yet (topic_organize_merge.go).
 func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) (TopicOrganizeResult, error) {
 	if e.Store.ReadOnly() {
 		return TopicOrganizeResult{}, ErrReadOnly
@@ -54,16 +53,26 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 	case b.State == kbwire.TopicBatchApplied && b.Applier == UserWriter:
 		res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
 		for _, ed := range b.Edits {
+			if ed.MoveAcross != nil {
+				res.Ops = append(res.Ops, TopicOpResult{Topic: ed.Topic, Op: kbwire.TopicOpMoveAcross, Outcome: kbwire.TopicOpApplied, Detail: "confirmed already"})
+				continue
+			}
 			for _, r := range plannedOps(ed.Topic, ed.TopicEdits) {
 				r.Outcome, r.Detail = kbwire.TopicOpApplied, "confirmed already"
 				res.Ops = append(res.Ops, r)
 			}
 		}
 		return done(res, nil, false)
+	case b.State == kbwire.TopicBatchUndone && (b.merge() != nil || b.moveAcrossEdit() != nil):
+		// An undo already finished (possibly by this call settling a stop): say so, with its own operation kind.
+		res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{{Topic: b.Edits[0].Topic, Op: b.transferOpKind(), Outcome: kbwire.TopicOpUndone, Detail: "undone already"}}}
+		return done(res, nil, false)
 	case b.State != kbwire.TopicBatchPending:
 		return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s is %s, not pending", ErrInvalidOrganize, id, b.State), false)
 	case b.merge() != nil:
-		return done(TopicOrganizeResult{}, fmt.Errorf("%w: merging topics is not available yet; reject the proposal or leave it", ErrInvalidOrganize), false)
+		return e.confirmMerge(&l, b, now)
+	case b.moveAcrossEdit() != nil:
+		return e.confirmMove(&l, b, now)
 	}
 	if err := l.waits(b.topics()...); err != nil {
 		return done(TopicOrganizeResult{}, err, false)
@@ -292,9 +301,13 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 		return TopicOrganizeResult{}, err
 	}
 	b := l.find(id)
+	var res TopicOrganizeResult
 	switch {
 	case b == nil || !b.names(slug):
 		err = fmt.Errorf("%w: no batch %s on topic %s", ErrNotFound, id, slug)
+	case b.State == kbwire.TopicBatchUndone && b.isTransferBatch():
+		// An undo already finished (possibly by this call settling a stop): say so, with its own operation kind.
+		res = TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{{Topic: b.Edits[0].Topic, Op: b.transferUndoneKind(), Outcome: kbwire.TopicOpUndone, Detail: "undone already"}}}
 	case b.State != kbwire.TopicBatchApplied:
 		err = fmt.Errorf("%w: batch %s is %s, not applied", ErrInvalidOrganize, id, b.State)
 	case by != UserWriter && by != b.Applier:
@@ -308,9 +321,18 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 		if dirty {
 			err = errors.Join(err, s.writeOrganize(l, now))
 		}
-		return TopicOrganizeResult{}, err
+		return res, err
 	}
-	res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
+	if b.State == kbwire.TopicBatchUndone && b.isTransferBatch() {
+		if dirty {
+			err = s.writeOrganize(l, now)
+		}
+		return res, err
+	}
+	res = TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
+	if b.Transfer != nil {
+		return e.undoTransfer(&l, b, now)
+	}
 	for i := len(b.Undo) - 1; i >= 0; i-- {
 		ops, err := e.putBack(b.Undo[i], i, now)
 		res.Ops = append(res.Ops, ops...)

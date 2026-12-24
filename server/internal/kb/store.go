@@ -337,6 +337,10 @@ type Store struct {
 	// topicMu: a topic's points.json read-modify-write (the distill and merge steps, forgetting a source) and the
 	// sources' distill marks (topic_distill.go). Acquire before metaMu.
 	topicMu sync.Mutex
+	// organizeSettled: the organizing log holds no write a stop left applying. Its zero value is false, so the first
+	// ordinary write after a start settles the log; a write that spans topics clears it first and an ordinary write
+	// (the daily merge, forgetting) settles before it changes a topic (topic_transfer.go).
+	organizeSettled atomic.Bool
 	// userTopicEdit: when the user last changed a topic by hand, unix nanoseconds, 0 for never since this process
 	// started (topic_user_edit.go).
 	userTopicEdit atomic.Int64

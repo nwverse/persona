@@ -19,6 +19,25 @@ type TopicMove struct {
 	To  []string       `json:"to,omitempty"`
 }
 
+// TopicMoveAcross moves selected points of the topic to another topic, under To (a subtopic path there; empty is the
+// target topic itself). It is a top-level field of its own so an older server refuses the call as an unknown field
+// instead of ignoring it and moving the points within the source topic.
+type TopicMoveAcross struct {
+	Target                    string         `json:"target"`
+	ExpectedTargetFingerprint string         `json:"expected_target_fingerprint"`
+	IDs                       []TopicPointID `json:"ids"`
+	To                        []string       `json:"to,omitempty"`
+}
+
+// TopicBatchMoveAcross is a pending cross-topic move as a batch shows it: the target topic, the points and the
+// subtopic path there. It is an edit of its own, so a reader (and an older server) never takes it for a move within
+// the source topic.
+type TopicBatchMoveAcross struct {
+	Target string         `json:"target"`
+	IDs    []TopicPointID `json:"ids"`
+	To     []string       `json:"to,omitempty"`
+}
+
 // TopicRename gives the subtopic at Path a new last level, Name; what is under it moves along.
 type TopicRename struct {
 	Path []string `json:"path"`
@@ -57,14 +76,15 @@ type TopicEdits struct {
 // changed. A batch action goes alone.
 type TopicOrganize struct {
 	TopicEdits
-	Why                 string       `json:"why,omitempty"`
-	ExpectedFingerprint string       `json:"expected_fingerprint,omitempty"`
-	DryRun              bool         `json:"dry_run,omitempty"`
-	Pending             bool         `json:"pending,omitempty"`
-	Batch               TopicBatchID `json:"batch,omitempty"`
-	ConfirmBatch        TopicBatchID `json:"confirm_batch,omitempty"`
-	RejectBatch         TopicBatchID `json:"reject_batch,omitempty"`
-	UndoBatch           TopicBatchID `json:"undo_batch,omitempty"`
+	MoveAcross          *TopicMoveAcross `json:"move_across,omitempty"`
+	Why                 string           `json:"why,omitempty"`
+	ExpectedFingerprint string           `json:"expected_fingerprint,omitempty"`
+	DryRun              bool             `json:"dry_run,omitempty"`
+	Pending             bool             `json:"pending,omitempty"`
+	Batch               TopicBatchID     `json:"batch,omitempty"`
+	ConfirmBatch        TopicBatchID     `json:"confirm_batch,omitempty"`
+	RejectBatch         TopicBatchID     `json:"reject_batch,omitempty"`
+	UndoBatch           TopicBatchID     `json:"undo_batch,omitempty"`
 }
 
 // TopicOpKind names the edit an outcome is about: one of the edit lists, or, in an undo's answer, the points a topic
@@ -78,6 +98,7 @@ const (
 	TopicOpRenamePath TopicOpKind = "rename_path"
 	TopicOpFoldPath   TopicOpKind = "fold_path"
 	TopicOpMergeInto  TopicOpKind = "merge_into"
+	TopicOpMoveAcross TopicOpKind = "move_across"
 	TopicOpPaths      TopicOpKind = "paths"
 	TopicOpTopic      TopicOpKind = "topic"
 )
@@ -191,6 +212,8 @@ type TopicBatchEdit struct {
 	ParentCreated     time.Time `json:"parent_created,omitzero"`
 	TopicEdits
 	MergeInto string `json:"merge_into,omitempty"`
+	// MoveAcross: the edit moving selected points to another topic; absent when none.
+	MoveAcross *TopicBatchMoveAcross `json:"move_across,omitempty"`
 }
 
 // TopicBatch is a batch as kb.get shows it on the topics it names: who made it, when, why, where it stands, and the

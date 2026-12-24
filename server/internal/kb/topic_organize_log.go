@@ -57,6 +57,12 @@ type organizeLog struct {
 // organizeBatch is a batch as stored: what kb.get shows, who applied it (the user for a confirmed one), what an undo
 // puts back, and while it is being written, how to put the write back.
 type organizeBatch struct {
+	Transfer     *topicTransfer `json:"transfer,omitempty"`
+	UndoPlan     *topicUndoPlan `json:"undo_plan,omitempty"`
+	SourceTree   string         `json:"source_tree,omitempty"`
+	TargetTree   string         `json:"target_tree,omitempty"`
+	Target       string         `json:"target,omitempty"`
+	MovePointsFP string         `json:"move_points_fp,omitempty"`
 	TopicBatch
 	Applier  string            `json:"applier,omitempty"`
 	Undo     []topicUndo       `json:"undo,omitempty"`
@@ -137,6 +143,16 @@ func (e *Engine) readOrganizeLog() (organizeLog, error) {
 // One that cannot be settled now stays applying and is logged, its topics in l.waiting; the next call tries it again.
 // Callers hold applyMu and topicMu.
 func (e *Engine) organizeLogRecovered(now time.Time) (organizeLog, bool, error) {
+	return e.organizeLogRecoveredFor(now, nil)
+}
+
+// organizeTransfersRecovered settles only transfer and undo writes a stop left applying: an ordinary write (path or
+// parent edits) is left for the organizing calls to settle, as it always was. Callers hold applyMu and topicMu.
+func (e *Engine) organizeTransfersRecovered(now time.Time) (organizeLog, bool, error) {
+	return e.organizeLogRecoveredFor(now, func(b *organizeBatch) bool { return b.Transfer != nil || b.UndoPlan != nil })
+}
+
+func (e *Engine) organizeLogRecoveredFor(now time.Time, only func(*organizeBatch) bool) (organizeLog, bool, error) {
 	l, err := e.readOrganizeLog()
 	if err != nil {
 		return l, false, err
@@ -147,9 +163,16 @@ func (e *Engine) organizeLogRecovered(now time.Time) (organizeLog, bool, error) 
 		if b.State != kbwire.TopicBatchApplying || b.Inflight == nil {
 			continue
 		}
+		if only != nil && !only(b) {
+			continue
+		}
 		gone := false
 		var err error
 		switch {
+		case b.UndoPlan != nil:
+			_, err = e.finishUndo(b, now)
+		case b.Transfer != nil:
+			err = e.finishTransfer(b, now)
 		case !b.Inflight.fits(b):
 			// Not what this code writes (a hand edit, another version's): what the write reached is not known, so
 			// nothing is put back or finished, and the batch can no longer be confirmed or undone.
@@ -206,6 +229,17 @@ func (b *organizeBatch) inflightPlan() []topicUndo {
 func (l *organizeLog) hold(b *organizeBatch) {
 	if l.waiting == nil {
 		l.waiting = map[string]TopicBatchID{}
+	}
+	if b.Transfer != nil {
+		l.waiting[b.Transfer.Source] = b.ID
+		l.waiting[b.Transfer.Target] = b.ID
+		for _, c := range b.Transfer.Children {
+			l.waiting[c.Slug] = b.ID
+		}
+		return
+	}
+	if b.Target != "" {
+		l.waiting[b.Target] = b.ID
 	}
 	for _, u := range b.inflightPlan() {
 		l.waiting[u.Topic] = b.ID
@@ -427,7 +461,19 @@ func (l *organizeLog) pendingBy(writer string) int {
 // names: the batch has edits of topic slug, or proposes merging into it. A batch action names a topic of the batch as
 // kb.update's id, so a mistyped batch id cannot reach another pass's batch unnoticed.
 func (b *organizeBatch) names(slug string) bool {
-	return slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool { return ed.Topic == slug || ed.MergeInto == slug })
+	return b.Target == slug || slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool {
+		return ed.Topic == slug || ed.MergeInto == slug || ed.MoveAcross != nil && ed.MoveAcross.Target == slug
+	})
+}
+
+// moveAcrossEdit is b's cross-topic move edit, nil when b is not one.
+func (b *organizeBatch) moveAcrossEdit() *TopicBatchEdit {
+	for i := range b.Edits {
+		if b.Edits[i].MoveAcross != nil {
+			return &b.Edits[i]
+		}
+	}
+	return nil
 }
 
 // topics are the topics b has edits of.
