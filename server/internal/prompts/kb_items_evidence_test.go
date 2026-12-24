@@ -30,3 +30,19 @@ func TestKBItemsInputRendersBodyEvidence(t *testing.T) {
 		t.Fatalf("items without evidence must keep the old compact shape:\n%s", got)
 	}
 }
+
+func TestKBItemsInputOmitsEvidenceSectionForBareItems(t *testing.T) {
+	for _, language := range []string{"", "English"} {
+		in := KBItemsInput{Language: language, Items: []KBItem{
+			{Key: "docs/one", Kind: "docs", Title: "Synthetic one"},
+			{Key: "docs/two", Kind: "docs", Title: "Synthetic two"},
+		}}
+		got := RenderKBItemsInput(in)
+		if strings.Contains(got, "Additional evidence") {
+			t.Fatalf("language %q rendered an evidence heading for no evidence:\n%s", language, got)
+		}
+		if strings.Contains(got, "body_bytes=") || strings.Contains(got, "body_preview=") || strings.Contains(got, "signals=") {
+			t.Fatalf("language %q rendered empty evidence:\n%s", language, got)
+		}
+	}
+}

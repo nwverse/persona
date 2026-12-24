@@ -1,11 +1,13 @@
 package kb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -51,8 +53,8 @@ func TestTagItemsPromptUsesCurrentBatchBodyEvidence(t *testing.T) {
 	if m.calls != 1 {
 		t.Fatalf("model calls = %d, want 1", m.calls)
 	}
-	if fullReads != tagItemsBatch {
-		t.Fatalf("full body reads before the model call = %d, want %d", fullReads, tagItemsBatch)
+	if fullReads != 0 {
+		t.Fatalf("unbounded full-body reads before the model call = %d, want 0", fullReads)
 	}
 	if got := strings.Count(prompt, "body_preview="); got != tagItemsBatch {
 		t.Fatalf("prompt previews = %d, want %d", got, tagItemsBatch)
@@ -85,5 +87,93 @@ func TestTagItemsPromptUsesCurrentBatchBodyEvidence(t *testing.T) {
 	}
 	if metadata[0].Content != "" || !metadata[0].contentOmitted {
 		t.Fatal("building the prompt mutated the metadata-only list row")
+	}
+}
+
+func TestTagPreviewRuneBoundaries(t *testing.T) {
+	for _, n := range []int{499, 500, 501} {
+		content := strings.Repeat("a", n)
+		raw, err := json.Marshal(Item{Kind: KindDoc, ID: "synthetic", Content: content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"text", "json"} {
+			var got string
+			if mode == "text" {
+				got = tagPreviewFromText(content)
+			} else {
+				got = tagPreviewFromJSON(bytes.NewReader(raw))
+			}
+			runes := []rune(got)
+			if len(runes) > tagItemBodyPreviewRunes {
+				t.Fatalf("%d input runes (%s): preview has %d runes", n, mode, len(runes))
+			}
+			if n <= tagItemBodyPreviewRunes && strings.HasSuffix(got, "…") {
+				t.Fatalf("%d input runes (%s): complete short body gained an ellipsis", n, mode)
+			}
+			if n == tagItemBodyPreviewRunes+1 {
+				want := strings.Repeat("a", tagItemBodyPreviewRunes-1) + "…"
+				if got != want {
+					t.Fatalf("%d input runes (%s): overflow preview differs from the bounded prefix", n, mode)
+				}
+			}
+		}
+	}
+}
+
+func TestTagPreviewFoldsOnlyThePrefix(t *testing.T) {
+	content := "  \n\t" + strings.Repeat("a", tagItemBodyPreviewRunes) + " \n\t "
+	if got := tagPreviewFromText(content); got != strings.Repeat("a", tagItemBodyPreviewRunes) {
+		t.Fatalf("whitespace around exactly 500 non-whitespace runes changed the result: %d runes", len([]rune(got)))
+	}
+	raw, err := json.Marshal(Item{Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tagPreviewFromJSON(bytes.NewReader(raw)); got != strings.Repeat("a", tagItemBodyPreviewRunes) {
+		t.Fatalf("JSON whitespace folding changed the exact-boundary preview: %d runes", len([]rune(got)))
+	}
+}
+
+func TestTagPreviewLargeJSONReadIsBounded(t *testing.T) {
+	content := strings.Repeat("Synthetic body text with many words. ", 128<<10)
+	raw, err := json.Marshal(Item{Kind: KindDoc, ID: "synthetic-large", Title: "Large synthetic document", Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= tagItemBodyScanBytes {
+		t.Fatalf("test document is only %d bytes, want more than the scan cap", len(raw))
+	}
+	reader := bytes.NewReader(raw)
+	got := tagPreviewFromJSON(reader)
+	consumed := len(raw) - reader.Len()
+	if consumed > tagItemBodyScanBytes {
+		t.Fatalf("bytes read = %d, cap %d", consumed, tagItemBodyScanBytes)
+	}
+	if consumed == len(raw) {
+		t.Fatal("the reader consumed the entire multi-megabyte document")
+	}
+	if n := utf8.RuneCountInString(got); n == 0 || n > tagItemBodyPreviewRunes {
+		t.Fatalf("preview runes = %d, want 1..%d", n, tagItemBodyPreviewRunes)
+	}
+}
+
+func TestTagPromptItemSkipsReadWithoutBodyEvidence(t *testing.T) {
+	e := testEngine(t, &tagReplyModel{})
+	it := &Item{
+		Kind: KindDoc, ID: "synthetic-no-body", Title: "Synthetic metadata only",
+		contentOmitted: true,
+	}
+	if err := e.Store.PutItem(&Item{
+		Kind: KindDoc, ID: it.ID, Title: it.Title, Content: "Unexpected stored body evidence",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view := e.tagPromptItem(it, "docs/"+it.ID, time.Time{}, "synthetic")
+	if view.BodyPreview != "" || view.BodyBytes != 0 {
+		t.Fatalf("metadata without body evidence opened the body: %+v", view)
+	}
+	if e.Store.itemFullReads.Load() != 0 {
+		t.Fatal("metadata-only preview requested an unbounded full-body read")
 	}
 }
