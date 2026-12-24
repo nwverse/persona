@@ -151,8 +151,7 @@ function isSwarmWait(call: unknown) {
 
 type ForegroundDecision =
   | { kind: "done"; reply: NonNullable<ReturnType<typeof selectForegroundCompletion>> }
-  | { kind: "background"; shell?: boolean }
-  | { kind: "unknown" };
+  | { kind: "background" | "unknown" };
 
 export function createWorkProgress(dir: string, nativeWorking: (state?: NativeState) => boolean, timing: {
   grace: number; quiet: number; probe: number; limit: number; epoch: number;
@@ -281,11 +280,13 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const background = waiting && swarmProgress(worker, id, readStates());
     const shell = shellSample(worker, id, tasks());
     if (stage === "expired") {
-      // A completed reply held open only by unclosed live tool work with a live owned background shell (for example a finite
-      // test waiting on a file lock) is background work, not an unconfirmed model turn: release it like an
-      // awaited swarm, keeping the task handle, so the node shows it waiting or stalled (#39600). An unreplied
-      // or genuinely unresolved turn stays unknown.
-      const shellRelease = !!shell && rejectReason === "foreground_work_active";
+      // Release as background only when unclosed live tool work owns the sampled shell and model thinking is idle (#39600).
+      const toolCmds = new Set(turn.liveSteps.filter(s => /^(?:CORTEX_STEP_STATUS_)?(?:RUNNING|PENDING|IN_PROGRESS|QUEUED)$/i.test(String(s.status ?? "").trim()))
+        .flatMap(s => ((s.tool_calls ?? []) as { name?: string; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .filter(c => /^(?:default_api:)?run_command$/.test(String(c?.name ?? ""))))
+        .map(c => String(c?.args?.CommandLine ?? c?.args?.command ?? "").trim()).filter(Boolean));
+      const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
+        ownedTasks(worker, id, tasks()).some(t => t.id === shell.task && t[nonDaemonShell] && !!t.command && toolCmds.has(t.command.trim()));
       const outcome = background || shellRelease ? "background" : "unknown";
       log(JSON.stringify({
         event: "agy_foreground_deadline",
@@ -297,8 +298,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
         ...(shell ?? {}),
         swarm: background,
       }));
-      return background ? { kind: "background" } as const
-        : shellRelease ? { kind: "background", shell: true } as const : { kind: "unknown" } as const;
+      return { kind: outcome } as const;
     }
     turn.workProbed = true;
     if (shell || background) log(JSON.stringify({ event: "agy_prompt_wait", session: id, ...shell, swarm: background }));

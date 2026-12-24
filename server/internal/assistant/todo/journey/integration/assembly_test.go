@@ -389,40 +389,112 @@ func TestTodoJourneyHTTPCannotConclusionPendingDecision(t *testing.T) {
 	settings := &assemblyStore{MemStore: &platformtest.MemStore{}}
 	enabled := true
 	mustAssembly(t, settings.PutSetting(ctx, "assistant", assistant.Settings{TodosV2: &enabled}))
-	// The acceptance book is read once; an early unreadable read keeps it unloaded, so the stored conclusion seeded
-	// below is the first book the service can read.
+	// The acceptance book is read once; an early unreadable read keeps it unloaded, so the stored conclusions seeded
+	// below are the first book the service can read.
 	settings.FailKey("assistant.acceptance", errors.New("acceptance temporarily unavailable"))
 	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return settings }, Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
-	created := httptest.NewRecorder()
-	service.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":"Cannot deliver"}`)))
-	var write struct {
-		Todo struct {
-			ID string `json:"id"`
-		} `json:"todo"`
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var req *http.Request
+		if body == "" {
+			req = httptest.NewRequest(method, path, nil)
+		} else {
+			req = httptest.NewRequest(method, path, strings.NewReader(body))
+		}
+		res := httptest.NewRecorder()
+		service.ServeHTTP(res, req)
+		return res
 	}
-	mustAssembly(t, json.Unmarshal(created.Body.Bytes(), &write))
-	if created.Code != http.StatusOK || write.Todo.ID == "" {
-		t.Fatalf("POST todo = %d: %s", created.Code, created.Body)
+	create := func(title string) string {
+		res := do(http.MethodPost, "/api/v1/todos", fmt.Sprintf(`{"title":%q}`, title))
+		var out struct {
+			Todo struct {
+				ID string `json:"id"`
+			} `json:"todo"`
+		}
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		if res.Code != http.StatusOK || out.Todo.ID == "" {
+			t.Fatalf("POST todo = %d: %s", res.Code, res.Body)
+		}
+		return out.Todo.ID
 	}
-	askedAt := time.Now().UTC().Truncate(time.Second)
-	ask := map[string]any{"conclusion": true, "outcome": "cannot", "headline": "Could not deliver",
-		"reason": "The upstream service is unavailable", "no_card": true, "asked_at": askedAt.Format(time.RFC3339Nano)}
-	mustAssembly(t, settings.PutSetting(ctx, "assistant.acceptance", map[string]any{write.Todo.ID: ask}))
+	patch := func(id, body string) *time.Time {
+		t.Helper()
+		res := do(http.MethodPatch, "/api/v1/todos/"+id, body)
+		if res.Code != http.StatusOK {
+			t.Fatalf("PATCH %s %s = %d: %s", id, body, res.Code, res.Body)
+		}
+		var out struct {
+			Todo struct {
+				DoneAt *time.Time `json:"done_at"`
+			} `json:"todo"`
+		}
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		return out.Todo.DoneAt
+	}
+	// The supervisor's accepted review closes the to-do before askConclusion writes the cannot conclusion, so every
+	// conclusion below lives on a closed task (done_at set) and is written after that close.
+	open := create("Cannot deliver")
+	answered := create("Cannot deliver answered")
+	expired := create("Cannot deliver expired")
+	stale := create("Cannot deliver stale")
+	ordinary := create("Ordinary closed")
+	var closedAt time.Time
+	for _, id := range []string{open, answered, expired, stale, ordinary} {
+		doneAt := patch(id, `{"done":true}`)
+		if doneAt == nil {
+			t.Fatalf("PATCH close %s left done_at nil", id)
+		}
+		if id == open {
+			closedAt = *doneAt
+		}
+	}
+	if doneAt := patch(stale, `{"done":false}`); doneAt != nil {
+		t.Fatalf("PATCH reopen stale left done_at %v", doneAt)
+	}
+	if doneAt := patch(stale, `{"done":true}`); doneAt == nil {
+		t.Fatalf("PATCH re-close stale left done_at nil")
+	}
+	askedAt := closedAt.UTC().Add(time.Millisecond)
+	ask := func(asked time.Time) map[string]any {
+		return map[string]any{"conclusion": true, "outcome": "cannot", "headline": "Could not deliver",
+			"reason": "The upstream service is unavailable", "no_card": true, "asked_at": asked.Format(time.RFC3339Nano)}
+	}
+	answeredAsk := ask(askedAt)
+	answeredAsk["accepted_at"] = askedAt.Add(time.Second).Format(time.RFC3339Nano)
+	expiredAsk := ask(askedAt)
+	expiredAsk["recheck_at"] = askedAt.Add(time.Minute).Format(time.RFC3339Nano)
+	mustAssembly(t, settings.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		open: ask(askedAt), answered: answeredAsk, expired: expiredAsk, stale: ask(askedAt.Add(-time.Hour)),
+	}))
 	settings.FailKey("assistant.acceptance", nil)
-	res := httptest.NewRecorder()
-	service.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+write.Todo.ID+"/journey", nil))
-	var got assistantwire.TodoJourney
-	mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &got))
-	if res.Code != http.StatusOK || got.Story == nil || !got.Story.PendingDecisionKnown || got.Story.PendingDecision == nil ||
-		got.Story.PendingDecision.Ask.Outcome != "cannot" || got.Story.PendingDecision.AskID != assistantwire.TodoAskID("todo:decision@"+askedAt.Format(time.RFC3339Nano)) ||
+	journey := func(id string) (*httptest.ResponseRecorder, assistantwire.TodoJourney) {
+		res := do(http.MethodGet, "/api/v1/todos/"+id+"/journey", "")
+		var out assistantwire.TodoJourney
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		return res, out
+	}
+	res, got := journey(open)
+	if res.Code != http.StatusOK || got.Story == nil || got.Story.Current.Status != "closed" || !got.Story.PendingDecisionKnown ||
+		got.Story.PendingDecision == nil || got.Story.PendingDecision.Ask.Outcome != "cannot" ||
+		got.Story.PendingDecision.AskID != assistantwire.TodoAskID("todo:decision@"+askedAt.Format(time.RFC3339Nano)) ||
 		!strings.Contains(res.Body.String(), `"outcome":"cannot"`) {
-		t.Fatalf("open cannot conclusion journey = %d %s", res.Code, res.Body)
+		t.Fatalf("closed cannot conclusion journey = %d %s", res.Code, res.Body)
 	}
 	if got.Story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision || len(got.Story.PendingDecision.Evidence) == 0 ||
 		got.Story.LatestChange == nil || got.Story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
 		!slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
-			return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+			return evidence.Kind == assistantwire.TodoStoryEvidenceAsk && evidence.Ref == string(got.Story.PendingDecision.AskID)
 		}) {
-		t.Fatalf("cannot conclusion story next/pending/latest = %+v / %+v / %+v", got.Story.NextAction, got.Story.PendingDecision, got.Story.LatestChange)
+		t.Fatalf("closed cannot conclusion story next/pending/latest = %+v / %+v / %+v", got.Story.NextAction, got.Story.PendingDecision, got.Story.LatestChange)
+	}
+	for name, id := range map[string]string{"answered": answered, "expired": expired, "stale": stale, "ordinary closed": ordinary} {
+		res, hidden := journey(id)
+		if res.Code != http.StatusOK || hidden.Story == nil || !hidden.Story.PendingDecisionKnown || hidden.Story.PendingDecision != nil ||
+			hidden.Story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+			t.Fatalf("%s journey leaked a pending decision = %d %s", name, res.Code, res.Body)
+		}
+		if hidden.Story.LatestChange != nil && hidden.Story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+			t.Fatalf("%s journey still reported decision_asked = %d %s", name, res.Code, res.Body)
+		}
 	}
 }

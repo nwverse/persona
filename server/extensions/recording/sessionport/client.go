@@ -465,45 +465,36 @@ type policySessionRef struct {
 	SessionID string `json:"session_id"`
 }
 
-// OptionalBool is a closed tri-state boolean (unset, false, true) distinguishing an omitted wire field
-// from an explicit JSON false without using *bool.
-type OptionalBool uint8
-
-const (
-	OptionalBoolUnset OptionalBool = iota
-	OptionalBoolFalse
-	OptionalBoolTrue
-)
+// OptionalBool is a closed tri-state boolean (unset, false, true) distinguishing
+// an omitted wire field from an explicit JSON false without using *bool.
+type OptionalBool struct {
+	set bool
+	val bool
+}
 
 // OptionalBoolOf encodes a concrete bool as an explicitly set OptionalBool.
 func OptionalBoolOf(v bool) OptionalBool {
-	if v {
-		return OptionalBoolTrue
-	}
-	return OptionalBoolFalse
+	return OptionalBool{set: true, val: v}
 }
 
 // IsZero reports whether the field was absent on the wire.
-func (b OptionalBool) IsZero() bool { return b == OptionalBoolUnset }
+func (b OptionalBool) IsZero() bool { return !b.set }
 
 // Set reports whether an explicit true/false value was provided.
-func (b OptionalBool) Set() bool { return b != OptionalBoolUnset }
+func (b OptionalBool) Set() bool { return b.set }
 
 // Bool reports whether the value is explicitly true.
-func (b OptionalBool) Bool() bool { return b == OptionalBoolTrue }
+func (b OptionalBool) Bool() bool { return b.set && b.val }
 
 // MarshalJSON encodes set values as JSON true/false and unset as null.
 func (b OptionalBool) MarshalJSON() ([]byte, error) {
-	switch b {
-	case OptionalBoolTrue:
-		return []byte("true"), nil
-	case OptionalBoolFalse:
-		return []byte("false"), nil
-	case OptionalBoolUnset:
+	if !b.set {
 		return []byte("null"), nil
-	default:
-		return nil, fmt.Errorf("invalid OptionalBool %d", b)
 	}
+	if b.val {
+		return []byte("true"), nil
+	}
+	return []byte("false"), nil
 }
 
 // UnmarshalJSON decodes JSON true/false/null into the closed tri-state value.
@@ -511,13 +502,13 @@ func (b *OptionalBool) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	switch {
 	case bytes.Equal(trimmed, []byte("true")):
-		*b = OptionalBoolTrue
+		*b = OptionalBool{set: true, val: true}
 		return nil
 	case bytes.Equal(trimmed, []byte("false")):
-		*b = OptionalBoolFalse
+		*b = OptionalBool{set: true, val: false}
 		return nil
 	case bytes.Equal(trimmed, []byte("null")):
-		*b = OptionalBoolUnset
+		*b = OptionalBool{}
 		return nil
 	default:
 		return fmt.Errorf("invalid optional bool %q", string(trimmed))

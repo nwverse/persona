@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"pgregory.net/rapid"
 )
 
 var (
@@ -765,22 +766,99 @@ func TestBuildStoryCannotConclusionPendingDecision(t *testing.T) {
 	if cannot == nil || cannot.AskID != assistantwire.TodoAskID("todo:decision@"+t2.Format(time.RFC3339Nano)) {
 		t.Fatalf("cannot conclusion ask was dropped: %+v", cannot)
 	}
-	in := Input{Now: t3, Todo: Todo{ID: "cannot-task", Title: "Cannot task", CreatedAt: t0, UpdatedAt: t2},
+	// Real production state: the supervisor's accepted review closes the to-do before askConclusion writes the cannot
+	// conclusion, so the pending decision lives on a closed task.
+	closed := Input{Now: t3, Todo: Todo{ID: "cannot-task", Title: "Cannot task", CreatedAt: t0, UpdatedAt: t2, DoneAt: t2, DoneBy: "review"},
 		PendingDecision: cannot, PendingDecisionKnown: true, AskWaiting: true, AskAskedAt: t2}
-	story := Build(in).Story
+	story := Build(closed).Story
 	if story == nil || !story.PendingDecisionKnown || story.PendingDecision == nil || story.PendingDecision.Ask.Outcome != "cannot" {
-		t.Fatalf("open cannot conclusion lost its pending decision: %+v", story)
+		t.Fatalf("closed cannot conclusion lost its pending decision: %+v", story)
 	}
 	if story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision ||
 		story.LatestChange == nil || story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
 		story.LatestChange.Verification != assistantwire.TodoStoryVerificationRecorded {
 		t.Fatalf("cannot conclusion next action or latest change = %+v / %+v", story.NextAction, story.LatestChange)
 	}
-	assertStoryEvidence(t, story)
-	closed := in
-	closed.Todo.DoneAt = t3
-	closedStory := Build(closed).Story
-	if closedStory.PendingDecision != nil || closedStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
-		t.Fatalf("closed task exposed a cannot conclusion: %+v", closedStory)
+	if !slices.ContainsFunc(story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+		return evidence.Kind == assistantwire.TodoStoryEvidenceAsk && evidence.Ref == string(cannot.AskID)
+	}) {
+		t.Fatalf("cannot conclusion ask evidence missing: %+v", story.NextAction.Evidence)
 	}
+	assertStoryEvidence(t, story)
+	// An answered or expired round is filtered by the host before the projection: no pending decision is passed.
+	answered := closed
+	answered.PendingDecision, answered.AskWaiting = nil, false
+	if answeredStory := Build(answered).Story; answeredStory.PendingDecision != nil || answeredStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+		t.Fatalf("answered or expired cannot conclusion exposed: %+v", answeredStory)
+	}
+	// An ordinary closed task never exposes a pending decision, even when a decision ask is passed.
+	decide := PendingDecision(assistantwire.TodoDecisionAsk{Outcome: "decide", AskedAt: t2, Question: "Continue?"})
+	plainClosed := Input{Now: t3, Todo: Todo{ID: "plain-closed", CreatedAt: t0, UpdatedAt: t2, DoneAt: t2, DoneBy: "review"},
+		PendingDecision: decide, PendingDecisionKnown: true}
+	if plainStory := Build(plainClosed).Story; plainStory.PendingDecision != nil || plainStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+		t.Fatalf("ordinary closed task exposed a pending decision: %+v", plainStory)
+	}
+	// Cancelled work never exposes a cannot conclusion.
+	cancelled := closed
+	cancelled.Todo.CancelledAt, cancelled.Todo.DoneBy = t2, "cancelled"
+	if cancelledStory := Build(cancelled).Story; cancelledStory.PendingDecision != nil || cancelledStory.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+		t.Fatalf("cancelled task exposed a cannot conclusion: %+v", cancelledStory)
+	}
+	// Open tasks keep their existing cannot-conclusion behavior.
+	open := closed
+	open.Todo.DoneAt, open.Todo.DoneBy = time.Time{}, ""
+	if openStory := Build(open).Story; openStory.PendingDecision == nil || openStory.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
+		t.Fatalf("open cannot conclusion lost its pending decision: %+v", openStory)
+	}
+}
+
+func TestRapidStoryPendingDecisionGate(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		done := rapid.Bool().Draw(t, "done")
+		cancelled := rapid.Bool().Draw(t, "cancelled")
+		byCancelled := rapid.Bool().Draw(t, "byCancelled")
+		reopened := rapid.Bool().Draw(t, "reopened")
+		staleAsk := rapid.Bool().Draw(t, "staleAsk")
+		waiting := rapid.Bool().Draw(t, "waiting")
+		outcome := rapid.SampledFrom([]string{"decide", "cannot"}).Draw(t, "outcome")
+		todo := Todo{ID: "rapid-task", Title: "Rapid task", CreatedAt: t0, UpdatedAt: t1}
+		if done {
+			todo.DoneAt = t2
+		}
+		if cancelled {
+			todo.CancelledAt = t2
+		}
+		if byCancelled {
+			todo.DoneBy = "cancelled"
+		}
+		if reopened {
+			todo.ReopenedAt = t2.Add(time.Second)
+		}
+		askedAt := t2.Add(2 * time.Second)
+		if reopened && staleAsk {
+			askedAt = t1 // before ReopenedAt
+		}
+		in := Input{Now: t3, Todo: todo, PendingDecisionKnown: true, AskWaiting: waiting, AskAskedAt: askedAt,
+			PendingDecision: PendingDecision(assistantwire.TodoDecisionAsk{Outcome: outcome, AskedAt: askedAt, Question: "Proceed?"})}
+		open := taskOpen(todo)
+		stale := reopened && askedAt.Before(todo.ReopenedAt)
+		wantPending := !stale && (open || outcome == "cannot" && waiting && todo.CancelledAt.IsZero() && todo.DoneBy != "cancelled")
+		story := Build(in).Story
+		if got := story.PendingDecision != nil; got != wantPending {
+			t.Fatalf("done=%v cancelled=%v byCancelled=%v reopened=%v staleAsk=%v waiting=%v outcome=%q: pending=%v want %v",
+				done, cancelled, byCancelled, reopened, staleAsk, waiting, outcome, got, wantPending)
+		}
+		if story.PendingDecision != nil && len(story.PendingDecision.Evidence) == 0 {
+			t.Fatalf("pending decision missing evidence: %+v", story.PendingDecision)
+		}
+		if !open && wantPending && story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
+			t.Fatalf("closed answerable cannot round next action = %+v", story.NextAction)
+		}
+		if !open && !wantPending && story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+			t.Fatalf("closed task without pending decision next action = %+v", story.NextAction)
+		}
+		if !wantPending && story.LatestChange != nil && story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+			t.Fatalf("hidden pending decision reported as latest change: %+v", story.LatestChange)
+		}
+	})
 }

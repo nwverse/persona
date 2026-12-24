@@ -1065,6 +1065,11 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}()
 	}
 	if !live {
+		if before == nil {
+			if handled, err := n.closeOutsideClaudeCLI(ctx, id); handled {
+				return err
+			}
+		}
 		if mine {
 			_, err := n.closeAfterExit(ctx, id, st, before)
 			if err == nil {

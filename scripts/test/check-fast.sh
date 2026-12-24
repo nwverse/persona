@@ -1480,9 +1480,14 @@ if [ "$ALL" -eq 0 ] && [ "$NO_SERVER_GO" -eq 0 ] && [ "${#HUB_PATHS[@]}" -gt 0 ]
 fi
 
 # script_test_add adds a scripts/<dir>/test_*.py that exists (a deleted one is not run); for one a dedicated job runs
-# (refs, bundle, extension schema, the android checkers) it schedules that job instead. A file that never mentions
-# unittest is a SKIP line instead, the rule of is_suite in scripts/ci/python-tests.py: python -m unittest runs no tests
-# in such a verification script and exits 5 ("NO TESTS RAN") on Python 3.12 and later.
+# (refs, bundle, extension schema, the android checkers) it schedules that job instead. A file that is no unittest
+# suite is a SKIP line instead: python -m unittest runs no tests in such a verification script or helper and exits 5
+# ("NO TESTS RAN") on Python 3.12 and later.
+# is_unittest_suite is the rule of is_suite in scripts/ci/python-tests.py: the file mentions unittest, and TestCase or
+# unittest.main (a helper that only imports unittest.mock is not a suite).
+is_unittest_suite() {
+  grep -q unittest "$1" && grep -q -e TestCase -e 'unittest\.main' "$1"
+}
 script_test_add() {
   # job_i18n runs four of the scripts/app/test_android_* suites; the others run here (#11026).
   case "$1" in
@@ -1512,14 +1517,14 @@ script_test_add() {
       _i=$((_i + 1))
     done
     local _is_suite=0
-    if grep -q unittest "$1"; then _is_suite=1; fi
+    if is_unittest_suite "$1"; then _is_suite=1; fi
     SUITE_CACHE+=("$1")
     SUITE_IS_SUITE+=("$_is_suite")
     if [ "$_is_suite" -eq 0 ]; then
       arr_has "SKIP  $1 (not a unittest suite)" "${INFO[@]:-}" || INFO+=("SKIP  $1 (not a unittest suite)")
       return 0
     fi
-  elif ! grep -q unittest "$1"; then
+  elif ! is_unittest_suite "$1"; then
     arr_has "SKIP  $1 (not a unittest suite)" "${INFO[@]:-}" || INFO+=("SKIP  $1 (not a unittest suite)")
     return 0
   fi
