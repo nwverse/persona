@@ -32,10 +32,11 @@
      header (styles.css). */
   .md-table[data-tall-table] { --head-from: 1px; }
   .dark .md-table[data-tall-table] { --head-from: 2px; }
-  /* A selection dragged up the table goes on to the row behind the header: on the header, which comes first in the
-     table, it would take every row from the top. A second animation on the same timeline, so only while the header is
-     down its table: at rest a drag goes up into its words. */
-  .md-table[data-tall-table]:not([data-export-sheet] *) > table:has(> tbody:active) > thead { animation-name: md-table-head, md-table-head-through; }
+  /* A selection dragged up to the header, from a row or from below the table, goes on to the row behind it: on the
+     header, which comes first in the table, it would take every row from the top. (A press anywhere makes the root
+     :active.) A second animation on the same timeline, so only while the header is down its table: at rest a drag goes
+     up into its words. */
+  :root:active .md-table[data-tall-table]:not([data-export-sheet] *) > table > thead:not(:active) { animation-name: md-table-head, md-table-head-through; }
   /* a link reached with the keyboard is scrolled to below the header, not under it */
   .md-table[data-tall-table] td :is(a, button, [tabindex]) { scroll-margin-top: calc(var(--sticky-top, 0px) + 3em); }
 }

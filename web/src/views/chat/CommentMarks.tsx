@@ -63,13 +63,17 @@ function pointIn(range: Range, x: number, y: number): boolean {
   return [...range.getClientRects()].some((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2);
 }
 
-/** How far down its table a tall table's header is while it stays at the top of the chat (ui/table-head.css), for words in
- *  it: a mark is placed in the chat's content, where the header is at rest, or it would be left on a row as the chat scrolls. */
-function headMoved(range: Range): number {
+/** The tall table whose header holds the words: that header stays at the top of the chat as the table scrolls
+ *  (ui/table-head.css), so its words are placed, and jumped to, where it is at rest, at the table's top. */
+function tableOfHead(range: Range): HTMLElement | null | undefined {
   const at = range.commonAncestorContainer;
-  const head = (at instanceof Element ? at : at.parentElement)?.closest("[data-tall-table] > table > thead");
-  const table = head?.parentElement;
-  return head && table ? head.getBoundingClientRect().top - table.getBoundingClientRect().top - table.clientTop : 0;
+  return (at instanceof Element ? at : at.parentElement)?.closest("[data-tall-table] > table > thead")?.parentElement;
+}
+
+/** How far down its table that header is now. */
+function headMoved(range: Range): number {
+  const table = tableOfHead(range);
+  return table ? table.firstElementChild!.getBoundingClientRect().top - table.getBoundingClientRect().top - table.clientTop : 0;
 }
 
 const DOT = 16;
@@ -105,7 +109,7 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
 export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   scroller: RefObject<HTMLDivElement | null>;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: (anchor: TextAnchor | undefined, flash: (range?: Range) => void, active: () => boolean, quote: string) => void;
   onAddImages?: CommentImagePicker;
 }) {
@@ -713,7 +717,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
     if (liveRange) {
       if (navigationNow.current.jump) {
-        navigationNow.current.jump(liveRange, -el.clientHeight / 3);
+        navigationNow.current.jump(tableOfHead(liveRange) ?? liveRange, -el.clientHeight / 3);
       } else {
         const target =
           liveRange.startContainer.nodeType === Node.ELEMENT_NODE

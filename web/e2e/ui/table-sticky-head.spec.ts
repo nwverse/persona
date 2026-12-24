@@ -233,6 +233,14 @@ test("a selection dragged up the table goes to the rows in view, and to the head
   expect(text).not.toContain(HEAD[1]);
   expect(text).not.toMatch(/Service 1\b/);
 
+  // and from the paragraph under the table, with its last rows in view
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await settled(page, read.tableBottom - read.tableTop - 500, (r) => r.headTop <= 0 && r.headTop > -2);
+  const below = await drag({ left: x, y: chatTop + 540 }, { left: x, y: chatTop + read.headTop + read.headHeight / 2 });
+  expect(below).toMatch(/Service 60\b/);
+  expect(below).not.toContain(HEAD[1]);
+  expect(below).not.toMatch(/Service 1\b/);
+
   await page.evaluate(() => getSelection()!.removeAllRanges());
   await settled(page, -120, (r) => r.headTop > 100);
   const head = await words(page, "th");
@@ -260,6 +268,14 @@ test("a comment on the header's words is marked where the header is at rest, not
   // from the table's top edge, in the chat's content
   const place = () => pin.evaluate((el, selector) => el.getBoundingClientRect().top - document.querySelector(selector)!.getBoundingClientRect().top, TABLE);
   await expect.poll(async () => Math.abs(await place()) < 40).toBe(true);
+  // a jump to it from the composer goes to the table's top, not to where the header is now
+  await at(page, 1300);
+  await page.locator("[data-comment-chip-row] [data-comment-preview] button").first().click();
+  await expect.poll(() => page.evaluate((selector) => {
+    const chat = document.querySelector("[data-chat-scroll]")!.getBoundingClientRect();
+    const top = document.querySelector(selector)!.getBoundingClientRect().top - chat.top;
+    return top > 0 && top < chat.height / 2;
+  }, TABLE)).toBe(true);
   // and still there when the marks are measured again, further down
   await at(page, 1300);
   await page.setViewportSize({ width: 1279, height: 790 });

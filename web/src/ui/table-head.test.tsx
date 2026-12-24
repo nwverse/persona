@@ -140,13 +140,26 @@ describe("a tall table's header row", () => {
   it("does not read a table again, or one not laid out yet, when only the area's height changes", () => {
     const { table, wrap } = render();
     let reads = 0;
-    for (const [el, key] of [[table, "offsetHeight"], [table, "clientHeight"], [table, "offsetTop"], [table, "scrollWidth"], [table.tHead!, "offsetHeight"]] as const) {
-      Object.defineProperty(el, key, { configurable: true, get: () => { reads++; return 0; } });
-    }
+    const watchReads = () => {
+      reads = 0;
+      for (const [el, key] of [[table, "offsetHeight"], [table, "clientHeight"], [table, "offsetTop"], [table, "scrollWidth"], [table.tHead!, "offsetHeight"]] as const) {
+        Object.defineProperty(el, key, { configurable: true, get: () => { reads++; return 0; } });
+      }
+    };
+    watchReads();
     height(chat, "clientHeight", 600);
     const obs = FakeResize.all.find((o) => o.targets.includes(chat))!;
     const areaReport = () => act(() => obs.report([{ target: chat } as unknown as ResizeObserverEntry], obs as unknown as ResizeObserver));
     // a document's chunk off screen has had no report of its own: reading it would lay the chunk out
+    areaReport();
+    expect(reads).toBe(0);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(false);
+
+    // after its own report, the height it had then is the one compared
+    laidOut(table, 1500, 600);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(true);
+    watchReads();
+    height(chat, "clientHeight", 1600);
     areaReport();
     expect(reads).toBe(0);
     expect(wrap.hasAttribute("data-tall-table")).toBe(false);
@@ -201,7 +214,7 @@ describe("table-head.css", () => {
 
   it("stops under a sticky bar already at the top, and not in an exported image", () => {
     expect(css).toMatch(/view-timeline-inset:\s*var\(--sticky-top, 0px\) 0px;/);
-    for (const rule of css.match(/^\s*\.md-table[^{]*>\s*table[^{]*\{/gm) ?? []) expect(rule).toContain(":not([data-export-sheet] *)");
-    expect(css.match(/^\s*\.md-table[^{]*>\s*table[^{]*\{/gm)).toHaveLength(3);
+    for (const rule of css.match(/^.*\.md-table[^{]*>\s*table[^{]*\{/gm) ?? []) expect(rule).toContain(":not([data-export-sheet] *)");
+    expect(css.match(/^.*\.md-table[^{]*>\s*table[^{]*\{/gm)).toHaveLength(3);
   });
 });
