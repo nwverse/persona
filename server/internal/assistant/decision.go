@@ -1014,8 +1014,8 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		at := now.UTC()
 		t, known := s.todoNow(w.todo)
 		switch again := directionwake.RaiseAgain(a.RecheckAt, now); {
-		case again && t.SomedayUntil != nil && t.SomedayUntil.After(now):
-			continue // the owner put the task off themselves
+		case again && directionwake.PutOff(t.SomedayUntil, now):
+			continue
 		case again:
 			at = time.Time{}
 		case !a.RecheckAt.IsZero():

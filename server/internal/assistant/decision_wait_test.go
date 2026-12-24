@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -390,10 +391,7 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 				if n != pushes+1 || unheard || first.ForBriefing && h < 13 || raised && last.After(back) && now.Sub(last) < directionwake.RemindEvery {
 					rt.Fatalf("hour %d: %d pushes more, the last at %v, immersive mode %v", h, n-pushes, last, unheard)
 				}
-				pushes, last = n, now
-				if told.IsZero() {
-					told = now
-				}
+				pushes, last, told = n, now, cmp.Or(told, now)
 			}
 			switch returned := !a.RecheckAt.IsZero(); {
 			case returned == listed, !listed && told.IsZero():

@@ -125,6 +125,10 @@ func TestRaiseAgainAndRemindDue(t *testing.T) {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
+	later := now.Add(time.Minute)
+	if PutOff(nil, now) || !PutOff(&later, now) || PutOff(&now, now) {
+		t.Error("a task is put off until its time and no longer")
+	}
 	for _, c := range []struct {
 		name              string
 		raised, put, last time.Time

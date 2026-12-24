@@ -245,16 +245,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || !a.RaisedAt.IsZero() {
 		t.Errorf("the unrefreshed round was raised to the owner: %+v", a)
 	}
-	// Nothing for a day: the owner has it back as it was, and it is pushed once; not while they put the task off.
-	later := recheckedAt.Add(directionwake.RaiseAgainAfter + time.Minute)
-	if _, err := s.setTodoSomeday(t.Context(), todo.ID, &later); err != nil {
-		t.Fatal(err)
-	}
-	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
-	requireRefreshNotOwnerFacing(t, s, todo.ID)
-	if _, err := s.setTodoSomeday(t.Context(), todo.ID, nil); err != nil {
-		t.Fatal(err)
-	}
+	// Nothing for a day: the owner has it back as it was, and it is pushed once.
 	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
 	requireRefreshOwnerFacing(t, s, todo.ID)
 	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter + time.Hour))

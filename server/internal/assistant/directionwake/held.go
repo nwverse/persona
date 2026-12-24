@@ -126,6 +126,10 @@ func RaiseAgain(returnedAt, now time.Time) bool {
 	return !returnedAt.IsZero() && now.Sub(returnedAt) >= RaiseAgainAfter
 }
 
+// PutOff says the owner put the decision's task off until a time after now (nil: they did not): a decision neither
+// comes back nor is pushed again meanwhile.
+func PutOff(until *time.Time, now time.Time) bool { return until != nil && until.After(now) }
+
 // RemindDue says why a decision that is the owner's again since raisedAt (zero: it is not) is pushed at now ("": it is
 // not due). putAt is its last push that went out, last the last one of any such decision.
 func RemindDue(raisedAt, putAt, last, now time.Time) string {

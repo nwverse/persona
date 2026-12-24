@@ -122,18 +122,19 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 			}
 			continue
 		}
-		if unheard || !a.RaisedAt.IsZero() && t.SomedayUntil != nil && t.SomedayUntil.After(now) {
+		if unheard || !a.RaisedAt.IsZero() && directionwake.PutOff(t.SomedayUntil, now) {
 			continue // it goes out when the attention mode is over, or once the owner takes up a task they put off
 		}
 		if cur, ok := s.askCopy(id); !ok || !decisionOpen(&cur, t) || pushDue(&cur, briefed, last, now) == "" || !cur.AskedAt.Equal(a.AskedAt) {
 			continue // answered, or a briefing brought it to the owner, while the others were pushed
 		}
-		if _, err := s.pushDecisionErr(ctx, id); err != nil {
+		sent, err := s.pushDecisionErr(ctx, id)
+		if err != nil {
 			s.logf("task %s: its decision is due, %s, but its push did not go out (tried again on the next sweep)", id, why)
 			continue
 		}
-		if !s.endWait(ctx, id, a.AskedAt, now) {
-			continue
+		if !sent && !a.RaisedAt.IsZero() || !s.endWait(ctx, id, a.AskedAt, now) {
+			continue // back in Needs you of a muted conversation: nothing went out, so it is not counted as pushed
 		}
 		if !a.RaisedAt.IsZero() {
 			last = now
