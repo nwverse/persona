@@ -24,6 +24,7 @@ import {
   type CollabGroupDetail,
   type CollabMember,
   type CollabMessage,
+  type CollabNextRound,
   type CollabRun,
 } from "../../lib/collab";
 import type { MessagingMention, MessagingOutgoing } from "../../lib/extension-wire";
@@ -37,10 +38,11 @@ import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
-import { CollabRoundControls } from "./CollabRoundControls";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
+  MESSAGES_COLLABORATION_CHAIR_ADVICE,
+  MESSAGES_COLLABORATION_NEXT_ROUND,
   MESSAGES_COLLABORATION_QUARANTINE,
   projectMessagesWorkspaceToolbar,
 } from "./messages-workspace-placements";
@@ -96,6 +98,17 @@ function dispatchFailure(reason?: string) {
   }
 }
 
+function roundPrompt(next?: CollabNextRound) {
+  if (!next) return t("messages.collab_summary_prompt");
+  if (next.available) return t("messages.collab_round_prompt");
+  switch (next.limit) {
+    case "no_new_evidence": return t("messages.collab_round_no_evidence");
+    case "timeout_guardrail":
+    case "causal_budget_exhausted": return t("messages.collab_round_spent");
+    default: return t("messages.collab_round_limit");
+  }
+}
+
 /** Link to the owner's existing card. The group itself never answers a permission request. */
 export function turnApproval(run: CollabRun | undefined, interactions: readonly Interaction[]) {
   const turn = run?.active_turn;
@@ -147,6 +160,8 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
     [publicPlacements, narrow],
   );
   const mentionsVis = readOnly ? "hidden" : toolbarPlacement.visibility[MESSAGES_COLLABORATION_MENTIONS];
+  const nextRoundVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_NEXT_ROUND];
+  const adviceVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_CHAIR_ADVICE];
   const quarantineVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_QUARANTINE];
   const endRef = useRef<HTMLDivElement>(null);
   const lastRead = useRef(0);
@@ -245,10 +260,16 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const chair = detail.group.default_policy?.chair_id || mentionable.find((m) => m.role === "chair")?.participant_id;
   const canRoundtable = chair && mentionable.some((m) => m.participant_id !== chair && m.binding.endpoint_kind !== "ensemble_relay");
   const roundtable = !readOnly && canRoundtable ? roundtableDraft : null;
-  // Everyone has spoken and the roundtable waits for the owner. Asking the chair schedules a separate approval for its
-  // turn. It never approves that turn.
-  const awaiting = run?.status === "running" && run.policy?.mode === "roundtable"
-    && run.roundtable_phase === "feedback_window" && !run.active_turn ? run : undefined;
+  // Sending the summary request schedules a separate approval for the chair. It never approves that turn. Neither does
+  // asking the chair what it suggests.
+  const summaryRequest = run?.status === "running" && run.policy?.mode === "roundtable"
+    && run.roundtable_phase === "feedback_window" && !run.active_turn ? {
+      confirm: () => void control("summary", () => requestCollabSummary(conversationId, run.id)),
+      advice: () => void control("advice", () => requestCollabAdvice(conversationId, run.id)),
+      nextRound: () => void control("next-round", () => startCollabNextRound(conversationId, run.id)),
+    } : undefined;
+  // The server says whether another round is possible. It is mentioned only where the owner turned these actions on.
+  const nextRound = nextRoundVis === "hidden" && adviceVis === "hidden" ? undefined : detail.next_round;
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -296,14 +317,25 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         )}
         {error && <p role="alert" className="text-submeta text-red">{error}</p>}
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {awaiting && (
-            <CollabRoundControls
-              next={detail.next_round}
-              busy={busy}
-              onNextRound={() => void control("next-round", () => startCollabNextRound(conversationId, awaiting.id))}
-              onAdvice={() => void control("advice", () => requestCollabAdvice(conversationId, awaiting.id))}
-              onSummary={() => void control("summary", () => requestCollabSummary(conversationId, awaiting.id))}
-            />
+          {summaryRequest && (
+            <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
+              <span className="text-submeta text-ink-2">{roundPrompt(nextRound)}</span>
+              {nextRound?.available && nextRoundVis !== "hidden" && (
+                /* projected collaboration-next-round action: the owner's decision */
+                <Button data-ui-placement={MESSAGES_COLLABORATION_NEXT_ROUND} tone="secondary" busy={busy === "next-round"} disabled={!!busy} onClick={summaryRequest.nextRound}>
+                  {t("messages.collab_next_round")}
+                </Button>
+              )}
+              {nextRound?.available && adviceVis !== "hidden" && (
+                /* projected collaboration-chair-advice action: the chair only suggests */
+                <Button data-ui-placement={MESSAGES_COLLABORATION_CHAIR_ADVICE} tone="secondary" busy={busy === "advice"} disabled={!!busy} onClick={summaryRequest.advice}>
+                  {t("messages.collab_advice")}
+                </Button>
+              )}
+              <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={summaryRequest.confirm}>
+                {t("messages.collab_summary")}
+              </Button>
+            </div>
           )}
           {run?.status === "running" && (
             /* pauses the active collaboration run */
