@@ -66,7 +66,6 @@ import {
   AGENTS_LAUNCH_EMPTY_START,
   AGENTS_LAUNCH_ENGINE_HOST,
   AGENTS_LAUNCH_MACHINE,
-  AGENTS_LAUNCH_PROJECT_DOCUMENT,
   AGENTS_LAUNCH_RECENT_SETUPS,
   AGENTS_LAUNCH_WORKSPACE,
   AGENTS_LAUNCH_WORKTREE,
@@ -284,7 +283,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "pinned"],
         [AGENTS_LAUNCH_WORKTREE, "more"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "more"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "more"],
         [AGENTS_LAUNCH_ENGINE_HOST, "more"],
       ]),
     ]);
@@ -361,7 +359,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_EMPTY_START, "hidden"],
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
       ]),
     ]);
 
@@ -413,7 +410,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_WORKTREE, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
         [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
       ]),
     ]);
@@ -462,7 +458,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_WORKTREE, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
         [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
       ]),
     ]);
@@ -495,7 +490,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "pinned"],
         [AGENTS_LAUNCH_WORKTREE, "more"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "more"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "more"],
         [AGENTS_LAUNCH_ENGINE_HOST, "more"],
       ]),
     ]);
@@ -550,15 +544,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
       act(() => wtSwitch.click());
       expect(wtSection.querySelector("[data-worktree-branch]")).not.toBeNull();
       expect(wtSection.querySelector("[data-worktree-path]")).not.toBeNull();
-
-      // Project document row in More renders in compact mode without outer mx-2 mt-2 offset.
-      const docContainer = popover.querySelector<HTMLElement>(`[data-ui-placement="${AGENTS_LAUNCH_PROJECT_DOCUMENT}"]`)!;
-      expect(docContainer).not.toBeNull();
-      expect(docContainer.innerHTML).not.toContain("mx-2 mt-2");
-      const docBtn = docContainer.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-      expect(docBtn.getAttribute("aria-expanded")).toBe("false");
-      act(() => docBtn.click());
-      expect(docBtn.getAttribute("aria-expanded")).toBe("true");
     } finally {
       vi.useRealTimers();
     }
