@@ -331,3 +331,34 @@ func TestTheOwnersTimeBetweenRoundsIsNotCounted(t *testing.T) {
 		})
 	}
 }
+
+// What the owner writes between and during rounds reaches the chair in its suggestion and in the later summary.
+func TestTheChairHearsTheOwnerAcrossRounds(t *testing.T) {
+	eng, tr, x, run := newWaitingTable(t)
+	say := func(text string) {
+		t.Helper()
+		if _, err := eng.PostMessage(t.Context(), collabwire.PostMessageRequest{GroupID: run.GroupID, SenderID: "owner", Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("mind the QA week")
+	if err := adviseRun(t, x, run.GroupID, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if p := tr.prompts["host"]; !strings.Contains(p, "Owner: mind the QA week") {
+		t.Fatalf("the suggestion was asked without the owner's words:\n%s", p)
+	}
+	if _, err := eng.NextRound(t.Context(), run.GroupID, run.ID, "owner", nil); err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	say("and the holidays")
+	if err := summaryRun(t, x, run.GroupID, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Owner: mind the QA week", "Host: One more round", "Owner: and the holidays"} {
+		if !strings.Contains(tr.prompts["host"], want) {
+			t.Errorf("the summary was asked without %q:\n%s", want, tr.prompts["host"])
+		}
+	}
+}
