@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -336,7 +337,7 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 // pushed, at most once in RemindEvery until it is answered.
 func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, _, _ := conclusionServiceOn(t, &memStore{}, false)
+		s, f, todo, _, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, false)
 		immersive := func() bool { // and whether the hub takes the next push
 			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
 			if err := s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)}); err != nil {
