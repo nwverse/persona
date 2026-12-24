@@ -25,19 +25,20 @@ const (
 )
 
 var (
-	restartUUIDExactRe       = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	restartSubagentHeaderRe  = lazyre.New(`(?i)^Created the following (?:([1-9][0-9]*) )?subagents?:\s*`)
-	restartSubagentFooterRe  = lazyre.New(`(?i)\r?\nThe subagents? will send you a message[\s\S]*$`)
-	restartTaskStatusRe      = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
-	restartEmptySubagentRe   = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
-	restartDoneErrorPrefixRe = lazyre.New(`(?i)^(?:error:|failed to\b)`)
-	restartSentMessageRe     = lazyre.New(`(?i)^Message sent to (?:"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))\.?$`)
-	restartSentZeroRe        = lazyre.New(`(?i)^Message sent to 0(?: of [1-9][0-9]*)? subagents?\b`)
-	restartSentChildrenRe    = lazyre.New(`(?is)^Message sent to ([1-9][0-9]*)(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
-	restartShortTaskIDRe     = lazyre.New(`^task-[0-9]+$`)
-	restartEmbeddedUUIDRe    = lazyre.New(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	restartGenericHeaderRe   = lazyre.New(`^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+`)
-	restartOutputHeaderRe    = lazyre.New(`(?i)^Output:\r?\n`)
+	restartUUIDExactRe        = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	restartSubagentHeaderRe   = lazyre.New(`(?i)^Created the following (?:([1-9][0-9]*) )?subagents?:\s*`)
+	restartSubagentFooterRe   = lazyre.New(`(?i)\r?\nThe subagents? will send you a message[\s\S]*$`)
+	restartTaskStatusRe       = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
+	restartEmptySubagentRe    = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
+	restartDoneErrorPrefixRe  = lazyre.New(`(?i)^(?:error:|failed to\b)`)
+	restartSentMessageRe      = lazyre.New(`(?i)^Message sent to (?:"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))\.?$`)
+	restartSentZeroRe         = lazyre.New(`(?i)^Message sent to 0(?: of [1-9][0-9]*)? subagents?\b`)
+	restartSentChildrenRe     = lazyre.New(`(?is)^Message sent to ([1-9][0-9]*)(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
+	restartShortTaskIDRe      = lazyre.New(`^task-[0-9]+$`)
+	restartShortKillFailureRe = lazyre.New(`(?i)\b(?:not found|no such task|does not exist|doesn't exist|unknown task|invalid task|unable to kill|cannot kill|can't kill|could not kill|couldn't kill|kill failed|failed to|error killing)\b|^(?:error|failed)\b`)
+	restartEmbeddedUUIDRe     = lazyre.New(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	restartGenericHeaderRe    = lazyre.New(`^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+`)
+	restartOutputHeaderRe     = lazyre.New(`(?i)^Output:\r?\n`)
 )
 
 func isWordByte(b byte) bool {
@@ -141,7 +142,7 @@ func isTerminalTaskStatus(status string) bool {
 	return false
 }
 
-func deleteRunningTask(runningTasks map[string]bool, id string) {
+func deleteRunningTask(runningTasks, launched map[string]bool, id string) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return
@@ -155,10 +156,10 @@ func deleteRunningTask(runningTasks map[string]bool, id string) {
 	}
 	suffix := "/" + id
 	match := ""
-	for k := range runningTasks {
-		if strings.HasSuffix(k, suffix) {
+	for k := range launched { // ended ones too: a short ID that names one of them names no other
+		if k == id || strings.HasSuffix(k, suffix) {
 			if match != "" {
-				return // ambiguous short ID across multiple prefixes: fail closed
+				return // ambiguous short ID across multiple launched tasks: fail closed
 			}
 			match = k
 		}
@@ -345,6 +346,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 		return false
 	}
 	runningTasks := map[string]bool{}
+	launched := map[string]bool{}
 	runningAgents := map[string]bool{}
 	pendingSubagentCalls := map[string]bool{}
 	manageCalls := map[string]restartManageCall{}
@@ -397,6 +399,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 			if taskID, ok := cutBackgroundTaskStart(out); ok {
 				if taskID != "" {
 					runningTasks[taskID] = true
+					launched[taskID] = true
 				} else {
 					unknownTask = true
 				}
@@ -448,7 +451,17 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 				unknownAgent = false
 			}
 			if m := restartTaskStatusRe.FindStringSubmatch(out); m != nil && isTerminalTaskStatus(m[2]) {
-				deleteRunningTask(runningTasks, m[1])
+				// Any tool can print these two lines; a short ID counts only as the answer to manage_task(status) for it.
+				id, mc := strings.TrimSpace(m[1]), manageCalls[it.ToolUseID]
+				if !restartShortTaskIDRe.MatchString(id) {
+					deleteRunningTask(runningTasks, launched, id)
+				} else if !isErr && mc.name == "manage_task" && mc.action == "status" {
+					if mc.taskID == id {
+						deleteRunningTask(runningTasks, launched, id)
+					} else if strings.HasSuffix(mc.taskID, "/"+id) {
+						deleteRunningTask(runningTasks, launched, mc.taskID)
+					}
+				}
 			}
 			if it.ToolUseID != "" {
 				if mc, ok := manageCalls[it.ToolUseID]; ok {
@@ -456,7 +469,9 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 					if !isErr {
 						switch {
 						case mc.name == "manage_task" && mc.action == "kill" && mc.taskID != "":
-							deleteRunningTask(runningTasks, mc.taskID)
+							if !restartShortTaskIDRe.MatchString(mc.taskID) || (!truncated && out != "" && !restartShortKillFailureRe.MatchString(out)) {
+								deleteRunningTask(runningTasks, launched, mc.taskID)
+							}
 						case mc.name == "manage_subagents" && mc.action == "kill_all":
 							clear(runningAgents)
 							unknownAgent = false
@@ -486,7 +501,7 @@ func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
 					}
 				}
 			} else if it.Task.Kind == "task" && it.Task.TaskID != "" && isTerminalTaskStatus(it.Task.Status) {
-				deleteRunningTask(runningTasks, it.Task.TaskID)
+				deleteRunningTask(runningTasks, launched, it.Task.TaskID)
 			} else if it.Task.Kind == "agent" && it.Task.TaskID != "" && isTerminalTaskStatus(it.Task.Status) {
 				delete(runningAgents, strings.ToLower(it.Task.TaskID))
 			}
