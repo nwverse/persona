@@ -258,6 +258,7 @@ func (e *Engine) reserveChair(ctx context.Context, groupID collabwire.GroupID, r
 		return empty, ErrInvalidTransition
 	}
 	now := e.now()
+	run = afterOwnerWait(run, now)
 	permit := e.issuePermitLocked(groupID, runID, run.Epoch, chair, run.CurrentRound, now, run.DeadlineAt)
 	run.ActiveTurn = &permit
 	run.UpdatedAt = now

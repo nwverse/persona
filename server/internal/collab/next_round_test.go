@@ -228,10 +228,15 @@ func TestNextRoundWithoutTimeOrBudget(t *testing.T) {
 			t.Fatalf("run = %+v, %v", after, err)
 		}
 	}
+	// Only the members' time runs out: here the chair took six minutes over its suggestion.
 	t.Run("time", func(t *testing.T) {
-		clock := &slowClock{now: time.Now().UTC()}
-		eng, _, _, run := newWaitingTable(t, WithClock(clock.Now))
-		clock.pass(time.Hour)
+		eng, _, x, group := newApprovingTable(t, 0, 0)
+		run := startTable(t, eng, group)
+		x.Wait()
+		x.transport.(*approvingTransport).memberTakes = 6 * time.Minute
+		if err := adviseRun(t, x, group, run.ID); err != nil {
+			t.Fatal(err)
+		}
 		refused(t, eng, run, collabwire.RunStopReasonTimeoutGuardrail)
 	})
 	t.Run("budget", func(t *testing.T) {
@@ -261,5 +266,68 @@ func TestDecliningASuggestionDoesNotStretchTheRun(t *testing.T) {
 	after, err := eng.GetRun(t.Context(), run.ID)
 	if got := after.DeadlineAt.Sub(waiting.DeadlineAt); err != nil || !awaitsOwner(after) || got != 3*time.Minute {
 		t.Fatalf("three one-minute cards moved the deadline by %v; run %+v, %v", got, after, err)
+	}
+}
+
+// The owner may think as long as they like between rounds: no choice they make afterwards finds the time gone, and the
+// members have exactly the time they had left. The wait is counted across a restart.
+func TestTheOwnersTimeBetweenRoundsIsNotCounted(t *testing.T) {
+	for name, choose := range map[string]func(*testing.T, *Engine, *Executor, collabwire.GroupRun){
+		"another round": func(t *testing.T, eng *Engine, x *Executor, run collabwire.GroupRun) {
+			if _, err := eng.NextRound(t.Context(), run.GroupID, run.ID, "owner", nil); err != nil {
+				t.Fatal(err)
+			}
+			x.Wait()
+		},
+		"suggestion": func(t *testing.T, _ *Engine, x *Executor, run collabwire.GroupRun) {
+			if err := adviseRun(t, x, run.GroupID, run.ID); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"summary": func(t *testing.T, _ *Engine, x *Executor, run collabwire.GroupRun) {
+			if err := summaryRun(t, x, run.GroupID, run.ID); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := &slowClock{now: time.Now().UTC()}
+			cell := &kvCell{}
+			open := func() (*Engine, *Executor) {
+				store, err := NewKVStore(cell.load, cell.save)
+				if err != nil {
+					t.Fatal(err)
+				}
+				eng := NewEngine(store, WithClock(clock.Now))
+				tr := newFakeTransport()
+				tr.answers["ann"], tr.answers["bob"], tr.answers["host"] = "two weeks", "monthly", "Go on."
+				return eng, startExecutor(t, eng, tr)
+			}
+			eng, x := open()
+			run := startTable(t, eng, newRoundtableGroup(t, eng))
+			x.Wait()
+			waiting, err := eng.GetRun(t.Context(), run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock.pass(3 * time.Hour)
+			x.Close()
+			eng, x = open()
+			if err := eng.InterruptDeliveries(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if o := offer(t, eng, run.ID); o == nil || !o.Available {
+				t.Fatalf("offer after three hours = %+v", o)
+			}
+			now := clock.Now()
+			choose(t, eng, x, waiting)
+			after, err := eng.GetRun(t.Context(), run.ID)
+			if err != nil || after.StopReason == collabwire.RunStopReasonTimeoutGuardrail {
+				t.Fatalf("run = %+v, %v", after, err)
+			}
+			if left, had := after.DeadlineAt.Sub(now), waiting.DeadlineAt.Sub(waiting.UpdatedAt); left != had {
+				t.Fatalf("the members have %v left, want the %v they had", left, had)
+			}
+		})
 	}
 }

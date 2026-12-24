@@ -36,7 +36,7 @@ func awaitsOwner(run collabwire.GroupRun) bool {
 // notes on a message of that round.
 func (e *Engine) roundLimitLocked(ctx context.Context, run collabwire.GroupRun) (collabwire.RunStopReason, error) {
 	now := e.now()
-	if !run.DeadlineAt.IsZero() && !now.Before(run.DeadlineAt) {
+	if due := afterOwnerWait(run, now).DeadlineAt; !due.IsZero() && !now.Before(due) {
 		return collabwire.RunStopReasonTimeoutGuardrail, nil
 	}
 	if spent, err := e.budgetSpentLocked(ctx, run.GroupID, run.ID, now); err != nil {
