@@ -8,7 +8,7 @@ import maskable512 from "../../public/app-icon-maskable-512.png?inline";
 import touchIcon from "../../public/apple-touch-icon.png?inline";
 
 const origin = "https://hub.example.com";
-const at = (path: string, mode = "no-cors", method = "GET", from = origin) => strategy(new URL(path, from), origin, method, mode);
+const at = (path: string, mode = "no-cors", method = "GET", from = origin, destination?: string) => strategy(new URL(path, from), origin, method, mode, destination);
 
 describe("service worker routes", () => {
   it("serves page loads from the shell, whatever the client route", () => {
@@ -53,6 +53,12 @@ describe("service worker routes", () => {
     expect(at("/manifest.webmanifest", "cors")).toBe("static");
     expect(at("/app-icon-192.png")).toBe("static");
     expect(at("/kb/x.png")).toBe("pass");
+  });
+
+  it("leaves the page's own download of its stylesheet alone, not the links to one or its scripts", () => {
+    expect(at("/assets/entry-shared-1.css", "cors", "GET", origin, "")).toBe("pass");
+    expect(at("/assets/entry-shared-1.css", "cors", "GET", origin, "style")).toBe("asset");
+    expect(at("/assets/main-1.js", "cors", "GET", origin, "")).toBe("asset");
   });
 
   it("finds the assets a built shell loads up front", () => {

@@ -48,14 +48,17 @@ function follow(part: HTMLLinkElement): Sheet {
     if (out) return;
     out = true;
     const request = new AbortController();
-    const heard = () => {
+    const heard = (more = 0) => {
       clearTimeout(timer);
-      timer = setTimeout(() => request.abort(), ANSWER_MS);
+      timer = setTimeout(() => request.abort(), ANSWER_MS + more);
     };
     heard();
     // Nothing drawn yet needs it, so what is still on its way goes first, unless a press asked for it: the page that opens
     // then waits for it.
-    bring(part, failed || restCatalogAskedByInput() ? "auto" : "low", request.signal, heard).then(() => {
+    Promise.race([
+      bring(part, failed || restCatalogAskedByInput() ? "auto" : "low", request.signal, heard),
+      new Promise((_, reject) => { request.signal.addEventListener("abort", reject); }),
+    ]).then(() => {
       clearTimeout(timer);
       events.abort();
       sheet = null;
@@ -81,12 +84,18 @@ function follow(part: HTMLLinkElement): Sheet {
 
 /** Downloads the whole file, then links it in place of `part`, from the browser's cache. A link alone cannot be given up
  *  on: its request goes on without it, holds a connection, and another link to the same address waits for it too. */
-async function bring(part: HTMLLinkElement, priority: RequestPriority, signal: AbortSignal, heard: () => void): Promise<void> {
+async function bring(part: HTMLLinkElement, priority: RequestPriority, signal: AbortSignal, heard: (more?: number) => void): Promise<void> {
   const href = part.dataset.wholeHref!;
-  const response = await fetch(href, { priority, signal });
-  if (!response.ok) throw new Error(`${href}: ${response.status}`);
-  const reader = response.body!.getReader();
-  do heard(); while (!(await reader.read()).done);
+  // One that the service worker keeps needs no download (sw.ts), and comes when the hub cannot be reached.
+  if (!navigator.serviceWorker?.controller || !(await caches.match(href, { ignoreVary: true }).catch(() => undefined))) {
+    const began = performance.now();
+    const response = await fetch(href, { priority, signal });
+    if (!response.ok) throw new Error(`${href}: ${response.status}`);
+    const reader = response.body!.getReader();
+    do heard(); while (!(await reader.read()).done);
+    heard(performance.now() - began); // a browser that keeps no files downloads it again for the link
+  }
+  if (signal.aborted) return; // failed already
   await new Promise<void>((resolve, reject) => {
     const link = document.createElement("link");
     const fail = () => {

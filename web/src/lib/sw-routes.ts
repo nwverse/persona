@@ -17,13 +17,16 @@ export type Strategy =
   | "static" // the icons and the manifest at the root: the hub, else the cache
   | "pass"; // everything else: not touched
 
-export function strategy(url: URL, origin: string, method: string, mode: string): Strategy {
+export function strategy(url: URL, origin: string, method: string, mode: string, destination?: string): Strategy {
   if (method !== "GET" || url.origin !== origin) return "pass";
   const p = url.pathname;
   if (p === "/api" || p.startsWith("/api/") || p === "/admin" || p.startsWith("/admin/")) return "pass";
   if (p === "/sw.js" || p === "/share" || p.startsWith("/share/") || p === "/share-assets" || p.startsWith("/share-assets/") || p === "/public-share" || p.startsWith("/public-share/") || p === "/r" || p.startsWith("/r/") || p === "/review-assets" || p.startsWith("/review-assets/") || p === "/public-review" || p.startsWith("/public-review/")) return "pass";
   if (url.searchParams.has("shell")) return "pass";
   if (mode === "navigate") return url.searchParams.getAll("safe_ui").includes("1") ? "pass" : "shell";
+  // The page's own download of its whole stylesheet (lib/rest-styles.ts): one that it gives up on has to end, and the
+  // worker does not hear of that. The page looks in the cache itself, and links the file through the worker after.
+  if (destination === "" && p.startsWith("/assets/") && p.endsWith(".css")) return "pass";
   if (p.startsWith("/assets/")) return "asset";
   if (/^\/[^/]+\.(png|webmanifest)$/.test(p)) return "static";
   return "pass";

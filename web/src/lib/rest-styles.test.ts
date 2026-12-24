@@ -34,11 +34,13 @@ beforeEach(() => {
   document.head.innerHTML = PART;
 });
 afterEach(async () => {
-  if (server.out()) await comes(); // the module's listeners go with its part
+  vi.restoreAllMocks();
+  // the module's listeners go with its part
+  for (let n = 0; document.querySelector("[data-whole-href]") && n < 5; n++) await (server.out() ? comes() : later(30_000));
+  expect(document.querySelector("[data-whole-href]")).toBeNull();
   document.head.innerHTML = "";
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
 });
 
 describe("the whole stylesheet", () => {
@@ -62,6 +64,22 @@ describe("the whole stylesheet", () => {
     await ready;
     expect(links()).toEqual(["./all.css", "./page.css"]);
     expect([wholeStyles(), pageStyles()]).toEqual([undefined, undefined]);
+    await later(600_000);
+    expect(links()).toEqual(["./all.css", "./page.css"]);
+    expect(server.asked).toHaveLength(1);
+  });
+
+  it("comes from the service worker's cache when it is there, without a download", async () => {
+    const match = vi.fn(async () => new Response("a{}"));
+    vi.stubGlobal("caches", { match });
+    vi.stubGlobal("navigator", { serviceWorker: { controller: {} } });
+    const ready = settled((await load()).wholeStyles());
+    await later(0);
+    expect(match).toHaveBeenCalledWith("./all.css", { ignoreVary: true });
+    server.applies();
+    await later(0);
+    expect(ready.as).toBe("drawn");
+    expect(server.asked).toEqual([]);
   });
 
   it("goes behind what is still on its way, but not once a press asked for it", async () => {
@@ -139,6 +157,48 @@ describe("a whole stylesheet that does not come", () => {
     expect(links()).toEqual(["./part.css"]);
     await later(1_000);
     expect(server.asked).toHaveLength(2);
+  });
+
+  it("is downloaded when the service worker's cache does not have it, cannot be read or never answers", async () => {
+    const match = vi.fn<() => Promise<undefined>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("no storage")).mockReturnValueOnce(new Promise(() => {}));
+    vi.stubGlobal("caches", { match });
+    vi.stubGlobal("navigator", { serviceWorker: { controller: {} } });
+    void (await load()).wholeStyles();
+    await later(0);
+    await fails();
+    await later(1_000);
+    await fails();
+    expect(server.asked).toHaveLength(2);
+    await later(4_000);
+    expect(match).toHaveBeenCalledTimes(3);
+    await later(20_000);
+    vi.stubGlobal("navigator", {});
+    await later(15_000);
+    expect(server.asked).toHaveLength(3);
+  });
+
+  it("keeps the part and asks again when the download is in but the link fails", async () => {
+    void (await load()).wholeStyles();
+    server.out()!.answers().end();
+    await later(0);
+    server.link()!.dispatchEvent(new Event("error"));
+    await later(0);
+    expect(links()).toEqual(["./part.css"]);
+    await later(1_000);
+    expect(server.asked).toHaveLength(2);
+  });
+
+  it("gives the link as long as the download took: some browsers keep no files, and get it again", async () => {
+    void (await load()).wholeStyles();
+    const body = server.out()!.answers();
+    await later(15_000);
+    body.more();
+    await later(15_000);
+    body.end();
+    await later(49_999);
+    expect(links()).toEqual(["./part.css", "./all.css"]);
+    await later(1);
+    expect(links()).toEqual(["./part.css"]);
   });
 
   it("is asked for when the network is back or the page is shown again, and not while hidden", async () => {

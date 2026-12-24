@@ -535,10 +535,12 @@ one stylesheet.
   reloaded for it. The file is asked for again after 1, 4 and 15 seconds, then every 30, and at once when the network is
   back or the page is shown again; a hidden page does not ask. It is downloaded with `fetch` and then linked from the
   browser's cache, because removing a link does not end its request: open ones would add up, and over HTTP/1.1 six of
-  them block everything else the page asks the hub for. From the second failure on the page also looks for a new build
-  (`src/lib/new-version.ts`), which ends in the usual reload or notice when a deploy is the cause. Only a page that
-  needs the file says **This page didn't load**, in its own place, when its request and another one failed. Opened again
-  it asks at once, and it is drawn by itself once the file comes. Tests: `src/views/missing-styles.test.tsx`.
+  them block everything else the page asks the hub for. The service worker leaves that download alone (`strategy` in
+  `src/lib/sw-routes.ts`), since it does not hear that the page gave up; a copy it keeps is used first, without a
+  download. From the second failure on the page also looks for a new build (`src/lib/new-version.ts`), which ends in the
+  usual reload or notice when a deploy is the cause. Only a page that needs the file says **This page didn't load**, in
+  its own place, when its request and another one failed. Opened again it asks at once, and it is drawn by itself once
+  the file comes. Tests: `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.
