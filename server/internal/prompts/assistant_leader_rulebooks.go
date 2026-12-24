@@ -21,6 +21,11 @@ type LeaderRulebook struct {
 	Omitted  int
 }
 
+// RenderLocalMainRules renders the owner's dedicated Markdown as a single snapshot item.
+func RenderLocalMainRules(markdown string) string {
+	return render("assistant/snapshot_main_rules", strings.Split(markdown, "\n"))
+}
+
 // leaderRulebookView is a LeaderRulebook as the template reads it: the Markdown's non-blank lines.
 type leaderRulebookView struct {
 	Slug    string

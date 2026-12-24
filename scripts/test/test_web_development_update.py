@@ -871,6 +871,7 @@ pathlib.Path({str(resumed)!r}).touch()
             "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/meta",
             "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
+            "managers/assistant/main-rules.md",
             "managers/assistant/.manager-update.lock", "data/.lock", "data/.heavy-disk.lock",
             "managers/m-0a1b2c/node-attach.sock.run", "managers/m-0a1b2c/node.sock", "managers/m-0a1b2c/runtime.sock",
             "managers/m-0a1b2c/run/perm-occurrences.json", "managers/m-0a1b2c/bin/node/personad",

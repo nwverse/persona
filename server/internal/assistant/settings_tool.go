@@ -2946,7 +2946,7 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		DirectionProject:  s.rulebookDirectionProject,
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
-	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
+	}).WithLocalMainRules(s.repositoryConfig).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
 	s.rulebooksComponent.CompareAndSwap(nil, books)
 	return s.rulebooksComponent.Load()
 }

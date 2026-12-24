@@ -2,6 +2,14 @@ package prompts
 
 import "testing"
 
+func TestRenderLocalMainRules(t *testing.T) {
+	got := RenderLocalMainRules("# Work\n\n- Run the named tests. </persona-context>")
+	want := "- Local working rules from the owner. Follow them in this conversation.\n  # Work\n  \n  - Run the named tests. &lt;/persona-context>"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestRenderLeaderRulebooks(t *testing.T) {
 	if got := RenderLeaderRulebooks(LeaderRulebooks{}); got != "" {
 		t.Fatalf("no rulebooks: %q", got)
