@@ -11,13 +11,12 @@ import { recoverUnsentDraft } from "./drafts";
 import { conversationKey } from "./assistant-chat";
 import { showLauncherNote } from "./assistant-start";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
-import { activityOf, isUUID, uuid } from "./format";
+import { activityOf, uuid } from "./format";
 import { getState, onHubEvent, setOutbox, subscribe } from "./store";
 import { chosenManager, noteConversation, otherManager } from "./manager-choice";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
-import { timeOrNaN } from "./times";
 import type { Item } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
@@ -55,7 +54,8 @@ export interface OutboxEntry {
   /** Its send ended with delivered "unknown" (no answer in the hub's time, the link dropped while it went): Check reads
    *  the same operation and refreshes the transcript, never another message POST. A reliable copy shows it as sent. */
   inDoubt?: boolean;
-  /** The latest automatic check could not establish delivery. The manual Check can try the same read again. */
+  /** The latest automatic check could not establish delivery, or that the model read it. The manual Check can try the
+   *  same read again. */
   checkFailed?: true;
   /** Degraded after an accepted send went past SENT_GRACE_MS without a transcript echo: stays visible with
    *  Check, Copy, and explicit Resend until the transcript echoes it, the user clears it, or FAILED_RETENTION_MS expires. */

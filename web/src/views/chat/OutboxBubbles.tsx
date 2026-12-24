@@ -122,7 +122,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
               // An uncertain one is no failure: its reason alone, in the caution color ("not sent: not sure it arrived"
               // contradicted itself); a definite one says it did not go, in red
               <div role={e.inDoubt ? "status" : "alert"} data-in-doubt={e.inDoubt ? (heldOnComputer(e) ? "held" : "unknown") : undefined} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
-                <span className={`min-w-0 break-words ${e.delivered && !e.cancelled ? "text-right max-sm:basis-full " : ""}${e.inDoubt ? (e.unconfirmedEcho && !e.checkFailed ? "text-ink-3" : "text-orange") : "text-red"}`}>{e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
+                <span className={`min-w-0 break-words ${e.delivered && !e.cancelled ? "text-right max-sm:basis-full " : ""}${e.inDoubt ? (e.unconfirmedEcho && (e.delivered || !e.checkFailed) ? "text-ink-3" : "text-orange") : "text-red"}`}>{e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
                   {e.delivered && !e.cancelled && canRetry && !e.lostImages ? ` · ${t("chat-outboxbubbles.may_repeat")}` : ""}</span>
                 {!e.inDoubt && e.code === "dialog_open" && target && (
                   <button type="button" onClick={() => navigate({ name: "session", ...target, view: "term", standalone: true })} className="touch-hit whitespace-nowrap font-medium text-accent-ink hover:underline">
@@ -134,7 +134,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && (e.checkFailed || (e.delivered && !e.cancelled)) && (
+                {e.inDoubt && e.checkFailed && (
                   <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
                   </button>

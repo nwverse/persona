@@ -112,7 +112,7 @@ describe("OutboxBubbles", () => {
     const words = (id: string) => host.querySelector(`[data-outbox="${id}"] [role="status"]`)!;
     const buttons = (id: string) => [...words(id).querySelectorAll("button")].map((button) => button.textContent);
     act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[
-      entry({ id: "u", text: "Go on", ...unread, error: t("lib-outbox.delivered_unread") }),
+      entry({ id: "u", text: "Go on", ...unread, checkFailed: true, error: t("lib-outbox.delivered_unread") }),
       entry({ id: "c", text: "Go on", ...unread, cancelled: true, error: t("lib-outbox.cancelled") }),
     ]} />));
     expect(words("u").textContent).toContain("已送达，未确认已读 · 重发可能重复");

@@ -987,7 +987,7 @@ describe("automatic delivery checks", () => {
 
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true, delivered: true, checkFailed: undefined });
+    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true, delivered: true, checkFailed: true });
     expect(fetcher.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["GET", "GET"]);
   });
 });

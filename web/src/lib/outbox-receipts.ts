@@ -61,7 +61,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
     if (read === "read") return { result: "applied", gone: true };
     const cancelled = read === "cancelled" ? true : undefined;
     if (entry.delivered && entry.cancelled === cancelled) return { result: "unread" };
-    return { result: "unread", patch: { ...clearFailure, ...settled, state: "failed", inDoubt: true, unconfirmedEcho: true, newId: false,
+    return { result: "unread", patch: { ...clearFailure, ...settled, state: "failed", inDoubt: true, unconfirmedEcho: true, checkFailed: cancelled ? undefined : true, newId: false,
       delivered: true, cancelled, takenAt: receipt.created_at, error: t(cancelled ? "lib-outbox.cancelled" : "lib-outbox.delivered_unread") } };
   }
   if (entry.state === "sent") return undefined;
