@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/safetyhold"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -1466,7 +1465,7 @@ func (s *Service) deliverApprovalResult(ctx context.Context, a approvaldurable.J
 		title = "Question result"
 	}
 	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
-		Text: a.Result, ApprovalResultMarker: a.ResultMarker(), At: a.UpdatedAt, Owner: safetyhold.ApprovalOwnerAnswered(a.Status), Private: a.Private,
+		Text: a.Result, ApprovalResultMarker: a.ResultMarker(), At: a.UpdatedAt, Private: a.Private,
 		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
 	if msg.At.IsZero() {
 		msg.At = time.Now().UTC()

@@ -2,14 +2,12 @@ package schedule
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -39,6 +37,9 @@ func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, erro
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
+	if !t.agentMode() {
+		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
+	}
 	policy := taskExecutionPolicyOf(c.host.Hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(dispatch.ctx))
 	workload := quotaroute.WorkloadBackgroundRoutine
@@ -114,6 +115,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// A retry continues a run that was already admitted. A one-off follow-up must never be condition-skipped.
 	hasRunIf := !manual && !retried && t.Repeat != RepeatOnce && t.RunIf != nil
 	if hasRunIf {
+		if dispatch.definition != "" {
+			if err := dispatch.check(ctx); err != nil {
+				return taskAttemptResult{task: t, run: run, err: err, handled: true}
+			}
+		}
 		checkTask := t
 		if checkTask.startsFresh() || (checkTask.SessionID != "" && !checkTask.PushesOnlyAsked() && c.quietConversation(ctx, checkTask.SessionID)) {
 			checkTask.SessionID = ""
@@ -289,16 +295,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 					c.EndRound(m.ID, t.SessionID, t.ID)
 					return taskAttemptResult{err: err, handled: true}
 				}
-				callCtx := ctx
-				if manual {
-					callCtx = supervisequeue.WithOwnerSafetyBypass(ctx)
-				}
-				if err = c.host.Call(callCtx, m.ID, assistantwire.DeviceAssistantSend, params, nil); err != nil {
+				if err = c.host.Call(ctx, m.ID, assistantwire.DeviceAssistantSend, params, nil); err != nil {
 					c.EndRound(m.ID, t.SessionID, t.ID)
-				}
-				if !manual && errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
-					c.rearmSafetyHeldTask(ctx, t, due)
-					return taskAttemptResult{err: err, handled: true}
 				}
 				// Offline/no-device and capability-gate errors are pre-dispatch; gone is a resume-only preflight refusal.
 				// A lost RPC answer or closed link says nothing about whether the turn already started.
@@ -411,17 +409,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			if err == nil {
 				c.noteRunRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
-				callCtx := ctx
-				if manual {
-					callCtx = supervisequeue.WithOwnerSafetyBypass(ctx)
-				}
-				if err = c.resumeOwn(callCtx, m.ID, t.RunSessionID, params, t.PromptSelections, dispatch); err != nil {
+				if err = c.resumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections, dispatch); err != nil {
 					c.EndRound(m.ID, t.RunSessionID, t.ID)
 				}
-			}
-			if !manual && errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
-				c.rearmSafetyHeldTask(ctx, t, due)
-				return taskAttemptResult{err: err, handled: true}
 			}
 			if err == nil {
 				run.MachineID, run.SessionID = t.RunMachineID, t.RunSessionID

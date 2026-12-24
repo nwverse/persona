@@ -4,14 +4,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,27 +188,11 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			"client_msg_id": key,
 		}
 		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
-		var attempted atomic.Bool
-		err = s.call(context.WithValue(ctx, launchAttemptedKey{}, &attempted), machine, DeviceAssistantSend, params, nil)
+		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
-			s.clearExternalWatchWake(string(watch.SessionID))
-			if s.queueRelay(string(watch.SessionID), relayMsg{
-				From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title, "Watch"), Tool: noticeTool,
-				Text: params["text"].(string), At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox},
-			}) == 0 {
-				return errors.New("watch wake could not be queued while updates are paused")
-			}
-			s.publish(ctx)
-			return nil
-		}
 		if !schedule.TaskSourceDefinitelyUnsent(err, string(watch.SessionID)) {
-			if !attempted.Load() {
-				s.clearExternalWatchWake(string(watch.SessionID))
-				return err
-			}
 			// Ambiguous delivery after the hit was durably claimed: do not risk opening a duplicate conversation.
 			s.logf("inbox: external watch %s wake into %s uncertain: %v", watch.ID, short(string(watch.SessionID)), err)
 			return nil

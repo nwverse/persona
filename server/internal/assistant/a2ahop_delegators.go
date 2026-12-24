@@ -652,7 +652,6 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		A2ACanSendMessage: func(ctx context.Context, from, to a2ahop.Ref, text string) error {
 			return s.a2aCanSendMessage(ctx, from, to, text)
 		},
-		SafetyRefusalHeld: s.safetyRefusalHeldRow,
 		OwnerTurnActive: func(sessionID string, now time.Time) bool {
 			if sessionID == "" {
 				return false

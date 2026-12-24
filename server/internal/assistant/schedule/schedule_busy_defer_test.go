@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -140,11 +139,6 @@ func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
 func (h *busyScheduleHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false
 }
-func (h *busyScheduleHost) SafetyRefusalBlocks(ctx context.Context, machine, id string) bool {
-	sess, ok := h.Session(ctx, machine, id)
-	return ok && safetyrefusal.SessionRefused(sess)
-}
-func (h *busyScheduleHost) NotifySafetyRefusalHeld(context.Context, string, string) {}
 func (h *busyScheduleHost) DirectionTaskPrompt(context.Context, Task, time.Time, time.Time, *time.Location, bool, bool) string {
 	return "scheduled test prompt"
 }

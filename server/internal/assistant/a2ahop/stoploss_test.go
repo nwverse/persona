@@ -28,7 +28,6 @@ type stopLossA2ADeps struct {
 	Deps
 	targetSess proto.Session
 	ctrl       *stoploss.Controller
-	safetyHeld bool
 	seenFrom   Ref
 	seenTo     Ref
 	seenL      string
@@ -90,9 +89,6 @@ func (d *stopLossA2ADeps) SessionSpacePolicyBlocked(context.Context, string, str
 func (d *stopLossA2ADeps) IsA2ASubagent(context.Context, Ref) bool { return false }
 func (d *stopLossA2ADeps) IsAssistantRow(c proto.Session) bool     { return c.Assistant }
 func (d *stopLossA2ADeps) OwnerTurnActive(string, time.Time) bool  { return false }
-func (d *stopLossA2ADeps) SafetyRefusalHeld(context.Context, string, proto.Session, bool) bool {
-	return d.safetyHeld
-}
 func (d *stopLossA2ADeps) PendingInteractionsForSession(string, string) []proto.Interaction {
 	return nil
 }
@@ -165,35 +161,5 @@ func TestA2AStartNilLaunchAllowedAndStopLossBlocked(t *testing.T) {
 	}
 	if errors.Is(err, errA2AInvalid) {
 		t.Fatal("blocked error must remain *stoploss.BlockedError")
-	}
-}
-
-func TestA2APlanAndDeliverHoldOnlyAssistantRefusals(t *testing.T) {
-	const refusal = "The model's safeguards flagged this request."
-	deps := &stopLossA2ADeps{
-		targetSess: proto.Session{SessionID: "agent-1", MachineID: "box", Assistant: false, Status: proto.StatusDone, TurnError: refusal},
-		safetyHeld: true,
-	}
-	eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
-	task := &a2aTask{TargetMachine: "box", TargetSession: "agent-1"}
-
-	// Ordinary coding Agent (Assistant=false) is NOT held by safety refusal.
-	reason, _, err := eng.A2APlanDelivery(t.Context(), task, deps.targetSess, time.Now())
-	if err != nil {
-		t.Fatalf("A2APlanDelivery ordinary Agent: %v", err)
-	}
-	if reason == a2aSafetyRefusalWaitingReason {
-		t.Fatalf("ordinary Agent must not be held by safety refusal, got reason=%q", reason)
-	}
-
-	// Assistant conversation (Assistant=true) IS held by safety refusal.
-	asst := deps.targetSess
-	asst.Assistant = true
-	reason, _, err = eng.A2APlanDelivery(t.Context(), task, asst, time.Now())
-	if err != nil {
-		t.Fatalf("A2APlanDelivery assistant: %v", err)
-	}
-	if reason != a2aSafetyRefusalWaitingReason {
-		t.Fatalf("assistant conversation should report %q, got %q", a2aSafetyRefusalWaitingReason, reason)
 	}
 }

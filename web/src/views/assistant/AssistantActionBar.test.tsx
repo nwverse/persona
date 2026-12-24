@@ -334,6 +334,39 @@ describe("Assistant Needs you / In progress trays", () => {
       ]);
     });
 
+    it.each([
+      { name: "Core row", round: { phase: "needs_you" as const } },
+      { name: "legacy view", round: { view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 } as NonNullable<Todo["view"]> } },
+    ])("opens a can-wait decision as the whole card over its delivery gate ($name)", async ({ round }) => {
+      const held = {
+        ...question, for_briefing: true, headline: "Which release goes out?", detail: "Current state: the preview is ready.", recommend: "Stable",
+        link: "https://github.com/example/demo/pull/42",
+        options: [{ label: "Preview", leads_to: "Reaches testers today" }, { label: "Stable", leads_to: "Reaches everyone" }, { label: "Wait", leads_to: "Nothing ships" }],
+      };
+      await openApproval({ ...round, supervision: { supervisor: conversation, state: "needs_user", reviews: [{ at, verdict: "needs_user" }] }, ask: held });
+      const row = () => host.querySelector('[data-needs-open][data-needs-row="task:release-gate"]')!;
+      await expect.poll(() => row().querySelector("[data-decision-question]")?.textContent).toBe(held.headline);
+      expect([...row().querySelectorAll("[data-decision-option]")].map((el) => el.textContent)).toEqual(["Preview", "Stable", "Wait"]);
+      for (const words of [held.detail, ...held.options.map((o) => o.leads_to)]) expect(row().textContent).toContain(words);
+      expect(row().querySelector("[data-decision-links] a")).not.toBeNull();
+      // Mark done closes the task and never answers the decision: it is not offered in the decision's place
+      expect(row().querySelector("[data-close-task], [data-waiting-task]")).toBeNull();
+      const stable = [...row().querySelectorAll("[data-decision-option]")].find((el) => el.textContent === "Stable")!.closest("button")!;
+      await act(async () => { stable.click(); stable.click(); });
+      const sent = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+      expect(sent.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+        [`/api/v1/tasks/${approval.id}/accept`, { asked_at: at, option: "Stable" }],
+      ]);
+    });
+
+    it("does not offer Mark done while the hub guards the close", async () => {
+      await openApproval({ phase: "needs_you", close_guard: { code: "outside_decision_pending" } as Todo["close_guard"] });
+      const gate = () => host.querySelector('[data-waiting-task="release-gate"]');
+      await expect.poll(() => gate()?.textContent).toContain(approval.delivery!.gate);
+      expect(gate()!.querySelector("[data-close-task]")).toBeNull();
+      expect(gate()!.querySelector("[data-close-guard-code]")?.textContent).toBe(t("assistant-taskpanel.close_guard_outside_decision"));
+    });
+
     it("keeps a live Agent question and separate decision without defaulting the row to a decision answer", async () => {
       const worker = { machine_id: "demo", session_id: "release-worker" };
       moreInteractions = [{

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -309,37 +307,35 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 	}
 
 	if directFailed {
-		if !errors.Is(directErr, supervisequeue.ErrSafetyRefusalHeld) {
-			q := b.st.Queue[to]
-			if !b.draining[to] && len(q) > 0 && sameRelayValue(q[0], queuedCopy) {
-				wait := relayRetryGap
-				if relayInDoubt(directErr) || directErr == errRelayQueued {
-					wait = relayLookGap
-					delete(b.stuck, to)
-					delete(b.failedAt, to)
-					delete(b.msgFailedAt, to)
-					delete(b.roleChange, to)
-				} else {
-					now := time.Now()
-					if b.failedAt != nil {
-						b.failedAt[to] = now
-					}
-					b.recordMsgFailedLocked(to, queuedCopy, now)
-					if b.stuck != nil {
-						b.stuck[to] = queuedCopy
-					}
-					if b.roleChange != nil {
-						if roleChangeBusy(directErr) {
-							b.roleChange[to] = background
-						} else {
-							delete(b.roleChange, to)
-						}
+		q := b.st.Queue[to]
+		if !b.draining[to] && len(q) > 0 && sameRelayValue(q[0], queuedCopy) {
+			wait := relayRetryGap
+			if relayInDoubt(directErr) || directErr == errRelayQueued {
+				wait = relayLookGap
+				delete(b.stuck, to)
+				delete(b.failedAt, to)
+				delete(b.msgFailedAt, to)
+				delete(b.roleChange, to)
+			} else {
+				now := time.Now()
+				if b.failedAt != nil {
+					b.failedAt[to] = now
+				}
+				b.recordMsgFailedLocked(to, queuedCopy, now)
+				if b.stuck != nil {
+					b.stuck[to] = queuedCopy
+				}
+				if b.roleChange != nil {
+					if roleChangeBusy(directErr) {
+						b.roleChange[to] = background
+					} else {
+						delete(b.roleChange, to)
 					}
 				}
-				s.drainAfterLocked(machine, to, wait)
-			} else {
-				shouldDrain = !b.draining[to]
 			}
+			s.drainAfterLocked(machine, to, wait)
+		} else {
+			shouldDrain = !b.draining[to]
 		}
 	} else {
 		shouldDrain = true

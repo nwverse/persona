@@ -934,7 +934,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1097,7 +1097,7 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
-func (s *Service) call(ctx context.Context, device, method string, params, out any) (retErr error) {
+func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1154,21 +1154,6 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				return err
 			}
 			return json.Unmarshal(result, out)
-		}
-	}
-	claimedSafetyRelease := ""
-	defer func() {
-		if claimedSafetyRelease != "" && supervisequeue.ShouldRefundSafetyRelease(retErr) {
-			s.relays.setup.SafetyHold().Refund(claimedSafetyRelease)
-		}
-	}()
-	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || a2aDeliveryMethod(method)) {
-		if id, _ := p["session_id"].(string); id != "" {
-			if blocked, claimed := s.safetyHold().Gate(ctx, device, id, p); blocked {
-				return beforeNodeWrite(method, supervisequeue.ErrSafetyRefusalHeld)
-			} else if claimed {
-				claimedSafetyRelease = id
-			}
 		}
 	}
 	taken := false // the node took this send (or may have): a direction's notes block it carried counts as given
@@ -1461,15 +1446,6 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	laterTaken(err == nil)
-	if err != nil && sendNotTaken(err) {
-		if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
-			if id, _ := sent["session_id"].(string); id != "" {
-				if once, _ := sent["once_id"].(string); once != "" {
-					s.finishCarryQueueSend(context.WithoutCancel(ctx), id, once, false)
-				}
-			}
-		}
-	}
 	if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		s.northStar().RecordManagerSend(device, sent, res, err) // the north star's availability (northstar/north_star.go)
 		s.autonomyEngine().TrackSendAnswer(s.canonical(device), sent, res, err == nil, err != nil && (sendNotTaken(err) || refusedForGood(err) || supervisequeue.IsConversationBusy(err)), time.Now())
@@ -1845,13 +1821,6 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	for _, id := range s.heldConversations() {
 		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
-	}
-	for _, id := range s.relays.setup.SafetyHold().HeldConversations() {
-		if s.relays.setup.SafetyHold().IsHeld(id) {
-			v := hosted(id)
-			v.UpdatesPaused = true
-			v.UpdatesPausedCount = s.waitingUpdatesCount(ctx, id)
-		}
 	}
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)

@@ -25,6 +25,7 @@ import {
 } from "../../chat/composer-saved-prompt-placements";
 import { LOOP_TEXT, loopHint } from "../../../lib/loop-command";
 import { credentialOwner } from "../../../lib/api";
+import { registerSignInPreserver } from "../../../lib/sign-in-preservation";
 import { baseName } from "../../../lib/format";
 import { lazyPage } from "../../../lib/lazy-page";
 import { onDemand } from "../../../lib/on-demand";
@@ -45,6 +46,7 @@ import {
   cancelPreparingComposerImage,
   composerImageOrder,
   fromDraftImage,
+  flushComposerImages,
   getComposerImages,
   getComposerPreparingImages,
   moveComposerImages,
@@ -60,8 +62,8 @@ import {
 } from "../../../lib/composer-images";
 import { hasImageDraft } from "../../../lib/composer-images-index";
 import { addComposerPasted, getComposerPasted, getComposerPastedKeys, moveComposerPasted, removeComposerPasted, takeComposerPasted, useComposerPasted, type PastedBlock } from "../../../lib/composer-pasted";
-import { activateComposer, addContext, getContexts, moveContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../../lib/links";
-import { addQuote, getQuotes, hasDraftListener, linkTextKeepsDraft, moveQuotes, onDraftEvent, onStoredDraftChange, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, storedPageDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent } from "../../../lib/drafts";
+import { activateComposer, addContext, flushContexts, getContexts, moveContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../../lib/links";
+import { addQuote, flushQuotePayloads, getQuotes, hasDraftListener, linkTextKeepsDraft, moveQuotes, onDraftEvent, onStoredDraftChange, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, storedPageDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent } from "../../../lib/drafts";
 import { mentionAt, type MentionToken } from "../../../lib/mentions";
 import { skillContext, skillDraft, splitSkillDraft } from "../../../lib/skill-mentions";
 import { contextXML } from "../../../lib/context-xml";
@@ -723,6 +725,19 @@ function ComposerBody({
     );
   };
   const flushForHide = useCallback((hiddenOnly: boolean) => {
+    if (canWriteDraft()) {
+      // A successful debounce may already have cleared unsaved.current while storage was full. The live editor is
+      // still authoritative for nonempty text, so put it back on the synchronous save path before a reload decision.
+      if (!editingPrompt && !recallRef.current) {
+        const liveText = skillDraft(getContexts(draftKey), writeInlineDraft(draftNow.current));
+        if (draftText(liveText).trim()) unsaved.current = { key: draftKey, text: liveText, current: canWriteDraft };
+      }
+      // Text is only one part of an unsent message. Re-write the context refs, quote metadata/pictures and attachment
+      // snapshots in the same hide/auth-reload pass; their stores are otherwise updated only on their own events.
+      flushContexts(draftKey);
+      flushQuotePayloads(draftKey);
+      flushComposerImages(draftKey);
+    }
     const pasted = editingPrompt || recallRef.current ? [] : getComposerPasted(draftKey);
     if (!pasted.length) {
       saveDraft();
@@ -747,6 +762,21 @@ function ComposerBody({
       }
     }
   }, [draftKey, editingPrompt, canWriteDraft, saveDraft]);
+  useEffect(() => registerSignInPreserver({
+    flush: () => { if (canWriteDraft()) flushForHide(false); },
+    hasWork: () => Boolean(
+      unsaved.current?.key === draftKey
+      || getComposerPasted(draftKey).length
+      || getComposerImages(draftKey).length
+      || getComposerPreparingImages(draftKey).length
+      || getContexts(draftKey).length
+      || getQuotes(draftKey).list.length
+      || getComposerFiles(draftKey).length
+      || (!editingPrompt && !recallRef.current && Boolean(draftText(
+        skillDraft(getContexts(draftKey), writeInlineDraft(draftNow.current)),
+      ).trim())),
+    ),
+  }), [draftKey, canWriteDraft, flushForHide]);
   // The render that moves the box to another conversation still holds the old words: they are not that one's draft
   // (the box reads its own next, and this runs again if it differs).
   const savedFor = useRef(draftKey);

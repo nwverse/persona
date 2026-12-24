@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -163,7 +162,7 @@ func (s *Component) openAside(ctx context.Context, machine, id string, in asideR
 		if in.ClientMsgID != "" {
 			params["client_msg_id"] = in.ClientMsgID
 		}
-		if err := s.host.Call(supervisequeue.WithOwnerSafetyBypass(ctx), machine, assistantwire.DeviceAssistantSend, params, nil); err != nil {
+		if err := s.host.Call(ctx, machine, assistantwire.DeviceAssistantSend, params, nil); err != nil {
 			res.SendError = i18n.Localize(err, lang)
 		}
 		return res, nil

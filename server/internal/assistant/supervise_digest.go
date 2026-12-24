@@ -753,9 +753,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
-			if to != here.Main && anyDecision(all) && s.relays.setup.SafetyHold().IsHeld(to) {
-				s.escalateHeldSupervisorRelays(ctx, to)
-			} else if msg.failedStartWake() {
+			if msg.failedStartWake() {
 				s.drainIfIdle(ctx, toMachine, to)
 			}
 			return true
@@ -1945,69 +1943,11 @@ func (s *Service) setEntryTaskContext(ctx context.Context, t Todo, web string, e
 
 // ---- the main conversation's pushes ----
 
-// shouldHoldSupervisionPushes reports whether a supervision or internal card-review relay to conversation to should
-// hold the turn's finish push. Internal routed card reviews always hold pushes so the turn stays silent unless the
-// reviewer explicitly escalates or notifies the owner. Main chat, direction leads, and the background supervisor always
-// hold supervision pushes; a side conversation holds info-level and routine monitoring rounds, and lets user-level
-// supervision rounds push the owner.
+// shouldHoldSupervisionPushes reports whether a supervision or internal card-review relay holds the turn's finish push.
+// All supervision rounds across main, direction leads, space supervisors, background supervisor, and ordinary
+// conversations stay quietly folded unless the supervisor raises a decision card, failure, or notify_user.
 func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, msg relayMsg) bool {
-	if msg.standalonePermission() {
-		return true
-	}
-	if msg.Tool != superviseTool {
-		return false
-	}
-	if !s.sideSupervisor(ctx, to) {
-		return true
-	}
-	signals, ok := decodeDigestSignals(msg.Signals)
-	if !ok || len(signals) == 0 {
-		return true
-	}
-	return !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.userLevel() })
-}
-
-// noteSideSupervisionPush records the task and conversation links to attach when a side conversation's user-level
-// supervision round finishes and pushes the owner.
-func (s *Service) noteSideSupervisionPush(ctx context.Context, to string, msg relayMsg) error {
-	if err := s.discardSupervisionHold(ctx, to); err != nil {
-		return err
-	}
-	cfg := s.settings(ctx)
-	web := s.webBase(ctx)
-	var links []string
-	seen := map[string]bool{}
-	add := func(u string) {
-		if u != "" && !seen[u] {
-			seen[u] = true
-			links = append(links, u)
-		}
-	}
-	if signals, ok := decodeDigestSignals(msg.Signals); ok {
-		for _, g := range signals {
-			if g.userLevel() && g.Todo != "" {
-				add(todoLink(web, g.Todo))
-			}
-		}
-	}
-	add(sessionLink(web, s.directionMachine(ctx, cfg, to), to, true))
-	b := &s.supervise
-	b.mu.Lock()
-	b.init()
-	b.sideLinks[to] = links
-	b.mu.Unlock()
-	return nil
-}
-
-// consumeSideSupervisionLinks returns and clears any pending task/conversation links recorded for conversation id's
-// user-level supervision push.
-func (s *Service) consumeSideSupervisionLinks(id string) []string {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	links := b.sideLinks[id]
-	delete(b.sideLinks, id)
-	return links
+	return msg.standalonePermission() || msg.Tool == superviseTool
 }
 
 // holdPushesParam marks an assistant.send whose supervision turn holds the conversation's pushes (holdPushes).

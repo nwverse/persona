@@ -352,12 +352,12 @@ fun AssistantSidebarContent(
     }
     val searchOn = management != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
     val openChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits) {
-        history.tagged(received.conversations.filter { !it.deleted && !it.archived && it.key !in archived && it.key !in history.deleted }.map {
+        history.tagged(received.conversations.filter { !it.deleted && !it.archived && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         })
     }
     val knownChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = received.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
+        val listed = received.conversations.filter { !it.deleted && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(openChats))).distinctBy { it.sessionId })

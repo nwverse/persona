@@ -27,7 +27,6 @@ const (
 	WakeCoalescedWaitingReason    = "A wake for the receiving assistant conversation is already in progress; waiting for it to become live and idle."
 	TurnInterruptedWaitingReason  = "Interrupted a non-urgent turn on the receiving session; waiting for it to settle before delivering this urgent request."
 	WakeModelWaitingReason        = "The receiving assistant conversation's model configuration could not be loaded for wake; waiting for it to become live and idle."
-	SafetyRefusalWaitingReason    = "Automatic updates to the receiving conversation are paused after a provider safety refusal; waiting for recovery or owner resume."
 )
 
 // PendingInteraction reports whether a target session waits on a Persona-owned permission or question.
@@ -193,8 +192,7 @@ func IsManagedWaitingReason(reason string) bool {
 		WakingWaitingReason,
 		WakeCoalescedWaitingReason,
 		TurnInterruptedWaitingReason,
-		WakeModelWaitingReason,
-		SafetyRefusalWaitingReason:
+		WakeModelWaitingReason:
 		return true
 	}
 	return strings.HasPrefix(reason, "cannot wake the receiving assistant conversation:")

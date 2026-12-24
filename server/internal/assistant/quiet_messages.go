@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
-	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -164,22 +163,8 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 		s.pruneRelayLaterLocked(now)
 	}
 	items := slices.Clone(b.st.Later[id])
-	refused := safetyrefusal.SessionRefused(c)
-	hasQueue := len(b.st.Queue[id]) > 0
-	if len(items) == 0 || (refused && hasQueue) {
+	if len(items) == 0 {
 		b.mu.Unlock()
-		if refused {
-			count := s.waitingUpdatesCount(ctx, id)
-			s.relays.setup.SafetyHold().AllowOnce(id)
-			s.publish(context.WithoutCancel(ctx))
-			if hasQueue {
-				go s.drainConversations(machine, []string{id})
-			} else {
-				s.schedule().WakeSchedule()
-				s.a2aSignal()
-			}
-			return count, nil
-		}
 		go s.drainConversations(machine, []string{id})
 		return 0, nil
 	}
@@ -192,7 +177,7 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 		}
 	}
 	carry := buildRelayLaterSend(items, s.location(ctx), answerLanguage(s.hello(ctx).Locale))
-	msg := relayMsg{Tool: keptwatch.Tool, FromTitle: "Persona", Text: carry.Text, At: now, QueuedAt: now, Owner: !refused, Depth: len(b.st.Queue[id]) + 1}
+	msg := relayMsg{Tool: keptwatch.Tool, FromTitle: "Persona", Text: carry.Text, At: now, QueuedAt: now, Owner: true, Depth: len(b.st.Queue[id]) + 1}
 	next := cloneRelayState(b.st)
 	next.Later, next.LaterSends = maps.Clone(b.st.Later), maps.Clone(b.st.LaterSends)
 	if consumed := scheduledrun.CollectConclusionOnceIDs(items, relayMsgTool, relayMsgOnceID); len(consumed) > 0 {
@@ -238,12 +223,7 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 			s.sendFanout.stopTimer(wait.ID)
 		}
 	}
-	count := len(items)
-	if refused {
-		count = max(count, s.waitingUpdatesCount(ctx, id))
-		s.relays.setup.SafetyHold().AllowOnce(id)
-	}
 	s.publish(context.WithoutCancel(ctx))
 	go s.drainConversations(machine, []string{id})
-	return count, nil
+	return len(items), nil
 }

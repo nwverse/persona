@@ -1243,9 +1243,6 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 			s.sealLogicalSource(ctx, source, retiredEpoch+1)
 		}
 		s.logicalHistory().LogicalRebind(ctx, c)
-		if c != nil {
-			s.releaseSafetyRefusalHold(ctx, c.MachineID, c.SessionID)
-		}
 		if clear != nil && c != nil {
 			defer s.logicalHistory().ResumeDirectionClearDeliveries(c.MachineID, c.SessionID)
 			s.logicalHistory().ClearSignedOutNotice(ctx, c, op.OperationID, clear)
@@ -1294,7 +1291,7 @@ func (s *Service) isZeroTurnEmptyTail(ctx context.Context, c *db.LogicalConversa
 	return (emptyPage || missingTranscript) && s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, source)
 }
 
-func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, active logwire.Segment) (*db.LogicalConversation, error) {
+func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, active logwire.Segment, wrote ...*bool) (*db.LogicalConversation, error) {
 	launcher := active.Launcher
 	if launcher == "" {
 		launcher = proto.AssistantEngineKind(active.Engine)
@@ -1331,13 +1328,17 @@ func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalhis
 	if err != nil {
 		return nil, err
 	}
-	if err := st.BeginConversationSwitch(ctx, c.MachineID, c.SessionID, db.ConversationSwitch{
-		OperationID:   p.OperationID,
-		ExpectedEpoch: c.Epoch,
-		SourceSegment: active.ID,
-		Request:       request,
-	}); err != nil && !errors.Is(err, db.ErrConversationSwitchBusy) && !errors.Is(err, db.ErrConversationEpoch) {
-		return nil, err
+	beginErr := st.BeginConversationSwitch(ctx, c.MachineID, c.SessionID, db.ConversationSwitch{
+		OperationID: p.OperationID, ExpectedEpoch: c.Epoch, SourceSegment: active.ID, Request: request,
+	})
+	if beginErr != nil && !errors.Is(beginErr, db.ErrConversationSwitchBusy) && !errors.Is(beginErr, db.ErrConversationEpoch) {
+		if len(wrote) > 0 && wrote[0] != nil {
+			*wrote[0] = true
+		}
+		return nil, beginErr
+	}
+	if beginErr == nil && len(wrote) > 0 && wrote[0] != nil {
+		*wrote[0] = true
 	}
 	s.logicalHistory().LogicalChanged()
 	next, err := st.LogicalConversation(ctx, c.MachineID, c.SessionID)

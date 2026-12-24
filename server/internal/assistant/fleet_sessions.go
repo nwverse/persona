@@ -836,11 +836,6 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
 		fleetstate.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
-		if list[i].Assistant && s.relays.setup.SafetyHold().Blocks(list[i]) {
-			list[i].SetUpdatesPaused(true, v.UpdatesPausedCount)
-		} else {
-			list[i].SetUpdatesPaused(false, 0)
-		}
 		if staleBlockedTerminal {
 			list[i].Status = proto.StatusIdle // mask for workOf/decorateAwaits only; restored below
 		}

@@ -252,10 +252,6 @@ func (h *transientTestHost) ClearConversationOriginDevice(string)         {}
 func (h *transientTestHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false
 }
-func (h *transientTestHost) SafetyRefusalBlocks(context.Context, string, string) bool {
-	return false
-}
-func (h *transientTestHost) NotifySafetyRefusalHeld(context.Context, string, string) {}
 func (h *transientTestHost) DirectionTaskPrompt(_ context.Context, t Task, due, now time.Time, loc *time.Location, manual, kb bool) string {
 	return TaskPrompt(t, due, now, loc, manual, kb, false)
 }

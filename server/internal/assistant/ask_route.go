@@ -603,7 +603,7 @@ func (s *Service) repeatToOwner(ix proto.Interaction) {
 
 // signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
-	if s.relays.setup.Unavailable(to) { // as relayChainCard (#38697)
+	if s.relays.setup.Unreachable().Has(to) { // as relayChainCard (#38697)
 		go s.askTick(time.Now())
 		return
 	}
@@ -741,8 +741,7 @@ func (s *Service) askTick(now time.Time) {
 	}
 	var ownerCandidates []ownerCandidate
 	toUser, toOwner := map[string][]string{}, map[string][]string{}
-	why := i18n.T(s.lang(context.Background()), "assistant-supervisors.unreachable")
-	unavailable := s.relays.setup.Unavailable
+	dead, why := s.relays.setup.Unreachable(), i18n.T(s.lang(context.Background()), "assistant-supervisors.unreachable")
 	s.fleet.mu.Lock()
 	for id, p := range s.fleet.interactions {
 		r := p.route
@@ -750,7 +749,7 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
-		if unavailable(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return unavailable(r.ladder[i]) }) {
+		if dead.Has(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return dead.Has(r.ladder[i]) }) {
 			p.ix.Delegate = cardpolicy.WithOwnerReason(p.ix.Delegate, why)
 			if !cardpolicy.InternalQuestion(p.ix) {
 				toOwner[cmp.Or(r.todo, r.work)] = append(toOwner[cmp.Or(r.todo, r.work)], id) // a chain card's task, as routedTo has it
@@ -785,7 +784,7 @@ func (s *Service) askTick(now time.Time) {
 		if !release {
 			// cardpolicy pauses a busy rung's hold, and moves an idle, failed or nearly expired undelivered chain
 			shown := r.onChain && r.delivered || !r.onChain && r.shownInTurn()
-			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), unavailable(r.at()), askHoldFor, askBusyMax)
+			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), dead.Has(r.at()), askHoldFor, askBusyMax)
 			if action != cardpolicy.HoldMove {
 				if action == cardpolicy.HoldPause {
 					r.since = now

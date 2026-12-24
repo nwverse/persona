@@ -19,15 +19,6 @@ func BlocksAutoRetry(c proto.Session, turnErrorCode string) bool {
 	return turnErrorCode == proto.TurnErrorModelFallbackUnavailable || Text(c.TurnError)
 }
 
-// SessionRefused reports whether session c is at rest with its latest turn ended in a provider safety refusal.
-// Working or starting sessions return false; rate limits, usage limits, network errors, and overload return false.
-func SessionRefused(c proto.Session) bool {
-	if c.Status == proto.StatusWorking || c.Starting {
-		return false
-	}
-	return BlocksAutoRetry(c, c.TurnErrorCode)
-}
-
 // Text reports whether text reads as a provider safety refusal. The web's safeguardsError has the same words, for an
 // error no code names; testdata/texts.json holds both to them.
 func Text(text string) bool {

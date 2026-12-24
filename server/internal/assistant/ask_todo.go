@@ -267,7 +267,7 @@ func (s *Service) relayAskDecision(ctx context.Context, row db.TodoDecisionRow, 
 // returnAskTodoAnswer is the manual decision form's background delivery. Inline choices instead commit their entire
 // answer, completion and relay together (commitExpiredQuestionAnswer), before starting delivery.
 func (s *Service) returnAskTodoAnswer(ctx context.Context, a askTodo, title string, choices []askChoice, runs ...*db.TodoRun) error {
-	if err := s.relayToAsker(ctx, a, "待办「"+title+"」", askround.AnswerTo(a, s.location(ctx), choices, false, false, false), true); err != nil { // i18n-ignore: existing relay label
+	if err := s.tellAsker(ctx, a, title, askround.AnswerTo(a, s.location(ctx), choices, false, false, false)); err != nil {
 		return err
 	}
 	return askround.FinishAnswer(

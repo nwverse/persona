@@ -22,7 +22,9 @@ import (
 type Hello struct {
 	// UIPlacementsOwner is present only on the manager serving the hub's shared Interface Layout.
 	UIPlacementsOwner UIPlacementOwnerRef `json:"ui_placements_owner,omitzero"`
-	Owner             string              `json:"owner"`
+	// UIPlacementHubScope binds private usage reads to this Manager connection.
+	UIPlacementHubScope string `json:"ui_placement_hub_scope,omitempty"`
+	Owner               string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
 	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts
@@ -696,10 +698,6 @@ type SessionView struct {
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 	// ListedInAgents: an eligible Lark-originated assistant conversation placed in the Agents sidebar section (#37843).
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
-	// UpdatesPaused: automatic deliveries to this conversation are paused after a provider safety refusal.
-	UpdatesPaused bool `json:"updates_paused,omitempty"`
-	// UpdatesPausedCount is how many automatic updates are waiting while UpdatesPaused is true.
-	UpdatesPausedCount int `json:"updates_paused_count,omitempty"`
 }
 
 // ErrStaleSnapshot is manager.snapshot's stale_snapshot: a newer one came in first (two changes reported at once).

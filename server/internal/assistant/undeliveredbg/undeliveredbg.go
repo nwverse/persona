@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -394,37 +393,4 @@ func HandleDelete(w http.ResponseWriter, r *http.Request, lang i18n.Lang, sid, m
 	}
 	after(context.WithoutCancel(r.Context()), machine)
 	apierr.WriteJSON(w, assistantwire.UndeliveredStopResult{OK: true})
-}
-
-// ViewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
-// pending for retry, together with the localized waiting reason shown on the card.
-func ViewActionRetryable(lang i18n.Lang, err, errNoDevice error, errCode func(error) (string, bool), switchingReason, machineOfflineCode string, now time.Time) (bool, string) {
-	if err == nil {
-		return false, ""
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, errNoDevice) {
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	}
-	code, coded := errCode(err)
-	if !coded {
-		return false, ""
-	}
-	switch code {
-	case assistantwire.CodeConversationBusy, "adapter_busy":
-		if ErrReason(err) == switchingReason {
-			return true, i18n.T(lang, "assistant-undelivered.switch_pending")
-		}
-		if blocker, tasks, count := ErrBackgroundTasks(err); blocker == proto.UndeliveredBlockerBackgroundTasks {
-			return true, BackgroundTasksReason(lang, tasks, count, now)
-		}
-		return true, i18n.T(lang, "assistant-undelivered.busy")
-	case assistantwire.CodeConversationCompacting:
-		return true, i18n.T(lang, "assistant-undelivered.compacting")
-	case assistantwire.CodeUndeliveredAhead:
-		return true, i18n.T(lang, "assistant-undelivered.behind")
-	case machineOfflineCode, assistantwire.CodeNoDevice, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", "handover":
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	default:
-		return false, ""
-	}
 }

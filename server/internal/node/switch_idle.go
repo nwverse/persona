@@ -40,7 +40,7 @@ func (b *runtimeRegistry) switchPeers() map[*runtimeConn]*rpc.Peer {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, turn := range b.agyWork {
-		if turn.inFlight != 0 || turn.active {
+		if turn.InFlight != 0 || turn.Active {
 			return nil
 		}
 	}
