@@ -2126,6 +2126,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The extension whose token opened an assistant conversation (protocol.md「Origin of assistant chats」); nil for any
     /// other. Such a chat never attends a meeting (#2981).
     var openedBy: String? = nil
+    /// The owner moved this Lark conversation to the Agents section (`listed_in_agents`, #37843): it is in All Chats and
+    /// no longer in the sidebar's Recent. Nil from older hubs and for every other chat.
+    var listedInAgents: Bool? = nil
+    /// A side chat asked beside one of Persona's conversations (protocol.md "Assistant side chats"): it belongs to that
+    /// conversation and is in no list of conversations.
+    var isAsideChat: Bool { assistant && origin == "aside" }
     /// The owner's labels on one of Persona's conversations (`tags`, #9719), in their order; the sidebar's groups are
     /// tags too (`ConversationGroups`). Nil for a chat without any and from hubs that keep none.
     var tags: [String]? = nil
@@ -2562,7 +2568,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", activitySummary = "activity_summary", activityOriginal = "activity_original", checklist = "plan", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
              attentionReason = "attention_reason", failureReason = "failure_reason",
-             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", tags, compaction, work,
+             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", listedInAgents = "listed_in_agents", tags, compaction, work,
              runtime, runtimeFallback = "runtime_fallback", manager, modelFallback = "model_fallback", modelRestore = "model_restore"
     }
 
@@ -2727,6 +2733,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         channels = try c.decodeIfPresent([String].self, forKey: .channels)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
         openedBy = try c.decodeIfPresent(String.self, forKey: .openedBy)
+        listedInAgents = try? c.decodeIfPresent(Bool.self, forKey: .listedInAgents) // an odd one never drops the session
         tags = try? c.decodeIfPresent([String].self, forKey: .tags) // an odd one never drops the session
         originRef = try? c.decodeIfPresent(String.self, forKey: .originRef) // an odd one never drops the session
         compaction = try? c.decodeIfPresent(CompactionRun.self, forKey: .compaction) // an odd one never drops the session
