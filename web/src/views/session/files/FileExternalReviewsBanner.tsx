@@ -13,7 +13,7 @@ import { Icon } from "../../../ui/icons";
 
 function formatCommentTime(iso: string): string {
   const d = new Date(iso);
-  return Number.isFinite(d.getTime()) ? formatDate(d, { dateStyle: "medium", timeStyle: "short" }) : iso;
+  return Number.isFinite(d.getTime()) ? formatDate(d, { dateStyle: "medium", timeStyle: "medium" }) : iso;
 }
 
 export function FileExternalReviewsBanner({

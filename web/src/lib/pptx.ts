@@ -833,11 +833,14 @@ export function chartSVG(c: Chart, w: number, h: number): string {
   const min = Math.floor(lo / step) * step;
   const max = Math.max(min + step, Math.ceil(Math.max(...all, 0) / step) * step);
   const horizontal = c.kind === "bar";
-  const left = horizontal ? Math.min(w * 0.3, (12 + Math.max(0, ...c.cats.map((x) => x.length)) * 11) * k) : (14 + Math.max(...[min, max].map((v) => fmtNum(v).length)) * 7) * k;
+  const ticks: number[] = [];
+  for (let v = min; v <= max + step / 2; v += step) ticks.push(v);
+  // room for the widest value label: a tick between the ends can be the longest ("500M" under "1B", "5000万" under "1亿")
+  const left = horizontal ? Math.min(w * 0.3, (12 + Math.max(0, ...c.cats.map((x) => x.length)) * 11) * k) : (14 + Math.max(...ticks.map((v) => fmtNum(v).length)) * 7) * k;
   const plot = { x: left, y: top, w: Math.max(10, w - left - 14), h: Math.max(10, bottom - top - 20 * k) };
   const scale = (v: number) => (v - min) / (max - min);
   // grid and value labels
-  for (let v = min; v <= max + step / 2; v += step) {
+  for (const v of ticks) {
     if (horizontal) {
       const x = plot.x + scale(v) * plot.w;
       out.push(`<line x1="${x.toFixed(1)}" y1="${plot.y}" x2="${x.toFixed(1)}" y2="${plot.y + plot.h}" stroke="#d9d9d9"/>`, label(x, plot.y + plot.h + 15 * k, fmtNum(v), { size: 11 }));
