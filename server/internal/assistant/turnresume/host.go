@@ -66,6 +66,8 @@ type edges struct {
 	DefaultLauncher             func(ctx context.Context) string
 	LauncherAgent               func(ctx context.Context, machine, launcher string) string
 	ConversationDisabled        func(ctx context.Context, machine, session string) bool
+	FinishRestart               func(context.Context, db.TurnExecution, string, string) (bool, error)
+	ReplyAttempted              func(context.Context, db.TurnExecution) (bool, error)
 }
 
 // Option sets one injected root edge.
@@ -100,6 +102,12 @@ func WithLauncherAgent(f func(ctx context.Context, machine, launcher string) str
 func WithConversationDisabled(f func(ctx context.Context, machine, session string) bool) Option {
 	return func(e *edges) { e.ConversationDisabled = f }
 }
+func WithFinishRestart(f func(context.Context, db.TurnExecution, string, string) (bool, error)) Option {
+	return func(e *edges) { e.FinishRestart = f }
+}
+func WithReplyAttempted(f func(context.Context, db.TurnExecution) (bool, error)) Option {
+	return func(e *edges) { e.ReplyAttempted = f }
+}
 
 type conversationDisabledHost interface {
 	ConversationDisabled(ctx context.Context, machine, session string) bool
@@ -107,6 +115,18 @@ type conversationDisabledHost interface {
 
 func (h funcHost) ConversationDisabled(ctx context.Context, machine, session string) bool {
 	return h.e.ConversationDisabled != nil && h.e.ConversationDisabled(ctx, machine, session)
+}
+func (h funcHost) FinishRestart(ctx context.Context, turn db.TurnExecution, reason, itemID string) (bool, error) {
+	if h.e.FinishRestart == nil {
+		return false, nil
+	}
+	return h.e.FinishRestart(ctx, turn, reason, itemID)
+}
+func (h funcHost) ReplyAttempted(ctx context.Context, turn db.TurnExecution) (bool, error) {
+	if h.e.ReplyAttempted == nil {
+		return false, nil
+	}
+	return h.e.ReplyAttempted(ctx, turn)
 }
 
 type funcHost struct {

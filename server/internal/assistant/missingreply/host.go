@@ -12,6 +12,7 @@ package missingreply
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -57,6 +58,7 @@ func New(h Host) *Component { return &Component{host: h} }
 
 // edges are the root-only capabilities the recovery needs beyond platform.Base and SessionLookup.
 type edges struct {
+	started        time.Time
 	AfterSettle    func(ctx context.Context, settled func(context.Context, string, string), machine, sid string)
 	AppendFeedOnce func(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error)
 	HeldBy         func(ctx context.Context, machine, session string) *proto.Interaction
@@ -68,6 +70,8 @@ type edges struct {
 
 // Option sets one injected root edge.
 type Option func(*edges)
+
+func WithManagerStart(started time.Time) Option { return func(e *edges) { e.started = started } }
 
 func WithAfterSettle(f func(ctx context.Context, settled func(context.Context, string, string), machine, sid string)) Option {
 	return func(e *edges) { e.AfterSettle = f }

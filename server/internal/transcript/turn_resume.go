@@ -37,21 +37,25 @@ const danglingToolSummaryCap = 160
 // unexported: transcript is a frozen application package and the verdict leaves it only through
 // accessors.
 type TurnResumeBoundary struct {
-	ownerSeq       int
-	ownerItemID    string
-	lastSeq        int
-	lastItemID     string
-	toolCalls      int
-	dangling       []TurnResumeDanglingCall
-	hasFinalAnswer bool
+	ownerSeq          int
+	ownerItemID       string
+	lastSeq           int
+	lastItemID        string
+	toolCalls         int
+	dangling          []TurnResumeDanglingCall
+	hasFinalAnswer    bool
+	continuationEnded bool
+	continuationSeen  bool
 }
 
-func (b TurnResumeBoundary) OwnerSeq() int        { return b.ownerSeq }
-func (b TurnResumeBoundary) OwnerItemID() string  { return b.ownerItemID }
-func (b TurnResumeBoundary) LastSeq() int         { return b.lastSeq }
-func (b TurnResumeBoundary) LastItemID() string   { return b.lastItemID }
-func (b TurnResumeBoundary) ToolCalls() int       { return b.toolCalls }
-func (b TurnResumeBoundary) HasFinalAnswer() bool { return b.hasFinalAnswer }
+func (b TurnResumeBoundary) OwnerSeq() int           { return b.ownerSeq }
+func (b TurnResumeBoundary) OwnerItemID() string     { return b.ownerItemID }
+func (b TurnResumeBoundary) LastSeq() int            { return b.lastSeq }
+func (b TurnResumeBoundary) LastItemID() string      { return b.lastItemID }
+func (b TurnResumeBoundary) ToolCalls() int          { return b.toolCalls }
+func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
+func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
+func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
 
 // DanglingCalls returns the tool calls whose result is absent (killed while running). The resume
 // prompt names them so the model can verify whether they took effect before repeating anything.
@@ -77,14 +81,14 @@ func AssessTurnResume(items []proto.Item, hasMore bool, ownerID string, ownerHas
 	if len(ownerHash) > 0 {
 		hash = ownerHash[0]
 	}
-	return assessTurnResume(items, ownerID, hash, false, 0)
+	return assessTurnResume(items, ownerID, hash, false, 0, "")
 }
 
 // AssessTurnResumeSettled allows the single exact continuation prompt emitted by this feature
 // after the original checkpoint. It is used only to observe the continuation's terminal state,
 // never to dispatch another attempt.
-func AssessTurnResumeSettled(items []proto.Item, ownerID string, checkpointSeq int, ownerHash []byte) (TurnResumeBoundary, TurnResumeReason) {
-	return assessTurnResume(items, ownerID, ownerHash, true, checkpointSeq)
+func AssessTurnResumeSettled(items []proto.Item, ownerID string, checkpointSeq int, ownerHash []byte, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
+	return assessTurnResume(items, ownerID, ownerHash, true, checkpointSeq, continuationID)
 }
 
 // AutoResumeClientIDPrefix marks the ordinary "continue" message the one-shot
@@ -131,7 +135,7 @@ const (
 	phaseContinuation
 )
 
-func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settled bool, checkpointSeq int) (TurnResumeBoundary, TurnResumeReason) {
+func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settled bool, checkpointSeq int, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
 	var out TurnResumeBoundary
 	if len(items) == 0 || ownerID == "" {
 		return out, TurnResumeTruncated
@@ -143,7 +147,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	}
 	ownerIndex := -1
 	for i, it := range items {
-		if it.Role != "user" || it.Kind != proto.KindText {
+		if it.Role != "user" || it.ToolUseID != "" || (it.Kind != proto.KindText && it.Kind != proto.KindImage) {
 			continue
 		}
 		if rawID != "" && it.ClientMsgID == rawID {
@@ -154,7 +158,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			ownerIndex = i
 			break
 		}
-		if len(wantHash) == 32 && it.ClientMsgID == "" && it.FullSize == 0 && matchesTurnTextHash(it.Text, wantHash) {
+		if it.Kind == proto.KindText && len(wantHash) == 32 && it.ClientMsgID == "" && it.FullSize == 0 && matchesTurnTextHash(it.Text, wantHash) {
 			ownerIndex = i
 			break
 		}
@@ -165,7 +169,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	owner := items[ownerIndex]
 	// Queued transcript items were absorbed into a running turn. The owner's
 	// latest delivery can be one of them, while a system turn needs its own opening.
-	if owner.Withdrawn || (systemTurn && owner.Queued) {
+	if owner.Withdrawn {
+		return out, TurnResumeStopped
+	}
+	if systemTurn && owner.Queued {
 		return out, TurnResumeNoOwner
 	}
 	if !systemTurn {
@@ -192,9 +199,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	continuationPrompts := 0
 	ownerAnswered := false
 	continuationAnswered := false
+	silentFinish := false
 	for _, it := range items[ownerIndex+1:] {
-		if it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
-			if ownerAnswered || continuationAnswered {
+		if phase != phaseInserted && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
+			if ownerAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
 				// supervision_finish or final answer does not undo the completed turn.
 				continue
@@ -218,6 +226,13 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				if continuationPrompts > 1 {
 					return out, TurnResumeNewInput
 				}
+				// Older peers can preserve the generated prompt without echoing its
+				// ID. An explicit ID must match the claimed continuation.
+				if it.ClientMsgID != "" && it.ClientMsgID != continuationID {
+					phase = phaseInserted
+					continue
+				}
+				out.continuationSeen = true
 				phase = phaseContinuation
 				continue
 			}
@@ -239,14 +254,15 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			// wake or unattested text) is Persona/automation, not the owner: it starts an
 			// inserted round that must not move the owner checkpoint or count as the
 			// owner's answer.
-			if phase == phaseOwner {
-				phase = phaseInserted
-			}
+			phase = phaseInserted
 			continue
 		}
 		inOwnerOpening = false
 		switch phase {
 		case phaseOwner:
+			if clearsResumeAnswer(it) {
+				ownerAnswered = false
+			}
 			switch it.Kind {
 			case proto.KindToolUse:
 				if it.ToolUseID == "" {
@@ -264,9 +280,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 					return out, TurnResumeBadBoundary
 				}
 				results[it.ToolUseID] = it
-				if use, ok := uses[it.ToolUseID]; ok {
+				if use, ok := uses[it.ToolUseID]; systemTurn && ok {
 					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
-						ownerAnswered = true
+						silentFinish = true
 					}
 				}
 			}
@@ -278,15 +294,22 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			// The automatic continuation is an ordinary fully-tooled turn (the
 			// owner asked to keep every tool available), so tool calls after the
 			// checkpoint are expected rather than a fence bypass.
+			if clearsResumeAnswer(it) {
+				continuationAnswered = false
+				out.continuationEnded = false
+			}
+			if it.Kind == "turn_duration" || it.Kind == proto.KindNotice && it.IsError {
+				out.continuationEnded = true
+			}
 			switch it.Kind {
 			case proto.KindToolUse:
 				if it.ToolUseID != "" {
 					contUses[it.ToolUseID] = it
 				}
 			case proto.KindToolResult:
-				if use, ok := contUses[it.ToolUseID]; ok {
+				if use, ok := contUses[it.ToolUseID]; systemTurn && ok {
 					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
-						continuationAnswered = true
+						silentFinish = true
 					}
 				}
 			}
@@ -295,7 +318,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			}
 		}
 	}
-	if ownerAnswered || continuationAnswered {
+	if ownerAnswered || continuationAnswered || silentFinish {
 		out.hasFinalAnswer = true
 		return out, TurnResumeAlreadyAnswered
 	}
@@ -304,7 +327,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	var dangling []TurnResumeDanglingCall
 	for id, use := range uses {
 		result, ok := results[id]
-		if !ok || result.Seq < use.Seq {
+		if !ok || result.Seq < use.Seq || unknownToolOutcome(result) {
 			dangling = append(dangling, TurnResumeDanglingCall{
 				name:    canonicalAutoResumeToolName(use.ToolName),
 				summary: summarizeToolInput(use.ToolInput),
@@ -320,6 +343,25 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	out.toolCalls = len(uses)
 	out.dangling = dangling
 	return out, TurnResumeEligible
+}
+
+func unknownToolOutcome(result proto.Item) bool {
+	if result.Outcome == nil {
+		return false
+	}
+	switch result.Outcome.Status {
+	case proto.OutcomeInterrupted, proto.OutcomeTimedOut, proto.OutcomeBackground:
+		return true
+	default:
+		return false
+	}
+}
+
+func clearsResumeAnswer(it proto.Item) bool {
+	return it.Kind == proto.KindToolUse || it.Kind == proto.KindToolResult ||
+		it.Role == "assistant" && (it.Kind == proto.KindThinking || it.Kind == proto.KindText &&
+			(it.IsError || it.Narration || it.ModelRefusal != nil || it.CodexHeartbeatQuiet || assistantwire.CutOff(it.Text) ||
+				it.FullSize == 0 && strings.TrimSpace(it.Text) != "" && isPlaceholderText(it.Text)))
 }
 
 func isSameOwnerPromptPart(owner, it proto.Item) bool {
@@ -384,7 +426,7 @@ func canonicalAutoResumeToolName(name string) string {
 
 func isPlaceholderText(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	return trimmed == "" || trimmed == "..." || trimmed == "…" || trimmed == "No response requested."
+	return trimmed == "" || trimmed == "..." || trimmed == "…" || ReplyPlaceholder(trimmed)
 }
 
 func matchesTurnTextHash(text string, wantHash []byte) bool {

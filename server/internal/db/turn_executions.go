@@ -366,11 +366,11 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		if ownerGen != f.OwnerGeneration || row.OwnerGeneration != ownerGen {
 			return decline(TurnClaimNewInput, TurnCancelled)
 		}
-		if row.State == TurnResuming {
+		if row.State == TurnResuming || row.State == TurnRecoverable && row.AutoResumeCount >= 1 {
 			// The one automatic attempt has already been consumed, including when
-			// its sender crashed before a conclusive dispatch receipt. A second
-			// send could duplicate the continuation or an external effect.
-			return decline(TurnClaimBudget, TurnNeedsManual)
+			// its sender crashed before a conclusive dispatch receipt. Only
+			// reconciliation may finish the winning claim.
+			return decline(TurnClaimBudget, "")
 		}
 		if row.State == TurnCancelled || row.State == TurnDone || row.State == TurnNeedsManual {
 			result = &TurnResumeClaim{Turn: row, Reason: row.Reason, Permanent: true}
@@ -386,9 +386,6 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		}
 		if latest != f.ClientMsgID {
 			return decline(TurnClaimNewInput, TurnCancelled)
-		}
-		if row.AutoResumeCount >= 1 {
-			return decline(TurnClaimBudget, TurnNeedsManual)
 		}
 		if row.CheckpointRef != f.CheckpointRef || row.CheckpointSeq != f.CheckpointSeq || f.CheckpointRef == "" {
 			result = &TurnResumeClaim{Turn: row, Reason: TurnClaimNoCheckpoint}
@@ -470,6 +467,56 @@ func (d *DB) FinishTurnExecution(ctx context.Context, machine, session, input, t
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// TurnRestartOwnsReply tells ordinary missing-reply recovery to leave a
+// recorded pre-boot input to restart recovery. Include terminal rows so a
+// repeated end event cannot start a second recovery after the notice commits.
+func (d *DB) TurnRestartOwnsReply(ctx context.Context, machine, session, input string, started time.Time) (bool, error) {
+	var owns bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_turn_executions
+	 WHERE client_msg_id=$3 AND created_at < $4 AND
+	   ((logical_machine=$1 AND logical_session=$2) OR (segment_machine=$1 AND segment_session=$2)))`,
+		machine, session, input, started).Scan(&owns)
+	return owns, err
+}
+
+// FinishTurnWithNotice commits the retry notice with the manual state. The
+// root lock orders this write against new inputs, Stop, and conversation deletion.
+func (d *DB) FinishTurnWithNotice(ctx context.Context, t TurnExecution, reason string, notice FeedRow) (bool, error) {
+	changed := false
+	err := conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
+		var epoch int64
+		err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2
+		 AND deleted_at IS NULL FOR UPDATE`, t.Machine, t.Session).Scan(&epoch)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && epoch != t.Epoch {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE conversation_turn_executions t
+		 SET state='needs_manual',reason=$5,claim_token='',claim_expires_at=NULL,finished_at=now(),updated_at=now()
+		 FROM conversation_turn_controls k, conversation_segments s
+		 WHERE t.logical_machine=$1 AND t.logical_session=$2 AND t.client_msg_id=$3
+		   AND t.epoch=$6 AND t.segment_id=s.id AND s.logical_machine=$1 AND s.logical_session=$2 AND s.state='active'
+		   AND k.logical_machine=$1 AND k.logical_session=$2 AND k.latest_owner_input=$3
+		   AND t.owner_generation=k.owner_generation AND t.stop_generation=k.stop_generation
+		   AND (($4<>'' AND t.state='resuming' AND t.claim_token=$4)
+		        OR ($4='' AND t.state IN ('pending','running','recoverable')))
+		   AND NOT EXISTS(SELECT 1 FROM conversation_inputs i WHERE i.logical_machine=$1 AND i.logical_session=$2
+		     AND i.client_msg_id<>$3 AND i.position > t.input_seq AND i.state IN ('queued','sending','in_doubt'))`,
+			t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, reason, t.Epoch)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		changed = true
+		_, err = tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body)
+		 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
+			notice.ID, t.Session, notice.At, notice.Kind, notice.Ref, feedBody(notice))
+		return err
+	})
+	return changed && err == nil, err
 }
 
 // TurnResumeCheckByToken re-reads all ownership fences from the claim token at

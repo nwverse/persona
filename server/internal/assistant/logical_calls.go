@@ -490,6 +490,11 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	// answer-again) comes back through this boundary before physical dispatch.
 	if method == DeviceSessionSendOnce || method == assistantwire.DeviceAssistantAnswerAgain && p["once_id"] == nil {
 		if _, external := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); !external {
+			if dispatch := turnresume.DispatchFrom(ctx); dispatch != nil {
+				if active, ok := c.Active(); !ok || !turnresume.DispatchValid(ctx, st, dispatch, active.ID, c.Epoch) {
+					return nil, true, logicalRefusal(ctx, "conversation_changed")
+				}
+			}
 			return nil, false, nil
 		}
 		return nil, true, logicalRefusal(ctx, "message_id_required")

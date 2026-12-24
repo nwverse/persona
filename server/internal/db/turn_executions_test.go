@@ -2,6 +2,7 @@ package db
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -51,6 +52,67 @@ func TestTurnResumeClaimOnceAndStop(t *testing.T) {
 	again, err := d.ClaimTurnResume(ctx, fence, "token-2", time.Minute)
 	if err != nil || again == nil || again.Reason != TurnClaimBudget {
 		t.Fatalf("second claim: %+v %v", again, err)
+	}
+	if ok, err := d.TurnResumeDispatchCurrent(ctx, fence, "token-1"); err != nil || !ok {
+		t.Fatalf("a duplicate claim revoked the winning sender: %v %v", ok, err)
+	}
+}
+
+func TestFinishTurnWithNoticeRollsBackAndPersistsOnce(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, _ := turnResumeTestRow(t, d, "owner-1")
+	notice := FeedRow{ID: "retry-owner-1", Conversation: turn.Session, At: time.Now().UTC(), Kind: "notice", Body: json.RawMessage(`{`)}
+	if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); changed || err == nil {
+		t.Fatalf("invalid notice committed: changed=%t err=%v", changed, err)
+	}
+	rows, err := d.RecoverableTurns(ctx, turn.Machine, turn.Session, 10)
+	if err != nil || len(rows) != 1 || rows[0].State != TurnRecoverable {
+		t.Fatalf("failed notice left no recoverable turn: rows=%v err=%v", rows, err)
+	}
+	notice.Body = json.RawMessage(`{"text":"This turn was interrupted by a restart. Try sending your message again."}`)
+	for _, want := range []bool{true, false} {
+		if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", notice); err != nil || changed != want {
+			t.Fatalf("finish with notice: changed=%t want=%t err=%v", changed, want, err)
+		}
+	}
+	feed, err := d.Feed(ctx, turn.Session, time.Time{}, 10)
+	if err != nil || len(feed) != 1 || feed[0].ID != notice.ID || feed[0].Kind != notice.Kind {
+		t.Fatalf("feed reload: %v, %v", feed, err)
+	}
+	owns, err := d.TurnRestartOwnsReply(ctx, turn.Machine, turn.Session, turn.ClientMsgID, time.Now())
+	if err != nil || !owns {
+		t.Fatalf("terminal restart ownership: %t %v", owns, err)
+	}
+}
+
+func TestFinishTurnWithNoticeRejectsObsoleteTurns(t *testing.T) {
+	for _, mode := range []string{"new input", "stop", "epoch", "deleted"} {
+		t.Run(mode, func(t *testing.T) {
+			d, _ := historyDB(t)
+			ctx := t.Context()
+			turn, _ := turnResumeTestRow(t, d, "owner-1")
+			var err error
+			switch mode {
+			case "new input":
+				err = d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", turn.Epoch, nil, nil)
+			case "stop":
+				err = d.RecordTurnStop(ctx, turn.Machine, turn.Session)
+			case "epoch":
+				_, err = d.pool.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1 WHERE machine_id=$1 AND session_id=$2`, turn.Machine, turn.Session)
+			case "deleted":
+				_, err = d.pool.Exec(ctx, `UPDATE logical_conversations SET deleted_at=now() WHERE machine_id=$1 AND session_id=$2`, turn.Machine, turn.Session)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := d.FinishTurnWithNotice(ctx, turn, "interrupted", FeedRow{ID: "stale", At: time.Now(), Kind: "notice"}); err != nil || changed {
+				t.Fatalf("stale notice: changed=%t err=%v", changed, err)
+			}
+			if feed, err := d.Feed(ctx, turn.Session, time.Time{}, 10); err != nil || len(feed) != 0 {
+				t.Fatalf("stale turn leaked a feed notice: %v %v", feed, err)
+			}
+		})
 	}
 }
 

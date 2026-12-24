@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -94,6 +95,157 @@ func TestResumeStallManualWaitsForLiveProcess(t *testing.T) {
 	}
 }
 
+// A session-ending event is only a liveness signal. The transcript still has to
+// prove a final answer before the durable turn can become done.
+func TestSettleLedgerDoesNotSettleToolOnlyTurn(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.SettleLedger(t.Context(), "m1", "s1")
+	if row := h.row(); row.State == db.TurnDone || h.sends() != 0 {
+		t.Fatalf("turn-end hint without answer: state=%s sends=%d", row.State, h.sends())
+	}
+	New(h.host).Sweep(t.Context(), time.Now())
+	New(h.host).Sweep(t.Context(), time.Now())
+
+	row := h.row()
+	if row.State != db.TurnResuming {
+		t.Fatalf("tool-only turn state = %q, want %q", row.State, db.TurnResuming)
+	}
+	if got := h.sends(); got != 1 {
+		t.Fatalf("tool-only turn continuation sends = %d, want one", got)
+	}
+}
+
+func TestSettleLedgerAcceptsVerifiedFinalAnswer(t *testing.T) {
+	h := newResumeHarness()
+	h.fh.items = append(h.fh.items, proto.Item{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "final answer"})
+	h.comp.SettleLedger(context.Background(), "m1", "s1")
+
+	if row := h.row(); row.State != db.TurnDone {
+		t.Fatalf("answered turn state = %q, want %q", row.State, db.TurnDone)
+	}
+	if got := h.sends(); got != 0 {
+		t.Fatalf("answered turn continuation sends = %d, want zero", got)
+	}
+}
+
+func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(context.Background(), h.row())
+	if h.row().State != db.TurnResuming {
+		t.Fatalf("initial continuation state = %q, want %q", h.row().State, db.TurnResuming)
+	}
+	h.comp.SettleLedger(t.Context(), "m1", "s1")
+	if row := h.row(); row.State != db.TurnResuming || len(h.fh.restartNotices) != 0 {
+		t.Fatal("a delayed original end settled a continuation before delivery")
+	}
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "resume#0", Seq: 13, Role: "user", Kind: proto.KindText, ClientMsgID: h.fh.sentParams[0]["client_msg_id"].(string), Text: h.fh.sentParams[0]["text"].(string)},
+		proto.Item{ID: "empty#0", Seq: 14, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+		proto.Item{ID: "end#0", Seq: 15, Kind: "turn_duration"},
+	)
+	New(h.host).SettleLedger(t.Context(), "m1", "s1")
+
+	if row := h.row(); row.State != db.TurnNeedsManual {
+		t.Fatalf("failed continuation state = %q, want %q", row.State, db.TurnNeedsManual)
+	}
+	if got := len(h.fh.restartNotices); got != 1 {
+		t.Fatalf("restart notices = %d, want one", got)
+	}
+	h.comp.SettleLedger(context.Background(), "m1", "s1")
+	if got := len(h.fh.restartNotices); got != 1 {
+		t.Fatalf("repeated failed settlement notices = %d, want one", got)
+	}
+}
+
+func TestSettleLedgerDoesNotMisreportLateFinalAnswer(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(context.Background(), h.row())
+	continuationID, _ := h.fh.sentParams[0]["client_msg_id"].(string)
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "resume#0", Seq: 13, Role: "user", Kind: proto.KindText,
+			ClientMsgID: continuationID, Text: prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "en"})},
+		proto.Item{ID: "answer#0", Seq: 14, Role: "assistant", Kind: proto.KindText, Text: "late final answer"},
+	)
+	h.comp.SettleLedger(context.Background(), "m1", "s1")
+
+	if row := h.row(); row.State != db.TurnDone {
+		t.Fatalf("late answered continuation state = %q, want %q", row.State, db.TurnDone)
+	}
+	if got := len(h.fh.restartNotices); got != 0 {
+		t.Fatalf("late answered continuation notices = %d, want zero", got)
+	}
+}
+
+func TestSettleLedgerCancelsStoppedOrSupersededTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*resumeHarness)
+	}{
+		{name: "new owner input", edit: func(h *resumeHarness) {
+			h.fs.ownerGen++
+			h.fs.latest = "owner-msg-2"
+		}},
+		{name: "user stop", edit: func(h *resumeHarness) {
+			h.fs.stopGen++
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			tc.edit(h)
+			h.comp.SettleLedger(context.Background(), "m1", "s1")
+			if row := h.row(); row.State != db.TurnCancelled {
+				t.Fatalf("cancelled turn state = %q, want %q", row.State, db.TurnCancelled)
+			}
+			if h.sends() != 0 || len(h.fh.restartNotices) != 0 {
+				t.Fatalf("cancelled turn sends=%d notices=%d, want zero", h.sends(), len(h.fh.restartNotices))
+			}
+		})
+	}
+}
+
+func TestRecoverOneManualPathRecordsPersistentRestartNotice(t *testing.T) {
+	h := newResumeHarness()
+	h.fh.items = []proto.Item{{ID: "other#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "different input"}}
+	h.comp.RecoverOne(context.Background(), h.row())
+
+	if row := h.row(); row.State != db.TurnNeedsManual {
+		t.Fatalf("manual recovery state = %q, want %q", row.State, db.TurnNeedsManual)
+	}
+	if got := len(h.fh.restartNotices); got != 1 {
+		t.Fatalf("manual recovery notices = %d, want one", got)
+	}
+	h.comp.RecoverOne(context.Background(), h.row())
+	if got := len(h.fh.restartNotices); got != 1 {
+		t.Fatalf("repeated manual recovery notices = %d, want one", got)
+	}
+}
+
+func TestRecoverOneUnknownWriteNeedsManual(t *testing.T) {
+	h := newResumeHarness()
+	h.fh.items = append(h.fh.items, proto.Item{ID: "write#0", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "write", ToolName: "Bash"})
+	h.comp.RecoverOne(t.Context(), h.row())
+	if row := h.row(); row.State != db.TurnNeedsManual || row.AutoResumeCount != 0 || h.sends() != 0 || len(h.fh.restartNotices) != 1 {
+		t.Fatalf("unknown write: state=%s attempt=%d sends=%d notices=%d", row.State, row.AutoResumeCount, h.sends(), len(h.fh.restartNotices))
+	}
+}
+
+func TestSecondRestartAfterUncertainContinuationLeavesOneNotice(t *testing.T) {
+	h := newResumeHarness()
+	h.fh.sendErr = errors.New("delivery result unknown")
+	h.comp.RecoverOne(t.Context(), h.row())
+	if row := h.row(); row.State != db.TurnResuming || row.AutoResumeCount != 1 || h.sends() != 1 {
+		t.Fatalf("first restart: state=%s budget=%d sends=%d", row.State, row.AutoResumeCount, h.sends())
+	}
+	expired := time.Now().Add(-time.Minute)
+	h.fs.rows[rapidOwnerID].ClaimExpiresAt = &expired
+	for range 2 {
+		New(h.host).Sweep(t.Context(), time.Now())
+	}
+	if row := h.row(); row.State != db.TurnNeedsManual || row.AutoResumeCount != 1 || h.sends() != 1 || len(h.fh.restartNotices) != 1 {
+		t.Fatalf("second restart: state=%s budget=%d sends=%d notices=%d", row.State, row.AutoResumeCount, h.sends(), len(h.fh.restartNotices))
+	}
+}
+
 type fakeTurnStore struct {
 	platform.Store
 	conv         *db.LogicalConversation
@@ -166,7 +318,10 @@ func (s *fakeTurnStore) RecordTurnStop(_ context.Context, _, _ string) error {
 func (s *fakeTurnStore) RecoverableTurns(_ context.Context, _, _ string, _ int) ([]db.TurnExecution, error) {
 	var out []db.TurnExecution
 	for _, r := range s.rows {
-		out = append(out, *r)
+		switch r.State {
+		case db.TurnPending, db.TurnRunning, db.TurnRecoverable, db.TurnResuming:
+			out = append(out, *r)
+		}
 	}
 	return out, nil
 }
@@ -198,9 +353,9 @@ func (s *fakeTurnStore) TurnResumeCheckByToken(_ context.Context, _, _, id, toke
 	r := s.rows[id]
 	return r != nil && r.ClaimToken == token, nil
 }
-func (s *fakeTurnStore) FinishTurnExecution(_ context.Context, _, _, id, _, state, reason string) (bool, error) {
+func (s *fakeTurnStore) FinishTurnExecution(_ context.Context, _, _, id, token, state, reason string) (bool, error) {
 	r := s.rows[id]
-	if r == nil {
+	if r == nil || r.ClaimToken != token || r.State == db.TurnDone || r.State == db.TurnCancelled || r.State == db.TurnNeedsManual {
 		return false, nil
 	}
 	r.State, r.Reason = state, reason
@@ -211,16 +366,18 @@ func (s *fakeTurnStore) Setting(_ context.Context, _ string, _ any) (bool, error
 
 type fakeTurnHost struct {
 	platform.Base
-	store       *fakeTurnStore
-	execution   proto.AssistantExecution
-	items       []proto.Item
-	fullItems   map[string]proto.Item
-	historyRow  proto.Session
-	historyOK   bool
-	adopted     bool
-	sentMethods []string
-	sentParams  []map[string]any
-	appCalls    int
+	store          *fakeTurnStore
+	execution      proto.AssistantExecution
+	items          []proto.Item
+	fullItems      map[string]proto.Item
+	historyRow     proto.Session
+	historyOK      bool
+	adopted        bool
+	sentMethods    []string
+	sentParams     []map[string]any
+	sendErr        error
+	appCalls       int
+	restartNotices []db.TurnExecution
 }
 
 func (h *fakeTurnHost) Store() platform.Store               { return h.store }
@@ -273,11 +430,18 @@ func (h *fakeTurnHost) Call(_ context.Context, _, method string, params, _ any) 
 	if m, ok := params.(map[string]any); ok {
 		h.sentParams = append(h.sentParams, m)
 	}
-	return nil
+	return h.sendErr
 }
 func (h *fakeTurnHost) AppCall(_ context.Context, _, _ string, _, _ any) error {
 	h.appCalls++
 	return nil
+}
+func (h *fakeTurnHost) FinishRestart(ctx context.Context, t db.TurnExecution, reason, _ string) (bool, error) {
+	changed, err := h.store.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnNeedsManual, reason)
+	if changed {
+		h.restartNotices = append(h.restartNotices, t)
+	}
+	return changed, err
 }
 
 // legacyTurnResumeSessionEngineAgent is the rule engine.go carried before it
@@ -607,8 +771,8 @@ func TestRecordManagerCallSystemTurnsAndExclusions(t *testing.T) {
 		{ID: "aR#0", Seq: 19, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin-r", ToolName: "mcp__persona__supervision_finish"},
 	}
 	comp.RecoverOne(context.Background(), *store.rows[roundKey])
-	if len(host.sentMethods) != 1 || host.sentMethods[0] != assistantwire.DeviceSessionSendOnce {
-		t.Fatalf("expected one continuation for dangling supervision round, got %v", host.sentMethods)
+	if len(host.sentMethods) != 0 || store.rows[roundKey].State != db.TurnNeedsManual {
+		t.Fatalf("dangling supervision write: sends=%v state=%s", host.sentMethods, store.rows[roundKey].State)
 	}
 
 	// Supervision relay IS recorded and recovered once; truncated long prompt hydrates cleanly.
@@ -624,7 +788,7 @@ func TestRecordManagerCallSystemTurnsAndExclusions(t *testing.T) {
 		{ID: "u1#0", Seq: 20, Role: "user", Kind: proto.KindText, Text: relayText},
 	}
 	comp.RecoverOne(context.Background(), *store.rows[key])
-	if len(host.sentMethods) != 2 || host.sentMethods[1] != assistantwire.DeviceSessionSendOnce {
+	if len(host.sentMethods) != 1 || host.sentMethods[0] != assistantwire.DeviceSessionSendOnce {
 		t.Fatalf("expected one continuation for interrupted supervision turn, got %v", host.sentMethods)
 	}
 
@@ -645,7 +809,7 @@ func TestRecordManagerCallSystemTurnsAndExclusions(t *testing.T) {
 	if store.rows[silentKey].State != db.TurnDone {
 		t.Fatalf("silent finished supervision round state=%q, want done", store.rows[silentKey].State)
 	}
-	if len(host.sentMethods) != 2 {
+	if len(host.sentMethods) != 1 {
 		t.Fatalf("silent supervision round must not be continued, sends=%d", len(host.sentMethods))
 	}
 
@@ -667,7 +831,7 @@ func TestRecordManagerCallSystemTurnsAndExclusions(t *testing.T) {
 		"u-long#0": {ID: "u-long#0", Seq: 30, Role: "user", Kind: proto.KindText, Text: longPrompt},
 	}
 	comp.RecoverOne(context.Background(), *store.rows[schedKey])
-	if len(host.sentMethods) != 3 {
+	if len(host.sentMethods) != 2 {
 		t.Fatalf("expected hydrated scheduled turn continuation, got %d sends", len(host.sentMethods))
 	}
 }
@@ -770,7 +934,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		{"fallback model hit 503 before crash", []string{fallbackRow, claudeBusy}},
 		{"fallback model hit 503 naming fallback model", []string{fallbackRow, claudeBusyNamed}},
 		{"fallback model hit 429 naming fallback model", []string{fallbackRow, claude429Named}},
-		{"ordinary narration quoting refusal wording before tool call", []string{narrationWithQuote}},
+		{"ordinary narration quoting refusal wording before completed tool call", []string{narrationWithQuote, toolOK}},
 		{"failed tool quoting content_filter", []string{toolUse, toolErr("FAIL: want content_filter, got nil")}},
 		{"failed tool quoting safeguards flagged", []string{toolUse, toolErr("grep: safeguards flagged: No such file")}},
 		{"failed tool quoting safety refusal", []string{toolUse, toolErr("exit 1: provider safety refusal case failed")}},
