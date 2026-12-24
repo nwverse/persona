@@ -1771,6 +1771,8 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 		{name: "another conversation's plan", limited: true, own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
 		{name: "another conversation's plan and full access", own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
 		{name: "own plan is gone", other: plan("conv1", planStarted, mine(bypass)), want: bypass},
+		{name: "own plan was dismissed", own: plan("conv1", planDismissed, mine(bypass)), other: plan("conv1", planStarted, mine(edits)), want: edits},
+		{name: "own plan names it twice", own: plan("conv1", planStarted, mine(bypass), mine(edits)), refused: true},
 		{name: "own plan is another conversation's", own: plan("conv2", planStarted, unnamed(edits)), other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "only task is reserved for another", own: plan("conv1", planStarted, PlanTask{ReservedTodoID: "todo_other", Permission: bypass}), refused: true},
 		{name: "two plans name it", own: plan("conv1", planStarted, unnamed(bypass)), other: plan("conv1", planStarted, mine(bypass), mine(edits)), refused: true},

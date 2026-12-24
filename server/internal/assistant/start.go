@@ -932,14 +932,14 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	return sess, nil
 }
 
-// startRuns is the agent launcher runs on machine, the machine's engine, and whether a start there picks its own session
-// id (Claude's desktop app, an external or a runtime's launcher, a node before nodeproto.StartSessionID): larkxdm KeepStart.
+// startRuns reports the agent, engine and whether the session ID could escape visitor attribution.
 func (s *Service) startRuns(ctx context.Context, machine, launcher string) (string, string, bool) {
 	m, _ := s.device(ctx, machine)
 	nodes, announces := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
-	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart))
+	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1092,6 +1092,26 @@ func (s *Service) commitMain(ctx context.Context, sess proto.Session, op proto.S
 		return nil
 	})
 	return err
+}
+
+// handoffMain keeps its name in the root: archguard's start paths opt it out by that name.
+func (s *Service) handoffMain(ctx context.Context) (string, error) {
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	s.main.mu.Lock()
+	defer s.main.mu.Unlock()
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	// Reserve the main chat on a fresh installation without sending a turn to its model.
+	if _, err := s.startMainLocked(ctx, StartParams{}); err != nil {
+		return "", err
+	}
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	return "", errors.New("main conversation was not saved")
 }
 
 func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {

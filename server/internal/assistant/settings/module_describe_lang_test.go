@@ -10,20 +10,17 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	_ "github.com/nwverse/persona/server/internal/modules/all"
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// catalogPrompts is the modules' PromptPort as the assistant gives it (modules_ports.go): Translate is the core catalog,
-// ToolPrompt the core's tool prompts.
+// catalogPrompts is the modules' PromptPort as the assistant gives it (modules_ports.go): Translate is the core catalog.
 type catalogPrompts struct{ modapi.PromptPort }
+
+func (catalogPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
+	return name, modapi.ToolSchema(`{"type":"object"}`)
+}
 
 func (catalogPrompts) Translate(lang, key string, args map[string]any) string {
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
-}
-
-func (catalogPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
-	tool := prompts.Tool(name)
-	return tool.Description, modapi.ToolSchema(tool.InputSchema)
 }
 
 // A module setting's line on the approval card is in the owner's language (#23714): the built-in modules' settings,

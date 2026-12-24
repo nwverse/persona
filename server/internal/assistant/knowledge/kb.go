@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -303,6 +304,7 @@ func (c *Component) End() {
 
 // closeLocked closes the open knowledge base; c.kb.open is held.
 func (c *Component) closeLocked() {
+	c.kbDisk.stop()
 	k := &c.kb
 	k.cur.Store(nil)
 	if k.store != nil {
@@ -455,6 +457,8 @@ func (c *Component) loop(ctx context.Context) {
 	if c.kb.dir == "" {
 		return
 	}
+	// The foreground the process's host pressure sampler grades while the loop runs (extension/hostpressure).
+	defer hostpressure.ProvideForeground(c.hostPressureForeground)()
 	ctx = ai.Background(ctx)   // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
 	go c.host.FinalPasses(ctx) // hub transcription's final passes (meeting_transcribe_final.go)
 	var r Rounds
@@ -471,6 +475,7 @@ func (c *Component) loop(ctx context.Context) {
 		case !c.host.Hello(ctx).Assistant.Standby:
 			if e, err := c.Get(ctx); err == nil {
 				c.TakeWaiting(e) // turns that came while it could not open, also when another call opened it
+				c.maybeRefreshKBDisk(ctx, e, time.Now())
 				var policy kbPressurePolicy
 				policyKnown := false
 				lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool {

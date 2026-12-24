@@ -55,6 +55,7 @@ func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
 		}},
 		{ID: "dismissed", State: planDismissed, Tasks: []PlanTask{{TodoID: "reused"}, {TodoID: "missing"}}},
 		{ID: "open", State: planOpen, Tasks: []PlanTask{{TodoID: "reused"}, {TodoID: "missing"}}},
+		{ID: "open-legacy", State: planOpen, Tasks: []PlanTask{{Title: "Names nobody"}}},
 	} {
 		plan.CreatedAt, plan.UpdatedAt = at, at
 		if err := service.savePlan(ctx, &plan); err != nil {
@@ -78,6 +79,11 @@ func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
 		{"not bound", Todo{ID: "missing"}, false, 1},
 		{"ambiguous in different plans", Todo{ID: "ambiguous"}, false, 1},
 		{"ambiguous within a plan", Todo{ID: "duplicate"}, false, 1},
+		{"ambiguous within its own plan", Todo{ID: "duplicate", PlanID: "binding", Origin: "previous-owner"}, false, 0},
+		{"own plan dismissed", Todo{ID: "reused", PlanID: "dismissed"}, true, 1},
+		{"own plan open", Todo{ID: "reused", PlanID: "open"}, true, 1},
+		{"only a dismissed plan", Todo{ID: "missing", PlanID: "dismissed"}, false, 1},
+		{"only an open legacy plan", Todo{ID: "legacy", PlanID: "open-legacy"}, false, 1},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			historyBefore, bindingsBefore := store.reads.Load(), store.bindingReads.Load()

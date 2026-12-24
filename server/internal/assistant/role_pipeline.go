@@ -717,9 +717,8 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo) (st
 		task = p.Tasks[at]
 	}
 	if !rolepipeline.CanGrantAutonomousBypass(task.Permission, task.Readonly, task.PermissionDeferred, task.Capability) {
-		ceiling, _ := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true)
-		if ceiling != "full" || rolepipeline.PlanTaskRestrictsWritePermission(task.Readonly, task.PermissionDeferred, task.Permission, task.Capability) ||
-			rolepipeline.HasRestrictedWriterCustody(ctx, host, t.ID, emitAgents) {
+		if ceiling, _ := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true); ceiling != "full" ||
+			rolepipeline.PlanTaskRestrictsWritePermission(task.Readonly, task.PermissionDeferred, task.Permission, task.Capability) || rolepipeline.HasRestrictedWriterCustody(ctx, host, t.ID, emitAgents) {
 			return "", ""
 		}
 	}
