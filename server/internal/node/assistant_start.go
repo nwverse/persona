@@ -967,9 +967,9 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.emitDelta(id, "")
 	o.notifySessions()
 	p.mu.Lock()
-	tui := p.tui
+	pending := p.tui || p.round // a supervision round runs without the bridge that replays what waits
 	p.mu.Unlock()
-	if tui {
+	if pending {
 		go o.recoverTUIInputs(o.firstPromptParent, id)
 	}
 }

@@ -302,10 +302,12 @@ func tuiDeliveryMarker(token string) string {
 
 type tuiDeliveryRow struct {
 	Type, Operation, Reason, UUID string
+	Timestamp                     time.Time
 	Sidechain                     bool `json:"isSidechain"`
 	Meta                          bool `json:"isMeta"`
 	Content                       string
 	Message                       struct {
+		Model   string
 		Content json.RawMessage
 	}
 	Attachment struct {
@@ -326,6 +328,25 @@ func (r tuiDeliveryRow) modelLine(marker string) string {
 		return r.UUID
 	default:
 		return ""
+	}
+}
+
+// tuiDequeue follows a dequeue, which names no message, to what it took. Claude Code writes the turn's user rows before
+// the model's answer, so once the turn has an answer, an input none of its rows carried is still waiting.
+type tuiDequeue struct {
+	open, opened bool
+	at           time.Time
+}
+
+func (d *tuiDequeue) take(at time.Time) { *d = tuiDequeue{open: true, at: at} }
+
+func (d *tuiDequeue) follow(r tuiDeliveryRow) {
+	switch {
+	case !d.open || r.Meta || r.Sidechain:
+	case r.Type == "user":
+		d.opened = d.opened || tuiModelTextHasMarker(r.Message.Content, "")
+	case r.Type == "assistant" && d.opened && r.Timestamp.After(d.at) && r.Message.Model != "" && r.Message.Model != "<synthetic>":
+		*d = tuiDequeue{}
 	}
 }
 
@@ -367,28 +388,35 @@ func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
 	tail := bufio.NewReader(io.NewSectionReader(f, in.Offset, st.Size()-in.Offset))
 	marker := "Persona delivery reference: " + in.Token
 	ambiguous := false
+	var dequeue tuiDequeue
 	for {
 		line, err := tail.ReadBytes('\n')
 		if errors.Is(err, io.EOF) && len(line) == 0 {
-			return "", cancelled, queued && !ambiguous
+			return "", cancelled, queued && !ambiguous && !dequeue.open
 		}
 		if err != nil {
 			return "", false, false
 		}
-		if !bytes.Contains(line, []byte(marker)) && !bytes.Contains(line, []byte("queue-operation")) {
+		ours := bytes.Contains(line, []byte(marker))
+		evidence := ours || bytes.Contains(line, []byte("queue-operation"))
+		if !evidence && !dequeue.open {
 			continue
 		}
 		var row tuiDeliveryRow
 		if json.Unmarshal(line, &row) != nil {
+			if !evidence {
+				continue // another kind of row; the dequeue stays open
+			}
 			return "", false, false
 		}
 		if id := row.modelLine(marker); id != "" {
 			return id, false, false
 		}
 		if row.Type != "queue-operation" {
-			if row.Type == "user" || row.Type == "attachment" {
+			if (row.Type == "user" || row.Type == "attachment") && ours {
 				ambiguous = true
 			}
+			dequeue.follow(row)
 			continue
 		}
 		switch row.Operation {
@@ -401,9 +429,11 @@ func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
 			} else if row.Content == "" && queued {
 				ambiguous = true
 			}
+		case "dequeue":
+			if queued {
+				dequeue.take(row.Timestamp)
+			}
 		default:
-			// A dequeue can cover multiple messages and carries no IDs. Without
-			// their user row it is ambiguous which ones reached the model.
 			ambiguous = ambiguous || queued
 		}
 	}

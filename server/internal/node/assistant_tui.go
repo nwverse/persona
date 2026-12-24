@@ -12,12 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/tuisubmit"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -196,11 +196,13 @@ func tuiFallbackLine(line []byte) bool {
 	return bytes.Contains(line, []byte(`"subtype":"`+tuiFallbackSubtype+`"`))
 }
 
+// tuiOwnerInputKey carries the client_msg_id of a message a person's own app sent (the hub's recover_owner_input).
 type tuiOwnerInputKey struct{}
 
+// Only a task's run (TaskExecution tells the last input's kind, the origin every one's) and the background supervisor
+// are Persona's as a whole. The owner writes in the other supervising roles, so there the sender decides.
 func (st sessionState) tuiInputManaged() bool {
-	policy, _ := prompts.SplitCodeModeGuidance(st.SupervisionInstructions)
-	return st.TaskID != "" || st.TaskExecution || st.SupervisionRole != "" || policy != ""
+	return st.TaskID != "" || st.TaskExecution || st.Origin == "task" || st.SupervisionRole == assistantwire.SupervisionRoleBackground
 }
 
 func (n *Node) tuiOwnerInput(ctx context.Context, p *assistantProc, text string) string {

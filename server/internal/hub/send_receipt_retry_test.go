@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -66,6 +68,16 @@ func TestMessageRetryAfterRefusalWithOpIDIsSent(t *testing.T) {
 }
 
 func TestMessageReceiptDoesNotReopenUnknownOrDelivered(t *testing.T) {
+	hub, node := quietRelayHub(t)
+	clientoptest.CheckOwnerInputMark(t, func(device, extension, body string) map[string]any {
+		who := principal{ID: device, Role: roleFull, Extension: extension}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/server/main-0001/messages", strings.NewReader(body))
+		r.SetPathValue("sid", "main-0001")
+		hub.sendMessage(httptest.NewRecorder(), r.WithContext(context.WithValue(r.Context(), principalKey{}, who)), node.m)
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		return node.sends[len(node.sends)-1]
+	})
 	store := newReceiptSentStore()
 	h := &Hub{store: store}
 	store.ops.ops["x"] = db.ClientOp{ID: "x", Kind: "message", State: "unknown"}

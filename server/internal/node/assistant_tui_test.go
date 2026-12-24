@@ -18,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/tuisubmit"
+	"github.com/nwverse/persona/server/internal/node/tuisubmit/tuisubmittest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,75 +29,60 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("interactive Claude Code uses a Unix terminal")
 	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "session.jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		t.Fatal(err)
+	policy := prompts.RenderSupervisionInstructions()
+	for name, st := range map[string]sessionState{
+		"code mode": {SupervisionInstructions: prompts.RenderCodeModeGuidance()},
+		"main":      {SupervisionInstructions: policy, SupervisionRole: assistantwire.SupervisionRoleMain},
+		"leader":    {SupervisionInstructions: prompts.WithCodeModeGuidance(policy), SupervisionRole: assistantwire.SupervisionRoleLeader},
+		"side":      {SupervisionInstructions: policy, SupervisionRole: assistantwire.SupervisionRoleSide},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := &Node{state: &stateFile{Sessions: map[string]sessionState{sidA: st}}}
+			tuisubmittest.CheckReplacement(t, func(ctx context.Context, owner, text string) string {
+				return n.tuiOwnerInput(context.WithValue(ctx, tuiOwnerInputKey{}, owner), &assistantProc{id: sidA}, text)
+			}, func(ctx context.Context, path string, j *tuisubmit.InputJournal, pane tuisubmit.InputPane, replay [][]byte, lines <-chan []byte, typeText func(string) error) {
+				b := &tuiBridge{dir: t.TempDir(), path: path, inputJournal: j, inputPane: pane, replayInputs: replay,
+					typeText: func(_ context.Context, text string) error { return typeText(text) }}
+				b.submitLoop(ctx, lines)
+			})
+		})
 	}
-	defer f.Close()
-	rows := json.NewEncoder(f)
-	n := &Node{state: &stateFile{Sessions: map[string]sessionState{sidA: {SupervisionInstructions: prompts.RenderCodeModeGuidance()}}}}
-	p := &assistantProc{id: sidA}
-	writeQueue := func(message string) error {
-		return rows.Encode(map[string]string{"type": "queue-operation", "operation": "enqueue", "content": message})
-	}
-	line := func(id, message string) []byte {
-		inputID := n.tuiOwnerInput(context.WithValue(t.Context(), tuiOwnerInputKey{}, id), p, message)
-		raw, err := json.Marshal(map[string]any{"type": "user", "uuid": id, "client_msg_id": inputID,
-			"sent_at": time.Now(),
-			"message": map[string]string{"content": message}})
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nread line\n")
+	n := codexTestNode(t)
+	withFakeHub(t, n)
+	tuisubmittest.CheckSenders(t, func(t *testing.T, method, role string, task bool, params map[string]any) string {
+		resetTUICooldown(t)
+		fakeTUIBridge(t, n)
+		origin, _ := params["origin"].(string)
+		id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true, Origin: origin,
+			OriginKnown: true, Strict: origin == "task", SupervisionInstructions: policy, SupervisionRole: assistantwire.SupervisionRole(role)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return raw
-	}
-	run := func(b *tuiBridge, typeInput func(string) error, messages ...[]byte) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		inputs := make(chan []byte, len(messages))
-		for _, message := range messages {
-			inputs <- message
+		defer n.stopAssistant(id)
+		if task {
+			n.state.update(id, func(st *sessionState) bool { st.TaskID = "task"; return true })
 		}
-		b.typeText = func(_ context.Context, message string) error {
-			if strings.Contains(message, "second queued") || strings.Contains(message, "next owner input") {
-				if len(inputs) == 0 {
-					cancel()
-				}
-			}
-			return typeInput(message)
+		params["session_id"], params["supervision_instructions"] = id, policy
+		raw, _ := json.Marshal(params)
+		if _, err := n.handleMethod(t.Context(), method, raw); err != nil {
+			t.Fatal(err)
 		}
-		b.submitLoop(ctx, inputs)
-	}
-	var typed []string
-	journalPath := filepath.Join(dir, "pending.json")
-	first, err := tuisubmit.OpenInputJournal(journalPath)
+		p := n.localSessionProc(id)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.written[len(p.written)-1].recoverID
+	})
+	// A supervision round's print-mode process replays nothing, so what waits is looked at when it ends.
+	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := &tuiBridge{dir: dir, path: path, inputJournal: first, inputPane: tuisubmit.CaptureInputPane(2_147_483_646)}
-	run(old, writeQueue, line("first", "first queued"), line("second", "second queued"))
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replacement, err := tuisubmit.OpenInputJournal(journalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replacement.Close()
-	replay, outcomes, err := replacement.Recover(t.Context())
-	if err != nil || len(outcomes) != 0 {
-		t.Fatalf("recover: outcomes %v, error %v", outcomes, err)
-	}
-	next := &tuiBridge{dir: dir, path: path, inputJournal: replacement, inputPane: tuisubmit.CaptureInputPane(43), replayInputs: replay}
-	run(next, func(message string) error {
-		text, _, _ := strings.Cut(message, "\n\n<persona-context>\nPersona delivery reference:")
-		typed = append(typed, text)
-		return nil
-	}, line("next", "next owner input"))
-	if want := []string{"first queued", "second queued", "next owner input"}; !slices.Equal(typed, want) {
-		t.Fatalf("typed after replacing the process = %q, want %q", typed, want)
-	}
+	p := n.localSessionProc(id)
+	p.mu.Lock()
+	p.round = true
+	p.mu.Unlock()
+	tuisubmittest.CheckLookedAt(t, n.tuiInputPath(id), p.stop)
 }
 
 // Mode and effort are fixed at start; a fallen-back process accepts control requests again.
