@@ -48,13 +48,21 @@ func (rules hubPolicyWire) verifyCompiled(source []byte, registry Registry) erro
 
 func compiledHubPolicy(source []byte, registry Registry) (json.RawMessage, error) {
 	var rules hubPolicyWire
-	if err := decodeDeclaration(source, &rules.hubRequirements); err != nil {
+	if err := decodeDeclaration(source, &rules); err != nil {
 		return nil, err
 	}
 	if rules.Format != preflightFormat {
 		return nil, errors.New("missing or unsupported compiled Hub preflight declaration")
 	}
-	rules.Client = clientRule{MinAppBuild: proto.MinAppBuild, MinClientProtocol: proto.MinClientProtocol}
+	// The release-owned integer minima come from proto and are projected over any declaration
+	// values, but the per-unit table is release-declared and must survive compilation so
+	// verifyCompiled can compare it byte for byte.
+	declaredFloors := rules.Client.BuildFloors
+	rules.Client = clientRule{
+		MinAppBuild:       proto.MinAppBuild,
+		MinClientProtocol: proto.MinClientProtocol,
+		BuildFloors:       declaredFloors,
+	}
 	policy, err := rules.validate()
 	if err != nil {
 		return nil, err
@@ -160,7 +168,10 @@ func (rules hubPolicyWire) validate() (HubPolicy, error) {
 		}
 	}
 	for key, floor := range rules.Client.BuildFloors {
-		if floor < 0 || !validBuildFloorKey(key) {
+		platform, channel, _ := strings.Cut(key, "/")
+		// Keys must already be canonical. "ios/stable" and "ios/release" normalize to the default
+		// "ios" unit, so accepting them would silently create a floor that lookup never reaches.
+		if floor < 0 || !validBuildFloorKey(key) || BuildUnitKey(platform, channel) != key {
 			return HubPolicy{}, errors.New("invalid per-unit build floor")
 		}
 	}

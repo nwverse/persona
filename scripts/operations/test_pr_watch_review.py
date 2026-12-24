@@ -1640,6 +1640,24 @@ class AdversarialVerifierTests(unittest.TestCase):
         self.assertEqual(result, [first, second])
         self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier", "verifier"])
 
+    def test_non_string_verifier_result_fails_closed_only_for_affected_candidate(self):
+        first = _finding(line=1, severity="P1", category="architecture", summary="first")
+        second = _finding(line=2, severity="P1", category="code", summary="second")
+        malformed = json.loads(_verdict_envelope("drop", category="code", reason="x"))
+        malformed["result"] = None
+        for verdict, expected_second in (
+                ("drop", None),
+                ("downgrade", dict(second, severity="P2"))):
+            with self.subTest(verdict=verdict):
+                result, calls = _run_pipeline(
+                    self, [[first, second]],
+                    verifier=[json.dumps(malformed),
+                              {"verdict": verdict, "category": "code", "reason": "checked"}])
+                expected = [first] if expected_second is None else [first, expected_second]
+                self.assertEqual(result, expected)
+                self.assertEqual([call["kind"] for call in calls],
+                                 ["stage1", "verifier", "verifier"])
+
     def test_verifier_timeout_failure_and_nonzero_exit_fail_closed(self):
         first = _finding(line=1, severity="P1", summary="first")
         second = _finding(line=2, severity="P1", summary="second")
@@ -1763,7 +1781,7 @@ class RankAndDedupeTests(unittest.TestCase):
         self.assertEqual(result[0]["category"], "architecture")
         self.assertEqual(result[0]["suggestion"], "a much longer correction")
 
-    def test_distinct_root_causes_at_same_path_and_line_are_both_kept(self):
+    def test_distinct_root_causes_at_same_path_and_line_merge_for_publication(self):
         injection = dict(_finding(line=4, severity="P1", summary="validation missing",
                                   suggestion="use a parameterized query"),
                          root_cause="sql-injection")
@@ -1771,20 +1789,97 @@ class RankAndDedupeTests(unittest.TestCase):
                                   suggestion="canonicalize and confine the path"),
                          root_cause="path-traversal")
         ranked = r.rank_findings([injection, traversal], anchors={"a.py": {4}})
-        self.assertEqual(len(ranked), 2)
-        self.assertEqual({item["suggestion"] for item in ranked},
-                         {"use a parameterized query", "canonicalize and confine the path"})
-        for item in ranked:
-            self.assertEqual(set(item), {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(set(ranked[0]), {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(ranked[0]["summary"], "validation missing")
+        self.assertEqual(ranked[0]["suggestion"],
+                         "(1) canonicalize and confine the path; (2) use a parameterized query")
+        self.assertNotIn("root_cause", ranked[0])
 
         result, calls = _run_pipeline(
             self, [[injection, traversal]],
             verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
                       {"verdict": "confirm", "category": "code", "reason": "ok"}])
-        self.assertEqual(len(result), 2)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["suggestion"],
+                         "(1) canonicalize and confine the path; (2) use a parameterized query")
         self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
         for item in result:
             self.assertNotIn("root_cause", item)
+
+    def test_same_anchor_code_and_architecture_root_causes_keep_texts_and_manual_parking(self):
+        code = dict(_finding(line=4, severity="P1", category="code",
+                             summary="missing validation", suggestion="validate input"),
+                    root_cause="validation")
+        architecture = dict(_finding(line=4, severity="P1", category="architecture",
+                                     summary="admission bypass",
+                                     suggestion="route through admission gate"),
+                            root_cause="admission-bypass")
+        ranked = r.rank_findings([code, architecture], anchors={"a.py": {4}})
+        self.assertEqual(len(ranked), 1)
+        item = ranked[0]
+        self.assertEqual(set(item), {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(item["category"], "architecture")
+        self.assertNotIn("root_cause", item)
+        self.assertEqual(item["summary"], "(1) admission bypass; (2) missing validation")
+        self.assertEqual(item["suggestion"],
+                         "(1) route through admission gate; (2) validate input")
+
+        result, calls = _run_pipeline(
+            self, [[code, architecture]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "architecture", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["category"], "architecture")
+        self.assertIn("admission bypass", result[0]["summary"])
+        self.assertIn("missing validation", result[0]["summary"])
+        self.assertIn("route through admission gate", result[0]["suggestion"])
+        self.assertIn("validate input", result[0]["suggestion"])
+        self.assertNotIn("root_cause", result[0])
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_same_anchor_manual_category_priority_is_deterministic(self):
+        product = dict(_finding(line=1, severity="P1", category="product", summary="product gap",
+                                suggestion="decide product behavior"), root_cause="product")
+        admission = dict(_finding(line=1, severity="P1", category="admission", summary="admission gap",
+                                  suggestion="move to an extension"), root_cause="admission")
+        architecture = dict(_finding(line=1, severity="P1", category="architecture",
+                                     summary="architecture gap", suggestion="redesign"),
+                            root_cause="architecture")
+        for members in ([product, admission, architecture], [architecture, product, admission],
+                        [admission, product, architecture]):
+            with self.subTest(order=[m["category"] for m in members]):
+                ranked = r.rank_findings(members, anchors={"a.py": {1}})
+                self.assertEqual(len(ranked), 1)
+                self.assertEqual(ranked[0]["category"], "architecture")
+                self.assertEqual(ranked[0]["summary"],
+                                 "(1) admission gap; (2) architecture gap; (3) product gap")
+        self.assertEqual(r.rank_findings([product, admission], anchors={"a.py": {1}})[0]["category"],
+                         "admission")
+
+    def test_same_anchor_different_severities_stay_separate(self):
+        p0 = dict(_finding(line=4, severity="P0", category="code", summary="crash", suggestion="guard"),
+                  root_cause="crash")
+        p1 = dict(_finding(line=4, severity="P1", category="architecture", summary="admission gap",
+                           suggestion="redesign"), root_cause="admission")
+        ranked = r.rank_findings([p1, p0], anchors={"a.py": {4}})
+        self.assertEqual([(item["severity"], item["category"], item["summary"]) for item in ranked],
+                         [("P0", "code", "crash"), ("P1", "architecture", "admission gap")])
+        for item in ranked:
+            self.assertNotIn("(1)", item["summary"])
+            self.assertNotIn("(1)", item["suggestion"])
+
+    def test_same_anchor_p2_root_causes_merge_before_p2_cap(self):
+        first = dict(_finding(line=1, severity="P2", summary="note", suggestion="first fix"),
+                     root_cause="first")
+        second = dict(_finding(line=1, severity="P2", summary="note", suggestion="second fix"),
+                      root_cause="second")
+        other = _finding(line=2, severity="P2", summary="other", suggestion="other fix")
+        ranked = r.rank_findings([first, second, other], anchors={"a.py": {1, 2}}, limit=1)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0]["line"], 1)
+        self.assertEqual(ranked[0]["summary"], "note")
+        self.assertEqual(ranked[0]["suggestion"], "(1) first fix; (2) second fix")
 
     def test_same_root_cause_dedupes_across_lenses_even_with_different_summary(self):
         first = dict(_finding(path="server/internal/approval/approval.go", line=2, severity="P1",
@@ -1811,6 +1906,35 @@ class RankAndDedupeTests(unittest.TestCase):
             r.parse_result(envelope([dict(_finding(), root_cause="   ")]), anchored)
         with self.assertRaises(pr_watch_common.WatchError):
             r.parse_result(envelope([dict(_finding(), root_cause=7)]), anchored)
+
+    def test_parse_result_rejects_non_string_result_field(self):
+        finding = _finding()
+        anchors = {"a.py": {1}}
+        for value in (None, 7, 1.5, True, [], {}, ["text"]):
+            with self.subTest(value=repr(value)):
+                payload = json.loads(envelope([finding]))
+                payload["result"] = value
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.parse_result(json.dumps(payload), anchors)
+        oversized = json.loads(envelope([finding]))
+        oversized["result"] = "x" * 240_001
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(json.dumps(oversized), anchors)
+        self.assertEqual(r.parse_result(envelope([finding]), anchors)[0]["summary"], finding["summary"])
+
+    def test_parse_verification_rejects_non_string_result_field(self):
+        valid = _verdict_envelope("confirm", category="code", reason="checked")
+        for value in (None, 7, 1.5, True, [], {}, ["text"]):
+            with self.subTest(value=repr(value)):
+                payload = json.loads(valid)
+                payload["result"] = value
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.parse_verification(json.dumps(payload))
+        oversized = json.loads(valid)
+        oversized["result"] = "x" * 240_001
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_verification(json.dumps(oversized))
+        self.assertEqual(r.parse_verification(valid)["verdict"], "confirm")
 
     def test_rank_orders_p0_p1_p2_deterministically_and_caps_p2(self):
         findings = [
