@@ -154,13 +154,10 @@ func (c *ownChange) effectiveDigest(key, action, cardText string) string {
 	if c == nil {
 		return ""
 	}
-	if c.proposalDigest != "" {
-		return c.proposalDigest
-	}
 	if c.preview != nil {
-		return settingProposalDigest(key, action, c.preview.before, c.preview.after)
+		return settings.EffectiveProposalDigest(key, action, c.proposalDigest, true, c.preview.before, c.preview.after, cardText)
 	}
-	return settingProposalDigest(key, action, cardText, "")
+	return settings.EffectiveProposalDigest(key, action, c.proposalDigest, false, "", "", cardText)
 }
 
 func isSensitiveSettingKey(key string) bool { return settings.SensitiveKey(key) }
@@ -169,21 +166,16 @@ func (c *ownChange) approvalPreview(l i18n.Lang, title, footer string, sensitive
 	if sensitive {
 		return nil
 	}
-	var p *settings.Preview
-	if c.preview != nil && c.preview.details != nil {
-		p = settings.NewDetailsPreview(c.preview.details)
-	} else if c.preview != nil {
-		p = settings.NewPreview(c.preview.before, c.preview.after, c.preview.note)
-	}
-	// The groups already name the setting. Keep the title in the plain summary for older clients.
-	_, context, _ := strings.Cut(strings.TrimSpace(footer), "\n")
-	if c.cardDiff != nil {
-		return settings.WithCardDiff(p, c.cardDiff(l), context)
-	}
+	var before, after, note string
+	var details json.RawMessage
 	if c.preview != nil {
-		return settings.WithCardDiff(p, settings.CompactCardDiff(l, title, c.preview.before, c.preview.after, c.preview.note), context)
+		before, after, note, details = c.preview.before, c.preview.after, c.preview.note, c.preview.details
 	}
-	return p
+	var diff *settings.CardDiff
+	if c.cardDiff != nil {
+		diff = c.cardDiff(l)
+	}
+	return settings.BuildApprovalPreview(l, title, footer, false, c.preview != nil, before, after, note, details, diff)
 }
 
 const autoApproveReversibleSettingsKey = settings.AutoApproveReversibleSettingsKey
@@ -527,6 +519,29 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setMeetingAttendanceDefault},
 		{Setting: settings.ManagerEntry("assistant.meeting_transcription_default", getSet),
 			get: s.getMeetingTranscriptionDefault, set: s.setMeetingTranscriptionDefault},
+		s.offByDefaultBoolSetting(settings.MeetingLiveExplainerKey, "assistant-settings_tool.change_meeting_live_explainer", getSet,
+			func(v *Settings) **bool { return &v.MeetingLiveExplainer }),
+		{Setting: settings.ManagerEntry(settings.MeetingLiveExplainerContextKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return orNone(settings.MeetingLiveExplainerContext(s.settings(ctx).MeetingCompanionSettings)), nil
+			},
+			set: s.setMeetingLiveExplainerContext},
+		{Setting: settings.ManagerEntry(settings.MeetingPrivateAskEnabledKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(settings.MeetingPrivateAskEnabled(s.settings(ctx).MeetingCompanionSettings)), nil
+			},
+			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+				return s.setBoolSetting(ctx, v, func(ctx context.Context) bool {
+					return settings.MeetingPrivateAskEnabled(s.settings(ctx).MeetingCompanionSettings)
+				}, settings.MeetingPrivateAskEnabledKey+" is unchanged", func(l i18n.Lang, before, after string) string {
+					return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_enabled", i18n.Args{"before": before, "after": after})
+				}, func(v *Settings) **bool { return &v.MeetingPrivateAskEnabled }, settings.MeetingPrivateAskEnabledKey+" is %v now.")
+			}},
+		{Setting: settings.ManagerEntry(settings.MeetingPrivateAskModeKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return settings.MeetingPrivateAskMode(s.settings(ctx).MeetingCompanionSettings), nil
+			},
+			set: s.setMeetingPrivateAskMode},
 		{Setting: settings.ManagerEntry(settings.DeliveryGateKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.deliveryGate(ctx), nil },
 			set: s.setDeliveryGate},
@@ -936,13 +951,7 @@ func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args j
 }
 
 func settingCardTitle(o ownSetting, l i18n.Lang) string {
-	if o.cardTitle != nil {
-		return o.cardTitle(l)
-	}
-	if k, ok := settingTitles[o.Key]; ok {
-		return i18n.T(l, "assistant-settings_tool."+k)
-	}
-	return o.Title
+	return settings.OwnSettingCardTitle(o.Key, o.Title, o.cardTitle, l)
 }
 
 func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
@@ -1005,19 +1014,7 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 }
 
 func missingManagedSettingErr(key string) error {
-	if key == settings.UIPlacementsKey {
-		return uiplacementshttp.ErrUnavailable
-	}
-	if key == settings.RetiredModelLedBundleKey {
-		return settings.ErrModelLedBundleRetired
-	}
-	if _, ok := settings.DirectionPromptID(key); ok {
-		return errNoDirection
-	}
-	if _, ok := directionAutoReviewPolicySettingID(key); ok {
-		return errNoDirection
-	}
-	return settings.MissingModuleSetting(key)
+	return settings.MissingManagedSettingError(key, uiplacementshttp.ErrUnavailable, errNoDirection)
 }
 
 func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key string, value json.RawMessage, l i18n.Lang) (settings.PreparedSetting, error) {
@@ -2070,6 +2067,62 @@ func (s *Service) setMeetingAttendanceDefault(ctx context.Context, v json.RawMes
 			s.settingsChanged(ctx)
 			return fmt.Sprintf("assistant.meeting_attendance_default is %s for meeting recordings started from now on.", role), nil
 		}}, nil
+}
+
+func (s *Service) setMeetingLiveExplainerContext(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	cleaned, err := settings.ParseMeetingExplainerContextSetting(raw)
+	if err != nil {
+		return nil, err
+	}
+	before := settings.MeetingLiveExplainerContext(s.settings(ctx).MeetingCompanionSettings)
+	if cleaned == before {
+		return &ownChange{summary: settings.MeetingLiveExplainerContextKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_meeting_live_explainer_context", i18n.Args{"before": orNone(before), "after": orNone(cleaned)})
+		},
+		preview: &settingChangePreview{before: orNone(before), after: orNone(cleaned)},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MeetingLiveExplainerContext = &cleaned; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return settings.MeetingLiveExplainerContextKey + " updated.", nil
+		},
+	}, nil
+}
+
+func (s *Service) setMeetingPrivateAskMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	mode, err := settings.ParseMeetingPrivateAskModeSetting(raw)
+	if err != nil {
+		return nil, err
+	}
+	before := settings.MeetingPrivateAskMode(s.settings(ctx).MeetingCompanionSettings)
+	if mode == before {
+		return &ownChange{summary: settings.MeetingPrivateAskModeKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	label := func(l i18n.Lang, m string) string {
+		return i18n.T(l, "assistant-settings_tool.meeting_private_ask_mode_"+m)
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_mode", i18n.Args{"before": label(l, before), "after": label(l, mode)})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MeetingPrivateAskMode = &mode; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("%s is %s now.", settings.MeetingPrivateAskModeKey, mode), nil
+		},
+	}, nil
 }
 
 func (s *Service) setDeliveryGate(ctx context.Context, v json.RawMessage) (*ownChange, error) {

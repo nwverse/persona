@@ -11,6 +11,7 @@ import { NARROW, useMedia } from "../../../lib/viewport";
 import { reportBoundary } from "../../../lib/error-hook";
 import { isChunkError } from "../../PageBoundary";
 import { isBotmux } from "../../../lib/agent-filter";
+import { useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { useBotmuxHidden } from "../../../lib/agents-display";
 import { agentKey } from "../../../lib/pins";
 import { machineWithHub } from "../../../lib/mesh";
@@ -167,14 +168,19 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   );
   const unarchived = assistant?.sidebar?.unarchived_chat_count ?? allConversations.length;
   const { phase, online, total, main: mainConversation, sections, more, order } = useNavPages();
+  const runningAgents = useActiveAgentsView();
+  const agentsSidebar = useAgentsSidebar();
   // every page is in the list again, the ones used now and then (Scheduled tasks, Knowledge, Machines, Settings) under
   // More with the others (the owner, 2026-12-01: as before, folded away)
-  const gridPages = useMemo(() => sections.find((g) => !g.id)?.pages ?? [], [sections]);
-  const gridMore = more;
+  const gridPages = useMemo(() => (agentsSidebar ? [] : sections.find((g) => !g.id)?.pages ?? []), [agentsSidebar, sections]);
+  const gridMore = useMemo(() => (agentsSidebar ? [] : more), [agentsSidebar, more]);
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
+  const pageList = useMemo(() => {
+    const arranged = arrangePageList(sections, gridMore, order);
+    return agentsSidebar ? { ...arranged, top: [], more: [] } : arranged;
+  }, [agentsSidebar, sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -187,7 +193,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const clickPopoverEnabled = useSidebarDerivedClickPopover(manager);
   const routeKey = useActiveKey(route);
   const activeKey = route.name === "history" ? "history" : routeKey;
-  const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
+  const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions")) && !runningAgents;
   const shellEntry = useShellEntry();
   const background = assistant?.background_supervisor;
   const leaders = useMemo(() => sidebarLeaders(assistant), [assistant]);
@@ -209,10 +215,10 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     () => projectSidebarAgents(publicPlacements, placementFormFactor),
     [publicPlacements, placementFormFactor],
   );
-  const footerPlacement = useMemo(
-    () => projectSidebarFooter(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
-  );
+  const footerPlacement = useMemo(() => {
+    const projected = projectSidebarFooter(publicPlacements, placementFormFactor);
+    return agentsSidebar ? { ...projected, showSpaces: false } : projected;
+  }, [agentsSidebar, publicPlacements, placementFormFactor]);
   const orthogonal = conversationPinsOrthogonal(assistant);
   const pinnedChats = useMemo(
     () => resolveSidebarPinnedConversations({
@@ -468,7 +474,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   useLayoutEffect(() => {
     if (derivedPopover && !resolvedDerivedTarget) closeDerivedPopover();
   }, [derivedPopover, resolvedDerivedTarget, closeDerivedPopover]);
-  const chats = !!assistant;
+  const chats = !!assistant && !agentsSidebar;
   const todosSupported = useStore((s) => s.todosSupported);
   const hubUnreachable = useHubUnreachable();
   const dimFilters = useAgentListFilters();
@@ -495,10 +501,10 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [hasDimFilter]);
   const showWorkTabs = active && agentsPlacement.showSection && !(narrow && route.name === "agent-list");
   const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
-    ? (todosSupported === false ? "local" : "dispatched")
+    ? (runningAgents || todosSupported === false ? "local" : "dispatched")
     : !showWorkTabs && chats
       ? "chats"
-      : todosSupported === false && savedPrimaryTab === "dispatched"
+      : (runningAgents || todosSupported === false) && savedPrimaryTab === "dispatched"
         ? "local"
         : savedPrimaryTab;
   const needFullWork = primaryTab !== "chats" || hasDimFilter || Boolean(derivedPopover);
@@ -730,7 +736,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     onToggleAllChats: narrow ? undefined : toggleAllChats,
     reg,
   };
-  const showPrimaryTabBar = (chats ? 1 : 0) + (showWorkTabs ? (todosSupported !== false ? 2 : 1) : 0) > 1;
+  const showPrimaryTabBar = !agentsSidebar && (chats ? 1 : 0) + (showWorkTabs ? (todosSupported !== false ? 2 : 1) : 0) > 1;
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -1384,7 +1390,9 @@ function CampSegments<T extends string>({ options, value, onChange, label, class
 
 function AgentsBlock(props: AgentsBlockProps) {
   const agentsPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
-  const todosSupported = useStore((s) => s.todosSupported);
+  const runningAgents = useActiveAgentsView();
+  const rawTodosSupported = useStore((s) => s.todosSupported);
+  const todosSupported = runningAgents ? false : rawTodosSupported;
   const hubUnreachable = useHubUnreachable();
   const dimFilters = useAgentListFilters();
   const hasDimFilter = hasActiveDimensionFilters(dimFilters);
