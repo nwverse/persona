@@ -49,16 +49,7 @@ func (n *Node) cursorACPEnabled() bool {
 	if n.cursorACPOff.Load() {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PERSONA_CURSOR_ACP"))) {
-	case "0", "false", "no", "off":
-		return false
-	}
-	if n.dir != "" {
-		if _, err := os.Stat(filepath.Join(n.dir, "cursor-acp.off")); err == nil {
-			return false
-		}
-	}
-	return true
+	return cursor.ACPEnabled(n.dir)
 }
 
 func (n *Node) isCursorACPSession(id string) bool {

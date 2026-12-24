@@ -182863,7 +182863,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "计划"
+            "value": "执行计划"
           }
         }
       },
@@ -273083,6 +273083,29 @@
         }
       }
     },
+    "Update Plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Plan"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プランを更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新计划"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Update Published Page [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -273157,29 +273180,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Update To-Do"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ToDoを更新"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新待办"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Update To-dos": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update To-dos"
           }
         },
         "ja": {

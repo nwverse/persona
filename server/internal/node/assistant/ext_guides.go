@@ -1,4 +1,4 @@
-package node
+package assistant
 
 import (
 	"errors"
@@ -12,15 +12,15 @@ import (
 )
 
 const (
-	extGuidesSkillDir     = "persona-ext-guides"
-	extGuidesRefSubdir    = "references"
-	extGuidesMarkerFile   = ".persona-ext-guides-managed"
+	ExtGuidesSkillDir     = "persona-ext-guides"
+	ExtGuidesRefSubdir    = "references"
+	ExtGuidesMarkerFile   = ".persona-ext-guides-managed"
 	extGuidesMarkerHeader = "# Managed by Persona: persona-ext-guides"
 )
 
 var extGuidesRuntimeDirs = []string{".claude", ".agents"}
 
-// syncExtensionGuideFiles materializes managed 1-hop extension guide reference files under both
+// SyncExtensionGuideFiles materializes managed 1-hop extension guide reference files under both
 // <cwd>/.claude/skills/persona-ext-guides/references/<file> and
 // <cwd>/.agents/skills/persona-ext-guides/references/<file>.
 //
@@ -28,7 +28,7 @@ var extGuidesRuntimeDirs = []string{".claude", ".agents"}
 // without touching unmanaged user files or symlinks.
 // Any invalid filename, symlink, unmanaged directory/file conflict, or I/O error fails closed so the
 // caller falls back cleanly to full inline instructions without modifying user-owned files.
-func syncExtensionGuideFiles(cwd string, guides []nodeproto.ExtensionGuideFile) error {
+func SyncExtensionGuideFiles(cwd string, guides []nodeproto.ExtensionGuideFile) error {
 	if cwd == "" {
 		return fmt.Errorf("empty assistant directory")
 	}
@@ -52,19 +52,19 @@ func syncExtensionGuideFiles(cwd string, guides []nodeproto.ExtensionGuideFile) 
 
 	markerBytes := formatExtGuidesMarker(sortedNames)
 	for _, rt := range extGuidesRuntimeDirs {
-		skillDir := filepath.Join(cwd, rt, "skills", extGuidesSkillDir)
-		refDir := filepath.Join(skillDir, extGuidesRefSubdir)
+		skillDir := filepath.Join(cwd, rt, "skills", ExtGuidesSkillDir)
+		refDir := filepath.Join(skillDir, ExtGuidesRefSubdir)
 		if err := os.MkdirAll(refDir, 0o700); err != nil {
 			return err
 		}
 		// Write or update managed marker first (or keep existing union until stale files are removed)
 		// so ownership is always recorded on disk.
 		unionNames := mergeSortedNames(sortedNames, existingManaged[rt])
-		if err := writeIfChanged(filepath.Join(skillDir, extGuidesMarkerFile), formatExtGuidesMarker(unionNames)); err != nil {
+		if err := WriteIfChanged(filepath.Join(skillDir, ExtGuidesMarkerFile), formatExtGuidesMarker(unionNames)); err != nil {
 			return err
 		}
 		for _, name := range sortedNames {
-			if err := writeIfChanged(filepath.Join(refDir, name), []byte(wanted[name])); err != nil {
+			if err := WriteIfChanged(filepath.Join(refDir, name), []byte(wanted[name])); err != nil {
 				return err
 			}
 		}
@@ -87,7 +87,7 @@ func syncExtensionGuideFiles(cwd string, guides []nodeproto.ExtensionGuideFile) 
 				return err
 			}
 		}
-		if err := writeIfChanged(filepath.Join(skillDir, extGuidesMarkerFile), markerBytes); err != nil {
+		if err := WriteIfChanged(filepath.Join(skillDir, ExtGuidesMarkerFile), markerBytes); err != nil {
 			return err
 		}
 	}
@@ -108,7 +108,7 @@ func cleanupExtensionGuideRoot(cwd, rt string) error {
 	if err := ensureNoSymlinkPrefix(cwd, rt, "skills"); err != nil {
 		return err
 	}
-	skillDir := filepath.Join(cwd, rt, "skills", extGuidesSkillDir)
+	skillDir := filepath.Join(cwd, rt, "skills", ExtGuidesSkillDir)
 	fi, err := os.Lstat(skillDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -119,12 +119,12 @@ func cleanupExtensionGuideRoot(cwd, rt string) error {
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil // unmanaged user file or symlink: never touch
 	}
-	markerPath := filepath.Join(skillDir, extGuidesMarkerFile)
+	markerPath := filepath.Join(skillDir, ExtGuidesMarkerFile)
 	managed, ok, err := readExtGuidesMarker(markerPath)
 	if err != nil || !ok {
 		return err // missing or unrecognized marker: unmanaged user directory, leave untouched
 	}
-	refDir := filepath.Join(skillDir, extGuidesRefSubdir)
+	refDir := filepath.Join(skillDir, ExtGuidesRefSubdir)
 	if rfi, err := os.Lstat(refDir); err == nil && rfi.Mode()&os.ModeSymlink == 0 && rfi.IsDir() {
 		for name := range managed {
 			if !validExtGuideFileName(name) {
@@ -150,7 +150,7 @@ func inspectExtensionGuideRoot(cwd, rt string, wanted map[string]string) (map[st
 	if err := ensureNoSymlinkPrefix(cwd, rt, "skills"); err != nil {
 		return nil, err
 	}
-	skillDir := filepath.Join(cwd, rt, "skills", extGuidesSkillDir)
+	skillDir := filepath.Join(cwd, rt, "skills", ExtGuidesSkillDir)
 	fi, err := os.Lstat(skillDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]bool{}, nil
@@ -164,7 +164,7 @@ func inspectExtensionGuideRoot(cwd, rt string, wanted map[string]string) (map[st
 	if !fi.IsDir() {
 		return nil, fmt.Errorf("extension guides path %s is not a directory", skillDir)
 	}
-	markerPath := filepath.Join(skillDir, extGuidesMarkerFile)
+	markerPath := filepath.Join(skillDir, ExtGuidesMarkerFile)
 	managed, ok, err := readExtGuidesMarker(markerPath)
 	if err != nil {
 		return nil, err
@@ -172,7 +172,7 @@ func inspectExtensionGuideRoot(cwd, rt string, wanted map[string]string) (map[st
 	if !ok {
 		return nil, fmt.Errorf("extension guides directory %s is not managed by Persona", skillDir)
 	}
-	refDir := filepath.Join(skillDir, extGuidesRefSubdir)
+	refDir := filepath.Join(skillDir, ExtGuidesRefSubdir)
 	rfi, err := os.Lstat(refDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return managed, nil

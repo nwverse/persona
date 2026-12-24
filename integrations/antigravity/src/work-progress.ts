@@ -1,8 +1,8 @@
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { nonDaemonShell } from "./background.js";
+import { nonDaemonShell, toolName, toolString } from "./background.js";
 import { completedReply } from "./map.js";
-import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./turn-lifecycle.js";
+import { explicitInput, lastRelevantStep, liveToolStep, selectForegroundCompletion } from "./turn-lifecycle.js";
 
 interface Worker {
   proc: object | null;
@@ -250,7 +250,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
       const stat = lstatSync(generated(id, "tasks", latest.id.slice(id.length + 1) + ".log"));
       if (stat.isFile()) bytes = stat.size;
     } catch {}
-    return { task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) };
+    return [{ task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) }, latest.command] as const;
   }
 
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
@@ -278,15 +278,12 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
       (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
     const background = waiting && swarmProgress(worker, id, readStates());
-    const shell = shellSample(worker, id, tasks());
+    const [shell, shellCmd] = shellSample(worker, id, tasks()) ?? [];
     if (stage === "expired") {
-      // Release as background only when unclosed live tool work owns the sampled shell and model thinking is idle (#39600).
-      const toolCmds = new Set(turn.liveSteps.filter(s => /^(?:CORTEX_STEP_STATUS_)?(?:RUNNING|PENDING|IN_PROGRESS|QUEUED)$/i.test(String(s.status ?? "").trim()))
-        .flatMap(s => ((s.tool_calls ?? []) as { name?: string; args?: { CommandLine?: unknown; command?: unknown } }[])
-          .filter(c => /^(?:default_api:)?run_command$/.test(String(c?.name ?? ""))))
-        .map(c => String(c?.args?.CommandLine ?? c?.args?.command ?? "").trim()).filter(Boolean));
+      // Release as background only when unclosed live run_command work owns the sampled shell and thinking is idle (#39600).
       const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
-        ownedTasks(worker, id, tasks()).some(t => t.id === shell.task && t[nonDaemonShell] && !!t.command && toolCmds.has(t.command.trim()));
+        turn.liveSteps.some(s => liveToolStep(s) && ((s.tool_calls ?? []) as { name?: unknown; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .some(c => toolName(c?.name) === "run_command" && toolString(c?.args?.CommandLine ?? c?.args?.command).trim() === shellCmd?.trim()));
       const outcome = background || shellRelease ? "background" : "unknown";
       log(JSON.stringify({
         event: "agy_foreground_deadline",
