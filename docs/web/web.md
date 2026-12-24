@@ -525,8 +525,8 @@ one stylesheet.
   the drawn page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole
   file applies, the part stays in the page. So a new page of an address that the conversation can open must name its
   `routes`, or say `page: true`. Sign-in, a report opened from a chat and the small pages of
-  `src/views/TodosSplitGate.tsx` do not: the part has all but a few paddings of what they draw, so they open even when
-  the file cannot be had.
+  `src/views/TodosSplitGate.tsx` do not: the part has nearly every rule they draw with, so they open even when the file
+  cannot be had.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.
