@@ -128,4 +128,32 @@ describe("RecordingCompanionReview", () => {
     expect(expOnly).toHaveLength(2);
     expect(expOnly.every((el) => el.getAttribute("data-kind") === "explanation")).toBe(true);
   });
+
+  it("renders main_chat asks with a main-chat link instead of forever pending", async () => {
+    const detail = makeDetail({
+      explanations: [],
+      private_asks: [
+        {
+          id: "ask_main_1",
+          question: "Check my roadmap doc",
+          mode: "main_chat",
+          state: "answered",
+          conversation: { machine_id: "m1", session_id: "s-main" },
+          client_msg_id: "just-me-ask_main_1",
+          asked_at: "2026-12-24T10:02:00Z",
+        },
+      ],
+    });
+    const rec = recordingView(detail.kind, detail.meta, detail.segments)!;
+
+    await act(async () => {
+      root.render(<RecordingCompanionReview detail={detail} rec={rec} onJump={() => {}} />);
+    });
+
+    const item = host.querySelector('[data-testid="companion-review-item"]') as HTMLElement;
+    expect(item).not.toBeNull();
+    expect(item.textContent).toContain("Check my roadmap doc");
+    expect(item.textContent).not.toContain("Waiting for answer");
+    expect(item.querySelector('[data-testid="companion-review-open-chat"]')).not.toBeNull();
+  });
 });

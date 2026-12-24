@@ -53,6 +53,8 @@ import { RowStepsBody } from "./RowSteps";
 import { ROW_END_HIDDEN, TaskRowFrame } from "./TaskRowFrame";
 import { DisclosureBody } from "../../ui/DisclosureSection";
 import { DisclosureChevron } from "../../ui/Disclosure";
+import { taskStory } from "../../lib/task-story";
+import { TaskStoryLatestChange } from "./TaskStory";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
@@ -345,6 +347,12 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
         : undefined}
     />
   );
+  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: clock }) : undefined;
+  const storyLine = story && todo ? (
+    <div className="pr-3 pb-2.5 pl-10" data-task-story-row={todo.id}>
+      <TaskStoryLatestChange story={story} todo={todo} now={clock} />
+    </div>
+  ) : null;
   const waitInfo = todo && (todo.wait != null || todo.result_report) ? (
     <div className="pr-3 pb-2.5 pl-10">
       {todo.result_report && <TaskResultStatus todo={todo} />}
@@ -357,16 +365,18 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
     </div>
   );
-  if (!waitInfo && !opens) return pipelineRail ? (
+  if (!waitInfo && !opens) return pipelineRail || storyLine ? (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
+      {storyLine}
     </div>
   ) : row;
   return (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
+      {storyLine}
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>

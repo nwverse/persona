@@ -1014,8 +1014,8 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
 });
 
 /** "Talking to "xx"" while the next message goes straight to a task; × gives it back to Persona. */
-export const RouteChip = memo(function RouteChip({ conversation, plain = false }: { conversation: string; plain?: boolean }) {
-  const route = useFeed((s) => (plain ? undefined : s.routes[conversation]));
+export const RouteChip = memo(function RouteChip({ conversation }: { conversation: string }) {
+  const route = useFeed((s) => s.routes[conversation]);
   const todoId = routeTodoId(route);
   const todo = useTodo(todoId);
   if (!todo) return null;
