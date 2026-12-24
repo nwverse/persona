@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"runtime"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
@@ -14,30 +13,10 @@ import (
 const claudePowerShellToolEnv = claude.PowerShellToolEnv
 
 // claudePowerShellPolicy changes only the session overlay; the user's profile files stay untouched. The map is the
-// typed JSON boundary: node validates and extracts PATH, the sink owns the path decision.
+// typed JSON boundary: node validates and extracts PATH, the sink owns the path decision. The pure policy core lives
+// in node/agentexec/claude (ApplyPowerShellSettingsPolicy).
 func claudePowerShellPolicy(settings map[string]any, pwsh string) error {
-	env, ok := settings["env"].(map[string]any)
-	if settings["env"] != nil && !ok {
-		return errors.New("Claude settings.env must be an object")
-	}
-	if env == nil {
-		env = map[string]any{}
-	}
-	settingsPath, hasSettingsPath := "", false
-	for key, value := range env {
-		if strings.EqualFold(key, "PATH") {
-			path, valid := value.(string)
-			if !valid {
-				return errors.New("Claude settings PATH must be a string")
-			}
-			settingsPath, hasSettingsPath = path, true
-			delete(env, key)
-		}
-	}
-	env[claudePowerShellToolEnv] = "1"
-	env["PATH"] = claude.ResolvePowerShellPath(settingsPath, os.Getenv("PATH"), pwsh, hasSettingsPath)
-	settings["env"], settings["defaultShell"] = env, "powershell"
-	return nil
+	return claude.ApplyPowerShellSettingsPolicy(settings, pwsh)
 }
 
 func claudePowerShellSettings(ctx context.Context, dir, settings, cwd, home string) (string, error) {
