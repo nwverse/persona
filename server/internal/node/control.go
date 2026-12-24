@@ -780,7 +780,7 @@ func (n *Node) retypeStart(ctx context.Context, pane string, typed *typedStart) 
 	if err := n.settleShell(ctx, pane); err != nil {
 		return err
 	}
-	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && shellContinuation.MatchString(lastLine(shown)) {
+	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && nodekit.ShellContinuation(lastLine(shown)) {
 		_ = n.sendKeys(ctx, pane, "ctrl+c")
 		if err := n.settleShell(ctx, pane); err != nil {
 			return err
