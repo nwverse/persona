@@ -536,7 +536,8 @@ one stylesheet.
   as for any other file. A page that needs the file fails as when its own script is gone (`src/lib/chunk-recovery.ts`):
   the page reloads once by itself, at its own address, which links the whole file from the start, and shows **This page
   didn't load** when it fails again. Until the file is in, what the conversation, a side panel or a dialog loads later
-  can lack some rules, a few spacings mostly. Tests: `src/views/missing-styles.test.tsx`.
+  can lack some rules: a few spacings mostly, but an extension's graph stays blank until then. Tests:
+  `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.
