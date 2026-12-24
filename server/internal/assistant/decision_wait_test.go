@@ -394,14 +394,16 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 				on = !on
 				briefingOn(s, on)
 			}
-			if a := askOf(s, todo.ID); a.ForBriefing && rapid.IntRange(0, 29).Draw(rt, "a briefing brings it") == 0 {
+			if a := askOf(s, todo.ID); (a.ForBriefing || a.Unpushed || !a.RaisedAt.IsZero()) && rapid.IntRange(0, 29).Draw(rt, "a briefing brings it") == 0 {
 				facts := &briefFacts{Accept: []modapi.BriefBoardRow{{ID: todo.ID, Asked: a.AskedAt}}}
 				if rapid.Bool().Draw(rt, "on its card") {
 					s.briefAsked(facts, []string{todo.ID})
 				} else {
 					s.briefListed(facts)
 				}
-				told = h
+				if last = h; told == never { // it counts as the push that was due
+					told = h
+				}
 			}
 			unheard = immersive()
 			s.sweepDecisionDeadlines(time.Now())

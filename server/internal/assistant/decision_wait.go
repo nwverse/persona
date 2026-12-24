@@ -182,6 +182,14 @@ func (s *Service) endWait(ctx context.Context, id string, asked, pushed time.Tim
 	return false
 }
 
+// toldByBriefing: a briefing brought decision a to the owner now, on its card or in its list. It counts as the push that
+// was due: one that waited for a briefing, one whose push did not go out, and one that came back from its supervisor.
+func (a *acceptAsk) toldByBriefing() {
+	if a.ForBriefing || a.Unpushed || !a.RaisedAt.IsZero() {
+		a.ForBriefing, a.Unpushed, a.PushedAt = false, false, time.Now().UTC()
+	}
+}
+
 // briefListed: a briefing reached the owner and listed every row of f; its held decisions were put to the owner,
 // so they are not pushed later (sweepWaitingDecisions) nor sent back at once (WithOwner). Only the round the row was
 // made for counts.
@@ -192,8 +200,8 @@ func (s *Service) briefListed(f *briefFacts) {
 	b.mu.Lock()
 	if s.loadAcceptLocked(ctx) {
 		for _, r := range f.Accept {
-			if a := b.asks[r.ID]; a != nil && a.ForBriefing && a.AskedAt.Equal(r.Asked) {
-				a.ForBriefing, a.PushedAt = false, time.Now().UTC()
+			if a := b.asks[r.ID]; a != nil && a.AskedAt.Equal(r.Asked) {
+				a.toldByBriefing()
 			}
 		}
 		s.saveAcceptLocked(ctx)
