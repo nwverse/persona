@@ -109,6 +109,27 @@ describe("assistant decisions", () => {
     ]);
   });
 
+  it("hands a request to the task's supervisor when the former one is itself a task's Agent", () => {
+    const at = "2026-11-24T11:00:00Z";
+    const task = (id: string, origin: string, session_id: string, extra: Partial<Todo> = {}): Todo => ({
+      id, title: `Task ${id}`, origin, manager: "local", created_at: at, updated_at: at,
+      agents: [{ machine_id: "machine", session_id, linked_at: at }], ...extra,
+    });
+    const todos = [task("whole", "main", "former"),
+      task("part", "current", "worker", { quiet: true, phase: "needs_you", supervision: { supervisor: "current", state: "needs_user" } })];
+    const ask = question("ask", { kind: "permission", manager: "local", session_id: "worker", folded_under: "former" });
+    const input = (conversation: string) => ({ conversation, conversationMachine: "machine", main: "main", manager: "local", todos,
+      interactions: [ask], feed: [], plans: {}, lookup: makeSessionLookup([]) });
+    expect(taskDecisionCards(input("current"))).toEqual([{ interaction: ask, taskTitle: "Task part" }]);
+    expect(assistantEntries({ ...input("current"), sessions: [] }).needsYou).toEqual([
+      expect.objectContaining({ kind: "task", key: "task:part", asks: [ask] }),
+    ]);
+    expect(taskDecisionCards({ ...input("former"), includeHandoffs: true })).toEqual([
+      { interaction: ask, taskTitle: "Task part", handedOff: true },
+    ]);
+    expect([...withheldRowCards(input("former"))]).toEqual([ask]);
+  });
+
   it("keeps a task this conversation supervises when its origin is another conversation", () => {
     const time = "2026-11-24T11:00:00Z";
     const agent = { machine_id: "machine", session_id: "session", linked_at: time };

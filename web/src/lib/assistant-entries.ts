@@ -306,7 +306,7 @@ export function taskRequestRouting(todos: readonly Todo[], interactions: readonl
     const foldedUnderConversation = conversationKey !== undefined
       ? home === conversationKey && origin !== conversationKey
       : requestHome(ix) === conversation && origin !== home;
-    const taskId = ix.folded_under && !listing.has(home) && homeOf(ix.machine_id, ix.session_id);
+    const taskId = ix.folded_under && !parents.has(home) && homeOf(ix.machine_id, ix.session_id);
     const task = taskId ? tasksById.get(taskId) : undefined;
     // A handback can leave the worker folded under a former supervisor other than the task's origin.
     // Only an active binding can move an ordinary card. Independent requests keep their own fold.
