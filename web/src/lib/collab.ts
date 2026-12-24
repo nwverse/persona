@@ -117,7 +117,7 @@ export interface CollabBudget {
 /** Whether the owner may open another round of the roundtable that waits for them, and which limit stands in the way. */
 export interface CollabNextRound {
   available: boolean;
-  limit?: "max_rounds_reached" | "no_new_evidence" | (string & {});
+  limit?: "max_rounds_reached" | "no_new_evidence" | "timeout_guardrail" | "causal_budget_exhausted" | (string & {});
 }
 
 export interface CollabGroupDetail {

@@ -261,6 +261,12 @@ describe("CollabThread", () => {
     expect(button("messages.collab_advice")).toBeUndefined();
     expect(host.textContent).toContain(t("messages.collab_round_no_evidence"));
     expect(button("messages.collab_summary")).toBeDefined();
+    // Out of time, asking the chair would only end the roundtable, so nothing is offered but ending it.
+    d.next_round = { available: false, limit: "timeout_guardrail" };
+    await act(async () => button("messages.collab_summary")!.click());
+    expect(host.textContent).toContain(t("messages.collab_round_spent"));
+    expect(button("messages.collab_summary")).toBeUndefined();
+    expect(button("messages.collab_end")).toBeDefined();
   });
 
   it("shows no controls to a read-only viewer", async () => {

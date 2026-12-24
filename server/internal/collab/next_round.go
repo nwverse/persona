@@ -2,7 +2,6 @@ package collab
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/collabwire"
@@ -32,9 +31,19 @@ func awaitsOwner(run collabwire.GroupRun) bool {
 		run.StopReason == "" && run.RoundtablePhase == collabwire.RoundtablePhaseFeedbackWindow && run.ActiveTurn == nil
 }
 
-// roundLimitLocked is the limit another round would break, or "": the number of rounds, or consecutive rounds without
-// new evidence, the current one included. Evidence is what members cite and what the owner attaches as a note.
+// roundLimitLocked is the limit another round would break, or "": the run's time, the budget, the number of rounds, or
+// consecutive rounds without new evidence, the current one included. Evidence is what members cite and what the owner
+// notes on a message of that round.
 func (e *Engine) roundLimitLocked(ctx context.Context, run collabwire.GroupRun) (collabwire.RunStopReason, error) {
+	now := e.now()
+	if !run.DeadlineAt.IsZero() && !now.Before(run.DeadlineAt) {
+		return collabwire.RunStopReasonTimeoutGuardrail, nil
+	}
+	if spent, err := e.budgetSpentLocked(ctx, run.GroupID, run.ID, now); err != nil {
+		return "", err
+	} else if spent {
+		return collabwire.RunStopReasonCausalBudgetExhausted, nil
+	}
 	if run.Policy.MaxRounds > 0 && run.CurrentRound >= run.Policy.MaxRounds {
 		return collabwire.RunStopReasonMaxRoundsReached, nil
 	}
@@ -86,18 +95,14 @@ func (e *Engine) NextRound(ctx context.Context, groupID collabwire.GroupID, runI
 		}
 	}
 	var next collabwire.GroupRun
-	var stopped error
-	err = e.commitTurnChange(func() error {
-		next, stopped = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: groupID, RunID: runID, ChairID: actorID, NextSpeakerOrder: order}, "")
-		if errors.Is(stopped, ErrGuardrailTripped) {
-			return nil // the run ran out of time: that stop is saved
-		}
-		return stopped
+	err = e.commitTurnChange(func() (err error) {
+		next, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: groupID, RunID: runID, ChairID: actorID, NextSpeakerOrder: order}, "")
+		return err
 	})
 	if err != nil {
 		return collabwire.GroupRun{}, err
 	}
-	return next, stopped
+	return next, nil
 }
 
 // commitAdvice posts the chair's suggestion and gives the decision back to the owner.

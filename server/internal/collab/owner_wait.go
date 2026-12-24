@@ -81,15 +81,18 @@ func (x *Executor) send(ctx context.Context, req collabwire.TurnDispatchRequest)
 		dispatch, err = approver.ApproveTurn(waitCtx, req)
 		expired := ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded)
 		stop()
+		// However the wait ended: a chair whose suggestion was declined leaves the run going.
+		approved, ended := x.engine.endOwnerWait(ctx, permit, since)
 		if expired {
 			return none, context.DeadlineExceeded
 		}
 		if err != nil {
 			return none, err
 		}
-		if permit, err = x.engine.endOwnerWait(ctx, permit, since); err != nil {
-			return none, err
+		if ended != nil {
+			return none, ended
 		}
+		permit = approved
 	}
 	budget, err := x.engine.TurnBudgetFor(ctx, permit)
 	if err != nil {

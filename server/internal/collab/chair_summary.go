@@ -123,7 +123,8 @@ func (x *Executor) askChair(groupID collabwire.GroupID, runID collabwire.GroupRu
 }
 
 // chairTurn gives runID's chair one turn: its closing summary, or its suggestion (advice). A summary that fails ends the
-// run; a suggestion that fails leaves the decision with the owner.
+// run; a suggestion that fails leaves the decision with the owner. A restart ends the run either way, as for any turn
+// under way.
 func (x *Executor) chairTurn(groupID collabwire.GroupID, runID collabwire.GroupRunID, language string, advice bool) (result error) {
 	ctx, e := x.ctx, x.engine
 	run, err := e.GetRun(ctx, runID)

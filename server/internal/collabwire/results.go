@@ -47,7 +47,7 @@ type RevisionResult struct {
 }
 
 // NextRoundOffer tells a client whether the owner may open another round of the roundtable that waits for them. Limit
-// is what stands in the way when not: max_rounds_reached or no_new_evidence.
+// is what stands in the way when not: max_rounds_reached, no_new_evidence, timeout_guardrail or causal_budget_exhausted.
 type NextRoundOffer struct {
 	Available bool          `json:"available"`
 	Limit     RunStopReason `json:"limit,omitempty"`

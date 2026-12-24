@@ -49,12 +49,13 @@ When every speaker of a round has answered, the roundtable waits for the owner (
 - **Another round** (`POST …/runs/{run}/next-round`, optional `order`) is the owner's decision alone.
 - **The chair's suggestion** (`POST …/runs/{run}/advice`) is an approved chair turn whose answer is posted as an
   ordinary message. It decides nothing, and names in it wake nobody. A suggestion that fails leaves the roundtable
-  waiting.
+  waiting; a restart while it is under way ends the run, as for any other turn.
 - **The summary** (`POST …/runs/{run}/summary`) closes the roundtable.
 
 `max_rounds` (3) and `max_no_evidence_rounds` (2) hold for the owner too. A refused round changes nothing, so the summary
-stays possible. Evidence is a member's evidence reference or an evidence note on a message; members' answers carry no
-references yet, so in practice the owner's evidence note is what allows a third round. The group's detail reports
+stays possible. Evidence is a member's evidence reference or an evidence note on a message of the current round; members'
+answers carry no references yet, so in practice the owner's evidence note is what allows a third round. A run that is
+out of time or budget offers no round either. The time the owner takes between rounds counts toward the run's limit. The group's detail reports
 `next_round` (`available`, and the `limit` in the way), and clients only show it.
 
 ## The review panel

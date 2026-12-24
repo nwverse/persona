@@ -214,16 +214,52 @@ func TestFailedSuggestionLeavesTheRoundtableWaiting(t *testing.T) {
 	}
 }
 
-// Running out of time is saved, as every other way into it is.
-func TestNextRoundAfterTheDeadlineStopsTheRun(t *testing.T) {
-	clock := &slowClock{now: time.Now().UTC()}
-	eng, _, _, run := newWaitingTable(t, WithClock(clock.Now))
-	clock.pass(time.Hour)
-	if _, err := eng.NextRound(t.Context(), run.GroupID, run.ID, "owner", nil); !errors.Is(err, ErrGuardrailTripped) {
-		t.Fatalf("err = %v", err)
+// Out of time or budget, the offer says so and a refused round leaves the run as it is.
+func TestNextRoundWithoutTimeOrBudget(t *testing.T) {
+	refused := func(t *testing.T, eng *Engine, run collabwire.GroupRun, limit collabwire.RunStopReason) {
+		t.Helper()
+		if o := offer(t, eng, run.ID); o == nil || o.Available || o.Limit != limit {
+			t.Fatalf("offer = %+v, want refused by %s", o, limit)
+		}
+		if _, err := eng.NextRound(t.Context(), run.GroupID, run.ID, "owner", nil); !errors.Is(err, ErrGuardrailTripped) {
+			t.Fatalf("err = %v", err)
+		}
+		if after, err := eng.GetRun(t.Context(), run.ID); err != nil || !awaitsOwner(after) {
+			t.Fatalf("run = %+v, %v", after, err)
+		}
+	}
+	t.Run("time", func(t *testing.T) {
+		clock := &slowClock{now: time.Now().UTC()}
+		eng, _, _, run := newWaitingTable(t, WithClock(clock.Now))
+		clock.pass(time.Hour)
+		refused(t, eng, run, collabwire.RunStopReasonTimeoutGuardrail)
+	})
+	t.Run("budget", func(t *testing.T) {
+		eng, _, x, run := newWaitingTable(t, WithGroupBudget(collabwire.GroupBudget{MaxGroupHops: 3}))
+		if err := adviseRun(t, x, run.GroupID, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, eng, run, collabwire.RunStopReasonCausalBudgetExhausted)
+	})
+}
+
+// Declining the chair's card gives back exactly the time it was open, not the whole wait it could have had.
+func TestDecliningASuggestionDoesNotStretchTheRun(t *testing.T) {
+	eng, tr, x, group := newApprovingTable(t, time.Minute, 0)
+	run := startTable(t, eng, group)
+	x.Wait()
+	waiting, err := eng.GetRun(t.Context(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.answer = ErrDispatchDenied
+	for range 3 {
+		if err := adviseRun(t, x, group, run.ID); !errors.Is(err, ErrDispatchDenied) {
+			t.Fatal(err)
+		}
 	}
 	after, err := eng.GetRun(t.Context(), run.ID)
-	if err != nil || after.StopReason != collabwire.RunStopReasonTimeoutGuardrail {
-		t.Fatalf("run = %+v, %v", after, err)
+	if got := after.DeadlineAt.Sub(waiting.DeadlineAt); err != nil || !awaitsOwner(after) || got != 3*time.Minute {
+		t.Fatalf("three one-minute cards moved the deadline by %v; run %+v, %v", got, after, err)
 	}
 }

@@ -13,10 +13,20 @@ export interface CollabRoundControlsProps {
   onSummary: () => void;
 }
 
+function limitText(limit?: string) {
+  switch (limit) {
+    case "no_new_evidence": return t("messages.collab_round_no_evidence");
+    case "timeout_guardrail":
+    case "causal_budget_exhausted": return t("messages.collab_round_spent");
+    default: return t("messages.collab_round_limit");
+  }
+}
+
 export function CollabRoundControls({ next, busy, onNextRound, onAdvice, onSummary }: CollabRoundControlsProps) {
   const prompt = !next ? t("messages.collab_summary_prompt")
-    : next.available ? t("messages.collab_round_prompt")
-      : next.limit === "no_new_evidence" ? t("messages.collab_round_no_evidence") : t("messages.collab_round_limit");
+    : next.available ? t("messages.collab_round_prompt") : limitText(next.limit);
+  // Without time or budget the chair cannot be asked either: the request would only end the roundtable.
+  const spent = next?.limit === "timeout_guardrail" || next?.limit === "causal_budget_exhausted";
   return (
     <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
       <span className="text-submeta text-ink-2">{prompt}</span>
@@ -32,10 +42,12 @@ export function CollabRoundControls({ next, busy, onNextRound, onAdvice, onSumma
           </Button>
         </>
       )}
-      {/* asks the chair for the closing summary; its message still needs the owner's approval */}
-      <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={onSummary}>
-        {t("messages.collab_summary")}
-      </Button>
+      {!spent && (
+        /* asks the chair for the closing summary; its message still needs the owner's approval */
+        <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={onSummary}>
+          {t("messages.collab_summary")}
+        </Button>
+      )}
     </div>
   );
 }
