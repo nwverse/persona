@@ -25,11 +25,6 @@ func (s *Service) decisionWaits(ctx context.Context, why string, deadline time.T
 	return directionwake.Waits(deadline, reversible, neverDefault(why), s.briefingDue(ctx, now), now)
 }
 
-// cannotUndo keeps the historical root predicate for callers; the rule lives in directionwake.
-func cannotUndo(why string, deadline time.Time, reversible bool) bool {
-	return directionwake.CannotUndo(deadline, reversible, neverDefault(why))
-}
-
 // briefingDue is when the next daily routine with facts runs after now, zero when none is on: the
 // routines the questions that can wait count on (laterBriefed).
 func (s *Service) briefingDue(ctx context.Context, now time.Time) time.Time {
@@ -122,7 +117,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 			continue // not known: the next sweep asks again
 		}
 		if dismissed {
-			if a.ForBriefing {
+			if a.RaisedAt.IsZero() {
 				s.endWait(ctx, id, a.AskedAt, time.Time{})
 			}
 			continue

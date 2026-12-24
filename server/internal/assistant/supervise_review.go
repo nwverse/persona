@@ -808,7 +808,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if (a.CanWait || autoHoldReversible) && mayRaiseDecision {
 		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
 		if !a.CanWait {
-			if !held && !cannotUndo(decision.WhyOwner, decisionDeadline, reversible) {
+			if !held && !directionwake.CannotUndo(decisionDeadline, reversible, neverDefault(decision.WhyOwner)) {
 				held = true
 			}
 			notHeld = ""

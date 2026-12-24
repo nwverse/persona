@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -260,10 +261,10 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 
 // askRisk is open when answering requires the owner's terminal, cannot be undone, is visible to others,
 // triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
-// cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
+// CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, neverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe

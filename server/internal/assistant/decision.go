@@ -323,6 +323,12 @@ func backgroundText(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	return permconfirm.DecisionBackgroundText(l, loc, a.OutsideID, string(outsideKind(a)), a.OutsideSource, a.OutsideBackground, a.Stands, a.From, briefByLeader, briefByRoutine, briefByHub)
 }
 
+// neverTaken: decision a has no deadline, and nothing but the owner's answer ends it.
+func neverTaken(a *acceptAsk) bool {
+	return a.Deadline.IsZero() && (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) ||
+		optionFollowUpMessage(a, 0) != nil || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed)
+}
+
 // decisionLines are what a decision adds to its push and its card below the verdict and the recommendation: the
 // background, each option with what it leads to, what waiting costs, and that it is never taken by default.
 func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
@@ -333,8 +339,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
-	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
+	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, neverTaken(a), func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return findingDropNotice(l, i, o)
 		}
@@ -1044,9 +1049,11 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 			s.logf("task %s: decision: save: %v", w.todo, err)
 			continue
 		}
+		raised := copyAcceptAsk(cur)
 		b.mu.Unlock()
 		s.askChanged(ctx)
 		if at.IsZero() {
+			s.updateAskCards(ctx, w.todo, raised) // its card no longer promises a default
 			s.logf("task %s: its decision was with its supervisor for %s and was not raised again: back in Needs you", w.todo, schedule.HumanDuration(now.Sub(a.RecheckAt)))
 			continue
 		}

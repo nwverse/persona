@@ -284,10 +284,15 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 // Let lie by its supervisor, a round is the owner's again in the stored state too, and takes their answer.
 func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
 	s, f, todo := newSupervisedServiceOn(t, todoTestDB(t))
-	_, recheckedAt := recheckPendingDecision(t, s, f, todo, dropTableDecision())
+	args := rolloutDecision()
+	args["deadline"], args["reversible"] = "48h", true
+	_, recheckedAt := recheckPendingDecision(t, s, f, todo, args)
 	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
 	requireRefreshOwnerFacing(t, s, todo.ID)
-	if rec := answerAsk(s, todo.ID, map[string]string{"option": "先导出再删"}); rec.Code != http.StatusOK {
+	if card := s.acceptCard(t.Context(), todoNow(s, todo.ID), *askOf(s, todo.ID), false).JSON(); !strings.Contains(card, "不会默认执行") {
+		t.Errorf("its card still promises a default: %s", card)
+	}
+	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
 		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
 	}
 	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
