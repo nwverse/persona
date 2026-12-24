@@ -307,7 +307,7 @@ func (c *syncRun) make(ctx context.Context, b syncBinding, projects map[string]s
 	if !b.Sent.IsZero() {
 		var found []syncDirection
 		for _, d := range directions {
-			if d.External && !d.Ended && oneLine(d.Name) == strings.TrimSpace(name) && !slices.Contains(b.Known, d.ID) && !c.bound(d.ID) {
+			if d.External && !d.Ended && oneLine(d.Name) == strings.TrimSpace(name) && !slices.Contains(b.Known, d.ID) && !bound(c.st, "", d.ID) {
 				found = append(found, d)
 			}
 		}
@@ -349,15 +349,6 @@ func (c *syncRun) gotDirection(b *syncBinding, d syncDirection) error {
 	b.DirectionID, b.Direction, b.DirectionNow = d.ID, oneLine(d.Name), oneLine(d.Name)
 	b.Make, b.Notice, b.Known = "", "", nil
 	return c.saveBinding(*b)
-}
-
-func (c *syncRun) bound(directionID string) bool {
-	for _, b := range c.st.Bindings {
-		if b.DirectionID == directionID {
-			return true
-		}
-	}
-	return false
 }
 
 // heardDirection is a direction's change: one that ended has cleared its to-dos' labels.

@@ -210,7 +210,16 @@ func (a *app) bindAction(ctx context.Context, t *texts, s *todoSync, cur syncSta
 		if err != nil {
 			return err
 		}
-		return s.store.settings(func(st *syncState) {
+		// Both sides were asked in between: another press may have bound either end by now.
+		return s.store.settingsIf(func(st syncState) error {
+			if st.Org != cur.Org || st.TeamID != cur.TeamID || bound(st, b.ProjectID, b.DirectionID) {
+				return errors.New(t.s("bind.taken"))
+			}
+			if len(st.Bindings) >= bindMost {
+				return errors.New(t.s("bind.full"))
+			}
+			return nil
+		}, func(st *syncState) {
 			if st.Bindings == nil {
 				st.Bindings = map[string]syncBinding{}
 			}
@@ -237,12 +246,23 @@ func (a *app) bindAction(ctx context.Context, t *texts, s *todoSync, cur syncSta
 		case "bind-name":
 			b.UseName = true
 		case "bind-seen":
-			b.Project = b.ProjectNow
+			// Both names as they were last seen: only a rename made from here on is one.
+			b.Project, b.Direction, b.UseName = b.ProjectNow, b.DirectionNow, false
 		case "bind-retry":
 			b.Notice, b.Sent, b.Known = "", time.Time{}, nil
 		}
 		st.Bindings[id] = b
 	})
+}
+
+// bound reports whether a binding has this project or this direction, whichever is given.
+func bound(st syncState, project, direction string) bool {
+	for _, b := range st.Bindings {
+		if project != "" && b.ProjectID == project || direction != "" && b.DirectionID == direction {
+			return true
+		}
+	}
+	return false
 }
 
 // newBinding checks what the owner chose against both sides as they are now. It is off.
@@ -269,7 +289,7 @@ func (a *app) newBinding(ctx context.Context, t *texts, s *todoSync, cur syncSta
 		b.ProjectID, b.Make = newUUID(), bindProject
 	} else {
 		i := slices.IndexFunc(projects, func(p syncProject) bool { return p.ID == project })
-		if _, taken := cur.Bindings[project]; i < 0 || taken {
+		if i < 0 || bound(cur, project, "") {
 			return syncBinding{}, errors.New(t.s("bind.taken"))
 		}
 		b.Project = oneLine(projects[i].Name)
@@ -285,10 +305,7 @@ func (a *app) newBinding(ctx context.Context, t *texts, s *todoSync, cur syncSta
 		b.DirectionID, b.Make, b.Under = "", bindDirection, under
 	} else {
 		d, ok := directions[direction]
-		for _, o := range cur.Bindings {
-			ok = ok && o.DirectionID != direction
-		}
-		if !ok || d.Ended {
+		if !ok || d.Ended || bound(cur, "", direction) {
 			return syncBinding{}, errors.New(t.s("bind.taken"))
 		}
 		b.Direction = oneLine(d.Name)

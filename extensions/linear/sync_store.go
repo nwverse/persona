@@ -234,8 +234,17 @@ func (s *syncStore) updateAt(gen int, change func(*syncState)) error {
 
 // settings saves new settings and ends every run begun under the old ones in one step.
 func (s *syncStore) settings(change func(*syncState)) error {
+	return s.settingsIf(func(syncState) error { return nil }, change)
+}
+
+// settingsIf is settings, unless refuse finds a reason in the state it would be made on. A
+// refused change leaves the runs begun before it alone.
+func (s *syncStore) settingsIf(refuse func(syncState) error, change func(*syncState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := refuse(s.st); err != nil {
+		return err
+	}
 	s.gen++
 	return s.apply(change)
 }

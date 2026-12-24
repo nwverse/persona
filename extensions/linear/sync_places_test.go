@@ -576,6 +576,91 @@ func TestBindingRefusals(t *testing.T) {
 	}
 }
 
+// Two presses overlap when both have read the two sides before either is saved.
+func TestOverlappingPressesBindOnce(t *testing.T) {
+	for name, press := range map[string][2]map[string]string{
+		"two projects, one direction":        {{"bind_project": "proj-1", "bind_direction": "dir-1"}, {"bind_project": "proj-2", "bind_direction": "dir-1"}},
+		"one project, two directions":        {{"bind_project": "proj-1", "bind_direction": "dir-1"}, {"bind_project": "proj-1", "bind_direction": "dir-2"}},
+		"a new project for one direction":    {{"bind_project": bindNew, "bind_direction": "dir-1"}, {"bind_project": bindNew, "bind_direction": "dir-1"}},
+		"a new direction for one project":    {{"bind_project": "proj-1", "bind_direction": bindNew, "bind_under": "kb-home"}, {"bind_project": "proj-1", "bind_direction": bindNew, "bind_under": "kb-home"}},
+		"a new project and one that existed": {{"bind_project": bindNew, "bind_direction": "dir-1"}, {"bind_project": "proj-1", "bind_direction": "dir-1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSyncWorld(t)
+			w.on(syncAuto, false, false)
+			for _, x := range []string{"1", "2"} {
+				w.project("proj-"+x, "Project "+x)
+				w.direction("dir-"+x, "Direction "+x)
+			}
+			before, _ := w.a.sync.store.snapshot()
+			w.do("bind-add", press[0])
+			for id := range w.state().Bindings {
+				w.do("bind-on", map[string]string{"id": id})
+			}
+			w.mustRun()
+			first := w.state().Bindings
+			projects, directions, gen := len(w.projects), len(w.directions), w.a.sync.store.generation()
+			if err := w.a.bindAction(t.Context(), textsFor("en"), w.a.sync, before, "bind-add", press[1]); err == nil {
+				t.Error("the second press was taken")
+			}
+			if w.a.sync.store.generation() != gen {
+				t.Error("a refused press stopped the run of the first one")
+			}
+			w.mustRun()
+			if got := w.state().Bindings; string(mustJSON(got)) != string(mustJSON(first)) {
+				t.Errorf("the first binding changed: %+v, want %+v", got, first)
+			}
+			if len(w.projects) != projects || len(w.directions) != directions {
+				t.Errorf("%d projects and %d directions, want %d and %d", len(w.projects), len(w.directions), projects, directions)
+			}
+		})
+	}
+	t.Run("another team meanwhile", func(t *testing.T) {
+		w := newSyncWorld(t)
+		w.on(syncAuto, false, false)
+		w.project("proj-1", "Project")
+		w.direction("dir-1", "Direction")
+		before, _ := w.a.sync.store.snapshot()
+		w.press(func(st *syncState) { st.TeamID = "team-b" })
+		if err := w.a.bindAction(t.Context(), textsFor("en"), w.a.sync, before, "bind-add", map[string]string{"bind_project": "proj-1", "bind_direction": "dir-1"}); err == nil {
+			t.Fatal("bound a project of the team before")
+		}
+	})
+}
+
+// "Leave as is" writes neither name, whatever was asked before, until one of them changes again.
+func TestLeavingBothNames(t *testing.T) {
+	for _, asked := range []bool{false, true} {
+		w := newPlaces(t)
+		w.mustRun()
+		w.edit(func() { w.projects["proj-a"].Name = "Linear's words"; w.directions["dir-a"].Name = "Persona's words" })
+		w.mustRun()
+		if asked { // pressed first, and not carried out yet
+			w.do("bind-name", map[string]string{"id": "proj-a"})
+		}
+		w.do("bind-seen", map[string]string{"id": "proj-a"})
+		w.quiet()
+		names := func(project, direction string) {
+			t.Helper()
+			if p, d := w.projects["proj-a"].Name, w.directions["dir-a"].Name; p != project || d != direction {
+				t.Fatalf("asked=%v: %q and %q, want %q and %q", asked, p, d, project, direction)
+			}
+		}
+		names("Linear's words", "Persona's words")
+		w.a.invalidate()
+		if v, err := w.a.render(t.Context(), uiReq("en", 18, pageState{Tab: tabSync})); err != nil || strings.Contains(viewJSON(t, v), "Linear renamed the project") {
+			t.Fatalf("asked=%v: still shown, %v", asked, err)
+		}
+		w.edit(func() { w.projects["proj-a"].Name = "Linear's new words" })
+		w.quiet() // shown again, not written
+		names("Linear's new words", "Persona's words")
+		w.do("bind-seen", map[string]string{"id": "proj-a"})
+		w.edit(func() { w.directions["dir-a"].Name = "Persona's new words" })
+		w.mustRun()
+		names("Persona's new words", "Persona's new words")
+	}
+}
+
 func TestBindingViewsCheck(t *testing.T) {
 	w := newPlaces(t)
 	w.project("proj-c", "Project a") // a name twice
