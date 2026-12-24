@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	standardMessages "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -32,6 +33,9 @@ import (
 // TestMain doubles as a plugin: re-run with PERSONA_TEST_PLUGIN=1 the test binary serves on PERSONA_PLUGIN_SOCKET.
 // Otherwise the tests run on a database of their own (dbtest, #583).
 func TestMain(m *testing.M) {
+	// The GitHub fixture's child process (githubtest.Start) serves here, not from an init function: the program it
+	// looks up is registered by modules/all's init, which this package's own init may run before.
+	githubtest.RunChild()
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "drain" {
 		serveDrainWorker()
 		return
