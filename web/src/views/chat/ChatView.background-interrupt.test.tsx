@@ -133,6 +133,9 @@ beforeEach(() => {
   transcript.streamEndedThrough = undefined;
   vi.spyOn(feed, "useTranscript").mockReturnValue(transcript as ReturnType<typeof feed.useTranscript>);
   vi.spyOn(store, "getSession").mockImplementation((mid, sid) => captured.sessions[sessionKey(mid, sid)]);
+  // The interrupt callback gates on the live connection state, not on a render's snapshot: read it through the same knob.
+  const realGetState = store.getState;
+  vi.spyOn(store, "getState").mockImplementation(() => ({ ...realGetState(), conn: captured.conn }));
   vi.spyOn(store, "useStore").mockImplementation((select) =>
     select({
       ...store.getState(),
@@ -438,6 +441,89 @@ describe("Background-task recovery and real interrupt contracts (#32423)", () =>
   });
 });
 
+describe("Header overflow Interrupt follows the hub's connection (PR #39438 follow-up)", () => {
+  const moreButton = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
+  const interruptRow = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role^="menuitem"]')]
+    .find((row) => row.textContent?.includes(t("chat-chatview.interrupt")));
+  const menuOpen = () => document.querySelector('[role="menu"]') !== null;
+  const openMore = async () => {
+    // A second click on More closes the menu it opened: start from closed so every call really opens it.
+    if (menuOpen()) {
+      await act(async () => { moreButton()!.click(); });
+      await flush();
+      expect(menuOpen()).toBe(false);
+    }
+    const more = moreButton();
+    expect(more, "the header's More button should be reachable").toBeTruthy();
+    await act(async () => { more!.click(); });
+    await flush();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(menuOpen(), "the header menu should be open").toBe(true);
+    expect(document.querySelectorAll('[role="menu"] [role^="menuitem"]').length).toBeGreaterThan(0);
+  };
+  // An agent row with interrupt, kept at its last working state while the hub goes away.
+  const workingAgent = (): Session => ({
+    machine_id: "hub",
+    session_id: "c1",
+    title: "Agent c1",
+    cwd: "/code",
+    agent: "agy",
+    source_kind: "runtime",
+    status: "working",
+    state: "working",
+    state_since: "2026-12-23T06:35:27Z",
+    capabilities: { send: true, interrupt: true },
+  } as Session);
+
+  it("hides the ⋯ Interrupt row while the hub is offline and shows it again once connected", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) interrupts.push(url);
+      return Response.json({});
+    }));
+    setSession(workingAgent());
+
+    // Online: the row is the one the turn's own Interrupt is.
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    await openMore();
+    expect(interruptRow()).toBeTruthy();
+
+    // The hub drops while the row still reads working: the ⋯ Interrupt row goes with the composer's Stop.
+    captured.conn = "offline";
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    await openMore();
+    expect(interruptRow()).toBeUndefined();
+    expect(interrupts).toEqual([]);
+  });
+
+  it("never posts an interrupt once the hub drops after the menu opened", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) interrupts.push(url);
+      return Response.json({});
+    }));
+    setSession(workingAgent());
+
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    await openMore();
+    const row = interruptRow();
+    expect(row).toBeTruthy();
+
+    // The row was drawn while online; the connection drops before the click. The callback's own gate must hold.
+    captured.conn = "offline";
+    await act(async () => { row!.click(); });
+    await flush();
+    expect(interrupts).toEqual([]);
+    expect(toastMock).not.toHaveBeenCalledWith(expect.stringContaining(t("chat-chatview.interrupt_failed", { error: "" })), "error");
+  });
+});
+
 describe("STOP_SETTLE_MS and in-flight interrupt sequence isolation (P2)", () => {
   const workingSession = (sid: string): Session => ({
     machine_id: "hub",
@@ -674,5 +760,289 @@ describe("STOP_SETTLE_MS and in-flight interrupt sequence isolation (P2)", () =>
     await act(async () => root.unmount());
     expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeUnmount);
     await act(async () => { vi.advanceTimersByTime(6_000); });
+  });
+
+  it("keeps the foreground Stop while a tool call is unresolved even when background_working is set (#40410)", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) {
+        interrupts.push(url);
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    }));
+
+    setSession({
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant",
+      cwd: "/code",
+      assistant: true,
+      status: "working",
+      state: "working",
+      state_since: "2026-12-24T07:40:52Z",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    } as Session);
+
+    // The last segment streams an interim sentence and then a long Bash call whose result has not arrived yet.
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Trace the lineage", ts: "2026-12-24T07:39:48Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "能查血缘。先看宽表的返回结构。", ts: "2026-12-24T07:40:28Z" },
+      { id: "a1#1", seq: 3, role: "assistant", kind: "tool_use", tool_use_id: "call-long-bash", tool_name: "Bash",
+        tool_input: { command: "python3 crawl.py" }, ts: "2026-12-24T07:40:52Z" },
+    ] as Item[];
+
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    // The turn is still foreground work: the composer Stop stays and Esc interrupts, instead of the finished-row action bar.
+    expect(stopBtn()).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).toEqual(["/api/v1/sessions/hub/c1/interrupt"]);
+
+    // Once the tool result lands, the same hub flag folds the turn as background-only and Stop disappears.
+    transcript.items = [
+      ...transcript.items,
+      { id: "u2#0", seq: 4, role: "user", kind: "tool_result", tool_use_id: "call-long-bash",
+        content: "Exit code 1\nDone", ts: "2026-12-24T07:43:43Z" } as Item,
+    ];
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(stopBtn()).toBeNull();
+  });
+
+  it("hides Stop and does not interrupt when an interrupted turn leaves a resultless tool while background work runs (#40411 follow-up)", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) {
+        interrupts.push(url);
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    }));
+
+    setSession({
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant",
+      cwd: "/code",
+      assistant: true,
+      status: "working",
+      state: "working",
+      state_since: "2026-12-24T08:05:00Z",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    } as Session);
+
+    // The user interrupted the turn while the Bash call was unresolved; the hub records the canonical Interrupted
+    // notice and closes the turn, but the tool_use stays without a result (share_projection_test.go).
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Run the long suite", ts: "2026-12-24T08:04:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Starting the tests.", ts: "2026-12-24T08:04:10Z" },
+      { id: "a1#1", seq: 3, role: "assistant", kind: "tool_use", tool_use_id: "call-interrupted-bash", tool_name: "Bash",
+        tool_input: { command: "npm test -- --run" }, ts: "2026-12-24T08:04:12Z" },
+      { id: "n1#0", seq: 4, role: "system", kind: "notice", text: "Interrupted", ts: "2026-12-24T08:05:00Z" }, // i18n-ignore: transcript marker
+    ] as Item[];
+
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    // The closing notice wins over the missing tool result: only the background task is running, so no Stop and Esc
+    // must not POST /interrupt (the hub rejects a plain interrupt of a background-only turn with turn_over_background).
+    expect(stopBtn()).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).toEqual([]);
+  });
+
+  it("keeps Stop for a genuinely running foreground tool with background work and no closing record (#40411 follow-up)", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) {
+        interrupts.push(url);
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    }));
+
+    setSession({
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant",
+      cwd: "/code",
+      assistant: true,
+      status: "working",
+      state: "working",
+      state_since: "2026-12-24T08:10:00Z",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    } as Session);
+
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Keep watching the build", ts: "2026-12-24T08:09:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "call-live-bash", tool_name: "Bash",
+        tool_input: { command: "tail -f build.log" }, ts: "2026-12-24T08:10:00Z" },
+    ] as Item[];
+
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    expect(stopBtn()).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).toEqual(["/api/v1/sessions/hub/c1/interrupt"]);
+  });
+
+  it("shows Stop again when a new foreground turn starts after the interrupted resultless tool (#40411 follow-up)", async () => {
+    const interrupts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) {
+        interrupts.push(url);
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    }));
+
+    setSession({
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant",
+      cwd: "/code",
+      assistant: true,
+      status: "working",
+      state: "working",
+      state_since: "2026-12-24T08:15:00Z",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    } as Session);
+
+    // The interrupted turn stays in the transcript, then the user starts a new turn whose tool is genuinely running.
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Run the long suite", ts: "2026-12-24T08:04:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "call-interrupted-bash", tool_name: "Bash",
+        tool_input: { command: "npm test -- --run" }, ts: "2026-12-24T08:04:12Z" },
+      { id: "n1#0", seq: 3, role: "system", kind: "notice", text: "Interrupted", ts: "2026-12-24T08:05:00Z" }, // i18n-ignore: transcript marker
+      { id: "u2#0", seq: 4, role: "user", kind: "text", text: "Now inspect the hang instead", ts: "2026-12-24T08:14:00Z" },
+      { id: "a2#0", seq: 5, role: "assistant", kind: "tool_use", tool_use_id: "call-new-bash", tool_name: "Bash",
+        tool_input: { command: "ps aux | grep node" }, ts: "2026-12-24T08:15:00Z" },
+    ] as Item[];
+
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    expect(stopBtn()).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).toEqual(["/api/v1/sessions/hub/c1/interrupt"]);
+  });
+});
+
+describe("foreground work after a background task wakes the Assistant", () => {
+  const wakeAt = "2026-12-24T08:20:00Z";
+  const interruptPath = "/api/v1/sessions/hub/c1/interrupt";
+  const interrupts = vi.fn();
+  const oldTool: Item = {
+    id: "a1#1", seq: 3, role: "assistant", kind: "tool_use", tool_use_id: "old-bash", tool_name: "Bash",
+    tool_input: { command: "sleep 30" },
+  };
+  const interrupted: Item = { id: "n1#0", seq: 4, role: "system", kind: "notice", text: "Interrupted" }; // i18n-ignore: transcript marker
+  const duration: Item = { id: "d1#0", seq: 4, role: "system", kind: "turn_duration" as Item["kind"] };
+  const wake: Item = {
+    id: "w1#0", seq: 5, role: "system", kind: "notice", wake: true, ts: wakeAt,
+    text: "Background timer completed.",
+    task: { kind: "shell", task_id: timerTask.id, status: "completed" },
+  };
+  const checking: Item = {
+    id: "a2#0", seq: 6, role: "assistant", kind: "text", text: "Checking the timer output.",
+  };
+  const newTool: Item = {
+    id: "a2#1", seq: 7, role: "assistant", kind: "tool_use", tool_use_id: "new-bash", tool_name: "Bash",
+    tool_input: { command: "sleep 60" },
+  };
+  const thinking: Item = { id: "a2#0", seq: 6, role: "assistant", kind: "thinking", text: "Reviewing the result." };
+
+  beforeEach(() => {
+    interrupts.mockClear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/interrupt")) interrupts(String(input), init?.method);
+      return Response.json({ ok: true });
+    }));
+    setSession({
+      ...captured.sessions["hub/c1"]!,
+      assistant: true,
+      status: "working",
+      state: "working",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    });
+  });
+
+  const draw = async (...items: Item[]) => {
+    transcript.items = [...transcript.items, ...items];
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+  };
+
+  it.each([
+    { ending: "turn_duration", prior: [duration] },
+    { ending: "Interrupted with an unresolved tool", prior: [oldTool, interrupted] },
+  ])("keeps Stop and Esc for a new tool after $ending", async ({ prior }) => {
+    await draw(...prior, wake, checking, newTool);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    const liveWork = host.querySelector('[data-work-group="live"]');
+    expect.soft(liveWork?.querySelector(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
+    const interimAnswer = host.querySelector('[data-answer][data-items~="a2#0"]');
+    expect.soft(interimAnswer?.closest("[data-segment]")?.querySelector("[data-reply-bar]") ?? null).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("hides Stop after the woken turn answers and closes, even with an old unresolved tool", async () => {
+    const reply = { ...checking, text: "The timer finished successfully." };
+    await draw(oldTool, interrupted, wake, reply);
+    expect(stopBtn()).toBeNull();
+
+    await draw({ ...duration, id: "d2#0", seq: 7 });
+    expect(stopBtn()).toBeNull();
+    expect(host.querySelector('[data-work-group="live"]')).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
+  it("keeps the foreground live when the woken turn starts thinking while background work remains", async () => {
+    await draw(duration, wake, thinking);
+
+    expect(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+  });
+
+  it("uses the wake time to wait for a lagging session status", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(wakeAt) + 1_000);
+    transcript.streamEnded = true;
+    transcript.streamEndedThrough = interrupted.seq;
+    setSession({
+      ...captured.sessions["hub/c1"]!,
+      state: "idle",
+      status: "idle",
+      background_working: false,
+    });
+    await draw(oldTool, interrupted, wake, thinking);
+
+    expect(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
   });
 });

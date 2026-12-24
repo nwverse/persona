@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
@@ -39,7 +40,10 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
+	"github.com/nwverse/persona/server/internal/hub/personas"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
@@ -130,7 +134,9 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	sharing := h.sharing()
 	register(h.deviceRoutesRelayed, sharing.SharingRoutes, sharing.RegisterSiteRoutes)
 	reviewshares.RegisterOwnerRoutes(api, h.reviewOwnerDeps())
-	register(h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
+	artifactapp.RegisterRoutes(api, h.artifactRoutesDeps())
+	artifactapp.RegisterStateRoutes(api, h.artifactStateRoutesDeps())
+	register(h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
 		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
@@ -149,17 +155,23 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 					h.spacesHidden(r) && h.hiddenFromExtensions(ix)
 			})
 		}
-		writeJSON(w, map[string]any{"interactions": h.withMuted(ixs)})
+		writeJSON(w, map[string]any{"interactions": h.withMuted(h.toldTo(r).Cards(ixs))})
 	})
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
-	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
-	register(h.personaRoutes, h.lookRoutes)
+	push.RegisterRoutes(api, h.pushDeviceDeps())
+	push.RegisterWebPushRoutes(api, h.webPushDeps())
+	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingLegacyRoutes)
+	push.RegisterGradingRoutes(api, h.pushGradingDeps())
+	register(h.accountLanguageRoutes, h.fleetAutonomyRoutes)
+	httpauth.RegisterDevicePrefRoutes(api, devicePrefsHubHost{h})
+	personas.RegisterRoutes(api, h.personaDeps())
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
-	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
+	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes)
+	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
 }
@@ -307,6 +319,10 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
 			return
 		}
+		if p.ptc != nil && httpauth.PTCRouteRefused(h.apiMux, r) { // a ptc_ credential reaches the integration routes only
+			h.securityError(w, r, http.StatusForbidden, "route_forbidden", 0)
+			return
+		}
 		if public && p.ID == "" {
 			h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
 			return
@@ -369,7 +385,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			if !h.authorizeReadOnly(w, r, p) {
 				return
 			}
-		} else if !allowed(p, r.Method, r.URL.Path) {
+		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"
@@ -463,7 +479,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		r = r.WithContext(i18n.With(rctx, lang))
 		sw := &statusWriter{ResponseWriter: w, status: 200, lang: lang}
 		next.ServeHTTP(sw, r)
-		snap := slot.Snapshot()
+		snap := hubhealth.RequestSnapshot(slot, r.Pattern, sw.status, start, func() bool { return h.sourceOf(r) != sourcePublic })
 		if !longLived(r) {
 			hubhealth.FinishHTTPRequestSpan(nil, snap, h.hubID(), loggedPath(r.URL.Path), sw.status, start)
 		}
@@ -696,7 +712,7 @@ func (h *Hub) proxy(method string, params func(*http.Request) any) http.HandlerF
 func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	lang := h.requestLang(r)
 	return clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout),
-		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.withInjected(rows)))
+		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
 // sessionItems serves lazy images only when requested.
@@ -1053,60 +1069,16 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Stream each kept list to avoid copying the fleet before encoding.
-	var lists []stampedList
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	out := sessioncache.NewLegacyList(w, h.requestLang(r))
 	for _, m := range h.machinesNow() {
 		owner := h.machineOwner(m.cfg.ID)
 		if mid != "" && m.cfg.ID != mid || em != "" && owner != em || named != "" && owner != named {
 			continue
 		}
-		lists = append(lists, stampedList{h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions())), owner})
+		out.Add(h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner)
 	}
-	writeSessionLists(w, lists, h.requestLang(r))
-}
-
-// stampedList is a machine's list as kept, and the manager its sessions go out with.
-type stampedList struct {
-	list    []proto.Session
-	manager string
-}
-
-const sessionsFlushAt = 32 << 10
-
-// writeSessionLists streams bounded, manager-stamped rows without cloning the retained lists.
-func writeSessionLists(w http.ResponseWriter, lists []stampedList, lang i18n.Lang) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	var buf bytes.Buffer
-	buf.Grow(sessionsFlushAt + 8<<10)
-	buf.WriteString(`{"sessions":[`)
-	enc := json.NewEncoder(&buf) // escapes HTML, as writeJSON does
-	var scratch proto.Session
-	n := 0
-	for _, l := range lists {
-		for i := range l.list {
-			scratch = l.list[i] // a plain struct copy: the slices point into the kept list, only nilled here
-			scratch.Manager = l.manager
-			scratch.AttentionReason = sessioncache.AttentionReason(lang, scratch.AttentionReason)
-			scratch.CutLegacyList()
-			mark := buf.Len()
-			if n > 0 {
-				buf.WriteByte(',')
-			}
-			if enc.Encode(&scratch) != nil {
-				buf.Truncate(mark)
-				continue
-			}
-			buf.Truncate(buf.Len() - 1) // the '\n' Encode ends each value with
-			n++
-			if buf.Len() >= sessionsFlushAt {
-				if _, err := w.Write(buf.Bytes()); err != nil {
-					return // the client is gone
-				}
-				buf.Reset()
-			}
-		}
-	}
-	buf.WriteString("]}\n")
-	_, _ = w.Write(buf.Bytes())
+	out.Close()
 }
 
 type sessionStartRequest struct {
@@ -1708,6 +1680,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	engine := proto.EngineNames[cmp.Or(p.Host, startEngine(m.info))]
 	m.mu.Unlock()
 	res.LauncherNote = apierr.JoinNotes(h.requestLang(r), note, apierr.StartInstead(h.requestLang(r), engine, m.name(), res.Instead, res.Session))
+	if !listed && res.Session.SessionID != "" {
+		h.rememberRecentStart(m.cfg.ID, owner, res.Session)
+	}
+	res.Session = h.toldTo(r).Row(m.cfg.ID, res.Session)
 	writeJSON(w, res)
 	if p.TabName == "" && p.ResumeSessionID == "" && !desktopStartLauncher(resolvedLauncher) {
 		requested, _ := params["tab_name"].(string)
@@ -2394,7 +2370,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		listMode: who.Role != roleScoped && who.Role != roleExtension && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
 	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.machineOwner,
-		h.extensionSessionSpace, c.socketSubscribed)
+		h.extensionSessionSpace, c.socketSubscribed, h.toldTo(r).Socket())
 	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
@@ -2692,6 +2668,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			m.watcherJoined(msg.SessionID)
 			h.fleetClientsChanged()
 		}
+		h.sendLiveText(c, m.cfg.ID, msg.SessionID)
 		m.replayLiveTools(c, msg.SessionID)
 		// Watch setup can wait for the node and must leave the socket reader free.
 		go func() {
@@ -2844,9 +2821,6 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			}
 		}
 		if !more {
-			if !res.Stale() {
-				h.sendLiveText(c, m.cfg.ID, sid)
-			}
 			return
 		}
 		after = nextAfter

@@ -20,12 +20,19 @@ public nonisolated enum HTMLPageSite {
         "mp3", "wav", "ogg", "oga", "m4a", "aac", "mp4", "m4v", "webm", "mov",
     ]
 
+    /// The folder a page's address answers for: the page's folder as its computer writes it (a page named from the home
+    /// folder, `~/…`, read against `home`), or nil when the page's path is refused (`HTMLReadScope.normalize`) or named
+    /// from an unknown home folder, and then the page gets no address.
+    public static func folder(ofPage page: String, home: String?) -> String? {
+        HTMLReadScope.pageFolder(page, home: home)
+    }
+
     /// The page's address: its absolute path on the computer, percent-encoded.
     public static func address(of path: String) -> URL? {
         var c = URLComponents()
         c.scheme = scheme
         c.host = host
-        c.path = path.hasPrefix("/") ? path : "/" + path
+        c.path = PathBytes.starts(path, with: "/") ? path : "/" + path
         return c.url
     }
 
@@ -43,21 +50,24 @@ public nonisolated enum HTMLPageSite {
     /// `scope` (scripts and network both on): the file must also be one it reads, the same check as the files read in
     /// first (`HTMLReadScope.reads`), so a page in `/` or the home folder gets nothing from a subfolder either way.
     public static func file(for url: URL, folder: String, scope: HTMLReadScope? = nil) -> String? {
+        // A folder that is not a computer's absolute path (empty, relative, refused) holds nothing: never every path.
+        guard let folder = HTMLReadScope.normalize(folder) else { return nil }
         guard url.scheme?.lowercased() == scheme, url.host?.lowercased() == host,
               let encoded = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return nil }
         var parts: [String] = []
         for raw in encoded.split(separator: "/", omittingEmptySubsequences: true) {
-            guard let part = String(raw).removingPercentEncoding, !part.isEmpty, part != ".", part != "..",
-                  !part.contains("/"), !part.contains("\\"), !part.contains("\0") else { return nil }
+            // Byte by byte (`PathBytes`): an encoded separator stays one however it is followed.
+            guard let part = String(raw).removingPercentEncoding, !part.isEmpty, !PathBytes.same(part, "."), !PathBytes.same(part, ".."),
+                  !PathBytes.has(part, "/"), !PathBytes.has(part, "\\"), !PathBytes.has(part, "\0") else { return nil }
             parts.append(part)
         }
-        let root = folder.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard parts.count > root.count, Array(parts.prefix(root.count)) == root,
-              parts.dropFirst(root.count).allSatisfy({ !$0.hasPrefix(".") }),
+        let root = PathBytes.names(folder, omittingEmpty: true)
+        guard parts.count > root.count, zip(parts, root).allSatisfy({ PathBytes.same($0, $1) }),
+              parts.dropFirst(root.count).allSatisfy({ !PathBytes.starts($0, with: ".") }),
               types.contains((parts[parts.count - 1] as NSString).pathExtension.lowercased()) else { return nil }
         let joined = parts.joined(separator: "/")
         // A Windows file keeps its drive (C:/…) and a share's file its two slashes (//server/share/…).
-        let path = HTMLReadScope.drive(of: joined) != nil ? joined : (folder.hasPrefix("//") ? "//" : "/") + joined
+        let path = HTMLReadScope.drive(of: joined) != nil ? joined : (PathBytes.starts(folder, with: "//") ? "//" : "/") + joined
         if let scope, !scope.reads(path) { return nil }
         return path
     }

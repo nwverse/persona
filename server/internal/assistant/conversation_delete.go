@@ -307,8 +307,9 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	if s.devs != nil && !s.devs.Has(machine) {
 		return &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "devices-api.unknown_machine")}
 	}
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
+	machine, err := s.deletionMachine(machine, id)
+	if err != nil {
+		return err // a marker under the wrong id would leave the root and its content behind
 	}
 	if row, ok, err := s.deletedConversation(ctx, machine, id); err != nil {
 		return err
@@ -322,13 +323,9 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	cfg := s.settings(ctx)
-	if cfg.Main == id || s.isBackground(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.protected")}
-	}
-	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() || s.isLeader(ctx, id) {
-		// A lead chat is protected until its direction ends (#11392).
-		// Unpinning only changes where the chat appears.
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	seat, _ := s.activeSupervisor(ctx, id)
+	if key := convpins.DeleteProtectionKey(cfg.Main == id || s.isBackground(ctx, id), seat.IsDirection() || s.isLeader(ctx, id), convpins.HasPin(cfg.PinnedConversations, id)); key != "" {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	c, found := s.session(ctx, machine, id)
 	if !found || !c.Assistant {
@@ -437,7 +434,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	s.clearConversationOriginDevice(id)
 	s.logicalHistory().LogicalChanged()
 	s.historyWake()
-	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
+	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id), s.startingAssistants.Profiles().ForgetSession(ctx, s.store(), id, s.canonical(machine))); err != nil {
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.
@@ -459,8 +456,8 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	s.prefs.change.Lock()
 	defer s.prefs.change.Unlock()
 	machine, id := row.Machine, row.ID
-	if s.isLeader(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	if key := convpins.DeleteProtectionKey(false, s.isLeader(ctx, id), convpins.HasPin(s.settings(ctx).PinnedConversations, id)); key != "" {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
 	if st == nil {
@@ -504,6 +501,16 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	return nil
 }
 
+// deletionMachine is the id conversation id is deleted under: its root's, else the computer's current one.
+func (s *Service) deletionMachine(machine, id string) (string, error) {
+	root, err := s.readRootMachine(s.canonical(machine), id)
+	if err != nil {
+		s.logf("delete conversation %s/%s: read its root: %v", machine, short(id), err)
+		return "", i18n.Err("assistant-conversation_delete.err_unreadable")
+	}
+	return root, nil
+}
+
 func (s *Service) conversationDeleteRoutes() {
 	s.handle(assistantwire.ConversationDeletePreviewRoute, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
@@ -522,7 +529,12 @@ func (s *Service) conversationDeleteRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		count, err := st.CountConversationAssistantPages(r.Context(), s.canonical(machine), id)
+		machine, err := s.deletionMachine(machine, id) // as deleteConversation counts them
+		if err != nil {
+			apierr.Call(w, err)
+			return
+		}
+		count, err := st.CountConversationAssistantPages(r.Context(), machine, id)
 		if err != nil {
 			apierr.Call(w, err)
 			return

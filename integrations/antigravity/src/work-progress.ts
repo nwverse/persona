@@ -1,8 +1,8 @@
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { nonDaemonShell } from "./background.js";
+import { nonDaemonShell, toolName, toolString } from "./background.js";
 import { completedReply } from "./map.js";
-import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./turn-lifecycle.js";
+import { explicitInput, lastRelevantStep, liveToolStep, selectForegroundCompletion } from "./turn-lifecycle.js";
 
 interface Worker {
   proc: object | null;
@@ -250,7 +250,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
       const stat = lstatSync(generated(id, "tasks", latest.id.slice(id.length + 1) + ".log"));
       if (stat.isFile()) bytes = stat.size;
     } catch {}
-    return { task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) };
+    return [{ task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) }, latest.command] as const;
   }
 
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
@@ -278,9 +278,13 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
       (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
     const background = waiting && swarmProgress(worker, id, readStates());
-    const shell = shellSample(worker, id, tasks());
+    const [shell, shellCmd] = shellSample(worker, id, tasks()) ?? [];
     if (stage === "expired") {
-      const outcome = background ? "background" : "unknown";
+      // Release as background only when unclosed live run_command work owns the sampled shell and thinking is idle (#39600).
+      const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
+        turn.liveSteps.some(s => liveToolStep(s) && ((s.tool_calls ?? []) as { name?: unknown; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .some(c => toolName(c?.name) === "run_command" && toolString(c?.args?.CommandLine ?? c?.args?.command).trim() === shellCmd?.trim()));
+      const outcome = background || shellRelease ? "background" : "unknown";
       log(JSON.stringify({
         event: "agy_foreground_deadline",
         session: id,

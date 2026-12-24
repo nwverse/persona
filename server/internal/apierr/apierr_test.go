@@ -75,6 +75,24 @@ func TestCallNotFoundIs404(t *testing.T) {
 	}
 }
 
+func TestCallSessionImageMissingItem(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{
+		{proto.CodeNotFound, http.StatusNotFound},
+		{"", http.StatusBadGateway},
+		{"deadline", http.StatusGatewayTimeout},
+	} {
+		rec := httptest.NewRecorder()
+		err := fmt.Errorf("session.image: %w", &rpc.Error{Code: tc.code, Message: "item 5#media0 not found"})
+		body := call(t, rec, rec, err)
+		if rec.Code != tc.status || tc.code == proto.CodeNotFound && (body["code"] != tc.code || body["retryable"] != false) {
+			t.Errorf("code %q: got %d %v, want %d", tc.code, rec.Code, body, tc.status)
+		}
+	}
+}
+
 // A session's history the node can't read says why (data.reason, #11388): reason stays in the body, error is the
 // sentence for it in the request's language and detail the node's words; with no language the node's words stay the
 // error. A not_found with no or an unknown reason (an older node, a runtime's own answer, a missing file) keeps the
@@ -142,6 +160,36 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 				t.Fatalf("%s %s HTTP refusal = %v, want %q", lang, code, body, want)
 			}
 		}
+	}
+}
+
+// A start refused for its Codex wrapper script names the script in the reader's language, in the HTTP answer and in a
+// session's start_error; the same codes without a reason keep the words they had.
+func TestCodexWrapperRefusalNamesTheScript(t *testing.T) {
+	const script = "~/.local/bin/codex:3"
+	for code, reasons := range reasonKeys {
+		for reason, key := range reasons {
+			if !strings.HasPrefix(reason, "wrapper_") {
+				continue
+			}
+			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+				want := i18n.T(lang, key, i18n.Args{"script": script})
+				if !strings.Contains(want, script) || strings.Contains(want, "{") {
+					t.Fatalf("%s %s: %q does not name the script", lang, key, want)
+				}
+				refusal := &rpc.Error{Code: code, Message: "node words", Data: json.RawMessage(`{"delivered":"none","reason":"` + reason + `","script":"` + script + `"}`)}
+				rec := httptest.NewRecorder()
+				if body := call(t, langWriter{rec, lang}, rec, refusal); body["error"] != want || body["detail"] != refusal.Message {
+					t.Fatalf("%s %s %s: %v, want %q", lang, code, reason, body, want)
+				}
+				if got := Sentence(lang, code, map[string]any{"reason": reason, "script": script}); got != want {
+					t.Fatalf("%s %s %s: start error %q, want %q", lang, code, reason, got, want)
+				}
+			}
+		}
+	}
+	if got := Sentence(i18n.En, "codex_launcher", nil); got != "" {
+		t.Fatalf("a launcher refusal without a reason became %q", got)
 	}
 }
 

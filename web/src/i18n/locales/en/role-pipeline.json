@@ -65,7 +65,8 @@
   "contract_summary": "summary",
   "mini_title": "Pipeline stages",
   "swap_short": "Swap",
-  "pulse": "{count} pipelines",
+  "pulse_one": "{count} pipeline",
+  "pulse_other": "{count} pipelines",
   "pulse_rework": " · {reworks} rework",
   "direction_title": "{name} pipelines",
   "direction_summary": "{count} concurrent pipelines · {reworks} rework",
@@ -83,7 +84,8 @@
   "single_agent": "Single agent",
   "role_pipeline": "Role pipeline",
   "plan_choice_hint": "Stages run in order; each hands its contract to the next.",
-  "stages_summary": "{count} stages · {chain}",
+  "stages_summary_one": "{count} stage · {chain}",
+  "stages_summary_other": "{count} stages · {chain}",
   "default_stages": "Default stages",
   "customize": "Customize",
   "customize_done": "Done",
@@ -115,5 +117,7 @@
   "dock_pulse_queued": "Queued to start",
   "dock_pulse_review": "All stages done, ready for review",
   "dock_pulse_completed": "All stages completed",
-  "receipt_stage_ratio": "{current}/{total}"
+  "receipt_stage_ratio": "{current}/{total}",
+  "resume_rework": "Continue rework",
+  "resume_stage": "Retry stage"
 }

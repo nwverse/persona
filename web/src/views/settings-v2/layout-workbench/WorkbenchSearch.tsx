@@ -2,6 +2,7 @@
 // Consumes only lightweight catalog / resolved layout / sidebar metadata — NEVER imports preview scenes.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { t } from "../../../i18n";
+import { useComposition } from "../../../lib/ime";
 import { DEFAULT_ROW_DISPLAY } from "../../../lib/sidebar-display";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import { Icon, type IconName } from "../../../ui/icons";
@@ -50,6 +51,7 @@ const ENTRY_ALIASES: Readonly<Record<string, string>> = {
   "module/recording/online-meetings": "会议 在线会议 录音 纪要 meeting online recording オンライン会議 録音", // i18n-ignore
   "module/health/starter-prompts": "健康 引导 提示词 health starter prompts ヘルス", // i18n-ignore
   "module/health/starter-retry": "健康 重试 health retry ヘルス", // i18n-ignore
+  "module/task-workspace/direction-okr": "方向 目标 归因 看板 进度 okr direction attribution metrics 目標 貢献", // i18n-ignore
   "core/composer.reference-workspace": "引用 工作区 reference workspace ワークスペース", // i18n-ignore
   "core/composer.reference-repository": "引用 仓库 代码库 reference repository git リポジトリ", // i18n-ignore
   "core/composer.reference-role": "引用 角色 reference role ロール", // i18n-ignore
@@ -442,7 +444,12 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     [locateTarget],
   );
 
+  const ime = useComposition();
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (ime.busy(e.nativeEvent)) {
+      e.stopPropagation(); // fullscreen listens for Escape on the window
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setOpen(true);
@@ -504,6 +511,8 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
             setQuery(e.target.value);
             if (!open) setOpen(true);
           }}
+          {...ime.handlers}
+          onBlur={ime.onBlur}
           onKeyDown={handleInputKeyDown}
         />
         {query ? (

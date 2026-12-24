@@ -278,7 +278,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		if patch.SetCwd() {
 			st.Cwd = patch.Cwd()
 		}
-		if preserveOrClearPlanThen(st, prevMode, mode) {
+		if preserveOrClearPlanThen(st, prevMode, mode, false) {
 			changed = true
 		}
 		if patch.SetAppMode() {
@@ -441,7 +441,7 @@ func (d updateDeps) ApplyConversationEdit(ctx context.Context, id, mode, effort 
 			return "", codexPermissionUnavailable(ctx)
 		}
 	}
-	return n.assistantExec().ApplyAtBoundary(ctx, conversationRuntime{d, p}, id, mode, effort, codex)
+	return n.assistantExec().ApplyAtBoundary(ctx, conversationRuntime{d, p, mode}, id, mode, effort, codex)
 }
 
 // conversationRuntime pins the process selected under the settings lock.
@@ -449,13 +449,27 @@ func (d updateDeps) ApplyConversationEdit(ctx context.Context, id, mode, effort 
 type conversationRuntime struct {
 	updateDeps
 	proc *assistantProc
+	mode string // the permission mode the edit asks for, "" for none
 }
 
+// EditBlocked does not count Codex's background terminals as work, unless the mode needs a new process: that one
+// would kill them, and until then every send would be refused (errAssistantOriginBusy).
 func (r conversationRuntime) EditBlocked(id string) bool {
+	p := r.proc
 	r.n.mu.Lock()
-	same := r.proc == r.n.processes.Session(id)
+	same := p == r.n.processes.Session(id)
 	r.n.mu.Unlock()
-	return !same || r.n.conversationEditBlocked(id, r.proc)
+	if !same {
+		return true
+	}
+	if p != nil {
+		p.mu.Lock()
+		if p.onlyTerminalsLocked() && !p.releaseCompaction && len(p.controls) == 0 && !p.needsRestartForLocked(r.mode) {
+			p = nil // only what the conversation itself waits for is left to ask
+		}
+		r.proc.mu.Unlock()
+	}
+	return r.n.conversationEditBlocked(id, p)
 }
 
 func (r conversationRuntime) RetryEdit() {
@@ -773,7 +787,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 }
 func applyStoppedSettingsPatch(v *sessionState, patch modelpool.StoppedSettingsPatch) {
 	if patch.SetMode() {
-		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode())
+		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode(), false)
 		v.AppMode, v.AppModeExplicit, v.AppModeAt = patch.Mode(), true, patch.ModeAt()
 	}
 	if patch.SetEffort() {

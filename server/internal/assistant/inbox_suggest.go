@@ -312,6 +312,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	}
 	var inboxComposed outboundcomposeadapt.FrozenPublishResult
 	inboxComposeApplied := false
+	defer func() { s.outboundComposers().RecordFrozenRenderAborted(&inboxComposed) }()
 	if composeMode == outboundcompose.ModeEnforce && in.Kind == SuggestReply && !in.Handback && len(in.Changes) == 0 && it.open() {
 		legacySeq := 0
 		if legacySuggestion(it) != nil {
@@ -764,7 +765,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		timing = it.timing.ForWrite(it.Last, in.ProcessingTurn, it.SuggestSeq, from == nil)
 		it.Suggestion = g
 		if in.Kind == SuggestReply && !in.Handback && composeMode == outboundcompose.ModeShadow {
-			shadowSnap = s.snapshotInboxShadowLocked(it, owner, from, g.Version, g.Text, "")
+			shadowSnap = s.snapshotInboxShadowLocked(it, owner, from, g.Version, g.Text, "").WithMentions(g.Mentions)
 		}
 		autoStartNow = g.AutoStartAt != nil && !g.AutoStartAt.After(now)
 		autoStartFuture = g.AutoStartAt != nil && g.AutoStartAt.After(now)
@@ -848,6 +849,7 @@ suggestionKept:
 	if w.undone {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, errInboxNotPersisted
 	}
+	s.outboundComposers().RecordFrozenRendered(&inboxComposed, in.Text)
 	if shadowSnap.Valid() {
 		s.shadowComposeInboxReply(ctx, shadowSnap)
 	}

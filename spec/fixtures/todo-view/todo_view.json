@@ -5517,6 +5517,378 @@
           "seen": true
         }
       }
+    },
+    {
+      "name": "decision_with_links",
+      "description": "A needs_user decision carries validated http(s) link and links onto OwnerAsk while filtering unsafe schemes.",
+      "source": [
+        "docs/design/proposals/todos-redesign.md 6.3 row 3"
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "todo": {
+          "id": "todo_oauth",
+          "title": "Authorize external connector",
+          "notes": "",
+          "done_at": null,
+          "created_at": "2026-11-10T08:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [
+              "Account is authorized"
+            ],
+            "criteria": [],
+            "state": "needs_user",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T09:00:00Z",
+                "verdict": "needs_user",
+                "reason": "Open the authorization page and confirm when ready.",
+                "recommend": "Authorized, continue",
+                "options": [
+                  {
+                    "label": "Authorized, continue",
+                    "leads_to": "Resume the setup after sign-in"
+                  },
+                  {
+                    "label": "Cancel",
+                    "leads_to": "Stop without authorizing"
+                  }
+                ]
+              }
+            ],
+            "updated_at": "2026-11-10T09:00:00Z"
+          },
+          "ask": {
+            "outcome": "decide",
+            "verdict": "Needs your decision",
+            "recommend": "Authorized, continue",
+            "asked_at": "2026-11-10T09:00:00Z",
+            "risk": "safe",
+            "question": "Open the authorization page and confirm when ready.",
+            "why_owner": "only_owner_knows",
+            "link": "https://example.com/oauth/bind",
+            "links": [
+              {
+                "label": "Authorize",
+                "url": "https://example.com/oauth/bind",
+                "kind": "preview"
+              },
+              {
+                "label": "Unsafe",
+                "url": "javascript:alert(1)"
+              }
+            ],
+            "options": [
+              {
+                "label": "Authorized, continue",
+                "leads_to": "Resume the setup after sign-in"
+              },
+              {
+                "label": "Cancel",
+                "leads_to": "Stop without authorizing"
+              }
+            ],
+            "responses": [
+              "decide_yourself",
+              "not_what_i_asked",
+              "explain_first"
+            ]
+          }
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "needs_you",
+          "section": "needs_you",
+          "reason": "owner_decides",
+          "line": {
+            "key": "decision",
+            "args": {
+              "text": "Open the authorization page and confirm when ready.",
+              "recommend": "Authorized, continue"
+            }
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "asks": [
+            {
+              "id": "todo:decision@2026-11-10T09:00:00Z",
+              "kind": "decision",
+              "home": "todo",
+              "round": "2026-11-10T09:00:00Z",
+              "text": "Open the authorization page and confirm when ready.",
+              "recommend": "Authorized, continue",
+              "options": [
+                {
+                  "label": "Authorized, continue",
+                  "leads_to": "Resume the setup after sign-in"
+                },
+                {
+                  "label": "Cancel",
+                  "leads_to": "Stop without authorizing"
+                }
+              ],
+              "link": "https://example.com/oauth/bind",
+              "links": [
+                {
+                  "label": "Authorize",
+                  "url": "https://example.com/oauth/bind",
+                  "kind": "preview"
+                }
+              ],
+              "risk": "safe",
+              "lockscreen": "answer"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "canceled_review_done_after_review",
+      "description": "An ordinary supervised review cancellation stamps done_at slightly after the closing review's at; the projection keeps that closing review's note.",
+      "source": [
+        "spec/fixtures/todo-view/README.md \"Line keys\"",
+        "spec/fixtures/todo-view/README.md \"Judgement calls\""
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "todo": {
+          "id": "todo_m_late_done",
+          "title": "Book the airport limousine",
+          "notes": "",
+          "done_at": "2026-11-10T08:00:05Z",
+          "created_at": "2026-11-08T07:00:00Z",
+          "updated_at": "2026-11-10T08:00:05Z",
+          "origin": "conv_main",
+          "done_by": "review",
+          "done_reason": "取消：The trip moved to spring",
+          "cancelled_at": "2026-11-10T08:00:05Z",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [
+              "The limousine is booked"
+            ],
+            "criteria": [],
+            "state": "cancelled",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T08:00:00Z",
+                "verdict": "cancelled",
+                "note": "The trip moved to spring"
+              }
+            ],
+            "updated_at": "2026-11-10T08:00:05Z"
+          },
+          "seen_at": "2026-11-10T09:00:00Z"
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "done",
+          "section": "done",
+          "reason": "canceled",
+          "line": {
+            "key": "canceled",
+            "args": {
+              "reason": "The trip moved to spring"
+            }
+          },
+          "since": "2026-11-10T08:00:05Z",
+          "rank": 0,
+          "seen": true
+        }
+      }
+    },
+    {
+      "name": "canceled_direct_after_reopen",
+      "description": "A task cancelled by review, reopened, and later cancelled directly uses the new direct cancelled_reason instead of the earlier round's review note.",
+      "source": [
+        "spec/fixtures/todo-view/README.md \"Line keys\"",
+        "spec/fixtures/todo-view/README.md \"Judgement calls\""
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "direct_cancel": true,
+        "todo": {
+          "id": "todo_m_direct_reopen",
+          "title": "Migrate billing exports",
+          "notes": "",
+          "done_at": "2026-11-10T09:00:00Z",
+          "created_at": "2026-11-08T07:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "done_by": "review",
+          "reopened_at": "2026-11-10T08:30:00Z",
+          "cancelled_at": "2026-11-10T09:00:00Z",
+          "cancelled_reason": "Superseded by v2",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [],
+            "criteria": [],
+            "state": "cancelled",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T08:00:00Z",
+                "verdict": "cancelled",
+                "note": "Earlier round reason"
+              }
+            ],
+            "updated_at": "2026-11-10T08:00:00Z"
+          },
+          "seen_at": "2026-11-10T09:30:00Z"
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "done",
+          "section": "done",
+          "reason": "canceled",
+          "line": {
+            "key": "canceled",
+            "args": {
+              "reason": "Superseded by v2"
+            }
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "seen": true
+        }
+      }
+    },
+    {
+      "name": "canceled_direct_after_reopen_empty_reason",
+      "description": "A task cancelled by review, reopened, and later cancelled directly with an empty reason omits the line reason rather than leaking the earlier round's review note.",
+      "source": [
+        "spec/fixtures/todo-view/README.md \"Line keys\"",
+        "spec/fixtures/todo-view/README.md \"Judgement calls\""
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "direct_cancel": true,
+        "todo": {
+          "id": "todo_m_direct_empty",
+          "title": "Migrate billing exports",
+          "notes": "",
+          "done_at": "2026-11-10T09:00:00Z",
+          "created_at": "2026-11-08T07:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "done_by": "review",
+          "reopened_at": "2026-11-10T08:30:00Z",
+          "cancelled_at": "2026-11-10T09:00:00Z",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [],
+            "criteria": [],
+            "state": "cancelled",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T08:00:00Z",
+                "verdict": "cancelled",
+                "note": "Earlier round reason"
+              }
+            ],
+            "updated_at": "2026-11-10T08:00:00Z"
+          },
+          "seen_at": "2026-11-10T09:30:00Z"
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "done",
+          "section": "done",
+          "reason": "canceled",
+          "line": {
+            "key": "canceled"
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "seen": true
+        }
+      }
+    },
+    {
+      "name": "canceled_direct_overrides_review",
+      "description": "A direct cancellation without reopen prefers its own cancelled_reason over an existing cancelled supervision review note.",
+      "source": [
+        "spec/fixtures/todo-view/README.md \"Line keys\"",
+        "spec/fixtures/todo-view/README.md \"Judgement calls\""
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "direct_cancel": true,
+        "todo": {
+          "id": "todo_m_direct_override",
+          "title": "Migrate billing exports",
+          "notes": "",
+          "done_at": "2026-11-10T09:00:00Z",
+          "created_at": "2026-11-08T07:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "done_by": "review",
+          "cancelled_at": "2026-11-10T09:00:00Z",
+          "cancelled_reason": "Direct override",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [],
+            "criteria": [],
+            "state": "cancelled",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T08:00:00Z",
+                "verdict": "cancelled",
+                "note": "Old review note"
+              }
+            ],
+            "updated_at": "2026-11-10T08:00:00Z"
+          },
+          "seen_at": "2026-11-10T09:30:00Z"
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "done",
+          "section": "done",
+          "reason": "canceled",
+          "line": {
+            "key": "canceled",
+            "args": {
+              "reason": "Direct override"
+            }
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "seen": true
+        }
+      }
     }
   ]
 }

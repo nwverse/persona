@@ -135,9 +135,13 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				}
 			}
 			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
-				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
-					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
-					old.Signals = it.Signals
+				signals := kbwire.CanonicalSignals(it.Signals)
+				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) { // canonical: a reordering is no change
+					if taggingSignalUpgrade(signals, old.Signals) {
+						old.TaggedAt = time.Time{}
+					}
+					// Keep the source's latest signals; a strong-signal upgrade asks for a fresh tag result.
+					old.Signals = signals
 					if err := e.Store.PutItem(old); err != nil {
 						return res, err
 					}
@@ -371,7 +375,7 @@ type itemTags struct {
 }
 
 // tagItemsBatch is how many items one tagging call reads.
-const tagItemsBatch = 40
+const tagItemsBatch = 20
 
 // TagItems tags documents, meetings and events that are new or changed, tagItemsBatch per call and at most max calls
 // per run; more reports that untagged ones are left for the next round: the cap was reached, the connection is paused or
@@ -414,7 +418,8 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		todo = todo[len(batch):]
 		byID := map[string]*Item{}
 		owner := e.knowledgeOwner()
-		in := prompts.KBItemsInput{Language: owner.Language, Projects: e.knownProjects(), Tags: e.TopTags(40)}
+		in := prompts.KBItemsInput{Language: owner.Language, Tags: e.TopTags(40)}
+		var text strings.Builder
 		for _, it := range batch {
 			key := it.Kind + "/" + it.ID
 			byID[key] = it
@@ -426,8 +431,10 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			if c, ok := e.Store.Chat(it.Where); ok {
 				where = c.Name
 			}
-			in.Items = append(in.Items, prompts.KBItem{Pinned: it.Pinned, Key: key, Kind: it.Kind, Title: it.Title, At: at, Where: where})
+			in.Items = append(in.Items, e.tagPromptItem(it, key, at, where))
+			text.WriteString(it.Title + "\n" + where + "\n" + it.Pinned + "\n")
 		}
+		in.Projects = e.knownProjects(text.String())
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		err := jsonMaxNoThinking(cctx, e.modelFor("kb.items"), prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
@@ -457,7 +464,8 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 				continue
 			}
 			it = cur
-			applyTags(&it.Tagging, t.Importance, int(t.Relevance), t.Tags, now)
+			importance, relevance := calibrateItemScore(it, t.Importance, int(t.Relevance))
+			applyTags(&it.Tagging, importance, relevance, t.Tags, now)
 			it.Note = oneLine(t.Note)
 			if p := e.FindProject(t.Project); p != nil {
 				it.Projects = addUnique(it.Projects, p.Slug)
@@ -510,7 +518,8 @@ func (cur *Item) awaitingTagsFor(sent *Item) bool {
 
 // itemAbout is what the model reads of an item to tag it: an item changed since a failure is tried at once.
 func itemAbout(it *Item) string {
-	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned + "\x00" + it.BodyState + "\x00" + it.BodyHash
+	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned + "\x00" + it.BodyState + "\x00" + it.BodyHash +
+		"\x00" + strings.Join(kbwire.CanonicalSignals(it.Signals), ",")
 }
 
 // --- reading ---

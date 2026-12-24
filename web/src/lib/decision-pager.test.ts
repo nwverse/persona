@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { decisionCards, decisionDots, decisionKey, decisionPosition, taskDecisionCards } from "./decision-pager";
+import { DECISION_SHOWN_LIMIT, DECISION_SHOWN_STORAGE_KEY, decisionCards, decisionDots, decisionKey, decisionPosition, rememberDecisionShown, shownDecisionKeys, taskDecisionCards, withheldRowCards } from "./decision-pager";
 import { blockedDecisionSkip, decisionSource } from "./decision-details";
 import type { Interaction, Item } from "./types";
-import { makeSessionLookup } from "./todos";
+import { makeSessionLookup, type Todo } from "./todos";
 
 function question(id: string, extra: Partial<Interaction> = {}): Interaction {
   return { id, machine_id: "machine", session_id: "session", kind: "question", ...extra };
@@ -102,6 +102,61 @@ describe("assistant decisions", () => {
     expect(taskDecisionCards(input)).toEqual([{ interaction: ask, taskTitle: todo.title }]);
   });
 
+  it.each(["main", "origin"])("routes quiet task approvals away from %s after a handoff while keeping direct requests", (origin) => {
+    const at = "2026-11-24T11:00:00Z";
+    const task: Todo = {
+      id: "task", title: "Check the release", origin, quiet: true, phase: "pending_review", created_at: at, updated_at: at,
+      supervision: { supervisor: "current", state: "user_check" }, delivery: { state: "pr", unblock: "user" },
+      agents: [{ machine_id: "machine", session_id: "session", linked_at: at }],
+    };
+    const permission = question("permission", { kind: "permission" });
+    const plan = question("plan", { kind: "plan" });
+    const direct = question("direct");
+    const escalated = question("escalated", { kind: "permission", delegate: { reason: "Needs your approval" } });
+    const input = {
+      main: "main", interactions: [permission, plan, direct, escalated], feed: [], plans: {}, lookup: makeSessionLookup([]),
+    };
+    const cards = (conversation: string, todo = task) => taskDecisionCards({ ...input, conversation, todos: [todo] });
+    const ids = (rows: ReturnType<typeof cards>) => rows.map(({ interaction }) => interaction.id).sort();
+    expect(ids(cards(origin))).toEqual(["direct", "escalated"]);
+    expect(ids(cards(origin, { ...task, phase: "future_phase" as Todo["phase"] }))).toEqual(["direct", "escalated"]);
+    expect(ids(cards(origin, { ...task, phase: "needs_you", delivery: undefined,
+      supervision: { supervisor: "current", state: "needs_user" } }))).toEqual(["direct", "escalated"]);
+    expect(ids(cards(origin, { ...task, delivery: undefined }))).toEqual(["direct", "escalated", "permission", "plan"]);
+    expect(ids(cards("current"))).toEqual(["direct", "escalated", "permission", "plan"]);
+    expect(ids(cards(origin, { ...task, quiet: false }))).toEqual(["direct", "escalated", "permission", "plan"]);
+    const own = question("own", { session_id: origin, kind: "permission" });
+    expect(decisionCards([own], cards(origin))[0]).toEqual({ interaction: own });
+  });
+
+  it("routes only bound worker requests after handback across machines", () => {
+    const at = "2026-11-24T11:00:00Z";
+    const agent = { machine_id: "machine", session_id: "session", linked_at: at };
+    const task: Todo = {
+      id: "review", title: "Choose a release date", quiet: true, origin: "current", created_at: at, updated_at: at,
+      supervision: { supervisor: "current", state: "needs_user" }, agents: [agent],
+      ask: { outcome: "decide", asked_at: at, verdict: "Choose a date", recommend: "Friday" },
+    };
+    const fold = { folded_under: "previous", folded_under_machine_id: "hub" };
+    const permission = question("approval", { ...fold, kind: "permission" });
+    const direct = question("question", fold);
+    const escalated = question("escalated", { ...fold, kind: "permission", delegate: { reason: "Please approve" } });
+    const standalone = question("another", { ...fold, kind: "permission", machine_id: "other" });
+    const input = {
+      conversation: "previous", conversationMachine: "hub", main: "main", todos: [task],
+      interactions: [permission, direct, escalated, standalone], feed: [], plans: {}, lookup: makeSessionLookup([]),
+    };
+    expect(taskDecisionCards({ ...input, conversation: "current" })).toEqual([{ interaction: permission, taskTitle: task.title }]);
+    expect(taskDecisionCards(input)).toEqual([]);
+    expect(withheldRowCards(input)).toEqual(new Set([permission]));
+    expect(withheldRowCards({ ...input, conversationMachine: "unrelated" }).size).toBe(0);
+    for (const patch of [{ quiet: false }, { done_at: at }, { agents: [{ ...agent, released_at: at }] }, { manager: "remote" }]) {
+      const todos = [{ ...task, ...patch }];
+      expect(taskDecisionCards({ ...input, conversation: "current", todos })).toEqual([]);
+      expect(withheldRowCards({ ...input, todos }).size).toBe(0);
+    }
+  });
+
   it("keeps terminal requests and approvals in their existing answer channels", () => {
     expect(blockedDecisionSkip(question("read", { kind: "screen" }))).toBe("terminal");
     expect(blockedDecisionSkip(question("read-with-chat", { kind: "screen", dialog: { options: [{ key: "2", label: "Reply in chat", kind: "chat" }] } }))).toBe("terminal_chat");
@@ -157,5 +212,61 @@ describe("assistant decisions", () => {
       { id: "ask", role: "assistant", kind: "tool_use", tool_name: "ask_user", seq: 2 },
     ];
     expect(decisionSource(question("permission", { kind: "permission" }), items, true)).toBeUndefined();
+  });
+});
+
+function memoryStore(): Storage {
+  const values = new Map<string, string>();
+  return {
+    get length() { return values.size; },
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    removeItem: (key) => void values.delete(key),
+    setItem: (key, value) => void values.set(key, String(value)),
+  };
+}
+
+describe("auto-shown decision cache", () => {
+  it("keeps keys per conversation and does not duplicate a shown card", () => {
+    const store = memoryStore();
+    rememberDecisionShown("one", "a", store);
+    rememberDecisionShown("two", "b", store);
+    rememberDecisionShown("one", "a", store);
+    rememberDecisionShown("one", "c", store);
+    expect(shownDecisionKeys("one", store)).toEqual(new Set(["a", "c"]));
+    expect(shownDecisionKeys("two", store)).toEqual(new Set(["b"]));
+    expect(shownDecisionKeys("", store).size).toBe(0);
+    const stored = JSON.parse(store.getItem(DECISION_SHOWN_STORAGE_KEY) ?? "[]") as unknown[];
+    expect(stored).toHaveLength(3);
+  });
+
+  it("bounds the newest-first list and moves a touched key to the front", () => {
+    const store = memoryStore();
+    for (let i = 0; i < DECISION_SHOWN_LIMIT + 5; i++) rememberDecisionShown("one", `k${i}`, store);
+    expect(shownDecisionKeys("one", store).has("k0")).toBe(false);
+    expect(shownDecisionKeys("one", store).has("k4")).toBe(false);
+    expect(shownDecisionKeys("one", store).has("k5")).toBe(true);
+    rememberDecisionShown("one", "k5", store);
+    const entries = JSON.parse(store.getItem(DECISION_SHOWN_STORAGE_KEY) ?? "[]") as { key: string }[];
+    expect(entries).toHaveLength(DECISION_SHOWN_LIMIT);
+    expect(entries[0]?.key).toBe("k5");
+  });
+
+  it("treats malformed data and blocked storage as an empty cache without throwing", () => {
+    const store = memoryStore();
+    store.setItem(DECISION_SHOWN_STORAGE_KEY, "{not json");
+    expect(shownDecisionKeys("one", store).size).toBe(0);
+
+    const blocked: Storage = {
+      get length(): number { throw new DOMException("blocked", "SecurityError"); },
+      clear() { throw new DOMException("blocked", "SecurityError"); },
+      getItem() { throw new DOMException("blocked", "SecurityError"); },
+      key() { throw new DOMException("blocked", "SecurityError"); },
+      removeItem() { throw new DOMException("blocked", "SecurityError"); },
+      setItem() { throw new DOMException("blocked", "SecurityError"); },
+    };
+    expect(shownDecisionKeys("one", blocked).size).toBe(0);
+    expect(() => rememberDecisionShown("one", "a", blocked)).not.toThrow();
   });
 });

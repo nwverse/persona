@@ -643,7 +643,7 @@ func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (in
 	switch outcome := sendOutcome(err); {
 	case err == nil:
 		if sid != "" && clientop.SendReturnedQueued(out) {
-			turn.Disarm()
+			turn.Queued()
 			h.asstOf(h.sessionOwner(m.cfg.ID, sid)).notify(assistantwire.EventInputQueued, assistantwire.QueuedInput(m.cfg.ID, p)) // autonomy/taint
 		}
 		if len(out) == 0 {
@@ -651,10 +651,9 @@ func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (in
 		}
 		return http.StatusOK, append(out, '\n'), outcome
 	case rpcCodeOf(err) == devicewire.CodeHeld && holdOf(ctx) != nil:
-		turn.Disarm()
-		// The machine's manager holds it until the computer is back (withHold, #10661): nothing was typed, it goes by
-		// itself, and a retry of the id is answered as kept (sendLater). Only for a send that asked to be held: any other
-		// held answer is an ordinary refusal, never a kept message its client cannot draw.
+		turn.Queued()
+		// The manager sends it when the computer returns and answers retries as kept (#10661).
+		// Without an explicit hold request, a held answer remains an ordinary refusal.
 		status, body := clientop.HeldBody(err)
 		return status, body, sendLater
 	case outcome == sendUnknown && !hasDelivered(err):
@@ -758,28 +757,7 @@ func (h *Hub) conversationSent(owner, mid, sid, id string, status int, body []by
 	h.asstOf(owner).notify(assistantwire.EventConversationSent, r)
 }
 
-// sendOutcome reads a node call's error: what may have reached the terminal.
-func sendOutcome(err error) string {
-	if err == nil {
-		return sendDelivered
-	}
-	if errors.Is(err, errOffline) {
-		return ""
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		var d struct {
-			Delivered string `json:"delivered"`
-		}
-		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == sendUnknown || re.Code == devicewire.CodeDeadline && d.Delivered != "none" {
-			return sendUnknown
-		}
-		return ""
-	}
-	// No answer (the connection closed, the deadline passed): the node had the request and may have typed it.
-	return sendUnknown
-}
+func sendOutcome(err error) string { return clientop.SendOutcome(err) }
 
 func hasDelivered(err error) bool {
 	var re *rpc.Error

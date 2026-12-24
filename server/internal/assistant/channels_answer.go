@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -279,7 +280,7 @@ func (s *Service) suggestNext() *suggestnext.Component {
 		return c
 	}
 	s.nextSug.CompareAndSwap(nil, assembly.NewSuggestNext(s, assembly.SuggestNextPorts{
-		DeliveryCloseout: deliveryCloseout,
+		DeliveryCloseout: closeout.DeliveryBlock,
 		FullItem: func(ctx context.Context, machine, sid, id string) (proto.Item, error) {
 			return busTranscript{s: s, machine: machine, session: sid}.Full(ctx, id)
 		},
@@ -474,10 +475,10 @@ func (s *Service) transientRetryTurn(ctx context.Context, sess proto.Session) bo
 // channelTurnEnded: a conversation finished a turn (session.turn_ended). Its runs are checked at once; a turn nobody asked
 // for in a channel is mirrored to those that sync — not a quiet task's finish (quietTaskTurn, #2396).
 func (s *Service) channelTurnEnded(ctx context.Context, machine, session string) {
-	if s.meetingTurnNow(machine, session) {
+	if s.meetingHooks().TurnNow(machine, session) {
 		return // a meeting's batch: neither a channel's answer nor mirrored (meeting_turns.go)
 	}
-	if s.justMeNow(machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) {
 		return // a Just me turn: mirrored nowhere (meeting_justme.go)
 	}
 	c := &s.chans

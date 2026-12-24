@@ -26,6 +26,11 @@ func TestRenderAnswerGoldens(t *testing.T) {
 	answerGolden(t, "ask_release.tool_result", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
 	answerGolden(t, "ask_release.tool_result_internal", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04", Internal: true}))
 	answerGolden(t, "ask_later.tool_result", prompts.RenderQuestionAskedLater(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
+	unstated := prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04", Internal: true, ScopeOmitted: true}
+	answerGolden(t, "ask_release.tool_result_scope_omitted", prompts.RenderQuestionReleased(unstated))
+	answerGolden(t, "ask_later.tool_result_scope_omitted", prompts.RenderQuestionAskedLater(unstated))
+	answerGolden(t, "ask_internal_ended.tool_result", prompts.RenderInternalQuestionEnded(false, false))
+	answerGolden(t, "ask_internal_ended.tool_result_scope_omitted", prompts.RenderInternalQuestionEnded(true, true))
 	answerGolden(t, "ask_later.expired_after_user_wrote", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"}, Spoke: true}))
 	answerGolden(t, "ask_later.expired", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"},
 		Expired: strings.TrimSpace(prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?"}))}))
@@ -42,6 +47,9 @@ func TestRenderAnswerGoldens(t *testing.T) {
 	}))
 	answerGolden(t, "ask_todo.tool_result_overdue", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
 		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?", Overdue: true,
+	}))
+	answerGolden(t, "ask_todo.tool_result_overdue_grant", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
+		TodoID: "todo_ask_0a1b2c", Title: "May I run the commands?", Overdue: true, OwnerOnly: true,
 	}))
 	answerGolden(t, "ask_todo.tool_result_defaulted", prompts.RenderQuestionDefaulted(prompts.QuestionDefaulted{
 		Deadline: "11-08 16:04", TodoID: "todo_ask_0a1b2c",
