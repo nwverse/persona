@@ -23,6 +23,7 @@ type DirectionTodoOps struct {
 	clearable      func(string) []string
 	stillClear     func(string, string) bool
 	editDirChecked func(context.Context, string, db.TodoEdit, func() error) error
+	afterClaim     func(context.Context, string, []string)
 	logf           func(string, ...any)
 }
 
@@ -45,6 +46,12 @@ func NewDirectionTodoOps(
 		editDirChecked: editDirChecked,
 		logf:           logf,
 	}
+}
+
+// WithAfterClaim attaches an optional post-claim hook invoked with the direction id and claimed to-do IDs.
+func (o DirectionTodoOps) WithAfterClaim(fn func(context.Context, string, []string)) DirectionTodoOps {
+	o.afterClaim = fn
+	return o
 }
 
 // HandBackDirectionTasks transfers an ended direction's open supervised tasks to main and clears labels on its
@@ -130,7 +137,7 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 	if len(ids) == 0 {
 		return 0
 	}
-	claimed := 0
+	var claimedIDs []string
 	dir := id
 	for _, tid := range ids {
 		err := ops.editDirChecked(ctx, tid, db.TodoEdit{DirectionID: &dir}, func() error {
@@ -145,12 +152,15 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 			}
 			continue
 		}
-		claimed++
+		claimedIDs = append(claimedIDs, tid)
 	}
-	if claimed > 0 {
-		ops.logf("direction %s promoted: claimed %d open to-do(s)", shortID, claimed)
+	if len(claimedIDs) > 0 {
+		ops.logf("direction %s promoted: claimed %d open to-do(s)", shortID, len(claimedIDs))
+		if ops.afterClaim != nil {
+			ops.afterClaim(ctx, id, claimedIDs)
+		}
 	}
-	return claimed
+	return len(claimedIDs)
 }
 
 // BackfillPromotedDirectionTodos reconciles pre-existing stranded open to-dos for already-active directions on to-do load,
@@ -234,6 +244,33 @@ func PriorEndedAt(before, next []string, endedAt func(string) (time.Time, bool))
 		}
 	}
 	return out
+}
+
+// SuperviseClaimedDirectionTasks attaches direction supervision to claimed open unsupervised Agent tasks and
+// triggers turn-end recovery for each newly supervised task. Plain checklist to-dos without active linked Agents
+// and active reporting-conversation tasks are left untouched.
+func SuperviseClaimedDirectionTasks(
+	ctx context.Context,
+	dirID string,
+	claimed []string,
+	runtimeUnsupported bool,
+	inspect func(id string) (hasSupervision, closed, cancelled, hasActiveAgent, reporting, ok bool),
+	supervise func(context.Context, string, string) error,
+	watch func(context.Context, string),
+) {
+	if dirID == "" || runtimeUnsupported || len(claimed) == 0 {
+		return
+	}
+	for _, tid := range claimed {
+		hasSup, closed, cancelled, hasActive, reporting, ok := inspect(tid)
+		if !ok || hasSup || closed || cancelled || !hasActive || reporting {
+			continue
+		}
+		if err := supervise(ctx, tid, dirID); err != nil {
+			continue
+		}
+		watch(ctx, tid)
+	}
 }
 
 // ClaimAddedLeaders runs ClaimPromotedDirectionTodos for every leader newly added in next relative to before.

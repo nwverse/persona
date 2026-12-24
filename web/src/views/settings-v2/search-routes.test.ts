@@ -59,7 +59,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "turn-changes-card",
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
-    "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions",
+    "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions", "hide-dispatched-agents",
   ]],
   ["knowledge", { category: "knowledge" }, [
     "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
@@ -92,7 +92,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
   ["integrations", { category: "integrations" }, [
     "", "mirrors", "mail", "lark-display", "sent", "inbox-sources", "inbox-todo-forward", "integrations",
-    "meetings", "meeting-reminders", "recordings", "voice-dictation",
+    "meetings", "meeting-companion", "meeting-reminders", "recordings", "voice-dictation",
     "configuration-channel-routing-feishu-thread_mode", "configuration-channel-routing-feishu-thread_idle_hours",
   ]],
 ];
@@ -135,6 +135,7 @@ describe("Settings v2 search destinations", () => {
     ["settings-assistantsettings.dictation_engine", "voice", "voice-dictation"],
     ["settings-assistantsettings.meeting_attendance", "recording", "meetings"],
     ["settings-assistantsettings.meeting_transcription_title", "recording", "meetings"],
+    ["settings-assistantsettings.meeting_companion_title", "recording", "meeting-companion"],
     ["settings-assistantsettings.meeting_quiet_reminder", "recording", "meeting-reminders"],
     ["settings-assistantsettings.recordings_title", "recording", "recordings"],
   ])("opens %s in its capability detail", (key, module, anchor) => {
