@@ -40,10 +40,12 @@ describe("the whole stylesheet", () => {
   it("is asked for again by itself, and a piece of the drawn page never fails for want of it", async () => {
     vi.useFakeTimers();
     document.head.innerHTML = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
-    const { pieceStyles } = await import("./rest-styles");
+    const { pieceStyles, restStyles } = await import("./rest-styles");
+    void restStyles();
     const piece = pieceStyles();
     document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]')!.onerror!(new Event("error"));
     await piece;
+    expect(pieceStyles()).toBeUndefined(); // nor does it ask again
     expect(links()).toEqual(["./part.css"]);
     const drawn = vi.fn();
     await vi.advanceTimersByTimeAsync(30_000);

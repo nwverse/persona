@@ -524,19 +524,19 @@ one stylesheet.
   address (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so it is not drawn without its rules. A piece of
   the drawn page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole
   file applies, the part stays in the page. So a new page of an address that the conversation can open must name its
-  `routes`, or say `page: true`. Sign-in, a report opened from a chat and the small pages of
-  `src/views/TodosSplitGate.tsx` do not: the part has nearly every rule they draw with, so they open even when the file
-  cannot be had.
+  `routes`, or say `page: true`; one that is also drawn beside the conversation says `page: false`. Sign-in, a report
+  opened from a chat and the small pages of `src/views/TodosSplitGate.tsx` do not wait: the part has nearly every rule
+  they draw with, so they open even when the file cannot be had.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.
-- **When it does not come**, the drawn conversation stays: it has every rule it needs, and nothing it draws waits longer
-  than the 3 seconds above. The browser does the downloading: a failed file is asked for again after 30 seconds, or by
-  the next page that needs it, and a request that nothing answers is left to the browser, as for any other file. A page
-  that needs the file fails as when its own script is gone (`src/lib/chunk-recovery.ts`): the page reloads once by
-  itself, at an address that links the whole file from the start, and shows **This page didn't load** when it fails
-  again. Until the file is in, a side panel or a dialog can have a few spacings off. Tests:
-  `src/views/missing-styles.test.tsx`.
+- **When it does not come**, the drawn conversation stays: the part has every rule of the first screen, and nothing the
+  conversation draws waits longer than the 3 seconds above. The browser does the downloading: a failed file is asked for
+  again after 30 seconds, or by the next page that needs it, and a request that nothing answers is left to the browser,
+  as for any other file. A page that needs the file fails as when its own script is gone (`src/lib/chunk-recovery.ts`):
+  the page reloads once by itself, at its own address, which links the whole file from the start, and shows **This page
+  didn't load** when it fails again. Until the file is in, what the conversation, a side panel or a dialog loads later
+  can lack some rules, a few spacings mostly. Tests: `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.
@@ -544,10 +544,10 @@ until the whole file is in. Write class names whole, as Tailwind needs anyway.
 A cold visit to the main conversation downloads the part's rules twice, about 26 KB more in brotli, after its first
 messages. The second file is not cut down to the rules the first one lacks: rules with equal weight are decided by their
 order, so the part's rules that must win over a later-loaded one would have to be found and repeated, and the result
-would no longer be the stylesheet that was tested. The offline shell keeps both files, since `index.html` names them. On a
-navigation the service worker leaves the whole file to the page for up to 15 seconds (`laterIn` and `broughtByPage` in
-`src/lib/`), so it does not download beside the first screen after a deploy. Only a browser's first visit ever, when the
-worker installs, fetches both at once.
+would no longer be the stylesheet that was tested. The offline shell keeps both files, since `index.html` names them. On
+a navigation the service worker leaves the whole file to the page for up to 15 seconds (`laterIn` and `broughtByPage` in
+`src/lib/`), so it does not download beside the first screen after a deploy. A worker that installs (a first visit, or a
+new `sw.js`) fetches both at once.
 
 ## Subpaths (#2563)
 

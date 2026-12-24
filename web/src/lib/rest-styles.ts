@@ -45,7 +45,7 @@ export function restStyles(): Promise<void> | undefined {
   return whole;
 }
 
-/** As restStyles, for what can be drawn with the part: never fails, and goes on without the file after PIECE_MS. */
-export function pieceStyles(): Promise<void> | undefined {
-  return restStyles() && Promise.race([whole!.catch(() => {}), new Promise<void>((resolve) => { setTimeout(resolve, PIECE_MS); })]);
+/** For what can be drawn with the part: waits for a load that is out, PIECE_MS at most, and never fails. */
+export function pieceStyles(): Promise<unknown> | undefined {
+  return whole && Promise.race([whole.catch(() => {}), new Promise((resolve) => { setTimeout(resolve, PIECE_MS); })]);
 }
