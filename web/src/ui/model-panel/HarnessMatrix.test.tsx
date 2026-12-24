@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+// A gateway's engines × models in the model panel: one cell picks both, one that can't run or isn't known never does and
+// says why, the columns sort by use or by index with missing figures last, and arrow keys walk the grid.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { matrixColumns, matrixCurrent, type LauncherGateway } from "../../lib/launcher-gateways";
+import type { PanelProvider, PanelState } from "../../lib/model-panel";
+import { t } from "../../i18n";
+
+const wide = vi.hoisted(() => {
+  const w = { on: true };
+  (globalThis as Record<string, unknown>).matchMedia = (q: string) => ({ get matches() { return q === "(any-pointer: fine)" || (w.on && q === "(min-width: 768px)"); }, media: q, addEventListener() {}, removeEventListener() {} });
+  return w;
+});
+const { ModelPanel } = await import("./ModelPanel");
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+Element.prototype.scrollIntoView ??= () => {};
+
+const gateway: LauncherGateway = {
+  id: "team", name: "Team Gateway", use_days: 30,
+  models: [{ id: "claude-opus-5-5", name: "Opus 5.5", uses: 3 }, { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", uses: 40 }, { id: "gemini-4-neon", name: "Gemini 4 Neon" }],
+  harnesses: [
+    { runtime: "claude", name: "Claude Code", launcher: "team", state: "ready", cells: {
+      "claude-opus-5-5": { state: "ready", model: "claude-opus-5-5" }, "gpt-6.1-sol": { state: "unavailable", model: "gpt-6.1-sol", reason: "not offered" }, "gemini-4-neon": { state: "unknown", model: "gemini-4-neon", reason: "not said" } } },
+    { runtime: "codex", name: "Codex", launcher: "team-codex", state: "ready", cells: {
+      "claude-opus-5-5": { state: "unavailable", model: "claude-opus-5-5", reason: "not offered" }, "gpt-6.1-sol": { state: "ready", model: "gpt-6.1-sol" } } },
+    { runtime: "cursor", name: "Cursor", state: "unavailable", reason: "own account only" },
+  ],
+};
+const providers: PanelProvider[] = [
+  { id: "claude", name: "Claude Code", engine: "claude", models: [{ id: "opus", name: "Opus", efforts: [] }] },
+  { id: "team", name: "Team Gateway", engine: "claude", models: [{ id: "claude-opus-5-5", name: "Opus 5.5", efforts: [] }] },
+  { id: "team-codex", name: "Codex · Team Gateway", engine: "codex", models: [{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol", efforts: ["low", "high"] }] },
+];
+const state: PanelState = { current: { provider: "team", model: "claude-opus-5-5" }, recommended: ["team"] };
+
+let host: HTMLDivElement, root: Root, anchor: HTMLButtonElement;
+beforeEach(() => {
+  wide.on = true;
+  localStorage.clear();
+  host = document.body.appendChild(document.createElement("div"));
+  anchor = document.body.appendChild(document.createElement("button"));
+  root = createRoot(host);
+});
+afterEach(() => { act(() => root.unmount()); document.body.innerHTML = ""; });
+
+const show = async (o: { providers?: PanelProvider[]; state?: PanelState; gateways?: LauncherGateway[] } = {}) => {
+  const onPick = vi.fn(async () => true);
+  await act(async () => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={o.providers ?? providers} state={o.state ?? state} scope="assistant" gateways={o.gateways ?? [gateway]} onPick={onPick} />));
+  return onPick;
+};
+const cell = (id: string) => document.querySelector<HTMLButtonElement>(`[data-matrix-cell="${id}"]`)!;
+const columns = () => [...document.querySelectorAll("[data-matrix-model]")].map((x) => x.getAttribute("data-matrix-model"));
+const said = () => document.querySelector("[data-matrix-said]")!.textContent;
+
+describe("the matrix", () => {
+  it("lists the gateway once and picks engine and model with one cell", async () => {
+    const onPick = await show();
+    expect([...document.querySelectorAll("[data-panel-side]")].map((x) => x.getAttribute("data-panel-side"))).toEqual(["claude", "team"]);
+    expect(cell("claude:claude-opus-5-5").dataset.state).toBe("current");
+    await act(async () => cell("codex:gpt-6.1-sol").click());
+    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ provider: "team-codex", model: "gpt-6.1-sol" }));
+  });
+
+  it("never picks a cell that can't run or isn't known, and says why", async () => {
+    const onPick = await show();
+    for (const [id, state, why] of [["claude:gpt-6.1-sol", "unavailable", "not offered"], ["claude:gemini-4-neon", "unknown", "not said"], ["codex:gemini-4-neon", "unknown", t("ui-modelpanel.matrix_unknown")]]) {
+      expect(cell(id!).dataset.state).toBe(state);
+      expect(cell(id!).getAttribute("aria-disabled")).toBe("true");
+      await act(async () => cell(id!).click());
+      expect(said()).toContain(why);
+    }
+    expect(onPick).not.toHaveBeenCalled();
+    const cursor = document.querySelector('[data-matrix-row="cursor"]')!;
+    expect(cursor.textContent).toContain("own account only");
+    expect(cursor.querySelector("button")).toBeNull();
+  });
+
+  it("keeps an engine this chat can't take from being picked", async () => {
+    const onPick = await show({ providers: providers.map((p) => (p.id === "team-codex" ? { ...p, unavailable: "needs a new chat" } : p)) });
+    expect(document.querySelector('[data-matrix-row="codex"]')!.textContent).toContain("needs a new chat");
+    expect(cell("codex:gpt-6.1-sol")).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("picks nothing while the chat is busy", async () => {
+    const onPick = await show({ state: { ...state, busy: "working" } });
+    await act(async () => cell("codex:gpt-6.1-sol").click());
+    expect(onPick).not.toHaveBeenCalled();
+    expect(said()).toContain("working");
+  });
+
+  it("sorts by use, then by index with every missing figure said", async () => {
+    await show();
+    expect(columns()).toEqual(["gpt-6.1-sol", "claude-opus-5-5", "gemini-4-neon"]);
+    expect(document.querySelector("[data-harness-matrix]")!.textContent).toContain(t("ui-modelpanel.matrix_uses_scope", { days: 30 }));
+    await act(async () => document.querySelector<HTMLElement>('[data-matrix-sort="aa"]')!.click());
+    expect([...document.querySelectorAll("[data-matrix-model]")].every((x) => x.textContent!.includes(t("ui-modelpanel.matrix_no_data")))).toBe(true);
+    expect(document.querySelector("[data-harness-matrix]")!.textContent).toContain(t("ui-modelpanel.matrix_aa_none"));
+    const models = [{ id: "a" }, { id: "b", aa_index: 40 }, { id: "c", aa_index: 60 }];
+    expect(matrixColumns(models, "aa", "").map((m) => m.id)).toEqual(["c", "b", "a"]);
+    expect(matrixColumns(gateway.models!, "uses", "gpt sol").map((m) => m.id)).toEqual(["gpt-6.1-sol"]);
+  });
+
+  it("walks by arrow keys with one tab stop", async () => {
+    await show();
+    const stops = () => [...document.querySelectorAll<HTMLElement>("[data-matrix-at]")].filter((x) => x.tabIndex === 0);
+    expect(stops()).toEqual([cell("claude:claude-opus-5-5")]);
+    const press = (key: string) => act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })); });
+    await act(async () => cell("claude:claude-opus-5-5").focus());
+    await press("ArrowLeft");
+    expect(document.activeElement).toBe(cell("claude:gpt-6.1-sol"));
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(cell("codex:gpt-6.1-sol"));
+    expect(stops()).toEqual([cell("codex:gpt-6.1-sol")]);
+    await press("End");
+    await press("ArrowDown");
+    expect(document.activeElement!.textContent).toContain("own account only");
+  });
+
+  it("works on a narrow screen, and an older hub's list is as before", async () => {
+    wide.on = false;
+    const onPick = await show();
+    expect(document.querySelectorAll('[data-panel-launcher="team"], [data-panel-launcher="team-codex"]').length).toBe(1);
+    await act(async () => cell("codex:gpt-6.1-sol").click());
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ provider: "team-codex" }));
+    await show({ gateways: [] });
+    expect(document.querySelector("[data-harness-matrix]")).toBeNull();
+    expect(document.querySelectorAll('[data-panel-launcher="team"], [data-panel-launcher="team-codex"]').length).toBe(2);
+  });
+
+  it("finds the column that runs through a level suffix or a window marker", () => {
+    expect(matrixCurrent(gateway, "team", ["opus", "claude-opus-5-5[1m]"])).toEqual({ runtime: "claude", model: "claude-opus-5-5" });
+    expect(matrixCurrent(gateway, "team-codex", ["gpt-6.1-sol-high"])).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+    expect(matrixCurrent(gateway, "claude", ["opus"])).toBeUndefined();
+  });
+});
