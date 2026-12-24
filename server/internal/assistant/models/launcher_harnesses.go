@@ -442,10 +442,10 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 				v := d.Judge(spec, machine)
 				i := slices.IndexFunc(left, func(u UnavailableLauncher) bool { return u.Name == h.Launcher })
 				switch {
+				case v.Blocked(): // what is missing (not installed, out of scope) before what the picker makes of it
+					h.Reason = verdictWhy(v, lang, true)
 				case i >= 0:
 					h.Reason = left[i].Reason
-				case v.Blocked():
-					h.Reason = verdictWhy(v, lang, true)
 				case unreadyWhy(v, lang) != "":
 					h.State, h.Reason = assistantwire.HarnessUnknown, unreadyWhy(v, lang)
 				case slices.Contains(shown, h.Launcher):
