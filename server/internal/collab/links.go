@@ -3,6 +3,7 @@ package collab
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -58,8 +59,13 @@ func (e *Engine) LinkResolution(ctx context.Context, req collabwire.LinkResoluti
 	return run, nil
 }
 
+// proposalLine is one proposal as a chair may write it: its label in Latin letters, with a list mark, emphasis or a
+// full-width colon tolerated, and one id.
+var proposalLine = regexp.MustCompile("^[-*\\s]*(?i:link (todo|card))\\**\\s*[:\\x{FF1A}]\\**\\s*[`<]?([A-Za-z0-9][A-Za-z0-9_-]*)[`>]?\\.?$")
+
 // linkProposals takes the chair's proposals off the end of its summary: lines of the form "Link todo: <id>" and
-// "Link card: <id>", as its prompt asks for. Lines elsewhere in the text are the chair's words and stay.
+// "Link card: <id>", as its prompt asks for. Lines elsewhere in the text, and more proposals than a resolution holds,
+// are the chair's words and stay.
 func linkProposals(text string) (summary string, todos []wireids.TodoID, card string) {
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	end := len(lines)
@@ -68,22 +74,23 @@ func linkProposals(text string) (summary string, todos []wireids.TodoID, card st
 		if line == "" {
 			continue
 		}
-		kind, id, ok := strings.Cut(line, ":")
-		id = strings.TrimSpace(id)
-		if !ok || id == "" || strings.ContainsAny(id, " \t") || utf8.RuneCountInString(id) > collabwire.MaxCardRefRunes {
+		m := proposalLine.FindStringSubmatch(line)
+		if m == nil || utf8.RuneCountInString(m[2]) > collabwire.MaxCardRefRunes {
 			break
 		}
-		switch kind {
-		case "Link todo":
-			if t := wireids.TodoID(id); !slices.Contains(todos, t) && len(todos) < collabwire.MaxProposedTodos {
-				todos = append(todos, t)
+		if strings.EqualFold(m[1], "card") {
+			if card != "" && card != m[2] {
+				break
 			}
-			continue
-		case "Link card":
-			card = id
+			card = m[2]
 			continue
 		}
-		break
+		if id := wireids.TodoID(m[2]); !slices.Contains(todos, id) {
+			if len(todos) == collabwire.MaxProposedTodos {
+				break
+			}
+			todos = append(todos, id)
+		}
 	}
 	if summary = strings.TrimSpace(strings.Join(lines[:end], "\n")); summary == "" {
 		return strings.TrimSpace(text), nil, "" // nothing but proposals is no summary: keep the answer as it came

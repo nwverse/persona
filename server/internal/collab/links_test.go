@@ -15,14 +15,16 @@ func TestLinkProposals(t *testing.T) {
 		text, summary, card string
 		todos               []wireids.TodoID
 	}{
-		"none":           {"Two weeks.", "Two weeks.", "", nil},
-		"both":           {"Two weeks.\n\nLink todo: todo_1\nLink todo: todo_2\nLink card: ix_9\n", "Two weeks.", "ix_9", []wireids.TodoID{"todo_1", "todo_2"}},
-		"repeated":       {"Two weeks.\nLink todo: todo_1\nLink todo: todo_1", "Two weeks.", "", []wireids.TodoID{"todo_1"}},
-		"in the middle":  {"Link todo: todo_1\nis what Bob asked for.", "Link todo: todo_1\nis what Bob asked for.", "", nil},
-		"a sentence":     {"Two weeks.\nLink todo: the release one", "Two weeks.\nLink todo: the release one", "", nil},
-		"other label":    {"Two weeks.\nOpen: QA", "Two weeks.\nOpen: QA", "", nil},
-		"only proposals": {"Link todo: todo_1", "Link todo: todo_1", "", nil},
-		"no id":          {"Two weeks.\nLink card:", "Two weeks.\nLink card:", "", nil},
+		"none":            {"Two weeks.", "Two weeks.", "", nil},
+		"both":            {"Two weeks.\n\nLink todo: todo_1\nLink todo: todo_2\nLink card: ix_9\n", "Two weeks.", "ix_9", []wireids.TodoID{"todo_1", "todo_2"}},
+		"repeated":        {"Two weeks.\nLink todo: todo_1\nLink todo: todo_1", "Two weeks.", "", []wireids.TodoID{"todo_1"}},
+		"in the middle":   {"Link todo: todo_1\nis what Bob asked for.", "Link todo: todo_1\nis what Bob asked for.", "", nil},
+		"a sentence":      {"Two weeks.\nLink todo: the release one", "Two weeks.\nLink todo: the release one", "", nil},
+		"other label":     {"Two weeks.\nOpen: QA", "Two weeks.\nOpen: QA", "", nil},
+		"only proposals":  {"Link todo: todo_1", "Link todo: todo_1", "", nil},
+		"as people write": {"Two weeks.\n- **Link todo:** todo_1\n* Link todo\uff1a`todo_2`\nlink card: <ix_9>.", "Two weeks.", "ix_9", []wireids.TodoID{"todo_1", "todo_2"}},
+		"second card":     {"Two weeks.\nLink card: ix_1\nLink card: ix_2", "Two weeks.\nLink card: ix_1", "ix_2", nil},
+		"no id":           {"Two weeks.\nLink card:", "Two weeks.\nLink card:", "", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			summary, todos, card := linkProposals(c.text)
@@ -31,12 +33,12 @@ func TestLinkProposals(t *testing.T) {
 			}
 		})
 	}
-	long := "Two weeks." + strings.Repeat("\nLink todo: todo_a", 1)
+	long := "Two weeks." + "\nLink todo: todo_a"
 	for i := range 40 {
 		long += "\nLink todo: todo_" + strings.Repeat("x", i+1)
 	}
-	if _, todos, _ := linkProposals(long); len(todos) != collabwire.MaxProposedTodos {
-		t.Fatalf("%d proposals kept", len(todos))
+	if summary, todos, _ := linkProposals(long); len(todos) != collabwire.MaxProposedTodos || strings.Count(summary, "Link todo:") != 41-collabwire.MaxProposedTodos {
+		t.Fatalf("%d proposals kept, summary %q", len(todos), summary)
 	}
 }
 

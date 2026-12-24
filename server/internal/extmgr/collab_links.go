@@ -19,6 +19,12 @@ import (
 
 var errCollabLinkMissing = i18n.Err("hub-collab.link_missing")
 
+// How the manager's interaction records say that a card waits for its answer, or has one.
+const (
+	interactionPending  = "pending"
+	interactionResolved = "resolved"
+)
+
 // linkCollabResolution is the owner's confirmation of what a roundtable's result links to (#18605, decision 4): todos
 // and one decision card. It replaces the links. A target that is not linked yet must exist; one that is may have been
 // deleted since, and stays until the owner takes it off.
@@ -112,7 +118,7 @@ func (h *Manager) collabTodoExists(ctx context.Context, id wireids.TodoID) error
 }
 
 // collabCardExists looks for the question card in the manager's own records, open or answered. Permissions, a group's
-// own send approvals and other private cards are not decisions to link to.
+// own send approvals, other private cards, and cards that were withdrawn or expired are not decisions to link to.
 func (h *Manager) collabCardExists(ctx context.Context, id string) error {
 	store, ok := h.store.(nodeSentInteractionStore)
 	if !ok {
@@ -122,7 +128,8 @@ func (h *Manager) collabCardExists(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if rec == nil || rec.Interaction.Kind != proto.IxQuestion || rec.Interaction.Private {
+	if rec == nil || rec.Interaction.Kind != proto.IxQuestion || rec.Interaction.Private ||
+		rec.Status != interactionPending && rec.Status != interactionResolved {
 		return errCollabLinkMissing
 	}
 	return nil

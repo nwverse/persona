@@ -33,6 +33,7 @@ func TestCollabLinkRoute(t *testing.T) {
 	}
 	store := &cardStore{memStore: newMemStore(), cards: map[string]*db.InteractionRecord{
 		"ix_open": card(proto.IxQuestion, false, "pending"), "ix_answered": card(proto.IxQuestion, false, "resolved"),
+		"ix_expired": card(proto.IxQuestion, false, "expired"), "ix_withdrawn": card(proto.IxQuestion, false, "cancelled"),
 		"ix_private": card(proto.IxQuestion, true, "pending"), "ix_tool": card(proto.IxPermission, false, "pending")}}
 	h.store = store
 	t.Cleanup(h.stopCollab)
@@ -93,6 +94,8 @@ func TestCollabLinkRoute(t *testing.T) {
 		`{"decision_card_ref":"ix_gone"}`:         http.StatusBadRequest,
 		`{"decision_card_ref":"ix_private"}`:      http.StatusBadRequest,
 		`{"decision_card_ref":"ix_tool"}`:         http.StatusBadRequest,
+		`{"decision_card_ref":"ix_expired"}`:      http.StatusBadRequest,
+		`{"decision_card_ref":"ix_withdrawn"}`:    http.StatusBadRequest,
 		`{"todo_ids":["todo_1"],"run":"another"}`: http.StatusBadRequest,
 	} {
 		if code, out := call(t, mux, http.MethodPut, run+"/links", tok, body); code != want {
