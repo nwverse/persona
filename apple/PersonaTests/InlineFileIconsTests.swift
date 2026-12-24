@@ -123,7 +123,7 @@ struct InlineFileIconsTests {
         ("alpha beta\ngamma delta", false, ["beta", "delta"]),
         ("### alpha beta<br>gamma delta", false, ["beta", "delta"]),
         ("alpha **beta**<br>gamma `code` delta", false, ["beta", "delta"]),
-        ("see [web](https://example.com) beta\n`/work/a.md` delta", false, ["beta", "delta"]),
+        ("see [web](https://example.com) beta\n`/work/a.md` and delta", false, ["beta", "delta"]),
         // A break drawn as a space, as in the knowledge base, keeps a wide indent after it; in a chat it is no part of the line.
         ("alpha beta\ngamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
         ("alpha beta\n\u{3000}\u{3000}gamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
