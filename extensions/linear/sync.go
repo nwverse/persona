@@ -898,42 +898,14 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 			byTodo[l.TodoID] = l
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(c.st.Choices)) {
-		if _, linked := c.st.Links[id]; linked {
-			continue
-		}
-		if c.st.Choices[id] == choiceAdd {
-			it, err := c.s.client().syncIssue(ctx, id)
-			if err != nil && !errors.Is(err, errNotFound) {
-				if err := c.stepOver(err); err != nil {
-					return err
-				}
-				continue
-			}
-			if err == nil && syncTitle(it.Title) != "" {
-				if err := c.stepOver(c.fromIssue(ctx, it)); err != nil {
-					return err
-				}
-			}
-		}
-		if err := c.answered(id); err != nil {
-			return err
-		}
+	if err := c.chosenIssues(ctx); err != nil && !errors.Is(err, errSyncFailing) {
+		return err
 	}
-	for _, id := range c.st.Picks {
-		done, err := c.pick(ctx, id, byTodo[id])
-		if err := c.stepOver(err); err != nil {
-			return err
-		}
-		if done {
-			if err := c.update(func(st *syncState) {
-				st.Picks = slices.DeleteFunc(st.Picks, func(p string) bool { return p == id })
-			}); err != nil {
-				return err
-			}
-		}
-		byTodo[id] = syncLink{TodoID: id, IssueID: "picked"}
+	c.failed = 0 // what was picked by hand holds up only itself
+	if err := c.chosenTodos(ctx, byTodo); err != nil && !errors.Is(err, errSyncFailing) {
+		return err
 	}
+	c.failed = 0
 	if c.st.Mode != syncAuto {
 		return nil
 	}
@@ -990,6 +962,56 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 		}
 		made++
 		if err := c.stepOver(c.fromIssue(ctx, it)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chosenIssues makes to-dos of the issues the owner chose.
+func (c *syncRun) chosenIssues(ctx context.Context) error {
+	for _, id := range slices.Sorted(maps.Keys(c.st.Choices)) {
+		if _, linked := c.st.Links[id]; linked {
+			continue
+		}
+		if c.st.Choices[id] == choiceAdd {
+			it, err := c.s.client().syncIssue(ctx, id)
+			if err != nil && !errors.Is(err, errNotFound) {
+				if err := c.stepOver(err); err != nil {
+					return err
+				}
+				continue
+			}
+			if err == nil && syncTitle(it.Title) != "" {
+				if err := c.stepOver(c.fromIssue(ctx, it)); err != nil {
+					return err
+				}
+			}
+		}
+		if err := c.answered(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chosenTodos makes issues of the to-dos the owner picked.
+func (c *syncRun) chosenTodos(ctx context.Context, byTodo map[string]syncLink) error {
+	for _, id := range c.st.Picks {
+		done, failure := c.pick(ctx, id, byTodo[id])
+		if done {
+			if err := c.update(func(st *syncState) {
+				st.Picks = slices.DeleteFunc(st.Picks, func(p string) bool { return p == id })
+			}); err != nil {
+				return err
+			}
+		}
+		byTodo[id] = syncLink{TodoID: id, IssueID: "picked"}
+		if errors.Is(failure, errTodoLater) && ctx.Err() == nil {
+			c.soft = failure // the hub cannot tell of this one yet; that says nothing of the next
+			continue
+		}
+		if err := c.stepOver(failure); err != nil {
 			return err
 		}
 	}

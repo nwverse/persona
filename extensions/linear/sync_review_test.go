@@ -474,3 +474,29 @@ func TestSyncEveryLinkGetsItsTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncUnreadablePicksHoldUpOnlyThemselves(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, false)
+	for i := range 5 {
+		id := fmt.Sprintf("todo_p%d", i)
+		w.todo(id, fmt.Sprintf("Picked %d", i), map[string]any{"owner_requested": false})
+		w.untold[id] = i < 4
+	}
+	w.press(func(st *syncState) { st.Picks = []string{"todo_p0", "todo_p1", "todo_p2", "todo_p3", "todo_p4"} })
+	w.todo("todo_new", "A new idea", nil)
+	if w.run() == nil {
+		t.Fatal("not reported")
+	}
+	var titles []string
+	w.each(func(it *syncIssue) { titles = append(titles, it.Title) })
+	slices.Sort(titles)
+	if !slices.Equal(titles, []string{"A new idea", "Picked 4"}) || len(w.state().Picks) != 4 {
+		t.Fatalf("%v, still picked: %v", titles, w.state().Picks)
+	}
+	w.edit(func() { clear(w.untold) })
+	w.mustRun()
+	if len(w.issues) != 6 || len(w.state().Picks) != 0 {
+		t.Fatalf("%d issues, %v", len(w.issues), w.state().Picks)
+	}
+}
