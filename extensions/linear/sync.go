@@ -211,20 +211,21 @@ type syncRun struct {
 	soft   error // a problem that did not stop the run
 	failed int   // items in a row that could not be written
 
-	rows   map[string]todoRow
-	issues map[string]syncIssue
-	teams  []team
+	rows    map[string]todoRow
+	partial bool // the hub left out to-dos it cannot tell of yet
+	issues  map[string]syncIssue
+	teams   []team
 }
 
 func (c *syncRun) pass(ctx context.Context) error {
 	if c.s.hub == nil {
 		return errTodoLater
 	}
-	list, _, err := c.s.hub.List(ctx)
+	list, partial, err := c.s.hub.List(ctx)
 	if err != nil {
 		return err
 	}
-	c.rows = map[string]todoRow{}
+	c.rows, c.partial = map[string]todoRow{}, partial
 	for _, r := range list {
 		c.rows[r.ID] = r
 	}
@@ -800,7 +801,7 @@ func (l syncLink) named(row todoRow) bool {
 
 // madeFor finds the to-do the hub made for a link when its answer was lost. It must be the only
 // one it can be: linking the wrong one would write its title over the issue's. unsure reports
-// that something looks like it; then the hub, which makes one to-do per issue, is asked again.
+// that something looks like it; then, and whenever the list is incomplete, the hub, which makes one to-do per issue, is asked again.
 func (c *syncRun) madeFor(l syncLink) (found todoRow, ok, unsure bool) {
 	n := 0
 	for _, row := range c.rows {
@@ -812,7 +813,7 @@ func (c *syncRun) madeFor(l syncLink) (found todoRow, ok, unsure bool) {
 			found, n = row, n+1
 		}
 	}
-	if n != 1 {
+	if n != 1 || c.partial { // the one it made may be among those left out
 		return todoRow{}, false, unsure
 	}
 	return found, true, false

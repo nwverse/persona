@@ -19,7 +19,9 @@ var screens = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN `),
 	// A word for a secret followed by one: "password: x", "密码为 x", "password hunter2".
 	regexp.MustCompile(secretWords + `\s*(?:[:=：＝]|是|为|為|は)\s*\S`),
-	regexp.MustCompile(`(?:验证码|授权码|暗証番号|密码|口令|パスワード)\s*[(（【「\[]?\s*\d{4,}`),
+	regexp.MustCompile(`(?:验证码|授权码|暗証番号)\s*[(（【「\[]?\s*\d{4,}`),
+	// Four digits may be a year, if words go on after them.
+	regexp.MustCompile(`(?:密码|口令|パスワード)\s*[(（【「\[]?\s*(?:\d{5,}|[03-9]\d{3}|1[0-8]\d\d|2[1-9]\d\d|\d{4}\s*(?:$|[)）】」\],，。;；、]))`),
 	regexp.MustCompile(`\bPIN(?:\s*(?:码|碼|code|is|是|为|:|：))?\s*[(（\[]?\s*\d{4,8}\b|(?i:\bpin\s*(?:code|is|:|：|码)\s*[(（\[]?\s*\d{4,8}\b)`),
 	regexp.MustCompile(secretWords + `\s+[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}\b`),
 	regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]{12,}`),

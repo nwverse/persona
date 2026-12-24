@@ -684,3 +684,80 @@ func TestMayLeaveNumericSecrets(t *testing.T) {
 		}
 	}
 }
+
+// A list the hub calls incomplete may lack the very to-do it made. What looks like it then is not
+// linked, however well it fits; the hub is asked again.
+func TestSyncLinksNothingFromAnIncompleteList(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, true)
+	w.issue("issue-1", "Fix the footer", "st-todo")
+	w.hubLoseAt = "/from-source"
+	_ = w.run()
+	w.todo("todo_copy", "A copy of the notes", map[string]any{"owner_requested": false, "notes": w.get("todo_from_1", "notes")})
+	w.edit(func() { w.untold["todo_from_1"] = true })
+	asked := w.writes()
+	for range 3 {
+		_ = w.run()
+		if l := w.link(); l.TodoID != "" || !l.Unsure {
+			t.Fatalf("linked from an incomplete list: %+v", l)
+		}
+	}
+	if w.only().Title != "Fix the footer" || w.get("todo_copy", "title") != "A copy of the notes" {
+		t.Fatal("a title was changed")
+	}
+	if w.writes() == asked {
+		t.Fatal("the hub was not asked again")
+	}
+	w.edit(func() { w.hubLoseAt = ""; clear(w.untold) })
+	w.mustRun()
+	w.mustRun()
+	if w.link().TodoID != "todo_from_1" || w.only().Title != "Fix the footer" || len(w.sources) != 1 {
+		t.Fatalf("%+v", w.link())
+	}
+	w.quiet()
+}
+
+func TestMayLeaveYearsAfterChineseWords(t *testing.T) {
+	for _, bad := range []string{"密码 2026123", "密码 482913", "口令 1234", "密码（12345678）", "验证码 4829", "验证码 2026", "密码：2026", "密码是 2026", "パスワード 12345678", "密码 20261"} {
+		if mayLeave(bad) {
+			t.Errorf("let %q leave", bad)
+		}
+	}
+	for _, fine := range []string{"密码 2026 年轮换", "密码2026年轮换计划", "口令 2027 版规范", "密码（2026 版）", "パスワード 2026 年の方針"} {
+		if !mayLeave(fine) {
+			t.Errorf("held back %q", fine)
+		}
+	}
+}
+
+// What the README says of items that waited once their pair is taken apart.
+func TestSyncItemsThatWaitedAfterUnlinking(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, true)
+	w.issue("issue-1", "Fix the footer", "st-todo")
+	w.hubLoseAt = "/from-source"
+	_ = w.run()
+	w.set("todo_from_1", "title", "Reworded")
+	w.set("todo_from_1", "notes", "My own words")
+	w.set("todo_from_1", "updated_at", w.now.Add(time.Minute).Format(time.RFC3339))
+	w.now = w.now.Add(10 * time.Minute)
+	w.todo("todo_same", "Fix the footer", map[string]any{"owner_requested": false})
+	_ = w.run()
+	w.only() // both wait
+	w.edit(func() { w.hubLoseAt = "" })
+	w.choose(choiceUnlink)
+	w.mustRun()
+	titles := func() (out []string) {
+		w.each(func(it *syncIssue) { out = append(out, it.Title) })
+		slices.Sort(out)
+		return out
+	}
+	if got := titles(); !slices.Equal(got, []string{"Fix the footer", "Fix the footer"}) {
+		t.Fatalf("%q", got)
+	}
+	w.press(func(st *syncState) { st.Picks = []string{"todo_from_1"} })
+	w.mustRun()
+	if got := titles(); !slices.Equal(got, []string{"Fix the footer", "Fix the footer", "Reworded"}) {
+		t.Fatalf("%q", got)
+	}
+}
