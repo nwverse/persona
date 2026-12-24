@@ -390,6 +390,7 @@ func (s *Service) ensureTodosLoaded(ctx context.Context) error {
 	loaded, err := s.loadTodoInventory(ctx)
 	if loaded {
 		s.backfillPlanSupervisors(ctx)
+		s.backfillPromotedDirectionTodos(ctx)
 		s.restoreSupervisePending(ctx)
 		s.migrateOwnerWaits(ctx) // waits earlier versions pushed straight to the owner go to the supervisor
 		// The links as read are the ones the marks go by from now on: one that goes away later syncs its machine
@@ -573,8 +574,19 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	b.history = records.NewTodoHistory(st, decodeSupervision)
 	b.todos = tmap
 	b.childrenByTodo, b.closedByRelation, b.byWorkIdentity = nil, nil, nil
+	keepFollowUps := map[string]bool{}
 	for _, todo := range tmap {
-		if todo.closedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
+		if !todo.closedForGood() && todo.Supervision != nil && todo.Supervision.Investigation != nil {
+			for _, f := range todo.Supervision.Investigation.Items {
+				for _, id := range f.Disposition.followUpIDs() {
+					keepFollowUps[id] = true
+				}
+			}
+		}
+	}
+	for _, todo := range tmap {
+		if !keepFollowUps[todo.ID] && todo.closedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
+			b.history.SetHandoff(todo.ID, todo.Supervision.handoffOnly())
 			todo.Notes, todo.Supervision = "", todo.Supervision.header()
 		}
 		b.indexTodoLocked(todo, true)
@@ -1357,6 +1369,10 @@ func hubClosedTask(t *Todo) bool {
 
 var errTodosUnavailable = errors.New("todos service unavailable")
 
+func ownerReadCloseCtx(ctx context.Context, r *http.Request) context.Context {
+	return lifecycleapi.OwnerReadCloseCtx(ctx, r)
+}
+
 func (s *Service) todoRoutes() {
 	s.parkWatchRoutes()
 	s.criterionEvidenceRefreshRoutes()
@@ -1456,7 +1472,7 @@ func (s *Service) todoRoutes() {
 			revision := s.trevision.listRevision()
 			w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(revision.rows, 10))
 			isExtension := r.Header.Get(RoleHeader) == roleExtension
-			snapshot, err := s.readTodoList(ctx, true)
+			snapshot, err := s.readTodoList(ownerReadCloseCtx(ctx, r), true)
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 				return
@@ -1775,7 +1791,7 @@ func (s *Service) todoRoutes() {
 		if fullRole(r) {
 			s.decorateTodoCategory(ctx, &resTodo)
 		}
-		reply := s.todoWriteReply(ctx, id, observation, &resTodo)
+		reply := s.todoWriteReply(ownerReadCloseCtx(ctx, r), id, observation, &resTodo)
 		reply.StillRunning, reply.CloseWarnings = stillRunning.stillRunning(), closeWarnings
 		apierr.WriteJSON(w, reply)
 	})

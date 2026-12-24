@@ -524,10 +524,17 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
     public var source: String
     public var allowedModes: [String]
     public var reason: String?
+    /// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown
+    /// (its computer, launcher and workspace resolved but nothing proves which agent the launcher runs),
+    /// agent_settings (the agent's own settings decide its permission, so there is no mode Persona could grant),
+    /// computer_offline (its computer is not connected), target_unresolved (its computer, folder or launcher could
+    /// not be settled), card_outdated (the task's conversation or folder is no longer the one the card was raised
+    /// for). Omitted for any other reason; a client shows its generic sentence for a value it does not know.
+    public var unverifiedCause: String?
     public var workspace: String?
     public var roleLabel: String?
 
-    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
+    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, unverifiedCause: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
         self.revision = revision
         self.roleHandle = roleHandle
         self.machine = machine
@@ -538,6 +545,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.source = source
         self.allowedModes = allowedModes
         self.reason = reason
+        self.unverifiedCause = unverifiedCause
         self.workspace = workspace
         self.roleLabel = roleLabel
     }
@@ -553,6 +561,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         case source
         case allowedModes = "allowed_modes"
         case reason
+        case unverifiedCause = "unverified_cause"
         case workspace
         case roleLabel = "role_label"
     }
@@ -569,6 +578,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
         self.allowedModes = (try? c.decodeIfPresent([String].self, forKey: .allowedModes)) ?? []
         self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        self.unverifiedCause = try? c.decodeIfPresent(String.self, forKey: .unverifiedCause)
         self.workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
         self.roleLabel = try? c.decodeIfPresent(String.self, forKey: .roleLabel)
     }
@@ -738,6 +748,34 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
     }
 }
 
+/// Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+public nonisolated enum TodoCloseGuardCode {
+    public static let outsideDecisionPending = "outside_decision_pending"
+    public static let investigationReviewRequired = "investigation_review_required"
+    public static let investigationFindingsOpen = "investigation_findings_open"
+    public static let investigationHandoffOpen = "investigation_handoff_open"
+    public static let all = ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"]
+}
+
+/// A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+public nonisolated struct TodoCloseGuard: Codable, Hashable, Sendable {
+    /// Machine-readable reason code matching the server close guard.
+    public var code: String
+
+    public init(code: String = "") {
+        self.code = code
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case code
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = (try? c.decodeIfPresent(String.self, forKey: .code)) ?? ""
+    }
+}
+
 /// The view of a to-do: the row's `view` on GET /api/v1/todos and GET /api/v1/todos/{id}. The manager works it out
 /// from the to-do, its runs' sessions, its asks and the time, so every client draws the same row without rules of its
 /// own (proposal 6.1, 6.3). A row without it comes from an older manager and is drawn as before; so is a row whose
@@ -767,8 +805,10 @@ public nonisolated struct TodoSummary: Codable, Hashable, Sendable {
     public var asks: [OwnerAsk]?
     /// Its steps; absent when it has none.
     public var steps: TodoStepCount?
+    /// Server close blocker; absent when completion is allowed or the to-do is closed.
+    public var closeGuard: TodoCloseGuard?
 
-    public init(phase: TodoPhase = .unknown(""), section: TodoListSection = .unknown(""), reason: TodoReason = .unknown(""), line: TodoLine? = nil, since: String? = nil, nextChangeAt: String? = nil, rank: Int = 0, seen: Bool? = nil, inactive: String? = nil, canWait: Bool? = nil, asks: [OwnerAsk]? = nil, steps: TodoStepCount? = nil) {
+    public init(phase: TodoPhase = .unknown(""), section: TodoListSection = .unknown(""), reason: TodoReason = .unknown(""), line: TodoLine? = nil, since: String? = nil, nextChangeAt: String? = nil, rank: Int = 0, seen: Bool? = nil, inactive: String? = nil, canWait: Bool? = nil, asks: [OwnerAsk]? = nil, steps: TodoStepCount? = nil, closeGuard: TodoCloseGuard? = nil) {
         self.phase = phase
         self.section = section
         self.reason = reason
@@ -781,6 +821,7 @@ public nonisolated struct TodoSummary: Codable, Hashable, Sendable {
         self.canWait = canWait
         self.asks = asks
         self.steps = steps
+        self.closeGuard = closeGuard
     }
 
     enum CodingKeys: String, CodingKey {
@@ -796,6 +837,7 @@ public nonisolated struct TodoSummary: Codable, Hashable, Sendable {
         case canWait = "can_wait"
         case asks
         case steps
+        case closeGuard = "close_guard"
     }
 
     public init(from decoder: Decoder) throws {
@@ -812,6 +854,7 @@ public nonisolated struct TodoSummary: Codable, Hashable, Sendable {
         self.canWait = try? c.decodeIfPresent(Bool.self, forKey: .canWait)
         self.asks = try? c.decodeIfPresent([OwnerAsk].self, forKey: .asks)
         self.steps = try? c.decodeIfPresent(TodoStepCount.self, forKey: .steps)
+        self.closeGuard = try? c.decodeIfPresent(TodoCloseGuard.self, forKey: .closeGuard)
     }
 }
 

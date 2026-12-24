@@ -8,6 +8,27 @@ minSdk 30 (Android 11), compileSdk 37, targetSdk 37. The UI comes in three langu
 In one sentence: on an Android phone, see the Agents in the engine of each of your computers (herdr, Herdr App, Orca, Tern or Paseo, one per computer, `docs/integrations/engines.md`), send messages, answer questions / approve plans / grant permissions, and press the options of terminal dialogs,
 without any push account.
 
+## Native Agent console templates (#40371)
+
+Settings › Agents › **Templates** (also discoverable via Settings search) imports the shared `persona_template: 1`
+link, base64url payload, or JSON (`NativeTemplates.kt`, `NativeTemplatesScreen.kt`, aligned with iOS #17129). The native
+preview separates `Will change`, `Already set`, and `Not applied` (hub navigation, extension, and assistant-settings
+parts) and never writes on import or link open. Applying the Agent console template (`browser.main_chat: "plain"`,
+`browser.agents_view: "active"`, `browser.settings_view: "short"`) persists the opt-in choice locally on this device in
+`NativeTemplateStore` (`SharedPreferences`, never synced to a hub or other devices); **Default** restores the standard
+Persona shell. Until a template is applied, the default Android UI is unchanged.
+
+When active, the console provides three native tabs: **Main chat**, **Agents** (with a **Running / External** segment
+inside Agents, defaulting to Running and listing live terminal Agents on online computers grouped by computer), and
+**Settings** (common categories plus **More Settings**, while search still finds every category). **Main chat** in plain
+mode keeps owner questions, replies, live work, and pending cards waiting on the owner while hiding finished background
+supervision rounds and briefing/day/inbox-suggestion feed lines. External apps can launch the Templates preview using
+the already-registered `persona://open/settings?tab=general&template=…` or `persona://settings?…&template=…` deep links
+(no new public `AndroidManifest.xml` host is added, following Core UI Governance's native system-registration rule).
+`persona://template?template=…` and `https://<hub>/settings?…&template=…` URLs open the preview when tapped inside the
+app or pasted into Templates import (no HTTP(S) App Links are configured). None of these links applies a template
+automatically.
+
 ## Current implementation
 
 The body of this page was checked against commit `f3a13fdb7672927197cb8ac38bccb9c65671677b` of 2026-10-31. The current code is the multi-module redesign; per-item status is in [Android P0 status](../archive/android/android-p0-status.md). Verification records of the old version stay further down and do not count as acceptance of this version.
@@ -3389,6 +3410,11 @@ Native TYPE_APPLICATION_OVERLAY, independent of status-bar Live Updates, support
 - Tracks the turn observed Working while online, including completion after a NeedsYou wait; first fresh snapshot after reconnect is only a baseline, never guesses unseen runs. Independent of system long-task notification filters.
 - Independent session drafts through the existing persistent outbox / group routing. Transcripts are observed only while expanded. A message the hub refused reads "Not sent. Open the chat" under it, never the hub's code; the chat says why and offers **Retry** (#2821).
 - Stay on screen: an optional accessibility service (`CapsuleKeeperService`, Settings › Floating capsule › Stay on screen) that reads no window content and handles no events. The system binds it and rebinds it after the process dies, which an overlay alone does not survive on phones that clear background apps on lock; on connect and each unlock it asks for the resident connection. A force-stop turns any accessibility service off; some systems also turn it off when the app updates itself, so after an update (and on start) the app turns it back on when `WRITE_SECURE_SETTINGS` was granted once over adb, or posts a notification that opens the accessibility settings.
+- Accessibility recovery for both Persona services. `PhoneControlAccessibilityRecovery` records whether remote screen control was wanted when its service connects. For older installs, an explicitly enabled pairing-scoped master switch can establish that intent once. A new master-switch choice still requires the first system accessibility grant. Recovery and the reminder require a known, enabled master switch. The app mirrors it when pairing settings load and on changes. Banking Safe Pause owns its own snapshot and restore flow and suppresses recovery while paused.
+
+  Within 60 seconds of process start or the most recent package update, whichever is later, an observed removal from `enabled_accessibility_services` keeps that intent and attempts recovery immediately. With `WRITE_SECURE_SETTINGS`, recovery merges the component into the current list and preserves other apps' entries. Startup checks and observed removals share one write attempt in that window. If the component goes missing again, the running app leaves it off and offers the system settings reminder, even if a later pairing check runs. A manual system Settings change during the window can therefore be undone once. After the window, an observed removal records the person's choice to turn the service off.
+
+  A missing wanted service that needs manual help uses a shared notification (id 7301) that opens Accessibility settings. The app refreshes the notification from both services after recovery, service changes and master-switch changes. Turning off remote screen control removes its reminder immediately and shows the capsule-only message if the capsule still needs help.
 - Performance with the process resident: session events write the first-paint snapshot at most every 10 s; the capsule catalog and inbox rows rebuild from the latest inputs only; unopened Feishu windows are not prefetched and only four idle windows stay in memory, oversized historical window snapshots are left untouched and skipped before decoding, and closed chat bodies stop synchronizing a minute after closing. Hidden primary tabs keep their navigation and scroll state under a CREATED lifecycle so page collectors and timers stop; the capsule catalog computes on Dispatchers.Default. With any accessibility service on, Compose diffs the semantics tree on every recomposition, so the Agents page redraws at most every 300 ms.
 
 Code `android/platform/capsule/` window/permissions/policy/public CapsuleContentSource;

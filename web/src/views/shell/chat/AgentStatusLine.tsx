@@ -1,9 +1,10 @@
 import { Fragment, lazy, Suspense, useContext, type ReactNode } from "react";
 import { t } from "../../../i18n";
+import { countUse } from "../../../lib/ui-placement-activation";
 import { shortPath, sourceSubtitle } from "../../../lib/format";
 import { currentContextTokens } from "../../../lib/context-usage";
 import { useSessionInsightsLab } from "../../../lib/session-insights-lab";
-import { togglePanel } from "../../../lib/panel";
+import { togglePanel as openGitPanel } from "../../../lib/panel";
 import { countdown, liveAccounts, resetLabel, useUsageWindows, windowKey, type UsageAccount } from "../../../lib/usage-windows";
 import type { Item, Session } from "../../../lib/types";
 import { copyText, IconButton, Menu, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
@@ -33,6 +34,8 @@ export interface AgentStatusLineProps {
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
   onJumpToItem?: (id: string) => void;
+  /** The plain main chat (#16898, lib/looks.ts): no context meter. */
+  noContext?: boolean;
 }
 
 function pathParts(path: string | undefined): string[] {
@@ -102,14 +105,14 @@ export function useStatusControls(entry?: ComposerEntry) {
 
 import { AGENT_STATUS_ITEM_CLASS } from "../../chat/ChatControlAtoms";
 
-function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked, onJumpToItem, entry, leading, trailing, hasAction }: AgentStatusLineProps) {
+function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked, onJumpToItem, entry, leading, trailing, hasAction, noContext = false }: AgentStatusLineProps) {
   const setBottomActionEl = useContext(ComposerBottomActionSlot)?.[1];
   const { entries, variants, wants } = useStatusControls(entry);
   const isAssistant = Boolean(assistant || session.assistant);
   const source = wants(COMPOSER_STATUS_SOURCE) && showSource && sourceSubtitle(session)
     ? <ComposerSource session={session} assistant variant={variants[COMPOSER_STATUS_SOURCE]} /> : null;
   const place = wants(COMPOSER_STATUS_WORKSPACE) && !isAssistant ? workingLocation(session) : null;
-  const hasContext = wants("core/composer.context-meter") && (currentContextTokens(session) > 0 || hasSessionTokenUsage(items));
+  const hasContext = !noContext && wants("core/composer.context-meter") && (currentContextTokens(session) > 0 || hasSessionTokenUsage(items));
   const needQuota = !isAssistant && wants(COMPOSER_STATUS_QUOTA);
   const accounts = useUsageWindows(needQuota);
   const now = useNow(30_000, needQuota && accounts.length > 0);
@@ -128,6 +131,11 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompac
       {placeVariant !== "compact" && place.branch && <span className="min-w-0 truncate">{place.branch}</span>}
     </>
   );
+  const overflow = entry?.visibility === "more";
+  const togglePanel = (p: Parameters<typeof openGitPanel>[0]) => {
+    countUse(COMPOSER_STATUS_WORKSPACE, overflow);
+    openGitPanel(p);
+  };
   const placeClass = AGENT_STATUS_ITEM_CLASS;
   const placeNode = place && (session.repo_root || session.worktree || session.current_worktree || session.current_cwd ? (
     <button
@@ -148,6 +156,7 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompac
     <a
       href="/admin/usage"
       data-ui-placement={COMPOSER_STATUS_QUOTA}
+      onClickCapture={() => countUse(COMPOSER_STATUS_QUOTA, overflow)}
       className={`touch-hit min-w-0 items-center gap-2 whitespace-nowrap text-submeta text-ink-3 ${entry || quotaVariant ? "flex" : "hidden @min-[36rem]/agent-status:flex"}`}
       aria-label={t("usage.title")}
       title={quota.windows.map((window) => [window.label, `${Math.round(window.used_percent)}%`, resetLabel(window.resets_at, now)].filter(Boolean).join(" ")).join(" · ")}

@@ -52,10 +52,12 @@ class NativeHosts(unittest.TestCase):
         self.blocked(path, original, original.replace(anchor, replacement), expected)
 
     def test_real_native_baseline(self):
-        started = time.perf_counter()
+        # The budget is this process's CPU time: the shard runs its suites side by side, and a wall clock also counted
+        # the time this process waited for a core (#40574).
+        started = time.process_time()
         sources = {path: read(path) for path in CATALOG.native_paths}
         self.assertEqual(guard.compare(sources, dict(sources)), [])
-        self.assertLess(time.perf_counter() - started, 2)
+        self.assertLess(time.process_time() - started, 2)
 
     def test_swift_tool_views_with_extended_regex(self):
         path = guard.VIEWS + 'Chat/ToolViews.swift'

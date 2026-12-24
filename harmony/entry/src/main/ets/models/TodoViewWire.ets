@@ -219,6 +219,15 @@ export interface TodoExecutionPermission {
   source: string;
   allowed_modes: string[];
   reason?: string;
+  /**
+   * Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
+   * computer, launcher and workspace resolved but nothing proves which agent the launcher runs), agent_settings (the
+   * agent's own settings decide its permission, so there is no mode Persona could grant), computer_offline (its
+   * computer is not connected), target_unresolved (its computer, folder or launcher could not be settled),
+   * card_outdated (the task's conversation or folder is no longer the one the card was raised for). Omitted for any
+   * other reason; a client shows its generic sentence for a value it does not know.
+   */
+  unverified_cause?: string;
   workspace?: string;
   role_label?: string;
 }
@@ -305,6 +314,20 @@ export interface OwnerAsk {
 }
 
 /**
+ * Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+ */
+export type TodoCloseGuardCode = string;
+export const TODO_CLOSE_GUARD_CODES: readonly string[] = ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"];
+
+/**
+ * A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+ */
+export interface TodoCloseGuard {
+  /** Machine-readable reason code matching the server close guard. */
+  code: TodoCloseGuardCode;
+}
+
+/**
  * The view of a to-do: the row's `view` on GET /api/v1/todos and GET /api/v1/todos/{id}. The manager works it out
  * from the to-do, its runs' sessions, its asks and the time, so every client draws the same row without rules of its
  * own (proposal 6.1, 6.3). A row without it comes from an older manager and is drawn as before; so is a row whose
@@ -341,6 +364,8 @@ export interface TodoSummary {
   asks?: OwnerAsk[];
   /** Its steps; absent when it has none. */
   steps?: TodoStepCount;
+  /** Server close blocker; absent when completion is allowed or the to-do is closed. */
+  close_guard?: TodoCloseGuard;
 }
 
 /**

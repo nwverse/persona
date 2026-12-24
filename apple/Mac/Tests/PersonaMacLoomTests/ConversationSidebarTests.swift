@@ -317,6 +317,48 @@ final class ConversationSidebarTests: XCTestCase {
         XCTAssertEqual(rows(fields(project(expanded: nil, enabled: false, sessions: Array(sessions[40...])))["agents"]).count, 30)
     }
 
+    func testFoldedSessionsAreTheirParentsRowWhileItIsListedHere() throws {
+        let rowsSent = try value(#"""
+        [{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":2,"working":1,"needs_you":0}},
+         {"machine_id":"m","session_id":"helper","state":"working","folded_under":"lead","folded_as":"worker"},
+         {"machine_id":"m2","session_id":"far","state":"idle","folded_under":"lead","folded_under_machine_id":"m"},
+         {"machine_id":"m","session_id":"orphan","state":"unread","folded_under":"gone"}]
+        """#).asList ?? []
+        let shown = fields(project(expanded: nil, enabled: true, sessions: rowsSent))
+        XCTAssertEqual(rows(shown["agents"]).map { $0["id"] }, [.string("/s/m/orphan"), .string("/s/m/lead")])
+        XCTAssertEqual(rows(shown["agents"]).map { $0["state"] }, [.string("unread"), .string("working")])
+        // A parent a chat already carries shows only itself there, so its helper keeps a row.
+        let tree = try value(#"{"directions":[{"id":"main","secretary":true,"sessions":[{"machine_id":"m","session_id":"lead","state":"working"}]}]}"#)
+        let held = fields(project(expanded: tree, enabled: true, sessions: Array(rowsSent.prefix(2))))
+        XCTAssertEqual(rows(held["agents"]).map { $0["id"] }, [.string("/s/m/helper")])
+    }
+
+    func testARequestCountedOnAChildOfAnotherComputerKeepsItsRow() throws {
+        func child(_ id: String, on machine: String, counted: Bool) throws -> Value {
+            try value(#"""
+            {"machine_id":"\#(machine)","session_id":"\#(id)","state":"needs_you","folded_under":"lead","folded_under_machine_id":"m",
+             "view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":\#(counted),"rank":\#(counted ? 10 : 11)}}
+            """#)
+        }
+        let quietLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","view":{"phase":"idle","reason":{"kind":"seen"},"counted":false,"rank":40}}"#)
+        let far = try [quietLead, child("asks", on: "m2", counted: true), child("muted", on: "m2", counted: false)]
+        let shown = rows(fields(project(expanded: nil, enabled: true, sessions: far))["agents"])
+        XCTAssertEqual(shown.map { $0["id"] }, [.string("/s/m2/asks"), .string("/s/m/lead")])
+        XCTAssertEqual(shown.map { $0["counted"] }, [.bool(true), .bool(false)])
+
+        // On one computer the parent's own view counts the request, once.
+        let askedLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":1,"needs_you":1},"view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":true,"rank":10}}"#)
+        let near = try [askedLead, child("asks", on: "m", counted: true)]
+        let folded = rows(fields(project(expanded: nil, enabled: true, sessions: near))["agents"])
+        XCTAssertEqual(folded.map { $0["id"] }, [.string("/s/m/lead")])
+        XCTAssertEqual(folded.map { $0["counted"] }, [.bool(true)])
+    }
+
+    private func agent(_ id: String, state: String, view: LoomRecord = [:]) -> Value {
+        .record(["machine_id": .string("m"), "session_id": .string(id), "title": .string("Agent \(id)"),
+                 "state": .string(state), "view": .record(view)])
+    }
+
     func testManagerRosterKeepsOlderRunningChatAbsentFromTheMachineList() throws {
         let tree = try value(#"{"directions":[{"id":"main","secretary":true}],"conversations":[{"id":"older","name":"Old title","running":true,"tasks":[{"id":"work"}]},{"id":"archived","running":true},{"id":"scheduled","running":true}]}"#)
         let newer = (1...6).map { day in
@@ -591,46 +633,30 @@ final class ConversationSidebarTests: XCTestCase {
         XCTAssertEqual(fields(runtime.value(of: "settings"))["conversationTree"], .bool(true))
     }
 
-    func testFoldedSessionsAreTheirParentsRowWhileItIsListedHere() throws {
-        let rowsSent = try value(#"""
-        [{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":2,"working":1,"needs_you":0}},
-         {"machine_id":"m","session_id":"helper","state":"working","folded_under":"lead","folded_as":"worker"},
-         {"machine_id":"m2","session_id":"far","state":"idle","folded_under":"lead","folded_under_machine_id":"m"},
-         {"machine_id":"m","session_id":"orphan","state":"unread","folded_under":"gone"}]
-        """#).asList ?? []
-        let shown = fields(project(expanded: nil, enabled: true, sessions: rowsSent))
-        XCTAssertEqual(rows(shown["agents"]).map { $0["id"] }, [.string("/s/m/orphan"), .string("/s/m/lead")])
-        XCTAssertEqual(rows(shown["agents"]).map { $0["state"] }, [.string("unread"), .string("working")])
-        // A parent a chat already carries shows only itself there, so its helper keeps a row.
-        let tree = try value(#"{"directions":[{"id":"main","secretary":true,"sessions":[{"machine_id":"m","session_id":"lead","state":"working"}]}]}"#)
-        let held = fields(project(expanded: tree, enabled: true, sessions: Array(rowsSent.prefix(2))))
-        XCTAssertEqual(rows(held["agents"]).map { $0["id"] }, [.string("/s/m/helper")])
-    }
+    func testConversationTreeDefaultsCoerceLaunchArgumentsAndExplicitBooleans() throws {
+        let suite = "PersonaMacLoomTests.ConversationTree." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = ConversationSidebar.conversationTreeKey
 
-    func testARequestCountedOnAChildOfAnotherComputerKeepsItsRow() throws {
-        func child(_ id: String, on machine: String, counted: Bool) throws -> Value {
-            try value(#"""
-            {"machine_id":"\#(machine)","session_id":"\#(id)","state":"needs_you","folded_under":"lead","folded_under_machine_id":"m",
-             "view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":\#(counted),"rank":\#(counted ? 10 : 11)}}
-            """#)
-        }
-        let quietLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","view":{"phase":"idle","reason":{"kind":"seen"},"counted":false,"rank":40}}"#)
-        let far = try [quietLead, child("asks", on: "m2", counted: true), child("muted", on: "m2", counted: false)]
-        let shown = rows(fields(project(expanded: nil, enabled: true, sessions: far))["agents"])
-        XCTAssertEqual(shown.map { $0["id"] }, [.string("/s/m2/asks"), .string("/s/m/lead")])
-        XCTAssertEqual(shown.map { $0["counted"] }, [.bool(true), .bool(false)])
+        // Unset key defaults to true.
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
 
-        // On one computer the parent's own view counts the request, once.
-        let askedLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":1,"needs_you":1},"view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":true,"rank":10}}"#)
-        let near = try [askedLead, child("asks", on: "m", counted: true)]
-        let folded = rows(fields(project(expanded: nil, enabled: true, sessions: near))["agents"])
-        XCTAssertEqual(folded.map { $0["id"] }, [.string("/s/m/lead")])
-        XCTAssertEqual(folded.map { $0["counted"] }, [.bool(true)])
-    }
+        // Explicit boolean false / true values persist cleanly.
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set(true, forKey: key)
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
 
-    private func agent(_ id: String, state: String, view: LoomRecord = [:]) -> Value {
-        .record(["machine_id": .string("m"), "session_id": .string(id), "title": .string("Agent \(id)"),
-                 "state": .string(state), "view": .record(view)])
+        // String-typed overrides (such as `-sidebar.conversationTree NO` in the argument domain) coerce via UserDefaults.bool(forKey:).
+        defaults.set("NO", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("false", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("0", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("YES", forKey: key)
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
     }
 
     private func value(_ json: String) throws -> Value { try ValueJSON.value(data: Data(json.utf8)) }

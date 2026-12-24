@@ -81,3 +81,28 @@ it("previews the count on the selected manager and machine with a read-only requ
   expect(init?.method ?? "GET").toBe("GET");
   expect(new Headers(init?.headers).get("X-Persona-Manager")).toBe("manager-other");
 });
+
+it("sends end_direction=true, clears leaders/pins, and refreshes the direction tree", async () => {
+  vi.stubGlobal("localStorage", { getItem: () => "tok", setItem() {}, removeItem() {} });
+  getState().assistant = {
+    machine_id: "hub",
+    main: "main",
+    leaders: ["chat", "keep-dir"],
+    pinned_conversations: [{ conversation_id: "chat", machine_id: "hub" }],
+    conversations: [row()],
+  } as NonNullable<ReturnType<typeof getState>["assistant"]>;
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "DELETE") return Response.json({ ok: true, deleted: true, direction_ended: true });
+    if (String(url).includes("/assistant/directions/tree")) return Response.json({ directions: [] });
+    return Response.json({});
+  });
+  vi.stubGlobal("fetch", fetcher);
+  await deleteConversation(row(), { endDirection: true });
+  const deleteCall = fetcher.mock.calls.find(([, init]) => init?.method === "DELETE");
+  expect(deleteCall).toBeDefined();
+  expect(JSON.parse(deleteCall![1]?.body as string)).toEqual({ machine_id: "hub", end_direction: true });
+  expect(getSession("hub", "chat")?.deleted).toBe(true);
+  expect(getState().assistant?.leaders).toEqual(["keep-dir"]);
+  expect(getState().assistant?.pinned_conversations).toEqual([]);
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes("/assistant/directions/tree"))).toBe(true);
+});
