@@ -3373,6 +3373,9 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   open pager into the entry to give the reply more room, unless a control in the card has focus (#22140). Returning
   to the end or using Jump to Bottom reopens a pager folded by scrolling and keeps the newest line above it. A
   manual fold stays folded, and opening the pager by hand while reading keeps it open until the next upward scroll.
+  On Apple, entering a conversation starts the pager folded when every pending card was already shown there on this
+  device; while it remains folded by this entry cache, a pending card with a new ID opens it again, while To Decide,
+  a Needs You row and a voice call always open it (#40102).
   On web (#23302), the folded entry's +N counts only still-waiting cards absent when it folded, regardless of their
   position in the list. Paging away or folding keeps unsent plan feedback and permission clarification drafts for
   that decision in the current conversation. A successful submission or an invalidated request clears its draft.
@@ -5469,10 +5472,6 @@ it). Reason: the ID is an engineering detail that a person should not have to in
 rule for every place keeps a provider recognizable wherever it is picked (principle 4). This reuses the wizard's
 fields and More options disclosure and the existing row and chip styles; it adds no setting, style or motion. The chat
 page's composer chip and model panel adopt the same module in their own change; iOS and Android have not caught up yet.
-
-## Choosing an approved document in New Agent
-
-For team members starting an Agent on the web, the first-message form keeps project documents behind its existing disclosure. After the member supplies the project and credential, they may browse document names, open a document's approved versions, or look up a known name. Fetch additional results on request. Opening a preview shows the selected revision's text, approver and digest. Attaching that preview requires a separate action, and the member can remove it before sending.
 
 ## New Agent's model choice (#5104)
 
