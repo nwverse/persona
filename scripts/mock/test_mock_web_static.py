@@ -74,6 +74,12 @@ class MockWebStaticTests(unittest.TestCase):
             self.assertIn("text/html", headers["content-type"], path)
             self.assertEqual(body, b"<html>spa</html>", path)
 
+    def test_missing_built_asset_is_404_not_the_spa_page(self):
+        status, headers, body = self.get("/assets/index-gone.js")
+        self.assertEqual(status, 404)
+        self.assertIn("application/json", headers["content-type"])
+        self.assertNotIn(b"spa", body)
+
     def test_test_fixture_routes_stay_json_when_lark_pins_enabled(self):
         # The catch-all must not shadow /test/lark-pins/state (registered later in do_GET).
         status, headers, body = self.get("/test/lark-pins/state")

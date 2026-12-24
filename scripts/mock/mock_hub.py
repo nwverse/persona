@@ -30990,6 +30990,8 @@ class H(BaseHTTPRequestHandler):
         candidate = os.path.realpath(os.path.join(root, p.lstrip("/")))
         if candidate.startswith(root + os.sep) and os.path.isfile(candidate):
             f = candidate
+        elif p.startswith("/assets/"):  # a missing built chunk is a 404, never the SPA page
+            return self.send_json({"error": "not found"}, 404)
         else:
             f = os.path.join(root, "index.html")
             if not os.path.isfile(f): return self.send_json({"error": "not found"}, 404)

@@ -28,9 +28,11 @@ def start(env):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     log = tempfile.TemporaryFile()
+    # Only the switches a test names may reach its hub; an inherited MOCK_* would turn the opt-out hub on.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
     process = subprocess.Popen(
         ["python3", "-I", str(Path(__file__).with_name("mock_hub.py"))],
-        env=dict(os.environ, PORT=str(port), **env), stdout=log, stderr=log)
+        env=dict(inherited, PORT=str(port), **env), stdout=log, stderr=log)
     base = f"http://127.0.0.1:{port}"
     for _ in range(100):
         if process.poll() is not None:

@@ -20,6 +20,13 @@ on:
       - web/src/i18n/locales/**
       - web/playwright.config.ts
       - web/e2e/ui/fonts-check.ts
+      # App.tsx mounts every visited surface; the page shell, bundler config and locked dependencies decide what is built
+      # and which Playwright/Vite runs it.
+      - web/src/App.tsx
+      - web/index.html
+      - web/vite.config.ts
+      - web/package.json
+      - web/package-lock.json
       # The four surfaces share the store/domain projection in web/src/lib; keep the trigger broad there so a new
       # adapter or classifier cannot silently bypass the gate.
       - web/src/lib/**
