@@ -396,6 +396,9 @@ func TestSearchSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 		{name: "remember traversal", ref: "remember-../secret", messages: true},
 		{name: "remember slash", ref: "remember-docs/secret", messages: true},
 		{name: "remember backslash", ref: `remember-docs\secret`, messages: true},
+		{name: "person summary", ref: "person:colleague", kind: "people", messages: false, want: true},
+		{name: "person kind mismatch", ref: "person:colleague", kind: "projects", messages: true},
+		{name: "person traversal", ref: "person:../private", messages: true},
 		{name: "backfill kind", ref: "kb-backfill:topics:memory-lab:c03", kind: "topics", messages: false, want: true},
 		{name: "backfill kind mismatch", ref: "kb-backfill:topics:memory-lab:c03", kind: "projects", messages: true},
 		{name: "backfill chats messages disabled", ref: "kb-backfill:chats:chat-1:c01", messages: false},
@@ -431,9 +434,13 @@ func putRetainedEntities(t *testing.T, h *fakeHost) {
 func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
 	h := newHost(t)
 	putRetainedEntities(t, h)
+	if err := h.e.Store.PutPerson(&kb.Person{ID: "colleague", Name: "Colleague"}); err != nil {
+		t.Fatal(err)
+	}
 	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "remember", Text: "Remembered rule", SourceRef: "remember-" + retainedRememberID, Status: "active"},
+			{ID: "person", Text: "Colleague excerpt", SourceRef: "person:colleague", Status: "active"},
 			{ID: "topic", Text: "Topic excerpt", SourceRef: "kb-backfill:topics:memory-lab:c03", Status: "active"},
 		}}}
 	})
@@ -445,8 +452,14 @@ func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
 		}
 		return len(semanticResults(t, out))
 	}
+	if got := search(); got != 3 {
+		t.Fatalf("live entities returned %d memories, want 3", got)
+	}
+	if _, err := h.e.ApplyUser(kb.KindPerson, "colleague", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
 	if got := search(); got != 2 {
-		t.Fatalf("live entities returned %d memories, want 2", got)
+		t.Fatalf("a person marked sensitive left %d memories, want 2", got)
 	}
 	for _, path := range []string{"docs/" + retainedRememberID + ".json", "topics/memory-lab"} {
 		if err := os.RemoveAll(filepath.Join(h.e.Store.Dir, filepath.FromSlash(path))); err != nil {

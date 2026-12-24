@@ -155,6 +155,9 @@ func retainedSourceEntity(ref string) (kind, id string, ok bool) {
 	if id, ok := strings.CutPrefix(ref, "remember-"); ok {
 		return kb.KindDoc, id, safeOpaqueSegment(id)
 	}
+	if id, ok := strings.CutPrefix(ref, "person:"); ok {
+		return kb.KindPerson, id, safeOpaqueSegment(id)
+	}
 	parts := strings.SplitN(ref, ":", 3)
 	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() || !safeOpaqueSegment(parts[2]) {
 		return "", "", false
