@@ -1903,7 +1903,9 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 		return s.resumeTurn(ctx, current, e)
 	}
 	if current.Supervision == nil {
-		return true // unsupervised tasks retry only a turn already pending on the ledger
+		if _, reporting := s.reporterOf(ctx, current.Origin); !reporting {
+			return true // non-reporting unsupervised tasks retry only a turn already pending on the ledger
+		}
 	}
 	if settling {
 		return false // its end is being handled right now (settleTurn): looked at again

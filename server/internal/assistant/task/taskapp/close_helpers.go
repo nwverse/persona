@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -136,4 +137,195 @@ func AnswerPoll(sinceDone, usual time.Duration) time.Duration {
 		return 5 * time.Second
 	}
 	return 30 * time.Second
+}
+
+// Unsupervised recovery modes returned by ClassifyUnsupervisedRecovery.
+const (
+	// UnsupervisedRecoveryNone means the task needs no recovery on this sweep.
+	UnsupervisedRecoveryNone = iota
+	// UnsupervisedRecoveryReporting means a reporting conversation's task should watch/recover its turn
+	// without attaching a supervisor ledger (preserving quiet completion).
+	UnsupervisedRecoveryReporting
+	// UnsupervisedRecoveryAttachSupervisor means a non-reporting task with a completed or settled agent turn
+	// should attach the resolved supervisor (direction lead or main) and run watchTurn.
+	UnsupervisedRecoveryAttachSupervisor
+)
+
+// ClassifyUnsupervisedRecovery decides whether an open unsupervised task should be recovered in superviseWatch
+// and which supervisor to attach when applicable.
+//
+// Rules:
+//   - Cancelled tasks, tasks without an origin, or tasks with no active linked agent are never touched.
+//   - Reporting-conversation tasks keep no supervision ledger; they recover when a turn is unsettled on the
+//     ledger OR when every active linked agent is cleanly stopped with no ledger entry (e.g. a restart missed
+//     the turn-end edge).
+//   - Non-reporting tasks with a configured fallback supervisor (the task's direction when it is a current
+//     leader, else main) attach that supervisor and watch their turn when:
+//     (a) the turn ledger has an unjudged done turn, OR
+//     (b) there is no ledger entry yet (or no settled judgment) and every active linked agent is cleanly stopped.
+func ClassifyUnsupervisedRecovery(
+	origin, directionID string,
+	cancelled, reporting, directionIsLeader, directionRuntimeUnsupported bool,
+	mainID string,
+	activeAgentCount int,
+	listedAgents []proto.Session,
+	hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
+) (mode int, supervisor string) {
+	if cancelled || origin == "" || activeAgentCount == 0 {
+		return UnsupervisedRecoveryNone, ""
+	}
+	allCleanlyStopped := len(listedAgents) >= activeAgentCount && len(listedAgents) > 0
+	if allCleanlyStopped {
+		for _, c := range listedAgents {
+			if !CleanlyStoppedAgent(c) {
+				allCleanlyStopped = false
+				break
+			}
+		}
+	}
+	if reporting {
+		if (hasLedger && ledgerDone && !ledgerSettled) || (!hasLedger && allCleanlyStopped) {
+			return UnsupervisedRecoveryReporting, ""
+		}
+		return UnsupervisedRecoveryNone, ""
+	}
+	if directionID != "" && directionIsLeader && !directionRuntimeUnsupported {
+		supervisor = directionID
+	} else {
+		supervisor = mainID
+	}
+	if supervisor == "" {
+		return UnsupervisedRecoveryNone, ""
+	}
+	if hasLedger && ledgerDone && !ledgerJudged {
+		return UnsupervisedRecoveryAttachSupervisor, supervisor
+	}
+	if !hasLedger && allCleanlyStopped {
+		return UnsupervisedRecoveryAttachSupervisor, supervisor
+	}
+	return UnsupervisedRecoveryNone, ""
+}
+
+// QuietNoticeTarget resolves where a quiet task's notice should be delivered: to its active reporting conversation
+// (unless stopped) or to the current main conversation. Returns ok=false when no receiver is available or the
+// reporting conversation was stopped.
+func QuietNoticeTarget(
+	origin, reportMachine string, reporting, reporterStopped bool,
+	mainMachine, mainID string,
+) (machine, to string, isReporting, ok bool) {
+	if reporting {
+		if reporterStopped {
+			return "", "", false, false
+		}
+		return reportMachine, origin, true, true
+	}
+	if mainID != "" && mainMachine != "" {
+		return mainMachine, mainID, false, true
+	}
+	return "", "", false, false
+}
+
+// ShouldSuperviseClaimedDirectionTask reports whether an open unsupervised task claimed by a promoted
+// direction should receive that direction as its supervisor so finished/in-flight worker turns are watched
+// and reviewed instead of stranding open. Plain checklist to-dos without active linked Agents stay
+// unsupervised, and active reporting-conversation tasks keep their quiet-notice topology.
+func ShouldSuperviseClaimedDirectionTask(
+	hasSupervision, closed, cancelled, hasActiveAgent, reporting, runtimeUnsupported bool,
+) bool {
+	return !hasSupervision && !closed && !cancelled && hasActiveAgent && !reporting && !runtimeUnsupported
+}
+
+// AppendUniqueString appends s to list when s is non-empty and not already present.
+func AppendUniqueString(list []string, s string) []string {
+	if s == "" || slices.Contains(list, s) {
+		return list
+	}
+	return append(list, s)
+}
+
+// DrainPendingMap clears *pending and disarms every timer in *timers, returning the drained entries.
+func DrainPendingMap[V any](pending *map[string]V, timers map[string]*time.Timer, onStopped func()) map[string]V {
+	if len(*pending) == 0 {
+		return nil
+	}
+	out := *pending
+	*pending = nil
+	for id, timer := range timers {
+		delete(timers, id)
+		if timer.Stop() && onStopped != nil {
+			onStopped()
+		}
+	}
+	return out
+}
+
+// ReplaceTimer disarms any existing timer for id in *timers and arms a new one firing fn after delay.
+func ReplaceTimer(timers *map[string]*time.Timer, id string, delay time.Duration, onAdd, onDone func(), fn func()) {
+	if *timers == nil {
+		*timers = map[string]*time.Timer{}
+	}
+	if prev := (*timers)[id]; prev != nil {
+		delete(*timers, id)
+		if prev.Stop() {
+			onDone()
+		}
+	}
+	onAdd()
+	(*timers)[id] = time.AfterFunc(delay, func() {
+		defer onDone()
+		fn()
+	})
+}
+
+// DropQueuedMatching removes entries matching match from every queue in queues (skipping an actively draining
+// queue head) and reports whether any entry was removed.
+func DropQueuedMatching[T any](queues map[string][]T, draining map[string]bool, match func(T) bool) bool {
+	changed := false
+	for to, q := range queues {
+		kept := make([]T, 0, len(q))
+		for i, m := range q {
+			if match(m) && !(i == 0 && draining[to]) {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if len(kept) == len(q) {
+			continue
+		}
+		changed = true
+		if len(kept) == 0 {
+			delete(queues, to)
+		} else {
+			queues[to] = kept
+		}
+	}
+	return changed
+}
+
+// RecoverUnsupervisedTask orchestrates superviseWatch recovery for an open unsupervised task, delegating
+// classification to ClassifyUnsupervisedRecovery.
+func RecoverUnsupervisedTask(
+	ctx context.Context,
+	origin, directionID string,
+	cancelled, reporting, directionIsLeader, directionRuntimeUnsupported bool,
+	mainID string,
+	activeAgentCount int,
+	fetchAgents func() []proto.Session,
+	hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
+	watchOnly func([]proto.Session),
+	attachAndWatch func(string, []proto.Session),
+) {
+	var agents []proto.Session
+	if activeAgentCount > 0 {
+		agents = fetchAgents()
+	}
+	mode, sup := ClassifyUnsupervisedRecovery(origin, directionID, cancelled, reporting,
+		directionIsLeader, directionRuntimeUnsupported, mainID, activeAgentCount, agents,
+		hasLedger, ledgerDone, ledgerJudged, ledgerSettled)
+	switch mode {
+	case UnsupervisedRecoveryReporting:
+		watchOnly(agents)
+	case UnsupervisedRecoveryAttachSupervisor:
+		attachAndWatch(sup, agents)
+	}
 }

@@ -1826,31 +1826,27 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		}
 		t = s.reconcileContinuationPark(ctx, t) // heal post-park replacement binds an older build left stuck
 		if t.Supervision == nil && t.DoneAt == nil {
-			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
-			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
-			if _, reporting := s.reporterOf(ctx, t.Origin); reporting {
-				if e, ok := s.turnOf(ctx, t.ID); ok && e.State == turnDone && !e.settled() {
-					s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
+			_, rep := s.reporterOf(ctx, t.Origin)
+			e, hasTurn := s.turnOf(ctx, t.ID)
+			cfg, dirLeader := s.settings(ctx), s.isLeader(ctx, t.DirectionID)
+			activeCount := 0
+			for _, a := range t.Agents {
+				if a.active() {
+					activeCount++
 				}
-				continue
 			}
-			main := s.settings(ctx).Main
-			if main == "" {
-				continue
-			}
-			e, ok := s.turnOf(ctx, t.ID)
-			if !ok || e.State != turnDone || e.Judged != nil {
-				continue
-			}
-			if err := s.superviseTodo(ctx, t.ID, main, nil, 0); err != nil {
-				continue
-			}
-			current, ok := s.todoNow(t.ID)
-			if !ok || current.DoneAt != nil {
-				continue
-			}
-			t = current
-			s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
+			taskapp.RecoverUnsupervisedTask(ctx, t.Origin, t.DirectionID, t.Cancelled(), rep, dirLeader,
+				dirLeader && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.DirectionID), t.DirectionID),
+				cfg.Main, activeCount, func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
+				hasTurn, hasTurn && e.State == turnDone, hasTurn && e.Judged != nil, hasTurn && e.settled(),
+				func(agents []proto.Session) { s.watchTurn(ctx, t, agents) },
+				func(sup string, agents []proto.Session) {
+					if err := s.superviseTodo(ctx, t.ID, sup, nil, 0); err == nil {
+						if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil {
+							s.watchTurn(ctx, cur, agents)
+						}
+					}
+				})
 			continue
 		}
 		if t.Supervision == nil || t.DoneAt != nil {

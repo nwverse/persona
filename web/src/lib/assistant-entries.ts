@@ -5,7 +5,7 @@ import { cardDismissed, cardFiled, cardSent, hasDeferredPlanTasks, startFailure,
 import { cardBucket, taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
 import { isFinishedCleared } from "./finished-cleared";
-import { finishedAt, hubNeedsYou, hubNeedsYouSection, JUST_DONE_MS, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, supersededFailedStarts, triage } from "./todo-triage";
+import { finishedAt, hasActiveAgentWork, hubNeedsYou, hubNeedsYouSection, JUST_DONE_MS, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, supersededFailedStarts, triage } from "./todo-triage";
 import { activeDecisionLater, activeSubtaskStatus, awaitsReview, dockAgents, heldForBriefing, heldForSupervisor, isAgentTask, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
 import { homeSessionKey, requestHome, sessionKey as pairKey, sessionRowKey } from "./child-sessions";
@@ -353,6 +353,14 @@ export function parkedAncestorId(todo: Todo, byId: ReadonlyMap<string, Todo>, pa
  *  work runs. */
 function runsLive(todo: Todo, status: TodoStatus, lookup: SessionLookup): boolean {
   return !isClosedTodo(todo) && (status === "working" || status === "waiting" || Boolean(taskBackgroundWork(todo, lookup)));
+}
+
+export function isRunningItemActive(item: RunningItem, lookup: SessionLookup, plans: Record<string, TaskPlan>): boolean {
+  if (item.kind === "agent" || item.activity) return true;
+  const t = item.todo;
+  if (runsLive(t, item.status, lookup) || hasActiveAgentWork(t, lookup) || t.view?.phase === "working" || t.phase === "working" || t.view?.reason === "starting" || t.start_waiting) return !isClosedTodo(t);
+  const r = reviewState(t);
+  return !isClosedTodo(t) && !t.view && (!r || r === "rework") && t.wait == null && !startFailure(t, plans) && startInFlight(t, plans);
 }
 
 /** The tray renders one level of steps. Attach each request to its highest visible open carrier, even across
