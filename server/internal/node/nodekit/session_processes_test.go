@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,5 +131,92 @@ func TestSessionProcessesOfThoseThatEndedGo(t *testing.T) {
 	before := visitorProcess(testProcess(t), true)
 	if got := s.Where("moved", before); got != before {
 		t.Errorf("in %q, want the one kept from before that runs, %q", got, before)
+	}
+}
+
+// A session asked for is recorded before it is listed; one that nothing tells of again does not count for good.
+func TestSessionProcessOfOneThatStarts(t *testing.T) {
+	bridge, parent, now := NewRuntimeProcess([]int{testProcess(t), os.Getpid()}), testProcess(t), time.Now()
+	s := SessionProcesses{now: func() time.Time { return now }}
+	in := func(session string) int {
+		pid, _ := VisitorProcessRunning(s.Where(session, ""))
+		return pid
+	}
+	rows, others := listOf([]proto.Session{{SessionID: "s", Status: proto.StatusIdle}}), listOf([]proto.Session{{SessionID: "other", Status: proto.StatusIdle}})
+	check := func(when string, want int) {
+		t.Helper()
+		if got := in("s"); got != want {
+			t.Errorf("%s: in %d, want %d", when, got, want)
+		}
+	}
+	if s.Start(RuntimeProcess{}, "s") || s.Start(NewRuntimeProcess([]int{0}), "s") {
+		t.Error("starts where nothing tells")
+	}
+	s.Start(bridge, "s")
+	check("asked for", bridge.line[0])
+	s.List(bridge, false, others)
+	check("after a list from before", bridge.line[0])
+	s.NotStarted("s")
+	check("not started", 0)
+	s.Start(bridge, "s")
+	s.List(bridge, false, rows)
+	s.NotStarted("s")
+	now = now.Add(unlistedFor)
+	check("listed", bridge.line[0])
+	s.List(bridge, false, others)
+	check("listed no more", 0)
+	s.Start(bridge, "s")
+	now = now.Add(unlistedFor)
+	s.List(bridge, false, others)
+	check("never told of", 0)
+	s.Start(bridge, "s")
+	now = now.Add(unlistedFor)
+	check("never told of, nor anything else listed", 0)
+	s.Start(NewRuntimeProcess([]int{testProcess(t), parent}).InPlaceOf(NewRuntimeProcess([]int{parent}), "kiro", "kiro"), "s")
+	check("asked of one that a command of another started", parent)
+}
+
+// A process that a runtime runs one session in is that session's until it exits, and no longer.
+func TestSessionsOwnProcess(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	runtime, own, elsewhere := testProcess(t), testProcess(t), testProcess(t)
+	line := func(pid int) []int {
+		if pid == elsewhere {
+			return []int{pid, 1}
+		}
+		return []int{pid, runtime, 1}
+	}
+	var s SessionProcesses
+	check := func(when string, pid int, want string) {
+		t.Helper()
+		if session, by := s.OwnerOf(pid); session != want || (by == runtime) != (want != "") {
+			t.Errorf("%s: %d is of %q, told by %d, want %q", when, pid, session, by, want)
+		}
+	}
+	s.Own(runtime, map[int]string{cmd.Process.Pid: "visitor", own: "owner", elsewhere: "not below it", runtime: "itself"}, line)
+	check("told", cmd.Process.Pid, "visitor")
+	check("told", own, "owner")
+	check("told of a process elsewhere", elsewhere, "")
+	check("told of itself", runtime, "")
+	s.Own(runtime, map[int]string{cmd.Process.Pid: "owner"}, line)
+	check("told otherwise", cmd.Process.Pid, "visitor")
+	s.Own(runtime, nil, line)
+	check("told no more", cmd.Process.Pid, "visitor")
+	reused := s.own[cmd.Process.Pid]
+	_, rest, _ := strings.Cut(reused.kept, " ")
+	reused.kept = strconv.Itoa(own) + " " + rest + "0" // as if own had taken the id of the one that ended
+	s.own[own] = reused
+	check("another process has its id by then", own, "")
+	s.Own(runtime, map[int]string{own: "owner"}, line)
+	check("another process has its id, told since", own, "owner")
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	check("ended", cmd.Process.Pid, "")
+	s.Own(runtime, nil, line)
+	if len(s.own) != 1 {
+		t.Errorf("keeps %d, of which one runs", len(s.own))
 	}
 }

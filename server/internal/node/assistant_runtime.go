@@ -523,6 +523,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		nodekit.ApplyRuntimeRouterParams(startParams, router)
+		if nodekit.VisitorRuntime(ctx) != "" {
+			startParams["session_id"] = newIDFrom(ctx)
+		}
 		runtimeextras.CopyStartMemory(startParams, turn)
 		if main && isAgy {
 			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
@@ -1219,16 +1222,22 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 		callParams["timeout_ms"] = ms
 	}
 	startGen := h.currentProfileGen()
-	var raw json.RawMessage
-	if err := h.peer.Call(cctx, "session.start", callParams, &raw); err != nil {
-		return nil, false, err
-	}
-	sess, isolated, err := nodekit.DecodeRuntimeStartReply(raw)
+	given, _ := callParams["session_id"].(string)
+	cwd, _ := callParams["cwd"].(string)
+	answered, err := n.startVisitorAs(ctx, h, visitorBefore, given, cwd, "")
 	if err != nil {
 		return nil, false, err
 	}
+	var raw json.RawMessage
+	if err := h.peer.Call(cctx, "session.start", callParams, &raw); err != nil {
+		return nil, false, answered("", err)
+	}
+	sess, isolated, err := nodekit.DecodeRuntimeStartReply(raw)
+	if err = cmp.Or(err, answered(sess.SessionID, nil)); err != nil {
+		return nil, false, err
+	}
 	if visitorBefore != nil && h.agent() == piAgent {
-		if err := n.claimPiVisitor(visitorBefore, sess.SessionID); err != nil {
+		if err := n.claimVisitor(visitorBefore, sess.SessionID, sessionState{}); err != nil {
 			return nil, false, err
 		}
 	}

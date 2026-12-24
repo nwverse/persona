@@ -973,6 +973,7 @@ func (b *runtimeRegistry) setSessionPIDs(h *runtimeConn, pids map[string]int) {
 	}
 	h.mu.Lock()
 	if h.ready && h.daemon == "" {
+		b.processes.Own(h.pid, byPID, func(pid int) []int { return lineage(pid, parentPID) })
 		h.sessionPIDs = byPID
 		h.sessionProcIDs = identifyHostPIDs(pidList, h.sessionProcIDs)
 	}
@@ -994,6 +995,32 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 		return ""
 	}
 	return sid
+}
+
+// startsVisitor records that a visitor's session is asked of h now; false when it is not known where it would run.
+func (b *runtimeRegistry) startsVisitor(h *runtimeConn, id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.daemon == "" && !h.hello.Caps.RemoteAgent && !h.superseded && b.processes.Start(h.proc, id)
+}
+
+// visitorNotStarted takes back startsVisitor.
+func (b *runtimeRegistry) visitorNotStarted(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.processes.NotStarted(id)
+}
+
+// ownerOfProcess is the session that process pid alone runs, and its runtime's process, as nodekit.SessionProcesses says.
+func (b *runtimeRegistry) ownerOfProcess(pid int) (session string, runtime int) {
+	if b == nil {
+		return "", 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processes.OwnerOf(pid)
 }
 
 // recordProcessesLocked records where h's sessions run, before its list is seen. Callers hold b.mu.

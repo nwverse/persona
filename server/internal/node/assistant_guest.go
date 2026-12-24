@@ -11,12 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -770,7 +772,10 @@ func (n *Node) isVisitorSession(id string) bool {
 // unsure, those it may be of. self is a runtime's own process, whose requests are not a command's (0 none).
 func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
 	at, live := n.visitorsNow()
-	if !live {
+	if !live && !slices.ContainsFunc(line, func(pid int) bool {
+		id, _ := n.runtimes.ownerOfProcess(pid)
+		return n.isVisitorSession(id)
+	}) {
 		return "", nil
 	}
 	n.mu.Lock()
@@ -800,6 +805,15 @@ func (n *Node) visitorIn(line []int, self int) (session string, unsure []string)
 		if a, runs := n.agent(id); runs && n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) {
 			return id, nil
 		}
+	}
+	for i := len(line) - 1; i >= 0; i-- { // from the outside: a runtime inside a visitor's session does not say whose a process is
+		id, runtime := n.runtimes.ownerOfProcess(line[i])
+		if in, unsure := at.Of(line[slices.Index(line, runtime)+1:]); id == "" || in != "" || len(unsure) > 0 {
+			continue
+		} else if n.isVisitorSession(id) {
+			return id, nil
+		}
+		delete(at, runtime) // the owner's: what else that runtime runs is not asking
 	}
 	return at.Of(line)
 }
@@ -845,6 +859,41 @@ func (n *Node) noteVisitorProcesses() {
 		now := n.runtimes.runsIn(id, st.VisitorProcess)
 		n.state.update(id, func(st *sessionState) bool { was := st.VisitorProcess; st.VisitorProcess = now; return now != was })
 	}
+}
+
+// startVisitorAs readies a visitor's start on h under id, which the hub gives and h is to answer with (VisitorRuntime; no
+// other start is held to it): it is kept as the visitor's, with the process it will run in, before h is asked. The func
+// takes h's answer: a session under another id is stopped, and the start refused.
+func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[string]bool, id, cwd, launcher string) (func(answer string, err error) error, error) {
+	if nodekit.VisitorRuntime(ctx) == "" {
+		return func(_ string, err error) error { return err }, nil
+	}
+	known := n.isVisitorSession(id) // the same start asked again
+	if nodekit.VisitorElsewhere(ctx, h.id()) || !known && before[id] {
+		return nil, nodekit.ErrVisitorMismatch
+	} else if !n.runtimes.startsVisitor(h, id) {
+		return nil, nodekit.ErrVisitorSystem
+	}
+	if !known {
+		if err := n.claimVisitor(before, id, sessionState{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC(), EngineRuntime: engineRuntimes[h.id()]}); err != nil {
+			n.runtimes.visitorNotStarted(id)
+			return nil, err
+		}
+	}
+	return func(answer string, err error) error {
+		if err == nil && answer != id {
+			if err = nodekit.ErrVisitorMismatch; answer != "" && !before[answer] && n.noteUnisolatedVisitorStart(before, true, &proto.Session{SessionID: answer, Cwd: cwd, Launcher: launcher}, nil, h.id()) == nil {
+				stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = h.peer.Call(stop, "session.interrupt", nodekit.InterruptParams(answer, false), nil) // for a runtime that closes none
+				cancel()
+				n.closeUnattestedRuntimeSession(ctx, h, answer)
+			}
+		}
+		if runtimeextras.StartRefused(err) {
+			n.runtimes.visitorNotStarted(id) // the id stays the visitor's
+		}
+		return err
+	}, nil
 }
 
 // visitors are the records of the visitors' sessions.

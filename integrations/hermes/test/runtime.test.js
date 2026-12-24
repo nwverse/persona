@@ -1109,3 +1109,21 @@ test('launch runs JS entry points through process.execPath and leaves native bin
   assert.deepEqual(launch('hermes', ['acp']), { command: 'hermes', args: ['acp'] })
 })
 
+
+test('each session is reported with the process it runs in, until that ends', async (t) => {
+  const { node, cwd, call, restart } = await setup(t)
+  const pidOf = (id) => node.last('runtime.session_pids')?.pids?.[id]
+  const start = async (session_id) => {
+    await call('session.start', { cwd, session_id, prompt: 'hello' })
+    // Told by the time the start answers, which is before anything else can ask for the session.
+    const pid = pidOf(session_id)
+    assert.ok(Number.isInteger(pid) && pid > 0 && pid !== process.pid, `${session_id}: ${pid}`)
+    return pid
+  }
+  const [one, two] = [await start('persona-one'), await start('persona-two')]
+  assert.notEqual(one, two)
+  await until('idle workers are no longer reported', () => !pidOf('persona-one') && !pidOf('persona-two'))
+  await restart()
+  await call('session.send', { session_id: 'persona-one', text: 'again' })
+  assert.ok(pidOf('persona-one') > 0, 'the new worker is reported before it is sent the message')
+})

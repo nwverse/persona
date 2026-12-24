@@ -368,7 +368,7 @@ export function createKiroRuntime({
         if (s.acp === acp) {
           keepWorker(s)
           s.acp = undefined
-          if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+          tellWorker(s, 0)
           s.turn?.abort.abort()
           if (!s.turn && !s.persisted && sessions.has(s.id)) {
             s.status = 'offline'
@@ -385,12 +385,16 @@ export function createKiroRuntime({
     acp.policyHash = s.readonlyAgent ? '' : agent ? s.policyHash : ''
     acp.agent = agent
     acp.modeVerified = !agent
-    // Only an assistant conversation's own dedicated worker is reported, never an
-    // ordinary Agent's. The node verifies it is a descendant of this runtime process.
-    if (s.assistant && s.id && Number.isSafeInteger(acp.child?.pid) && acp.child.pid > 0) {
-      rt.assistantPid(s.id, acp.child.pid)
-    }
+    tellWorker(s, acp.child?.pid)
     return acp
+  }
+
+  // Each session has a worker of its own, which the node tells its commands by (0: none any more). An assistant
+  // conversation's is reported as such too; the node verifies it is a descendant of this runtime process.
+  function tellWorker(s, pid) {
+    if (!s.id || !Number.isSafeInteger(pid)) return
+    rt.sessionPid(s.id, pid)
+    if (s.assistant) rt.assistantPid(s.id, pid)
   }
 
   // A read-only session keeps its agent and plan mode for its whole life. The name is checked when a
@@ -542,7 +546,7 @@ export function createKiroRuntime({
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+      tellWorker(s, 0)
     }
     void acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
   }
@@ -552,7 +556,7 @@ export function createKiroRuntime({
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+      tellWorker(s, 0)
     }
     await acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
   }
@@ -1102,6 +1106,7 @@ export function createKiroRuntime({
       s.raw = result.sessionId
       s.id = personaId ?? `${RUNTIME}-${s.raw}`
       if (sessions.has(s.id)) throw new Error('Kiro ACP returned a conflicting session ID')
+      if (!personaId) tellWorker(s, acp.child?.pid)
       // Reserve the binding before the async write, but publish the row only after it is durable.
       s.starting = true
       nativeSessions.set(s.raw, s)
@@ -1150,7 +1155,7 @@ export function createKiroRuntime({
       const wasPublished = hadSession && !s.starting
       if (hadSession) sessions.delete(s.id)
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+      tellWorker(s, 0)
       if (wasPublished && !stopped) rt.sessionsChanged()
       if (s.raw && (s.policyHash || s.policyFailed)) removePolicyAgent({ env, rawId: s.raw })
       if (s.readonlyAgent) removeReadonlyAgent({ env, name: s.readonlyAgent })

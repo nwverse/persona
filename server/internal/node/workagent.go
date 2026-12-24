@@ -513,7 +513,7 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 		if !live || owner.agent() != piAgent || owner.remoteAgent() || owner.isDaemon() {
 			return nil, nodekit.ErrVisitorMismatch
 		}
-		if err := n.claimPiVisitor(before, id); err != nil {
+		if err := n.claimVisitor(before, id, sessionState{}); err != nil {
 			return nil, err
 		}
 	}

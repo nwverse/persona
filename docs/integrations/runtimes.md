@@ -625,6 +625,29 @@ launcher at this one (`unavailable[].instead`, [model-config.md](../assistant/mo
 Model and reasoning effort are up to the runtime (DSH picks them in its Web GUI); Persona's model config doesn't pick a specific model for such launchers. DSH's approach is in `docs/integrations/dsh.md` ("Assistant"),
 end to end in `integrations/dsh/e2e/assistant.mjs`.
 
+### Visitor sessions
+
+A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
+conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+start that would go to another runtime, and records the visitor mark and the process the session will run in before it
+asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`). A session answered under another ID is
+stopped and the start refused.
+
+The node tells which session a command is of by its process and that process's parents, as [for Pi](pi.md#visitor-sessions).
+These runtimes run each session in a process of its own and tell the node which: `rt.sessionPid(sessionId, pid)`
+(`runtime.session_pids`), `0` once it is retired. The node keeps the process as that session's until it exits, by its ID
+and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
+session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
+was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
+gets Persona's tools only when it names that session.
+
+On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
+refused there (`visitor_system_unsupported`). The visitor is told why in their language.
+
+These runtimes have no isolation: a visitor there can read and write files and run commands on that computer as the owner.
+The description of the visitors' model setting says so (`desc_larkx_guest`).
+
 ## Existing runtimes
 
 | Runtime | Where | Doc |

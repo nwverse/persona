@@ -1541,8 +1541,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		Origin           string                        `json:"origin"`       // assistant.send: the manager-recorded source of this conversation
 		OriginKnown      bool                          `json:"origin_known"` // explicit manager decision; false from an older manager
 		VisitorBind      string                        `json:"visitor_bind"`
-		Visitor          bool                          `json:"visitor"`        // manager-vouched visitor-tree session
-		NewSessionID     string                        `json:"new_session_id"` // assistant.send: start the new conversation under this id
+		VisitorRuntime   string                        `json:"visitor_runtime"` // the runtime a visitor's start is for, under the id given
+		Visitor          bool                          `json:"visitor"`         // manager-vouched visitor-tree session
+		NewSessionID     string                        `json:"new_session_id"`  // assistant.send: start the new conversation under this id
 		Raw              json.RawMessage               `json:"-"`
 
 		InboxPermissionMode    string `json:"inbox_permission_mode"`    // manager-only AI-twin choice; absent from an older manager
@@ -1587,6 +1588,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		ctx = nodekit.WithVisitorBinding(ctx, p.VisitorBind)
+	}
+	if p.VisitorRuntime != "" {
+		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" ||
+			method == "session.start" && p.SessionID != "" && p.InPane == "") {
+			return nil, nodekit.ErrVisitorMismatch
+		}
+		ctx = nodekit.WithVisitorRuntime(ctx, p.VisitorRuntime)
 	}
 	if webBundleSessionReserved(p.SessionID, p.ResumeSessionID, p.NewSessionID) {
 		return nil, errWebBundleReviewSession
@@ -3004,6 +3012,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			work.runtime, work.runtimeModel = h, cmp.Or(rp.Model, model)
 		}
+		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {
+			return nil, nodekit.ErrVisitorMismatch
+		}
 		if work.runtime != nil {
 			rp.Model = work.runtimeModel
 			if !p.Orchestrator.Empty() && work.runtime.agent() != agyAgent {
@@ -3050,6 +3061,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			s, instead, err := n.startOnEngineRuntime(ctx, rp)
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
+		} else if p.VisitorRuntime != "" { // for a runtime, not a terminal
+			return nil, nodekit.ErrVisitorMismatch
 		}
 		// The terminal worker owns the echo, including when the RPC returns before it starts.
 		terminalEcho := echo
@@ -3148,7 +3161,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the
 			// node has already is that conversation: nothing is sent again.
-			if p.SessionID != "" || !validID(p.NewSessionID) {
+			if p.SessionID != "" || !validID(p.NewSessionID) && (p.VisitorRuntime == "" || !runtimeSessionID(p.NewSessionID)) {
 				return nil, errors.New("bad new_session_id")
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {

@@ -245,7 +245,12 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	// A workspace retry relies on the durable launch receipt. Keep its lock
 	// briefly after cancellation so a crossed success or refusal can settle it.
 	grace := runtimeextras.BackendStartGrace(localws.LaunchFrom(ctx) != nil)
+	answered, err := n.startVisitorAs(ctx, h, before, p.SessionID, p.Cwd, p.Launcher)
+	if err != nil {
+		return nil, nil, err
+	}
 	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		_ = answered("", err)
 		n.abortUnattestedGuest(ctx, h, pendingGuest, "")
 		if startScope != "" && startSID != p.SessionID && startSID != p.Resume {
 			n.existingSourceProxy().ReleaseScope(startScope)
@@ -269,13 +274,16 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		}
 		_ = json.Unmarshal(res.Session, &row)
 	}
+	if err := answered(s.SessionID, nil); err != nil {
+		return nil, nil, err
+	}
 	if visitorIsolated {
 		if err := n.verifyAttestedGuestStart(ctx, h, pendingGuest, s, ""); err != nil {
 			return nil, nil, err
 		}
 	}
 	if piStart {
-		if err := n.claimPiVisitor(before, s.SessionID); err != nil {
+		if err := n.claimVisitor(before, s.SessionID, sessionState{}); err != nil {
 			return nil, nil, err
 		}
 	}
