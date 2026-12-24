@@ -934,7 +934,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1309,7 +1309,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		id, _ := p["session_id"].(string)
 		cfg := s.settings(ctx)
 		role := s.compactRole(ctx, cfg, device, id)
-		putMainCompactWindow(cfg, p, role == "space" || s.supervisionRoleOf(ctx, id).IsLeader())
+		putMainCompactWindow(cfg, p, role != "" || s.supervisionRoleOf(ctx, id).IsLeader())
 		// The manager alone attests the leader role; overwrite any caller-supplied value so a
 		// non-leader conversation cannot open the node's leader idle-compaction gate.
 		if role == "leader" {

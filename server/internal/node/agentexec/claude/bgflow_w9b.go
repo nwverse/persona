@@ -93,6 +93,7 @@ type BgHost interface {
 	CcPluginPermissionsCapable(id string, pid int) bool
 	CcPluginClassicPassedOver(id string, pid int) bool
 	CcPluginsInterruptCapable(id string, pid int) bool
+	CanStopOutsideClaude(c BgProc) bool
 	ObservedEffort(id string) (level string, atMS int64, pid int)
 	DialogOn(id, pane string) string
 	ActiveAsk(id string) bool

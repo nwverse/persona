@@ -1110,9 +1110,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val compactOffline = connection == ConnectionState.WaitingForNetwork ||
         pageSession.managerOffline ||
         pageRequests.machine?.online == false
-    val compactRouted = pageRequests.tasks?.let { store ->
-        routedTask(store.routes.value, store.todos.value, key.sessionId) != null
-    } == true
+    val compactRouted = pageRequests.tasks?.let { isRoutedToTask(it, key.sessionId) } == true
     val messageActions = rememberChatRowActionPreparation(
         key, repository, chrome, scope, renderStyle, session, pageProjection.projection, readOnly, canSend,
         (!pageAwait.withdrawnTail && session?.isForegroundWorking == true) || messages.isNotEmpty(), pageReader.currentItems, messageMenuState,
@@ -1162,7 +1160,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         overlay, terminalHelp, taskPageVisible, fullText, linkVisible, pageHeaderFold.chatList, pageHeaderFold.search,
         pageHeaderFold.foldsHeader, pageHeaderFold.headerFold, pageLines.lines, lifecycle, lastUserId,
         !agentChat, held.rows, tailRows + disclosureKeys,
-        keptMessages.asReversed().map { "undelivered-${it.id}" }, earlierEngines?.keys().orEmpty(),
+        keptMessages, earlierEngines?.keys().orEmpty(),
     )
     val replacement = if (snapshot.replaced) sessionList.firstOrNull { candidate ->
         session != null && candidate.key != key && SessionRuntimeState.map(session, listOf(candidate), true).replaced
@@ -2111,7 +2109,8 @@ private fun ChatPageActiveFooter(
             )
         }
     }
-    if (assistantChat) ctx.taskHost?.let { host ->
+    val plainMainChat = LocalNativeTemplateStore.current?.state?.collectAsStateWithLifecycle()?.value?.plainMainChat == true
+    if (assistantChat && !plainMainChat) ctx.taskHost?.let { host ->
         val managerChoice = ctx.pageSources.managerChoice.value
         val owner = session?.manager ?: managerChoice.shown
         val allRequests = ctx.pageSources.allRequests.value
@@ -2154,7 +2153,7 @@ private fun ChatPageActiveFooter(
         )
         TaskRouteChip(host)
     }
-    if (assistantChat && ctx.taskHost == null) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
+    if (assistantChat && (ctx.taskHost == null || plainMainChat)) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
     val claudeCommands = session?.canTypeClaudeCommands == true
     if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(
             composer.value.text,
@@ -2321,6 +2320,7 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         pageReader.newestVisibleItem, pageReader.readThrough, viewSnapshot,
         deferCount = viewSnapshot.streamingItemIds.isNotEmpty(),
         placed = pageListKeys.placed, pendingDay = pageListKeys.pendingDay,
+        undeliveredPlacement = pageListKeys.undeliveredPlacement,
         heldRows = ctx.held.rows, heldActions = ctx.heldActions.takeUnless { readOnly },
         undeliveredRows = ctx.keptMessages, undeliveredBusy = flags.undeliveredBusy.value,
         onUndeliveredAction = if (readOnly || chrome.actions == null) null else actions.onUndeliveredAction,
