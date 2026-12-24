@@ -12,9 +12,12 @@ import {
   GOAL_CONDITION_MAX,
   GOAL_PAUSE_COMMAND,
   GOAL_RESUME_COMMAND,
+  goalConditionLength,
   isReservedGoalCondition,
   normalizeGoalCondition,
 } from "./goal-actions";
+import { outboxKey } from "../../lib/outbox";
+import { getState } from "../../lib/store";
 import type { GoalInfo, Session } from "../../lib/types";
 import { Button, cx, Dialog } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -40,6 +43,7 @@ export interface GoalBarProps {
 export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseResume }: GoalBarProps) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const [draft, setDraft] = useState(goal.objective);
   const [busy, setBusy] = useState<BusyAction>(null);
   const [failed, setFailed] = useState(false);
@@ -54,6 +58,7 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
   useEffect(() => {
     if (!open) return;
     setEditing(false);
+    setConfirmingClear(false);
     setDraft(goal.objective);
     setFailed(false);
     // Reset draft only when the dialog opens so live status pushes never overwrite text the user is editing.
@@ -71,7 +76,7 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
 
   const normalizedDraft = normalizeGoalCondition(draft);
   const reservedDraft = isReservedGoalCondition(normalizedDraft);
-  const tooLongDraft = normalizedDraft.length > GOAL_CONDITION_MAX;
+  const tooLongDraft = goalConditionLength(normalizedDraft) > GOAL_CONDITION_MAX;
   const setCommand = buildGoalSetCommand(draft);
 
   const close = () => {
@@ -84,11 +89,18 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
     busyRef.current = true;
     setBusy(action);
     setFailed(false);
+    const key = session ? outboxKey(session.machine_id, session.session_id) : "";
+    const before = key ? new Set((getState().outbox[key] ?? []).map((e) => e.id)) : null;
     try {
-      const ok = await onSendGoalCommand(command);
+      const sent = await onSendGoalCommand(command);
       if (!mountedRef.current) return;
-      if (ok) {
+      const retainedFailure = Boolean(
+        sent && key && before &&
+        (getState().outbox[key] ?? []).some((e) => !before.has(e.id) && e.state === "failed" && e.text === command),
+      );
+      if (sent && !retainedFailure) {
         setEditing(false);
+        setConfirmingClear(false);
         setOpen(false);
       } else {
         setFailed(true);
@@ -103,25 +115,35 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
 
   const onCancel = () => {
     setEditing(false);
+    setConfirmingClear(false);
     setDraft(goal.objective);
     setFailed(false);
   };
 
-  const onExpand = () => {
-    setDraft(goal.objective);
+  const onExpand = (e: React.MouseEvent<HTMLElement>) => {
     setFailed(false);
+    if (e.currentTarget.dataset.goalMode === "clear") {
+      setEditing(false);
+      setConfirmingClear(true);
+      return;
+    }
+    setConfirmingClear(false);
+    setDraft(goal.objective);
     setEditing(true);
   };
 
   const onConfirm = () => {
+    if (confirmingClear) {
+      void runCommand("clear", GOAL_CLEAR_COMMAND);
+      return;
+    }
     if (!setCommand) return;
     void runCommand("save", setCommand);
   };
 
   const onSend = (e: React.MouseEvent<HTMLElement>) => {
     const action = e.currentTarget.dataset.goalAction;
-    if (action === "clear") void runCommand("clear", GOAL_CLEAR_COMMAND);
-    else if (action === "pause") void runCommand("pause", GOAL_PAUSE_COMMAND);
+    if (action === "pause") void runCommand("pause", GOAL_PAUSE_COMMAND);
     else if (action === "resume") void runCommand("resume", GOAL_RESUME_COMMAND);
   };
 
@@ -146,15 +168,34 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
           {t("agent-goal.save")}
         </Button>
       </>
-    ) : (
-      <div className="flex w-full flex-wrap items-center justify-between gap-2">
+    ) : confirmingClear ? (
+      <>
+        <Button
+          tone="quiet"
+          disabled={busy !== null}
+          data-goal-cancel-clear
+          onClick={onCancel}
+        >
+          {t("common.cancel")}
+        </Button>
         <Button
           tone="danger"
           busy={busy === "clear"}
           disabled={busy !== null}
+          data-goal-confirm-clear
+          onClick={onConfirm}
+        >
+          {t("agent-goal.clear_confirm")}
+        </Button>
+      </>
+    ) : (
+      <div className="flex w-full flex-wrap items-center justify-between gap-2">
+        <Button
+          tone="danger"
+          disabled={busy !== null}
           data-goal-clear
-          data-goal-action="clear"
-          onClick={onSend}
+          data-goal-mode="clear"
+          onClick={onExpand}
         >
           {t("agent-goal.clear")}
         </Button>
@@ -187,6 +228,7 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
             tone="primary"
             disabled={busy !== null}
             data-goal-edit
+            data-goal-mode="edit"
             onClick={onExpand}
           >
             {t("agent-goal.edit")}
@@ -268,6 +310,11 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
               <span className="text-submeta font-semibold text-ink-3">{t(goal.status === "complete" ? "agent-goal.reason_met" : "agent-goal.reason_check")}</span>
               <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2 select-text">{goal.reason}</p>
             </div>
+          )}
+          {actionable && confirmingClear && (
+            <p className="text-submeta text-red" role="alert" data-goal-clear-confirm>
+              {t("agent-goal.clear_confirm_hint")}
+            </p>
           )}
           {failed && (
             <p className="text-submeta text-red" role="alert" data-goal-error>
