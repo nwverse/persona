@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimerelay"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -753,7 +754,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	}
 	h := rh.reg.add(peer)
 	h.mu.Lock()
-	h.drop, h.daemon, h.relayExt, h.pid, h.procID, h.sameUser = cancel, daemon, relayExt, pid, procID, sameUser
+	h.drop, h.daemon, h.relayExt, h.pid, h.procID, h.proc, h.sameUser = cancel, daemon, relayExt, pid, procID, nodekit.NewRuntimeProcess(lineage(pid, parentPID)), sameUser
 	h.mu.Unlock()
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return rh.request(ctx, h, method, params)

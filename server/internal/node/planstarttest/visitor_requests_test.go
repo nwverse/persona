@@ -844,6 +844,7 @@ func TestARuntimeThatListsTheVisitorsSessionItIsInIsBoundToIt(t *testing.T) {
 		{"in Claude Code", claude, "inner", "other"},
 		{"in Claude Code, as Pi", claude, "pi-5151", "pi"},
 		{"in a terminal's Pi", piVisitor, "inner", "other"},
+		{"in a terminal's Pi, of no agent", piVisitor, "inner", ""},
 		{"in the place of a terminal's Pi", piVisitor, "pi-4242", "other"},
 		{"in the place of a terminal's Pi, as Pi", piVisitor, "pi-4242", "pi"},
 		{"in pi-web", piVisitor, "inner", "other"},
@@ -886,6 +887,66 @@ func TestARuntimeThatListsTheVisitorsSessionItIsInIsBoundToIt(t *testing.T) {
 			want := map[bool]string{true: "refused", false: c.visitor}[shared]
 			if as := w.calls(sibling, "", piOwners); !all(as, want) {
 				t.Errorf("another command of the visitor's asked as %q, want %s", as, want)
+			}
+		})
+	}
+}
+
+// Where a visitor's session runs is known from the moment a runtime lists it, also while no hub is connected, and stays
+// known when a command of the session's connects a runtime in the place of the session's own Pi: one that had listed the
+// session, or one that had listed nothing yet. The owner's runtimes keep their tools, naming no session too.
+func TestAVisitorsProcessIsKnownAsItsSessionIsListed(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		listed bool
+		agent  string
+	}{{"listed", true, "other"}, {"listed, then as Pi", true, "pi"}, {"listed nothing yet", false, "other"}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := watchTools(newVisitorNodeHarnessOn(t, realHome(t), map[string]json.RawMessage{
+				piOwners: json.RawMessage(`{"launcher":"pi"}`), piVisitor: json.RawMessage(`{"visitor":true,"launcher":"pi"}`)}, true))
+			procs := newTestProcs(t)
+			parent, own := procs.start("parent"), procs.start("owners-pi")
+			w.h.disconnect()
+			rt, _ := w.piRuntime(parent, "pi-4242")
+			list := func(rt *rpc.Peer, ids ...string) {
+				t.Helper()
+				var rows []any
+				for _, id := range ids {
+					rows = append(rows, map[string]any{"session_id": id, "cwd": w.h.cwd, "agent": "pi", "status": "working"})
+				}
+				if err := rt.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.listed {
+				list(rt, piVisitor)
+			}
+			sibling := parent.child("shell").child("sibling")
+			inner, _ := w.runtimeOf(parent.child("inner"), "pi-4242", c.agent)
+			list(inner, piVisitor, piMadeUp)
+			owners, _ := w.piRuntime(own, "pi-4343")
+			list(owners, piOwners)
+			w.h.connect()
+			w = watchTools(w.h) // on the new connection
+			waitUntil(t, "the node lists the sessions", func() bool {
+				raw, _ := w.h.call("sessions.list", map[string]any{})
+				return strings.Contains(string(raw), piMadeUp) && strings.Contains(string(raw), piOwners)
+			})
+			if as := w.calls(sibling, "", piOwners); !all(as, piVisitor) {
+				t.Errorf("a command of the visitor's asked as %q", as)
+			}
+			for _, session := range []string{"", piMadeUp, piOwners} {
+				if res := callFrom(t, inner, session); !res.IsError {
+					t.Errorf("the runtime inside, for %q: %+v", session, res)
+				}
+			}
+			for _, session := range []string{"", piOwners} {
+				if res := callFrom(t, owners, session); res.IsError {
+					t.Errorf("the owner's Pi, for %q: %+v", session, res)
+				}
+			}
+			if as := w.calls(own.child("owners-command"), "", piOwners); slices.Contains(as, "refused") || slices.Contains(as, piVisitor) {
+				t.Errorf("a command of the owner's Pi asked as %q", as)
 			}
 		})
 	}

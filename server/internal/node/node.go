@@ -1039,6 +1039,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	n.state.beginLoad()
 	go func() {
 		ok := n.loadState(ctx)
+		n.noteVisitorProcesses() // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
 		} else {
