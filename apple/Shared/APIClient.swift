@@ -4038,6 +4038,7 @@ extension APIClient {
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
         var hideAgentIntroducedUnread: Bool? = nil
+        var hideDispatchedAgents: Bool? = nil
         /// The Agents list's order every device follows (#18750): `priority`, `updated` or `structural`, "" while nobody
         /// chose one; nil from an older hub, where the app keeps its own (`AgentsDisplayStore.sort`, #21953).
         var sort: String? = nil
@@ -4049,6 +4050,7 @@ extension APIClient {
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
             case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
+            case hideDispatchedAgents = "hide_dispatched_agents"
             case sort
         }
     }
@@ -4068,6 +4070,8 @@ extension APIClient {
     }
 
     func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
+
+    func setAgentsHideDispatchedAgents(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_dispatched_agents": enabled]) }
 
     /// Saves the Agents list's order on the hub (`PUT {"sort": word}`, #18750), returning the acknowledged values.
     func setAgentsSort(_ word: String) async throws -> AgentsDisplaySettings {
