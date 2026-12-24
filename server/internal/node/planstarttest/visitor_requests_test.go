@@ -39,7 +39,7 @@ const (
 )
 
 type procOrder struct {
-	Do   string `json:"do"` // ask, start, orphan, dial
+	Do   string `json:"do"` // ask, start, orphan, detach, dial
 	Name string `json:"name,omitempty"`
 	Sock string `json:"sock,omitempty"`
 	Line string `json:"line,omitempty"`
@@ -68,11 +68,12 @@ func runTestProcess(ctl string) int {
 		switch o.Do {
 		case "ask":
 			answer = askNode(o.Sock, o.Line)
-		case "start", "orphan":
+		case "start", "orphan", "detach":
 			cmd := exec.Command(os.Args[0])
 			cmd.Env = append(os.Environ(), procNameEnv+"="+o.Name, procParentEnv+"=")
-			if o.Do == "orphan" { // a shell starts it in the background and ends
-				cmd = exec.Command("/bin/sh", "-c", procParentEnv+`=$$ "$0" &`, os.Args[0])
+			if o.Do != "start" { // a shell starts it in the background and ends
+				own := map[string]string{"detach": "setsid "}[o.Do]
+				cmd = exec.Command("/bin/sh", "-c", procParentEnv+`=$$ `+own+`"$0" &`, os.Args[0])
 				cmd.Env = append(os.Environ(), procNameEnv+"="+o.Name)
 			}
 			if err := cmd.Start(); err != nil {
@@ -241,6 +242,13 @@ func (p *testProc) child(name string) *testProc {
 func (p *testProc) orphan(name string) *testProc {
 	p.procs.t.Helper()
 	p.order(procOrder{Do: "orphan", Name: name})
+	return p.procs.wait(name)
+}
+
+// detached is orphan with a session (setsid) of its own.
+func (p *testProc) detached(name string) *testProc {
+	p.procs.t.Helper()
+	p.order(procOrder{Do: "detach", Name: name})
 	return p.procs.wait(name)
 }
 

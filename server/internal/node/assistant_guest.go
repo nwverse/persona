@@ -767,8 +767,22 @@ func (n *Node) isVisitorSession(id string) bool {
 }
 
 // visitorIn says which visitor's session a request from line (the process that asks, then its parents) is of: session; or
-// unsure, those it may be of. self is a runtime's own process, whose requests are not a command's (0 none).
-func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
+// unsure, those it may be of. from is where in line a session may run; self is a runtime's own process, whose requests are
+// not a command's (0 none).
+func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
+	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 {
+		return nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	}
+	return session, unsure
+}
+
+// visitorRun answers a runtime what goes in front of the program of a session's own process (nodekit.VisitorRun).
+func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
+	return nodekit.VisitorRun(params, n.bin, n.awaitStateLoaded(ctx), n.isVisitorSession)
+}
+
+// visitorAbove is visitorIn by the sessions known to run in line.
+func (n *Node) visitorAbove(line []int, self int) (session string, unsure []string) {
 	at, live := n.visitorsNow()
 	if !live {
 		return "", nil
@@ -807,8 +821,7 @@ func (n *Node) visitorIn(line []int, self int) (session string, unsure []string)
 // requestOf is visitorIn for the process at c, or for its parents alone (from 1).
 func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
 	if pid, err := peerPID(c); err == nil {
-		line := lineage(pid, parentPID)
-		return n.visitorIn(line[min(from, len(line)):], 0)
+		return n.visitorIn(lineage(pid, parentPID), from, 0)
 	}
 	return "", nil
 }
@@ -887,7 +900,7 @@ func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string
 		return false
 	}
 	pid := runtimeConnPID(h)
-	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), 0, pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
 		return false
 	}
 	at, _ := n.visitorsNow()

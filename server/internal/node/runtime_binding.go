@@ -42,6 +42,7 @@ type runtimeEndpoint interface {
 	attestSessionOrigin(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	attestSessionGuest(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	allowRuntimeToken(*runtimeConn, string) error
+	visitorRun(context.Context, json.RawMessage) (any, error)
 	recordsLoaded() bool
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string

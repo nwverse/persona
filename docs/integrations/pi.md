@@ -251,11 +251,18 @@ visitor's session and does not isolate it counts as one it runs in. The owner's 
 through Pi's connection, which names them, and keep their tools. So do the
 owner's other sessions, terminals, timers and Agents.
 
+On Linux, Persona starts a visitor's terminal `pi` through `personad visitor-run`
+(`server/internal/node/nodekit/visitor_left.go`). It stays the parent of the commands that leave
+Pi, so they are a visitor's for as long as they run, also after Pi has ended,
+and get none of the owner's tools. Pi's exit code, signals and terminal are as
+without it, and it ends once none of those commands is left. A program that a
+visitor's command starts first, such as a tmux server, counts as the visitor's
+until that program ends; started again by the owner, it is the owner's. An Agent
+in a terminal of Persona's engine is told by its terminal.
+
 This decides whose request an ordinary command is. It is not a sandbox. Its
 limits:
 
-- A process that no longer has a parent in the visitor's session is not told as
-  theirs.
 - A command left running after pi-web stops listing the visitor's session is
   treated as the owner's, like any other command there.
 - On Windows the node cannot yet tell which process is calling (#40033), so

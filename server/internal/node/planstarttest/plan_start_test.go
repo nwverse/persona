@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/procinfo"
@@ -44,6 +45,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == nodekit.VisitorRunCommand {
+		os.Exit(nodekit.RunVisitor(os.Args[2:], os.Stderr))
+	}
 	if ctl := os.Getenv(procCtlEnv); ctl != "" {
 		os.Exit(runTestProcess(ctl))
 	}
