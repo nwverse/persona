@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -257,4 +258,162 @@ func TestPhase1TransferAndPinnedConversationProtection(t *testing.T) {
 	// Unpinning allows deleting the conversation normally.
 	edit(t, pinSvc, "DELETE", pin, true)
 	new(g.Trace).Do(t, pinSvc, "DELETE", chat, `{"machine_id":"mac"}`, 200)
+}
+
+type outsideTodoStore struct {
+	*memTodoStore
+	outside map[string]db.OutsideDirection
+}
+
+func (s *outsideTodoStore) OutsideDirections(context.Context) (map[string]db.OutsideDirection, error) {
+	return s.outside, nil
+}
+
+func (s *outsideTodoStore) CreateOutsideDirection(context.Context, string, db.OutsideDirection, map[string]any) error {
+	return nil
+}
+
+func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("ends pinned active direction, hands back supervised task, and is idempotent", func(t *testing.T) {
+		st := newMemTodoStore()
+		seedProfileRaw(t, st, "main-0001", []string{"lead-0001"})
+		g.Put(t, st, settings.DirectionsKey, map[string]any{
+			"lead-0001": map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
+		})
+		g.Put(t, st, settings.ProfileKey, assistant.Settings{
+			MachineID: "mac",
+			Main:      "main-0001",
+			Leaders:   []string{"lead-0001"},
+			PinnedConversations: []w.ConversationPin{
+				{ConversationID: "lead-0001", MachineID: "mac"},
+			},
+			PinnedDirectionsMigrated: true,
+		})
+		// A task originated by another chat and supervised by lead-0001 can be handed back to main.
+		st.todos["todo_sup"] = db.TodoRow{ID: "todo_sup", Title: "Supervised task", Origin: "other-0001", DirectionID: "lead-0001", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+		st.sups["todo_sup"] = db.TodoSupervisionRow{TodoID: "todo_sup", Supervisor: "lead-0001", SupervisorSource: "explicit", UpdatedAt: time.Now().UTC()}
+
+		svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("lead-0001"))
+		delPath := g.Root + "/conversations/lead-0001"
+
+		// Without end_direction, active direction remains protected with 400 conversation_protected.
+		refused := httptest.NewRecorder()
+		svc.ServeHTTP(refused, httptest.NewRequest(http.MethodDelete, delPath, strings.NewReader(`{"machine_id":"mac"}`)))
+		if refused.Code != http.StatusBadRequest || !strings.Contains(refused.Body.String(), `"conversation_protected"`) {
+			t.Fatalf("without end_direction = %d %s", refused.Code, refused.Body)
+		}
+
+		// With end_direction: true, direction ends, pin drops, supervised task moves to main, and chat deletes.
+		okRec := httptest.NewRecorder()
+		svc.ServeHTTP(okRec, httptest.NewRequest(http.MethodDelete, delPath, strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
+		var resp struct {
+			OK             bool `json:"ok"`
+			Deleted        bool `json:"deleted"`
+			DirectionEnded bool `json:"direction_ended"`
+		}
+		if err := json.Unmarshal(okRec.Body.Bytes(), &resp); okRec.Code != http.StatusOK || err != nil || !resp.OK || !resp.Deleted || !resp.DirectionEnded {
+			t.Fatalf("with end_direction = %d %s (err=%v)", okRec.Code, okRec.Body, err)
+		}
+		saved := g.Read[assistant.Settings](t, st, settings.ProfileKey)
+		if slices.Contains(saved.Leaders, "lead-0001") || convpins.HasPin(saved.PinnedConversations, "lead-0001") {
+			t.Fatalf("leader/pin not cleared: leaders=%v pins=%v", saved.Leaders, saved.PinnedConversations)
+		}
+		if sup := st.sups["todo_sup"]; sup.Supervisor != "main-0001" {
+			t.Fatalf("supervised task not handed back to main: %+v", sup)
+		}
+
+		// Idempotent repeat (with or without end_direction) returns 200 without reporting direction_ended again.
+		for _, body := range []string{`{"machine_id":"mac"}`, `{"machine_id":"mac","end_direction":true}`} {
+			again := httptest.NewRecorder()
+			svc.ServeHTTP(again, httptest.NewRequest(http.MethodDelete, delPath, strings.NewReader(body)))
+			if again.Code != http.StatusOK || strings.Contains(again.Body.String(), "direction_ended") {
+				t.Fatalf("idempotent delete (%s) = %d %s", body, again.Code, again.Body)
+			}
+		}
+	})
+
+	t.Run("refuses busy, origin-owned tasks, outside direction, main, background, and ordinary pin without ending direction", func(t *testing.T) {
+		base := newMemTodoStore()
+		st := &outsideTodoStore{
+			memTodoStore: base,
+			outside:      map[string]db.OutsideDirection{"out-0001": {MachineID: "mac", SessionID: "ext-1"}},
+		}
+		g.Put(t, st, settings.ProfileKey, assistant.Settings{
+			MachineID:            "mac",
+			Main:                 "main-0001",
+			BackgroundSupervisor: "bg-0001",
+			Leaders:              []string{"busy-0001", "orig-0001", "out-0001"},
+			PinnedConversations: []w.ConversationPin{
+				{ConversationID: "pin-0001", MachineID: "mac"},
+				{ConversationID: "busy-0001", MachineID: "mac"},
+				{ConversationID: "orig-0001", MachineID: "mac"},
+			},
+			PinnedDirectionsMigrated: true,
+		})
+		g.Put(t, st, settings.DirectionsKey, map[string]any{
+			"busy-0001": map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
+			"orig-0001": map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
+			"out-0001":  map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
+		})
+		base.todos["todo_orig"] = db.TodoRow{ID: "todo_orig", Title: "Originated task", Origin: "orig-0001", DirectionID: "orig-0001", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+		base.sups["todo_orig"] = db.TodoSupervisionRow{TodoID: "todo_orig", Supervisor: "orig-0001", SupervisorSource: "explicit", UpdatedAt: time.Now().UTC()}
+
+		busyChat := idleAssistant("busy-0001")
+		busyChat.Status = proto.StatusWorking
+		svc, _ := newHandoffService(t, st,
+			idleAssistant("main-0001"),
+			idleAssistant("bg-0001"),
+			busyChat,
+			idleAssistant("orig-0001"),
+			idleAssistant("out-0001"),
+			idleAssistant("pin-0001"),
+		)
+		_ = ctx
+
+		cases := []struct {
+			id   string
+			want int
+			code string
+		}{
+			{"main-0001", http.StatusBadRequest, "conversation_protected"},
+			{"bg-0001", http.StatusBadRequest, "conversation_protected"},
+			{"pin-0001", http.StatusBadRequest, "conversation_protected"},
+			{"out-0001", http.StatusBadRequest, "conversation_protected"},
+			{"busy-0001", http.StatusConflict, "conversation_busy"},
+			{"orig-0001", http.StatusConflict, "conversation_busy"},
+		}
+		for _, tc := range cases {
+			rec := httptest.NewRecorder()
+			svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, g.Root+"/conversations/"+tc.id, strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
+			if rec.Code != tc.want || !strings.Contains(rec.Body.String(), `"`+tc.code+`"`) {
+				t.Fatalf("%s: got %d %s, want %d %s", tc.id, rec.Code, rec.Body, tc.want, tc.code)
+			}
+		}
+
+		// None of the refused directions may have been ended or unpinned.
+		saved := g.Read[assistant.Settings](t, st, settings.ProfileKey)
+		for _, lead := range []string{"busy-0001", "orig-0001", "out-0001"} {
+			if !slices.Contains(saved.Leaders, lead) {
+				t.Fatalf("refused delete ended direction %s: leaders=%v", lead, saved.Leaders)
+			}
+		}
+		for _, pinned := range []string{"pin-0001", "busy-0001", "orig-0001"} {
+			if !convpins.HasPin(saved.PinnedConversations, pinned) {
+				t.Fatalf("refused delete dropped pin %s: pins=%v", pinned, saved.PinnedConversations)
+			}
+		}
+	})
+
+	t.Run("ordinary conversation with end_direction true deletes without reporting direction_ended", func(t *testing.T) {
+		st := newMemTodoStore()
+		seedProfileRaw(t, st, "main-0001", nil)
+		svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("plain-0001"))
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, g.Root+"/conversations/plain-0001", strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":true`) || strings.Contains(rec.Body.String(), "direction_ended") {
+			t.Fatalf("ordinary delete with end_direction = %d %s", rec.Code, rec.Body)
+		}
+	})
 }

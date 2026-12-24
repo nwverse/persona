@@ -108,4 +108,68 @@ func TestDeleteProtectionKeyAndHasPin(t *testing.T) {
 	if got := DeleteProtectionKey(false, false, false); got != "" {
 		t.Fatalf("unpinned ordinary key = %q, want empty", got)
 	}
+	if got := DeleteProtectionKeyFor(true, true, true, true); got != "assistant-conversation_delete.protected" {
+		t.Fatalf("endDirection must not bypass main/bg protection: %q", got)
+	}
+	if got := DeleteProtectionKeyFor(false, true, true, true); got != "" {
+		t.Fatalf("endDirection should allow active pinned leader: %q", got)
+	}
+	if got := DeleteProtectionKeyFor(false, false, true, true); got != "assistant-conversation_delete.pinned_protected" {
+		t.Fatalf("endDirection must not bypass ordinary pin protection: %q", got)
+	}
+	if got := DeleteProtectionKeyFor(false, true, false, false); got != "assistant-conversation_delete.lead_protected" {
+		t.Fatalf("default delete must still protect leader: %q", got)
+	}
+}
+
+func TestDeleteEndDirectionAndTasksPlan(t *testing.T) {
+	leaders := []string{"lead-1", "lead-2"}
+	pins := []assistantwire.ConversationPin{{ConversationID: wireids.ConversationID("lead-1"), MachineID: wireids.MachineID("mac")}}
+	errOut := errors.New("outside")
+
+	if ended, changed, err := DeleteEndDirection(&leaders, &pins, "lead-1", true, errOut); !errors.Is(err, errOut) || ended || changed {
+		t.Fatalf("outside direction: ended=%v changed=%v err=%v", ended, changed, err)
+	}
+	if len(leaders) != 2 || len(pins) != 1 {
+		t.Fatalf("outside refusal mutated state: leaders=%v pins=%v", leaders, pins)
+	}
+
+	if ended, changed, err := DeleteEndDirection(&leaders, &pins, "lead-1", false, errOut); err != nil || !ended || !changed {
+		t.Fatalf("active direction: ended=%v changed=%v err=%v", ended, changed, err)
+	}
+	if len(leaders) != 1 || leaders[0] != "lead-2" || len(pins) != 0 {
+		t.Fatalf("after end: leaders=%v pins=%v", leaders, pins)
+	}
+
+	if ended, changed, err := DeleteEndDirection(&leaders, &pins, "lead-1", false, errOut); err != nil || ended || changed {
+		t.Fatalf("idempotent end: ended=%v changed=%v err=%v", ended, changed, err)
+	}
+
+	visit := func(rows [][2]string) func(func(string, string) bool) {
+		return func(yield func(string, string) bool) {
+			for _, r := range rows {
+				if !yield(r[0], r[1]) {
+					return
+				}
+			}
+		}
+	}
+	if blocked, handBack := DeleteEndTasksPlan("lead-1", "main-1", true, true, visit([][2]string{{"other", "lead-1"}})); blocked || !handBack {
+		t.Fatalf("supervised-only task with ready main: blocked=%v handBack=%v", blocked, handBack)
+	}
+	if blocked, _ := DeleteEndTasksPlan("lead-1", "main-1", true, true, visit([][2]string{{"lead-1", "lead-1"}})); !blocked {
+		t.Fatal("task originated by direction must block before ending")
+	}
+	if blocked, _ := DeleteEndTasksPlan("lead-1", "", true, false, visit([][2]string{{"other", "lead-1"}})); !blocked {
+		t.Fatal("supervised task without main must block before ending")
+	}
+	if blocked, _ := DeleteEndTasksPlan("lead-1", "main-1", false, true, visit([][2]string{{"other", "lead-1"}})); !blocked {
+		t.Fatal("non-ending delete must still block supervised task")
+	}
+	if got := DeleteReply(false); got["direction_ended"] != nil || got["ok"] != true || got["deleted"] != true {
+		t.Fatalf("DeleteReply(false) = %+v", got)
+	}
+	if got := DeleteReply(true); got["direction_ended"] != true || got["ok"] != true || got["deleted"] != true {
+		t.Fatalf("DeleteReply(true) = %+v", got)
+	}
 }
