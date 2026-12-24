@@ -89,7 +89,7 @@ export function RecordingCompanionReview({
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex items-center gap-1.5">
           <SectionTitle title={<span id={heading}>{t("recording.companion_review_title")}</span>} />
-          <span className="inline-flex items-center gap-1 rounded-full bg-field px-2 py-0.5 text-[11px] text-ink-3">
+          <span className="inline-flex items-center gap-1 rounded-full bg-field px-2 py-0.5 text-submeta text-ink-3">
             <Icon name="lock" size={10} />
             {t("recording.meet_explainer_private_badge")}
           </span>
@@ -133,7 +133,7 @@ export function RecordingCompanionReview({
               return (
                 <div key={`ex:${ex.id}`} data-testid="companion-review-item" data-kind="explanation" className="flex flex-col gap-1.5 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-[11px] font-medium text-accent-ink">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-submeta font-medium text-accent-ink">
                       <Icon name="sparkles" size={10} />
                       {t("recording.companion_review_kind_explanation")}
                     </span>
@@ -165,12 +165,12 @@ export function RecordingCompanionReview({
             return (
               <div key={`ask:${ask.id}`} data-testid="companion-review-item" data-kind="ask" className="flex flex-col gap-1.5 px-4 py-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1 rounded-full bg-field px-2 py-0.5 text-[11px] font-medium text-ink-2">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-field px-2 py-0.5 text-submeta font-medium text-ink-2">
                     <Icon name="lock" size={10} />
                     {t("recording.companion_review_kind_ask")}
                   </span>
                   {ask.ref_term && (
-                    <span className="rounded bg-accent-tint px-1.5 py-0.5 text-[11px] text-accent-ink">
+                    <span className="rounded bg-accent-tint px-1.5 py-0.5 text-submeta text-accent-ink">
                       {ask.ref_term}
                     </span>
                   )}
@@ -194,7 +194,7 @@ export function RecordingCompanionReview({
                 {ask.state === "answered" && ask.answer ? (
                   <>
                     <p className="whitespace-pre-wrap text-meta leading-relaxed text-ink-2">{ask.answer}</p>
-                    {ask.model && <span className="self-end text-[11px] text-ink-3">{ask.model}</span>}
+                    {ask.model && <span className="self-end text-submeta text-ink-3">{ask.model}</span>}
                   </>
                 ) : ask.state === "failed" ? (
                   <p className="text-label text-orange">{t("recording.companion_review_failed")}</p>

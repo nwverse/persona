@@ -79,7 +79,7 @@ export function LiveAsk({
       <div className="flex min-w-0 items-center gap-2">
         <Icon name="lock" size={13} className="shrink-0 text-ink-3" />
         <h3 className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">{t("recording.meet_ask_title")}</h3>
-        <span className="shrink-0 rounded-full bg-field px-2 py-0.5 text-[11px] text-ink-3">
+        <span className="shrink-0 rounded-full bg-field px-2 py-0.5 text-submeta text-ink-3">
           {mode === "main_chat" ? t("recording.meet_ask_mode_main_chat") : t("recording.meet_ask_mode_direct")}
         </span>
         {mine.length > 0 && (
@@ -222,7 +222,7 @@ function AskRow({ ask }: { ask: JustMeAsk }) {
       className="flex flex-col gap-1 rounded-control border border-line/80 bg-surface px-3 py-2 text-meta"
     >
       {ask.ref?.term && (
-        <div className="flex items-center gap-1 text-[11px] text-accent-ink">
+        <div className="flex items-center gap-1 text-submeta text-accent-ink">
           <Icon name="sparkles" size={10} />
           <span className="truncate">{ask.ref.term}</span>
           {(ask.ref.clock || typeof ask.ref.at === "number") && (
@@ -248,7 +248,7 @@ function AskRow({ ask }: { ask: JustMeAsk }) {
         <>
           <p className="whitespace-pre-wrap text-label leading-relaxed text-ink">{answerText}</p>
           {ask.model && (
-            <span className="self-end text-[11px] text-ink-3">{ask.model}</span>
+            <span className="self-end text-submeta text-ink-3">{ask.model}</span>
           )}
         </>
       ) : (

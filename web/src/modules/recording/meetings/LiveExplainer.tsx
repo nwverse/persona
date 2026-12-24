@@ -246,7 +246,7 @@ export function LiveExplainer({
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <Icon name="sparkles" size={14} className={cx("shrink-0", explainer.enabled ? "text-accent-ink" : "text-ink-3")} />
           <h3 className="truncate text-meta font-semibold text-ink">{t("recording.meet_explainer_title")}</h3>
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field px-1.5 py-0.5 text-[11px] text-ink-3">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field px-1.5 py-0.5 text-submeta text-ink-3">
             <Icon name="lock" size={10} />
             {t("recording.meet_explainer_private_badge")}
           </span>
@@ -334,7 +334,7 @@ export function LiveExplainer({
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">{item.term}</span>
-                  <span className="shrink-0 rounded bg-field px-1.5 py-0.5 text-[11px] text-ink-3 tabular-nums">
+                  <span className="shrink-0 rounded bg-field px-1.5 py-0.5 text-submeta text-ink-3 tabular-nums">
                     {clock}
                   </span>
                   {canFollowUp && (

@@ -253,6 +253,34 @@ func startCompanionSessionServer(t *testing.T, impl *companionSessionServer) *se
 
 func boolPtr(b bool) *bool { return &b }
 
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+}
+
+func (a *runtimeApp) explainerIdle(id string) bool {
+	a.explainerMu.Lock()
+	defer a.explainerMu.Unlock()
+	st := a.explainers[id]
+	return st == nil || (!st.running && st.timer == nil)
+}
+
 func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	srv := &companionSessionServer{
 		explainerReply: func(call int, _ string) string {
@@ -270,6 +298,7 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	}}
 	var eventsMu sync.Mutex
 	var events []liveAPIEvent
+	policyChecked := make(chan struct{}, 8)
 	app := &runtimeApp{
 		docs:              docs,
 		sessions:          client,
@@ -278,6 +307,10 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 		explainerMinChars: 20,
 		explainerTimeout:  2 * time.Second,
 		policySnapshot: func(context.Context, string) (sessionport.PolicySnapshot, error) {
+			select {
+			case policyChecked <- struct{}{}:
+			default:
+			}
 			return sessionport.PolicySnapshot{LiveExplainerEnabled: false, PrivateAskEnabled: boolPtr(true), PrivateAskMode: "direct"}, nil
 		},
 		apiBroadcast: func(_ context.Context, _ string, payload any) error {
@@ -299,7 +332,14 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /live = %d %s", rec.Code, rec.Body.String())
 	}
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-policyChecked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("explainer pass did not inspect policy")
+	}
+	waitUntil(t, 2*time.Second, "explainer idle while default off", func() bool {
+		return app.explainerIdle(httpContractID)
+	})
 	srv.mu.Lock()
 	if srv.explainerCalls != 0 {
 		t.Fatalf("explainer called %d times while default off", srv.explainerCalls)
@@ -316,16 +356,11 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	}
 
 	// Wait for explanation to be generated and stored.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, 2*time.Second, "first explanation stored", func() bool {
 		docs.mu.Lock()
-		n := len(docs.live.Explanations)
-		docs.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		defer docs.mu.Unlock()
+		return len(docs.live.Explanations) == 1
+	})
 	docs.mu.Lock()
 	if len(docs.live.Explanations) != 1 || docs.live.Explanations[0].Term != "Speculative Decoding" {
 		t.Fatalf("explanations = %+v", docs.live.Explanations)
@@ -339,8 +374,7 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	// 3. Second live append where model returns empty array -> cursor advances silently without bumping rev.
-	time.Sleep(15 * time.Millisecond)
+	// 3. Second live append where model returns empty array -> throttle timer fires and cursor advances silently without bumping rev.
 	req2 := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/live",
 		strings.NewReader(`{"from":1,"segments":[{"start":21,"end":30,"text":"Sounds good, let us take a quick five minute break now."}]}`))
 	rec2 := httptest.NewRecorder()
@@ -348,16 +382,11 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("second POST /live = %d %s", rec2.Code, rec2.Body.String())
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, 2*time.Second, "second pass cursor advance", func() bool {
 		docs.mu.Lock()
-		cur := docs.live.ExplanationsCursor
-		docs.mu.Unlock()
-		if cur >= 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		defer docs.mu.Unlock()
+		return docs.live.ExplanationsCursor >= 2
+	})
 	docs.mu.Lock()
 	if docs.live.ExplanationsCursor != 2 || docs.live.ExplanationsRev != revAfterFirst {
 		t.Fatalf("cursor=%d rev=%d, want cursor=2 rev=%d", docs.live.ExplanationsCursor, docs.live.ExplanationsRev, revAfterFirst)
@@ -450,16 +479,11 @@ func TestExplainerAndDirectPrivateAskRunTrulyInParallel(t *testing.T) {
 
 	// Now release Pipeline A and confirm both explanations and private_asks survive cleanly.
 	close(releaseExplainer)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, 2*time.Second, "parallel explanation stored", func() bool {
 		docs.mu.Lock()
-		n := len(docs.live.Explanations)
-		docs.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		defer docs.mu.Unlock()
+		return len(docs.live.Explanations) == 1
+	})
 	if !privateFinishedWhileExplainerBlocked.Load() {
 		t.Fatal("private ask did not finish in parallel")
 	}
