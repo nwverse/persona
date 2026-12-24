@@ -573,12 +573,13 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 }
 
 // applyScope writes the scope fields given into l; a new provider (isNew) takes the defaults for what is left out:
-// every computer, on demand, skipping computers with their own service unless it is assigned to purposes right away
-// or is a direct API connection (picked for what the manager calls itself, not to fill a computer's gap).
+// every computer, on demand, skipping computers with their own service unless it is assigned to purposes right away,
+// is a direct API connection (picked for what the manager calls itself, not to fill a computer's gap) or is the
+// computer's own CLI (its own service is what it runs).
 func (in scopeInput) applyScope(l *StoredLauncher, isNew, assigned bool) error {
 	if isNew {
 		l.Share, l.Delivery, l.OwnService = ShareAll, proto.DeliveryOnDemand, proto.OwnServiceSkip
-		if assigned || l.Kind == "api" {
+		if assigned || l.Kind == "api" || l.Local {
 			l.OwnService = proto.OwnServiceUse
 		}
 	}

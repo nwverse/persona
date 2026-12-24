@@ -82,5 +82,12 @@
   "err_fallback_effort": "フォールバックの思考の強さ {effort} はサポートされていません",
   "err_fallback_fields": "フォールバックプロバイダーで設定できるのは name、display_name、fallbacks のみです",
   "err_fallback_kind_change": "フォールバックプロバイダーと他の接続タイプは相互に変更できません",
-  "err_fallback_no_target": "フォールバックプロバイダー {name} に利用可能なターゲットがありません"
+  "err_fallback_no_target": "フォールバックプロバイダー {name} に利用可能なターゲットがありません",
+  "err_local_claude": "このコンピューターの CLI を使うランチャーは Claude Code にのみ対応します",
+  "err_local_gateway": "このコンピューターの CLI を使うランチャーは自分でサインインします。ゲートウェイのアドレス、キー、ヘッダー、プロキシ、プリセットは指定しないでください",
+  "err_local_own_service": "このコンピューターの CLI を使うランチャーは選んだコンピューターで常に使われます。own_service に skip は指定できません",
+  "err_local_scope": "このランチャーがあるコンピューターを選んでください",
+  "err_local_change": "プロバイダーはゲートウェイとこのコンピューターの CLI の間で切り替えられません。削除してから追加し直してください",
+  "err_program": "プログラムは PATH 上の名前、絶対パス、または ~/ で始まるパスを指定してください",
+  "err_program_local": "プログラムを指定できるのは、このコンピューターの CLI を使うランチャーだけです"
 }

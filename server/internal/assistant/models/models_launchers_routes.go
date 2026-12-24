@@ -153,11 +153,12 @@ func (c *Component) LauncherRoutes() {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
-		views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), stored)
+		zshrc := c.ZshrcLaunchers(ctx, false)
+		views := c.LauncherViewsFrom(ctx, zshrc, stored)
 		taken := func(n string) bool {
 			return slices.ContainsFunc(views, func(v LauncherView) bool { return v.Name == n })
 		}
-		if in.Name == "" {
+		if in.Name == "" && !in.local() {
 			display := ""
 			if in.DisplayName != nil {
 				display = strings.TrimSpace(*in.DisplayName)
@@ -202,7 +203,12 @@ func (c *Component) LauncherRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if taken(in.Name) {
+		// The computer that is to run a local launcher is the owner's to name: a guess would run the program elsewhere.
+		if in.local() && in.Share == nil {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models_launchers.err_local_scope"))
+			return
+		}
+		if in.local() && localNameTaken(zshrc, stored, in.Name) || !in.local() && taken(in.Name) {
 			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-models_launchers.err_name_taken", i18n.Args{"name": in.Name}))
 			return
 		}
@@ -245,6 +251,16 @@ func (c *Component) LauncherRoutes() {
 				old = &l
 				break
 			}
+		}
+		if old != nil && old.Local {
+			if in.Local != nil && !*in.Local {
+				apierr.Write(w, http.StatusBadRequest, errLocalChange)
+				return
+			}
+			in.Local = &old.Local // an app from before the field edits it as what it is
+		} else if old != nil && in.local() {
+			apierr.Write(w, http.StatusBadRequest, errLocalChange)
+			return
 		}
 		if old != nil && old.Kind == proto.KindFallback && in.Kind == "" {
 			in.Kind = proto.KindFallback

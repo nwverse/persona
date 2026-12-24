@@ -332,6 +332,9 @@ func (c *Component) StoredKnown(ctx context.Context) ([]StoredLauncher, []knownP
 func (c *Component) knownProviders(stored []StoredLauncher) ([]knownProvider, error) {
 	known := make([]knownProvider, 0, len(stored))
 	for _, l := range stored {
+		if l.Local {
+			continue // the computer's own CLI is no gateway an alias could be of
+		}
 		key, err := c.OpenKey(l.KeySealed)
 		if err != nil {
 			return nil, i18n.Err("assistant-models.err_key_decrypt")
