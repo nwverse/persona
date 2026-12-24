@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kb/kblexicon"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // Tier-quota interleaved search for the kb_search tool.
@@ -200,6 +201,7 @@ type bucketKey struct {
 type tieredScan struct {
 	engine           *Engine
 	ctx              context.Context
+	stats            *searchRunStats
 	ws               []string
 	filter           *searchFilter
 	kindFilter       string
@@ -226,7 +228,13 @@ func (s *tieredScan) calendarRank(date string) time.Time {
 	return at
 }
 
-func (s *tieredScan) stopped() bool { return s.ctx != nil && s.ctx.Err() != nil }
+func (s *tieredScan) stopped() bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.stats.noteInterrupted()
+		return true
+	}
+	return false
+}
 
 // collectTiered visits every eligible file that can improve the result.
 // Index pruning is independent of both the page size and the coverage counter.
@@ -241,7 +249,7 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	extraDirs []string, messages bool, limit, mode int, kindFilter string,
 	skipPath func(rel string) bool, scrubText func(rel, raw string) string, skips []func(line string) bool, coverage *searchCoverage, alias *aliasQuery,
 ) []tieredHit {
-	s := tieredScan{engine: e, ctx: ctx, ws: ws, filter: filter, kindFilter: kindFilter, skipPath: skipPath, scrubText: scrubText, skips: skips,
+	s := tieredScan{engine: e, ctx: ctx, stats: searchStatsFromContext(ctx), ws: ws, filter: filter, kindFilter: kindFilter, skipPath: skipPath, scrubText: scrubText, skips: skips,
 		folded: e.foldedMeetingFiles(ctx), coverage: coverage, alias: alias, now: e.now(), zone: e.Store.Zone(), gen: e.find.begin(), limit: limit,
 		entityCap: max(3, limit/8), mode: mode, buckets: make(map[bucketKey]*searchBucket)}
 	if kindFilter == "" || kindFilter == KindRecording {
@@ -252,6 +260,7 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	walkStart := time.Now()
 	o := e.rankedFilesContext(ctx, kindFilter, messages)
 	e.logSearchPhase("directory walk", time.Since(walkStart))
+	s.stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
 	if s.stopped() {
 		return nil
 	}
@@ -387,6 +396,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 		h.WordHits, h.WindowHits = len(s.ws), len(s.ws)
 		for _, snippet := range proximitySnippets(t, s.ws, s.skips, n) {
 			s.coverage.match(rel, t.raw)
+			s.stats.noteMatch()
 			h.Line = snippet
 			b.offer(h, s.limit, s.entityCap)
 		}
@@ -399,6 +409,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 				continue
 			}
 			s.coverage.match(rel, t.raw)
+			s.stats.noteMatch()
 			h.Line = ln.trimmed
 			h.WordHits = countWordHits(ln.folded, s.ws)
 			h.WindowHits = windowWordHits(lines, i, s.ws)
@@ -419,6 +430,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 			continue
 		}
 		s.coverage.match(rel, t.raw)
+		s.stats.noteMatch()
 		if !uniform || matched < s.entityCap {
 			h.Line = strings.TrimSpace(l)
 			h.Score = fieldWeight(rel, h.Line, s.ws) * decay
@@ -435,7 +447,9 @@ func (s *tieredScan) scanFile(p, rel string) {
 	if s.stopped() {
 		return
 	}
+	readStart := time.Now()
 	t, _, ok := s.engine.searchText(p, s.gen, s.recording)
+	s.stats.readDone(readStart, ok)
 	s.scanText(rel, t, ok)
 }
 
@@ -469,6 +483,7 @@ func (s *tieredScan) scanTextAlias(rel string, t *findText, ok bool) {
 			continue
 		}
 		s.coverage.match(rel, t.raw)
+		s.stats.noteMatch()
 		if !uniform || matched < s.entityCap {
 			h.Line = strings.TrimSpace(l)
 			h.Score = fieldWeightAlias(rel, h.Line, s.alias.groups) * decay
@@ -507,6 +522,8 @@ func (s *tieredScan) dayCanRank(d *dirEnt) bool {
 }
 
 func (s *tieredScan) scanEnts(l []*dirEnt, days bool, capacity int) {
+	scanStart := time.Now()
+	defer s.stats.scanDone(scanStart)
 	workers := min(8, runtime.GOMAXPROCS(0))
 	strict := s.mode == fallbackNone
 	type candidate struct {
@@ -549,7 +566,9 @@ func (s *tieredScan) scanEnts(l []*dirEnt, days bool, capacity int) {
 			uniform := strict && !days && d.kind() != KindRecording && strings.HasSuffix(d.name, ".md")
 			if (s.filter != nil || uniform) && !recordingViewFile(d.rel) {
 				st = statFile(path)
+				s.stats.noteStat()
 				if s.filter != nil && st.ok && s.filter.skip(d.rel, st) {
+					s.stats.noteIndexExcluded()
 					return
 				}
 			}
@@ -590,7 +609,9 @@ func (s *tieredScan) scanEnts(l []*dirEnt, days bool, capacity int) {
 				}
 			}
 			if c.st.ok {
+				readStart := time.Now()
 				t, ok := s.engine.find.textAt(c.path, s.gen, fileStat{path: c.path, mod: c.st.mod, size: c.st.size})
+				s.stats.readDone(readStart, ok)
 				s.scanText(d.rel, t, ok)
 			} else {
 				s.scanFile(c.path, d.rel)
@@ -666,7 +687,11 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 ) searchReport {
 	ws := words(query)
 	report := searchReport{Query: query, Words: ws}
-	if len(ws) == 0 || limit <= 0 || ctx.Err() != nil {
+	if len(ws) == 0 || limit <= 0 {
+		return report
+	}
+	if ctx.Err() != nil {
+		searchStatsFromContext(ctx).noteInterrupted()
 		return report
 	}
 
@@ -700,6 +725,7 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 		return report
 	}
 	if ctx.Err() != nil {
+		searchStatsFromContext(ctx).noteInterrupted()
 		report.Hits = andHits
 		return report
 	}
@@ -721,6 +747,7 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 	// Stage 2: paragraph / nearby-line proximity AND when 2+ tokens exist (heading + bullets, adjacent lines),
 	// or when an unspaced CJK compound of 4+ runes splits into boundary anchors (e.g. "知识库检索" -> "知识"+"检索").
 	if ctx.Err() != nil {
+		searchStatsFromContext(ctx).noteInterrupted()
 		return report
 	}
 	proxTerms := sTokens
@@ -759,6 +786,7 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 
 	// Stage 3: relaxed ranked OR over CJK-bigram-expanded terms (for multi-word queries or CJK compounds >= 3 chars).
 	if ctx.Err() != nil {
+		searchStatsFromContext(ctx).noteInterrupted()
 		return report
 	}
 	relaxedTerms := expandCJKTerms(sTokens)
@@ -804,18 +832,39 @@ func (e *Engine) SearchTieredResults(query, kind string, messages bool, limit in
 func (e *Engine) SearchTieredResultsContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
 ) []Result {
+	out, _, _, _ := e.SearchTieredResultsContextOutcome(ctx, query, kind, messages, limit, skipPath, skip...)
+	return out
+}
+
+// SearchTieredResultsContextOutcome is SearchTieredResultsContext with the observed stop outcome, cause and admission
+// error. The route uses it so an interrupted zero-hit search cannot become a successful empty array.
+func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool,
+	skip ...func(line string) bool,
+) (out []Result, reason, cause string, err error) {
+	stats := newSearchRunStats()
+	ctx = contextWithSearchStats(ctx, stats)
 	release, err := e.beginSearch(ctx)
 	if err != nil {
-		return nil
+		reason, cause = classifySearchAdmission(err)
+		e.logSlowSearch(stats, 0, 0, reason, cause)
+		return nil, reason, cause, err
 	}
 	defer release()
 	if limit <= 0 || strings.TrimSpace(query) == "" {
-		return nil
+		reason, cause = kbwire.SearchStopComplete, kbwire.SearchCauseNone
+		e.logSlowSearch(stats, 0, 0, reason, cause)
+		return nil, reason, cause, nil
 	}
 	hitLimit := max(limit*hitsPerResult, 24)
 	rep := e.searchTieredCovered(ctx, nil, query, kind, messages, hitLimit, skipPath, skip...)
+	observedHits := len(rep.Hits)
+	if stats.matched.Load() > 0 {
+		observedHits = 1
+	}
+	reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), observedHits, false)
+	e.logSlowSearch(stats, len(rep.Hits), int(stats.matched.Load()), reason, cause)
 	if len(rep.Hits) == 0 {
-		return nil
+		return nil, reason, cause, nil
 	}
 	known := map[string]Entry{}
 	listKind := func(k string) {
@@ -864,11 +913,11 @@ func (e *Engine) SearchTieredResultsContext(ctx context.Context, query, kind str
 			r.Hits = append(r.Hits, Found{Path: h.Path, Line: h.Line})
 		}
 	}
-	out := make([]Result, 0, len(order))
+	out = make([]Result, 0, len(order))
 	for _, r := range order {
 		out = append(out, *r)
 	}
-	return out
+	return out, reason, cause, nil
 }
 
 // SearchKindText preserves the plain path and line format for strict hits.
