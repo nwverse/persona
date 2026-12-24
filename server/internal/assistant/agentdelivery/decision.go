@@ -631,12 +631,13 @@ func CheckDecisionRecipient(ctx context.Context, list func(context.Context, stri
 		if r.BindingPending || r.OwnershipBlocked {
 			return ErrDecisionResumePending
 		}
-		if !r.checkLink(ctx) {
-			if link, has := ctx.Value(decisionLinkKey{}).(decisionLink); has && (!r.MatchesLink(link.linkedAt) || !link.owned(ctx, r.originalEntity())) {
-				if err := r.BlockOwnership(p.persist); err != nil {
-					return err
-				}
+		switch r.verifyLink(ctx) {
+		case decisionLinkConflict:
+			if err := r.BlockOwnership(p.persist); err != nil {
+				return err
 			}
+			return ErrDecisionResumePending
+		case decisionLinkIndeterminate:
 			return ErrDecisionResumePending
 		}
 		if r.recipientEntity() != r.ProbeSession || IsAGYDecisionAddress(r.ProbeSession) {

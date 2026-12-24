@@ -1151,19 +1151,137 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 				t.Fatalf("guarded-unknown-send-gate re-delivered on EchoKnownUnseen after alias loss: %+v sends=%d guarded=%d",
 					got, sends.Load(), guardedSends.Load())
 			}
-			// Positive echo reconciliation under original credential confirms delivery with 0 resends.
+			// Positive echo reconciliation under original credential confirms delivery with 0 resends
+			// and MUST NOT auto-resume the blocked pipeline while OwnershipBlocked holds.
 			echoState.Store(2)
 			if err := h.Retry(); err != nil {
 				t.Fatalf("guarded-unknown-send-gate echo reconciliation: %v", err)
 			}
 			settled := h.Receipt()
 			if settled == nil || settled.Delivery != "sent" || settled.ProbeID != origProbeID ||
+				!settled.OwnershipBlocked || settled.PipelineResumePending || !h.Blocked() ||
 				sends.Load() != 1 || guardedSends.Load() != 0 {
-				t.Fatalf("guarded-unknown-send-gate failed to reconcile original unknown send: %+v sends=%d guarded=%d",
-					settled, sends.Load(), guardedSends.Load())
+				t.Fatalf("guarded-unknown-send-gate failed to reconcile without resuming pipeline: %+v blocked=%v sends=%d guarded=%d",
+					settled, h.Blocked(), sends.Load(), guardedSends.Load())
 			}
 		})
 	}
+	// Round-17 P1-A2: While another task STILL actively holds the original entity via another alias,
+	// an OwnershipBlocked unknown send receiving EchoSeen must reconcile Delivery="sent" ONLY and
+	// never unblock, resume, or redispatch the pipeline.
+	t.Run("ownership-blocked-unknown-send-echo-seen-reconciles-without-resuming-pipeline", func(t *testing.T) {
+		h := setup(t, pane)
+		live := row(pane, entityA)
+		live.Status, live.State = proto.StatusWorking, proto.StateWorking
+		h.List(live)
+		var sends, guardedSends, echoes atomic.Int32
+		var echoState atomic.Int32 // 1=known_unseen, 2=seen
+		h.OnNode(assistantwire.DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+			sends.Add(1)
+			return nil, context.DeadlineExceeded
+		})
+		h.OnNode(proto.MethodSessionSendUnseen, func(string, json.RawMessage) (any, error) {
+			guardedSends.Add(1)
+			return proto.SessionSendReceipt{OK: true}, nil
+		})
+		h.OnNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
+			echoes.Add(1)
+			if echoState.Load() == 2 {
+				return proto.SessionEchoStatus{State: proto.EchoSeen}, nil
+			}
+			return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+		})
+		// Initial send returns unknown (DeadlineExceeded).
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("initial unknown send = HTTP %d: %s", code, body)
+		}
+		first := h.Receipt()
+		if first == nil || first.ProbeID == "" || first.ProbePhase != proto.SessionDeliveryUnknown || sends.Load() != 1 {
+			t.Fatalf("expected unknown receipt: %+v sends=%d", first, sends.Load())
+		}
+		origProbeID := first.ProbeID
+		// Another task claims the same entity via pane2 and KEEPS holding it (never released).
+		other := h.OtherTask(t)
+		h.SetTaskLink(t, other, pane2, true)
+		aliased := row(pane2, entityA)
+		aliased.SetAliases([]string{entityA, pane})
+		aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+		h.List(aliased)
+		if err := h.Retry(); err != nil {
+			t.Fatalf("retry observing cross-task ownership: %v", err)
+		}
+		blocked := h.Receipt()
+		if blocked == nil || !blocked.OwnershipBlocked || blocked.ProbeID != origProbeID ||
+			blocked.ProbePhase != proto.SessionDeliveryUnknown || !h.Blocked() || sends.Load() != 1 || guardedSends.Load() != 0 {
+			t.Fatalf("did not persist OwnershipBlocked on unknown send: %+v blocked=%v sends=%d guarded=%d",
+				blocked, h.Blocked(), sends.Load(), guardedSends.Load())
+		}
+		// Restart while other task STILL holds pane2, then positive EchoSeen arrives.
+		h.Restart()
+		echoState.Store(2)
+		if err := h.Retry(); err != nil {
+			t.Fatalf("echo-seen retry while other task holds entity: %v", err)
+		}
+		h.Sweep()
+		settled := h.Receipt()
+		if settled == nil || settled.Delivery != "sent" || settled.ProbeID != origProbeID ||
+			!settled.OwnershipBlocked || settled.PipelineResumePending || !h.Blocked() ||
+			sends.Load() != 1 || guardedSends.Load() != 0 || echoes.Load() < 1 {
+			t.Fatalf("EchoSeen on OwnershipBlocked resumed pipeline or redispatched while other task held entity: %+v blocked=%v sends=%d guarded=%d echoes=%d",
+				settled, h.Blocked(), sends.Load(), guardedSends.Load(), echoes.Load())
+		}
+		// Second restart + sweep must still leave pipeline blocked with zero redispatches.
+		h.Restart()
+		h.Sweep()
+		if !h.Blocked() || sends.Load() != 1 || guardedSends.Load() != 0 {
+			t.Fatalf("pipeline resumed after restart sweep while other task still holds entity: blocked=%v sends=%d guarded=%d",
+				h.Blocked(), sends.Load(), guardedSends.Load())
+		}
+	})
+	// Round-17 P1-A1 (real PG): Final send gate persists OwnershipBlocked on the first observed
+	// cross-task conflict and remains blocked with 0 sends across empty/aliasless lists and real PG restarts.
+	t.Run("final-send-gate-conflict-persists/first-conflict-survives-empty-and-aliasless-restart", func(t *testing.T) {
+		h := setup(t, pane)
+		live := row(pane, entityA)
+		live.Status, live.State = proto.StatusWorking, proto.StateWorking
+		h.List(live)
+		effects := noAGYEffects(t, h)
+		other := h.OtherTask(t)
+		h.Fault.Cut.Store(false)
+		h.Fault.OnSubmitted = func(*agentdelivery.DecisionAnswerReceipt) {
+			h.ClaimTaskLink(t, other, pane2)
+			aliased := row(pane2, entityA)
+			aliased.SetAliases([]string{entityA, pane})
+			aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+			h.List(aliased)
+		}
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("final send gate answer = HTTP %d: %s", code, body)
+		}
+		h.Fault.OnSubmitted = nil
+		blocked := h.Receipt()
+		if blocked == nil || !blocked.OwnershipBlocked || blocked.ProbePhase != proto.SessionDeliveryPrepared ||
+			blocked.ProbeID == "" || !h.Fault.Cut.Load() || effects.Load() != 0 {
+			t.Fatalf("final send gate did not atomically persist OwnershipBlocked: %+v cut=%v effects=%d",
+				blocked, h.Fault.Cut.Load(), effects.Load())
+		}
+		origProbeID := blocked.ProbeID
+		// Drop aliases / empty inventory and release other task across real Postgres restarts: 0 sends.
+		h.SetTaskLink(t, other, pane2, false)
+		for _, rows := range [][]proto.Session{nil, {live}} {
+			h.Restart()
+			h.List(rows...)
+			if err := h.Retry(); err != nil {
+				t.Fatalf("post-conflict restart retry: %v", err)
+			}
+			got := h.Receipt()
+			if got == nil || !got.OwnershipBlocked || got.ProbeID != origProbeID || got.Delivery != "pending" ||
+				effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+				t.Fatalf("restarted receipt lost OwnershipBlocked or sent RPC: %+v effects=%d sup=%v",
+					got, effects.Load(), h.SupervisorMessages())
+			}
+		}
+	})
 	// Round-16 P1-B: Ordinary store error retains temporary relink -> another task claims entity via alias ->
 	// retry persists OwnershipBlocked and releases the exact TemporaryLinkedAt generation (retriable on release
 	// failure via sweep, and never releasing a newer replacement generation).

@@ -236,3 +236,86 @@ func TestDecisionDispatchRechecksOriginalLinkAfterClaim(t *testing.T) {
 		})
 	}
 }
+
+// Round-17 P1-A1: Final send/wake/recipient gates must classify ownership in a single pass so a
+// subsequent aliasless or empty session list can never erase an already observed definitive conflict.
+func TestFinalSendGateSingleOwnershipReadDoesNotMaskConflict(t *testing.T) {
+	const machine, address, key = "box", "agy-w1-p1", "original-answer"
+	const entity = "agy-188d8b74-0e65-4660-8392-be7c5d414db4"
+	row := proto.Session{MachineID: machine, SessionID: entity}
+	row.SetAliases([]string{address})
+	for _, gate := range []string{"send", "wake", "check_recipient"} {
+		t.Run(gate, func(t *testing.T) {
+			r := agentdelivery.DecisionAnswerReceipt{Delivery: "pending"}
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			var savedJSON []byte
+			persist := func(_, next *agentdelivery.DecisionAnswerReceipt) error {
+				raw, err := json.Marshal(next)
+				if err != nil {
+					return err
+				}
+				savedJSON = raw
+				return nil
+			}
+			initialCtx := agentdelivery.WithDecisionLink(r.WithProbe(t.Context(), persist), at,
+				func(context.Context, string) bool { return true },
+				func(context.Context, string) []proto.Session { return []proto.Session{row} })
+			pinned := agentdelivery.PinDecisionSession(row, address)
+			var err error
+			if gate == "wake" {
+				err = agentdelivery.PrepareDecisionResume(initialCtx, machine, address, entity, key)
+			} else {
+				err = agentdelivery.PrepareDecisionRecipient(initialCtx, pinned, key)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Inject breakpoint: first ownership read sees definitive cross-task conflict (false),
+			// while every subsequent read simulates alias loss / empty inventory returning true/empty.
+			var ownedCalls int
+			conflictCtx := agentdelivery.WithDecisionLink(r.WithProbe(t.Context(), persist), at,
+				func(context.Context, string) bool {
+					ownedCalls++
+					return ownedCalls > 1
+				},
+				func(context.Context, string) []proto.Session { return nil })
+			calls := 0
+			call := func(context.Context, string, string, any, any) error { calls++; return nil }
+			afterWrite := func(_ string, e error) error { return e }
+			switch gate {
+			case "send":
+				err = agentdelivery.SendTaskMessage(conflictCtx, machine, assistantwire.DeviceSessionSend,
+					map[string]any{"session_id": address, "client_msg_id": key}, call, afterWrite)
+			case "wake":
+				err = agentdelivery.StartDecisionSession(conflictCtx, machine, map[string]any{"resume_session_id": address},
+					false, call, func(error) bool { return false }, afterWrite)
+			case "check_recipient":
+				err = agentdelivery.CheckDecisionRecipient(conflictCtx, func(context.Context, string) []proto.Session { return nil })
+			}
+			if !errors.Is(err, agentdelivery.ErrDecisionResumePending) || calls != 0 || ownedCalls != 1 || !r.OwnershipBlocked {
+				t.Fatalf("gate %s masked first conflict: err=%v calls=%d ownedCalls=%d receipt=%+v", gate, err, calls, ownedCalls, r)
+			}
+			// Simulate restart from persisted JSON with aliasless live row: 0 RPCs allowed.
+			var restored agentdelivery.DecisionAnswerReceipt
+			if err := json.Unmarshal(savedJSON, &restored); err != nil {
+				t.Fatal(err)
+			}
+			if !restored.OwnershipBlocked || restored.ProbeID != key || restored.ProbePhase != proto.SessionDeliveryPrepared {
+				t.Fatalf("persisted receipt lost OwnershipBlocked: %+v", restored)
+			}
+			restartCtx := agentdelivery.WithDecisionLink(restored.WithProbe(t.Context(), persist), at,
+				func(context.Context, string) bool { return true },
+				func(context.Context, string) []proto.Session { return []proto.Session{row} })
+			if gate == "wake" {
+				err = agentdelivery.StartDecisionSession(restartCtx, machine, map[string]any{"resume_session_id": address},
+					false, call, func(error) bool { return false }, afterWrite)
+			} else {
+				err = agentdelivery.SendTaskMessage(restartCtx, machine, assistantwire.DeviceSessionSend,
+					map[string]any{"session_id": address, "client_msg_id": key}, call, afterWrite)
+			}
+			if !errors.Is(err, agentdelivery.ErrDecisionResumePending) || calls != 0 {
+				t.Fatalf("restarted %s delivered despite persisted OwnershipBlocked: err=%v calls=%d", gate, err, calls)
+			}
+		})
+	}
+}

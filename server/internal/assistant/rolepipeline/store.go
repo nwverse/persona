@@ -166,6 +166,88 @@ func Save(ctx context.Context, h PipelineStoreHost, p *assistantwire.RolePipelin
 	return Clone(p), nil
 }
 
+// ErrTargetSessionNotLinked reports that the target session is no longer actively linked to the open task
+// (or its link generation changed) at the atomic send-commit boundary.
+var ErrTargetSessionNotLinked = errors.New("target Agent session is no longer linked to this task")
+
+// SaveIfAgentLinked commits the pipeline CAS while verifying active task-agent ownership (and generation) in the
+// same database transaction when the store supports it. Callers holding a task membership write lock notify Changed
+// after releasing that lock.
+func SaveIfAgentLinked(ctx context.Context, h PipelineStoreHost, p *assistantwire.RolePipeline, expected int64,
+	machine, session string, linkedAt, now time.Time) (*assistantwire.RolePipeline, error) {
+	p.UpdatedAt = now
+	if st := h.Store(); st != nil {
+		data, err := json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		var row *db.TodoRolePipelineRow
+		if guarded, ok := st.(interface {
+			PutTodoRolePipelineIfAgentLinked(context.Context, string, string, string, time.Time, json.RawMessage, int64, time.Time) (*db.TodoRolePipelineRow, error)
+		}); ok {
+			row, err = guarded.PutTodoRolePipelineIfAgentLinked(ctx, string(p.TodoID), machine, session, linkedAt, data, expected, now)
+		} else {
+			row, err = st.PutTodoRolePipeline(ctx, string(p.TodoID), data, expected, now)
+		}
+		if errors.Is(err, db.ErrTodoAgentNotLinked) || errors.Is(err, db.ErrTodoNotFound) {
+			return nil, ErrTargetSessionNotLinked
+		}
+		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+			h.DropCached(string(p.TodoID))
+			return nil, ErrConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		p.Revision = row.Revision
+		h.SetCached(string(p.TodoID), p)
+		return Clone(p), nil
+	}
+	return h.SaveCached(ctx, p, expected)
+}
+
+// ActiveLinkTime returns the link timestamp of the first matching active entry.
+func ActiveLinkTime[T any](items []T, match func(T) (time.Time, bool)) (time.Time, bool) {
+	for _, item := range items {
+		if at, ok := match(item); ok {
+			return at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CommitIfTargetLinked runs target ownership verification and conditional pipeline CAS under the caller's task
+// membership write lock, firing onChanged only after releasing that lock.
+func CommitIfTargetLinked(ctx context.Context, h PipelineStoreHost, lock, unlock func(),
+	verify func() (time.Time, bool, bool), p *assistantwire.RolePipeline, expected int64,
+	machine, session string, linkedAt, now time.Time, onChanged func(context.Context)) (*assistantwire.RolePipeline, error) {
+	lock()
+	at, owned, known := verify()
+	if !known || !owned || !linkedAt.IsZero() && !SameLinkTime(at, linkedAt) {
+		unlock()
+		return nil, ErrTargetSessionNotLinked
+	}
+	saved, err := SaveIfAgentLinked(ctx, h, p, expected, machine, session, linkedAt, now)
+	unlock()
+	if err == nil && onChanged != nil {
+		onChanged(ctx)
+	}
+	return saved, err
+}
+
+// ReleaseMatching releases every matching producer item and joins all errors.
+func ReleaseMatching[T any](items []T, match func(T) bool, release func(T) error) error {
+	var errs []error
+	for _, item := range items {
+		if match(item) {
+			if err := release(item); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Delete removes a to-do's pipeline row and cached copy.
 func Delete(ctx context.Context, h PipelineStoreHost, todoID string) {
 	if st := h.Store(); st != nil {

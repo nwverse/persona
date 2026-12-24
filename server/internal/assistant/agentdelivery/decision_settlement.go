@@ -19,7 +19,7 @@ func (r decisionAnswerReceipt) LocalConfirmation(ctx context.Context) (context.C
 }
 
 func (r *decisionAnswerReceipt) needsContinuation() bool {
-	return r != nil && r.Delivery == "sent" && r.Attestation == nil &&
+	return r != nil && !r.OwnershipBlocked && r.Delivery == "sent" && r.Attestation == nil &&
 		r.DecisionBlock != "none" && !strings.HasPrefix(r.DecisionBlock, "inactive/")
 }
 

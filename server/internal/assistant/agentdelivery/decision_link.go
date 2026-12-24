@@ -98,12 +98,58 @@ func (r decisionAnswerReceipt) NeedsLinkCheck() bool {
 	return !r.ProbeLinkedAt.IsZero() || r.BindingPending && IsAGYDecisionAddress(r.ProbeSession)
 }
 
-func (r decisionAnswerReceipt) checkLink(ctx context.Context) bool {
+type decisionLinkStatus uint8
+
+const (
+	decisionLinkValid decisionLinkStatus = iota
+	decisionLinkIndeterminate
+	decisionLinkConflict
+)
+
+func (r decisionAnswerReceipt) verifyLink(ctx context.Context) decisionLinkStatus {
 	if !r.NeedsLinkCheck() {
-		return true
+		return decisionLinkValid
 	}
 	link, ok := ctx.Value(decisionLinkKey{}).(decisionLink)
-	return ok && r.MatchesLink(link.linkedAt) && link.owned(ctx, r.originalEntity())
+	if !ok {
+		return decisionLinkIndeterminate
+	}
+	if !r.MatchesLink(link.linkedAt) || !link.owned(ctx, r.originalEntity()) {
+		return decisionLinkConflict
+	}
+	return decisionLinkValid
+}
+
+func (r decisionAnswerReceipt) verifyDispatchLink(ctx context.Context) decisionLinkStatus {
+	if !r.NeedsLinkCheck() {
+		return decisionLinkValid
+	}
+	link, ok := ctx.Value(decisionLinkKey{}).(decisionLink)
+	if !ok {
+		return decisionLinkIndeterminate
+	}
+	entity := r.originalEntity()
+	if !r.MatchesLink(link.linkedAt) || !link.owned(ctx, entity) {
+		return decisionLinkConflict
+	}
+	recip := r.recipientEntity()
+	if recip == "" {
+		return decisionLinkIndeterminate
+	}
+	if recip != entity && !link.owned(ctx, recip) {
+		return decisionLinkConflict
+	}
+	if _, found := OriginalDecisionSession(link.list(ctx, r.ProbeMachine), r.ProbeMachine, r.ProbeSession, recip); !found {
+		return decisionLinkIndeterminate
+	}
+	if !link.owned(ctx, recip) {
+		return decisionLinkConflict
+	}
+	return decisionLinkValid
+}
+
+func (r decisionAnswerReceipt) checkLink(ctx context.Context) bool {
+	return r.verifyLink(ctx) == decisionLinkValid
 }
 
 func (link decisionLink) owned(ctx context.Context, entity string) bool {
@@ -135,16 +181,12 @@ func (r decisionAnswerReceipt) RetryTarget(agents []proto.Session) (proto.Sessio
 
 // A claim was written locally, but membership changed before the first RPC.
 func (p decisionProbe) dispatchStillCurrent(ctx context.Context, prior decisionAnswerReceipt) error {
-	r := p.receipt
-	if !r.NeedsLinkCheck() {
-		return nil
-	}
-	link, ok := ctx.Value(decisionLinkKey{}).(decisionLink)
-	if ok && r.checkLink(ctx) && link.confirms(ctx, r.ProbeMachine, r.ProbeSession, r.recipientEntity()) {
+	status := p.receipt.verifyDispatchLink(ctx)
+	if status == decisionLinkValid {
 		return nil
 	}
 	next := prior
-	if ok && (!r.MatchesLink(link.linkedAt) || !link.owned(ctx, r.originalEntity())) {
+	if status == decisionLinkConflict {
 		next.markOwnershipBlocked()
 	}
 	if err := p.commit(next); err != nil {

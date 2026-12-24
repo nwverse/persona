@@ -444,16 +444,9 @@ func (h personalHost) StartSeat(ctx context.Context, p *assistantwire.RolePipeli
 // h.t is the snapshot taken before starting the seats. A session linked
 // again during fan-out belongs to its new assignment.
 func (h personalHost) ReleaseProducers(ctx context.Context) error {
-	var errs []error
-	for _, a := range h.t.Agents {
-		if a.Source == "role-seat" || a.SessionID == "" || a.ReleasedAt != nil || a.DismissedAt != nil {
-			continue
-		}
-		if err := h.s.releaseRoleStageAgent(ctx, h.t.ID, a); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return rolepipeline.ReleaseMatching(h.t.Agents, func(a TodoAgent) bool {
+		return a.Source != "role-seat" && a.SessionID != "" && a.active()
+	}, func(a TodoAgent) error { return h.s.releaseRoleStageAgent(ctx, h.t.ID, a) })
 }
 func (h personalHost) NextStage(ctx context.Context, p *assistantwire.RolePipeline, decision assistantwire.RolePipelineDecision, now time.Time) {
 	if err := h.Advance(ctx, p, decision, now); err != nil {
@@ -825,12 +818,23 @@ func (h personalHost) TaskFactsFor(ctx context.Context) rolepipeline.TaskFacts {
 	t, _ := h.s.todoNow(h.t.ID)
 	return h.s.rolePipelineTaskFacts(ctx, t, time.Now().UTC())
 }
-func (h personalHost) TargetSessionLinked(_ context.Context, m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID) (bool, bool) {
-	if _, found := h.s.todoNow(h.t.ID); !found {
-		return false, false
+func (h personalHost) TargetSessionLink(_ context.Context, m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID) (time.Time, bool, bool) {
+	t, found := h.s.todoNow(h.t.ID)
+	if !found {
+		return time.Time{}, false, false
 	}
-	cur, ok := h.s.openTodoOfAgent(string(m), string(s))
-	return ok && cur.ID == h.t.ID, true
+	if cur, ok := h.s.openTodoOfAgent(string(m), string(s)); !ok || cur.ID != t.ID {
+		return time.Time{}, false, true
+	}
+	at, active := rolepipeline.ActiveLinkTime(t.Agents, func(a TodoAgent) (time.Time, bool) {
+		return a.LinkedAt, a.MachineID == string(m) && a.SessionID == string(s) && a.active()
+	})
+	return at, active, true
+}
+func (h personalHost) SaveIfTargetLinked(ctx context.Context, p *assistantwire.RolePipeline, expected int64,
+	m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID, linkedAt, now time.Time) (*assistantwire.RolePipeline, error) {
+	return rolepipeline.CommitIfTargetLinked(ctx, rolePipelineStoreHost{h.s}, h.s.todos.writing.Lock, h.s.todos.writing.Unlock,
+		func() (time.Time, bool, bool) { return h.TargetSessionLink(ctx, m, s) }, p, expected, string(m), string(s), linkedAt, now, h.s.todosChanged)
 }
 
 func (h personalHost) StageSessions(ctx context.Context, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
@@ -930,12 +934,9 @@ func (h *roleLinkHost) ReleaseDelivery(ctx context.Context, machine assistantwir
 	if a, ok := h.linked.Load([2]string{string(machine), string(session)}); ok {
 		return h.s.releaseRoleStageAgent(ctx, h.t.ID, a.(TodoAgent))
 	}
-	for _, a := range h.t.Agents {
-		if a.MachineID == string(machine) && a.SessionID == string(session) {
-			return h.s.releaseRoleStageAgent(ctx, h.t.ID, a)
-		}
-	}
-	return nil
+	return rolepipeline.ReleaseMatching(h.t.Agents, func(a TodoAgent) bool {
+		return a.MachineID == string(machine) && a.SessionID == string(session)
+	}, func(a TodoAgent) error { return h.s.releaseRoleStageAgent(ctx, h.t.ID, a) })
 }
 func (h personalHost) ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat) error {
 	return h.s.releaseRoleStageAgent(ctx, h.t.ID, TodoAgent{MachineID: string(seat.MachineID), SessionID: string(seat.SessionID), Source: "role-seat", LinkedAt: seat.StartedAt})

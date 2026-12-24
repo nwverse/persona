@@ -1145,8 +1145,25 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 				if reset != nil {
 					p = reset
 				}
+			} else if p.PersonalTurn != nil && p.PersonalTurn.SendPending && p.PersonalTurn.RecoveryKey == op.EffectKey && p.PersonalTurn.SessionKey == "" {
+				if !claimReady(op, now) {
+					continue
+				}
+				reset, rerr := resetUnsubmittedPersonalTurn(ctx, host, todoID, op, now)
+				if rerr != nil {
+					errs = append(errs, rerr)
+					continue
+				}
+				if reset == nil || awaitingStageReceipt(reset, op) {
+					continue // the original goroutine committed SendPending=false concurrently
+				}
+				if idx := recoveryOpIndex(reset, op); idx < 0 || !reset.RecoveryOps[idx].Pending || reset.RecoveryOps[idx].Stale {
+					p = reset
+					continue
+				}
+				p = reset
 			} else {
-				continue // the delivery poller owns the outstanding attempt
+				continue // the delivery or committed personal turn owns the outstanding attempt
 			}
 		}
 		if !claimReady(op, now) {
@@ -1162,6 +1179,32 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func resetUnsubmittedPersonalTurn(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
+	for attempt := 0; attempt < casAttempts; attempt++ {
+		cur, err := host.Load(ctx, todoID)
+		if err != nil || cur == nil {
+			return nil, err
+		}
+		if cur.PersonalTurn == nil || !cur.PersonalTurn.SendPending ||
+			cur.PersonalTurn.RecoveryKey != expected.EffectKey || cur.PersonalTurn.SessionKey != "" {
+			return cur, nil
+		}
+		next := Clone(cur)
+		next.PersonalTurn = nil
+		if cur.HandedOffToSupervisor {
+			if idx := recoveryOpIndex(next, expected); idx >= 0 && next.RecoveryOps[idx].Pending && next.RecoveryOps[idx].DeliveredAt.IsZero() {
+				next.RecoveryOps[idx].Pending, next.RecoveryOps[idx].Stale = false, true
+				next.RecoveryOps[idx].ClaimedAt, next.RecoveryOps[idx].ClaimUntil = time.Time{}, time.Time{}
+			}
+		}
+		saved, err := host.Save(ctx, next, cur.Revision, now)
+		if !errors.Is(err, ErrConflict) {
+			return saved, err
+		}
+	}
+	return nil, ErrConflict
 }
 
 func resetUnsubmittedRecoveryDelivery(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {

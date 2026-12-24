@@ -307,6 +307,8 @@ type RoleStageDelivery struct {
 	DecisionSendPending bool `json:"decision_send_pending,omitempty"`
 	// SendPending means a bound-session delivery was claimed locally but has not submitted its send RPC yet.
 	SendPending bool `json:"send_pending,omitempty"`
+	// TargetLinkedAt pins the active task-agent link generation observed when claiming an existing-session delivery.
+	TargetLinkedAt time.Time `json:"target_linked_at,omitzero"`
 }
 
 // RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a

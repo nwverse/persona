@@ -26,14 +26,38 @@ type DeliveryTargetOwnership interface {
 	TargetSessionLinked(ctx context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (owned, known bool)
 }
 
-func targetSessionLinked(ctx context.Context, h DeliveryHost, target assistantwire.RolePipelineStageSession) (owned, known bool) {
+// DeliveryTargetGeneration returns the active link generation for an existing stage-send target session.
+type DeliveryTargetGeneration interface {
+	TargetSessionLink(ctx context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (linkedAt time.Time, owned, known bool)
+}
+
+// AtomicDeliveryCommitHost atomically verifies active target session ownership and link generation with the
+// pipeline CAS commit under the task membership write fence / database transaction.
+type AtomicDeliveryCommitHost interface {
+	SaveIfTargetLinked(ctx context.Context, p *assistantwire.RolePipeline, expected int64,
+		machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID,
+		linkedAt, now time.Time) (*assistantwire.RolePipeline, error)
+}
+
+func targetSessionLink(ctx context.Context, h DeliveryHost, target assistantwire.RolePipelineStageSession, expectedLinkedAt time.Time) (linkedAt time.Time, owned, known bool) {
 	if target.SessionID == "" {
-		return true, true
+		return time.Time{}, true, true
+	}
+	if gen, ok := h.(DeliveryTargetGeneration); ok {
+		at, active, k := gen.TargetSessionLink(ctx, target.MachineID, target.SessionID)
+		if !k {
+			return time.Time{}, false, false
+		}
+		if !active || !expectedLinkedAt.IsZero() && !SameLinkTime(at, expectedLinkedAt) {
+			return time.Time{}, false, true
+		}
+		return at.Truncate(time.Microsecond), true, true
 	}
 	if checker, ok := h.(DeliveryTargetOwnership); ok {
-		return checker.TargetSessionLinked(ctx, target.MachineID, target.SessionID)
+		active, k := checker.TargetSessionLinked(ctx, target.MachineID, target.SessionID)
+		return time.Time{}, active, k
 	}
-	return true, true
+	return time.Time{}, true, true
 }
 
 func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDelivery) bool {
@@ -42,7 +66,8 @@ func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDeli
 	}
 	target := p.Delivery.Target
 	return p.Delivery.HotSwapKey == op.HotSwapKey && p.Delivery.StartKey == op.StartKey &&
-		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.SendPending == op.SendPending && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
+		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.SendPending == op.SendPending &&
+		p.Delivery.TargetLinkedAt.Equal(op.TargetLinkedAt) && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
 		p.Delivery.WorkspaceProtocol == op.WorkspaceProtocol &&
 		p.Delivery.WorkspaceLeaseUntil.Equal(op.WorkspaceLeaseUntil) && p.Delivery.WorkspaceReadyAt.Equal(op.WorkspaceReadyAt) &&
 		p.Delivery.StartAttemptedAt.Equal(op.StartAttemptedAt) &&
@@ -61,7 +86,7 @@ func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleSta
 		_, _ = h.Save(ctx, p, p.Revision, time.Now())
 		return false
 	}
-	if owned, known := targetSessionLinked(ctx, h, op.Target); !known || !owned {
+	if _, owned, known := targetSessionLink(ctx, h, op.Target, op.TargetLinkedAt); !known || !owned {
 		return false
 	}
 	return delivering(p) && !deliveryBlocked(p, taskFactsOf(h, ctx))
@@ -200,6 +225,13 @@ func claimStageDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.Ro
 		next.Delivery.DecisionSendPending = recovery.DecisionResume && target.SessionID != ""
 	}
 	if target.SessionID != "" && !next.Delivery.DecisionSendPending {
+		if linkedAt, owned, known := targetSessionLink(ctx, h, target, time.Time{}); !known {
+			return nil, ErrTaskFactsUnavailable
+		} else if !owned {
+			return nil, ErrConflict
+		} else {
+			next.Delivery.TargetLinkedAt = linkedAt
+		}
 		next.Delivery.SendPending = true
 	}
 	if target.SessionID == "" && from.MachineID != "" {
@@ -526,29 +558,66 @@ func authorizeStageSend(ctx context.Context, h DeliveryHost, op *assistantwire.R
 		}
 		return nil, errors.Join(ErrConflict, rerr)
 	}
-	if owned, known := targetSessionLinked(ctx, h, op.Target); !known {
+	if _, owned, known := targetSessionLink(ctx, h, op.Target, op.TargetLinkedAt); !known {
 		return nil, ErrTaskFactsUnavailable
 	} else if !owned {
-		if hasRecovery {
-			return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
-		}
-		p.Delivery = nil
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
-			StageIndex: p.Current,
-			Kind:       assistantwire.RoleReceiptBlocked,
-			Summary:    "target Agent session is no longer linked to this task",
-		}, now); err != nil {
-			return nil, err
-		}
-		_, err := h.Save(ctx, p, p.Revision, now)
-		return nil, errors.Join(ErrConflict, err)
+		return nil, handleUnlinkedStageDelivery(ctx, h, p, op, hasRecovery, now)
 	}
-	p.Delivery.SendPending = false
-	saved, err := h.Save(ctx, p, p.Revision, now)
+	next := Clone(p)
+	next.Delivery.SendPending = false
+	var saved *assistantwire.RolePipeline
+	if atomicCommit, ok := h.(AtomicDeliveryCommitHost); ok {
+		saved, err = atomicCommit.SaveIfTargetLinked(ctx, next, p.Revision, op.Target.MachineID, op.Target.SessionID, op.TargetLinkedAt, now)
+		if errors.Is(err, ErrTargetSessionNotLinked) {
+			return nil, handleUnlinkedStageDelivery(ctx, h, nil, op, hasRecovery, now)
+		}
+	} else {
+		saved, err = h.Save(ctx, next, p.Revision, now)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return saved.Delivery, nil
+}
+
+func handleUnlinkedStageDelivery(ctx context.Context, h DeliveryHost, loaded *assistantwire.RolePipeline,
+	op *assistantwire.RoleStageDelivery, hasRecovery bool, now time.Time) error {
+	for attempt := 0; attempt < casAttempts; attempt++ {
+		p := loaded
+		loaded = nil
+		if p == nil {
+			var err error
+			p, err = h.Load(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if !h.On(ctx) || !ownsDelivery(p, op) {
+			return ErrConflict
+		}
+		next := Clone(p)
+		if hasRecovery || deliveryRecovery(next, op.Key) != nil {
+			if err := resetUnsubmittedDecisionSend(ctx, h, next, now); errors.Is(err, ErrConflict) {
+				continue
+			} else {
+				return errors.Join(ErrConflict, err)
+			}
+		}
+		next.Delivery = nil
+		if _, err := Decide(next, assistantwire.RolePipelineReceipt{
+			StageIndex: next.Current,
+			Kind:       assistantwire.RoleReceiptBlocked,
+			Summary:    ErrTargetSessionNotLinked.Error(),
+		}, now); err != nil {
+			return err
+		}
+		if _, err := h.Save(ctx, next, p.Revision, now); errors.Is(err, ErrConflict) {
+			continue
+		} else {
+			return errors.Join(ErrConflict, err)
+		}
+	}
+	return ErrConflict
 }
 
 func authorizeDecisionSend(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, now time.Time) (*assistantwire.RoleStageDelivery, error) {

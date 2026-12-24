@@ -112,6 +112,10 @@ func (f *resumeRouteFixture) host(t *testing.T, mux *http.ServeMux, boundMachine
 type resumeDeliveryHost struct {
 	fix           *resumeRouteFixture
 	targetOwnedFn func(machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (bool, bool)
+	targetLinkFn  func(machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (time.Time, bool, bool)
+	atomicSaveFn  func(ctx context.Context, p *assistantwire.RolePipeline, expected int64,
+		machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID,
+		linkedAt, now time.Time) (*assistantwire.RolePipeline, error)
 }
 
 func (d *resumeDeliveryHost) TargetSessionLinked(_ context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (bool, bool) {
@@ -119,6 +123,34 @@ func (d *resumeDeliveryHost) TargetSessionLinked(_ context.Context, machine assi
 		return d.targetOwnedFn(machine, session)
 	}
 	return true, true
+}
+func (d *resumeDeliveryHost) TargetSessionLink(_ context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) (time.Time, bool, bool) {
+	if d.targetLinkFn != nil {
+		return d.targetLinkFn(machine, session)
+	}
+	if d.targetOwnedFn != nil {
+		owned, known := d.targetOwnedFn(machine, session)
+		return time.Time{}, owned, known
+	}
+	return time.Time{}, true, true
+}
+func (d *resumeDeliveryHost) SaveIfTargetLinked(ctx context.Context, p *assistantwire.RolePipeline, expected int64,
+	machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID,
+	linkedAt, now time.Time) (*assistantwire.RolePipeline, error) {
+	if d.atomicSaveFn != nil {
+		return d.atomicSaveFn(ctx, p, expected, machine, session, linkedAt, now)
+	}
+	if d.targetLinkFn != nil {
+		at, owned, known := d.targetLinkFn(machine, session)
+		if !known || !owned || !linkedAt.IsZero() && !SameLinkTime(at, linkedAt) {
+			return nil, ErrTargetSessionNotLinked
+		}
+	} else if d.targetOwnedFn != nil {
+		if owned, known := d.targetOwnedFn(machine, session); !known || !owned {
+			return nil, ErrTargetSessionNotLinked
+		}
+	}
+	return d.fix.save(p, expected, now)
 }
 
 func (d *resumeDeliveryHost) On(context.Context) bool { return true }
@@ -336,6 +368,7 @@ type personalGateHost struct {
 	onResolve   func()
 	onTaskFacts func()
 	onSend      func()
+	saveFn      func(*assistantwire.RolePipeline, int64, time.Time) (*assistantwire.RolePipeline, error)
 	sendCount   atomic.Int32
 	resolveDone chan struct{}
 }
@@ -352,6 +385,12 @@ func (h *personalGateHost) Load(context.Context) (*assistantwire.RolePipeline, e
 	return h.load()
 }
 func (h *personalGateHost) Save(_ context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+	h.mu.Lock()
+	fn := h.saveFn
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(p, expected, now)
+	}
 	return h.save(p, expected, now)
 }
 func (h *personalGateHost) Title() string                                               { return "Personal task" }
@@ -1440,5 +1479,353 @@ func TestPersonalTurnSupervisorHandoffDuringInFlightSendPreservesCredentialAndSe
 	op := final.RecoveryOps[0]
 	if op.Pending || op.Stale || op.DeliveredAt.IsZero() || op.DeliveredSession != "check" {
 		t.Fatalf("in-flight recovery op did not settle cleanly: %+v", op)
+	}
+}
+
+// Round-17 P1-C: Even when preflight target ownership check passes, an unlink, rebind to another task,
+// or link generation replacement occurring in the gap before the atomic send-commit CAS must fail the
+// commit CAS with 0 sends to the old session, safely blocking ordinary advances and preserving recovery ops.
+func TestStageSendAtomicOwnershipCASRejectsGapUnlinkOrRebind(t *testing.T) {
+	for _, kind := range []string{"ordinary", "recovery"} {
+		for _, mutation := range []string{"unlink-in-gap", "rebind-other-task-in-gap", "relink-new-generation-in-gap"} {
+			t.Run(kind+"/"+mutation, func(t *testing.T) {
+				now := time.Now().UTC().Truncate(time.Microsecond)
+				origLinkedAt := now.Add(-time.Minute)
+				p := testPipeline(t, 2)
+				p.State = assistantwire.RolePipelineRunning
+				key := ""
+				if kind == "recovery" {
+					key = "eff-gap-1"
+					p.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{{
+						Key: "op-gap-1", Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: 0,
+						At: now, Pending: true, DocCreatedAt: p.CreatedAt, EffectKey: key,
+						StageIndex: 0, StageID: p.Stages[0].ID, ReworkRounds: p.ReworkRounds,
+					}}
+				}
+				target := assistantwire.RolePipelineStageSession{
+					StageIndex: 0, MachineID: "box", SessionID: "dev-old", Agent: "claude", Cwd: "/repo",
+				}
+				fix := &resumeRouteFixture{
+					testCASStore: newTestCASStore(p),
+					facts:        TaskFacts{Lang: "en"},
+					sendResult:   proto.SessionSendReceipt{OK: true},
+				}
+				var mu sync.Mutex
+				ownerTodo := "t1"
+				curLinkedAt := origLinkedAt
+				preflightChecks := 0
+				dh := &resumeDeliveryHost{fix: fix}
+				dh.targetLinkFn = func(m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID) (time.Time, bool, bool) {
+					mu.Lock()
+					defer mu.Unlock()
+					if m != "box" || s != "dev-old" || ownerTodo != "t1" {
+						return time.Time{}, false, true
+					}
+					preflightChecks++
+					return curLinkedAt, true, true
+				}
+				dh.atomicSaveFn = func(ctx context.Context, doc *assistantwire.RolePipeline, expected int64,
+					m assistantwire.RolePipelineMachineID, s assistantwire.RolePipelineSessionID,
+					linkedAt, at time.Time) (*assistantwire.RolePipeline, error) {
+					// Breakpoint: preflight ownership check already passed; mutate task membership BEFORE the atomic CAS.
+					mu.Lock()
+					switch mutation {
+					case "unlink-in-gap":
+						ownerTodo = ""
+					case "rebind-other-task-in-gap":
+						ownerTodo = "t-other"
+					case "relink-new-generation-in-gap":
+						curLinkedAt = origLinkedAt.Add(10 * time.Second)
+					}
+					owned := m == "box" && s == "dev-old" && ownerTodo == "t1"
+					matchesGen := linkedAt.IsZero() || SameLinkTime(curLinkedAt, linkedAt)
+					mu.Unlock()
+					if !owned || !matchesGen {
+						return nil, ErrTargetSessionNotLinked
+					}
+					return fix.save(doc, expected, at)
+				}
+
+				err := SendStageWithKey(t.Context(), dh, p, target, "stage prompt", func(error) bool { return false }, key)
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("%s/%s err = %v, want ErrConflict", kind, mutation, err)
+				}
+				if preflightChecks < 2 {
+					t.Fatalf("expected preflight checks to pass before atomic CAS gap, got %d", preflightChecks)
+				}
+				if len(fix.sends) != 0 {
+					t.Fatalf("sent %d times to old session despite gap mutation: %+v", len(fix.sends), fix.sends)
+				}
+				after, _ := fix.load()
+				if after.Delivery != nil || StageBoundToAgent(after, "box", "dev-old") {
+					t.Fatalf("old delivery/binding leaked: delivery=%+v sessions=%+v", after.Delivery, after.StageSessions)
+				}
+				if kind == "ordinary" {
+					if after.State != assistantwire.RolePipelineNeedsUser || after.BlockedAt.IsZero() ||
+						len(after.Attempts) == 0 || after.Attempts[len(after.Attempts)-1].Kind != assistantwire.RoleReceiptBlocked {
+						t.Fatalf("ordinary advance not safely blocked: state=%s blockedAt=%v attempts=%+v",
+							after.State, after.BlockedAt, after.Attempts)
+					}
+				} else {
+					if len(after.RecoveryOps) != 1 || !after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale ||
+						after.RecoveryOps[0].DeliveryTarget != nil {
+						t.Fatalf("recovery op not returned to pending: %+v", after.RecoveryOps)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Round-17 P1-D: PersonalTurn uncommitted SendPending=true vs committed in-flight SendPending=false recovery:
+// (1) commit CAS write failure leaving SendPending=true reclaims under same original recovery key and sends once;
+// (2) uncertain commit CAS write error where SendPending=false actually landed reconciles via re-read and sends once;
+// (3) process restart leaving SendPending=true (>17m old) is NOT expired by Poll and reclaims under same key once;
+// (4) direct race between original goroutine and ReconcileRecovery sends strictly once regardless of CAS winner.
+func TestPersonalTurnSendPendingRecoveryAndSingleSend(t *testing.T) {
+	newHarness := func(t *testing.T, p *assistantwire.RolePipeline) (*personalGateHost, *routeHostAdapter) {
+		t.Helper()
+		ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en"}}
+		h := NewRouteHost()
+		h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+		h.SaveFn = func(ctx context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			return ph.Save(ctx, doc, exp, at)
+		}
+		h.LangFn = func(context.Context) string { return "en" }
+		h.TaskFactsFn = func(context.Context, string) TaskFacts { return ph.TaskFactsFor(context.Background()) }
+		var seq atomic.Int32
+		mh := NewManagerHost()
+		mh.OnFn = func(context.Context) bool { return true }
+		mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+		mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+		mh.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+			n := seq.Add(1)
+			return ClaimTurn(ctx, ph, doc, "", assistantwire.RoleTurnID("turn-"+strings.Repeat("r", int(n))), time.Now().UTC())
+		}
+		h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+			return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+		}
+		return ph, h
+	}
+
+	t.Run("commit-cas-write-failure-uncommitted-reclaims-same-key", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+		p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+		ph, h := newHarness(t, p)
+
+		// Fail BOTH the SendPending->false commit write AND the immediate clear write so SendPending=true remains on disk.
+		var failedCommit, failedClear atomic.Bool
+		ph.mu.Lock()
+		ph.saveFn = func(doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			cur, _ := ph.load()
+			if cur.PersonalTurn != nil && cur.PersonalTurn.SendPending {
+				if doc.PersonalTurn != nil && !doc.PersonalTurn.SendPending && failedCommit.CompareAndSwap(false, true) {
+					return nil, errors.New("transient postgres write failure before commit")
+				}
+				if doc.PersonalTurn == nil && failedCommit.Load() && failedClear.CompareAndSwap(false, true) {
+					return nil, errors.New("transient postgres write failure on clear")
+				}
+			}
+			return ph.save(doc, exp, at)
+		}
+		ph.mu.Unlock()
+
+		_, err := Resume(t.Context(), h, "t1", now)
+		if err == nil {
+			t.Fatal("Resume unexpectedly succeeded despite commit CAS write failure")
+		}
+		waitCondition(func() bool { return failedClear.Load() })
+		mid, _ := ph.load()
+		if ph.sendCount.Load() != 0 || mid.PersonalTurn == nil || !mid.PersonalTurn.SendPending ||
+			len(mid.RecoveryOps) != 1 || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale {
+			t.Fatalf("uncommitted failure left wrong state: sends=%d turn=%+v ops=%+v", ph.sendCount.Load(), mid.PersonalTurn, mid.RecoveryOps)
+		}
+		origEffectKey := mid.RecoveryOps[0].EffectKey
+
+		// Poll must NOT expire uncommitted SendPending=true even after 20 minutes.
+		if rec := Poll(t.Context(), ph, mid, now.Add(20*time.Minute)); rec != nil {
+			t.Fatalf("Poll expired uncommitted SendPending turn: %+v", rec)
+		}
+
+		// ReconcileRecovery reclaims under the SAME original EffectKey and sends strictly once.
+		if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second)); err != nil {
+			// recoveryInProgressErr is expected while async sendTurn runs
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("ReconcileRecovery unexpected error: %v", err)
+			}
+		}
+		waitCondition(func() bool {
+			cur, _ := ph.load()
+			return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+		})
+		after, _ := ph.load()
+		if ph.sendCount.Load() != 1 || after.PersonalTurn == nil || after.PersonalTurn.SessionKey != "check" ||
+			after.RecoveryOps[0].EffectKey != origEffectKey || after.RecoveryOps[0].Stale ||
+			after.RecoveryOps[0].DeliveredAt.IsZero() || after.RecoveryOps[0].DeliveredSession != "check" {
+			t.Fatalf("did not recover and settle once under original key: sends=%d turn=%+v ops=%+v",
+				ph.sendCount.Load(), after.PersonalTurn, after.RecoveryOps)
+		}
+	})
+
+	t.Run("commit-cas-write-error-uncertain-actually-committed-sends-once", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+		p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+		ph, h := newHarness(t, p)
+
+		// Simulate uncertain write error: DB commit SUCCEEDS (SendPending=false persisted) but returns error.
+		var uncertainFired atomic.Bool
+		sendEntered := make(chan struct{})
+		releaseSend := make(chan struct{})
+		var sendOnce sync.Once
+		ph.onSend = func() {
+			sendOnce.Do(func() { close(sendEntered) })
+			<-releaseSend
+		}
+		ph.mu.Lock()
+		ph.saveFn = func(doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			cur, _ := ph.load()
+			if cur.PersonalTurn != nil && cur.PersonalTurn.SendPending && doc.PersonalTurn != nil && !doc.PersonalTurn.SendPending &&
+				uncertainFired.CompareAndSwap(false, true) {
+				if _, err := ph.save(doc, exp, at); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("connection dropped after commit")
+			}
+			return ph.save(doc, exp, at)
+		}
+		ph.mu.Unlock()
+
+		resumeDone := make(chan error, 1)
+		go func() {
+			_, err := Resume(t.Context(), h, "t1", now)
+			resumeDone <- err
+		}()
+		<-sendEntered
+
+		// While committed in-flight, ReconcileRecovery must see SendPending=false and NOT reclaim/resend.
+		_ = ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second))
+		close(releaseSend)
+		<-resumeDone
+		waitCondition(func() bool {
+			cur, _ := ph.load()
+			return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+		})
+		after, _ := ph.load()
+		if !uncertainFired.Load() || ph.sendCount.Load() != 1 || after.PersonalTurn == nil || after.PersonalTurn.SessionKey != "check" ||
+			after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale || after.RecoveryOps[0].DeliveredSession != "check" {
+			t.Fatalf("uncertain committed write did not settle once: fired=%v sends=%d turn=%+v ops=%+v",
+				uncertainFired.Load(), ph.sendCount.Load(), after.PersonalTurn, after.RecoveryOps)
+		}
+	})
+
+	t.Run("process-restart-orphan-send-pending-reclaims-same-key", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State = assistantwire.RolePipelineRunning
+		p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+		p.PersonalTurn = &assistantwire.RolePersonalTurn{
+			ID: "orphan-before-restart", StartedAt: now.Add(-30 * time.Minute),
+			RecoveryKey: "eff-restart-1", SendPending: true,
+		}
+		p.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{{
+			Key: "op-restart-1", Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: 1,
+			At: now.Add(-30 * time.Minute), Pending: true, DocCreatedAt: p.CreatedAt,
+			EffectKey: "eff-restart-1", StageIndex: 0, StageID: p.Stages[0].ID, ReworkRounds: p.ReworkRounds,
+		}}
+		ph, h := newHarness(t, p)
+
+		// PollTurn on >17m orphan SendPending turn must NOT expire or mark recovery op stale.
+		PollTurn(t.Context(), ph, now)
+		mid, _ := ph.load()
+		if mid.PersonalTurn == nil || !mid.PersonalTurn.SendPending || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale {
+			t.Fatalf("PollTurn expired restarted SendPending orphan: turn=%+v ops=%+v", mid.PersonalTurn, mid.RecoveryOps)
+		}
+
+		// ReconcileRecovery reclaims under the same original key and sends strictly once.
+		_ = ReconcileRecovery(t.Context(), h, "t1", now)
+		waitCondition(func() bool {
+			cur, _ := ph.load()
+			return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+		})
+		after, _ := ph.load()
+		if ph.sendCount.Load() != 1 || after.PersonalTurn == nil || after.PersonalTurn.ID == "orphan-before-restart" ||
+			after.PersonalTurn.SessionKey != "check" || after.RecoveryOps[0].EffectKey != "eff-restart-1" ||
+			after.RecoveryOps[0].Stale || after.RecoveryOps[0].DeliveredSession != "check" {
+			t.Fatalf("restarted orphan did not recover once under same key: sends=%d turn=%+v ops=%+v",
+				ph.sendCount.Load(), after.PersonalTurn, after.RecoveryOps)
+		}
+	})
+
+	for _, winner := range []string{"reconcile-wins-cas", "original-wins-cas"} {
+		t.Run("race-with-original-goroutine/"+winner, func(t *testing.T) {
+			now := time.Now().UTC()
+			p := testPipeline(t, 2)
+			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+			p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+			ph, h := newHarness(t, p)
+
+			origBlocked := make(chan struct{})
+			releaseOrig := make(chan struct{})
+			var blockOnce sync.Once
+			if winner == "reconcile-wins-cas" {
+				// Pause original goroutine in Resolve (before commit CAS), let ReconcileRecovery win CAS and send.
+				var resolveCalls atomic.Int32
+				ph.onResolve = func() {
+					if resolveCalls.Add(1) == 1 {
+						blockOnce.Do(func() { close(origBlocked) })
+						<-releaseOrig
+					}
+				}
+			} else {
+				// Let original goroutine win commit CAS (SendPending=false), pause in h.Send, then run ReconcileRecovery.
+				ph.onSend = func() {
+					blockOnce.Do(func() { close(origBlocked) })
+					<-releaseOrig
+				}
+			}
+
+			resumeDone := make(chan error, 1)
+			go func() {
+				_, err := Resume(t.Context(), h, "t1", now)
+				resumeDone <- err
+			}()
+			<-origBlocked
+
+			if winner == "reconcile-wins-cas" {
+				// Wait until Resume's finishRecoveryOp releases its short claim lease while original sendTurn is still stuck in Resolve.
+				waitCondition(func() bool {
+					cur, _ := ph.load()
+					return len(cur.RecoveryOps) == 1 && cur.RecoveryOps[0].ClaimUntil.IsZero()
+				})
+				// ReconcileRecovery reclaims turn-r, replaces it with turn-rr under same EffectKey, and settles.
+				_ = ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second))
+				waitCondition(func() bool {
+					cur, _ := ph.load()
+					return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+				})
+				close(releaseOrig)
+				<-resumeDone
+			} else {
+				// ReconcileRecovery sees SendPending=false and leaves the in-flight turn alone.
+				_ = ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second))
+				close(releaseOrig)
+				<-resumeDone
+				waitCondition(func() bool {
+					cur, _ := ph.load()
+					return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+				})
+			}
+
+			after, _ := ph.load()
+			if ph.sendCount.Load() != 1 || after.PersonalTurn == nil || after.PersonalTurn.SessionKey != "check" ||
+				after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale || after.RecoveryOps[0].DeliveredSession != "check" {
+				t.Fatalf("race (%s) violated exactly-once send: sends=%d turn=%+v ops=%+v",
+					winner, ph.sendCount.Load(), after.PersonalTurn, after.RecoveryOps)
+			}
+		})
 	}
 }

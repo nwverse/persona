@@ -248,6 +248,14 @@ func commitPersonalTurnSendCAS(ctx, factsCtx context.Context, h PersonalHost, se
 		}
 		if err != nil {
 			h.Logf("task %s: commit personal Agent turn: %v", sent.TodoID, err)
+			// Re-read storage to distinguish an uncertain write that actually committed
+			// (SendPending=false) from a definite uncommitted failure (SendPending=true).
+			if cur, rerr := h.Load(ctx); rerr == nil && cur != nil && sameLiveTurn(sent, cur) {
+				if !cur.PersonalTurn.SendPending {
+					return cur, true
+				}
+				clearPersonalTurnCAS(ctx, h, sent, nil, recoveryKey, false)
+			}
 			return nil, false
 		}
 		return saved, true
@@ -293,7 +301,8 @@ func sameSubmittedTurn(sent, live *assistantwire.RolePipeline) bool {
 	return sameStageRound(sent, live) && PersonalStage(live) && live.ArchivedAt.IsZero() &&
 		sent.PersonalTurn != nil && sent.PersonalTurn.ID != "" &&
 		live.PersonalTurn != nil && live.PersonalTurn.ID == sent.PersonalTurn.ID &&
-		live.PersonalTurn.RecoveryKey == sent.PersonalTurn.RecoveryKey && live.PersonalTurn.SessionKey == ""
+		live.PersonalTurn.RecoveryKey == sent.PersonalTurn.RecoveryKey && live.PersonalTurn.SessionKey == "" &&
+		(sent.PersonalTurn.StartedAt.IsZero() || live.PersonalTurn.StartedAt.Equal(sent.PersonalTurn.StartedAt))
 }
 
 func saveTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline) {
@@ -342,11 +351,52 @@ func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 	if err != nil || !PersonalStage(p) || p.PersonalTurn == nil || p.PersonalTurn.ID == "" {
 		return
 	}
+	if p.PersonalTurn.SendPending && p.PersonalTurn.SessionKey == "" {
+		if p.PersonalTurn.RecoveryKey == "" && !p.HandedOffToSupervisor &&
+			p.Stages[p.Current].PersonalAgent.Background && !factsBlockAuto(taskFactsOf(h, ctx)) {
+			reclaimOrdinaryPendingTurn(ctx, h, p, now)
+		}
+		return
+	}
 	waiting := p.PersonalTurn.Waiting
 	if receipt := Poll(ctx, h, p, now); receipt != nil {
 		FinishTurn(ctx, h, p, *receipt)
 	} else if p.PersonalTurn.Waiting != waiting {
 		saveTurn(ctx, h, p)
+	}
+}
+
+func reclaimOrdinaryPendingTurn(ctx context.Context, h PersonalHost, observed *assistantwire.RolePipeline, now time.Time) {
+	for attempt := 0; attempt < casAttempts; attempt++ {
+		live := observed
+		observed = nil
+		if live == nil {
+			var err error
+			live, err = h.Load(ctx)
+			if err != nil {
+				return
+			}
+		}
+		if !delivering(live) || !PersonalStage(live) || live.PersonalTurn == nil || live.PersonalTurn.ID == "" ||
+			!live.PersonalTurn.SendPending || live.PersonalTurn.SessionKey != "" || live.PersonalTurn.RecoveryKey != "" ||
+			!live.Stages[live.Current].PersonalAgent.Background || factsBlockAuto(taskFactsOf(h, ctx)) {
+			return
+		}
+		next := Clone(live)
+		next.PersonalTurn = &assistantwire.RolePersonalTurn{
+			ID:          assistantwire.RoleTurnID(proto.NewStartIdempotencyKey(now)),
+			StartedAt:   now.UTC(),
+			SendPending: true,
+		}
+		saved, err := h.Save(ctx, next, live.Revision, now)
+		if errors.Is(err, ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		go sendTurn(context.WithoutCancel(ctx), h, Clone(saved), "")
+		return
 	}
 }
 
