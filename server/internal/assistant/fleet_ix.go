@@ -511,6 +511,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// Only native hook claims can reach the capability check. Never store
 	// them on a card or reuse them in another approval flow.
 	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
+	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
 	ix = codexq.StripCardFields(ix)
 	outboundvoice.ScrubIngress(&ix)
 	if reservedCard(ix) {
@@ -526,6 +527,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// Session capabilities decide first, including read-only restrictions. Ambiguous commands still ask.
 	request := ix
 	request.LoopPathsVerified, request.WorkspaceWriteVerified, request.ReadPathsVerified, request.ExternalReadVerified = loop, write, read, externalRead
+	request.PlanSelfEntered = planSelfEntered
 	if r, decided, err := s.capabilityDecide(ctx, request, &ix.ReadPathsUnconfirmed); decided || err != nil {
 		return r, err
 	}
@@ -2272,6 +2274,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
+	ix.PlanSelfEntered = false
 	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed = true, false, false // only a node's shell card carries the manager's read-only proof
 	if ix.Kind != proto.IxPermission {
 		return ix

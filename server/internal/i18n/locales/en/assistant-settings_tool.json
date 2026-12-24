@@ -1,4 +1,5 @@
 {
+  "title_ui_placements_usage": "Control usage counts",
   "title_ui_placements": "Interface Layout",
   "layout_conversation_header": "Conversation header",
   "layout_conversation_new_segment": "Start fresh session",
@@ -560,6 +561,8 @@
   "title_outbound_user_confirm": "Ask before each message sent as you",
   "change_outbound_user_confirm_off": "Stop asking before each message sent as you. With Full autonomy on, one message or reply whose full text can be shown goes out without a card, and each one is recorded. Scripts, commands that cannot be read in full, mentions of everyone, comments, mail and every other outward action still ask you.",
   "change_outbound_user_confirm_on": "Ask you before each message sent as you.",
+  "title_hide_dispatched_agents": "Show dispatched Agents only under their conversations",
+  "change_hide_dispatched_agents": "“Show dispatched Agents only under their conversations”: {before} → {after}. Conversation-dispatched Agents stay attached under their owning conversations and tasks, and are hidden from the Agents list when enabled; standalone manually opened Agents are unchanged.",
   "title_memory_entity_non_main": "Entity-mentioned memory in other conversations",
   "change_memory_entity_non_main": "“Entity-mentioned memory in other conversations”: {before} → {after}. Applies from the next message; the main chat stays unchanged.",
   "title_memory_applicability": "Memory applicability checks and delivery journal",

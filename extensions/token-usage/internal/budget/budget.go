@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,17 +107,29 @@ func (f *File) Set(b Budget) error {
 
 // Delete removes the budget for a model and span. Model "" is the global one.
 func (f *File) Delete(span, model string) error {
+	_, err := f.DeleteIfPresent(span, model)
+	return err
+}
+
+// DeleteIfPresent reports whether a matching budget was removed and the change was saved.
+func (f *File) DeleteIfPresent(span, model string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.updateLocked(func(st *State) {
-		out := st.Budgets[:0]
-		for _, b := range st.Budgets {
-			if b.Span != span || b.Model != model {
-				out = append(out, b)
-			}
-		}
-		st.Budgets = out
+	st, err := f.loadLocked()
+	if err != nil {
+		return false, err
+	}
+	before := len(st.Budgets)
+	st.Budgets = slices.DeleteFunc(st.Budgets, func(b Budget) bool {
+		return b.Span == span && b.Model == model
 	})
+	if len(st.Budgets) == before {
+		return false, nil
+	}
+	if err := f.saveLocked(st); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // List returns the budgets.
@@ -273,7 +286,7 @@ func spikes(st *store.State, now time.Time, loc *time.Location, sent map[string]
 			continue
 		}
 		mean := float64(a.sum) / float64(len(a.days))
-		if mean <= 0 || float64(now) < SpikeTimes*mean || now < SpikeMin {
+		if mean <= 0 || float64(now) <= SpikeTimes*mean || now < SpikeMin {
 			continue
 		}
 		key := "spike:" + model

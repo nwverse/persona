@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -29,10 +31,10 @@ import (
 // costs; anything less is refused and the supervisor decides, sends the work back or closes it. The hub, not the
 // model, adds where the task came from and where it stands. A decision that can be undone takes its recommendation
 // after decisionDefaultAfter unless the review set its own deadline (decision_deadline.go); one that cannot, or that
-// other people will see, is never taken and is raised again once a day. One older than decisionRecheckAfter goes back
-// to its supervisor once to confirm its facts (recheck), and a needs_user task with nothing the owner can answer goes
-// back once to be restated (undecidable). Besides its options every decision takes three fixed answers that say the
-// owner cannot answer it; each goes to the supervisor as a signal (owner_cannot_answer) and is counted.
+// other people will see, is never taken. One older than decisionRecheckAfter goes back to its supervisor once to confirm
+// its facts (recheck), never before the owner was told of it (decision_wait.go), and a needs_user task with nothing the
+// owner can answer goes back once to be restated (undecidable). Besides its options every decision takes three fixed
+// answers that say the owner cannot answer it; each goes to the supervisor as a signal (owner_cannot_answer) and is counted.
 
 // Why only the owner can decide (task_review why_owner).
 const (
@@ -130,6 +132,11 @@ func decisionPushLevel(why string) string { return cardburst.DecisionPushLevel(w
 
 // neverDefault: the decision is never taken by default (it cannot be undone, or other people will see it).
 func neverDefault(why string) bool { return why == whyIrreversible || why == whyVisible }
+
+// grantsByPress: nor is a recommendation that only the owner's press can grant.
+func grantsByPress(options []DecisionOption, recommend string) bool {
+	return permconfirm.GrantsByPress(options, recommend)
+}
 
 // decisionElse is what a refused needs_user is told to do instead.
 const decisionElse = "When nothing needs the user, don't use needs_user: decide it yourself and send the agent on (agent_send), " +
@@ -317,6 +324,12 @@ func backgroundText(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	return permconfirm.DecisionBackgroundText(l, loc, a.OutsideID, string(outsideKind(a)), a.OutsideSource, a.OutsideBackground, a.Stands, a.From, briefByLeader, briefByRoutine, briefByHub)
 }
 
+// neverTaken: decision a has no deadline, and nothing but the owner's answer ends it.
+func neverTaken(a *acceptAsk) bool {
+	return a.Deadline.IsZero() && (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) ||
+		optionFollowUpMessage(a, 0) != nil || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed)
+}
+
 // decisionLines are what a decision adds to its push and its card below the verdict and the recommendation: the
 // background, each option with what it leads to, what waiting costs, and that it is never taken by default.
 func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
@@ -327,8 +340,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
-	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
+	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, neverTaken(a), func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return findingDropNotice(l, i, o)
 		}
@@ -946,18 +958,22 @@ func agedTaskDecision(a *acceptAsk, now time.Time) bool {
 }
 
 // decisionRecheckDue says a complete decision is old enough that it must not be pushed again before its supervisor
-// confirms the facts. The sweep persists the hand-back; owner projections also honor an already-persisted marker.
+// confirms the facts, once: one raised again since (RaisedAt) stays the owner's. The sweep persists the hand-back; owner
+// projections also honor an already-persisted marker.
 func decisionRecheckDue(a *acceptAsk, now time.Time) bool {
-	return agedTaskDecision(a, now) && a.Recommend != "" && a.Check != parkDelayCheck
+	return agedTaskDecision(a, now) && a.Recommend != "" && a.Check != parkDelayCheck && a.RaisedAt.IsZero()
 }
 
 // ---- old and unanswerable decisions ----
 
-// markDecisionRecheck records the owner-facing hand-back on the same review round. A newer review that has not yet
-// replaced its ask cannot be marked by an older sweep. The ask write follows; if that write fails, the projection fails
-// closed (hidden) and the next sweep retries it before any signal goes out.
+// markDecisionRecheck records the owner-facing hand-back at at on the same review round, or takes it back (at zero). A
+// newer review that has not yet replaced its ask cannot be marked by an older sweep. The ask write follows; if that write
+// fails, the projection fails closed (hidden) and the next sweep retries it before any signal or push goes out.
 func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at time.Time) bool {
-	eligible := true
+	eligible, guard := true, db.TodoSupervisionGuard{}
+	if !at.IsZero() {
+		guard.AnswerAskID = projection.DecisionAskID(asked)
+	}
 	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
 		n := len(v.Reviews)
 		if v.State != reviewNeedsUser || n == 0 {
@@ -970,12 +986,12 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 			eligible = false
 			return false
 		}
-		if r.RecheckAt.IsZero() {
+		changed := r.RecheckAt.IsZero() != at.IsZero()
+		if changed {
 			r.RecheckAt = at
-			return true
 		}
-		return false
-	}, db.TodoSupervisionGuard{AnswerAskID: projection.DecisionAskID(asked)})
+		return changed
+	}, guard)
 	if err != nil {
 		s.logf("task %s: decision: recheck review: %v", id, err)
 		return false
@@ -983,9 +999,11 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 	return eligible
 }
 
-// sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once. Until a fresh review
-// re-issues one, its old facts leave every owner queue and cannot be answered, defaulted or pushed again. A persisted
-// recheck from an older release gets the matching review marker without another signal.
+// sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once, one that waited for a
+// briefing not before the owner was told of it and had time to answer (WithOwner). Until a fresh review re-issues one,
+// its old facts leave every owner queue and cannot be answered, defaulted or pushed again; one its supervisor leaves
+// there comes back to the owner as it was (RaiseAgain), without a default, and is pushed by sweepWaitingDecisions. A
+// persisted recheck from an older release gets the matching review marker without another signal.
 func (s *Service) sweepDecisionAges(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -994,41 +1012,72 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		if !decideAsk(&a) || a.AgentReply != nil {
 			continue
 		}
-		if !a.RecheckAt.IsZero() {
+		at := now.UTC()
+		t, known := s.todoNow(w.todo)
+		switch {
+		case s.raiseAgain(ctx, t, a.RecheckAt, now):
+			at = time.Time{}
+		case !a.RecheckAt.IsZero():
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
 			continue
-		}
-		if !decisionRecheckDue(&a, now) {
+		case !decisionRecheckDue(&a, now) || a.Unpushed || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now):
 			continue
-		}
-		if t, ok := s.todoNow(w.todo); ok && s.reporterStopped(ctx, t.Origin) {
+		case known && s.reporterStopped(ctx, t.Origin):
 			continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
 		}
-		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, now.UTC()) {
+		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, at) {
 			continue
 		}
 		b := &s.accept
 		b.mu.Lock()
 		cur := b.asks[w.todo]
-		if cur == nil || !cur.AskedAt.Equal(a.AskedAt) || !cur.AcceptedAt.IsZero() || cur.AgentReply != nil || !cur.RecheckAt.IsZero() {
+		if cur == nil || !cur.AskedAt.Equal(a.AskedAt) || !cur.AcceptedAt.IsZero() || cur.AgentReply != nil || !cur.RecheckAt.Equal(a.RecheckAt) {
 			b.mu.Unlock()
 			continue
 		}
 		prev := *cur
-		cur.RecheckAt = now.UTC()
+		if cur.RecheckAt = at; at.IsZero() {
+			cur.RaisedAt, cur.DueAt = now.UTC(), now.UTC() // nothing is taken or reminded at its old deadline
+			if cur.Reversible {
+				cur.Deadline = time.Time{}
+			}
+		}
 		if err := s.saveAcceptErrLocked(ctx); err != nil {
 			*cur = prev
 			b.mu.Unlock()
 			s.logf("task %s: decision: save: %v", w.todo, err)
 			continue
 		}
+		raised := copyAcceptAsk(cur)
 		b.mu.Unlock()
 		s.askChanged(ctx)
+		if at.IsZero() {
+			s.updateAskCards(ctx, w.todo, raised) // its card no longer promises a default
+			s.logf("task %s: its decision was with its supervisor for %s and was not raised again: back in Needs you", w.todo, schedule.HumanDuration(now.Sub(a.RecheckAt)))
+			continue
+		}
 		s.todoPushOver(w.todo)
 		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, schedule.HumanDuration(now.Sub(a.AskedAt)))
 		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
 			Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: s.signalDecision(ctx, &a)})
 	}
+}
+
+// raiseAgain is directionwake.RaiseAgain for task t, whose Agents are asked only once the first day is over; not while
+// the owner put the task off.
+func (s *Service) raiseAgain(ctx context.Context, t Todo, returnedAt, now time.Time) bool {
+	if !directionwake.RaiseAgain(returnedAt, time.Time{}, false, now) || directionwake.PutOff(t.SomedayUntil, now) {
+		return false
+	}
+	e, _ := s.turnOf(ctx, t.ID)
+	working := slices.ContainsFunc(s.taskAgents(ctx, t), func(c proto.Session) bool { return c.State == proto.StateWorking || c.Starting })
+	if s.devs != nil && !working { // a connected computer that has not listed its sessions yet, as after a restart, may be working
+		working = slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+			d, _ := s.devs.Summary(a.MachineID)
+			return a.active() && d.Online && !s.machineFresh(a.MachineID)
+		})
+	}
+	return directionwake.RaiseAgain(returnedAt, cmp.Or(e.RecoveredEndAt, e.At), working, now)
 }
 
 // undecidableSignal: supervised task t waits for the owner (needs_user) with nothing they can answer — no decision of

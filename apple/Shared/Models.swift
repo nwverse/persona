@@ -1939,6 +1939,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var pendingInput: Bool? = nil
     /// Manager-owned visibility; active supervised tasks are exempt.
     var hiddenByDirectory: Bool? = nil
+    /// Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686).
+    var hiddenInAgents: Bool? = nil
     /// The assistant's space it belongs to (the hub's `space`, docs/assistant/health.md): `healthSpace` for a health conversation,
     /// nil for the assistant's own. Not a host's space (`spaceKind` / `spaceID` are herdr's and Orca's).
     var assistantSpace: String? = nil
@@ -2540,6 +2542,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case workspaceCWD = "workspace_cwd"
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
+        case hiddenInAgents = "hidden_in_agents"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
         case pendingSwitch = "pending_switch", engineHistory = "engine_history"
@@ -2659,6 +2662,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
         hiddenByDirectory = try c.decodeIfPresent(Bool.self, forKey: .hiddenByDirectory)
+        hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)

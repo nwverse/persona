@@ -35,6 +35,16 @@ def chat_path(file):
 
 
 HOST = SHELL_CHAT + "ChatView.tsx"
+# #40706 guard prep: the stopped-Agent surface is retiring ahead of the slots.json removal. The
+# parser stops pinning these composer-essential names (in both snapshots) while the Phase-1 catalog
+# still declares them; the product PR drops the declarations, migration and source together. Keep
+# this list explicit and delete it when the retirement lands.
+RETIRED_COMPOSER_ESSENTIALS = frozenset({
+    (HOST, "stoppedLine"),
+    (HOST, "StoppedAgentLine"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "canResume"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "resumeAgent"),
+})
 WEB = slots.local().web
 BINDING = WEB["bindings"]["placements"]
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
@@ -463,9 +473,135 @@ class WebHostTests(unittest.TestCase):
         ):
             with self.subTest(file=file, old=old):
                 path = chat_path(file)
+                if not (ROOT / path).is_file():
+                    # #40706 deletes StoppedAgentLine.tsx in the product change; its mutation
+                    # case is retired together with the file (covered by the ledger e2e tests).
+                    continue
                 source = (ROOT / path).read_text(encoding="utf-8")
+                if old not in source:
+                    # #40706 deletes the retired stopped-line anchors with the surface; their
+                    # replacement shapes are covered by
+                    # test_stopped_resume_vocabulary_keeps_live_composer_controls below.
+                    continue
+                self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+
+    def test_stopped_resume_vocabulary_keeps_live_composer_controls(self):
+        # #40706 guard prep: a stopped resumable Agent renders the standard Composer and resumes on
+        # send. The evolved parser treats the old stopped-line gates and the new canCompose /
+        # takeover-controller spellings as the same tokens, but every live control stays pinned.
+        chat = chat_path("ChatView.tsx")
+        readonly = chat_path("ReadOnlyAgentLine.tsx")
+        old_chat = header() + '''
+export default function ChatView(session) {
+  const canCompose = sessionCan(session, "send");
+  const stoppedLine = composerSlot(session) === "stopped";
+  const stoppedTakeover = Boolean(stoppedLine && takeover);
+  const footerTakeover = readOnlyTakeover || stoppedTakeover;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !sessionCan(session, "send"));
+  const readOnlyContinue = !childChat && !footerTakeover && (!stoppedLine || terminalAvailable === false);
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && !stoppedLine && canCompose && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (footerTakeover || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : stoppedLine && !stoppedTakeover ? (
+        <StoppedAgentLine onTerminal={openTerminal} />
+      ) : !readOnlyTakeover && !stoppedTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+export default function ChatView(session) {
+  const canDirectSend = sessionCan(session, "send");
+  const resumeOnSend = canResumeOnSend(session);
+  const canCompose = canDirectSend || resumeOnSend;
+  const footerTakeover = readOnlyTakeover || Boolean(claudeTakeover && !resumeOnSend);
+  const menuTakeoverOnly = Boolean(resumeOnSend && takeover);
+  const hasTakeoverController = footerTakeover || menuTakeoverOnly;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !canCompose);
+  const readOnlyContinue = !childChat && !footerTakeover && !resumeOnSend;
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && canDirectSend && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (hasTakeoverController || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : !readOnlyTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        old_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const canResume = machine?.online && terminalResume(session) === "available";
+  const resuming = resume.phase === "resuming";
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      {canResume && <Button busy={resuming} onClick={() => void resumeAgent(mid, sid)}>Resume</Button>}
+      <Button disabled={resuming} onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        new_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      <Button onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        # The refactor must not look like a gate/control change to the governance comparison.
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        self.assertFalse(self.page_diff({readonly: old_readonly}, {readonly: new_readonly}))
+
+        # The retired vocabulary emits no essential token, even while the Phase-1 source still has it.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        with guard.parser(timeout_seconds=600) as parse:
+            _, chat_filters = guard.page_entries({chat: old_chat}, parse, owners, catalog)
+            _, readonly_filters = guard.page_entries({readonly: old_readonly}, parse, owners, catalog)
+        chat_tokens = {value.split(":", 1)[0] for _, value in chat_filters}
+        readonly_tokens = {value.split(":", 1)[0] for _, value in readonly_filters}
+        self.assertNotIn("stoppedLine", chat_tokens)
+        self.assertNotIn("StoppedAgentLine", chat_tokens)
+        self.assertNotIn("canResume", readonly_tokens)
+        self.assertNotIn("resumeAgent", readonly_tokens)
+
+        # Live controls keep their handlers and gates in the new stopped-resume shape.
+        mutations = (
+            ("Composer onSend removed", chat, new_chat, "onSend={send}", "onSend={undefined}"),
+            ("Composer onStop removed", chat, new_chat, "onStop={interrupt}", "onStop={undefined}"),
+            ("StopButton onStop removed", chat, new_chat,
+             "<StopButton stopping={stopping} onStop={interrupt} />",
+             "<StopButton stopping={stopping} onStop={undefined} />"),
+            ("CommandWaitingNotice removed", chat, new_chat,
+             "{(commandQueueHeld || docked) && canDirectSend && (", "{false && ("),
+            ("startNew onClick removed", readonly, new_readonly, "onClick={startNew}", ""),
+        )
+        for label, path, source, old, new in mutations:
+            with self.subTest(label=label):
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+        # A new unregistered conditional control is still rejected even inside the resumed Composer branch.
+        injected = new_chat.replace(
+            "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
+        self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
 
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
@@ -1822,6 +1958,11 @@ export function TypeSelect({ types, value, onChange }) {
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
                 mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
                 for name in set.union(*roles.values()):
+                    if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
+                        # The parser intentionally retired this essential pin before the catalog
+                        # entry is removed; assert the token stays gone so a stale pin cannot revive it.
+                        self.assertFalse(any(value.startswith(name + ":essential ") for _, value in filters), name)
+                        continue
                     root = catalog.root_hosts.get(path, {})
                     module = catalog.module_hosts.get(path, {})
                     if name in module.get("bindings", ()):

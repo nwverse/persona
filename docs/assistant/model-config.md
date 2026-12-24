@@ -257,8 +257,13 @@ only the prompt and the answer travel.
   CLI, `~/.zshrc` / `PATH` launcher, built-in Antigravity companion launcher, or a managed launcher that does not speak
   Messages — on that computer and in its scope. A managed launcher that speaks Messages keeps being called over HTTP with
   its own address and key, as before; direct API connections are unchanged. Other CLIs/runtimes without a verified
-  zero-tool contract (such as `omp` or external runtimes) are not offered. A launcher deleted since it was picked fails
-  with "can't call this provider", never a run.
+  zero-tool contract (such as `omp` or external runtimes) are not offered, except the verified dynamic drivers below. A
+  launcher deleted since it was picked fails with "can't call this provider", never a run.
+- **A verified dynamic driver**: a connected runtime may advertise the driver SPI with both `uses.model_invocation` and
+  `behaviors.model_run`. The node admits it only while a dynamic `ModelInvoker` is registered at the same adapter key,
+  marks its launcher `model_run: true`, and sends the run over `driver.invoke`; a non-empty effort must be in that
+  descriptor's effort vocabulary. The manager additionally requires the descriptor facts and rejects remote-agent
+  launchers. Disconnecting the runtime revokes both registry entries, so later requests fail closed.
 - **An external Antigravity companion on the node's own sign-in** (#28936): the node yields to an external `agy`
   companion (`docs/integrations/runtimes.md`, "Antigravity CLI"), and its `agy` launcher is then offered here too when the
   node verified, as the companion said hello, that the run would be the same account: the companion's own process
