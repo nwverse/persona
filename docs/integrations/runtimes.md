@@ -720,6 +720,12 @@ to use terminal panes, hooks, and the disk history reader below.
   fallback to terminal occurs only when the `acp` subcommand is missing or `initialize` handshake fails
   and a local terminal engine is available; authentication errors (`-32000`, prompting
   `cursor-agent login`) and environments without a terminal engine return explicit errors directly.
+- **Assistant chats.** Cursor can run Main Chat, and nothing else of the assistant's (no Inbox, guests, schedules or
+  supervision), while the bridge is connected and switched on. The bridge names no launcher of its own, so
+  `launchers.list` puts `assistant: true` on the shell's `cursor` launcher (`cursor.WithAssistantCap`), and the node
+  sends `launchers.changed` when the bridge connects, leaves or is switched: the hub keeps the last list it read. A
+  computer that does not advertise it is refused with a reason that names what to check there. A signed-out
+  `cursor-agent` refuses the message with `cursor_acp_auth_required`; it is never sent to another launcher.
 - **Process isolation and recovery.** Each active session runs its own `cursor-agent [--model <id>] acp`
   subprocess with `cmd.Dir = cwd` and strips terminal pane variables (`HERDR_PANE_ID`, `HC_TERMINAL_ID`,
   `TMUX_PANE`) so user hooks in `~/.cursor/hooks.json` never mis-associate ACP turns with a pane.

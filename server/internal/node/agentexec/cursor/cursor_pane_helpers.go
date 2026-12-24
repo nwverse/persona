@@ -10,11 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Pure Cursor pane/transcript/assistant-send helpers extracted from internal/node so node root
@@ -249,6 +252,18 @@ func WithAssistantCap(ls []proto.Launcher, capable bool) []proto.Launcher {
 	return ls
 }
 
+// LendsAssistantCap: runtime names no launcher in its hello, but its connection makes the shell's Cursor launcher an
+// assistant (WithAssistantCap). The hub has to list the launchers again when it connects, else it goes on refusing Cursor.
+func LendsAssistantCap(runtime string) bool { return runtime == cursorACPRuntimeID }
+
+// SwitchACP sets the manager's cursor_acp switch. What the launchers can run changes with it, so a change is announced
+// to hub (nil: none connected) as launchers.changed.
+func SwitchACP(off *atomic.Bool, on bool, hub *rpc.Peer) {
+	if off.Swap(!on) == on && hub != nil {
+		_ = hub.Notify("launchers.changed", buswire.None{})
+	}
+}
+
 // ValidateAssistantSend checks Cursor ACP assistant pre-flight constraints before starting or sending a turn.
 func ValidateAssistantSend(
 	ctx context.Context,
@@ -279,6 +294,16 @@ func ValidateAssistantSend(
 		return errors.New("orchestrator settings require an Antigravity runtime")
 	}
 	return nil
+}
+
+// AssistantError words an expired cursor-agent sign-in for an assistant chat; every other error passes as it is. The
+// message is never moved to another launcher.
+func AssistantError(ctx context.Context, err error) error {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != codeCursorACPAuthRequired {
+		return err
+	}
+	return &rpc.Error{Code: codeCursorACPAuthRequired, Message: i18n.T(i18n.From(ctx), "rpc-errors.assistant_cursor_signed_out"), Data: json.RawMessage(`{"retryable":false}`)}
 }
 
 // NormalizeAssistantMode normalizes an assistant permission mode or applies defaultMode for new sessions.
