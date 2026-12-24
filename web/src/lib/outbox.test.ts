@@ -781,7 +781,7 @@ describe("automatic delivery checks", () => {
 
   it("recognises a sent picture the terminal typed as a path", () => {
     const at = Date.now();
-    const sent = { id: "pic", text: "Is the example report ready", images: [{ media_type: "image/png", data: "AAAA" }], at };
+    const sent = { id: "pic", text: "Is the example report ready", images: [{ mime: "image/png", data: "AAAA" }], at };
     expect(arrived(sent, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(true);
     // two pictures sent, one typed: not its copy
     expect(arrived({ ...sent, images: [...sent.images, ...sent.images] }, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(false);
