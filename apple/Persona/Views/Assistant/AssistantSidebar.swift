@@ -2216,8 +2216,9 @@ extension AssistantSidebar {
         // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
         // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
         let tree = model.sidebarConversationTree
+        let filings = DirectionFilings.shared
         let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api),
-                                                 open: attentionOpen)
+                                                 open: attentionOpen, filedChats: filings.shows(model) ? filings.filedChats : [:])
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -3199,20 +3200,22 @@ nonisolated enum AssistantSidebarGroups {
     }
 
     /// `recentLimit`: Recent's places for the other chats (`recentLimit(placement:)`); `limit`: the attention limit.
-    /// `open`: the rows past the limit are shown too (a tap on the fold row).
+    /// `open`: the rows past the limit are shown too (a tap on the fold row). `filed`: the chats a direction drawn above
+    /// lists (`filed(_:under:)`), which Recent does not repeat; one waiting on you stays in Waiting for You. A chat the
+    /// owner moved to Agents (`listedInAgents`) is in neither. Both as on the web (`personaChatOrder`).
     static func sections(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?,
                          tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
                          recentLimit: Int = defaultRecentLimit, limit: Int = attentionLimit, open: Bool = false,
                          runningConversationHomes: Set<String> = [],
-                         needsYouConversationHomes: Set<String> = []) -> Sections {
+                         needsYouConversationHomes: Set<String> = [], filed: Set<SessionKey> = []) -> Sections {
         let listed = ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
-                             withTasks: withTasks, order: order)
+                             withTasks: withTasks, order: order).filter { $0.listedInAgents != true }
         func rowAttention(_ s: Session) -> Attention? {
             if needsYouConversationHomes.contains(s.sessionID) { return .waiting }
             return attention(of: s)
         }
         let waiting = listed.filter { rowAttention($0) == .waiting }
-        let rest = listed.filter { rowAttention($0) != .waiting }
+        let rest = listed.filter { rowAttention($0) != .waiting && !filed.contains($0.key) }
         let over = Array((waiting + rest.filter {
             !runningConversationHomes.contains($0.sessionID) && rowAttention($0) != nil
         }).dropFirst(limit))
@@ -3271,10 +3274,25 @@ nonisolated enum AssistantSidebarGroups {
         var rest: [Session]
     }
 
-    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
+    /// The chats among `sessions` that the directions drawn now list under them: `chats` is each direction's
+    /// (`DirectionFilings.filedChats`), `shown` the ids of the ones drawn with something to open.
+    static func filed(_ sessions: [Session], under shown: [String], chats: [String: Set<FiledChat>],
+                      assistantMachine: String?) -> Set<SessionKey> {
+        let listed = shown.reduce(into: [String: [FiledChat]]()) { out, id in
+            for chat in chats[id] ?? [] { out[chat.sessionID, default: []].append(chat) }
+        }
+        guard !listed.isEmpty else { return [] }
+        return Set(sessions.lazy.filter { s in
+            listed[s.sessionID]?.contains { $0.names(s, assistantMachine: assistantMachine) } == true
+        }.map(\.key))
+    }
+
+    /// `filedChats`: what the directions list, when their rows are drawn with it; none for a list without those rows
+    /// (Forward To). `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
     /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place). Recent's places
     /// follow the hub's `core/navigation.sidebar-conversations` placement limit (`recentLimit(placement:)`).
-    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool,
+                                 filedChats: [String: Set<FiledChat>] = [:]) -> Chats {
         let main = model.assistantMain
         let background = model.assistantConfig?.backgroundSupervisor
         let orthogonal = model.conversationPinsOrthogonal
@@ -3292,13 +3310,22 @@ nonisolated enum AssistantSidebarGroups {
         let shownPinnedIDs = pinnedRows.map(\.sessionID)
         let excludedLeaders = orthogonal ? [] : model.assistantLeaders
         let recentPlaces = recentLimit(placement: model.hub?.sidebarShellPlacements.sidebar?.limit)
+        let allDirections = directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
+        var filedRows = Set<SessionKey>()
+        if !filedChats.isEmpty {
+            let leaders = Set(model.assistantLeaders)
+            // Orthogonal pins draw only the pinned directions and the outside ones; the others are ordinary rows.
+            let shown = orthogonal
+                ? shownPinnedIDs.filter(leaders.contains) + allDirections.filter { $0.session == nil && $0.canDisclose }.map(\.id)
+                : allDirections.filter(\.canDisclose).map(\.id)
+            filedRows = filed(all, under: shown, chats: filedChats, assistantMachine: model.assistantConfig?.machineID)
+        }
         let drawn = Self.sections(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
                                   withTasks: model.recentTaskChats, order: model.conversationOrder, recentLimit: recentPlaces, open: open,
-                                  runningConversationHomes: running, needsYouConversationHomes: needsYou)
+                                  runningConversationHomes: running, needsYouConversationHomes: needsYou, filed: filedRows)
         let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
         let list = ordered(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
                            withTasks: model.recentTaskChats, order: model.conversationOrder)
-        let allDirections = directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
         return Chats(directions: orthogonal ? [] : allDirections,
                      pinned: pinnedRows,
                      pinnedOutside: orthogonal ? allDirections.filter { $0.session == nil } : [],
