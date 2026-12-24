@@ -334,7 +334,7 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 // once at most, and not in its first 13 hours.
 func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, posts, _ := conclusionService(t, false)
+		s, f, todo, posts, _ := conclusionServiceOn(t, &memStore{}, false)
 		on := rapid.Bool().Draw(rt, "a briefing is on")
 		briefingOn(s, on)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
@@ -356,7 +356,9 @@ func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
 			f.mu.Unlock()
 			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
-			_ = s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)})
+			if err := s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)}); err != nil {
+				rt.Fatal(err)
+			}
 			s.sweepDecisionDeadlines(now)
 			a, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
 			if pushes > 0 && told.IsZero() && mode == assistantwire.AttentionNormal {
