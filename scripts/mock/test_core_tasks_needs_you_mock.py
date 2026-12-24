@@ -100,6 +100,15 @@ class CoreTasksNeedsYouSmokeTests(unittest.TestCase):
         self.assertEqual(ledger_row["view"]["section"], "needs_you")
         # The reason must be a wire-valid TodoReason; "decision" is rejected by hubNeedsYouSection.
         self.assertEqual(ledger_row["view"]["reason"], "owner_decides")
+        # Every OwnerAsk requires id/kind/home (schema/wire/todo-view.schema.json); a missing home lets strict
+        # decoders reject the whole ledger row.
+        asks = ledger_row["view"].get("asks")
+        self.assertEqual(len(asks), 1)
+        ask = asks[0]
+        self.assertEqual(ask["id"], "ask_core_smoke")
+        self.assertEqual(ask["kind"], "decision")
+        self.assertEqual(ask["home"], "todo")
+        self.assertIn(ask["risk"], ("safe", "open"))
 
     def test_without_the_switch_the_smoke_task_is_absent(self):
         # A second hub with the switch off must keep the established fixture surface unchanged.

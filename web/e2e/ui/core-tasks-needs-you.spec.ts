@@ -1,4 +1,4 @@
-// Core Tasks strict-contract smoke for the Web UI E2E CI (#<issue>).
+// Core Tasks strict-contract smoke for the Web UI E2E CI (#38889).
 //
 // The default Playwright specs answer /api/v1 with browser fixtures, so a switch that only exists on a real hub
 // (MOCK_CORE_TASKS=1, tasks_contracts_v1) can silently regress while CI keeps exercising the legacy /todos shapes
@@ -41,13 +41,19 @@ function startHub(): Promise<HubHandle> {
       rejectHub(new Error(`missing ${webDist}; run "cd web && npm run build" before this spec`));
       return;
     }
+    // Only the switches this spec names may reach its hub; an inherited MOCK_* (e.g. MOCK_LEGACY_HUB=1 in a shared
+    // shell) would divert the same hub routes before the UI is exercised. Matches start() in
+    // scripts/mock/test_core_tasks_needs_you_mock.py.
+    const inheritedEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("MOCK_")),
+    );
     const child: ChildProcess = spawn(
       "python3",
       ["-I", resolve(repoRoot, "scripts/mock/mock_hub.py")],
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
+          ...inheritedEnv,
           PORT: "0",
           MOCK_CORE_TASKS: "1",
           MOCK_CORE_TASKS_NEEDS_YOU: "1",
