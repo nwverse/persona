@@ -382,7 +382,8 @@ type Store struct {
 	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
 	mutationVersion atomic.Uint64
 	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
-	// (source_catalog_cache.go): leaf locks.
+	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
+	// meta.mu, both leaves.
 	chatFactsIdx chatFactsIndex
 	sources      sourceCatalogCache
 }

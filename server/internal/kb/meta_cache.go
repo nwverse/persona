@@ -236,12 +236,19 @@ func (s *Store) chatFacts(id string) (chatFacts, bool) {
 
 // allChatSourceFacts returns scalar facts only for chats that carry a non-empty SourceURL, avoiding full Chat clones.
 func (s *Store) allChatSourceFacts() []chatFacts {
-	ids := s.IDs(KindChat)
+	ids, err := s.entityIDs(KindChat)
 	var out []chatFacts
 	for _, id := range ids {
 		if facts, ok := s.chatFacts(id); ok && facts.sourceURL != "" {
 			out = append(out, facts)
 		}
+	}
+	if err == nil && s.chatFactsIdx.size() > len(ids) {
+		keep := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			keep[s.path(KindChat, id, "meta.json")] = struct{}{}
+		}
+		s.chatFactsIdx.retain(keep)
 	}
 	return out
 }

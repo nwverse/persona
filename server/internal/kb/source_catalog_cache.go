@@ -61,6 +61,27 @@ func (x *chatFactsIndex) drop(p string) {
 	x.mu.Unlock()
 }
 
+func (x *chatFactsIndex) size() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.entries)
+}
+
+// retain drops the entries of chats no longer on disk (keep holds the meta.json paths of every current chat), so a
+// chat directory removed outside forget does not hold index capacity until restart.
+func (x *chatFactsIndex) retain(keep map[string]struct{}) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(x.entries) <= len(keep) {
+		return
+	}
+	for p := range x.entries {
+		if _, ok := keep[p]; !ok {
+			delete(x.entries, p)
+		}
+	}
+}
+
 // sourceCatalogCache keeps the last source catalog (Engine.sourceCatalog) across calls: before it, every kb.get of a
 // project with a linked URL scanned every chat. The map is shared and must never be changed by a reader.
 type sourceCatalogCache struct {
@@ -74,8 +95,9 @@ type sourceCatalogCache struct {
 }
 
 // sourceCatalog returns the cached catalog while MutationVersion is unchanged and it is younger than
-// sourceCatalogTTL, and builds a new one otherwise. Concurrent callers on a stale entry share one build.
-func (s *Store) sourceCatalog(build func() map[string]kbwire.ProjectSource) map[string]kbwire.ProjectSource {
+// sourceCatalogTTL, and builds a new one otherwise or when fresh is set. Concurrent callers on a stale entry share
+// one build.
+func (s *Store) sourceCatalog(build func() map[string]kbwire.ProjectSource, fresh bool) map[string]kbwire.ProjectSource {
 	c := &s.sources
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -84,7 +106,7 @@ func (s *Store) sourceCatalog(build func() map[string]kbwire.ProjectSource) map[
 		now = c.now
 	}
 	at, version := now(), s.MutationVersion()
-	if c.catalog != nil && c.version == version && !at.Before(c.built) && at.Sub(c.built) < sourceCatalogTTL {
+	if !fresh && c.catalog != nil && c.version == version && !at.Before(c.built) && at.Sub(c.built) < sourceCatalogTTL {
 		return c.catalog
 	}
 	c.builds.Add(1)

@@ -232,3 +232,144 @@ func TestEntryCountsMatchList(t *testing.T) {
 		t.Fatalf("counts = %v", counts)
 	}
 }
+
+// projectListState returns the delivery state the project list shows for the example project's source key.
+func projectListState(t *testing.T, e *Engine, key string) string {
+	t.Helper()
+	for _, en := range e.List(KindProject, "") {
+		if en.ID != "example" {
+			continue
+		}
+		for _, src := range en.Sources {
+			if src.ID == key {
+				return src.DeliveryState
+			}
+		}
+		t.Fatalf("project list sources = %+v, want %s", en.Sources, key)
+	}
+	t.Fatal("example project missing from the list")
+	return ""
+}
+
+// A chat file that changes while the cached catalog is still inside its version and TTL window (an edit by another
+// process, or an in-process write before MutationVersion advances) is read again by the project list, and the old
+// facts are never kept under the new file stamps.
+func TestProjectListRefreshesCatalogAfterChatEditWithinTTL(t *testing.T) {
+	e := sourceCatalogFixture(t, 5)
+	st := e.Store
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	st.sources.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	key, _ := canonicalSourceURL("https://example.com/org/repo/pull/2")
+
+	if got := projectListState(t, e, key); got != "open" {
+		t.Fatalf("state = %q, want open", got)
+	}
+	if _, err := e.Get(KindProject, "example", 0); err != nil { // warm the cross-call catalog as kb.get does
+		t.Fatal(err)
+	}
+	version := st.MutationVersion()
+	c, _ := st.Chat("chat-1")
+	c.State = "merged"
+	if err := writeJSON(st.path(KindChat, "chat-1", "meta.json"), c); err != nil {
+		t.Fatal(err)
+	}
+	if st.MutationVersion() != version {
+		t.Fatal("a write behind the store's back changed MutationVersion")
+	}
+	clock.Add(int64(sourceCatalogTTL / 5))
+	for i := range 3 {
+		if got := projectListState(t, e, key); got != "merged" {
+			t.Fatalf("list %d within TTL: state = %q, want merged", i, got)
+		}
+	}
+	clock.Add(int64(2 * sourceCatalogTTL))
+	if got := projectListState(t, e, key); got != "merged" {
+		t.Fatalf("list after TTL: state = %q, want merged", got)
+	}
+	// The fresh build replaced the shared catalog, so kb.get agrees without waiting for the TTL.
+	d, err := e.Get(KindProject, "example", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range d.Sources {
+		if src.ID == key && src.DeliveryState != "merged" {
+			t.Fatalf("get state = %q, want merged", src.DeliveryState)
+		}
+	}
+	counts, err := e.EntryCounts(t.Context())
+	if err != nil || counts[KindProject] != 1 {
+		t.Fatalf("counts = %v, %v", counts, err)
+	}
+}
+
+// Forgetting a chat advances MutationVersion, drops its facts from the index, and leaves both the catalog and the
+// project list at once.
+func TestForgetChatInvalidatesSourceCatalogAndFactsIndex(t *testing.T) {
+	e := sourceCatalogFixture(t, 5)
+	st := e.Store
+	key, _ := canonicalSourceURL("https://example.com/org/repo/pull/2")
+	later := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	if err := st.PutChat(&Chat{ID: "gh-1", Source: "gh", SourceID: "gh-1", Kind: "pr", Name: "PR 2 mirror",
+		SourceURL: "https://example.com/org/repo/pull/2", State: "merged", StateAt: later, LastAt: later}); err != nil {
+		t.Fatal(err)
+	}
+	if got := projectListState(t, e, key); got != "merged" {
+		t.Fatalf("state = %q, want the newer merged", got)
+	}
+	if got := e.sourceCatalog()[key].DeliveryState; got != "merged" {
+		t.Fatalf("catalog state = %q, want merged", got)
+	}
+	gh := st.path(KindChat, "gh-1", "meta.json")
+	if _, ok := st.chatFactsIdx.entries[gh]; !ok {
+		t.Fatal("gh-1 facts not indexed")
+	}
+	version := st.MutationVersion()
+	if _, err := e.ForgetSource("gh"); err != nil {
+		t.Fatal(err)
+	}
+	if st.MutationVersion() == version {
+		t.Fatal("forget did not advance MutationVersion")
+	}
+	if st.chatFactsIdx.size() != 5 {
+		t.Fatalf("facts index holds %d chats after forget, want 5", st.chatFactsIdx.size())
+	}
+	if _, ok := st.chatFactsIdx.entries[gh]; ok {
+		t.Fatal("forgotten chat still in the facts index")
+	}
+	if got := e.sourceCatalog()[key].DeliveryState; got != "open" {
+		t.Fatalf("catalog state after forget = %q, want open", got)
+	}
+	if got := projectListState(t, e, key); got != "open" {
+		t.Fatalf("list state after forget = %q, want open", got)
+	}
+}
+
+// A chat directory removed outside forget leaves the facts index at the next full scan.
+func TestChatFactsIndexPrunesRemovedChats(t *testing.T) {
+	e := sourceCatalogFixture(t, 20)
+	st := e.Store
+	if got := len(st.allChatSourceFacts()); got != 20 {
+		t.Fatalf("scan = %d facts, want 20", got)
+	}
+	for i := range 5 {
+		if err := os.RemoveAll(st.path(KindChat, fmt.Sprintf("chat-%d", i+10))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(st.allChatSourceFacts()); got != 15 {
+		t.Fatalf("scan after removal = %d facts, want 15", got)
+	}
+	if got := st.chatFactsIdx.size(); got != 15 {
+		t.Fatalf("facts index holds %d chats, want 15", got)
+	}
+	for i := range 5 {
+		if _, ok := st.chatFactsIdx.entries[st.path(KindChat, fmt.Sprintf("chat-%d", i+10), "meta.json")]; ok {
+			t.Fatalf("removed chat-%d still indexed", i+10)
+		}
+	}
+	reads := st.chatFactsIdx.misses.Load()
+	if got := len(st.allChatSourceFacts()); got != 15 || st.chatFactsIdx.misses.Load() != reads {
+		t.Fatalf("scan after prune = %d facts, %d reads; want 15 and 0", got, st.chatFactsIdx.misses.Load()-reads)
+	}
+}
