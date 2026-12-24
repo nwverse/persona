@@ -44,6 +44,7 @@ import {
 } from "../views/sidebar-placements";
 import { usagePopoverPlacementBinding } from "../views/usage-popover-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
+import { taskStoryPlacementBinding } from "../views/assistant/task-story-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
 import { tasksDirectionOkrPlacementBinding } from "../views/tasks/tasks-direction-okr-placements";
@@ -141,6 +142,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/Sidebar.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirections.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRail.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRows.tsx": sidebarConversationsPlacementBinding,
@@ -174,8 +176,10 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/tasks.detail-toolbar:web/src/views/assistant/Handoff.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskDeliverables.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskWatchInfo.tsx": tasksDetailToolbarPlacementBinding,
+  "core/tasks.detail-toolbar:web/src/views/assistant/TaskStory.tsx": taskStoryPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailHeaderContext.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailView.tsx": tasksDetailToolbarPlacementBinding,
+  "core/tasks.detail-toolbar:web/src/views/tasks/TaskStoryDiagram.tsx": tasksDetailToolbarPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/TerminalPanel.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/terminal/PaneActions.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/terminal/ShellPage.tsx": terminalActionsPlacementBinding,
@@ -214,7 +218,9 @@ describe("Web placement composition root", () => {
       }
     }
     expect(hosts.sort()).toEqual(Object.keys(boundHosts).sort());
-    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-direction-badge"].defaultVisibility).toBe("hidden");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-direction-badge"].defaultVisibility).toBe("pinned");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-machine"].defaultVisibility).toBe("hidden");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-create-direction"].defaultVisibility).toBe("hidden");
   });
 
   it("keeps existing navigation attributes under the navigation owner", () => {

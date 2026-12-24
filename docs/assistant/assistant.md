@@ -41,6 +41,17 @@ Changing the default sender cannot broaden a grant bound to another identity.
 A pending send card is also bound to its displayed sender, recipient, and text.
 Changing the default before that card's send begins refuses the old approval.
 
+With `assistant.orchestration_policy` on `autonomous`, a message that a gated
+command sends as the owner still waits for the owner's card.
+`assistant.outbound_user_confirm` is that rule, and it is on by default. With it
+off, a command that is exactly one send or reply and whose whole text the card
+could show goes through the same autonomous checks as other command cards and is
+listed in the autonomous audit. Everything else still asks: scripts, several
+calls in one command, text past the preview limit, mentions of everyone,
+comments, mail, reactions, other outward writes, and `message_send` as the
+owner. So does every message while `assistant.approval_inline_preview` is off.
+Turning the setting on or off always needs the owner's own approval.
+
 When the lark-cli connector is absent or switched off, `message_send` can offer
 the paired bot for a group enabled under **Topic groups**. The bot must be
 connected, in the group and allowed to see and send to it. Persona checks
@@ -2222,6 +2233,10 @@ supervisor's `no_progress` signal nor the owner's question is raised while the l
 escalated during the hold, so the first assessment after the wait turns into `owner_decision` or `owner_action`, ends,
 or passes 72 hours raises both as usual. Failed runs, a paused, cancelled or unlinked schedule and every other
 waiting kind keep the default. The policy is part of the task definition a consent card confirms.
+Under `autonomous`, a to-do its supervisor has parked on something external (`next_actor: external`, `until` still
+ahead) raises no owner question either, whatever the `stall_policy`: that review would replace the park and end the
+wait. The supervisor still gets the `no_progress` signal, and nothing is marked escalated, so a streak that outlives
+the park asks as usual. A to-do whose `waiting_kind` is `owner_decision` or `owner_action` still asks the owner.
 The first escalation attempt's run identity is saved with the assessment before creating its review. If the
 review succeeded but the final escalation-marker write failed, later assessments or restart replays recognize
 that exact pending review and repair the marker without replacing the decision or claiming another owner question.

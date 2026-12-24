@@ -191,7 +191,75 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     if (variants[4] === "full") expect(model.className).not.toContain("@max-[420px]/composer:w-[64px]");
     expect(Boolean(permission.textContent)).toBe(variants[5] === "label");
     await render("bypassPermissions");
-    expect(host.querySelector('[data-mode="bypassPermissions"]')?.textContent).toBeTruthy();
+    const bypassBtn = host.querySelector<HTMLElement>('[data-mode="bypassPermissions"]')!;
+    expect(Boolean(bypassBtn.textContent)).toBe(variants[5] === "label");
+    if (variants[5] === "compact") {
+      expect(bypassBtn.className).toContain("bg-orange-tint");
+      expect(bypassBtn.className).toContain("text-orange");
+    }
+  });
+
+  it("applies progressive container-query compression to in-composer workspace and context-meter controls", async () => {
+    const workspaceEntry = {
+      id: COMPOSER_STATUS_WORKSPACE,
+      slot: "in-composer-left",
+      visibility: "pinned",
+    } as const;
+    const meterEntry = {
+      id: "core/composer.context-meter",
+      slot: "in-composer-right",
+      visibility: "pinned",
+    } as const;
+    await act(async () => root.render(
+      <>
+        <AgentStatusLine session={{ ...sampleSession, branch: "feat/very-long-composer-branch-name" }} entry={workspaceEntry} />
+        <AgentStatusLine session={sampleSession} entry={meterEntry} />
+      </>,
+    ));
+    const ws = host.querySelector<HTMLElement>(`[data-ui-placement="${COMPOSER_STATUS_WORKSPACE}"]`)!;
+    expect(ws.className).toContain("max-w-44");
+    expect(ws.className).toContain("@max-[600px]/composer:max-w-[108px]");
+    expect(ws.querySelector("[data-workspace-name]")?.className).toContain("@max-[600px]/composer:hidden");
+    expect(ws.querySelector("[data-workspace-branch]")?.className).toContain("@max-md/composer:hidden");
+    expect(ws.getAttribute("title")).toContain("feat/very-long-composer-branch-name");
+
+    const meter = host.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
+    expect(meter.querySelector("[data-context-compact-ring]")?.className).toContain("@max-[600px]/composer:inline-flex");
+  });
+
+  it("keeps the session-info button reachable when the in-composer source label collapses", async () => {
+    // #40697 follow-up: label variant hides the text under @max-md/composer, so it must still expose its info button
+    // (the same narrow fallback the full/compact variants use); the bottom-bar label stays text-only.
+    const snapshot = makeStatusSnapshot();
+    snapshot.effective = [{
+      region_id: COMPOSER_ACTIONS_REGION,
+      scope: uIPlacementScope("web:regular"),
+      entries: [{
+        ...webEntry(COMPOSER_STATUS_SOURCE, "pinned"),
+        slot: uIPlacementSlotID("in-composer-left"),
+        variant: uIPlacementEntryVariantID("label"),
+      }],
+    }];
+    const plan = resolveComposerLayout(snapshot, "regular");
+    const entry = {
+      id: COMPOSER_STATUS_SOURCE,
+      slot: "in-composer-left",
+      visibility: "pinned",
+    } as const;
+    await act(async () => {
+      root.render(
+        <ComposerLayout.Provider value={plan}>
+          <AgentStatusLine session={sampleSession} showSource entry={entry} />
+        </ComposerLayout.Provider>,
+      );
+    });
+    const node = host.querySelector<HTMLElement>(`[data-ui-placement="${COMPOSER_STATUS_SOURCE}"]`)!;
+    const text = node.querySelector<HTMLElement>("span[title]")!;
+    expect(text.className).toContain("@max-md/composer:hidden");
+    const infoButton = node.querySelector<HTMLButtonElement>("button");
+    expect(infoButton).not.toBeNull();
+    expect(infoButton?.className).toContain("hidden");
+    expect(infoButton?.className).toContain("@max-md/composer:flex");
   });
 
   it.each(composerModes)("uses the same projected workspace and context in both styles (%s)", async (mode) => {

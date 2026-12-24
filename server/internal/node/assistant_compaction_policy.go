@@ -148,8 +148,10 @@ func (n *Node) assistantCompactionPolicy(launcher, cwd, settings string, executi
 			declare(contextLimit(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]), providerCapacity(l, execution.Model))
 			c.ownSettings = settingsArg(l.Args)
 			declare(settingsCompaction(c.ownSettings, cwd, n.home))
-			// Its gateway is pinned in the start's settings (mergeManagedSettings): no other layer moves it.
-			c.endpoint, c.endpointKnown = managedBaseURL(l), true
+			// Its gateway is pinned in the start's settings (mergeManagedSettings): no other layer moves it. A local
+			// launcher's program chooses its own, known only when its owner wrote it in the environment.
+			c.endpoint = managedBaseURL(l)
+			c.endpointKnown = !l.Local || c.endpoint != ""
 			for _, kv := range launcherEnvVars(l.Env) {
 				c.ownToolSearch = c.ownToolSearch || kv[0] == toolSearchEnv
 			}

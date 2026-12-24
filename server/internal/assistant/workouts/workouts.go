@@ -112,7 +112,9 @@ func (v WorkoutReport) validate(now time.Time) error {
 // The schedule task remains Manager-owned; the plugin receipt is committed only after that task is durable.
 type claimedWorkoutHost interface {
 	HealthClaimed(context.Context) bool
-	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) error
+	ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error)
+	// CommitClaimedWorkout reports whether the plugin already had this receipt.
+	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (duplicate bool, err error)
 }
 
 // KeepReceipt writes the receipt of t's workout, so an upload of it again is acknowledged without a new task; a task
@@ -144,13 +146,22 @@ func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []by
 	}
 	defer sc.Mu.Unlock()
 	claimed, claimPort := c.claimed(ctx)
-	st := c.host.Store()
-	if !claimed && st == nil {
-		return errors.New("workout storage unavailable")
-	}
 	v.ID = strings.ToLower(v.ID)
 	id := "workout-" + v.ID // models.WorkoutTaskIDPrefix routes its model (#38845)
-	if !claimed {
+	if claimed {
+		// The plugin receipt outlives the Manager task. Check it before recreating a task after deletion or pruning.
+		found, err := claimPort.ClaimedWorkoutReceipt(ctx, v.ID)
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+	} else {
+		st := c.host.Store()
+		if st == nil {
+			return errors.New("workout storage unavailable")
+		}
 		var accepted bool
 		if _, err := st.Setting(ctx, "health.workout.receipt."+v.ID, &accepted); err != nil {
 			return err
@@ -176,7 +187,8 @@ func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []by
 	}
 	if i := sc.IndexLocked(id); i >= 0 {
 		if claimed {
-			return claimPort.CommitClaimedWorkout(ctx, raw, id)
+			_, err := claimPort.CommitClaimedWorkout(ctx, raw, id)
+			return err
 		}
 		return c.KeepReceipt(ctx, sc.Tasks[i])
 	}
@@ -191,7 +203,18 @@ func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []by
 		return err
 	}
 	if claimed {
-		return claimPort.CommitClaimedWorkout(ctx, raw, id)
+		duplicate, err := claimPort.CommitClaimedWorkout(ctx, raw, id)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			// We created this task after the receipt lookup, but another writer won the receipt race. Remove only
+			// this new task; an already existing task belongs to the accepted workout and must still run.
+			if i := sc.IndexLocked(id); i >= 0 {
+				return c.host.SaveLocked(sc, slices.Delete(slices.Clone(sc.Tasks), i, i+1))
+			}
+		}
+		return nil
 	}
 	return c.KeepReceipt(ctx, task)
 }

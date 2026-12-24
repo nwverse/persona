@@ -17,9 +17,10 @@ import type { Session } from "./types";
 export const AGENT_ARCHIVES_FEATURE = "agent_session_archives";
 export const AGENT_ARCHIVE_CLOSE_FEATURE = "agent_session_archive_close";
 
-/** A blocked Claude background session with no pending interaction or way to answer, matching the manager's rule. */
+/** A blocked external Claude session (background daemon or standalone terminal) with no pending interaction or way to
+ *  answer in Persona, matching the manager's IsUnanswerableExternalClaude rule. */
 export function isUnanswerableClaudeBg(s: Session): boolean {
-  return s.source_kind === "claude_bg" && s.status === "blocked" && (s.pending_interactions ?? 0) === 0 &&
+  return (s.source_kind === "claude_bg" || s.source_kind === "claude_cli") && s.status === "blocked" && (s.pending_interactions ?? 0) === 0 &&
     !s.capabilities?.terminal && !s.capabilities?.approve;
 }
 

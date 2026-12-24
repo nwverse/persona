@@ -692,6 +692,7 @@
     <string name="spacepro_agent_close">关闭 Agent</string>
     <string name="spacepro_agent_close_confirm_title">确认关闭运行中的 Agent？</string>
     <string name="spacepro_agent_close_confirm_body">将停止当前运行的 Agent 并关闭对应终端标签页，电脑上的历史对话记录会保留。</string>
+    <string name="spacepro_agent_close_external_claude_confirm_body">仅结束外部终端里的 Claude 进程并保留原终端 shell，电脑上的历史对话记录会保留。</string>
     <string name="spacepro_agent_close_confirm_action">确认关闭</string>
     <string name="spacepro_agent_delete">删除对话</string>
     <string name="spacepro_agent_delete_confirm_title">确认从 Persona 列表移除？</string>
@@ -1478,6 +1479,7 @@
     <string name="spacepro_transcript_load_older">加载更早消息</string>
     <string name="spacepro_transcript_loading_older">正在加载更早消息…</string>
     <string name="spacepro_transcript_show_full">查看完整消息（%1$s）</string>
+    <string name="spacepro_transcript_full_unavailable">暂未能获取完整消息，请重试。</string>
     <string name="spacepro_transcript_expanding_full">正在加载完整消息…</string>
     <string name="spacepro_transcript_retry_full">重试完整消息（%1$s）</string>
     <string name="spacepro_transcript_jump_to_latest">回到最新消息</string>

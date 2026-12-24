@@ -92,6 +92,11 @@ they never set its height and the headings stand evenly apart, folded or not.
 **Pinned directions** in older versions are now **Directions** (`assistant.leaders`). The separate **Pinned**
 section holds ordinary chats in the manager's order (#31269). It appears only when there are pins to show;
 they take no slots in Waiting for You or Recent. Pin and Unpin change neither supervision nor filings.
+Pinned conversations and active direction leads are protected from accidental deletion across iOS and standalone macOS
+(`RemovalRules.conversation`, `AppModel.canDeleteAssistantConversation`, and
+`ConversationSidebar.AssistantRoster.canDeleteConversation`), matching the server's `conversation_protected` refusal;
+unpinning restores delete eligibility immediately. Every active non-main conversation supports standing notes and
+knowledge-base project binding without needing legacy direction promotion (#40579).
 
 A direction is usually its leader conversation; since #8236
 it can instead be an outside reporting direction with no Persona conversation. Both kinds stay in the hub's order under
@@ -128,8 +133,13 @@ before the tree is read) the rows are plain. No leaders means no Directions head
   closes the drawer and opens the session (`openTodoAgentChat`). An Agent with sub-Agents has its own chevron too.
   These chevrons say what they fold ("Agents of <to-do>", "Subagents of <Agent>"), not the bare title the row's own
   button says, with Expanded / Collapsed.
-- **Secretary** (书记官): no row in the sidebar (the main conversation's row stands for it, #4331); its to-dos are in the
-  To-dos and Agents pages' Pinned grouping.
+- **Secretary and ordinary conversation task trees** (书记官 & unpinned/pinned chats): the main conversation's row stands for
+  the secretary group (#4331), and when **Expand tasks & agents in sidebar** (`sidebar.conversationTree`, **on by default** on iOS
+  and standalone macOS; reversible anytime in Settings › Appearance › Icons & Navigation and saved only on this device) is enabled,
+  the client requests `GET /api/v1/assistant/directions/tree?conversation_homes=1` so Main Chat and ordinary conversations show
+  working progress rings and fold open inline to their open tasks and Agents (`AppModel.sidebarConversationTree`,
+  `ConversationSidebar.project`). Turning the switch off persists `false` locally and immediately restores the compact classic
+  sidebar without changing hub state; secretary to-dos remain in the To-dos and Agents pages' Pinned grouping.
 - **Filed sessions and All ›** (#11516): while the hub lists `direction_sessions` and the app holds the default manager's
   tree (`DirectionFilings.shows`), the open row lists after its to-dos the tree's `sessions`, the live sessions the owner
   filed there or its leader opened (`working` or `needs_you`), what needs you first, then the newest added (the hub

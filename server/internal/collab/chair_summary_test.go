@@ -184,6 +184,40 @@ func TestSummarizeRevokesPendingChairTurn(t *testing.T) {
 	}
 }
 
+// The summary that uses up the budget is kept and charged, as any other answer is: the roundtable is over anyway, so
+// there is nothing left to hand on. The next turn is what the budget refuses.
+func TestSummarizeKeepsTheSummaryThatCrossesTheBudget(t *testing.T) {
+	ctx := context.Background()
+	eng := NewEngine(NewMemoryStore(), WithGroupBudget(collabwire.GroupBudget{MaxRunTokens: 1000}))
+	tr := newFakeTransport()
+	tr.answers["bob"], tr.answers["host"] = "monthly", strings.Repeat("Bob objects: monthly. ", 400)
+	x := startExecutor(t, eng, tr)
+	group := newRoundtableGroup(t, eng)
+	run, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{GroupID: group, Topic: "Cadence", AutoConfirm: true,
+		InitiatedByID: "owner", Policy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeRoundtable, ChairID: "host",
+			ParticipantOrder: []collabwire.ParticipantID{"bob"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	before, err := eng.Budget(ctx, group)
+	if err != nil || before.UsedGroupTokens >= 1000 {
+		t.Fatalf("the statement alone used the budget: %+v, %v", before, err)
+	}
+	if err := summaryRun(t, x, group, run.ID); err != nil {
+		t.Fatalf("the finished summary was thrown away: %v", err)
+	}
+	after, err := eng.GetRun(ctx, run.ID)
+	if err != nil || after.Status != collabwire.GroupRunStatusConverged || after.Resolution == nil ||
+		after.Resolution.Summary != strings.TrimSpace(tr.answers["host"]) {
+		t.Fatalf("run after the summary = %+v, %v", after, err)
+	}
+	spent, err := eng.Budget(ctx, group)
+	if err != nil || spent.UsedGroupHops != before.UsedGroupHops+1 || spent.UsedGroupTokens <= 1000 {
+		t.Fatalf("the summary was not charged: %+v → %+v, %v", before, spent, err)
+	}
+}
+
 // What the owner writes while the roundtable runs reaches the chair. Words from before it started, and words another
 // run belongs to, do not.
 func TestSummarizeReadsTheOwnersWordsDuringTheRoundtable(t *testing.T) {

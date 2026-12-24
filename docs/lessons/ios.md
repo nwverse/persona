@@ -805,7 +805,21 @@ from colliding with its buttons.
   `shouldBreakLineByWordBeforeCharacterAt` holds TextKit to those places (`WordBreaks`, `LiftLayout.follow`).
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
-  point short. Size em values with `ReplyMetrics.points`.
+  point short. Size em values with `ReplyMetrics.points`. Nested ems multiply first and round once: code at 0.94 em in a cell at
+  0.88 em is `round(size × 0.88 × 0.94)`, not 0.94 of the rounded cell size (1 pt apart at the smallest text size).
+- **A table that fits gets exact column widths, measured as drawn** (#39801). `FittedTable` planned "fits" when the
+  columns' narrowest added up to the width and gave each column a range, its narrowest to its widest, for the Grid to share.
+  It does not share it: with a column of one long code word, the Grid drew a short label column near its widest (111 pt
+  where its share was 28 pt), and the table ran past the reply's right edge, clipped, with no fade and nothing to scroll
+  (400 pt drawn in a 330 pt reply). Narrowest widths shared out by the plan alone did not help while a range was left. Now a
+  table that fits has each column's width fixed at its share of the width (`TablePlan.shared`), and short of room no column of
+  words goes under about four characters (`readableLine`; a label column two characters a line read worse than scrolling):
+  the table scrolls instead. Inline code was also measured
+  in the body font while drawn monospaced at 0.94 em; cells are measured run by run in their drawn faces (`CellFonts`).
+  MarkdownUI spaces and pads the Grid by the border width it reads above the table, not the one the theme's table sets on
+  its label: 1 pt (its default) where the plan counted the 0.5 pt rule, so every fitting table ran 2 pt past (`gridGap`).
+  Never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them, `LiftTables`)
+  against the reply's width in a plain reply, a quote, a list and Persona's box.
 - **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style
   arrives at, scales that with the text size, and sets it in points (scale back to 1), after its theme's `text`. A reply's
   translation under each block (#20951) set `FontSize(.em(0.94))` in `text` and drew at the reply's full size, a table cell's
@@ -2287,6 +2301,14 @@ Formulas / diagrams (`MarkdownRenderer`, `docs/apple/ios.md` ("Math and diagrams
 - **Offscreen Mac windows have no `requestAnimationFrame`**: waiting two frames before measuring never finishes, leaving spinners. Race frame waits against short `setTimeout`; snapshots use `afterScreenUpdates = false`.
 - Version snapshot cache keys (`MarkdownRenderer.version`): bad images already in simulator caches persist unless key changes.
 - **A picture in a line of `Text` stands on the baseline by its bottom** (2026-12-20, #36057): the descendant-union crop above is the page's line box, so every inline formula rode about half an em high and stretched its line; the export's fixed "0.2 of its height" offset was a guess that still left it high. Measure instead: an empty inline-block's bottom is the baseline, the `.strut` rects are the TeX box. Then the one that cost three rounds: SwiftUI ignores `UIImage.withBaselineOffset(fromBottom:)` and `withAlignmentRectInsets` in `Text(Image)`, and an `Image(size:renderer:)` drawing below its own size is cut off. What works through MarkdownUI's bare `Text(image)` is a `TextRenderer` that draws the formula's run lower (`InlineFormulaBaselines`), found by its size, with `displayPadding` for what lands under the line; only on messages that hold a formula, since any custom `TextRenderer` made a long paragraph about 2.5 times as slow to draw. A pixel test through `ImageRenderer` (an upright `H` in front of the formula against the words' `H`) caught the ignored baseline before any screenshot did.
+
+## A place for a drawn icon inside a line of `Text` (2026-12-24, #40074)
+
+- An icon drawn by a `TextRenderer` needs a place in the words. **EM QUAD (U+2001) lets the line break after it**, so an icon ended a line with its name on the next; FIGURE SPACE (U+2007) does not break on either side, and two are about as wide as the text is high in SF Pro and SF Rounded. New York has neither and falls back to another face, without changing the line's height (measured with CoreText on a Mac). `CTTypesetterSuggestLineBreak` answers this in a second, without a build.
+- **`Text.Layout.CharacterIndex` counts what MarkdownUI drew**, which is neither the block's `renderMarkdown()` nor its `renderPlainText()`: headings lose their `#`s, `  \n` and `<br>` become one line break and eat the space after them, an inline picture is one character only once it is loaded. Counting in the Markdown drew icons in paragraphs and lists and left blanks in headings and table cells; sample every kind of block, not only the paragraph (`iconsAreDrawnInEveryKindOfBlock`).
+- **The offsets start from 0 again after every line break**, though the `Text` is one; an empty line is a layout line without runs, and a line that only wraps goes on counting. An icon after a break was missing, or drawn in another word's place when the numbers happened to meet. A few lines of `swiftc` with a `TextRenderer` that prints each run's offsets, drawn by `ImageRenderer` on the Mac, show it in seconds (`DrawnPlaces`).
+- Text laid out elsewhere to lie over the chat's (Select Text) needs the same places, or its lines drift from the ones on screen.
+- **Characters that only make room leave with the words.** Copy was covered; a selected table (copied from the linked Markdown), the sentence sent with a looked-up word, the system's Share and Translate, a drag, and one `textSelection` were not. When words get a character nobody wrote, list every reader of what is drawn (`textSelection`, `renderPlainText()`, `UITextView.text`, `text(in:)`), not only the app's own Copy. A one-file app in the simulator that calls `_share:`, `_translate:` and `_define:` on a `UITextView` shows in a minute that all three read the selection through `text(in:)`, Look Up the words before and after it as well, and that dragging is on on the iPhone too.
 
 ## Live-view invalid token: `URLComponents.fragment` double-encodes percent (2026-11-04, #1498)
 

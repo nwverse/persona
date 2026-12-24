@@ -611,6 +611,41 @@ function* conjuncts(expr) {
   } else yield expr;
 }
 
+// #40706: stopped resumable Agents render the standard Composer and resume on send, so the
+// stopped-line/takeover predicates leave the conversation shell together with StoppedAgentLine.
+// Their conjuncts are removed from condition strings (applied to both snapshots) and the
+// takeover-controller rename is normalized, so a gate retired with the surface is not reported
+// as a newly added conditional control. Any unrelated conjunct still changes the token.
+const CHAT_VIEW_HOST_SUFFIX = "views/shell/chat/ChatView.tsx";
+const RETIRED_CONDITION_TERMS = new Set(["!stoppedline", "!stoppedtakeover"]);
+function canonicalCondition(fileName, text) {
+  if (!text || !fileName.replace(/\\/g, "/").endsWith(CHAT_VIEW_HOST_SUFFIX)) return text;
+  // Split only at top-level && operators; keep parenthesized alternatives intact.
+  const terms = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === "&" && text[i + 1] === "&") {
+      const term = text.slice(start, i).trim();
+      if (term) terms.push(term);
+      i++;
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) terms.push(tail);
+  const kept = terms.filter((term) => {
+    const key = term.replace(/\s+/g, "").toLowerCase();
+    return !RETIRED_CONDITION_TERMS.has(key);
+  }).map((term) => term.replace(/\bfooterTakeover\b/g, "takeoverController")
+    .replace(/\bhasTakeoverController\b/g, "takeoverController"));
+  // Normalize the exact " && " separator the Python condition-subset matcher splits on; the
+  // scanner also strips the trailing "&&" suffix visibility() appends to left conjuncts.
+  return kept.join(" && ");
+}
+
 function visibility(node, bannerGates, split = false) {
   const conditions = [];
   function positive(expr, suffix = "") {
@@ -641,7 +676,7 @@ function visibility(node, bannerGates, split = false) {
       }
     }
   }
-  return conditions.join(" && ");
+  return canonicalCondition(node.getSourceFile().fileName, conditions.join(" && "));
 }
 
 // A row owns its display components, including marks wrapped in plain spans.
@@ -1481,22 +1516,49 @@ function discover(source, imports, line, offers, config, facts = {}) {
   }
   // Optional entries can acquire stricter gates. Required controls must keep their reachability
   // and handlers, including atomic actions that don't count as additions in the ordinary comparison.
+  // #40706 retires the stopped-line surface: these symbols leave the composer-essential vocabulary
+  // (the deleted file is also skipped as a verified retirement path by changed_ratchets.py).
+  const retiredEssential = {
+    "web/src/views/shell/chat/ChatView.tsx": new Set(["stoppedLine", "StoppedAgentLine"]),
+    "web/src/views/shell/chat/ReadOnlyAgentLine.tsx": new Set(["canResume", "resumeAgent"]),
+  };
+  const retiredNames = retiredEssential[source.fileName.replace(/\\/g, "/")];
   function protect(node, name, fields) {
     if (essential[name] !== "bindings") return;
+    if (retiredNames?.has(name)) return;
     const inputs = ["onClick", "onStop", "onSend", "onRetry", "disabled", "busy", "canApprove", "canReview"];
     const guards = inputs.filter(key => fields[key]).map(key => key + "=" + compact(fields[key]));
     for (let p = node; p && !functionNode(p); p = p.parent) {
       if (jsx(p) && props(p).hidden) guards.push("hidden=" + compact(props(p).hidden));
     }
-    filters.push(name + ":essential " + visibility(node) + " " + guards.join(","));
+    let visible = visibility(node);
+    // The command-waiting gate now keys off the direct-send capability instead of the old canCompose alias.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "CommandWaitingNotice")
+      visible = visible.replace(/\bcanCompose\b/g, "canDirectSend");
+    // startNew keeps its onClick handler; the disabled/busy gate belonged to the removed resume flow.
+    const keptGuards = source.fileName.endsWith("views/shell/chat/ReadOnlyAgentLine.tsx") && name === "startNew"
+      ? guards.filter(guard => !/^(disabled|busy)=/.test(guard))
+      : guards;
+    filters.push(name + ":essential " + visible + " " + keptGuards.join(","));
   }
   function visit(node) {
     if (checkRoots) rootEntry(node);
     if (config.moduleHosts && (moduleHost || feature || ts.isCallExpression(node))) moduleEntry(node);
     if (composer && ts.isVariableDeclaration(node) && ref(node.name) === "toolbar" && ref(node.initializer) === "composerPlacements.inComposer")
       filters.push("toolbar:composerPlacements.inComposer");
-    if (essential && ts.isVariableDeclaration(node) && node.initializer && essential[ref(node.name)] === "builders")
-      filters.push(ref(node.name) + ":essential " + compact(node.initializer));
+    if (essential && ts.isVariableDeclaration(node) && node.initializer &&
+        essential[ref(node.name)] === "builders" && !retiredNames?.has(ref(node.name))) {
+      let initializer = compact(node.initializer);
+      // #40706: sendability is the derived canCompose (= direct send or resume-on-send); normalize the
+      // pre-refactor sessionCan("send") spelling so the stable gate token survives the rename.
+      if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && ref(node.name) === "composerDisabled")
+        initializer = initializer.replace('sessionCan(session,"send")', "canCompose");
+      // The stopped-line/resume predicate moved from (!stoppedLine || terminalAvailable === false) to
+      // !resumeOnSend; both express the same "not resumable on send" gate.
+      if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && ref(node.name) === "readOnlyContinue")
+        initializer = initializer.replace("(!stoppedLine||terminalAvailable===false)", "!resumeOnSend");
+      filters.push(ref(node.name) + ":essential " + initializer);
+    }
     if (essential && ts.isIdentifier(node) && (ts.isJsxExpression(node.parent) || branch(node.parent)))
       protect(node, node.text, {});
     if (displays && (ts.isCallExpression(node) || ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) displayMode(node);
