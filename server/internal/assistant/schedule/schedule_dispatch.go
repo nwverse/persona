@@ -227,7 +227,7 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 	_, recorded := findScheduledOccurrenceRun(sc.Runs, d)
 	sc.Mu.Unlock()
 
-	if !found || recorded || !cur.agentMode() {
+	if !found || recorded || !cur.supportedMode() {
 		return scheduledDispatchPlan{}, nil
 	}
 	if !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {
