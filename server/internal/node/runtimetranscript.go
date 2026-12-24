@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -187,8 +188,8 @@ func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
 }
 
 // t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
-// Claude session as its transcript, when c is a child of the running T3 server. "" otherwise, two rows included: a
-// claude elsewhere that resumed the session (in a terminal, or under a thread's own claude) speaks for itself.
+// Claude session as its transcript, when the running T3 server started c directly or through its launcher.
+// Return "" for ambiguous rows or a Claude elsewhere resuming the session, including a nested Claude.
 func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) string {
 	if n.runtimes == nil || c.SessionID == "" {
 		return ""
@@ -210,10 +211,31 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 		return ""
 	}
 	st, ok := t3codeServerOf(t3codeHome())
-	if p, err := parent(c.pid); !ok || err != nil || p != st.PID {
+	if !ok || !t3codeClaudeParent(c.pid, st.PID, parent) {
 		return ""
 	}
 	return rows[0]
+}
+
+// T3 Code may run Claude through a single launcher. A grandparent match or argv alone
+// would let an unrelated child of the server stand in for that launcher.
+func t3codeClaudeParent(pid, server int, parent func(int) (int, error)) bool {
+	p, err := parent(pid)
+	if err != nil || p <= 1 {
+		return false
+	}
+	if p == server {
+		return true
+	}
+	if pp, err := parent(p); err != nil || pp != server {
+		return false
+	}
+	args, err := updateProcessArgv(p)
+	if err != nil || len(args) != 2 || args[1] != "__process-launcher" {
+		return false
+	}
+	exe := processExecutable(server)
+	return filepath.Base(exe) == "t3" && processExecutable(p) == exe
 }
 
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this

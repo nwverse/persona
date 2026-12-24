@@ -591,3 +591,35 @@ func TestTaskLeaderWithoutTerminalEntryKeepsItsNote(t *testing.T) {
 		})
 	}
 }
+
+func TestT3CodeClaudeTaskEntry(t *testing.T) {
+	s, _, _ := taskHandoffTestFixture(t, "claude")
+	ctx := t.Context()
+	for name, entry := range map[string]prompts.TaskHandoff{
+		"host":    s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "claude", Source: "zshrc"}, proto.EngineT3Code),
+		"source":  s.taskEntry(ctx, "box", models.StartAgent{Agent: "claude", Source: proto.EngineT3Code}),
+		"adopted": s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "claude", Host: proto.EngineT3Code, SourceKind: proto.SourceRuntime}),
+		"runtime": s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "claude", SourceKind: proto.SourceRuntime, SourceInstanceID: proto.EngineT3Code}),
+	} {
+		if !entry.Terminal() || entry.Executable != `"/opt/task tools/persona-node"` {
+			t.Errorf("%s: %+v", name, entry)
+			continue
+		}
+		for _, body := range []string{prompts.RenderTaskHandoff(entry), prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{TaskHandoff: entry, HasTodo: true})} {
+			for _, want := range []string{entry.Executable, "tool <name>", "report_to_supervisor"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("%s missing %q", name, want)
+				}
+			}
+		}
+	}
+	if e := s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); !e.Terminal() {
+		t.Errorf("legacy launcher: %+v", e)
+	}
+	if e := s.taskEntryWithHost(ctx, "", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); e.MCP || e.Terminal() {
+		t.Errorf("missing executable: %+v", e)
+	}
+	if e := s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "codex", Host: proto.EngineT3Code, SourceKind: proto.SourceRuntime}); e.MCP || e.Terminal() {
+		t.Errorf("Codex: %+v", e)
+	}
+}

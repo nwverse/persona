@@ -38,6 +38,10 @@ func (s *Service) taskEntry(ctx context.Context, machine string, fit models.Star
 
 func (s *Service) taskEntryWithHost(ctx context.Context, machine string, fit models.StartAgent, host string) prompts.TaskHandoff {
 	source := compat.Source(fit.Source)
+	// T3 runs Claude itself even when the fitted launcher came from the shell.
+	if fit.Agent == "claude" && (host == proto.EngineT3Code || host == "" && source == proto.EngineT3Code) {
+		return s.t3ClaudeTaskEntry(ctx, machine)
+	}
 	// A runtime or app's same-family agent does not establish terminal caller identity.
 	// Paseo injects the existing Persona MCP server into its Claude and Codex providers.
 	// Antigravity ACP sessions mount mcp-proxy.mjs --agent with Persona MCP.
@@ -53,12 +57,21 @@ func (s *Service) taskEntryWithHost(ctx context.Context, machine string, fit mod
 // adoptedTaskEntry uses the running session's provenance. A Codex app-server thread
 // can identify its caller through CODEX_THREAD_ID even when it has no terminal pane.
 func (s *Service) adoptedTaskEntry(ctx context.Context, machine string, c proto.Session) prompts.TaskHandoff {
+	if c.Agent == "claude" && (c.Host == proto.EngineT3Code || c.Host == "" && c.SourceKind == proto.SourceRuntime && c.SourceInstanceID == proto.EngineT3Code) {
+		return s.t3ClaudeTaskEntry(ctx, machine)
+	}
 	paseo := c.Host == proto.EnginePaseo
 	agyMCP := c.SourceKind == proto.SourceRuntime && isAgyMCPSource(c.SourceInstanceID, c.Agent)
 	terminal := !proto.RuntimeEngine(c.Host) && (c.SourceKind == "" || c.SourceKind == proto.SourceClaudeTerminal ||
 		c.Agent == "codex" && c.SourceThreadID != "" && (c.SourceKind == "codex_app_server" || c.SourceKind == "codex_history"))
 	mcp := terminal && c.Agent == "claude" || paseo && (c.Agent == "claude" || c.Agent == "codex") || agyMCP
 	return s.taskEntryFor(ctx, machine, c.Agent, mcp, terminal)
+}
+
+// The node binds CLI calls to the T3 thread through Claude's process and transcript.
+// T3 does not inject Persona MCP. Without a verified executable, offer neither entry.
+func (s *Service) t3ClaudeTaskEntry(ctx context.Context, machine string) prompts.TaskHandoff {
+	return prompts.TaskHandoff{Language: answerLanguage(s.hello(ctx).Locale), Executable: s.nodeExecutable(ctx, machine)}
 }
 
 func (s *Service) taskEntryFor(ctx context.Context, machine, agent string, mcp, terminal bool) prompts.TaskHandoff {
