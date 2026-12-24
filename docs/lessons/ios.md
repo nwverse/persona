@@ -815,6 +815,8 @@ from colliding with its buttons.
   words goes under about four characters (`readableLine`; a label column two characters a line read worse than scrolling):
   the table scrolls instead. Inline code was also measured
   in the body font while drawn monospaced at 0.94 em; cells are measured run by run in their drawn faces (`CellFonts`).
+  MarkdownUI spaces and pads the Grid by the border width it reads above the table, not the one the theme's table sets on
+  its label: 1 pt (its default) where the plan counted the 0.5 pt rule, so every fitting table ran 2 pt past (`gridGap`).
   Never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them, `LiftTables`)
   against the reply's width in a plain reply, a quote, a list and Persona's box.
 - **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style

@@ -26,10 +26,24 @@ nonisolated struct TablePlan: Equatable {
     static let scrollCap: CGFloat = 220
     static let cellInset = Theme.Space.s
     static let border = Theme.Size.hairline
+    /// The space between the Grid's columns and around them. MarkdownUI spaces and pads the Grid by the border width it
+    /// reads above the table (`TableView`), where no reply sets one: its default `TableBorderStyle`, 1 pt. The rule set on
+    /// the table's label (`FittedTable.drawn`, `border`) only draws. Counted as `border`, every table that fits was drawn
+    /// one `border` per column and one more past the width it was planned in, its right edge out of line with the reply's
+    /// text and into a box's padding (#39801).
+    static let gridGap: CGFloat = 1
 
-    /// MarkdownUI's Grid uses the rule width for column spacing and for padding around the grid.
+    /// Each cell's padding, and the Grid's spacing between the columns and around them.
     static func chrome(columns: Int) -> CGFloat {
-        CGFloat(columns) * 2 * cellInset + CGFloat(columns + 1) * border
+        CGFloat(columns) * 2 * cellInset + CGFloat(columns + 1) * gridGap
+    }
+
+    /// The plan for a table measured at `width` (all of it, cells' padding and the Grid's spacing too; nil when not known
+    /// yet). The chat's table (`FittedTable`) and the picture of it in a message being selected (`ReplyTable`) are planned
+    /// alike.
+    static func fit(_ measure: MarkdownTableText.Measure, width: CGFloat?) -> TablePlan {
+        fit(natural: measure.natural, minimum: measure.minimum, whole: measure.whole, readable: measure.readable,
+            available: width.map { $0 - chrome(columns: measure.natural.count) })
     }
 
     /// natural: each column's widest cell on one line; minimum: its longest piece that cannot wrap; whole: its widest
@@ -350,8 +364,7 @@ struct FittedTable: View {
         #endif
         let measure = preparation.measure(config.content, fontSize: fontSize)
         let chrome = TablePlan.chrome(columns: measure.natural.count)
-        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum, whole: measure.whole, readable: measure.readable,
-                                 available: (width ?? Self.recentWidth).map { $0 - chrome })
+        let plan = TablePlan.fit(measure, width: width ?? Self.recentWidth)
         let table = Self.drawn(config.label)
             .environment(\.tableColumns, plan)
             .environment(\.tableColumnAlignments, measure.alignments)

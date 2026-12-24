@@ -118,9 +118,10 @@ struct TablePlanTests {
         #expect(!p.scrolls && p.maximum.last == 500)
     }
 
-    /// Four cells, three gaps and the Grid's two pads.
+    /// Four cells, three gaps and the Grid's two pads, spaced by MarkdownUI's default border width (1 pt), not the rule
+    /// drawn (`TablePlan.border`).
     @Test func chromeOfFourColumns() {
-        #expect(TablePlan.chrome(columns: 4) == 4 * 2 * Theme.Space.s + 5 * Theme.Size.hairline)
+        #expect(TablePlan.chrome(columns: 4) == 4 * 2 * Theme.Space.s + 5 * 1)
     }
 
     /// MarkdownUI draws `<br>` in a cell as a line break: the cell is as wide as its widest line, and the break is no word.
