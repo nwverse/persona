@@ -78,8 +78,8 @@ func TestWorkTurnFinishErrorKeepsInFlightCountDown(t *testing.T) {
 func TestPruneWorkDeletesOnlyOldFinishedTurns(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	work := map[string]*WorkTurn{
-		"old": {EndedAt: now.Add(-2 * time.Hour)},
-		"new": {EndedAt: now.Add(-time.Minute)},
+		"old":  {EndedAt: now.Add(-2 * time.Hour)},
+		"new":  {EndedAt: now.Add(-time.Minute)},
 		"busy": {InFlight: 1, EndedAt: now.Add(-3 * time.Hour)},
 	}
 	PruneWork(work, now, 30*time.Minute, time.Minute, 1)
