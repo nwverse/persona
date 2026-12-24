@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ValidateSupervisorTarget validates that id may receive task_plan(supervisor=...) or agent_transfer work:
@@ -94,6 +97,70 @@ func DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned bool) string {
 	default:
 		return ""
 	}
+}
+
+// DeleteProtectionKeyFor returns the i18n key protecting conversation id from deletion, allowing an active
+// direction lead (and its direction pin) to pass when endDirection is explicitly requested.
+func DeleteProtectionKeyFor(isMainOrBg, isDirectionLead, isPinned, endDirection bool) string {
+	if endDirection && isDirectionLead {
+		return DeleteProtectionKey(isMainOrBg, false, false)
+	}
+	return DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned)
+}
+
+// DeleteEndDirection applies the profile mutation for deleting an active direction conversation:
+// it refuses outside directions, ends id in leaders, and drops id's pin in one profile transaction.
+func DeleteEndDirection(leaders *[]string, pins *[]assistantwire.ConversationPin, id string, outside bool, errOutside error) (ended, changed bool, err error) {
+	if !slices.Contains(*leaders, id) {
+		return false, false, nil
+	}
+	if outside {
+		return false, false, errOutside
+	}
+	ended = End(leaders, id)
+	dropped := DropPin(pins, id)
+	return ended, ended || dropped, nil
+}
+
+// CheckDeleteDirectionSnapshot validates that an active direction can be ended during conversation deletion.
+func CheckDeleteDirectionSnapshot(loaded, outside bool, lang i18n.Lang, errUnavailable error) error {
+	if !loaded {
+		return errUnavailable
+	}
+	if outside {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(lang, "assistant-conversation_delete.lead_protected")}
+	}
+	return nil
+}
+
+// DeleteEndTasksPlan checks whether open tasks owned or supervised by id block deletion.
+// When endingDirection is true, tasks that are only supervised by id (origin != id) can be handed back to main
+// if main can receive them; tasks with origin == id (or supervised by id without a valid main target) still block.
+func DeleteEndTasksPlan(id, main string, endingDirection bool, mainReady bool, visit func(yield func(origin, supervisor string) bool)) (blocked bool, needsHandBack bool) {
+	visit(func(origin, supervisor string) bool {
+		if origin == id {
+			blocked = true
+			return false
+		}
+		if supervisor == id {
+			if !endingDirection || main == "" || main == id || !mainReady {
+				blocked = true
+				return false
+			}
+			needsHandBack = true
+		}
+		return true
+	})
+	return blocked, needsHandBack
+}
+
+// DeleteReply builds the HTTP JSON body for DELETE /api/v1/assistant/conversations/{id}.
+func DeleteReply(directionEnded bool) map[string]any {
+	out := map[string]any{"ok": true, "deleted": true}
+	if directionEnded {
+		out["direction_ended"] = true
+	}
+	return out
 }
 
 // ErrTransferUnauthorized is returned when an ineligible caller invokes agent_transfer.

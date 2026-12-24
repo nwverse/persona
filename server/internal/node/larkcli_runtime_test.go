@@ -28,9 +28,9 @@ func TestLarkCLIShimProcess(t *testing.T) {
 		return
 	}
 	if i := slices.Index(os.Args, "lark-cli-run"); i >= 0 {
-		os.Exit(nodeclient.RunLarkCLI(t.Context(), os.Args[i+1:], os.Stdin, os.Stdout, os.Stderr))
+		exitNodeTest(nodeclient.RunLarkCLI(t.Context(), os.Args[i+1:], os.Stdin, os.Stdout, os.Stderr))
 	}
-	os.Exit(2)
+	exitNodeTest(2)
 }
 
 func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeHub, string, string, string) {

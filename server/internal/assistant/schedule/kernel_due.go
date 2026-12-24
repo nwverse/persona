@@ -66,7 +66,7 @@ func FirstFactsDailyRun(tasks []Task, now time.Time, loc *time.Location) time.Ti
 func (sc *Schedule) nextDue(ctx context.Context, now time.Time, loc *time.Location, adjust func(context.Context, Task, time.Time, time.Time) time.Time) time.Time {
 	var next time.Time
 	for _, t := range sc.Tasks {
-		if !t.agentMode() {
+		if !t.supportedMode() {
 			continue
 		}
 		n := t.Next(now, loc)
@@ -225,7 +225,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 	tasks := slices.Clone(sc.Tasks)
 	for i := range tasks {
 		t := &tasks[i]
-		if !t.agentMode() {
+		if !t.supportedMode() {
 			continue
 		}
 		if !t.SkipNextAt.IsZero() {

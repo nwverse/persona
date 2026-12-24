@@ -17,6 +17,8 @@
   "edit": "编辑目标",
   "save": "更新目标",
   "clear": "清除目标",
+  "clear_confirm": "确认清除",
+  "clear_confirm_hint": "确定清除当前目标？清除后 Agent 将不再继续检查该完成条件。",
   "pause": "暂停目标",
   "resume": "恢复目标",
   "input_label": "目标条件",

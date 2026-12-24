@@ -91,14 +91,15 @@ type Task struct {
 	DirectionTodos string `json:"-"`
 	AgedDecisions  string `json:"-"`
 
-	WorkoutID        string   `json:"workout_id,omitempty"`
-	ID               string   `json:"id"`
-	Title            string   `json:"title"`
-	Tags             []string `json:"tags"`
-	Mode             string   `json:"mode,omitempty"` // Empty preserves the original Agent execution contract.
-	Prompt           string   `json:"prompt"`
-	PromptSelections bool     `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
-	Repeat           string   `json:"repeat"`                      // once / daily / interval / cron
+	WorkoutID        string                     `json:"workout_id,omitempty"`
+	ID               string                     `json:"id"`
+	Title            string                     `json:"title"`
+	Tags             []string                   `json:"tags"`
+	Mode             string                     `json:"mode,omitempty"`   // Empty preserves the original Agent execution contract; "script" runs an owner-approved script without models or sessions.
+	Script           *proto.ScheduledScriptSpec `json:"script,omitempty"` // Present only when Mode == "script".
+	Prompt           string                     `json:"prompt"`
+	PromptSelections bool                       `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
+	Repeat           string                     `json:"repeat"`                      // once / daily / interval / cron
 	// At is the task's next run.
 	At           time.Time `json:"at,omitempty"`
 	Time         string    `json:"time,omitempty"`     // daily: "HH:MM" in the user's time zone
@@ -2529,7 +2530,7 @@ var (
 // CheckTask validates what the app or a tool set and tidies it (weekdays sorted, every day = none); the messages
 // are for the app.
 func CheckTask(t *Task, now time.Time) error {
-	if !t.agentMode() {
+	if !t.supportedMode() {
 		return errUnsupportedTaskMode
 	}
 	var err error
@@ -2537,8 +2538,17 @@ func CheckTask(t *Task, now time.Time) error {
 		return err
 	}
 	t.Title, t.Prompt = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt)
-	if t.Prompt == "" {
-		return i18n.Err("assistant-schedule.prompt_empty")
+	if t.scriptMode() {
+		if err := checkScriptTask(t); err != nil {
+			return err
+		}
+	} else {
+		if t.Script != nil {
+			return errUnsupportedTaskMode
+		}
+		if t.Prompt == "" {
+			return i18n.Err("assistant-schedule.prompt_empty")
+		}
 	}
 	if t.Repeat != RepeatCron {
 		t.Cron = ""
@@ -4892,6 +4902,10 @@ func (c *Component) ScheduleRoutes() {
 		}
 		old := sc.Tasks[i]
 		sc.Mu.Unlock()
+		if !old.agentMode() {
+			apierr.Write(w, http.StatusBadRequest, errUnsupportedTaskMode)
+			return
+		}
 		if hasRunIf && routinecheck.RefuseWrite(w, r, runIf != nil, sameRoutineCheck(old.RunIf, runIf)) {
 			return
 		}
@@ -5185,9 +5199,13 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 	var pending []DelayedWait
 	if i >= 0 {
 		t = sc.Tasks[i]
-		if !t.agentMode() {
+		if !t.supportedMode() {
 			sc.Mu.Unlock()
 			return proto.Session{}, errUnsupportedTaskMode
+		}
+		if t.scriptMode() && (t.Script == nil || !t.Script.AllowManual) {
+			sc.Mu.Unlock()
+			return proto.Session{}, errScriptManualDenied
 		}
 		if taskSpaceDisabled(c.host, t) {
 			sc.Mu.Unlock()
@@ -5201,9 +5219,9 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 				return existing, err
 			}
 		}
-		// Ordinary calendar launches have their own occurrence. Briefings may
-		// instead claim an existing slot, and disabled tasks retain the legacy path.
-		if t.Calendar() && !t.isBriefing() && t.Enabled && (t.Until.IsZero() || now.Before(t.Until)) {
+		// Ordinary calendar launches and script runs have their own durable occurrence.
+		// Briefings may instead claim an existing slot, and disabled tasks retain the legacy path.
+		if (t.Calendar() && !t.isBriefing() || t.scriptMode()) && t.Enabled && (t.Until.IsZero() || now.Before(t.Until)) {
 			slot = now.UTC()
 		}
 		tasks := slices.Clone(sc.Tasks)
