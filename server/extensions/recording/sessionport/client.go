@@ -465,17 +465,69 @@ type policySessionRef struct {
 	SessionID string `json:"session_id"`
 }
 
+// OptionalBool is a closed tri-state boolean (unset, false, true) distinguishing
+// an omitted wire field from an explicit JSON false without using *bool.
+type OptionalBool struct {
+	set bool
+	val bool
+}
+
+// OptionalBoolOf encodes a concrete bool as an explicitly set OptionalBool.
+func OptionalBoolOf(v bool) OptionalBool {
+	return OptionalBool{set: true, val: v}
+}
+
+// IsZero reports whether the field was absent on the wire.
+func (b OptionalBool) IsZero() bool { return !b.set }
+
+// Set reports whether an explicit true/false value was provided.
+func (b OptionalBool) Set() bool { return b.set }
+
+// Bool reports whether the value is explicitly true.
+func (b OptionalBool) Bool() bool { return b.set && b.val }
+
+// MarshalJSON encodes set values as JSON true/false and unset as null.
+func (b OptionalBool) MarshalJSON() ([]byte, error) {
+	if !b.set {
+		return []byte("null"), nil
+	}
+	if b.val {
+		return []byte("true"), nil
+	}
+	return []byte("false"), nil
+}
+
+// UnmarshalJSON decodes JSON true/false/null into the closed tri-state value.
+func (b *OptionalBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	switch {
+	case bytes.Equal(trimmed, []byte("true")):
+		*b = OptionalBool{set: true, val: true}
+		return nil
+	case bytes.Equal(trimmed, []byte("false")):
+		*b = OptionalBool{set: true, val: false}
+		return nil
+	case bytes.Equal(trimmed, []byte("null")):
+		*b = OptionalBool{}
+		return nil
+	default:
+		return fmt.Errorf("invalid optional bool %q", string(trimmed))
+	}
+}
+
 type policySnapshot struct {
-	Main                 *policySessionRef        `json:"main,omitempty"`
-	Guard                policyGuardSnapshot      `json:"guard"`
-	DebugSpeakerImport   bool                     `json:"debug_speaker_import"`
-	RoomReadPolicy       bool                     `json:"room_read_policy"`
-	Glossary             []string                 `json:"glossary"`
-	DayStaging           policyDayStagingSnapshot `json:"day_staging"`
-	LiveExplainerEnabled bool                     `json:"live_explainer_enabled"`
-	LiveExplainerContext string                   `json:"live_explainer_context,omitempty"`
-	PrivateAskEnabled    *bool                    `json:"private_ask_enabled,omitempty"`
-	PrivateAskMode       string                   `json:"private_ask_mode,omitempty"`
+	Main                   *policySessionRef        `json:"main,omitempty"`
+	Guard                  policyGuardSnapshot      `json:"guard"`
+	DebugSpeakerImport     bool                     `json:"debug_speaker_import"`
+	RoomReadPolicy         bool                     `json:"room_read_policy"`
+	Glossary               []string                 `json:"glossary"`
+	DayStaging             policyDayStagingSnapshot `json:"day_staging"`
+	LiveExplainerSupported bool                     `json:"live_explainer_supported,omitempty"`
+	LiveExplainerEnabled   bool                     `json:"live_explainer_enabled"`
+	LiveExplainerContext   string                   `json:"live_explainer_context,omitempty"`
+	PrivateAskSupported    bool                     `json:"private_ask_supported,omitempty"`
+	PrivateAskEnabled      OptionalBool             `json:"private_ask_enabled,omitzero"`
+	PrivateAskMode         string                   `json:"private_ask_mode,omitempty"`
 }
 
 // PolicySnapshot is the typed read of the owner policy the recording rules

@@ -153,6 +153,7 @@ type sessionState struct {
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
 	PlanThen         string `json:"plan_then,omitempty"`
+	PlanSelfEntered  bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
 	AppMode          string `json:"app_mode,omitempty"`
 	AppModeExplicit  bool   `json:"app_mode_explicit,omitempty"`

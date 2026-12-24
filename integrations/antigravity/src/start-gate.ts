@@ -3,13 +3,13 @@ import { availableParallelism as osAvailableParallelism, cpus as osCpus, freemem
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 
-export const SHARED_ACP_MIN = 1;
-export const SHARED_ACP_MAX = 64;
-export const SHARED_ACP_FALLBACK = 4;
-export const SHARED_ACP_BYTES_PER_WORKER = 2 * 1024 * 1024 * 1024;
+const SHARED_ACP_MIN = 1;
+const SHARED_ACP_MAX = 64;
+const SHARED_ACP_FALLBACK = 4;
+const SHARED_ACP_BYTES_PER_WORKER = 2 * 1024 * 1024 * 1024;
 // SHARED_ACP_WORKERS_PER_CORE bounds the default cap by CPU as well as memory (#23413): a worker mostly waits on the
 // model, so two per core keep a computer with plenty of memory and few cores responsive.
-export const SHARED_ACP_WORKERS_PER_CORE = 2;
+const SHARED_ACP_WORKERS_PER_CORE = 2;
 export const DEFAULT_COLD_START_GATE_MS = 3_000;
 export const MAX_COLD_START_GATE_MS = 15_000;
 export const DEFAULT_SHARED_ADMISSION_WAIT_MS = 5_000;

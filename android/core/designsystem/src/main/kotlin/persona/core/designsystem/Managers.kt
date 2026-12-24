@@ -147,12 +147,8 @@ fun managerHue(id: String, isDefault: Boolean): JHue? {
 
 private val ManagerHues = listOf(JHue.Blue, JHue.Green, JHue.Orange, JHue.Pink, JHue.Indigo)
 
-/** The first letter an assistant's monogram shows: its name's first character (a whole code point), in capitals. */
-fun managerInitial(name: String): String {
-    val trimmed = name.trim()
-    if (trimmed.isEmpty()) return ""
-    return trimmed.substring(0, trimmed.offsetByCodePoints(0, 1)).uppercase()
-}
+/** The first letter an assistant's monogram shows: its name's whole first character ([firstCharacter]), in capitals. */
+fun managerInitial(name: String): String = firstCharacter(name).uppercase()
 
 /** An assistant's presence, the dot at its monogram's corner: green online, grey offline, orange while it is installed. */
 @Composable
