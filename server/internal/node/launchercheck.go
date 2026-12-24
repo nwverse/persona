@@ -354,7 +354,7 @@ func (n *Node) cursorNativeNotLoggedIn(ctx context.Context) bool {
 	if strings.TrimSpace(os.Getenv("CURSOR_API_KEY")) != "" {
 		return false
 	}
-	bin, err := exec.LookPath(cursorProgram)
+	bin, err := exec.LookPath(agentexec.CursorProgram)
 	if err != nil {
 		return false
 	}

@@ -1,4 +1,5 @@
 import { useSidebarDerivedNav } from "../../../lib/labs";
+import { countUse, withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import {
   setAgentReposLoaderForTest as setAgentChunkReposLoader,
   setHighlightsLoaderForTest as setAgentChunkHighlightsLoader,
@@ -286,7 +287,8 @@ export function Sidebar(props: SidebarProps) {
   );
 }
 
-function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false, opening }: SidebarProps) {
+function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false, opening }: SidebarProps) {
+  const onSearch = withUse(NAV_SEARCH_CHATS, rawOnSearch);
   const bindings = useBindings();
   const searchHint = jumpHint(bindings);
   // useStore shallow-compares its result. A new profile must retire previews and group actions even if its fields match.
@@ -368,6 +370,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const [allChats, setAllChats] = useState<HTMLElement | null>(null);
   const closeAllChats = useCallback(() => setAllChats(null), []);
   const openAllChats: GoFn = (to, open) => (e) => {
+    countUse(NAV_CONVERSATION_VIEW_ALL);
     if (narrow || e.metaKey || e.ctrlKey || e.shiftKey) return go(to, open)(e);
     e.preventDefault();
     const row = e.currentTarget as HTMLElement;
@@ -378,7 +381,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const readOnlySession = useStore((s) => s.readOnlySession);
   const hubUnreachable = useHubUnreachable();
   const [createDirectionOpen, setCreateDirectionOpen] = useState(false);
-  const openCreateDirection = useCallback(() => setCreateDirectionOpen(true), []);
+  const openCreateDirection = useCallback(() => {
+    countUse(NAV_CONVERSATION_CREATE_DIRECTION);
+    setCreateDirectionOpen(true);
+  }, []);
   const closeCreateDirection = useCallback(() => setCreateDirectionOpen(false), []);
   const publicPlacements = usePublicUIPlacements();
   const readOnly = Boolean(usePublicUIPlacementsReadOnly());
@@ -781,6 +787,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   aria-current={route.name === "split" ? "page" : undefined}
                   title={t("sidebar.open_split")}
                   onClick={() => {
+                    if (id) countUse(NAV_OPEN_SPLIT);
                     navigate({ name: "split" });
                     onNavigate?.();
                   }}
@@ -868,7 +875,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   id === NAV_CONVERSATION_DISPLAY ? (
                     <SidebarRowDisplayButton key={id} placementId={id} />
                   ) : (
-                    <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
+                    <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={(to, open) => (e) => { countUse(id); return go(to, open)(e); }} active={activeKey === "j:new"} />
                   ),
                 )}
               </>
@@ -1679,10 +1686,15 @@ function agentListItems({ archives, hover, onNavigate, display, emptyWorkspaces,
       { key: "archived", label: t("agentmenus.archived_agents"), icon: "archive" as const, divider: true, onSelect: () => { navigate({ name: "agent-archives" }); onNavigate?.(); hover(null); } },
     ] : []),
   ];
-  return items;
+  return items.map((item) => item.heading ? item : wrapUseItem(
+    item.key === "archived" ? "core/navigation.sidebar-agents-archives" : NAV_SIDEBAR_AGENTS_DISPLAY,
+    item,
+    item.key === "archived",
+  ));
 }
 
-function MarkAllSeenButton({ count, onClick }: { count: number; onClick: () => void }) {
+function MarkAllSeenButton({ count, onClick: rawOnClick }: { count: number; onClick: () => void }) {
+  const onClick = withUse(NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN, rawOnClick);
   return (
     <button type="button" data-ui-placement={NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN} onClick={onClick} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-row px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
       <span className="flex size-3.5 shrink-0 items-center justify-center text-green"><Icon name="check" size={13} stroke={2.4} /></span>

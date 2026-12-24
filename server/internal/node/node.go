@@ -72,6 +72,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/sysmon"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -137,9 +138,9 @@ type Node struct {
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
 	desktopSeen desktopSeenStore
 
-	// bootAt: when this node started. A session whose record says it was started in a pane before this ran in the
-	// previous herdr server, so the restart is what ended it (interrupted.go).
-	bootAt time.Time
+	// bootAt: when this node started; hostBootAt: OS boot time when known (zero in unit tests without node.New).
+	bootAt     time.Time
+	hostBootAt time.Time
 
 	// claudeStart, claudeReady: when set, how long a start waits for the shell to run claude, then for claude's
 	// input box, in place of claudeStartWait and claudeReadyWait (tests; claudeready.go). readyPoll replaces only
@@ -721,18 +722,19 @@ func New(version string, args ...any) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		Version: version,
-		bootAt:  time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
-		home:    home,
-		dir:     dir,
-		exe:     exe,
-		bin:     bin,
-		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:   map[string]*transcript.File{},
-		paths:   map[string]string{},
-		watches: map[string]*watch{},
-		agents:  map[string]host.Agent{},
-		panes:   map[string]string{},
+		Version:    version,
+		bootAt:     time.Now().UTC(),
+		hostBootAt: sysmon.BootTime(),
+		home:       home,
+		dir:        dir,
+		exe:        exe,
+		bin:        bin,
+		logger:     log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		files:      map[string]*transcript.File{},
+		paths:      map[string]string{},
+		watches:    map[string]*watch{},
+		agents:     map[string]host.Agent{},
+		panes:      map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -3753,7 +3755,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
 		before := n.sessionsBefore(p.Visitor)
-		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
+		s, err := n.runAgentInPane(nodekit.WithVisitorIf(ctx, p.Visitor), p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err
 		}
@@ -4734,7 +4736,11 @@ func claudeVersion(ctx context.Context) string {
 }
 
 func claudeProbe(ctx context.Context) (version string, missing bool) {
-	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) { return loginShell(c, localClaudeVersionCommand()).Output() }, claudeProbeResult)
+	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
+		cmd := loginShell(c, localClaudeVersionCommand())
+		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
+		return cmd.Output()
+	}, claudeProbeResult)
 }
 
 func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {

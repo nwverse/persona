@@ -1,12 +1,16 @@
-// A direction's notes (#10086, docs/assistant/unified-entry.md "Direction notes"): what the owner writes for each
-// current direction — its rules, the readings that prove progress, its terms. The hub gives them to that direction's
-// leader chat as part of its own instructions and to the Agents newly started for it; no other chat sees them. The list
-// is GET /api/v1/assistant/leaders (current directions only), a save PUT …/directions/{id}/notes, one direction at a
-// time; the hub answers with what it kept (trimmed, clipped), which becomes the saved text.
+// Conversation & direction notes (#10086, #40579, docs/assistant/unified-entry.md "Direction notes"): what the owner
+// writes for each pinned conversation or current direction — its rules, the readings that prove progress, its terms.
+// The hub gives them to that conversation as part of its own instructions and to the Agents newly started for it; no
+// other chat sees them. The list combines GET /api/v1/assistant/leaders with pinned ordinary conversations
+// (`pinned_conversations`), deduplicated, reading each pinned chat's notes via GET /assistant/directions/{id} (falling
+// back to empty notes on legacy 404); a save PUTs …/directions/{id}/notes, one conversation at a time.
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { api, enc, errorText } from "../../lib/api";
+import { api, ApiError, enc, errorText } from "../../lib/api";
+import { parseConversationPins } from "../../lib/assistant-conversation-pins";
+import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { ago } from "../../lib/format";
+import type { AssistantInfo } from "../../lib/types";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Group, Row, settingsFieldClass } from "./SettingsParts";
 import { textareaClass } from "../assistant/parts";
@@ -34,9 +38,66 @@ export interface DirectionNotesDeps {
   savePolicy?: (id: string, policy: DirectionAutoReviewPolicy) => Promise<DirectionAutoReviewPolicy>;
 }
 
+async function listDirectionsAndPinnedConversations(scoped: typeof api): Promise<DirectionNotesEntry[]> {
+  const leadersRes = await scoped<{ leaders?: DirectionNotesEntry[] }>("/assistant/leaders");
+  const leaders = leadersRes.leaders ?? [];
+  const seen = new Set(leaders.filter((d) => d.id && !d.ended).map((d) => d.id));
+
+  let assistant: AssistantInfo | null = null;
+  try {
+    assistant = await scoped<AssistantInfo>("/assistant");
+  } catch {
+    return leaders;
+  }
+  const pins = parseConversationPins(assistant?.pinned_conversations).filter(
+    (pin) =>
+      pin.conversation_id
+      && pin.conversation_id !== assistant?.main
+      && !isBackgroundSupervisor(assistant, pin.conversation_id)
+      && !seen.has(pin.conversation_id),
+  );
+  if (!pins.length) return leaders;
+
+  const titleById = new Map<string, string>();
+  for (const conv of assistant?.conversations ?? []) {
+    if (conv.session_id && !conv.deleted && !conv.archived && conv.title?.trim()) {
+      titleById.set(conv.session_id, conv.title.trim());
+    }
+  }
+  const pinnedEntries = await Promise.all(
+    pins.map(async (pin): Promise<DirectionNotesEntry> => {
+      const fallbackTitle = titleById.get(pin.conversation_id);
+      try {
+        const detail = await scoped<{
+          name?: string;
+          project?: string;
+          notes?: string;
+          notes_at?: string | null;
+          auto_review_policy?: DirectionAutoReviewPolicy;
+        }>(`/assistant/directions/${enc(pin.conversation_id)}`);
+        return {
+          id: pin.conversation_id,
+          name: detail?.name?.trim() || undefined,
+          title: fallbackTitle,
+          project: detail?.project?.trim() || undefined,
+          notes: typeof detail?.notes === "string" ? detail.notes : "",
+          notes_at: typeof detail?.notes_at === "string" && detail.notes_at ? detail.notes_at : undefined,
+          auto_review_policy: detail?.auto_review_policy ?? "",
+        };
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
+          return { id: pin.conversation_id, title: fallbackTitle, notes: "" };
+        }
+        return { id: pin.conversation_id, title: fallbackTitle, notes: "" };
+      }
+    }),
+  );
+  return [...leaders, ...pinnedEntries];
+}
+
 export function directionNotesDeps(scoped: typeof api = api): DirectionNotesDeps {
   return {
-    list: async () => (await scoped<{ leaders?: DirectionNotesEntry[] }>("/assistant/leaders")).leaders ?? [],
+    list: () => listDirectionsAndPinnedConversations(scoped),
     save: async (id, notes) => (await scoped<{ notes?: string }>(`/assistant/directions/${enc(id)}/notes`, { method: "PUT", json: { notes } })).notes ?? "",
     savePolicy: async (id, policy) =>
       (await scoped<{ auto_review_policy?: DirectionAutoReviewPolicy }>(`/assistant/directions/${enc(id)}/auto-review-policy`, {
