@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,15 @@ type offeredTool struct {
 	ext    *extension.Extension
 	item   extension.MCPToolItem
 	agents bool
+	// hostManaged marks a tool the assistant owns by name and definition but routes execution to this runtime.
+	// Such a name is never a manifest contribution, so its assistant definition conflict is expected and its
+	// schema is not emitted by AgentTools.
+	hostManaged bool
 }
+
+// HostToolDecl is the host-managed tool declaration contract; the pure shape lives in the hostmodule contract
+// package so the application layer does not own another exported record.
+type HostToolDecl = hostmodule.HostToolDecl
 
 // offeredTools walks the registry in its order and returns every switched-on mcp_tools item of an enabled,
 // problem-free package whose effective manifest carries the point and that does not declare memory_sources (those
@@ -124,6 +133,30 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 				ps.dataLogged.Delete("mcp_tools/agents/" + name)
 			}
 			out = append(out, offeredTool{ext: p, item: item, agents: agents})
+		}
+	}
+	if h.opts.HostTools != nil {
+		for _, p := range ps.reg.List() {
+			if p == nil || !p.Record.Enabled || p.Problem != "" || p.Record.Remote != nil ||
+				!p.Record.UsesPublicRuntime() || !h.claimedModuleContributes(p.Record.ID) {
+				continue
+			}
+			for _, decl := range h.opts.HostTools(p.Record.ID) {
+				name := string(decl.ID)
+				if name == "" || taken[name] || (h.connectors != nil && h.connectors.Offers(name)) {
+					continue
+				}
+				access := decl.Access
+				if access != wire.MCPToolAccessRead {
+					access = wire.MCPToolAccessWrite
+				}
+				taken[name] = true
+				out = append(out, offeredTool{
+					ext:         p,
+					item:        extension.MCPToolItem{ID: wire.MCPToolName(name), Access: access},
+					hostManaged: true,
+				})
+			}
 		}
 	}
 	return out
