@@ -127,13 +127,15 @@ func HeldExecution(d HoldDeps, id, launcher string, asked modelswitch.Execution,
 
 	// A cold restart can leave only the persisted marker. Its own original execution identity is authoritative:
 	// recovery sends may have overwritten the session's current model and effort. The live map takes precedence;
-	// when it is empty the marker from the same persisted state snapshot is the fallback.
+	// when it is empty the marker from the same persisted state snapshot is the fallback. ColdState's launcher is
+	// the persisted session launcher; launcher is the request's actual launcher and must stay distinct, so a
+	// launcher change is compared against the state the recovery originally ran on.
 	r := d.RecoveryMark(id)
-	launcher, model, effort, fingerprint, persisted, haveState := d.ColdState(id)
+	stateLauncher, model, effort, fingerprint, persisted, haveState := d.ColdState(id)
 	if r == nil {
 		r = persisted
 	}
-	st := assistantrecovery.NewColdState(launcher, model, effort, fingerprint, haveState)
+	st := assistantrecovery.NewColdState(stateLauncher, model, effort, fingerprint, haveState)
 	if !assistantrecovery.Switched(r) {
 		return asked, false, false
 	}

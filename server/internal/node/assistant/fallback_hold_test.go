@@ -78,6 +78,30 @@ func TestHeldExecutionUsesPersistedRecoveryMarker(t *testing.T) {
 	}
 }
 
+// The persisted session launcher belongs to the state snapshot, not to the
+// request handling this send. A cold restart that switches launcher (state
+// "claude", request "codex") must be a new choice so the old recovery chain
+// cannot override the request via marker.To.
+func TestHeldExecutionColdLauncherChangeIsNewChoice(t *testing.T) {
+	marker := &proto.ModelRecovery{From: "primary-model", To: "fallback-model"}
+	d := &fakeHoldDeps{coldMark: marker, coldLauncher: "claude", coldOK: true}
+
+	// Same model identity as the marker's original, but the request arrives on another launcher.
+	changed, _, held := HeldExecution(d, "id", "codex", modelswitch.Execution{Model: "primary-model", Fingerprint: "fp"}, nil)
+	if held {
+		t.Fatal("a recovery marker without a hold must not select the fallback record")
+	}
+	if !changed.NewModelChoice {
+		t.Fatalf("a launcher change after a cold restart was classified as the old chain: %+v", changed)
+	}
+
+	// The same launcher with the original model is not a new choice.
+	same, _, _ := HeldExecution(d, "id", "claude", modelswitch.Execution{Model: "primary-model", Fingerprint: "fp"}, nil)
+	if same.NewModelChoice {
+		t.Fatalf("the same launcher was reported as a new choice: %+v", same)
+	}
+}
+
 // The node's rich fallback record is projected through projectHeld while the
 // hold lock is held. The callback must run inside the critical section and
 // remain race-free under concurrent hold replacement and deletion.
