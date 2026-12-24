@@ -50,13 +50,14 @@ type directionOutside struct {
 
 // direction is one leader's record. Told is what the extensions were last told of it (nil: nothing yet).
 type direction struct {
-	MachineID string            `json:"machine_id,omitempty"`
-	Outside   *directionOutside `json:"-"`
-	Project   string            `json:"project,omitempty"`
-	By        string            `json:"by"`
-	At        time.Time         `json:"at"`
-	EndedAt   *time.Time        `json:"ended_at,omitempty"`
-	Told      *leaderTold       `json:"told,omitempty"`
+	MachineID   string            `json:"machine_id,omitempty"`
+	Outside     *directionOutside `json:"-"`
+	Project     string            `json:"project,omitempty"`
+	By          string            `json:"by"`
+	At          time.Time         `json:"at"`
+	EndedAt     *time.Time        `json:"ended_at,omitempty"`
+	LastEndedAt *time.Time        `json:"last_ended_at,omitempty"`
+	Told        *leaderTold       `json:"told,omitempty"`
 	// Name: the name the owner or the secretary gave the direction (#3679, "" none: directionName falls back); NameBy
 	// who gave it (directionByUser or directionByAssistant).
 	Name   string `json:"name,omitempty"`
@@ -405,8 +406,8 @@ func (s *Service) directionsSync(ctx context.Context) {
 				d.MachineID, changed = m, true
 			}
 		}
-		if d.EndedAt != nil {
-			d.EndedAt, changed = nil, true
+		if !convpins.ReopenDirectionFence(&d.EndedAt, &d.LastEndedAt, nil, now, false).IsZero() {
+			changed = true
 		}
 		if d.ConversationOnly {
 			d.ConversationOnly, changed = false, true

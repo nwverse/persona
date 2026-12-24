@@ -19,21 +19,39 @@ import (
 // substitutions; the node proof only supplies the physical containment the
 // remote scope cannot observe. Without a node proof the strict card answer is
 // returned unchanged, so older nodes and forged claims stay fail-closed.
-func SafeCardWithNodeReadProof(raw json.RawMessage, cwd string, loopVerified bool, external ExternalClassifier, nodeReadProven bool) bool {
-	if SafeCardWithExternal(raw, cwd, loopVerified, external) {
+//
+// cardCwd is the card/display root; execCwd is the real directory the shell runs
+// in (which can drift into a subdirectory). When execCwd is absent or does not
+// resolve lexically inside cardCwd, the chain starts at cardCwd, preserving the
+// strict old-node behavior.
+func SafeCardWithNodeReadProof(raw json.RawMessage, cardCwd, execCwd string, loopVerified bool, external ExternalClassifier, nodeReadProven bool) bool {
+	if SafeCardWithExternal(raw, cardCwd, loopVerified, external) {
 		return true
 	}
 	if !nodeReadProven {
 		return false
 	}
-	return scope{rootHint: cwd}.evaluateCardChain(raw, cwd, loopVerified, external).Allowed
+	return scope{rootHint: cardCwd}.evaluateCardChain(raw, cardCwd, execCwd, loopVerified, external).Allowed
+}
+
+// cardChainStart chooses the lexical directory the cd chain begins from. The
+// card root stays the containment boundary. A missing, relative or out-of-root
+// execCwd falls back to the card root so an old node or a malformed claim never
+// broadens the chain base.
+func cardChainStart(root, execCwd string) string {
+	start := filepath.Clean(execCwd)
+	if execCwd == "" || !filepath.IsAbs(start) || !within(start, root) {
+		return root
+	}
+	return start
 }
 
 // evaluateCardChain is the lexical, non-filesystem cd-chain evaluation used on
 // the Hub. It mirrors the structural guards of the node-local evaluateCDChain
-// but resolves every cd landing lexically against cwd; physical symlink and
-// existence checks are the node proof's responsibility.
-func (policy scope) evaluateCardChain(raw json.RawMessage, cwd string, loopVerified bool, external ExternalClassifier) Verdict {
+// but resolves every cd landing lexically from execCwd; the card root remains
+// the containment boundary. Physical symlink and existence checks are the
+// node proof's responsibility.
+func (policy scope) evaluateCardChain(raw json.RawMessage, cardCwd, execCwd string, loopVerified bool, external ExternalClassifier) Verdict {
 	value, ok := shellread.InputCommand(raw, false)
 	var line string
 	syntax := Verdict{Code: "deny_shell_syntax", Subject: "Bash"}
@@ -59,9 +77,10 @@ func (policy scope) evaluateCardChain(raw json.RawMessage, cwd string, loopVerif
 	if !ok {
 		return syntax
 	}
-	root := filepath.Clean(cwd)
-	physCwd := root
-	logicCwd := root
+	root := filepath.Clean(cardCwd)
+	start := cardChainStart(root, execCwd)
+	physCwd := start
+	logicCwd := start
 	for _, w := range segments {
 		if w[0] == "cd" {
 			// cd is a shell builtin: always validate its literal landing. An

@@ -252,4 +252,78 @@ func TestClaimPromotedDirectionIDs(t *testing.T) {
 	if !slices.Equal(gotReconcile, wantReconcile) {
 		t.Fatalf("startup reconcile = %v, want %v", gotReconcile, wantReconcile)
 	}
+
+	// Startup reconciliation on a reopened direction preserves both fences: pre-end cleared unsupervised tasks stay
+	// unassigned even though CreatedAt < promotedAt && UpdatedAt <= promotedAt.
+	gotReopenReconcile := ClaimPromotedDirectionIDs("side", candidates, endedAt.UnixNano(), promotedAt.UnixNano())
+	wantReopenReconcile := []string{"t_after_end", "t_after_end_child", "t_sup"}
+	if !slices.Equal(gotReopenReconcile, wantReopenReconcile) {
+		t.Fatalf("reopen startup reconcile = %v, want %v", gotReopenReconcile, wantReopenReconcile)
+	}
+}
+
+func TestCanClaimPromotedDirectionRevalidatesLiveState(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	endedAt := t0.Add(30 * time.Minute)
+	promotedAt := t0.Add(time.Hour)
+
+	base := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "", "side", t0, t0),
+		NewClaimCandidate("t_child", "t_sup", "main", "", "", "", t0.Add(time.Minute), t0.Add(time.Minute)),
+		NewClaimCandidate("t_unsup_pre", "", "side", "", "", "", t0.Add(5*time.Minute), t0.Add(5*time.Minute)),
+		NewClaimCandidate("t_unsup_post", "", "side", "", "", "", endedAt.Add(time.Minute), endedAt.Add(time.Minute)),
+	}
+
+	if !CanClaimPromotedDirection("side", "t_sup", base, 0, promotedAt.UnixNano()) {
+		t.Fatal("expected eligible supervised task to pass revalidation")
+	}
+	if !CanClaimPromotedDirection("side", "t_child", base, 0, promotedAt.UnixNano()) {
+		t.Fatal("expected eligible child task to pass revalidation")
+	}
+
+	// Parent already claimed earlier in the pass keeps its child eligible, unless child was moved to another supervisor.
+	parentClaimed := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "side", "side", t0, promotedAt.Add(time.Second)),
+		NewClaimCandidate("t_child", "t_sup", "main", "", "", "", t0.Add(time.Minute), t0.Add(time.Minute)),
+	}
+	if !CanClaimPromotedDirection("side", "t_child", parentClaimed, 0, promotedAt.UnixNano()) {
+		t.Fatal("child of already-claimed parent should stay eligible")
+	}
+
+	// Concurrent transfer to main leaves direction_id empty but changes supervisor: revalidation must reject both task and child.
+	transferredToMain := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "", "main", t0, t0),
+		NewClaimCandidate("t_child", "t_sup", "main", "", "", "", t0.Add(time.Minute), t0.Add(time.Minute)),
+	}
+	if CanClaimPromotedDirection("side", "t_sup", transferredToMain, 0, 0) {
+		t.Fatal("task concurrently transferred to main must fail revalidation")
+	}
+	if CanClaimPromotedDirection("side", "t_child", transferredToMain, 0, 0) {
+		t.Fatal("child whose parent was transferred to main must fail revalidation")
+	}
+
+	// Child concurrently supervised by main fails even when parent is claimed by side.
+	childMovedToMain := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "side", "side", t0, t0),
+		NewClaimCandidate("t_child", "t_sup", "main", "", "", "main", t0.Add(time.Minute), t0.Add(time.Minute)),
+	}
+	if CanClaimPromotedDirection("side", "t_child", childMovedToMain, 0, 0) {
+		t.Fatal("child concurrently supervised by main must fail revalidation")
+	}
+
+	// Startup backfill revalidation rejects a task concurrently edited after promotedAt (e.g. manual clear).
+	editedAfterPromo := []ClaimCandidate{
+		NewClaimCandidate("t_sup", "", "side", "", "", "side", t0, promotedAt.Add(time.Second)),
+	}
+	if CanClaimPromotedDirection("side", "t_sup", editedAfterPromo, 0, promotedAt.UnixNano()) {
+		t.Fatal("task updated after promotedAt must fail backfill revalidation")
+	}
+
+	// Reopen fence rejects pre-end unsupervised task while allowing post-end unsupervised task.
+	if CanClaimPromotedDirection("side", "t_unsup_pre", base, endedAt.UnixNano(), promotedAt.UnixNano()) {
+		t.Fatal("pre-end unsupervised task must fail reopen backfill revalidation")
+	}
+	if !CanClaimPromotedDirection("side", "t_unsup_post", base, endedAt.UnixNano(), promotedAt.UnixNano()) {
+		t.Fatal("post-end unsupervised task should pass reopen backfill revalidation")
+	}
 }

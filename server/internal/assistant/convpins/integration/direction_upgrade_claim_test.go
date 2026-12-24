@@ -273,6 +273,46 @@ func TestReopenEndedDirectionDoesNotReclaimHandedBackOrClearedTasks(t *testing.T
 	if dir, _ := todoDirInStore(t, st, afterEndID); dir != "dir-a" {
 		t.Fatalf("reopening did not claim new post-end task: dir=%q", dir)
 	}
+
+	// Simulate a hub restart after reopening: startup BackfillPromotedDirectionTodos must read the persisted
+	// last_ended_at fence and keep the pre-end cleared unsupervised task unassigned, even though its CreatedAt and
+	// UpdatedAt (set when end cleared its label) are both earlier than the reopened direction's At.
+	var reopenedDirs map[string]map[string]any
+	if _, err := st.Setting(ctx, settings.DirectionsKey, &reopenedDirs); err != nil {
+		t.Fatal(err)
+	}
+	if reopenedDirs["dir-a"]["last_ended_at"] == nil {
+		t.Fatalf("reopened direction did not persist last_ended_at: %+v", reopenedDirs["dir-a"])
+	}
+	reopenedDirs["dir-a"]["at"] = afterEndAt.Add(time.Minute)
+	g.Put(t, st, settings.DirectionsKey, reopenedDirs)
+
+	// Seed a post-end task created before the reopened At that was somehow left unassigned (stranded): startup backfill
+	// should claim it while still fencing out todo_unsup_before (created before last_ended_at).
+	const strandedPostEndID = "todo_unsup_after_end_stranded"
+	strandedAt := afterEndAt.Add(10 * time.Second)
+	if err := st.CreateTodo(ctx, db.TodoRow{
+		ID: strandedPostEndID, Title: "Stranded post-end unsupervised", Origin: "dir-a",
+		DirectionID: "", DirectionStored: true, CreatedAt: strandedAt, UpdatedAt: strandedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc3, _ := newHandoffService(t, st,
+		idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("dir-b"),
+		workingAgent("agent-a"),
+	)
+	doJSON(t, svc3, http.MethodGet, "/api/v1/todos", "", http.StatusOK)
+
+	if dir, _ := todoDirInStore(t, st, "todo_unsup_before"); dir != "" {
+		t.Fatalf("startup backfill after reopen reclaimed pre-end cleared unsupervised task: dir=%q", dir)
+	}
+	if dir, _ := todoDirInStore(t, st, "todo_sup_before"); dir != "" {
+		t.Fatalf("startup backfill after reopen reclaimed handed-back supervised task: dir=%q", dir)
+	}
+	if dir, _ := todoDirInStore(t, st, strandedPostEndID); dir != "dir-a" {
+		t.Fatalf("startup backfill after reopen missed eligible post-end task: dir=%q", dir)
+	}
 }
 
 func TestBackfillPromotedDirectionTodosOnLoadReconcilesStrandedButPreservesExplicitClear(t *testing.T) {
@@ -431,5 +471,105 @@ func TestApprovedLeadersChangeClaimsExistingOpenTasks(t *testing.T) {
 	}
 	if !sideRunning || !slices.Contains(sideTasks, "todo_before_leaders") {
 		t.Fatalf("direction tree after leadersChange: running=%v tasks=%v", sideRunning, sideTasks)
+	}
+}
+
+func TestClaimPromotedDirectionRevalidatesConcurrentTransferToMain(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", []string{})
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Two open tasks supervised by side-0001 before promotion (sorted order: todo_01_first, todo_02_raced).
+	for _, row := range []db.TodoRow{
+		{ID: "todo_01_first", Title: "First side task", Origin: "side-0001", DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_02_raced", Title: "Concurrently transferred task", Origin: "side-0001", DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_03_raced_child", Title: "Child of transferred task", PartOf: "todo_02_raced", Origin: "main-0001", DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sup := range []db.TodoSupervisionRow{
+		{TodoID: "todo_01_first", Supervisor: "side-0001", SupervisorSource: "plan", State: "working", UpdatedAt: now},
+		{TodoID: "todo_02_raced", Supervisor: "side-0001", SupervisorSource: "plan", State: "working", UpdatedAt: now},
+	} {
+		if err := st.PutTodoSupervision(ctx, sup); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_01_first", "mac", "sidew-301", "First", "/repo", "claude", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_02_raced", "mac", "sidew-302", "Raced", "/repo", "claude", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, _ := newHandoffService(t, st,
+		idleAssistant("main-0001"), idleAssistant("side-0001"),
+		workingAgent("sidew-301"), workingAgent("sidew-302"),
+	)
+
+	// Warm to-dos before hooking EditTodo.
+	doJSON(t, svc, http.MethodGet, "/api/v1/todos", "", http.StatusOK)
+
+	// After todo_01_first's EditTodo commits (inside ClaimPromotedDirectionTodos's loop, after the candidate snapshot
+	// already captured todo_02_raced and todo_03_raced_child), deterministically force a concurrent agent_transfer of
+	// todo_02_raced to main-0001 to complete before todo_02_raced's claim write runs.
+	//
+	// Ordering trick: todo_01_first's EditTodo releases todos.writing when it finishes; then the next loop iteration
+	// calls editTodoChecked -> isLeader -> Setting("assistant.profile") (before re-checking under todos.writing) or
+	// triggers a goroutine waiting on transferReady. By spawning agent_transfer in afterEdit and waiting for it inside
+	// the next non-transfer Setting read or asserting no EditTodo ever sets direction_id="side-0001" on todo_02_raced
+	// after transfer completes, we verify both that revalidation intercepts the stale candidate and that no
+	// contradictory (supervisor=main-0001, direction_id=side-0001) state can persist.
+	transferDone := make(chan proto.ToolResult, 1)
+	var racedEditedAfterTransfer bool
+	var transferCommitted bool
+	st.tmu.Lock()
+	st.afterEdit = func(id string, e db.TodoEdit) {
+		if id == "todo_01_first" && e.DirectionID != nil && *e.DirectionID == "side-0001" {
+			raw, _ := json.Marshal(map[string]any{
+				"machine": "mac", "session_id": "sidew-302", "supervisor": "main-0001",
+			})
+			go func() {
+				res := svc.Tool(ctx, assistant.ToolCall{
+					MachineID: "mac", SessionID: "main-0001", Name: "agent_transfer", Arguments: raw,
+				})
+				st.tmu.Lock()
+				transferCommitted = true
+				st.tmu.Unlock()
+				transferDone <- res
+			}()
+			return
+		}
+		if (id == "todo_02_raced" || id == "todo_03_raced_child") && e.DirectionID != nil && *e.DirectionID == "side-0001" {
+			st.tmu.Lock()
+			if transferCommitted {
+				racedEditedAfterTransfer = true
+			}
+			st.tmu.Unlock()
+		}
+	}
+	st.tmu.Unlock()
+
+	doJSON(t, svc, http.MethodPost, "/api/v1/assistant/directions/side-0001/make", `{"title":"Side Direction"}`, http.StatusOK)
+	res := <-transferDone
+	if res.IsError {
+		t.Fatalf("concurrent agent_transfer failed: %+v", res)
+	}
+	st.tmu.Lock()
+	staleWrite := racedEditedAfterTransfer
+	racedSup := st.sups["todo_02_raced"].Supervisor
+	st.tmu.Unlock()
+	if staleWrite {
+		t.Fatal("stale direction_id write executed after concurrent transfer to main")
+	}
+	if dir, _ := todoDirInStore(t, st, "todo_01_first"); dir != "side-0001" {
+		t.Fatalf("todo_01_first direction = %q, want side-0001", dir)
+	}
+	racedDir, _ := todoDirInStore(t, st, "todo_02_raced")
+	if racedSup != "main-0001" || racedDir != "" {
+		t.Fatalf("raced task ended in contradictory state: supervisor=%q direction_id=%q, want (main-0001, \"\")", racedSup, racedDir)
 	}
 }

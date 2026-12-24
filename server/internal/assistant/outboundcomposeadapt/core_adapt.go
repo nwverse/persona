@@ -634,14 +634,10 @@ func buildEffectiveCoreIntent(req AsyncPublishRequest, env visiblewrite.Envelope
 			aud = outboundcompose.AudienceDoc
 		}
 		var reg visiblewrite.AudienceRegister
-		if rec.Register() == visiblewrite.RegisterExecutive || pack.AudienceRegister() == visiblewrite.RegisterExecutive || env.AudienceRegister() == visiblewrite.RegisterExecutive {
-			reg = visiblewrite.RegisterExecutive
-		} else if rec.RegisterExplicit() {
-			reg = rec.Register()
-		} else if pack.AudienceRegister().Valid() {
-			reg = pack.AudienceRegister()
-		} else if env.AudienceRegister().Valid() {
-			reg = env.AudienceRegister()
+		if rec.RegisterExplicit() {
+			reg = outboundcompose.MergeAudienceRegister(rec.Register(), env.AudienceRegister(), pack.AudienceRegister())
+		} else {
+			reg = outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())
 		}
 		count := rec.RecipientCount()
 		if count == 0 && pack.RecipientCount() > 0 {
@@ -670,14 +666,7 @@ func buildEffectiveCoreIntent(req AsyncPublishRequest, env visiblewrite.Envelope
 	} else if pack.IsGroup() {
 		aud = outboundcompose.AudienceIMGroup
 	}
-	var reg visiblewrite.AudienceRegister
-	if pack.AudienceRegister() == visiblewrite.RegisterExecutive || env.AudienceRegister() == visiblewrite.RegisterExecutive {
-		reg = visiblewrite.RegisterExecutive
-	} else if pack.AudienceRegister().Valid() {
-		reg = pack.AudienceRegister()
-	} else if env.AudienceRegister().Valid() {
-		reg = env.AudienceRegister()
-	}
+	reg := outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())
 	rec := outboundcompose.NewRecipientProfile(aud, true, pack.RecipientCount(), reg, env.Scope(), "")
 	purpose := outboundcompose.ResolveEffectivePurpose(env)
 	var refs []outboundcompose.IntentRef

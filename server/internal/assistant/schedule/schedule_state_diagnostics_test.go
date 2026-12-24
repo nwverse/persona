@@ -190,6 +190,73 @@ func TestScheduleStateSetValidHex32KeyStillStages(t *testing.T) {
 	}
 }
 
+func TestScheduleStateSetMismatchedRunKeyExplainsCopyFromPrompt(t *testing.T) {
+	node := newFakeHubL4().withMachine()
+	s := newStorelessL4(t, node)
+	key := s.OpenTaskStateDraft()
+	node.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(key, "")})
+
+	// A one-character typo keeps the key's length and hex shape, so only the prompt match can tell it apart.
+	wrong := key[:len(key)-1]
+	if key[len(key)-1] == '0' {
+		wrong += "1"
+	} else {
+		wrong += "0"
+	}
+	_, err := s.ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(wrong, "cursor"))
+	if err == nil {
+		t.Fatal("a mistyped run key was accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"the run key must come from the current scheduled turn",
+		"an active scheduled prompt exists in this conversation",
+		"does not match",
+		"check for typos",
+		"copy the exact run_key verbatim from the latest scheduled prompt",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("mismatch error %q does not contain %q", msg, want)
+		}
+	}
+	for _, leaked := range []string{key, key[:8], key[len(key)-8:], wrong} {
+		if strings.Contains(msg, leaked) {
+			t.Fatalf("mismatch error echoed a key fragment %q: %s", leaked, msg)
+		}
+	}
+	if logs := taskStateLogs(s); strings.Contains(logs, key) || strings.Contains(logs, wrong) ||
+		!strings.Contains(logs, "reason=run_key_mismatch") {
+		t.Fatalf("rejection log leaked the key or missed the mismatch reason:\n%s", logs)
+	}
+
+	// A prefix of the real key is the same mismatch, and must not echo the prefix either.
+	_, err = s.ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(key[:8], "cursor"))
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("prefix key should be reported as a mismatch: %v", err)
+	}
+	if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), key[:8]) {
+		t.Fatalf("prefix mismatch error echoed the key: %v", err)
+	}
+}
+
+func TestScheduleStateSetNoScheduledPromptKeepsStaleTurnGuidance(t *testing.T) {
+	node := newFakeHubL4().withMachine()
+	node.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "ordinary conversation text"})
+	s := newStorelessL4(t, node)
+	key := s.OpenTaskStateDraft()
+
+	_, err := s.ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(key, "cursor"))
+	if err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("a history without a scheduled prompt must not claim a key mismatch: %v", err)
+	}
+	if !strings.Contains(taskStateLogs(s), "reason=run_key_not_current") {
+		t.Fatalf("expected the generic not-current log reason:\n%s", taskStateLogs(s))
+	}
+}
+
 func taskStateLogs(c *Component) string {
 	h, ok := c.host.(*hostL4)
 	if !ok {
