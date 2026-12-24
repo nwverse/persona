@@ -12,13 +12,13 @@ import (
 
 // Re-exported from recordingwire.
 const (
-	PartRoom       = recordingwire.PartRoom
-	PartAsks       = recordingwire.PartAsks
-	PartPrivate    = recordingwire.PartPrivate
-	PartFollowup   = recordingwire.PartFollowup
-	PartPhotos     = recordingwire.PartPhotos
-	PartArtifacts  = recordingwire.PartArtifacts
-	PartLines      = recordingwire.PartLines
+	PartRoom         = recordingwire.PartRoom
+	PartAsks         = recordingwire.PartAsks
+	PartPrivate      = recordingwire.PartPrivate
+	PartFollowup     = recordingwire.PartFollowup
+	PartPhotos       = recordingwire.PartPhotos
+	PartArtifacts    = recordingwire.PartArtifacts
+	PartLines        = recordingwire.PartLines
 	PartTopics       = recordingwire.PartTopics
 	PartHighlights   = recordingwire.PartHighlights
 	PartSpeakers     = recordingwire.PartSpeakers

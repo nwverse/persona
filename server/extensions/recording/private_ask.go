@@ -18,14 +18,14 @@ import (
 )
 
 const (
-	privateAskModeDirect       = "direct"
-	privateAskModeMainChat     = "main_chat"
-	defaultPrivateAskHold      = 2 * time.Second
-	defaultPrivateAskTimeout   = 60 * time.Second
-	maxPrivateAsksPerMeeting   = 200
-	maxConcurrentPrivateAsks   = 4
-	privateAskTranscriptRunes  = 16000
-	maxPrivateAskRefTermRunes  = 160
+	privateAskModeDirect      = "direct"
+	privateAskModeMainChat    = "main_chat"
+	defaultPrivateAskHold     = 2 * time.Second
+	defaultPrivateAskTimeout  = 60 * time.Second
+	maxPrivateAsksPerMeeting  = 200
+	maxConcurrentPrivateAsks  = 4
+	privateAskTranscriptRunes = 16000
+	maxPrivateAskRefTermRunes = 160
 )
 
 type privateAskRunKey struct {

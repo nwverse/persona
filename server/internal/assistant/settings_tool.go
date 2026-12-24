@@ -2134,7 +2134,9 @@ func (s *Service) setMeetingPrivateAskMode(ctx context.Context, raw json.RawMess
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
-	label := func(l i18n.Lang, m string) string { return i18n.T(l, "assistant-settings_tool.meeting_private_ask_mode_"+m) }
+	label := func(l i18n.Lang, m string) string {
+		return i18n.T(l, "assistant-settings_tool.meeting_private_ask_mode_"+m)
+	}
 	return &ownChange{
 		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_mode", i18n.Args{"before": label(l, before), "after": label(l, mode)})

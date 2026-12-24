@@ -61,9 +61,9 @@ func TestDecodeMeetingCompanionPatch(t *testing.T) {
 
 	// Invalid payloads fail with explicit error codes.
 	cases := []struct {
-		name                             string
-		exp, expCtx, privOn, privMode    string
-		wantCode                         string
+		name                          string
+		exp, expCtx, privOn, privMode string
+		wantCode                      string
 	}{
 		{"null explainer", "null", "", "", "", CodeBadMeetingExplainer},
 		{"string explainer", `"true"`, "", "", "", CodeBadMeetingExplainer},

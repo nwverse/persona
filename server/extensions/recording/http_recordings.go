@@ -720,22 +720,22 @@ func viewAsk(a docwriter.LiveAsk) askView {
 }
 
 type liveResponse struct {
-	Next             int                          `json:"next"`
-	Attendance       string                       `json:"attendance"`
-	AttendingSession *attendeeView                `json:"attending_session,omitempty"`
-	Fed              int                          `json:"fed"`
-	Problem          string                       `json:"problem,omitempty"`
-	Asks             *[]askView                   `json:"asks,omitempty"`
-	Private          *bool                        `json:"private,omitempty"`
-	Room             *docwriter.RoomView          `json:"room,omitempty"`
-	Followup         *docwriter.FollowupView      `json:"followup,omitempty"`
-	Revs             map[string]int64             `json:"revs,omitempty"`
-	Lines            *[]liveLine                  `json:"lines,omitempty"`
-	More             bool                         `json:"more,omitempty"`
-	Topics           *[]docwriter.LiveTopic       `json:"topics,omitempty"`
-	TopicsAt         *time.Time                   `json:"topics_at,omitempty"`
-	Highlights       *[]docwriter.LiveHighlight   `json:"highlights,omitempty"`
-	HighlightsAt     *time.Time                   `json:"highlights_at,omitempty"`
+	Next              int                          `json:"next"`
+	Attendance        string                       `json:"attendance"`
+	AttendingSession  *attendeeView                `json:"attending_session,omitempty"`
+	Fed               int                          `json:"fed"`
+	Problem           string                       `json:"problem,omitempty"`
+	Asks              *[]askView                   `json:"asks,omitempty"`
+	Private           *bool                        `json:"private,omitempty"`
+	Room              *docwriter.RoomView          `json:"room,omitempty"`
+	Followup          *docwriter.FollowupView      `json:"followup,omitempty"`
+	Revs              map[string]int64             `json:"revs,omitempty"`
+	Lines             *[]liveLine                  `json:"lines,omitempty"`
+	More              bool                         `json:"more,omitempty"`
+	Topics            *[]docwriter.LiveTopic       `json:"topics,omitempty"`
+	TopicsAt          *time.Time                   `json:"topics_at,omitempty"`
+	Highlights        *[]docwriter.LiveHighlight   `json:"highlights,omitempty"`
+	HighlightsAt      *time.Time                   `json:"highlights_at,omitempty"`
 	Transcription     *docwriter.TranscriptionView `json:"transcription,omitempty"`
 	Interim           *interimView                 `json:"interim,omitempty"`
 	CanSpeak          bool                         `json:"can_speak,omitempty"`

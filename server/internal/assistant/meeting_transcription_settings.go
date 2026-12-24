@@ -328,12 +328,18 @@ func (s *Service) setMeetingTranscriptionDefault(ctx context.Context, raw json.R
 
 const codeBadMeetingGuard = settings.CodeBadMeetingGuard
 
-func meetingQuietMinutesOf(v Settings) int { return settings.MeetingQuietMinutes(v.MeetingQuietMinutes) }
-func meetingLimitMinutesOf(v Settings) int { return settings.MeetingLimitMinutes(v.MeetingLimitMinutes) }
+func meetingQuietMinutesOf(v Settings) int {
+	return settings.MeetingQuietMinutes(v.MeetingQuietMinutes)
+}
+func meetingLimitMinutesOf(v Settings) int {
+	return settings.MeetingLimitMinutes(v.MeetingLimitMinutes)
+}
 func meetingQuietAutoEndOf(v Settings) bool {
 	return v.MeetingQuietAutoEnd != nil && *v.MeetingQuietAutoEnd
 }
-func meetingRoomWebReadOf(v Settings) bool { return v.MeetingRoomWebRead != nil && *v.MeetingRoomWebRead }
+func meetingRoomWebReadOf(v Settings) bool {
+	return v.MeetingRoomWebRead != nil && *v.MeetingRoomWebRead
+}
 func checkMeetingGuard(in Settings) error {
 	return settings.CheckMeetingGuard(in.MeetingQuietMinutes, in.MeetingLimitMinutes)
 }
