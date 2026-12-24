@@ -25,6 +25,7 @@ final class TodoStore {
 
     private(set) var todos: [TodoItem] = [] {
         didSet {
+            todosRevision &+= 1
             byID = Self.index(todos)
             let q = QuietTasks(todos)
             if q != quiet { quiet = q } // read by the badges and the Mac's menu bar: told only when it changes
@@ -51,7 +52,17 @@ final class TodoStore {
     /// Each row's view by to-do id, as the last read of the list had them; none from an older manager. Kept apart from
     /// `todos`: a change to a view alone (a run's latest line) redraws nothing that reads the facts, and tells the watch
     /// and the widgets nothing (`hubListChanged`).
-    private(set) var views: [String: TodoSummary] = [:]
+    private(set) var views: [String: TodoSummary] = [:] {
+        didSet { viewsRevision &+= 1 }
+    }
+    /// Bumped on every change of `todos` and of `views`: what `supersededFailedStarts(now:)` keeps its last result by.
+    @ObservationIgnored private(set) var todosRevision: UInt64 = 0
+    @ObservationIgnored private(set) var viewsRevision: UInt64 = 0
+    @ObservationIgnored private var supersededMemo: SupersededMemo?
+    #if DEBUG
+    /// How many times `supersededFailedStarts(now:)` worked its set out rather than reusing it (tests).
+    @ObservationIgnored private(set) var supersededWorkedOut = 0
+    #endif
     /// The list's counts as the hub sent them; nil from a hub without them. Pages read `countsSource`.
     private(set) var counts: TodoCounts?
     /// The board's due buckets as the last read had them (#19376, the list's By Due Date): nil from a hub that sends
@@ -411,13 +422,41 @@ final class TodoStore {
         return todos.filter { scope.has($0.manager) }
     }
     var openTodos: [TodoItem] { scopedTodos.filter { !$0.isDone } }
+    /// The last `supersededFailedStarts(now:)`: the revisions it was worked out from, the moments it holds between, and
+    /// the set.
+    private struct SupersededMemo {
+        let todos: UInt64, views: UInt64
+        let from: Date, until: Date
+        let ids: Set<String>
+    }
+
+    /// `TodoTriageLogic.supersededFailedStarts(todos, now:, views:)`, worked out once per list and views (#40471): the
+    /// action bar, the widget snapshot, the badge and the to-do page ask for the same set. The clock only counts for a
+    /// to-do put off until a date (`somedayUntil`), so a set holds from the last such date at or before the moment it was
+    /// worked out until the next one after it.
+    func supersededFailedStarts(now: Date = .now) -> Set<String> {
+        if let m = supersededMemo, m.todos == todosRevision, m.views == viewsRevision, m.from <= now, now < m.until {
+            return m.ids
+        }
+        let ids = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+        #if DEBUG
+        supersededWorkedOut += 1
+        #endif
+        let dates = todos.compactMap(\.somedayUntil)
+        supersededMemo = SupersededMemo(todos: todosRevision, views: viewsRevision,
+                                        from: dates.filter { $0 <= now }.max() ?? .distantPast,
+                                        until: dates.filter { $0 > now }.min() ?? .distantFuture, ids: ids)
+        return ids
+    }
+
+    /// Whether `byID` holds every to-do of `todos` (no id twice): a set worked out from one is the other's too.
+    var listsEachTodoOnce: Bool { byID.count == todos.count }
+
     /// The To-dos badge (the drawer, the Mac's sidebar): the current assistant's open todos, quiet tasks left out (#1731,
     /// the main conversation tells about them). The list itself still has them.
     var badgeCount: Int {
         let scoped = scopedTodos
-        let superseded = scoped.contains(where: \.failedToStart)
-            ? TodoTriageLogic.supersededFailedStarts(todos, now: .now, views: views)
-            : Set<String>()
+        let superseded = scoped.contains(where: \.failedToStart) ? supersededFailedStarts(now: .now) : Set<String>()
         return scoped.count { Self.countsForOwner($0, view: views[$0.id], superseded: superseded.contains($0.id)) }
     }
 
