@@ -61,6 +61,8 @@ case " $* " in
       echo '{"loggedIn": false, "authMethod": "none"}'; exit 1
     fi
     echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0 ;;
+  *" --output-format json "*) # Settings › Models' Test
+    echo '{"type":"result","subtype":"success","result":"ok","modelUsage":{"claude-opus-9-20261201":{}}}'; exit 0 ;;
 esac
 run="$FAKE_DIR/run-$$"
 printf '%s\0' "$0" "$@" > "$run.args"
@@ -719,5 +721,20 @@ func TestLocalLauncherKeepsTheResumeError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "No conversation found") || strings.Contains(err.Error(), "did not answer") ||
 		strings.Contains(err.Error(), "没有应答") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Test fails when the model that answered is not the one asked for, as with a script that names a --model of its own.
+func TestLocalLauncherCheckNamesTheModelThatAnswered(t *testing.T) {
+	name := names[0]
+	h := start(t, name, local(name))
+	write(t, filepath.Join(h.home, ".claude.json"), `{"hasCompletedOnboarding":true}`, 0o600)
+	for model, ok := range map[string]bool{"": true, "opus": true, "claude-opus-9": true, "claude-opus-9-20261201": true,
+		"best": true, "sonnet": false, "claude-opus-8": false, "vendor/other": false} {
+		var res proto.LauncherCheck
+		h.call("launchers.check", map[string]any{"name": name, "model": model}, &res)
+		if res.OK != ok || !ok && (!strings.Contains(res.Error, "claude-opus-9-20261201") || !strings.Contains(res.Error, model)) {
+			t.Fatalf("%q: %+v", model, res)
+		}
 	}
 }

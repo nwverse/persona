@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -383,5 +384,87 @@ func TestLocalLauncherMakesClaudeReady(t *testing.T) {
 		if got := slices.Contains(mr.Channels, proto.ShellChannel(name)) && slices.Contains(mr.Runtimes, "claude"); got != want {
 			t.Fatalf("%s: channels %v runtimes %v", machine, mr.Channels, mr.Runtimes)
 		}
+	}
+}
+
+// Only the computers a local launcher is registered for are left to its owner: elsewhere the name is the computer's
+// own shell launcher, repaired as before.
+func TestLocalLauncherIsNotRepaired(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, _ := localFixture(t)
+			savedLauncherView(t, s, "POST", "/api/v1/launchers", `{"name":"`+name+`","local":true,"share":"selected","scope_machines":["server"]}`)
+			ctx := t.Context()
+			s.health.Mu.Lock()
+			s.HealthLoadLocked(ctx)
+			for _, m := range []string{"server", "mac"} {
+				s.health.Recs[HealthKey(m, name)] = &LauncherHealth{Machine: m, Launcher: name, Agent: "claude",
+					State: HealthFailing, Kind: ErrKindCLIOutdated, Fails: 3, CheckedAt: time.Now()}
+			}
+			s.health.Mu.Unlock()
+			// With no repair agent configured, a launcher a round takes ends blocked.
+			for m, want := range map[string]string{"server": HealthFailing, "mac": HealthBlocked} {
+				d, ok := s.host.Device(ctx, m)
+				if !ok {
+					t.Fatalf("no computer %s", m)
+				}
+				s.RepairMachine(ctx, d, HealthConfig{}, []string{name})
+				if r, ok := s.LauncherHealth(ctx, m, name); !ok || r.State != want {
+					t.Fatalf("%s: %+v, want %s", m, r, want)
+				}
+			}
+		})
+	}
+}
+
+// Test names the model to the local launcher's node, which compares it with the one that answered; nothing reaches a
+// gateway for it directly, and its model list is asked on the computer wanted.
+func TestLocalLauncherIsTestedOnItsComputer(t *testing.T) {
+	for _, name := range localNames {
+		t.Run(name, func(t *testing.T) {
+			s, f := localFixture(t)
+			var mu sync.Mutex
+			checked := map[string]any{}
+			f.answerNode(assistantwire.DeviceLaunchersCheck, func(device string, params json.RawMessage) (any, error) {
+				var p struct {
+					Model string `json:"model"`
+				}
+				_ = json.Unmarshal(params, &p)
+				mu.Lock()
+				checked[device] = p.Model
+				mu.Unlock()
+				return proto.LauncherCheck{OK: true, Agent: "claude"}, nil
+			})
+			f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+				return proto.LauncherModels{Agent: "claude"}, nil
+			})
+			savedLauncherView(t, s, "POST", "/api/v1/launchers",
+				`{"name":"`+name+`","local":true,"model":"m-registered","share":"selected","scope_machines":["server"]}`)
+			for _, m := range []string{"server", "mac"} {
+				if r := request(s, "POST", "/api/v1/launchers/"+name+"/check?machine="+m, ""); r.Code != http.StatusOK {
+					t.Fatalf("check on %s: %d %s", m, r.Code, r.Body)
+				}
+				r := request(s, "GET", "/api/v1/model-config/providers/launcher."+name+"/models?machine="+m, "")
+				if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"machine":"`+m+`"`) {
+					t.Fatalf("models on %s: %d %s", m, r.Code, r.Body)
+				}
+			}
+			if checked["server"] != "m-registered" || checked["mac"] != "" {
+				t.Fatalf("models named to the check: %v", checked)
+			}
+
+			_, err := s.ProbeTarget(t.Context(), ProbeInput{Name: name, Auth: ProbeAuthAuto})
+			var msg *i18n.Message
+			if !errors.As(err, &msg) || msg.Key != "assistant-models_probe.err_local" {
+				t.Fatalf("probe: %v", err)
+			}
+			if quotas := s.LauncherQuotas(t.Context(), i18n.En); len(quotas) != 0 {
+				t.Fatalf("quotas: %+v", quotas)
+			}
+			if i := slices.IndexFunc(s.StoredLaunchers(t.Context()), func(l StoredLauncher) bool { return l.Name == name }); i < 0 ||
+				canSyncGatewayModels(s.StoredLaunchers(t.Context())[i]) {
+				t.Fatalf("gateway models are synced for %s", name)
+			}
+		})
 	}
 }
