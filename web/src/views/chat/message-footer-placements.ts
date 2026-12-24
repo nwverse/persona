@@ -83,6 +83,7 @@ export function messageMoreVisibility(
 
 export interface ResolvedMessageFooterPlacements {
   /** True when `core/message.footer` has live adopted Web placements; false preserves legacy defaults 1:1. */
+  formFactor?: UIPlacementFormFactor;
   live: boolean;
   overflow: ReadonlyMap<MessageMoreID, UIPlacementVisibility>;
   /** Entry IDs explicitly adopted in the projected Web bucket (absent entries keep bundled pre-Phase-4 defaults). */
@@ -161,6 +162,7 @@ export function resolveMessageFooterPlacements(
 
   return {
     live: true,
+    formFactor,
     overflow,
     adopted,
     visibility,

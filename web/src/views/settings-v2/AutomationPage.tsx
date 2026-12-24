@@ -2,6 +2,7 @@
 // Organizes proactive runs (routines, watches, lazy AI twin), consolidated conversation/follow-up flow,
 // task dispatch & trust rules, agent follow-up, flat supervision & orchestration, session triage,
 // and consolidated session compaction & idle release.
+import { placementAction } from "../../lib/ui-placement-activation";
 import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { moduleById, moduleOn, useModuleStates } from "../../core/module-host";
 import { moduleSwitchedOff } from "../../core/module-switch";
@@ -1184,10 +1185,13 @@ function AutomationPageInner({
                 data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
                 on={info.usage_task_outcomes}
                 disabled={readOnly || busyField === "usage_task_outcomes"}
-                onChange={(on) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
-                  confirmKey: "usage_task_outcomes",
-                  unconfirmedKey: "settings-assistantsettings.save_failed",
-                })}
+                onChange={placementAction(
+                  phoneLayout ? "compact" : "regular", "core/schedules.automation-toolbar", SCHEDULES_USAGE_TASK_OUTCOMES, "direct",
+                  (on: boolean) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
+                    confirmKey: "usage_task_outcomes",
+                    unconfirmedKey: "settings-assistantsettings.save_failed",
+                  }),
+                )}
                 label={t("settings-assistantsettings.usage_task_outcomes")}
               />
             </Row>

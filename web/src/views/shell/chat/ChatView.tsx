@@ -1,4 +1,5 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
+import { placementAction } from "../../../lib/ui-placement-activation";
 import { tagGroupCapsuleStyle } from "../../../lib/extension-ui-colors";
 import { useHeaderConversationGroups } from "../../chat/use-header-conversation-groups";
 import { useAssistantIdentity } from "../../../lib/assistant-identity";
@@ -6998,11 +6999,16 @@ export const Header = memo(function Header({
   if (widthControl && chatWidth) {
     offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
   }
-  const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
+  const { toolbar: directHeaderActions, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
     offeredHeaderActions,
     projectedPlacements,
   );
+  const headerForm = compactHeaderWidth ? "compact" : "regular";
+  const toolbar = directHeaderActions.map((action) => ({
+    ...action,
+    onSelect: placementAction(headerForm, "core/conversation.header", action.key, "direct", action.onSelect),
+  }));
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
   const terminalVariant = terminalUnavailable ? "icon-label" : projected?.entries.find(
     (entry) => entry.id === CONVERSATION_TERMINAL,
@@ -7024,7 +7030,7 @@ export const Header = memo(function Header({
       confirmDetail: action.confirmDetail,
       inline: action.inline,
       children: action.children,
-      onSelect: action.onSelect,
+      onSelect: placementAction(headerForm, "core/conversation.header", action.key, "overflow", action.onSelect),
     }];
   });
 

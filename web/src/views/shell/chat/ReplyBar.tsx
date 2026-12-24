@@ -10,6 +10,7 @@
 // An open usage card keeps a historical bar visible. The bar watches the pointer itself, so its reply draws nothing
 // again, and MessageActions loads the bar in a separate chunk.
 // MessageActions' menus and text selection share this chunk when opened.
+import { placementAction } from "../../../lib/ui-placement-activation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { moduleOn } from "../../../core/module-host";
 import { t } from "../../../i18n";
@@ -482,6 +483,17 @@ function messageOverflowActions(
 }
 
 /** Menu-only actions and their live disabled reasons load with the existing reply controls, not the transcript. */
+function footerAction<A extends unknown[], R>(
+  placements: ResolvedMessageFooterPlacements | undefined,
+  id: MessageFooterEntryID,
+  surface: "direct" | "overflow",
+  run: (...args: A) => R,
+) {
+  return placements?.formFactor
+    ? placementAction(placements.formFactor, "core/message.footer", id, surface, run)
+    : run;
+}
+
 export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, onScrollToTop, pick, star, pin, loadStar, ts, beforeCompact, retiredSegment, imageOnly, inPlaceEdit, placements }: {
   anchor: HTMLElement | { x: number; y: number };
   onClose: () => void;
@@ -595,7 +607,9 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       }
       if (id === "core/message.select-text" && !selectAdopted) continue;
       const found = managedById.get(id);
-      if (found) managedOrdered.push(found);
+      if (found) managedOrdered.push({
+        ...found, onSelect: footerAction(placements, id, more ? "overflow" : "direct", found.onSelect),
+      });
     }
     primary = managedOrdered;
     if (selectAction && !selectAdopted) {
@@ -919,21 +933,21 @@ export function TouchReplyBar({ text = "", copy, menuOpen, onMore, ts, itemId, i
       case "core/message.copy":
         return (
           // projected copy action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={copy} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={footerAction(placements, id, "direct", copy)} className={button}>
             <Icon name="copy" size={14} />
           </button>
         );
       case "core/message.fork":
         return branch ? (
           // projected fork action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={branch.label} title={branch.label} onClick={() => void branch.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={branch.label} title={branch.label} onClick={footerAction(placements, id, "direct", () => void branch.onSelect())} className={button}>
             <Icon name={branch.icon} size={14} />
           </button>
         ) : null;
       case "core/message.quote":
         return quoteAction ? (
           // projected quote action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={quoteAction.label} title={quoteAction.label} onClick={() => void quoteAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={quoteAction.label} title={quoteAction.label} onClick={footerAction(placements, id, "direct", () => void quoteAction.onSelect())} className={button}>
             <Icon name={quoteAction.icon} size={14} />
           </button>
         ) : null;
@@ -942,7 +956,7 @@ export function TouchReplyBar({ text = "", copy, menuOpen, onMore, ts, itemId, i
       case "core/message.pin":
         return pinControl ? (
           // projected pin action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} data-pin-toggle aria-pressed={pinControl.pinned} aria-label={pinControl.label} title={pinControl.label} onClick={pinControl.toggle}
+          <button key={id} type="button" data-ui-placement={id} data-pin-toggle aria-pressed={pinControl.pinned} aria-label={pinControl.label} title={pinControl.label} onClick={footerAction(placements, id, "direct", pinControl.toggle)}
             className={cx(button, pinControl.pinned && "text-accent-ink")}>
             <Icon name="pin" size={14} className={pinControl.pinned ? "fill-current" : undefined} />
           </button>
@@ -950,56 +964,56 @@ export function TouchReplyBar({ text = "", copy, menuOpen, onMore, ts, itemId, i
       case "core/message.forward":
         return forwardAction ? (
           // projected forward action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={forwardAction.label} title={forwardAction.label} onClick={() => void forwardAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={forwardAction.label} title={forwardAction.label} onClick={footerAction(placements, id, "direct", () => void forwardAction.onSelect())} className={button}>
             <Icon name={forwardAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.share-image":
         return shareImageAction ? (
           // projected share-image action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={shareImageAction.label} title={shareImageAction.label} onClick={() => void shareImageAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={shareImageAction.label} title={shareImageAction.label} onClick={footerAction(placements, id, "direct", () => void shareImageAction.onSelect())} className={button}>
             <Icon name={shareImageAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.star":
         return starAction ? (
           // projected star action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={starAction.label} title={starAction.label} disabled={starAction.disabled} onClick={() => void starAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={starAction.label} title={starAction.label} disabled={starAction.disabled} onClick={footerAction(placements, id, "direct", () => void starAction.onSelect())} className={button}>
             <Icon name={starAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.save-as-prompt":
         return savePromptAction ? (
           // projected saved-prompt action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={savePromptAction.label} title={savePromptAction.label} onClick={() => void savePromptAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={savePromptAction.label} title={savePromptAction.label} onClick={footerAction(placements, id, "direct", () => void savePromptAction.onSelect())} className={button}>
             <Icon name={savePromptAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.edit":
         return editAction ? (
           // projected edit action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={editAction.label} title={editAction.label} onClick={() => void editAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={editAction.label} title={editAction.label} onClick={footerAction(placements, id, "direct", () => void editAction.onSelect())} className={button}>
             <Icon name={editAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.select-text":
         return onSelectText ? (
           // projected text-selection action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={t("chat-messageactions.select_text")} title={t("chat-messageactions.select_text")} onClick={onSelectText} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={t("chat-messageactions.select_text")} title={t("chat-messageactions.select_text")} onClick={footerAction(placements, id, "direct", onSelectText)} className={button}>
             <Icon name="read" size={14} />
           </button>
         ) : null;
       case "core/message.use-as-context":
         return contextAction ? (
           // projected use-as-context action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={contextAction.label} title={contextAction.label} onClick={() => void contextAction.onSelect()} className={button}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={contextAction.label} title={contextAction.label} onClick={footerAction(placements, id, "direct", () => void contextAction.onSelect())} className={button}>
             <Icon name={contextAction.icon} size={14} />
           </button>
         ) : null;
       case "core/message.delete":
         return deleteAction ? (
           // projected delete action on the touch footer
-          <button key={id} type="button" data-ui-placement={id} aria-label={deleteAction.label} title={deleteAction.label} onClick={() => void deleteAction.onSelect()} className={cx(button, "hover:text-red")}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={deleteAction.label} title={deleteAction.label} onClick={footerAction(placements, id, "direct", () => void deleteAction.onSelect())} className={cx(button, "hover:text-red")}>
             <Icon name={deleteAction.icon} size={14} />
           </button>
         ) : null;
@@ -1072,7 +1086,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
     ? [
         ...placements.more.flatMap((id) => {
           const found = managedActions.get(id);
-          return found ? [found] : [];
+          return found ? [{ ...found, onSelect: footerAction(placements, id, "overflow", found.onSelect) }] : [];
         }),
         // Keep #21695 same-language reply translation reachable in More when translate is pinned without an inline button.
         ...(placements.visibility["core/message.translate"] === "pinned" && !translation && managedActions.has("core/message.translate")
@@ -1141,7 +1155,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
             data-ui-placement={id}
             aria-label={copyLabel}
             title={copyLabel}
-            onClick={() => void runCopy()}
+            onClick={footerAction(placements, id, "direct", () => void runCopy())}
             className={cx(BUTTON, !copied && "hover:text-ink")}
           >
             <Icon name={copied ? "check" : "copy"} size={14} />
@@ -1150,7 +1164,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
       case "core/message.fork":
         return branch ? (
           // projected inline fork action
-          <button key={id} type="button" data-ui-placement={id} aria-label={branch.label} title={branch.label} onClick={() => void branch.onSelect()} className={cx(BUTTON, "hover:text-ink")}>
+          <button key={id} type="button" data-ui-placement={id} aria-label={branch.label} title={branch.label} onClick={footerAction(placements, id, "direct", () => void branch.onSelect())} className={cx(BUTTON, "hover:text-ink")}>
             <Icon name={branch.icon} size={14} />
           </button>
         ) : null;
@@ -1167,7 +1181,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
             aria-pressed={pinControl.pinned}
             aria-label={pinControl.label}
             title={pinControl.label}
-            onClick={pinControl.toggle}
+            onClick={footerAction(placements, id, "direct", pinControl.toggle)}
             className={cx(BUTTON, pinControl.pinned ? "text-accent-ink hover:text-accent-ink" : "hover:text-ink")}
           >
             <Icon name="pin" size={14} className={pinControl.pinned ? "fill-current" : undefined} />
@@ -1192,7 +1206,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
             aria-label={action.label}
             title={action.label}
             disabled={action.disabled}
-            onClick={() => void action.onSelect()}
+            onClick={footerAction(placements, id, "direct", () => void action.onSelect())}
             className={cx(BUTTON, action.danger ? "hover:text-red" : "hover:text-ink", "disabled:opacity-50")}
           >
             <Icon name={action.icon} size={14} />
@@ -1208,7 +1222,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
             data-ui-placement={id}
             aria-label={t("chat-messageactions.select_text")}
             title={t("chat-messageactions.select_text")}
-            onClick={onSelectText}
+            onClick={footerAction(placements, id, "direct", onSelectText)}
             className={cx(BUTTON, "hover:text-ink")}
           >
             <Icon name="read" size={14} />

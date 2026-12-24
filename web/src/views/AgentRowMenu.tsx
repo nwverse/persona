@@ -1,4 +1,5 @@
 // Actions and node controls for an Agent row's menu, loaded on first open.
+import { placementAction } from "../lib/ui-placement-activation";
 import { useEffect, useMemo } from "react";
 import { t } from "../i18n";
 import { offerSessionDelete } from "../lib/agent-archives";
@@ -23,7 +24,7 @@ import { PHONE, useMedia } from "../lib/viewport";
 import { copyText, toast, type MenuItem } from "../ui/atoms";
 import { archiveCloseItems, runControlled } from "./agent-menu-layout";
 import { isSpatialUi, openAgentSpatial, type AgentRowMenuItemsOptions, type AgentRowMenuProps, type NoticeTone } from "./AgentMenus";
-import { AGENT_ROW_PROMOTE_UNREAD, AGENT_ROW_SELECT, applyAgentRowMenuPlacements, projectAgentRowMenu } from "./agents/agent-row-menu-placements";
+import { AGENT_ROW_MENU_KEY_TO_ID, AGENT_ROW_PROMOTE_UNREAD, AGENT_ROW_SELECT, applyAgentRowMenuPlacements, projectAgentRowMenu } from "./agents/agent-row-menu-placements";
 import { isSelectableAgentSession } from "../lib/agent-selection-key";
 import { isMovedToAgents } from "../lib/conversation-placement";
 import { preloadSessionDialogs } from "./chat/SessionDialogs";
@@ -179,7 +180,11 @@ export function agentRowMenuItems(
       onSelect: () => o.onSelectRow!(s),
     });
   }
-  return applyAgentRowMenuPlacements(items, projected);
+  return applyAgentRowMenuPlacements(items, projected).map((item) => {
+    const id = AGENT_ROW_MENU_KEY_TO_ID[item.key];
+    if (!id || !item.onSelect || !o.formFactor) return item;
+    return { ...item, onSelect: placementAction(o.formFactor, "core/agents.row-menu", id, "direct", item.onSelect) };
+  });
 }
 
 async function unlinkTodo(s: Session, todo: string, onNotice?: (message: string, tone: NoticeTone) => void) {

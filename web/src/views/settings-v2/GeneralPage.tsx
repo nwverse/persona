@@ -40,6 +40,7 @@ import { LarkAvatar } from "../inbox/InboxParts";
 import { useNavPages } from "../SidebarParts";
 import { AccountLanguageRow } from "../settings/AccountLanguageRow";
 import { DevModeRows } from "../settings/DevModeSettings";
+import { PlacementUsageRows } from "./PlacementUsageRows";
 import { ReplyMotionPreview, TranslationDisplayPreview } from "../settings/GeneralSettingPreviews";
 import { LanguageRow } from "../settings/LanguageRow";
 import {
@@ -525,6 +526,7 @@ function AboutPersonaCard() {
           github.com/nwverse/persona
         </a>
       </Row>
+      <PlacementUsageRows />
       <DevModeRows />
     </Group>
   );

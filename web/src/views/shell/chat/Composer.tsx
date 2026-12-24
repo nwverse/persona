@@ -1,3 +1,4 @@
+import { placementAction, recordPlacementUse } from "../../../lib/ui-placement-activation";
 import { conversationDeletionScope, conversationKeyDeleted } from "../../../lib/conversation-deleted";
 import { storedValue } from "../../../lib/compatibility";
 // Beautiful UI's Prompt Bar, wired to a session: multi-line input, / commands, @ files and sessions, image attachments
@@ -1219,6 +1220,7 @@ function ComposerBody({
     if (!alive() || !canWriteDraft()) return;
     if (!input.current) return;
     if (item.manager !== shownManager() || item.generation !== privatePlacementsGeneration()) return;
+    recordPlacementUse(placementFormFactor, "core/composer.saved-prompts", item.placementId, "direct");
     fillDraft(readInlineDraft(item.text), true);
   };
   const typed = Boolean(draft.trim() || pastedBlocks.length || hasAttachments || contexts.length || quote);
@@ -1227,6 +1229,9 @@ function ComposerBody({
   // an empty box and an idle agent: a primary action takes the send button's place (it would be off anyway), as on iOS
   const roundAction = Boolean(action?.primary) && !canSend && !preparingImages && !(working && onStop) && !blocked && !disabled;
   const actionAttrs = action ? { "data-ui-placement": action.placementId, ...action.attributes } : undefined;
+  const runModuleAction = action?.placementId
+    ? placementAction(placementFormFactor, "core/composer.trailing-actions", action.placementId, "direct", action.onClick)
+    : action?.onClick;
   const actionNode = action && !roundAction ? (
     // renders the composer's module action slot
     <button
@@ -1236,7 +1241,7 @@ function ComposerBody({
       {...actionAttrs}
       aria-label={action.name}
       title={action.label}
-      onClick={action.onClick}
+      onClick={runModuleAction}
       className={cx(TOOL, action.primary ? "text-ink-2" : "text-ink-3")}
     >
       <Icon name={action.icon} size={15} stroke={2} />
@@ -2017,7 +2022,7 @@ function ComposerBody({
               {...action!.attributes}
               aria-label={action!.name}
               title={action!.label}
-              onClick={action!.onClick}
+              onClick={runModuleAction}
               className={ROUND}
               style={{ animation: `pop-in 200ms ${EASE} both` }}
             >

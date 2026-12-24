@@ -367,7 +367,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; allowNotModified?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
+type ApiOptions = RequestInit & { passiveReport?: boolean; json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; allowNotModified?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 type CallOptions = ApiOptions & { timeout?: number; lane?: "background" };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
@@ -504,9 +504,9 @@ async function call<T>(path: string, init: CallOptions, binary: boolean): Promis
   if (isRequestBlockedByCompat(method, requestPath)) {
     return Promise.reject(compatBlockedError(requestPath));
   }
-  if (!read) inFlightGets.clear();
+  if (!read && !init.passiveReport) inFlightGets.clear();
   const limit = timeout ?? (read ? READ_TIMEOUT_MS : 0);
-  const canDedupe = !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
+  const canDedupe = !init.passiveReport && !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
   const context = read && lane === "background" ? backgroundContext(requestPath, rest) : undefined;
   if (context) rest.priority ??= "low";
   if (canDedupe) return callSharedGet<T>(requestPath, rest, limit, context);
@@ -520,7 +520,7 @@ async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, re
       checkContext?.();
       return await request<T>(path, init, binary);
     } finally {
-      if (!read) inFlightGets.clear();
+      if (!read && !init.passiveReport) inFlightGets.clear();
     }
   }
   // The caller's own signal still aborts as before (an AbortError); only the time running out becomes HubTimeoutError.
@@ -550,7 +550,7 @@ async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, re
   } catch (e) {
     throw late && isAbort(e) ? new HubTimeoutError() : e;
   } finally {
-    if (!read) inFlightGets.clear();
+    if (!read && !init.passiveReport) inFlightGets.clear();
     clearTimeout(timer);
     outer?.removeEventListener("abort", forward);
   }
@@ -745,7 +745,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
+  const { onResponse, passiveReport, isAuthContextCurrent, readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;
@@ -764,6 +764,10 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     // a breadcrumb for an error report: the method, the path's pattern (no ids, no query) and that it did not get there
     if (!isAbort(e)) requestCrumb(method, path, 0);
     throw unreachable(e);
+  }
+  // Droppable background reports never initiate sign-in recovery or clear the user's session.
+  if (passiveReport && (!res.ok || intercepted(res))) {
+    throw new ApiError(res.status, res.statusText, {}, false);
   }
   // Hand a 304 to the caller that sent a validator or opted into handling a stray 304.
   const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));

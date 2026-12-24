@@ -312,6 +312,28 @@ const publicStore = createPlacementStore({
 let hubConnected = false;
 let hubScope: string | undefined;
 let hubReadable = false;
+let usageOwner: UIPlacementOwnerRef | undefined;
+let usageRuntime: typeof import("./ui-placement-usage") | undefined;
+let cancelUsageStart: (() => void) | undefined;
+
+function syncUsage() {
+  const manager = shownManager();
+  const source = privateSourceFor(manager);
+  const privateOwner = source.readable && managerOf(currentRoster(), manager)?.ui_placements_usage_v1
+    ? source.owner : undefined;
+  cancelUsageStart?.();
+  cancelUsageStart = undefined;
+  if (usageRuntime) {
+    usageRuntime.connectUsage(usageOwner, privateOwner);
+  } else if (usageOwner || privateOwner) {
+    cancelUsageStart = whenFirstMessages(() => {
+      void import("./ui-placement-usage").then((runtime) => {
+        usageRuntime = runtime;
+        syncUsage(); // Re-evaluate a selection or credential change during the import.
+      }).catch(() => {});
+    });
+  }
+}
 let assistantGeneration = 0;
 let lastManager = shownManager();
 
@@ -343,6 +365,7 @@ function syncPrivateConnection(forceRefresh = false) {
     lastManager = manager;
   }
   const { owner, readable, reason } = privateSourceFor(manager);
+  syncUsage();
   if (privateStore.listeners.size === 0) {
     const statusChanged = privateStore.retire(reason, true);
     privateStore.publish(owner ? privateStore.cached(owner) : undefined, statusChanged);
@@ -368,6 +391,7 @@ onUIPlacementMessage((message) => {
     hubConnected = true;
     hubScope = owner?.hub_scope;
     hubReadable = readable;
+    usageOwner = readable && Array.isArray(message.features) && message.features.includes("ui_placements_usage_v1") ? owner : undefined;
     syncPrivateConnection(true);
     return;
   }
@@ -391,6 +415,8 @@ const resetHub = () => {
   hubConnected = false;
   hubScope = undefined;
   hubReadable = false;
+  usageOwner = undefined;
+  syncUsage();
 };
 
 onAppSocket((connected) => {
