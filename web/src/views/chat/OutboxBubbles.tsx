@@ -131,7 +131,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && e.checkFailed && !confirming && (
+                {e.inDoubt && e.checkFailed && (
                   <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e, waiting)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
                   </button>
