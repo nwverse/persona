@@ -1024,7 +1024,7 @@ var errUpgradeRecovery = updateprogram.ErrUpgradeRecovery
 
 func (client requestClient) incompatibility(minAppBuild, minClientProtocol int) (string, error) {
 	return updateprogram.ClientIncompatibility(minAppBuild, minClientProtocol, updateprogram.BuildInfo{
-		Platform: client.Platform, Build: client.Build,
+		Platform: client.Platform, Channel: client.Channel, Build: client.Build,
 		ClientProtocol: client.ClientProtocol, MinHubProtocol: client.MinHubProtocol,
 	})
 }
