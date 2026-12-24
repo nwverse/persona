@@ -21,7 +21,7 @@ import { keepPreview, keptPreview } from "../../lib/panel-memory";
 import { navigate } from "../../lib/router";
 import { hubHas, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
-import { Button, copyText, cx, Dialog, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { Button, cx, Dialog, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { SelectListbox } from "../../ui/SelectListbox";
@@ -420,7 +420,7 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
               <div className="flex items-center gap-2">
                 {!servers?.error && (
                   // copies launch.json setup example in empty state
-                  <Button icon="copy" onClick={() => void copyText(LAUNCH_EXAMPLE, { done: t("preview.copied_example") })}>
+                  <Button icon="copy" onClick={() => void navigator.clipboard?.writeText(LAUNCH_EXAMPLE).then(() => toast(t("preview.copied_example"), "ok"))}>
                     {t("preview.copy_example")}
                   </Button>
                 )}
