@@ -6,6 +6,7 @@
 import { BASE } from "./base";
 import { contentTypeEssence } from "./error-hook";
 import { restoreImportLink } from "./import-link";
+import { noteSignInRecovered, preserveForSignInReload } from "./sign-in-preservation";
 
 export const RELOAD_GUARD_MS = 60_000;
 export const EDGE_AUTH_ERROR_CODE = "edge_auth_required";
@@ -51,10 +52,19 @@ export function intercepted(r: Pick<Response, "type" | "redirected" | "status" |
   return EDGE_AUTH_STATUSES.has(r.status) && !hubRequestId(r) && !jsonContentType(r.headers);
 }
 
-/** Reloads the page once (within the guard window) so the layer in front can redirect to its sign-in. */
-export function reloadForSignIn(now = Date.now(), storage: Pick<Storage, "getItem" | "setItem"> | undefined = safeStorage(), reload: () => void = () => location.reload()): boolean {
+/** Reloads the page once (within the guard window) so the layer in front can redirect to its sign-in.
+ *  Unsaved drafts and in-flight payloads get a synchronous flush first. If anything is still held here, the reload is
+ *  deferred and the persistent sign-in notice takes over; `force` is only for that notice's explicit action after its
+ *  asynchronous writes have finished. */
+export function reloadForSignIn(
+  now = Date.now(),
+  storage: Pick<Storage, "getItem" | "setItem"> | undefined = safeStorage(),
+  reload: () => void = () => location.reload(),
+  force = false,
+): boolean {
+  if (!force && !preserveForSignInReload()) return false;
   const last = Number(storage?.getItem(KEY) ?? 0);
-  if (last && now - last < RELOAD_GUARD_MS) return false;
+  if (!force && last && now - last < RELOAD_GUARD_MS) return false;
   try {
     storage?.setItem(KEY, String(now));
   } catch {
@@ -112,8 +122,10 @@ export async function probeEdge(
     const r = await fetcher(`${BASE}/api/v1/health`, { redirect: "manual", cache: "no-store", ...(signal ? { signal } : {}) });
     if (stale()) return false;
     if (intercepted(r)) return reloadForSignIn();
-    if (r.status < 500) await answered?.();
-    else {
+    if (r.status < 500) {
+      noteSignInRecovered();
+      await answered?.();
+    } else {
       const reason = await readProbeError(r);
       if (!stale()) onServerError?.(reason);
     }

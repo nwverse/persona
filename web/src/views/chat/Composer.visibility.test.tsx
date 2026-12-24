@@ -5,6 +5,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, type Outgoing } from "../shell/chat/Composer";
+import { addContext, newContext } from "../../lib/links";
+import { addQuote } from "../../lib/drafts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,6 +74,17 @@ describe("Composer draft flush on visibilitychange", () => {
     expect(removeItem).not.toHaveBeenCalled();
     setItem.mockRestore();
     removeItem.mockRestore();
+  });
+
+  it("flushes context refs and quote metadata together with the draft when hidden", () => {
+    render("payloads");
+    addContext("payloads", newContext("context", "Synthetic document", "/synthetic/doc", "Synthetic excerpt"));
+    addQuote("payloads", { text: "Synthetic quoted words" }, false);
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    setVisibility("hidden");
+    expect(setItem).toHaveBeenCalledWith("context:payloads", expect.stringContaining("Synthetic document"));
+    expect(setItem).toHaveBeenCalledWith("quote:payloads", expect.stringContaining("Synthetic quoted words"));
+    setItem.mockRestore();
   });
 
   it("removes its visibility listener when the box unmounts", () => {

@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { hubRequestId, intercepted, probeEdge, reloadForSignIn, RELOAD_GUARD_MS } from "./edge-auth";
 import { dropImportLink, holdImportLink } from "./import-link";
+import { dismissSignInRequired, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
 
 const res = (status: number, type = "basic", ct = "application/json", redirected = false, extra: Record<string, string> = {}) => ({ status, type, redirected, headers: new Headers({ "Content-Type": ct, ...extra }) }) as unknown as Response;
 const store = () => {
@@ -79,6 +80,24 @@ describe("reloading for the sign-in", () => {
     const broken = { getItem: () => null, setItem: () => { throw new Error("full"); } };
     expect(reloadForSignIn(1, broken, reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
+  });
+  it("flushes held work and defers the synchronous reload until the notice's explicit action", () => {
+    const flush = vi.fn();
+    const unregister = registerSignInPreserver({ flush, hasWork: () => true });
+    const s = store();
+    const reload = vi.fn();
+    try {
+      expect(reloadForSignIn(1_000, s, reload)).toBe(false);
+      expect(flush).toHaveBeenCalledOnce();
+      expect(reload).not.toHaveBeenCalled();
+      expect(signInPreservationState().required).toBe(true);
+      expect(s.getItem("persona.edge-reload")).toBeNull();
+    } finally {
+      unregister();
+    }
+    dismissSignInRequired();
+    expect(reloadForSignIn(1_000, s, reload)).toBe(true);
+    expect(reload).toHaveBeenCalledOnce();
   });
 });
 

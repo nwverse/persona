@@ -125,7 +125,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                     {t("chat-outboxbubbles.open_terminal")}
                   </button>
                 )}
-                {canRetry && !e.inDoubt && e.clearable !== undefined && (
+                {canRetry && !e.inDoubt && e.clearable !== undefined && !e.lostImages && (
                   <button type="button" onClick={() => void retryOutbox(mid, sid, e.id, e.clearable)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
@@ -145,7 +145,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.resend")}
                   </button>
                 )}
-                {!e.inDoubt && canRetry && (
+                {!e.inDoubt && canRetry && !e.lostImages && (
                   <button type="button" onClick={() => void retryOutbox(mid, sid, e.id)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {e.afterRewind && retrySendLabel ? retrySendLabel : t("chat-outboxbubbles.retry")}
                   </button>

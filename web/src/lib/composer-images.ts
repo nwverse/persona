@@ -9,6 +9,7 @@ import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
 import type { PictureSlice } from "./image-slices";
 import { MountReferences } from "./mount-references";
+import { registerSignInPreserver } from "./sign-in-preservation";
 
 export interface Attachment extends DraftImage {
   id: string;
@@ -108,6 +109,7 @@ interface ImageMemoryLimits {
 let memoryLimits: ImageMemoryLimits = { maxDrafts: 30, maxBytes: 64 * 1024 * 1024 };
 const drafts = new Map<string, ImageDraft>();
 const preparingDrafts = new Map<string, PreparingDraft>();
+const diskWrites = new Set<Promise<void>>();
 const preparingKeys = new Map<string, string>();
 const tileOrder = new Map<string, number>();
 let tileSeq = 0;
@@ -274,19 +276,24 @@ function putDraft(key: string, images: Attachment[]): ImageDraft {
 }
 
 // A later mutation supersedes both reads and writes, even if the draft is empty again by the time the read returns.
-async function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>) {
-  const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
-  draft.pending++;
-  try {
-    const store = await loadDisk();
-    if (current()) await work(store, current);
-  } catch {
-    // Storage is optional. The live draft is still usable.
-  } finally {
-    draft.pending--;
-    if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
-    trimComposerImageMemory();
-  }
+function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>): Promise<void> {
+  const run = (async () => {
+    const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
+    draft.pending++;
+    try {
+      const store = await loadDisk();
+      if (current()) await work(store, current);
+    } catch {
+      // Storage is optional. The live draft is still usable.
+    } finally {
+      draft.pending--;
+      if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
+      trimComposerImageMemory();
+    }
+  })();
+  diskWrites.add(run);
+  void run.finally(() => diskWrites.delete(run));
+  return run;
 }
 
 export function hydrateComposerImages(key: string) {
@@ -342,6 +349,12 @@ export function setComposerImages(key: string, images: Attachment[]) {
   releaseAttachments(previous, new Set(images.flatMap(({ url, edited }) => edited ? [url, edited.source] : [url])));
   pruneTileOrder(previous, new Set(images.map((image) => image.id)));
   put(key, images);
+}
+
+/** Ensure the current attachment snapshot is on its way to disk before a page-hide or deferred reload. */
+export function flushComposerImages(key: string) {
+  const images = getComposerImages(key);
+  if (images.length) put(key, images);
 }
 
 export function moveComposerImages(from: string, to: string) {
@@ -441,9 +454,18 @@ function clearOwner() {
   if (changed) emit();
 }
 
+registerSignInPreserver({
+  flush() {
+    for (const [key, draft] of [...drafts]) if (draft.images.length) put(key, draft.images);
+  },
+  hasWork() {
+    return preparingDrafts.size > 0 || [...drafts.values()].some((draft) => draft.images.length > 0) || imageDraftMarkers().length > 0;
+  },
+  pending: () => Promise.allSettled([...diskWrites]).then(() => undefined),
+});
+
 if (typeof window === "undefined") onCredentialChange(clearOwner);
-else {
-  subscribeCredentialOwner(clearOwner);
+else {  subscribeCredentialOwner(clearOwner);
   window.addEventListener("storage", (e) => {
     if (e.key === null) {
       let changed = false;
