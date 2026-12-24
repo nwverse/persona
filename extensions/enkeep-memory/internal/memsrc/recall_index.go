@@ -77,7 +77,7 @@ type RecallIndexOptions struct {
 	HardRedlines     []string
 }
 
-// DefaultRecallIndexOptions returns the shard defaults (60/40 hard, 20/15
+// DefaultRecallIndexOptions returns the default caps (60/40 hard, 20/15
 // first-batch focus).
 func DefaultRecallIndexOptions() RecallIndexOptions {
 	return RecallIndexOptions{
@@ -96,7 +96,32 @@ type RecallIndexStats struct {
 	OtherAdmitted    int
 	WorkflowRejected map[string]int
 	ToolRejected     map[string]int
+	OtherRejected    map[string]int
 	EstimatedBytes   int
+}
+
+// Per-kind absolute hot-index ceilings for the four non-workflow/tool kinds.
+// Together with 60 workflow + 40 tool cards they keep the retained index well
+// under the 200 KB heap budget even when every kind is populated.
+const (
+	RecallStanceHardCap     = 12
+	RecallRuleScopedHardCap = 12
+	RecallEntityHardCap     = 24
+	RecallPersonHardCap     = 12
+)
+
+func otherKindHardCap(kind string) int {
+	switch NormalizeRecallKind(kind) {
+	case RecallKindStanceTension:
+		return RecallStanceHardCap
+	case RecallKindRuleScoped:
+		return RecallRuleScopedHardCap
+	case RecallKindEntityFact:
+		return RecallEntityHardCap
+	case RecallKindPersonProfile:
+		return RecallPersonHardCap
+	}
+	return 0
 }
 
 // RecallIndex is the bounded, read-mostly hot projection. Build once after
@@ -136,16 +161,24 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		stats: RecallIndexStats{
 			WorkflowRejected: map[string]int{},
 			ToolRejected:     map[string]int{},
+			OtherRejected:    map[string]int{},
 		},
 		day:     day,
 		builtAt: time.Now(),
 	}
 
-	var workflows, tools, others []RecallItem
+	var workflows, tools []RecallItem
+	othersByKind := map[string][]RecallItem{
+		RecallKindStanceTension: {},
+		RecallKindRuleScoped:    {},
+		RecallKindEntityFact:    {},
+		RecallKindPersonProfile: {},
+	}
 	for _, src := range sources {
 		if src.Tombstoned || src.Rejected {
 			idx.stats.WorkflowRejected["tombstone"]++
 			idx.stats.ToolRejected["tombstone"]++
+			idx.stats.OtherRejected["tombstone"]++
 			continue
 		}
 		kind := deriveSourceKind(src)
@@ -163,8 +196,11 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 				idx.stats.ToolRejected[reason]++
 			}
 		default:
-			if it, ok := projectOther(src, kind); ok {
-				others = append(others, it)
+			if it, reason, ok := projectOther(src, kind); ok {
+				k := NormalizeRecallKind(kind)
+				othersByKind[k] = append(othersByKind[k], it)
+			} else {
+				idx.stats.OtherRejected[reason]++
 			}
 		}
 	}
@@ -188,6 +224,23 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		tools = tools[:tCap]
 	}
 
+	// Gate 6 for the other four kinds: rank then apply each explicit hard cap.
+	otherOrder := []string{
+		RecallKindStanceTension, RecallKindRuleScoped, RecallKindEntityFact, RecallKindPersonProfile,
+	}
+	var others []RecallItem
+	for _, k := range otherOrder {
+		arr := rankProjection(othersByKind[k])
+		cap := otherKindHardCap(k)
+		if len(arr) > cap {
+			idx.stats.OtherRejected["capacity"] += len(arr) - cap
+			arr = arr[:cap]
+		}
+		others = append(others, arr...)
+	}
+
+	// items is built once and treated as immutable after this point; SelectRecall
+	// reads the backing slice directly via ItemsView to avoid a per-call copy.
 	idx.items = make([]RecallItem, 0, len(workflows)+len(tools)+len(others))
 	idx.items = append(idx.items, workflows...)
 	idx.items = append(idx.items, tools...)
@@ -197,16 +250,33 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 	idx.stats.OtherAdmitted = len(others)
 	idx.stats.EstimatedBytes = estimateIndexBytes(idx.items)
 
-	// O(1) tool-error inverted index keyed by scope + signature.
+	// O(1) tool-error inverted index keyed by normalized scope + signature.
+	// Besides the full normalized signature, index bounded token-prefixes so a
+	// concise curated fingerprint (e.g. "not_a_git_repository") matches a
+	// longer derived pitfall signature. Every lookup remains a map get.
 	for i := range idx.items {
 		it := idx.items[i]
 		if NormalizeRecallKind(it.Kind) != RecallKindToolPitfall || it.Triggers == nil {
 			continue
 		}
 		for _, scope := range it.Triggers.ToolScopes {
-			sk := strings.ToLower(strings.TrimSpace(scope))
+			sk := normalizeToolScope([]string{scope})
+			if sk == "" {
+				continue
+			}
+			sigs := map[string]bool{}
 			for _, sig := range it.Triggers.ErrorSigs {
-				key := sk + "|" + strings.ToLower(strings.TrimSpace(sig))
+				sg := NormalizeErrorSignature(sig)
+				if sg == "" {
+					continue
+				}
+				sigs[sg] = true
+				for _, p := range signaturePrefixes(sg) {
+					sigs[p] = true
+				}
+			}
+			for sg := range sigs {
+				key := sk + "|" + sg
 				idx.errorIndex[key] = append(idx.errorIndex[key], i)
 			}
 		}
@@ -216,7 +286,7 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 	return idx
 }
 
-// Items returns a copy of the projected items.
+// Items returns a defensive copy of the projected items.
 func (i *RecallIndex) Items() []RecallItem {
 	if i == nil {
 		return nil
@@ -226,6 +296,17 @@ func (i *RecallIndex) Items() []RecallItem {
 	out := make([]RecallItem, len(i.items))
 	copy(out, i.items)
 	return out
+}
+
+// ItemsView returns the immutable backing slice. The caller must not mutate
+// it; the index never changes after publication.
+func (i *RecallIndex) ItemsView() []RecallItem {
+	if i == nil {
+		return nil
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.items
 }
 
 // Stats returns the projection statistics.
@@ -248,12 +329,18 @@ func (i *RecallIndex) Catalog() RecallCatalogData {
 	return i.catalog
 }
 
-// LookupToolError performs the O(1) precise inverted-index lookup.
+// LookupToolError performs the O(1) precise inverted-index lookup. Both the
+// scope and signature are normalized with the same helpers used at build time.
 func (i *RecallIndex) LookupToolError(scope, sig string) (RecallItem, bool) {
 	if i == nil {
 		return RecallItem{}, false
 	}
-	key := strings.ToLower(strings.TrimSpace(scope)) + "|" + strings.ToLower(strings.TrimSpace(sig))
+	sk := normalizeToolScope([]string{scope})
+	sg := NormalizeErrorSignature(sig)
+	if sk == "" || sg == "" {
+		return RecallItem{}, false
+	}
+	key := sk + "|" + sg
 	i.mu.RLock()
 	idxs := i.errorIndex[key]
 	i.mu.RUnlock()
@@ -331,7 +418,7 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
 		return RecallItem{}, "domain_health", false
 	}
 	dom := normalizeDomain(s.Domain)
@@ -350,12 +437,11 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 		return RecallItem{}, "evidence_weak", false
 	}
 
-	// Gate 5: conflict / timeliness.
-	if s.AgainstCount > 0 && s.CounterCount > 0 {
-		against := float64(s.AgainstCount) / float64(s.CounterCount+s.AgainstCount)
-		if against >= 0.3 {
-			return RecallItem{}, "conflict_ratio", false
-		}
+	// Gate 5: conflict / timeliness. e.Counters are counter-example references
+	// (against the entry), so both verdict "wrong" counts and CounterCount are
+	// opposition. Ratio is opposition over the total observed sample.
+	if againstRatio(s) >= 0.3 {
+		return RecallItem{}, "conflict_ratio", false
 	}
 	if conflictsWithHardRedline(s, opts.HardRedlines) {
 		return RecallItem{}, "hard_redline_overlap", false
@@ -476,7 +562,7 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
 		return RecallItem{}, "domain_health", false
 	}
 	if containsSecretPattern(blob) {
@@ -490,18 +576,24 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 		return RecallItem{}, "evidence_weak", false
 	}
 
+	// Gate 5: unresolved counter-evidence / conflict ratio.
+	if againstRatio(s) >= 0.3 {
+		return RecallItem{}, "conflict_ratio", false
+	}
+
 	// Gate 5: recent validation within 90 days.
 	last := firstNonEmpty(s.LastDay, s.UpdatedAt)
 	if !withinDays(last, day, 90) {
 		return RecallItem{}, "stale_90d", false
 	}
 
-	// Rendering cap: single antidote <=256 B.
+	// Rendering cap: single antidote <=256 B, enforced by the same helper the
+	// engine uses so the hard limit can never be bypassed.
 	text := strings.TrimSpace(firstNonEmpty(s.Pitfall, s.Text))
 	if len(text) > 120 {
 		text = truncateBytes(text, 120)
 	}
-	do := truncateBytes(fix, RecallToolErrorItemMaxBytes-len(text)-16)
+	do := truncateBytes(fix, RecallToolErrorItemMaxBytes-len(text)-4)
 	it := RecallItem{
 		ID:         s.ID,
 		Text:       text,
@@ -521,19 +613,46 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 			Entities:   normalizeEntities(s.Entities),
 		},
 	}
-	if renderBytes(it) > RecallToolErrorItemMaxBytes {
-		it.DoInstead = truncateBytes(it.DoInstead, RecallToolErrorItemMaxBytes-len(it.Text)-4)
-	}
+	it = capToolErrorItem(it)
 	return it, "", true
 }
 
-func projectOther(s RecallSource, kind string) (RecallItem, bool) {
+// againstRatio returns opposition / total observed sample. e.Counters are
+// counter-example references (against the entry); verdict "wrong" counts are
+// opposition too. Count is the positive occurrence count.
+func againstRatio(s RecallSource) float64 {
+	against := s.AgainstCount + s.CounterCount
+	total := s.Count + against
+	if total <= 0 {
+		return 0
+	}
+	return float64(against) / float64(total)
+}
+
+// projectOther applies the shared safety gates to the four remaining kinds.
+// It returns a machine-readable rejection reason so callers can count it.
+func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	text := strings.TrimSpace(s.Text)
 	if text == "" {
-		return RecallItem{}, false
+		return RecallItem{}, "empty_text", false
 	}
-	if hasHealthCategory(s.Categories) {
-		return RecallItem{}, false
+	if s.Tombstoned || s.Rejected {
+		return RecallItem{}, "tombstone", false
+	}
+	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited && !s.Confirmed {
+		return RecallItem{}, "speaker_ai_only", false
+	}
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+		return RecallItem{}, "domain_health", false
+	}
+	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
+		return RecallItem{}, "privacy_secret", false
+	}
+	if reason, bad := workflowNoiseBlacklisted(s); bad {
+		return RecallItem{}, reason, false
+	}
+	if againstRatio(s) >= 0.3 {
+		return RecallItem{}, "conflict_ratio", false
 	}
 	it := RecallItem{
 		ID:         s.ID,
@@ -552,7 +671,7 @@ func projectOther(s RecallSource, kind string) (RecallItem, bool) {
 			TaskHint: truncateBytes(strings.TrimSpace(s.TaskHint), RecallMaxHintBytes),
 		},
 	}
-	return it, true
+	return it, "", true
 }
 
 // ---- catalog summary (value-free) ----
@@ -612,10 +731,26 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 	proj := map[string]bool{}
 	people, stance, dims := 0, 0, 0
 	for _, s := range sources {
+		// The catalog is value-free but must never advertise tombstones,
+		// rejected or health-domain material.
+		if s.Tombstoned || s.Rejected {
+			continue
+		}
+		if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+			continue
+		}
 		for _, e := range s.Entities {
-			if strings.HasPrefix(strings.ToLower(e), "project:") {
-				proj[strings.TrimPrefix(strings.ToLower(e), "project:")] = true
+			le := strings.ToLower(strings.TrimSpace(e))
+			if !strings.HasPrefix(le, "project:") {
+				continue
 			}
+			slug := sanitizeCatalogToken(strings.TrimPrefix(le, "project:"))
+			// Only work/general project slugs are advertised; life projects
+			// stay out of the work-facing catalog.
+			if slug == "" || normalizeDomain(s.Domain) == WireDomainLife {
+				continue
+			}
+			proj[slug] = true
 		}
 		if s.Facet == "people" || s.Kind == RecallKindPersonProfile {
 			people++
@@ -765,6 +900,20 @@ func NormalizeErrorSignature(raw string) string {
 		}
 	}
 	return strings.Trim(b.String(), "_")
+}
+
+// signaturePrefixes returns bounded token-boundary prefixes (>=3 tokens) of a
+// normalized signature so a concise fingerprint matches a longer derived one.
+func signaturePrefixes(sig string) []string {
+	tokens := strings.Split(sig, "_")
+	if len(tokens) < 3 {
+		return nil
+	}
+	out := make([]string, 0, len(tokens)-2)
+	for n := 3; n <= len(tokens); n++ {
+		out = append(out, strings.Join(tokens[:n], "_"))
+	}
+	return out
 }
 
 func firstNonEmpty(vals ...string) string {

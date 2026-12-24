@@ -232,6 +232,8 @@ type app struct {
 	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
 	recallSessMu sync.Mutex
 	recallSess   map[string]*recallSessionState
+	// recallMaxSessions overrides the default registry cap in tests; 0 uses const.
+	recallMaxSessions int
 	// recallFB is the best-effort append-only miss-recall feedback sink.
 	recallFBmu sync.Mutex
 	recallFB   *recallFeedbackSink

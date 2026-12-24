@@ -92,7 +92,9 @@ func screen(g *gathered, st *store.State, words map[string][]string, corrections
 					// is expanded once; this is the precise antidote path.
 					add(entry.SigRepeat, fmt.Sprintf("contract %s", contract))
 				case f.Errors >= sigRepeatMinConsecutive:
-					add(entry.SigRepeat, fmt.Sprintf("%d errors in %d calls", f.Errors, f.Calls))
+					// Unknown object / no contract: repeated errors stay a retry
+					// signal and must not be upgraded to SigRepeat (snowball guard).
+					add(entry.SigRetry, fmt.Sprintf("%d errors in %d calls", f.Errors, f.Calls))
 				case f.Calls >= 2 || wide:
 					add(entry.SigRetry, fmt.Sprintf("%d errors in %d calls", f.Errors, f.Calls))
 				}
@@ -199,8 +201,9 @@ func knownContractObjects(st *store.State) []string {
 		if e.Facet != entry.Tools || !e.Live() {
 			continue
 		}
-		if strings.TrimSpace(e.Fix) == "" && strings.TrimSpace(e.Pitfall) == "" &&
-			e.User == nil && !e.Pinned {
+		// A contract fingerprint needs a substantive antidote or user
+		// authority; a pitfall note alone is not a verified contract.
+		if strings.TrimSpace(e.Fix) == "" && e.User == nil && !e.Pinned {
 			continue
 		}
 		names := []string{e.Object}
@@ -210,9 +213,17 @@ func knownContractObjects(st *store.State) []string {
 			}
 		}
 		for _, n := range names {
-			if n = strings.ToLower(strings.TrimSpace(n)); len(n) >= 3 {
-				out = append(out, n)
+			n = strings.ToLower(strings.TrimSpace(n))
+			if len(n) < 3 {
+				continue
 			}
+			// Persona's own MCP protocol/parameter errors are handled platform
+			// side and must never act as a local contract fingerprint.
+			if strings.Contains(n, "mcp:persona") || strings.Contains(n, "persona_tool") ||
+				strings.Contains(n, "report_to_supervisor") {
+				continue
+			}
+			out = append(out, n)
 		}
 	}
 	return uniq(out)

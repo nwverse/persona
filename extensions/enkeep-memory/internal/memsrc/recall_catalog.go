@@ -1,7 +1,10 @@
 package memsrc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -19,9 +22,57 @@ const (
 	RecallCatalogID = "recall:catalog"
 )
 
-// catalogLineBudget is the fixed label/frame allowance reserved per line when
-// shrinking detail rows.
-const catalogFrameOverhead = 12
+// RecallCatalogFingerprint returns a deterministic version token for the
+// structured catalog data. It is used as a pool-view cache key component so a
+// Publish-driven catalog change never reuses a stale cached room view.
+func RecallCatalogFingerprint(d *RecallCatalogData) string {
+	if d == nil {
+		return ""
+	}
+	var b strings.Builder
+	writeBuckets := func(prefix string, bs []CatalogBucket) {
+		b.WriteString(prefix)
+		for _, x := range bs {
+			b.WriteString(x.Name)
+			b.WriteByte(':')
+			b.WriteString(strconv.Itoa(x.Count))
+			b.WriteByte(',')
+		}
+		b.WriteByte(';')
+	}
+	writeBuckets("w", d.WorkflowBuckets)
+	writeBuckets("t", d.ToolBuckets)
+	for _, p := range d.TopProjects {
+		b.WriteString(p)
+		b.WriteByte(',')
+	}
+	b.WriteString("|pc=")
+	b.WriteString(strconv.Itoa(d.ProjectCount))
+	b.WriteString("|kp=")
+	b.WriteString(strconv.Itoa(d.KeyPeopleCount))
+	b.WriteString("|vs=")
+	b.WriteString(strconv.Itoa(d.VerifiedStance))
+	b.WriteString("|pd=")
+	b.WriteString(strconv.Itoa(d.PortraitDims))
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:6])
+}
+
+// catalogTextFits renders data within textBudget and enforces the production
+// leak guard. It returns "" when the rendered catalog is unsafe or too large.
+func catalogTextFits(data RecallCatalogData, textBudget int) string {
+	if textBudget < Nucleus4KSeg4CatalogMinBytes {
+		return ""
+	}
+	text := RenderRecallCatalog(data, textBudget)
+	if text == "" || len(text) > textBudget {
+		return ""
+	}
+	if len(catalogLeakScan(text)) != 0 {
+		return ""
+	}
+	return text
+}
 
 // RenderRecallCatalog builds the compact five-line value-free catalog. It
 // always returns text within maxBytes when maxBytes >= MinBytes; for smaller
@@ -77,15 +128,15 @@ func buildFullCatalog(d RecallCatalogData) string {
 		b.WriteString(strings.Join(projects, ","))
 	}
 	b.WriteString(" (total ")
-	b.WriteString(intToStr(d.ProjectCount))
+	b.WriteString(strconv.Itoa(d.ProjectCount))
 	b.WriteByte(')')
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] people/stance: key-people(")
-	b.WriteString(intToStr(d.KeyPeopleCount))
+	b.WriteString(strconv.Itoa(d.KeyPeopleCount))
 	b.WriteString(") verified-stance(")
-	b.WriteString(intToStr(d.VerifiedStance))
+	b.WriteString(strconv.Itoa(d.VerifiedStance))
 	b.WriteString(") self-profile(")
-	b.WriteString(intToStr(maxInt(d.PortraitDims, 10)))
+	b.WriteString(strconv.Itoa(maxInt(d.PortraitDims, 10)))
 	b.WriteString("d, expand-on-demand)")
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] expand: recall matching workflow/tool/project/people handles via memory.recall; never invent slot values")
@@ -118,13 +169,13 @@ func buildCatalogWithoutProjects(d RecallCatalogData) string {
 	b.WriteString(formatBuckets(d.ToolBuckets, 4))
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] active-projects: ")
-	b.WriteString(intToStr(d.ProjectCount))
+	b.WriteString(strconv.Itoa(d.ProjectCount))
 	b.WriteString(" tracked")
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] people/stance: people(")
-	b.WriteString(intToStr(d.KeyPeopleCount))
+	b.WriteString(strconv.Itoa(d.KeyPeopleCount))
 	b.WriteString(") stance(")
-	b.WriteString(intToStr(d.VerifiedStance))
+	b.WriteString(strconv.Itoa(d.VerifiedStance))
 	b.WriteString(") profile(on-demand)")
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] expand via memory.recall handles; no slot values here")
@@ -140,11 +191,11 @@ func buildCatalogCompactBuckets(d RecallCatalogData, wLimit, tLimit int) string 
 	b.WriteString(formatBuckets(d.ToolBuckets, tLimit))
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] projects=")
-	b.WriteString(intToStr(d.ProjectCount))
+	b.WriteString(strconv.Itoa(d.ProjectCount))
 	b.WriteString(" people=")
-	b.WriteString(intToStr(d.KeyPeopleCount))
+	b.WriteString(strconv.Itoa(d.KeyPeopleCount))
 	b.WriteString(" stance=")
-	b.WriteString(intToStr(d.VerifiedStance))
+	b.WriteString(strconv.Itoa(d.VerifiedStance))
 	b.WriteByte('\n')
 	b.WriteString("[Catalog] expand via memory.recall")
 	return b.String()
@@ -160,8 +211,8 @@ func minimalCatalog(d RecallCatalogData) string {
 	for _, bk := range t {
 		tn += bk.Count
 	}
-	return "[Catalog] handles: workflows(" + intToStr(wn) + ") tools(" + intToStr(tn) +
-		") projects(" + intToStr(d.ProjectCount) + ") people(" + intToStr(d.KeyPeopleCount) +
+	return "[Catalog] handles: workflows(" + strconv.Itoa(wn) + ") tools(" + strconv.Itoa(tn) +
+		") projects(" + strconv.Itoa(d.ProjectCount) + ") people(" + strconv.Itoa(d.KeyPeopleCount) +
 		"); expand via memory.recall"
 }
 
@@ -181,7 +232,7 @@ func formatBuckets(buckets []CatalogBucket, limit int) string {
 		if name == "" {
 			continue
 		}
-		parts = append(parts, name+"("+intToStr(b.Count)+")")
+		parts = append(parts, name+"("+strconv.Itoa(b.Count)+")")
 	}
 	if len(parts) == 0 {
 		return "none"
@@ -240,13 +291,18 @@ func AppendRecallCatalogCandidate(cands []Candidate, data *RecallCatalogData) []
 	for _, c := range cands {
 		used += len(c.Text) + residentOverhead
 	}
-	remaining := Nucleus4KContentBudgetBytes - used
-	if remaining < Nucleus4KSeg4CatalogMinBytes {
+	room := Nucleus4KContentBudgetBytes - used
+	// The catalog candidate itself carries residentOverhead, so its text may
+	// use only room-residentOverhead bytes.
+	textBudget := room - residentOverhead
+	if textBudget < Nucleus4KSeg4CatalogMinBytes {
 		return cands
 	}
-	capBytes := minInt(remaining, Nucleus4KSeg4CatalogBytes)
-	text := RenderRecallCatalog(*data, capBytes)
-	if text == "" || len(text) > remaining {
+	if textBudget > Nucleus4KSeg4CatalogBytes {
+		textBudget = Nucleus4KSeg4CatalogBytes
+	}
+	text := catalogTextFits(*data, textBudget)
+	if text == "" || len(text)+residentOverhead > room {
 		return cands
 	}
 	return append(cands, Candidate{
@@ -281,16 +337,16 @@ func appendRecallCatalogSegment(items []item, data *RecallCatalogData) []item {
 		}
 		used += len(t) + residentOverhead
 	}
-	remaining := Nucleus4KContentBudgetBytes - used
-	if remaining < Nucleus4KSeg4CatalogMinBytes {
+	room := Nucleus4KContentBudgetBytes - used
+	textBudget := room - residentOverhead
+	if textBudget < Nucleus4KSeg4CatalogMinBytes {
 		return items
 	}
-	capBytes := remaining
-	if capBytes > Nucleus4KSeg4CatalogBytes {
-		capBytes = Nucleus4KSeg4CatalogBytes
+	if textBudget > Nucleus4KSeg4CatalogBytes {
+		textBudget = Nucleus4KSeg4CatalogBytes
 	}
-	text := RenderRecallCatalog(*data, capBytes)
-	if text == "" || len(text) > remaining {
+	text := catalogTextFits(*data, textBudget)
+	if text == "" || len(text)+residentOverhead > room {
 		return items
 	}
 	ent := &Entry{

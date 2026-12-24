@@ -2,7 +2,7 @@ package memsrc
 
 import "strings"
 
-// Unified recall contract (shard 12-26).
+// Unified recall contract.
 //
 // Every non-permanent dynamic memory is projected onto one isomorphic
 // RecallItem and selected through a single deterministic pipeline. The

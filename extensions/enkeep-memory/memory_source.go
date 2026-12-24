@@ -421,7 +421,7 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 			out.Layers = cleaned
 		}
 	}
-	// Unified recall scene fields (12-26), all optional and hash-participating.
+	// Unified recall scene fields, all optional and hash-participating.
 	out.TaskType = strings.ToLower(strings.TrimSpace(out.TaskType))
 	if len(out.TaskType) > 40 || (out.TaskType != "" && !memsrc.ValidWireEnumToken(out.TaskType)) {
 		return fmt.Errorf("invalid task_type %q", out.TaskType)
@@ -1673,6 +1673,14 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		ActiveSources:     snap.RetiredSources,
 		WireApplicability: active,
 		WireHubReincluded: reincluded,
+	}
+	// Inject the Seg 4 value-free catalog for the nucleus4k warm build so the
+	// cached room view carries it and the catalog cache fingerprint varies
+	// with the projection version.
+	if profile == memsrc.StandingProfileNucleus4K {
+		if cat := a.recallCatalogDataForState(eff); cat != nil {
+			wp.RecallCatalog = cat
+		}
 	}
 	if active {
 		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()

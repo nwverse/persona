@@ -1,6 +1,8 @@
 package memsrc
 
 import (
+	"context"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -8,13 +10,12 @@ import (
 
 // Async light-model refinement hook.
 //
-// Hard revision 1 (11:08) overrides the design's synchronous 1.5-2.5s refine
-// wait: the first shard returns pure-rule results directly (<5ms, zero model
+// The first version returns pure-rule results directly (<5ms, zero model
 // calls). A light-model refine is only reserved as a background parallel hook,
 // disabled by default. Even if a future operator enables it, it must (a) run
 // only in the background, (b) never block context assembly or the first token,
 // (c) leave results for the NEXT round when they are not ready in time, and
-// (d) hard-reject Claude and GPT routes so no new paid channel is introduced.
+// (d) hard-reject Claude and GPT-family routes so no new paid channel appears.
 
 // RecallRefineConfig is the zero-cost default configuration.
 type RecallRefineConfig struct {
@@ -32,15 +33,19 @@ func DefaultRecallRefineConfig() RecallRefineConfig {
 	return RecallRefineConfig{Enabled: false, Route: "", BudgetMS: 0}
 }
 
-// recallForbiddenRouteFragments are hard blocks. Claude is excluded by the
-// 11:08 hard revision even though the older generic no-GPT guard allowed it.
+// recallForbiddenRouteFragments are hard blocks. Claude is excluded even though
+// the older generic no-GPT guard allowed it.
 var recallForbiddenRouteFragments = []string{
 	"gpt", "openai", "codex", "azure", "claude", "anthropic",
 }
 
+// recallOFamilyRe blocks o1..o5 reasoning families when they appear as a whole
+// token (optionally after a / : - _ prefix or before such a separator).
+var recallOFamilyRe = regexp.MustCompile(`(^|[/:\-_])o[1-5]($|[/:\-_])`)
+
 // SanitizeRecallRefineRoute validates a model route for the optional recall
 // refiner. It returns the normalized route and false when the route is empty or
-// belongs to a forbidden family (Claude / GPT / OpenAI / Codex / Azure).
+// belongs to a forbidden family (Claude / GPT / OpenAI / Codex / Azure / o1-o5).
 func SanitizeRecallRefineRoute(route string) (string, bool) {
 	r := strings.ToLower(strings.TrimSpace(route))
 	if r == "" {
@@ -51,14 +56,13 @@ func SanitizeRecallRefineRoute(route string) (string, bool) {
 			return r, false
 		}
 	}
-	// Block o1..o5 style OpenAI reasoning families by token prefix.
-	if len(r) >= 2 && r[0] == 'o' && r[1] >= '1' && r[1] <= '5' {
+	if recallOFamilyRe.MatchString(r) {
 		return r, false
 	}
 	return r, true
 }
 
-// RecallRefiner is the future model call. The default shard ships no
+// RecallRefiner is the future model call. The default implementation ships no
 // implementation (nil); tests inject a fake to prove the async contract.
 type RecallRefiner interface {
 	RefineRecall(req RecallRequest, candidates []RecallItem) ([]string, error)
@@ -126,9 +130,16 @@ func (s *PendingRefineStore) evictLocked(now time.Time) {
 	}
 }
 
+// recallRefineMaxInFlight bounds background refine concurrency so an optional
+// future model hook can never pile up calls or compete with the request path.
+const recallRefineMaxInFlight = 2
+
+var recallRefineSem = make(chan struct{}, recallRefineMaxInFlight)
+
 // LaunchBackgroundRefine starts the optional refiner without blocking. It
 // returns false (and does nothing) when disabled, the route is forbidden, or
 // no refiner is supplied. The caller's SelectRecall result is never affected.
+// A bounded semaphore and a context timeout govern slot acquisition.
 func LaunchBackgroundRefine(cfg RecallRefineConfig, refiner RecallRefiner, req RecallRequest, candidates []RecallItem, store *PendingRefineStore) bool {
 	if !cfg.Enabled || refiner == nil || store == nil {
 		return false
@@ -138,25 +149,27 @@ func LaunchBackgroundRefine(cfg RecallRefineConfig, refiner RecallRefiner, req R
 	}
 	snapshotReq := req
 	snapshotCands := append([]RecallItem(nil), candidates...)
+	wait := time.Duration(cfg.BudgetMS) * time.Millisecond
+	if wait <= 0 || wait > 2500*time.Millisecond {
+		wait = 1500 * time.Millisecond
+	}
 	go func() {
-		// A background refine is best-effort and may simply be dropped.
-		done := make(chan struct{})
-		go func() {
-			ids, err := refiner.RefineRecall(snapshotReq, snapshotCands)
-			if err == nil {
-				store.Store(snapshotReq.SessionID, ids)
-			}
-			close(done)
-		}()
-		wait := time.Duration(cfg.BudgetMS) * time.Millisecond
-		if wait <= 0 || wait > 2500*time.Millisecond {
-			wait = 1500 * time.Millisecond
-		}
+		// Bound how long a background refine waits for a free slot. The
+		// foreground pipeline never waits on this context.
+		acquireCtx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
 		select {
-		case <-done:
-		case <-time.After(wait):
-			// Not ready in time: leave nothing for this round; the next round
-			// picks it up only if the refiner finishes and stores it.
+		case recallRefineSem <- struct{}{}:
+		case <-acquireCtx.Done():
+			return
+		}
+		defer func() { <-recallRefineSem }()
+
+		// Best-effort: a completed result is stored for the next round even if
+		// the background budget elapsed while the call was in flight.
+		ids, err := refiner.RefineRecall(snapshotReq, snapshotCands)
+		if err == nil {
+			store.Store(snapshotReq.SessionID, ids)
 		}
 	}()
 	return true

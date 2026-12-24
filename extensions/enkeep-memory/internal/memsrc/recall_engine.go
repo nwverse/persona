@@ -4,27 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 )
-
-// recallSessionBook tracks per-session anti-repeat state and cumulative
-// tool-error budget. It is safe for one session's sequential calls; the
-// handler owns a registry keyed by session id and serializes access.
-type recallSessionBook struct {
-	injected       map[string]struct{}
-	lineage        map[string]struct{}
-	toolErrorBytes int
-}
-
-func newRecallSessionBook() *recallSessionBook {
-	return &recallSessionBook{
-		injected: map[string]struct{}{},
-		lineage:  map[string]struct{}{},
-	}
-}
 
 // RecallTrace is the deterministic selection trace surfaced in warnings/tests.
 type RecallTrace struct {
@@ -39,7 +24,8 @@ type RecallTrace struct {
 
 // SelectRecall runs the pure-rule unified pipeline. It never performs model
 // calls and is deterministic for a given index/session state. injected holds
-// item ids already delivered to this session (gate 1).
+// item ids (and "lineage:<key>" markers) already delivered to this session
+// (gate 1).
 func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struct{}, now time.Time) RecallResponse {
 	start := time.Now()
 	resp := RecallResponse{Items: []RecallItem{}, Warnings: []string{}}
@@ -57,15 +43,17 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	}
 	req.Trigger = trigger
 
-	// Gate 0: domain hard wall. Health never enters a work/general request;
-	// life facts require the private owner space.
-	eligible := idx.Items()
-	eligible = filterRecallDomain(eligible, req)
+	// Gate 0: domain hard wall. Health never enters automatic recall; life
+	// facts require the private owner space; work requests never pull life.
+	eligible := filterRecallDomain(idx.ItemsView(), req)
 
-	// Explicit expansion path (miss_retry by ids / catalog handle).
+	// Explicit expansion path (miss_retry by ids / catalog handle). It still
+	// passes anti-repeat, dedup and the miss-retry byte cap.
 	if trigger == RecallTriggerMissRetry && (len(req.ItemIDs) > 0 || strings.TrimSpace(req.CatalogHandle) != "") {
-		items := expandRecallExplicit(req, eligible, injected)
-		items = finalizeRecallBudget(items, RecallMissRetryTotalBytes, req.TensionActive, false, tr)
+		candidates := expandRecallExplicit(req, eligible)
+		candidates = filterInjected(candidates, req, injected, tr)
+		candidates = dedupRecallItems(candidates, tr)
+		items := arbitrateRecallBudget(candidates, recallTotalCap(RecallTriggerMissRetry, req.MaxBytes), req.TensionActive, false, tr)
 		resp.Items = items
 		resp.TotalBytes = sumRenderBytes(items)
 		tr.Selected = len(items)
@@ -77,11 +65,7 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	var candidates []RecallItem
 	switch trigger {
 	case RecallTriggerToolError:
-		candidates = selectToolError(req, eligible, tr)
-		// tool_error is an O(1) precise path: at most one antidote.
-		if len(candidates) > 1 {
-			candidates = candidates[:1]
-		}
+		candidates = selectToolErrorO1(req, idx, eligible, tr)
 	case RecallTriggerPhaseShift:
 		candidates = rankRecallCandidates(req, eligible, injected, 12, tr)
 	case RecallTriggerMissRetry:
@@ -103,8 +87,7 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	totalCap := recallTotalCap(trigger, req.MaxBytes)
 	items := arbitrateRecallBudget(candidates, totalCap, req.TensionActive, trigger == RecallTriggerToolError, tr)
 
-	// tool_error single-item cap and per-session cumulative cap are applied by
-	// the handler book; here we enforce the per-item 256 B ceiling.
+	// tool_error enforces the hard per-antidote 256 B ceiling unconditionally.
 	if trigger == RecallTriggerToolError {
 		items = capToolErrorItems(items)
 	}
@@ -114,8 +97,6 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	tr.Selected = len(items)
 	tr.ElapsedUS = time.Since(start).Microseconds()
 	if tr.ElapsedUS > 5000 {
-		// Pure-rule path must stay well under the first-token budget; record a
-		// warning only if a pathological index ever violates the <5ms target.
 		resp.Warnings = append(resp.Warnings, "recall_rule_slow")
 	}
 	resp.TraceID = recallTraceID(req, tr)
@@ -124,14 +105,14 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 
 // recallTotalCap resolves the per-trigger dynamic total ceiling.
 func recallTotalCap(trigger string, override int) int {
-	cap := RecallDefaultTotalBytes
+	capBytes := RecallDefaultTotalBytes
 	switch trigger {
 	case RecallTriggerPhaseShift:
-		cap = RecallPhaseShiftTotalBytes
+		capBytes = RecallPhaseShiftTotalBytes
 	case RecallTriggerMissRetry:
-		cap = RecallMissRetryTotalBytes
+		capBytes = RecallMissRetryTotalBytes
 	case RecallTriggerToolError:
-		cap = RecallToolErrorItemMaxBytes
+		capBytes = RecallToolErrorItemMaxBytes
 	}
 	if override > 0 {
 		if override > RecallDefaultTotalBytes {
@@ -140,9 +121,9 @@ func recallTotalCap(trigger string, override int) int {
 		if override < 128 {
 			override = 128
 		}
-		cap = override
+		capBytes = override
 	}
-	return cap
+	return capBytes
 }
 
 func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
@@ -151,13 +132,11 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	for _, it := range items {
 		d := strings.ToLower(strings.TrimSpace(it.Domain))
 		if d == WireDomainHealth {
-			// Health is permanently excluded from automatic recall.
 			continue
 		}
 		if d == WireDomainLife && !req.IsOwnerPrivateSpace {
 			continue
 		}
-		// Work/life hard isolation: a work request never pulls life items.
 		if domain == WireDomainWork && d == WireDomainLife {
 			continue
 		}
@@ -166,54 +145,33 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	return out
 }
 
-// selectToolError performs the O(1) (scope, signature) precise lookup.
-func selectToolError(req RecallRequest, items []RecallItem, tr *RecallTrace) []RecallItem {
+// selectToolErrorO1 performs the O(1) inverted-index precise lookup and then
+// re-applies the domain wall. It never falls back to fuzzy scanning.
+func selectToolErrorO1(req RecallRequest, idx *RecallIndex, eligible []RecallItem, tr *RecallTrace) []RecallItem {
 	scope := normalizeToolScope(req.ToolScopes)
-	sig := strings.ToLower(strings.TrimSpace(req.ErrorSig))
+	sig := NormalizeErrorSignature(req.ErrorSig)
 	if scope == "" || sig == "" {
 		return nil
 	}
-	// Persona's own MCP tool protocol/parameter errors are handled platform
-	// side and must never enter the long-tail pitfall index.
 	if isBlacklistedToolScope(scope) {
 		tr.RejectReasons["blacklisted_tool_scope"]++
 		return nil
 	}
-	var best *RecallItem
-	bestScore := -1
-	for i := range items {
-		it := items[i]
-		if it.Kind != RecallKindToolPitfall {
-			continue
-		}
-		if !scopeMatches(it, scope) {
-			continue
-		}
-		score := 0
-		if errorSigMatches(it, sig) {
-			score += 100
-		} else if sig != "" && textContainsSig(it, sig) {
-			score += 40
-		} else {
-			continue
-		}
-		if it.Verified {
-			score += 10
-		}
-		if score > bestScore {
-			s := it
-			best = &s
-			bestScore = score
-		}
-	}
-	if best == nil {
+	hit, ok := idx.LookupToolError(scope, sig)
+	if !ok {
 		return nil
 	}
-	return []RecallItem{*best}
+	// The inverted index may hold an item the domain wall excludes.
+	for _, it := range eligible {
+		if it.ID == hit.ID {
+			return []RecallItem{it}
+		}
+	}
+	return nil
 }
 
 // rankRecallCandidates applies deterministic rule scoring and returns at most
-// limit candidates, already sorted by score desc.
+// limit candidates, sorted by score desc.
 func rankRecallCandidates(req RecallRequest, items []RecallItem, injected map[string]struct{}, limit int, tr *RecallTrace) []RecallItem {
 	wantKinds := normalizeKindFilter(req.Kinds)
 	queryTerms := tokenizeRecallQuery(req.Query)
@@ -237,8 +195,6 @@ func rankRecallCandidates(req RecallRequest, items []RecallItem, injected map[st
 		}
 		s := ruleScore(it, taskType, queryTerms, scopes, entities, projects)
 		if s <= 0 {
-			// Keep strongly-ranked standing/catalog-adjacent items only when
-			// the request is broad; otherwise zero-signal items are noise.
 			continue
 		}
 		rows = append(rows, scored{it: it, score: s})
@@ -286,12 +242,14 @@ func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, pro
 			}
 		}
 	}
+	// Project anchors live on SourceRef / triggers and must never dereference
+	// a nil Triggers pointer.
 	for _, p := range projects {
-		if triggerContains(it.Triggers.Entities, p) || strings.Contains(strings.ToLower(it.SourceRef), p) {
+		if (it.Triggers != nil && triggerContains(it.Triggers.Entities, p)) ||
+			strings.Contains(strings.ToLower(it.SourceRef), p) {
 			s += 25
 		}
 	}
-	// Lexical query overlap (small bounded term set).
 	if len(queryTerms) > 0 {
 		triggerText := ""
 		if it.Triggers != nil {
@@ -306,7 +264,6 @@ func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, pro
 		}
 		s += hits * 8
 	}
-	// Kind base ordering so execution cards surface before generic facts.
 	switch NormalizeRecallKind(it.Kind) {
 	case RecallKindWorkflowCard:
 		s += 12
@@ -319,29 +276,31 @@ func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, pro
 }
 
 // dedupRecallItems applies lineage equality first, then bigram Jaccard. When a
-// duplicate is found the higher-priority kind survives.
+// duplicate is found the higher-priority kind survives as the base; the kept
+// bigram set and lineage index are refreshed so later comparisons use it.
 func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 	out := make([]RecallItem, 0, len(items))
-	lineageSeen := map[string]int{} // lineage -> index in out
-	type textSet struct {
-		idx int
-		set any // norm.BigramSet
-	}
 	sets := make([]norm.BigramSet, 0, len(items))
+	lineageSeen := map[string]int{}
+
 	for _, it := range items {
+		cur := norm.NewBigramSet(it.Text)
+
 		// Gate 2a: lineage key.
 		if lk := strings.TrimSpace(it.LineageKey); lk != "" {
 			if prior, ok := lineageSeen[lk]; ok {
 				if recallKindPriority(it.Kind) > recallKindPriority(out[prior].Kind) {
-					out[prior] = mergeRecallWinner(out[prior], it)
+					out[prior] = mergeRecallWinner(it, out[prior])
+					sets[prior] = cur
+					lineageSeen[lk] = prior
 				}
 				tr.RejectReasons["dup_lineage"]++
 				continue
 			}
 			lineageSeen[lk] = len(out)
 		}
+
 		// Gate 2b: bigram Jaccard against kept items.
-		cur := norm.NewBigramSet(it.Text)
 		dup := -1
 		for j := range out {
 			if norm.JaccardSetsAtLeast(cur, sets[j], RecallDedupJaccard) {
@@ -351,7 +310,8 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 		}
 		if dup >= 0 {
 			if recallKindPriority(it.Kind) > recallKindPriority(out[dup].Kind) {
-				out[dup] = mergeRecallWinner(out[dup], it)
+				out[dup] = mergeRecallWinner(it, out[dup])
+				sets[dup] = cur
 			}
 			tr.RejectReasons["dup_bigram"]++
 			continue
@@ -362,6 +322,8 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 	return out
 }
 
+// mergeRecallWinner returns keep as the base and fills any missing richer
+// fields from drop. The caller guarantees keep is the higher-priority item.
 func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 	if len(drop.Steps) > len(keep.Steps) {
 		keep.Steps = drop.Steps
@@ -375,11 +337,14 @@ func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 	if keep.Triggers == nil {
 		keep.Triggers = drop.Triggers
 	}
+	if keep.DoInstead == "" {
+		keep.DoInstead = drop.DoInstead
+	}
 	return keep
 }
 
-// recallKindPriority decides which duplicate survives. Execution steps win for
-// workflow questions; value forks keep stance; hard redlines live in the
+// recallKindPriority decides which duplicate survives. Execution steps win
+// for workflow questions; value forks keep stance; hard redlines live in the
 // resident nucleus and are never in this dynamic pool.
 func recallKindPriority(k string) int {
 	switch NormalizeRecallKind(k) {
@@ -428,7 +393,7 @@ func filterInjected(items []RecallItem, req RecallRequest, injected map[string]s
 // arbitrateRecallBudget enforces per-kind quotas and the total byte ceiling.
 func arbitrateRecallBudget(items []RecallItem, totalCap int, tensionActive, toolError bool, tr *RecallTrace) []RecallItem {
 	if toolError {
-		return items // single precise item; per-item cap applied separately
+		return items // single precise item; hard cap applied separately
 	}
 	quotas := map[string]struct {
 		maxItems int
@@ -476,53 +441,127 @@ func arbitrateRecallBudget(items []RecallItem, totalCap int, tensionActive, tool
 	return out
 }
 
-func finalizeRecallBudget(items []RecallItem, cap int, tensionActive bool, toolError bool, tr *RecallTrace) []RecallItem {
-	return arbitrateRecallBudget(items, cap, tensionActive, toolError, tr)
-}
-
+// capToolErrorItems unconditionally guarantees every returned tool-error card
+// renders within RecallToolErrorItemMaxBytes.
 func capToolErrorItems(items []RecallItem) []RecallItem {
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
-		if b := renderBytes(it); b > RecallToolErrorItemMaxBytes {
-			// Compact the antidote text rather than dropping the match.
-			it.Text = truncateBytes(it.Text, RecallToolErrorItemMaxBytes-len(it.DoInstead)-8)
-		}
-		out = append(out, it)
+		out = append(out, capToolErrorItem(it))
 	}
 	return out
 }
 
-func expandRecallExplicit(req RecallRequest, items []RecallItem, injected map[string]struct{}) []RecallItem {
+func capToolErrorItem(it RecallItem) RecallItem {
+	const limit = RecallToolErrorItemMaxBytes
+	it.Text = truncateBytes(it.Text, 120)
+	if it.DoInstead != "" {
+		doMax := limit - len(it.Text) - 4 // "Do: " allowance
+		if doMax < 0 {
+			doMax = 0
+		}
+		it.DoInstead = truncateBytes(it.DoInstead, doMax)
+	}
+	// Final hard safety net for any accounting edge.
+	for renderBytes(it) > limit {
+		if len(it.DoInstead) > 0 {
+			it.DoInstead = truncateBytes(it.DoInstead, len(it.DoInstead)-1)
+		} else {
+			it.Text = truncateBytes(it.Text, len(it.Text)-1)
+		}
+	}
+	return it
+}
+
+// expandRecallExplicit resolves explicit item ids and catalog handles. Handles
+// may be an exact id/lineage key or a value-free bucket label
+// (workflow task label, tool scope family, project slug, people/stance).
+func expandRecallExplicit(req RecallRequest, items []RecallItem) []RecallItem {
 	byID := map[string]RecallItem{}
 	for _, it := range items {
 		byID[it.ID] = it
 	}
 	var out []RecallItem
+	seen := map[string]bool{}
+	add := func(it RecallItem) {
+		if seen[it.ID] {
+			return
+		}
+		seen[it.ID] = true
+		if it.ExpandBody != "" {
+			it.Text = it.ExpandBody
+		}
+		out = append(out, it)
+	}
 	for _, id := range req.ItemIDs {
-		if it, ok := byID[strings.TrimSpace(id)]; ok {
-			if _, seen := injected[it.ID]; seen {
-				continue
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if it, ok := byID[id]; ok {
+			add(it)
+			continue
+		}
+		for _, it := range items {
+			if strings.EqualFold(it.LineageKey, id) {
+				add(it)
+				break
 			}
-			if it.ExpandBody != "" {
-				it.Text = it.ExpandBody
-			}
-			out = append(out, it)
 		}
 	}
 	if h := strings.TrimSpace(req.CatalogHandle); h != "" {
+		hn := strings.ToLower(h)
 		for _, it := range items {
 			if strings.EqualFold(it.ID, h) || strings.EqualFold(it.LineageKey, h) {
-				if it.ExpandBody != "" {
-					it.Text = it.ExpandBody
-				}
-				out = append(out, it)
+				add(it)
+				continue
+			}
+			if catalogHandleMatches(it, hn) {
+				add(it)
 			}
 		}
 	}
 	return out
 }
 
-// ---- helpers ----
+// catalogHandleMatches reports whether a catalog handle names this item's
+// bucket without exposing any slot value.
+func catalogHandleMatches(it RecallItem, handleLower string) bool {
+	switch NormalizeRecallKind(it.Kind) {
+	case RecallKindWorkflowCard:
+		tt := strings.ToLower(strings.TrimSpace(it.TaskType))
+		if tt == "" && it.Triggers != nil && len(it.Triggers.TaskTypes) > 0 {
+			tt = strings.ToLower(it.Triggers.TaskTypes[0])
+		}
+		if tt == handleLower || catalogTaskLabel(tt) == handleLower {
+			return true
+		}
+	case RecallKindToolPitfall:
+		if it.Triggers != nil {
+			for _, sc := range it.Triggers.ToolScopes {
+				ns := strings.ToLower(strings.TrimSpace(sc))
+				if ns == handleLower || scopeFamily(ns) == handleLower {
+					return true
+				}
+			}
+		}
+	case RecallKindEntityFact:
+		if it.Triggers != nil {
+			for _, e := range it.Triggers.Entities {
+				e = strings.ToLower(strings.TrimSpace(e))
+				if e == handleLower || strings.HasSuffix(e, ":"+handleLower) {
+					return true
+				}
+			}
+		}
+	case RecallKindPersonProfile:
+		if handleLower == "people" || handleLower == "person" || handleLower == "stance" || handleLower == "profile" {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- byte / identity helpers ----
 
 func (t *RecallTriggers) Text() string {
 	if t == nil {
@@ -536,9 +575,8 @@ func (t *RecallTriggers) Text() string {
 }
 
 func renderBytes(it RecallItem) int {
-	// The compact one-line Text already carries the rendered steps / warning
-	// chain for workflow cards, so counting Text plus the separate antidote
-	// field is the accurate injected-context size.
+	// The compact one-line Text already carries the rendered steps/warning
+	// chain for workflow cards; count Text plus the separate antidote field.
 	n := len(it.Text)
 	if it.Kind == RecallKindToolPitfall && it.DoInstead != "" {
 		n += len(it.DoInstead) + 4 // "Do: " prefix allowance
@@ -568,27 +606,12 @@ func recallTraceID(req RecallRequest, tr *RecallTrace) string {
 	h.Write([]byte{0})
 	h.Write([]byte(req.ErrorSig))
 	h.Write([]byte{0})
-	h.Write([]byte(tr.String()))
+	h.Write([]byte(tr.Trigger))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(tr.Candidates)))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(tr.Selected)))
 	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
-func (t RecallTrace) String() string {
-	return strings.Join([]string{
-		t.Trigger,
-		intToStr(t.Candidates), intToStr(t.AfterDedup), intToStr(t.Selected),
-	}, "|")
-}
-
-func intToStr(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }
 
 func tokenizeRecallQuery(q string) []string {
@@ -596,7 +619,6 @@ func tokenizeRecallQuery(q string) []string {
 	if q == "" {
 		return nil
 	}
-	// ASCII word tokens plus CJK rune bigrams (bounded).
 	var terms []string
 	var ascii strings.Builder
 	flush := func() {
@@ -693,15 +715,17 @@ func normalizeList(in []string) []string {
 }
 
 func scopeMatches(it RecallItem, scope string) bool {
-	if it.Triggers == nil {
+	if scope == "" || it.Triggers == nil {
 		return false
 	}
 	for _, s := range it.Triggers.ToolScopes {
 		ns := strings.ToLower(strings.TrimSpace(s))
+		if ns == "" {
+			continue
+		}
 		if ns == scope {
 			return true
 		}
-		// Prefix family match: requesting cli:git matches cli:git-submodule etc.
 		if strings.HasPrefix(scope, ns) || strings.HasPrefix(ns, scope) {
 			return true
 		}
@@ -719,11 +743,12 @@ func errorSigMatches(it RecallItem, sig string) bool {
 	}
 	for _, s := range it.Triggers.ErrorSigs {
 		got := NormalizeErrorSignature(s)
+		if got == "" {
+			continue
+		}
 		if got == want {
 			return true
 		}
-		// Prefix tolerance: a short canonical fingerprint (e.g.
-		// "not_a_git_repository") matches a longer stored signature.
 		if len(want) >= 8 && (strings.HasPrefix(got, want) || strings.HasPrefix(want, got)) {
 			return true
 		}
@@ -732,11 +757,17 @@ func errorSigMatches(it RecallItem, sig string) bool {
 }
 
 func textContainsSig(it RecallItem, sig string) bool {
+	if sig == "" {
+		return false
+	}
 	return strings.Contains(strings.ToLower(it.Text), sig) ||
 		strings.Contains(strings.ToLower(it.DoInstead), sig)
 }
 
 func triggerContains(list []string, want string) bool {
+	if want == "" {
+		return false
+	}
 	for _, s := range list {
 		if strings.EqualFold(strings.TrimSpace(s), want) {
 			return true
@@ -754,14 +785,20 @@ func containsString(list []string, want string) bool {
 	return false
 }
 
+// IsBlacklistedToolScope is the exported scope gate for adapters outside the
+// memsrc package (e.g. the root state->source adapter).
+func IsBlacklistedToolScope(scope string) bool { return isBlacklistedToolScope(scope) }
+
 // isBlacklistedToolScope rejects Persona's own MCP tool protocol/parameter
-// errors and bare generic scopes with no tool name.
+// errors and bare scopes without a tool name.
 func isBlacklistedToolScope(scope string) bool {
 	s := strings.ToLower(strings.TrimSpace(scope))
+	if s == "" {
+		return true
+	}
 	if strings.HasPrefix(s, "mcp:persona") || strings.Contains(s, "mcp:persona") {
 		return true
 	}
-	// Allowed families only: cli / host / shell / runtime.
 	for _, fam := range []string{"cli:", "host:", "shell:", "runtime:"} {
 		if strings.HasPrefix(s, fam) && len(s) > len(fam) {
 			return false
@@ -785,16 +822,21 @@ func isBlacklistedItem(it RecallItem) bool {
 	return true
 }
 
+// truncateBytes truncates on a UTF-8 boundary. For max <= 3 it returns a
+// hard cut without an ellipsis so the result never exceeds max.
 func truncateBytes(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
 		return s
 	}
-	b := []byte(s)
-	if max > 3 {
-		max -= 3
+	if max <= 3 {
+		return s[:max]
 	}
-	for max > 0 && b[max]&0xC0 == 0x80 {
+	max -= 3
+	for max > 0 && s[max]&0xC0 == 0x80 {
 		max--
 	}
-	return string(b[:max]) + "..."
+	return s[:max] + "..."
 }

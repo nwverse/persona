@@ -6,7 +6,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-// TestScreenSigRepeatSnowballGuard pins the 12-26 SigRepeat fix: a single first
+// TestScreenSigRepeatSnowballGuard pins the SigRepeat snowball fix: a single first
 // error that only mentions a known object must not re-fire the repeat signal
 // (the snowball). Repetition (>=2 errors) recovers it, and a single error that
 // matches an established contract fingerprint still expands once.

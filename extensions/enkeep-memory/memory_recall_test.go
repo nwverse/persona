@@ -147,6 +147,20 @@ func TestMemoryRPC_RecallMissRetryWritesContentFreeFeedback(t *testing.T) {
 		t.Fatalf("miss_retry: %v", err)
 	}
 	resp := out.(*memsrc.RecallResponse)
+	// The catalog handle must expand to the real seeded incident_debug card,
+	// not just produce a feedback event.
+	if len(resp.Items) == 0 {
+		t.Fatalf("catalog handle incident-debug must expand to the seeded card, got none (warnings=%v)", resp.Warnings)
+	}
+	var found bool
+	for _, it := range resp.Items {
+		if it.ID == "wf-incident-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected wf-incident-1 from handle expansion, got %+v", resp.Items)
+	}
 	if resp.Feedback == nil || resp.Feedback.SessionHash == "" {
 		t.Fatal("expected content-free feedback record")
 	}

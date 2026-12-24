@@ -18,52 +18,97 @@ import (
 )
 
 // recallSessionState is the process-local per-session anti-repeat book. It stores
-// only item ids/lineage keys and byte counters, never conversation text.
+// only item ids/lineage markers and byte counters, never conversation text.
 type recallSessionState struct {
 	mu             sync.Mutex
 	injected       map[string]struct{}
-	lineage        map[string]struct{}
+	order          []string // FIFO item ids for per-session cap eviction
 	toolErrorBytes int
 	lastSeen       time.Time
 }
 
 const (
-	recallMaxSessions        = 256
-	recallFeedbackFileName   = "recall-feedback.jsonl"
-	recallFeedbackMaxBytes   = 256 << 10 // rotate guard for the append-only closure log
-	recallFeedbackEventLimit = 4096
+	recallMaxSessions           = 256
+	recallSessionTTL            = 30 * time.Minute
+	recallMaxInjectedPerSession = 512
+	recallFeedbackFileName      = "recall-feedback.jsonl"
+	recallFeedbackMaxBytes      = 256 << 10 // rotate guard for the append-only closure log
+	recallFeedbackEventLimit    = 4096
 )
 
+func newRecallSessionState(now time.Time) *recallSessionState {
+	return &recallSessionState{injected: map[string]struct{}{}, lastSeen: now}
+}
+
+// recallSessionFor returns the session book, sweeping expired sessions and
+// evicting the least-recently-seen session when the registry is full. It never
+// randomly deletes an active session.
 func (a *app) recallSessionFor(id string) *recallSessionState {
 	if id == "" {
 		// Empty session ids are not persisted across calls; return an ephemeral book.
-		return &recallSessionState{injected: map[string]struct{}{}, lineage: map[string]struct{}{}}
+		return newRecallSessionState(time.Now())
 	}
 	a.recallSessMu.Lock()
 	defer a.recallSessMu.Unlock()
 	if a.recallSess == nil {
 		a.recallSess = map[string]*recallSessionState{}
 	}
-	if s, ok := a.recallSess[id]; ok {
-		s.lastSeen = time.Now()
-		return s
-	}
-	// Bounded registry: evict an arbitrary stale entry when full.
-	if len(a.recallSess) >= recallMaxSessions {
-		for k := range a.recallSess {
+	now := time.Now()
+	for k, s := range a.recallSess {
+		if now.Sub(s.lastSeen) > recallSessionTTL {
 			delete(a.recallSess, k)
-			break
 		}
 	}
-	s := &recallSessionState{injected: map[string]struct{}{}, lineage: map[string]struct{}{}, lastSeen: time.Now()}
+	if s, ok := a.recallSess[id]; ok {
+		s.lastSeen = now
+		return s
+	}
+	cap := a.recallMaxSessions
+	if cap <= 0 {
+		cap = recallMaxSessions
+	}
+	if len(a.recallSess) >= cap {
+		var oldestKey string
+		var oldest time.Time
+		first := true
+		for k, s := range a.recallSess {
+			if first || s.lastSeen.Before(oldest) {
+				oldestKey, oldest, first = k, s.lastSeen, false
+			}
+		}
+		delete(a.recallSess, oldestKey)
+	}
+	s := newRecallSessionState(now)
 	a.recallSess[id] = s
 	return s
+}
+
+// commitLocked records delivered ids and lineage markers and enforces the
+// per-session injected cap. Caller holds book.mu.
+func (s *recallSessionState) commitLocked(items []memsrc.RecallItem, trigger string) {
+	for _, it := range items {
+		if _, exists := s.injected[it.ID]; !exists {
+			s.injected[it.ID] = struct{}{}
+			s.order = append(s.order, it.ID)
+		}
+		if it.LineageKey != "" {
+			s.injected["lineage:"+it.LineageKey] = struct{}{}
+		}
+		if trigger == memsrc.RecallTriggerToolError {
+			s.toolErrorBytes += memsrc.RenderRecallItemBytes(it)
+		}
+	}
+	for len(s.order) > recallMaxInjectedPerSession {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.injected, oldest)
+	}
 }
 
 // memoryRecall handles the read-only memory.recall method. It is pure-rule on
 // the hot projection: no model call, deterministic, far below the first-token
 // budget. An optional async light-model refiner is intentionally not wired in
-// this shard (capacity confirmation is pending); see recall_refine.go.
+// this slice (capacity confirmation is pending); see recall_refine.go.
 func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -111,43 +156,38 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	}
 
 	book := a.recallSessionFor(req.SessionID)
+
+	// Hold the session lock across selection, the cumulative tool-error cap
+	// check and commit so concurrent same-session calls cannot race the
+	// anti-repeat / byte accounting. Selection is pure CPU (<5ms).
 	book.mu.Lock()
-	injected := make(map[string]struct{}, len(book.injected))
-	for k := range book.injected {
-		injected[k] = struct{}{}
-	}
-	toolErrUsed := book.toolErrorBytes
-	book.mu.Unlock()
-
-	resp := memsrc.SelectRecall(req, idx, injected, time.Now())
-
-	// tool_error cumulative per-session hard cap (1024 B).
-	if req.Trigger == memsrc.RecallTriggerToolError && resp.TotalBytes > 0 {
-		if toolErrUsed+resp.TotalBytes > memsrc.RecallToolErrorSessionMaxBytes {
+	var resp memsrc.RecallResponse
+	capBlocked := false
+	if req.Trigger == memsrc.RecallTriggerToolError && book.toolErrorBytes >= memsrc.RecallToolErrorSessionMaxBytes {
+		capBlocked = true
+	} else {
+		resp = memsrc.SelectRecall(req, idx, book.injected, time.Now())
+		if req.Trigger == memsrc.RecallTriggerToolError && resp.TotalBytes > 0 &&
+			book.toolErrorBytes+resp.TotalBytes > memsrc.RecallToolErrorSessionMaxBytes {
 			resp.Items = []memsrc.RecallItem{}
 			resp.TotalBytes = 0
 			resp.Warnings = append(resp.Warnings, "tool_error_session_cap")
+		} else if len(resp.Items) > 0 {
+			book.commitLocked(resp.Items, req.Trigger)
 		}
 	}
+	book.mu.Unlock()
 
-	// Commit anti-repeat state for delivered items.
-	if len(resp.Items) > 0 {
-		book.mu.Lock()
-		for _, it := range resp.Items {
-			book.injected[it.ID] = struct{}{}
-			if it.LineageKey != "" {
-				book.lineage[it.LineageKey] = struct{}{}
-				book.injected["lineage:"+it.LineageKey] = struct{}{}
-			}
-			if req.Trigger == memsrc.RecallTriggerToolError {
-				book.toolErrorBytes += memsrc.RenderRecallItemBytes(it)
-			}
+	if capBlocked {
+		resp = memsrc.RecallResponse{
+			Items:    []memsrc.RecallItem{},
+			Warnings: []string{"tool_error_session_cap"},
 		}
-		book.mu.Unlock()
 	}
 
 	// Miss-recall closure: record a content-free feedback event. No raw utterance
 	// is stored; only a session hash, trigger, task type and item/handle hint.
+	// File IO happens outside the session lock.
 	if req.Trigger == memsrc.RecallTriggerMissRetry {
 		fb := a.newRecallFeedback(req, resp)
 		resp.Feedback = &fb
@@ -219,11 +259,28 @@ func (a *app) appendRecallFeedback(fb memsrc.RecallFeedback) {
 	}
 	a.recallFBmu.Lock()
 	if a.recallFB == nil {
-		a.recallFB = &recallFeedbackSink{path: filepath.Join(a.dataDir, recallFeedbackFileName)}
+		a.recallFB = newRecallFeedbackSink(filepath.Join(a.dataDir, recallFeedbackFileName))
 	}
 	s := a.recallFB
 	a.recallFBmu.Unlock()
 	s.append(fb)
+}
+
+// newRecallFeedbackSink opens the append-only closure log and accounts for its
+// existing size/event count so the rotation bounds are correct across restarts.
+func newRecallFeedbackSink(path string) *recallFeedbackSink {
+	s := &recallFeedbackSink{path: path}
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		s.bytes = info.Size()
+		if data, err := os.ReadFile(path); err == nil {
+			for _, b := range data {
+				if b == '\n' {
+					s.events++
+				}
+			}
+		}
+	}
+	return s
 }
 
 func (s *recallFeedbackSink) append(fb memsrc.RecallFeedback) {
@@ -308,7 +365,10 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 		Rejected:     !e.Live(),
 		CounterCount: len(e.Counters),
 	}
-	if e.MemoryClass == "" {
+	// Prefer the v0.6 class; fall back to the legacy MemoryClass only when the
+	// v0.6 field is absent. The condition must test the projected value, not
+	// the legacy field.
+	if src.MemoryClass == "" {
 		src.MemoryClass = string(e.MemoryClass)
 	}
 	if e.User != nil || e.Pinned {
@@ -353,6 +413,9 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 	}
 	src.SpeakerUser = userEvidence
 	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
+	// Preserve evidence session classes so the Gate 3 dispatched/meta/scheduled
+	// blacklist in the projection actually sees them.
+	src.SessionClasses = sessionClasses
 
 	// Tool scope / error signature derivation for the narrowed pitfall family.
 	if scope := deriveRecallToolScope(e); scope != "" {
@@ -379,49 +442,83 @@ func entryTexts(e *entry.Entry) []string {
 }
 
 // deriveRecallToolScope normalizes an existing tool/host anchor into one of the
-// four allowed families. It never fabricates a scope for Persona's own MCP
-// tools or for anchor-free prose.
+// four allowed families. It scans every anchor (and the pitfall text) for the
+// Persona MCP blacklist first, then prefers an explicit family-prefixed scope
+// and only falls back to conservative family inference. It never fabricates a
+// scope for Persona's own MCP tools or for anchor-free prose.
 func deriveRecallToolScope(e *entry.Entry) string {
-	candidates := []string{e.Object, e.Type, e.Impact.Object}
+	raw := []string{e.Object, e.Type, e.Impact.Object, e.Pitfall}
 	for _, sc := range e.Scopes {
 		if sc.Kind == entry.ScopeObject {
-			candidates = append(candidates, sc.Name)
+			raw = append(raw, sc.Name)
 		}
 	}
-	for _, c := range candidates {
-		c = strings.ToLower(strings.TrimSpace(c))
-		if c == "" {
+
+	blob := strings.ToLower(strings.Join(raw, " "))
+	personaError := strings.Contains(blob, "mcp:persona") ||
+		strings.Contains(blob, "persona_tool") ||
+		strings.Contains(blob, "report_to_supervisor")
+
+	// Pass 1: explicit family-prefixed scopes, normalized to a single token.
+	// Persona MCP tokens are skipped rather than aborting other valid anchors.
+	for _, c := range raw {
+		tok := normalizeScopeToken(c)
+		if tok == "" || memsrc.IsBlacklistedToolScope(tok) {
 			continue
 		}
-		if strings.HasPrefix(c, "mcp:persona") || strings.Contains(c, "persona_tool") || strings.Contains(c, "report_to_supervisor") {
-			return ""
-		}
 		for _, fam := range []string{"cli:", "host:", "shell:", "runtime:"} {
-			if strings.HasPrefix(c, fam) && len(c) > len(fam) {
-				return c
+			if strings.HasPrefix(tok, fam) && len(tok) > len(fam) {
+				return tok
 			}
 		}
 	}
-	// Conservative family inference from well-known environment anchors.
-	blob := strings.ToLower(strings.Join(candidates, " "))
+
+	// A Persona protocol/parameter error with no independent environment anchor
+	// is handled platform side and must not enter the long-tail index.
+	if personaError {
+		return ""
+	}
+
+	// Pass 2: conservative family inference from well-known environment anchors.
 	switch {
 	case strings.Contains(blob, "ssh") || strings.Contains(blob, "remote host") || strings.Contains(blob, "host-"):
-		return "host:" + firstAnchorToken(candidates)
+		return "host:" + firstAnchorToken(raw)
 	case strings.Contains(blob, "docker") || strings.Contains(blob, "container") || strings.Contains(blob, "podman"):
-		return "runtime:" + firstAnchorToken(candidates)
+		return "runtime:" + firstAnchorToken(raw)
 	case strings.Contains(blob, "zsh") || strings.Contains(blob, "bash") || strings.Contains(blob, "heredoc") || strings.Contains(blob, "alias"):
-		return "shell:" + firstAnchorToken(candidates)
-	case strings.Contains(blob, "git") || strings.Contains(blob, "gh ") || strings.HasPrefix(blob, "git"):
+		return "shell:" + firstAnchorToken(raw)
+	case strings.Contains(blob, "git"):
 		return "cli:git"
 	}
 	return ""
 }
 
+// normalizeScopeToken lower-cases an anchor and collapses it to a single
+// allowed token (family prefixes and [a-z0-9._:-]).
+func normalizeScopeToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == ':' || r == '_' || r == '.' || r == '-':
+			b.WriteRune(r)
+		case r == ' ' || r == '\t':
+			b.WriteByte('-')
+		default:
+			// Drop punctuation / path separators that are not scope tokens.
+		}
+	}
+	return strings.Trim(b.String(), ":-._-")
+}
+
 func firstAnchorToken(candidates []string) string {
 	for _, c := range candidates {
-		c = strings.TrimSpace(c)
-		if c != "" && len(c) <= 48 {
-			return strings.ToLower(c)
+		c = normalizeScopeToken(c)
+		if c != "" && len(c) <= 48 && !strings.Contains(c, ":") {
+			return c
 		}
 	}
 	return "env"
