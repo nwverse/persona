@@ -1295,10 +1295,11 @@ func TestProbeGHAuthTimeoutAndStatusPreservation(t *testing.T) {
 			}
 			return ""
 		},
-		now:      func() time.Time { return time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC) },
-		stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-		readDir:  func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist },
-		readFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		now:          func() time.Time { return time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC) },
+		stat:         func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		readDir:      func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist },
+		readFile:     func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		evalSymlinks: func(p string) (string, error) { return p, nil },
 		lookPathIn: func(name string, _ []string) string {
 			if name == "gh" {
 				return "/usr/bin/gh"
