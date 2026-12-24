@@ -918,6 +918,34 @@ class ShardTests(unittest.TestCase):
         compile_fallbacks = compile_objects["restore-keys"].splitlines()
         self.assertEqual(compile_fallbacks[-1], test_fallbacks[1])
 
+    def test_fast_guards_restore_split_server_go_caches(self):
+        server_jobs = yaml.safe_load((ROOT / ".github/workflows/server-test.yml").read_text())["jobs"]
+        fast_jobs = yaml.safe_load((ROOT / ".github/workflows/pr-fast-guards.yml").read_text())["jobs"]
+        steps = fast_jobs["cross-cutting-guards"]["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertIn("sdk", checkout["with"]["sparse-checkout"].splitlines())
+        setup = next(step for step in steps if step.get("uses") == "actions/setup-go@v5")
+        self.assertIs(setup["with"]["cache"], False)
+        restores = [step for step in steps if step.get("uses", "").startswith("actions/cache")]
+        self.assertEqual([step["uses"] for step in restores], ["actions/cache/restore@v4"] * 3)
+        build, legacy, modules = restores
+        module_writer = next(step for step in server_jobs["server"]["steps"] if step.get("id") == "go-mod-cache")
+        test_writer = next(step for step in server_jobs["server"]["steps"] if step.get("id") == "go-build-cache")
+        compile_writer = next(step for step in server_jobs["build"]["steps"] if step.get("id") == "go-build-cache")
+        self.assertEqual(modules["with"], module_writer["with"])
+        self.assertEqual(build["with"]["path"], test_writer["with"]["path"])
+        self.assertEqual(build["with"]["key"],
+                         test_writer["with"]["key"].replace("${{ matrix.shard }}", "managers"))
+        fallbacks = build["with"]["restore-keys"].splitlines()
+        self.assertEqual(fallbacks[0], test_writer["with"]["restore-keys"].splitlines()[0].replace(
+            "${{ matrix.shard }}", "managers"))
+        for shard in ("build", "core-other"):
+            self.assertIn(compile_writer["with"]["restore-keys"].splitlines()[0].replace("${{ matrix.shard }}", shard),
+                          fallbacks)
+        self.assertEqual(legacy["with"]["path"].split(), ["~/go/pkg/mod", "~/.cache/go-build"])
+        self.assertEqual(legacy["if"], "steps.go-build-cache.outputs.cache-matched-key == ''")
+        self.assertEqual(modules["if"], "steps.legacy-go-cache.outputs.cache-matched-key == ''")
+
     def test_the_growing_server_go_cache_is_trimmed_before_it_is_saved(self):
         # Restored, added to and saved whole, the build job's cache grew by 0.5 GB a run. The trim runs exactly when the
         # save does, right before it, and may fail without failing the job.

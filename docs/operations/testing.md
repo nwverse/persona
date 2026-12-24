@@ -285,6 +285,8 @@ that cache with tests enabled, and the `build` shard writes it in compile-only m
 packages after checks finish, including failures, provided the job has not been cancelled. The compile-only job uses its
 own build-cache keys and can restore compiled packages from the test job as a fallback.
 Before saving, the compile-only job removes unused build-cache entries with `scripts/ci/trim-go-cache.sh`.
+The cross-cutting Go checks on pull requests restore the split caches. They can restore an older combined cache
+when the split build cache is missing.
 Android's lint/build lane can save Gradle downloads after its checks succeed or fail at the dispatched main commit.
 It skips the save on cancellation, an exact cache hit, an empty module cache or more than 1.5 GiB of downloads before
 compression. Gradle still fetches absent dependencies from their repositories. A changed dependency key starts cold.
