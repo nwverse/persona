@@ -64,14 +64,17 @@ type listReader struct {
 }
 
 // newListReader is a manager with waiting tasks that wait on the owner and working others, each with a brief, and with a
-// concern of the owner's, which only a list with the owner-only rows has.
+// concern and a question of the owner's, which only a list with the owner-only rows has.
 func newListReader(t testing.TB, waiting, working int) listReader {
 	t.Helper()
 	r := listReader{pushed: make(chan struct{}, 1)}
 	r.do = cardsHubOn(t, waiting, working, pushesNode{sent: r.pushed}, func(store *repositorystore.Store) assistant.Store {
 		at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
-		if err := store.CreateTodo(t.Context(), db.TodoRow{ID: "todo_concern", Kind: db.KindConcern, Title: "An example concern", CreatedAt: at, UpdatedAt: at}); err != nil {
-			t.Fatal(err)
+		for _, row := range []db.TodoRow{{ID: "todo_concern", Kind: db.KindConcern, Title: "An example concern"}, {ID: "todo_ask_example", Title: "An example question"}} {
+			row.CreatedAt, row.UpdatedAt = at, at
+			if err := store.CreateTodo(t.Context(), row); err != nil {
+				t.Fatal(err)
+			}
 		}
 		for i := range waiting + working {
 			id := fmt.Sprintf("todo_%03d", i)
@@ -163,6 +166,39 @@ func TestReadsInTurnKeepEachOthersLists(t *testing.T) {
 		}
 		if _, built := r.read(t, step.reads...); built != step.built {
 			t.Errorf("%s: %d lists were built, want %d", step.what, built, step.built)
+		}
+	}
+}
+
+// A concern and a question of the owner's are in a list with owner rows only, but the revision counts them in every list:
+// so no list moves the revision that another one was built with, nor ends it.
+func TestOwnerOnlyRowsKeepOneTaskRevision(t *testing.T) {
+	r := newListReader(t, 2, 3)
+	revision := func(target string, rows int) string {
+		t.Helper()
+		res := r.do(http.MethodGet, target, "", "full")
+		var list w.TaskList
+		if err := json.Unmarshal(res.Body.Bytes(), &list); err != nil || res.Code != http.StatusOK || len(list.Tasks) != rows {
+			t.Fatalf("%s: %d with %d tasks, want %d (%v): %s", target, res.Code, len(list.Tasks), rows, err, res.Body)
+		}
+		return res.Header().Get(w.TaskRevisionHeader)
+	}
+	first := revision(phoneTasksRead, 7)
+	if first == "" {
+		t.Fatal("the list has no revision")
+	}
+	for _, next := range []struct {
+		target string
+		rows   int
+	}{{plainTasksRead, 5}, {phoneTasksRead, 7}} {
+		if got := revision(next.target, next.rows); got != first {
+			t.Errorf("%s has the revision %q, the list before it %q", next.target, got, first)
+		}
+	}
+	for _, target := range []string{"/api/v1/todos", plainTasksRead} { // whichever list was built last
+		r.do(http.MethodGet, target, "", "full")
+		if res := r.do(http.MethodGet, "/api/v1/tasks/revision", "", "full"); res.Header().Get(w.TaskRevisionHeader) != first {
+			t.Errorf("after %s the revision is %q, want %q", target, res.Header().Get(w.TaskRevisionHeader), first)
 		}
 	}
 }
