@@ -33,15 +33,21 @@ type GatewayHarness struct {
 	Model  string   `json:"model,omitempty"`
 	Models []string `json:"models,omitempty"`
 	// Cells are, by GatewayModel.ID, whether it runs each model; absent when the whole row can't run.
-	Cells map[string]HarnessCell `json:"cells,omitempty"`
+	Cells map[GatewayModelID]HarnessCell `json:"cells,omitempty"`
 }
+
+// LauncherGatewayID names a gateway: the launcher or channel its harnesses share.
+type LauncherGatewayID string
+
+// GatewayModelID names a column of the matrix: a model id without its date, window marker or level.
+type GatewayModelID string
 
 // LauncherGateway is one gateway that several harnesses run on, so a picker shows it once with its harnesses. It only
 // groups launchers the same answer lists; a client that does not know it goes on listing each launcher.
 type LauncherGateway struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Harnesses []GatewayHarness `json:"harnesses"`
+	ID        LauncherGatewayID `json:"id"`
+	Name      string            `json:"name"`
+	Harnesses []GatewayHarness  `json:"harnesses"`
 	// Models are the matrix's columns, and UseDays how many days their Uses count.
 	Models  []GatewayModel `json:"models,omitempty"`
 	UseDays int            `json:"use_days,omitempty"`
@@ -52,8 +58,8 @@ type LauncherGateway struct {
 // GatewayModel is one column.
 type GatewayModel struct {
 	// ID tells columns apart; what a cell picks is its own Model.
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID   GatewayModelID `json:"id"`
+	Name string         `json:"name,omitempty"`
 	// Uses are the requests Agents made with the model on every computer in the last LauncherGateway.UseDays days, whatever they
 	// reached it through; nil: not known.
 	Uses *int64 `json:"uses,omitempty"`

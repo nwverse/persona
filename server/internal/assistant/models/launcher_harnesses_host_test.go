@@ -393,7 +393,7 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 		if m.Uses == nil || m.AAIndex != nil {
 			t.Fatalf("column %+v", m)
 		}
-		uses[m.ID] = *m.Uses
+		uses[string(m.ID)] = *m.Uses
 	}
 	if want := map[string]int64{"claude-opus-5-5": 0, "gpt-6.1-sol": 12, "gemini-4-neon": 0}; !reflect.DeepEqual(uses, want) || g.UseDays != 30 || time.Since(g.UsesAt) > time.Minute {
 		t.Errorf("columns %v", uses)
@@ -401,7 +401,7 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	for runtime, own := range map[string]string{"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"} {
 		row := rowOf(g, runtime)
 		for id, cell := range row.Cells {
-			if ready := id == own; ready != (cell.State == assistantwire.HarnessReady) || ready == (cell.Reason != "") {
+			if ready := string(id) == own; ready != (cell.State == assistantwire.HarnessReady) || ready == (cell.Reason != "") {
 				t.Errorf("%s × %s: %+v", runtime, id, cell)
 			}
 		}

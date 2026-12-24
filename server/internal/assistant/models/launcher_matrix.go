@@ -80,7 +80,7 @@ func (c *Component) fillMatrix(ctx context.Context, d ExecDecl, machine string, 
 		}
 		if !column[key] {
 			column[key] = true
-			g.Models = append(g.Models, assistantwire.GatewayModel{ID: key, Name: name})
+			g.Models = append(g.Models, assistantwire.GatewayModel{ID: assistantwire.GatewayModelID(key), Name: name})
 		}
 	}
 	offers := make([][]proto.ChannelModel, len(g.Harnesses))
@@ -98,7 +98,7 @@ func (c *Component) fillMatrix(ctx context.Context, d ExecDecl, machine string, 
 	if uses, at := c.modelUses(ctx); uses != nil {
 		g.UsesAt = at
 		for i := range g.Models {
-			n := uses[g.Models[i].ID]
+			n := uses[string(g.Models[i].ID)]
 			g.Models[i].Uses = &n
 		}
 	}
@@ -107,9 +107,9 @@ func (c *Component) fillMatrix(ctx context.Context, d ExecDecl, machine string, 
 		if h.State != assistantwire.HarnessReady && h.State != assistantwire.HarnessUnknown {
 			continue // the whole row can't run, for the row's reason
 		}
-		h.Cells = map[string]assistantwire.HarnessCell{}
+		h.Cells = map[assistantwire.GatewayModelID]assistantwire.HarnessCell{}
 		for _, m := range g.Models {
-			h.Cells[m.ID] = c.harnessCell(ctx, d, machine, lang, g.Name, *h, offers[i], m.ID)
+			h.Cells[m.ID] = c.harnessCell(ctx, d, machine, lang, g.Name, *h, offers[i], string(m.ID))
 		}
 	}
 }

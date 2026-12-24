@@ -430,7 +430,7 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 	}
 	out := make([]assistantwire.LauncherGateway, 0, len(ids))
 	for _, id := range ids {
-		g := assistantwire.LauncherGateway{ID: id, Name: names[id]}
+		g := assistantwire.LauncherGateway{ID: assistantwire.LauncherGatewayID(id), Name: names[id]}
 		_, channel := d.Channels[id]
 		shared := slices.ContainsFunc(stored, func(l StoredLauncher) bool { return l.Name == id && len(l.Harnesses) > 0 })
 		for _, r := range runtimes {
