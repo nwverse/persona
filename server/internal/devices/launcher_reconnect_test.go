@@ -160,6 +160,7 @@ func TestLauncherRunsWaitForTheCatalog(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d := newTestDevices(t)
+				d.opts.LocalLaunchers = func(_ context.Context, machine string) bool { return machine == "box" }
 				m := newMachine(d, MachineConfig{ID: "box"})
 				m.peer, m.launchersReady = rpc.New("n", io.Discard), make(chan struct{})
 				d.addEntry(m)
@@ -177,5 +178,58 @@ func TestLauncherRunsWaitForTheCatalog(t *testing.T) {
 				m.peer.Close(rpc.ErrClosed)
 			})
 		})
+	}
+}
+
+// sentBytes is what a peer wrote to its node.
+type sentBytes struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *sentBytes) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *sentBytes) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// A computer with no launcher of its own CLI registered waits for nothing: only model discovery waits for the catalog.
+func TestLauncherRunsDoNotWaitWithoutALocalLauncher(t *testing.T) {
+	for name, registered := range map[string]func(context.Context, string) bool{
+		"nobody to ask":   nil,
+		"registered away": func(_ context.Context, machine string) bool { return machine != "box" },
+	} {
+		for method, goes := range map[string]bool{"session.start": true, "session.send": true, "assistant.send": true,
+			"launchers.models": false} {
+			t.Run(name+"/"+method, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					d := newTestDevices(t)
+					d.opts.LocalLaunchers = registered
+					sent := &sentBytes{}
+					m := newMachine(d, MachineConfig{ID: "box"})
+					m.peer, m.launchersReady = rpc.New("n", sent), make(chan struct{})
+					d.addEntry(m)
+					ctx, cancel := context.WithCancel(t.Context())
+					result := make(chan error, 1)
+					go func() {
+						_, err := d.CallNode(ctx, "box", method, json.RawMessage(`{}`))
+						result <- err
+					}()
+					synctest.Wait()
+					if got := strings.Contains(sent.String(), `"`+method+`"`); got != goes {
+						t.Fatalf("sent before the catalog apply: %v (%s)", got, sent)
+					}
+					cancel()
+					<-result
+					m.peer.Close(rpc.ErrClosed)
+				})
+			})
+		}
 	}
 }

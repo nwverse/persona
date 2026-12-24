@@ -75,6 +75,28 @@ func (c *Component) localCheckMachine(ctx context.Context, name string) (string,
 	return "", errNoLauncherCheckMachine
 }
 
+// HasLocalLauncher says whether machine has a launcher registered as its own CLI, from the cached stored list; true
+// when that list cannot be read.
+func (c *Component) HasLocalLauncher(ctx context.Context, machine string) bool {
+	list, known := c.StoredLaunchersKnown(ctx)
+	return !known || slices.ContainsFunc(list, func(l StoredLauncher) bool { return l.Local && c.RegisteredOn(l, machine) })
+}
+
+// localProvider says whether provider is a local registration's.
+func (c *Component) localProvider(ctx context.Context, provider string) bool {
+	name, ok := strings.CutPrefix(provider, "launcher.")
+	l, found := c.ManagedNamed(ctx, name)
+	return ok && found && l.Local
+}
+
+// registeredElsewhere: v is a local registration that does not cover machine, where the name is the computer's own
+// launcher.
+func (c *Component) registeredElsewhere(v ModelProvider, stored []StoredLauncher, machine string) bool {
+	return v.Source == "persona" && slices.ContainsFunc(stored, func(l StoredLauncher) bool {
+		return v.ID == "launcher."+l.Name && !c.RegisteredOn(l, machine)
+	})
+}
+
 // storedOn answers whether a name is a stored launcher's on machine: a local one only where it is registered.
 func (c *Component) storedOn(ctx context.Context) func(machine, name string) bool {
 	stored := c.StoredLaunchers(ctx)

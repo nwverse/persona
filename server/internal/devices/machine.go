@@ -951,7 +951,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if runsLauncher(method) && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1739,8 +1739,7 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 	return len(sessions)
 }
 
-// runsLauncher: method has the node run a launcher, or say what one is. It knows a managed one only once its catalog is
-// applied: until then a local launcher (#4406) would run as the computer's shell launcher of the same name.
+// runsLauncher: method has the node run a launcher, or say what one is.
 func runsLauncher(method string) bool {
 	switch method {
 	case assistantwire.DeviceLaunchersModels, "assistant.send", "assistant.warm", "session.send", "session.switch",
@@ -1748,4 +1747,19 @@ func runsLauncher(method string) bool {
 		return true
 	}
 	return devicewire.IsSessionStart(method)
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }
