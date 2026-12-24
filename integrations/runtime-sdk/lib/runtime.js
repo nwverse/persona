@@ -26,28 +26,14 @@ function supportsInput(p) {
 const assistantPids = new Map()
 const assistantWriteSandboxed = new Map()
 const assistantWriteProfiles = new Map()
-function cleanHostPids(pids) {
-  if (!Array.isArray(pids)) return []
-  const out = []
-  for (const pid of pids) {
-    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || out.includes(pid)) continue
-    out.push(pid)
-    if (out.length >= 16) break
-  }
-  return out
-}
-function samePids(a, b) {
-  return a.length === b.length && a.every((v, i) => v === b[i])
-}
+const cleanHostPids=pids=>Array.isArray(pids)?[...new Set(pids)].filter(pid=>Number.isSafeInteger(pid)&&pid>1&&pid!==process.pid).slice(0,16):[]
+const samePids=(a,b)=>String(a)===String(b)
 let currentHostPids = cleanHostPids(options.hostPids)
 let hostPidsSet = Array.isArray(options.hostPids)
-// The process of its own each session runs in: the node tells by it which session a command is of.
+// The process of its own each session runs in: the node tells by it which session a command is of. sessionPid() tells
+// them all again, on a new connection.
 const sessionPids = new Map()
-const tellSessionPids = (p) => p?.notify('runtime.session_pids', { pids: Object.fromEntries(sessionPids) })
-function sessionPid(id, pid) {
-  pid ? sessionPids.set(id, pid) : sessionPids.delete(id)
-  tellSessionPids(readyPeer)
-}
+function sessionPid(id,pid){pid?sessionPids.set(id,pid):sessionPids.delete(id);readyPeer?.notify("runtime.session_pids",{pids:Object.fromEntries(sessionPids)})}
 let currentDataDir = ""
 let dataDirGen = 0
 let dataDirUnpublished = false
@@ -152,7 +138,7 @@ async function adopt(socket,state={}){if(dialing&&(stopped||state.run!==run)){so
       if (peer !== p || p.closed) return
     }
     const localHello = hello()
-    sentHostPids = Array.isArray(localHello.host_pids) ? [...localHello.host_pids] : []
+    sentHostPids = localHello.host_pids ?? []
     sentDataDir = typeof localHello.data_dir === "string" ? localHello.data_dir : ""
     if (!currentDataDir) currentDataDir = sentDataDir
     const res = await p.call("runtime.hello", localHello, { timeoutMs: 10000 })
@@ -164,7 +150,7 @@ async function adopt(socket,state={}){if(dialing&&(stopped||state.run!==run)){so
     else inputBindings.clear()
     warnedRequires=!1,warnedConflict=!1;const offer=res?.update;typeof options.onHello=="function"&&setImmediate(()=>{try{options.onHello(res)}catch(err){log(`persona: onHello: ${err.message}`)}});typeof options.onUpdate=="function"&&options.package&&offer?.name===options.package.name&&typeof offer.hash=="string"&&offer.hash!==options.package.hash&&setImmediate(()=>{try{options.onUpdate({name:offer.name,hash:offer.hash,version:typeof offer.version=="string"?offer.version:""})}catch(err){log(`persona: onUpdate: ${err.message}`)}})}catch(err){if(peer!==p)return;peer=void 0;if(err instanceof RpcError&&err.code==="runtime_conflict"){warnedConflict||log(`persona: ${err.message}; give this one another runtime id (trying again every ${CONFLICT_RETRY/1e3}s)`),warnedConflict=!0,p.close(err),dialing&&state.run===run&&scheduleConnect(CONFLICT_RETRY);return}log(`persona: hello failed: ${err.message}`),p.close(err),dialing&&state.run===run&&scheduleConnect(backoff());return}finally{handshake.resolve()}
   if (dialing) lastDialFailure = -Infinity
-  readyPeer=p,retryMs=baseRetry,log("persona: connected to the node"),hostPidsSet&&!samePids(sentHostPids,currentHostPids)&&reportHostPids(),sessionPids.size&&tellSessionPids(p),currentDataDir&&currentDataDir!==sentDataDir&&p.notify("runtime.data_dir",{data_dir:currentDataDir}),workspaces&&keepsWorkspaces&&p.notify("runtime.workspaces",{workspaces}),pools&&nodeFeatures.includes("runtime_pools")&&p.notify("runtime.pools",{pools}),schedulePush(0),hubChanged(),flushCancels();const why=await p.done;if(peer!==p)return;peer=readyPeer=inputPeer=void 0;log(`persona: node connection closed${why?.message?`: ${why.message}`:""}`),dialing&&state.run===run&&scheduleConnect(baseRetry)}function accept(req,socket,head){if(!listen)throw new Error("accept: this runtime dials runtime.sock (no options.listen)");if(stopped)return socket.destroy(),!1;let expected;try{expected=typeof token=="function"?token():token}catch{expected=void 0}const conn=upgrade(req,socket,head,{token:expected});return conn?(adopt(conn),!0):(log("persona: refused a connection (wrong token, or not the runtime protocol)"),!1)}function serve(){const path=listen.path??DEFAULT_LISTEN_PATH;return server=createServer((req,res)=>{res.writeHead(404,{"content-type":"text/plain"}),res.end("Not Found")}),server.on("upgrade",(req,socket,head)=>{let pathname="";try{pathname=new URL(req.url??"/","http://localhost").pathname}catch{}if(!defaultListenPathMatches(pathname,path,DEFAULT_LISTEN_PATH)){socket.end(`HTTP/1.1 404 Not Found\r
+  readyPeer=p,retryMs=baseRetry,log("persona: connected to the node"),hostPidsSet&&!samePids(sentHostPids,currentHostPids)&&reportHostPids(),sessionPids.size&&sessionPid(),currentDataDir&&currentDataDir!==sentDataDir&&p.notify("runtime.data_dir",{data_dir:currentDataDir}),workspaces&&keepsWorkspaces&&p.notify("runtime.workspaces",{workspaces}),pools&&nodeFeatures.includes("runtime_pools")&&p.notify("runtime.pools",{pools}),schedulePush(0),hubChanged(),flushCancels();const why=await p.done;if(peer!==p)return;peer=readyPeer=inputPeer=void 0;log(`persona: node connection closed${why?.message?`: ${why.message}`:""}`),dialing&&state.run===run&&scheduleConnect(baseRetry)}function accept(req,socket,head){if(!listen)throw new Error("accept: this runtime dials runtime.sock (no options.listen)");if(stopped)return socket.destroy(),!1;let expected;try{expected=typeof token=="function"?token():token}catch{expected=void 0}const conn=upgrade(req,socket,head,{token:expected});return conn?(adopt(conn),!0):(log("persona: refused a connection (wrong token, or not the runtime protocol)"),!1)}function serve(){const path=listen.path??DEFAULT_LISTEN_PATH;return server=createServer((req,res)=>{res.writeHead(404,{"content-type":"text/plain"}),res.end("Not Found")}),server.on("upgrade",(req,socket,head)=>{let pathname="";try{pathname=new URL(req.url??"/","http://localhost").pathname}catch{}if(!defaultListenPathMatches(pathname,path,DEFAULT_LISTEN_PATH)){socket.end(`HTTP/1.1 404 Not Found\r
 Connection: close\r
 Content-Length: 0\r
 \r

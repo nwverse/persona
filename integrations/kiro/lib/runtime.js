@@ -395,7 +395,7 @@ export function createKiroRuntime({
   // Each session has a worker of its own, which the node tells its commands by (0: none any more). An assistant
   // conversation's is reported as such too; the node verifies it is a descendant of this runtime process.
   function tellWorker(s, pid) {
-    if (!s.id || !Number.isSafeInteger(pid)) return
+    if (!s.id || !(pid >= 0)) return
     rt.sessionPid(s.id, pid)
     if (s.assistant) rt.assistantPid(s.id, pid)
   }
