@@ -219,7 +219,7 @@ func (x *Executor) runTurn(groupID collabwire.GroupID, runID collabwire.GroupRun
 	}
 	prompt := RenderTurnPrompt(g, member, members, pack)
 
-	turnCtx, cancel := context.WithDeadline(ctx, budget.Deadline)
+	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	t := &inflightTurn{permit: permit, member: member, cancel: cancel}
 	if !x.track(t) {
@@ -227,16 +227,13 @@ func (x *Executor) runTurn(groupID collabwire.GroupID, runID collabwire.GroupRun
 	}
 	defer x.untrack(t)
 
-	out, err := x.transport.DispatchTurn(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: member, Context: pack, Prompt: prompt})
+	out, err := x.send(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: member, Context: pack, Prompt: prompt})
 	x.mu.Lock()
 	t.dispatched = false
 	revoked := t.revoked
 	x.mu.Unlock()
 
 	text := strings.TrimSpace(out.Text)
-	if !revoked && errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
-		err = context.DeadlineExceeded
-	}
 	if err != nil {
 		if revoked || x.ctx.Err() != nil {
 			return // the owner stopped it: nothing to file

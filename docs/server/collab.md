@@ -26,6 +26,14 @@ freezes the org / OKR graph.
    goes to the Agent that can do it", and the graph remains a record people may keep, not a router. Unfreezing it needs
    its own issue and design.
 
+## Time limits
+
+A run has a wall-clock limit (`max_wall_clock_ms`, five minutes by default) and a member may hold one turn for at most
+ten minutes. Both count the Agents' time, not the owner's: while a turn waits for the owner to approve its send, the
+run's deadline and the turn's expiry move out by exactly the time the owner takes (`owner_wait.go`). The approval card
+itself expires after fifteen minutes, which stops the run with `timeout_guardrail` so an unanswered card cannot hold a
+group. A transport asks through the optional `TurnApprover`; one without it is timed as a whole.
+
 ## The review panel
 
 `Engine.RunReviewPanel(ctx, collabwire.ReviewPanelRequest)` asks two or three heterogeneous reviewers to judge the
