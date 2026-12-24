@@ -459,10 +459,10 @@ func TestAgentAmbiguousStartNeverFailsOverAndFollowUpStaysOnFallback(t *testing.
 		body map[string]any
 	}
 	for name, steps := range map[string][]step{
-		"504 on every attempt":                       {{504, map[string]any{"error": "timeout"}}, {504, map[string]any{"error": "timeout"}}},
-		"unmarked 500 on every attempt":              {{500, map[string]any{"error": "x"}}, {500, map[string]any{"error": "x"}}},
-		"delivered unknown then launcher refused":    {{503, map[string]any{"error": "x", "delivered": "unknown"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
-		"unmarked 503 ambiguous then launcher gone":  {{503, map[string]any{"error": "upstream"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
+		"504 on every attempt":                      {{504, map[string]any{"error": "timeout"}}, {504, map[string]any{"error": "timeout"}}},
+		"unmarked 500 on every attempt":             {{500, map[string]any{"error": "x"}}, {500, map[string]any{"error": "x"}}},
+		"delivered unknown then launcher refused":   {{503, map[string]any{"error": "x", "delivered": "unknown"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
+		"unmarked 503 ambiguous then launcher gone": {{503, map[string]any{"error": "upstream"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
 	} {
 		t.Run("ambiguous/"+name, func(t *testing.T) {
 			conn, _, fh, _, now := setupAgentTest(t, makeCfg("1", "600"), t.TempDir())
