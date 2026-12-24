@@ -11,6 +11,7 @@ import { taskOutcomesPlacementBinding } from "../views/assistant/task-outcomes-p
 import { attachmentsMenuPlacementBinding, composerTrailingPlacementBinding, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "../views/chat/fixed-chat-placements";
 import { backgroundActivityPlacementBinding } from "../views/chat/background-activity-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
+import { composerDraftPlacementBinding } from "../views/chat/composer-draft-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
 import { checkpointForkPlacementBinding } from "../views/chat/checkpoint-fork-placements";
 import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
@@ -45,6 +46,7 @@ import { usagePopoverPlacementBinding } from "../views/usage-popover-placements"
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
+import { tasksDirectionOkrPlacementBinding } from "../views/tasks/tasks-direction-okr-placements";
 import { terminalActionsPlacementBinding } from "../views/terminal/terminal-actions-placements";
 import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspace-board-placements";
 import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
@@ -73,6 +75,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/agents.launch-bar:web/src/pages/staged-new-agent/StagedNewAgentPage.tsx": agentsLaunchBarPlacementBinding,
   "core/agents.row-menu:web/src/views/AgentMenus.tsx": agentRowMenuPlacementBinding,
   "core/agents.row-menu:web/src/views/AgentRowMenu.tsx": agentRowMenuPlacementBinding,
+  "core/agents.row-menu:web/src/views/agents/AgentSelectionBar.tsx": agentRowMenuPlacementBinding,
   "core/agents.row-menu:web/src/views/agents/LocalAgentsTab.tsx": agentRowMenuPlacementBinding,
   "core/agents.workspace-board-toolbar:web/src/views/WorkspaceBoard.tsx": workspaceBoardPlacementBinding,
   "core/agents.workspace-board-toolbar:web/src/views/workspace-board/BulkControls.tsx": workspaceBoardPlacementBinding,
@@ -80,6 +83,8 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/model.agy-accounts:web/src/ui/model-panel/AgyAccountStrip.tsx": agyAccountPlacementBinding,
   "core/agents.worktree-actions:web/src/views/WorktreeActionsMenu.tsx": worktreeActionsPlacementBinding,
   "core/composer.actions:web/src/views/shell/chat/Composer.tsx": composerActionsPlacementBinding,
+  "core/composer.draft-tools:web/src/views/shell/chat/Composer.tsx": composerDraftPlacementBinding,
+  "core/composer.draft-tools:web/src/views/chat/ComposerOverlays.tsx": composerDraftPlacementBinding,
   "core/composer.actions:web/src/views/shell/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/shell/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
@@ -164,6 +169,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/tasks.board-toolbar:web/src/views/assistant/TaskWorkspaceControls.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/tasks/TasksBasicPage.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/tasks/TasksViewSwitcher.tsx": tasksBoardToolbarPlacementBinding,
+  "core/tasks.direction-okr:web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx": tasksDirectionOkrPlacementBinding,
   "core/tasks.detail-toolbar:web/src/core/TasksSlots.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/Handoff.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskDeliverables.tsx": tasksDetailToolbarPlacementBinding,

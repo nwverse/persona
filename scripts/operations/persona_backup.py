@@ -115,6 +115,7 @@ CLASSIFICATION: dict[str, object] = {
     "todo_bindings": KEEP,
     "agy_hooks_opt_out": KEEP,
     "cursor_hooks_opt_out": KEEP,
+    "cursor_usage_opt_out": KEEP,
     "phone_screen": KEEP,
     "node_daemons": KEEP,
     "managed_agents": KEEP,
@@ -126,6 +127,7 @@ CLASSIFICATION: dict[str, object] = {
     # Programs, caches and generated files.
     "active_web": Skip("web/", REBUILT),
     "installed_program_directory": Skip("bin/", REBUILT),
+    "manager_programs": Skip("managers/*/bin/", REBUILT),
     "previous_web": Skip("web.prev/", REBUILT),
     "deployed_web_previous": Skip("web.old/", REBUILT),
     "client_apps": Skip("apps/", REBUILT),
@@ -173,8 +175,12 @@ CLASSIFICATION: dict[str, object] = {
     "locks": Skip("*.lock", PROCESS),
     "run_markers": Skip("*.run", PROCESS),
     "node_attach": Skip("node-attach.*", PROCESS),
+    "manager_node_attach": Skip("managers/*/node-attach.*", PROCESS),
+    "manager_node_sockets": Skip("managers/*/*.sock", PROCESS),
+    "manager_runtime_processes": Skip("managers/*/run/", PROCESS),
     "runtime_pipe": Skip("runtime.pipe", PROCESS),
     "runtime_pipe_staging": Skip("runtime.pipe.tmp-*", PROCESS),
+    "host_pressure_snapshot": Skip(".heavy-disk-pressure.json*", PROCESS),
     "hub_config_staging": Skip("hub.json.tmp-*", PROCESS),
     "container_config_staging": Skip("hub.json.new", PROCESS),
     "portable_backup_staging": Skip(".persona-backup-stage-*/", PROCESS),
@@ -182,6 +188,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_package_publication": Skip(".node-packages.*/", PROCESS),
     "deployed_web_staging": Skip("web.new/", PROCESS),
     "knowledge_lock": Skip(".lock", PROCESS, "knowledge"),
+    "knowledge_heavy_disk_lock": Skip(".heavy-disk.lock", PROCESS, "knowledge"),
     # Diagnostics.
     "manager_logs": Skip("managers/*/manager.log*", LOGS),
     "runtime_logs": Skip("logs/", LOGS),
@@ -244,6 +251,11 @@ CLASSIFICATION: dict[str, object] = {
     "worker_report_outbox": Skip("report-outbox/", QUEUE),
     "node_spool": Skip("node-spool.jsonl*", QUEUE),
     "node_owner_lines": Skip("owner-lines.json*", QUEUE),
+    "manager_node_spool": Skip("managers/*/node-spool.jsonl*", QUEUE),
+    "manager_node_owner_lines": Skip("managers/*/owner-lines.json*", QUEUE),
+    "manager_worker_report_outbox": Skip("managers/*/report-outbox/", QUEUE),
+    "manager_start_requests": Skip("managers/*/start-requests/", QUEUE),
+    "manager_finished_terminal_tails": Skip("managers/*/finished-terminal-tails/", QUEUE),
     # Privacy.
     "meeting_audio": Skip("recordings/*/attachments/audio/", PRIVACY, "knowledge"),
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -183,6 +184,7 @@ type hubExtension struct {
 	// recordingCaptureToken is the current run's shared credential injected only into trusted declared recording API
 	// requests after the caller's Authorization header has been removed. Generic page traffic never receives it.
 	recordingCaptureToken atomic.Pointer[string]
+	recordingRunID        atomic.Pointer[string]
 
 	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
 	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
@@ -196,6 +198,10 @@ type hubExtension struct {
 	// the voice upstreams' restart check reads it while a start may be setting it.
 	standIn     atomic.Bool
 	speechReady atomic.Bool
+
+	// sandboxRetry is set, before it is published, when it did not start only because the sandbox's probe was cut short
+	// or is slow: retrySandboxed starts it once the probe settles (sandboxState.retry).
+	sandboxRetry func() bool
 
 	// gateCommands are the commands of its assistant gates (the gate files' command), read when it starts, for an enabled
 	// extension without a problem whether or not it runs a program (the ones assistantGates reads): which writes the
@@ -236,6 +242,7 @@ func (p *hubExtension) stopGeneration(gen uint64) bool {
 	}
 	p.closeIdle()
 	p.recordingCaptureToken.Store(nil)
+	p.recordingRunID.Store(nil)
 	return true
 }
 
@@ -334,6 +341,7 @@ type extensions struct {
 	// separate queues so a flood of one does not push out another's.
 	events     extensionEvents
 	todoEvents extensionEvents
+	hubEvents  extensionEvents
 	larkEvents extensionEvents
 	// filtersSent are the agent filters last handed to the nodes, as JSON (agent_filters.go); nil before the first.
 	filtersSent []byte
@@ -718,6 +726,8 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
 		// sent until the manager starts again (agent_skills.go).
 		ps.agentSkillsState.hold()
+	} else {
+		h.prepareRecordingCandidateTrial(ctx, reg)
 	}
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	ps.mu.Lock()
@@ -831,7 +841,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if c.Kind == "rolled_back" && c.Old != nil {
 		rollbackFrom = c.Old
 	}
-	p, hp := ps.reconcileRuntime(ctx, c.ID, rollbackFrom)
+	p, hp := ps.reconcileRuntime(ctx, c.ID, rollbackFrom, nil)
 	if ps.h != nil && (hasUIPlaces(c.Old) || hasUIPlaces(p)) {
 		ps.h.broadcast(assistantwire.ChangedEvent{Type: assistantwire.AssistantPagesChanged})
 	}
@@ -985,6 +995,9 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 	if p == nil || hp == nil {
 		return watchSuperseded, ""
 	}
+	if hp = ps.afterSandboxRetry(ctx, p, hp); hp == nil {
+		return watchSuperseded, ""
+	}
 	if hp.proc == nil {
 		// No process is not itself a failure: a declarations-only extension is
 		// already live, and a switched-off or setup-pending extension is
@@ -1091,23 +1104,32 @@ func (ps *extensions) runtimeContext(fallback context.Context) context.Context {
 // apply makes plugin id run as the registry says: whatever ran of it stops (its connectors leave the registry), and
 // it starts again if it is there, switched on, compatible and set up. The started process and its setup belong to the
 // manager's lifecycle (runtimeContext), never to a short-lived caller request context.
-func (ps *extensions) apply(ctx context.Context, id string) {
+func (ps *extensions) apply(ctx context.Context, id string) { ps.applyOver(ctx, id, nil) }
+
+// applyOver is apply, for a caller that decided on what it saw of old: nothing happens (nil) unless old, when given, is
+// still id's runtime, or it would stop the one that a restart, a setting or an upgrade started meanwhile.
+func (ps *extensions) applyOver(ctx context.Context, id string, old *hubExtension) (*extension.Extension, *hubExtension) {
 	restart := id == imessageExtensionID && ps.h != nil && ps.h.imessageProvider.Load() != nil
-	ps.reconcileRuntime(ctx, id, nil)
+	p, hp := ps.reconcileRuntime(ctx, id, nil, old)
 	// Role and connector restarts have no registry change to resync the Mac.
 	if !restart {
-		return
+		return p, hp
 	}
 	if r := ps.h.imessageProvider.Load(); r != nil {
 		if m := ps.h.machineByID(r.Machine()); m != nil {
 			go ps.h.syncExtensionNodes(ps.runtimeContext(ctx), m)
 		}
 	}
+	return p, hp
 }
 
-func (ps *extensions) reconcileRuntime(ctx context.Context, id string, rollbackFrom *extension.Extension) (*extension.Extension, *hubExtension) {
+// reconcileRuntime is applyRuntime under id's runtime lock, which also covers the check of old (applyOver).
+func (ps *extensions) reconcileRuntime(ctx context.Context, id string, rollbackFrom *extension.Extension, old *hubExtension) (*extension.Extension, *hubExtension) {
 	unlock := ps.lockRuntime(id)
 	defer unlock()
+	if old != nil && (ctx.Err() != nil || ps.runtimeAt(id) != old) {
+		return nil, nil
+	}
 	if id == imessageExtensionID && ps.h != nil && ps.h.connectors != nil {
 		h := ps.h
 		_ = h.imessageSettingsMu.lock(context.Background())
@@ -1121,9 +1143,30 @@ func (ps *extensions) reconcileRuntime(ctx context.Context, id string, rollbackF
 	return ps.applyRuntime(ctx, id, rollbackFrom)
 }
 
-// recordingRuntimeEnabled applies the temporary C5b writer seal even when the stored row says enabled.
+// recordingRuntimeEnabled applies the default legacy seal even when the stored row says enabled.
 func recordingRuntimeEnabled(id string, storedEnabled bool) bool {
-	return storedEnabled && id != recordingExtensionID
+	return recordingRuntimeEnabledFor(id, storedEnabled, false)
+}
+
+func recordingRuntimeEnabledFor(id string, storedEnabled, candidateSelected bool) bool {
+	if id == recordingExtensionID && !candidateSelected {
+		return false
+	}
+	return storedEnabled
+}
+
+func (h *Manager) recordingCandidateSelected() bool {
+	if h == nil || h.opts.RecordingRuntime == nil {
+		return false
+	}
+	runtime := h.opts.RecordingRuntime
+	return runtime.Enabled() && runtime.SelectionError() == nil && runtime.Selected() == meetingbook.WriterCandidate
+}
+
+// recordingRoutesControlled includes a failed candidate selection. In that state no legacy Layer was constructed, so
+// a missing candidate announcement must produce an explicit unavailable response rather than a native 404/fallback.
+func (h *Manager) recordingRoutesControlled() bool {
+	return h != nil && h.opts.RecordingRuntime != nil && h.opts.RecordingRuntime.RoutesControlled()
 }
 
 func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom *extension.Extension) (*extension.Extension, *hubExtension) {
@@ -1197,7 +1240,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	}
 	// Defense in depth for an enabled recording row or a registry restored before KeepOff: C5b supplies host
 	// transports but does not cut recording traffic over to the candidate. Other extensions keep their stored state.
-	p.Record.Enabled = recordingRuntimeEnabled(id, p.Record.Enabled)
+	candidateSelected := ps.h != nil && ps.h.recordingCandidateSelected()
+	p.Record.Enabled = recordingRuntimeEnabledFor(id, p.Record.Enabled, candidateSelected)
 	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
@@ -1244,6 +1288,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		if err != nil {
 			ps.logf("plugin %s: %v", id, err)
 			hp.status, hp.err = host.StateError, err.Error()
+			if hp.sandboxRetry != nil {
+				hp.status = host.StateStarting
+			}
 			break
 		}
 		// Wave C2c: the approved recording run gets its per-instance transcription bridge grant injected into its
@@ -1316,6 +1363,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	ps.mu.Lock()
 	ps.byID[id] = hp
 	ps.mu.Unlock()
+	if hp.sandboxRetry != nil {
+		go ps.retrySandboxed(ctx, id, hp)
+	}
 	if published != nil {
 		close(published)
 	}
@@ -1371,8 +1421,14 @@ func (hp *hubExtension) setProxy(id string) {
 			r.Out.URL.RawQuery = q.Encode()
 			r.Out.Header.Del("Authorization")
 			if id == recordingExtensionID && trustedRecordingProxyRequest(r.In) {
-				if token := hp.recordingCaptureToken.Load(); token != nil && *token != "" {
-					r.Out.Header.Set("Authorization", "Bearer "+*token)
+				if run, ok := recordingProxyRunFrom(r.In); ok {
+					r.Out.Header.Set("Authorization", "Bearer "+run.token)
+				} else if hp.recordingRunID.Load() == nil {
+					// Older embedder/tests without C5d run binding retain the direct per-process credential. A C5d run
+					// admitted without its pinned context gets no credential rather than the newest token.
+					if token := hp.recordingCaptureToken.Load(); token != nil && *token != "" {
+						r.Out.Header.Set("Authorization", "Bearer "+*token)
+					}
 				}
 			}
 			r.Out.Host = "plugin"
@@ -1437,6 +1493,13 @@ func selfExecutable() string {
 		return self
 	}
 	return "personad"
+}
+
+func (ps *extensions) builtinExecutable() string {
+	if ps != nil && ps.h != nil && ps.h.opts.BuiltinExecutable != "" {
+		return ps.h.opts.BuiltinExecutable
+	}
+	return selfExecutable()
 }
 
 // spec is how the host runs p; it also makes p's connectors (hp.conns) and its HTTP socket (hp.socket).
@@ -1541,7 +1604,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				if len(c.Args) > 0 && builtinext.ProgramOff(ps.modules(), c.Args[0]) {
 					return s, errModuleProgramOff(c.Args[0])
 				}
-				command = selfExecutable()
+				command = ps.builtinExecutable()
 			}
 			s.Command, s.Args, s.Dir = command, c.Args, expandHome(c.Dir)
 			s.Env = append(slices.Clone(hubEnv), "PERSONA_PLUGIN_ID="+c.ID, "PERSONA_PLUGIN_SOCKET="+hp.socket)
@@ -1599,7 +1662,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				if len(rt.Args) > 0 && builtinext.ProgramOff(ps.modules(), rt.Args[0]) {
 					return s, errModuleProgramOff(rt.Args[0])
 				}
-				s.Command = selfExecutable()
+				s.Command = ps.builtinExecutable()
 			} else {
 				s.Command = filepath.Join(p.Dir, filepath.FromSlash(cmd))
 			}
@@ -1785,6 +1848,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		case "hub.context":
 			return ps.h.runtimeInfo(), nil
 		case "notify.compat":
+			if !ps.h.moduleCallAllowed(ctx, p, true) {
+				return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "module provider is not active"}
+			}
 			return ps.notifyCompat(ctx, p, hubToken.current(), params)
 		case assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
 			assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,

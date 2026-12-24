@@ -72,6 +72,15 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/health-assets/catalog/` | [Health module](../../server/internal/modules/health/offline_catalog.go) | No | No | Downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |
 | `managers/*/manager.log*` | [Manager service](../../server/internal/manager/service.go) | No | No | Local Manager service logs are operational diagnostics. |
+| `managers/*/bin/` | [Manager resident Node service](../../server/internal/manager/node_service.go) | No | No | Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own. |
+| `managers/*/node-attach.*` | [Resident Node](../../server/internal/node/attach.go) | No | No | Attach socket, locks, and log files of a local Manager's resident Node. |
+| `managers/*/*.sock` | [Node and local runtimes](../../server/internal/nodeclient/nodeclient.go) | No | No | Local sockets of a local Manager's resident Node. |
+| `managers/*/run/` | [Resident Node](../../server/internal/node/attach.go) | No | No | Live process coordination of a local Manager's resident Node. |
+| `managers/*/node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Delivery queue of a local Manager's resident Node, replayed by that Node. |
+| `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
+| `managers/*/report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Worker reports a local Manager's Node has not delivered yet; never restored over newer reports. |
+| `managers/*/start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Agent start reservations and receipts of a local Manager's Node. |
+| `managers/*/finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Terminal tails a local Manager's Node saved before reclaiming finished Agent panes. |
 | `managers/*/manager.json.tmp-*` | [Manager configuration](../../server/internal/managerconf/object.go) | No | No | An unfinished atomic write of the Manager configuration. |
 | `managers/*/.lock` | [Manager configuration](../../server/internal/managerconf/lockdir_windows.go) | No | No | The Manager configuration lock file on Windows. |
 | `managers/*/.manager-update.lock` | [Manager updater](../../server/internal/managerupdate/transaction.go) | No | No | Process lock used by the Manager updater. |
@@ -93,6 +102,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | --- | --- | --- | --- | --- |
 | `.search/` | [Knowledge search](../../server/internal/kb/search_index.go) | No | No | Full-text index can be rebuilt from the knowledge files. |
 | `.lock` | [Manager knowledge base](../../server/internal/assistant/knowledge/kb_lock_unix.go) | No | No | Process lock for the active knowledge-base writer. |
+| `.heavy-disk.lock` | [Knowledge heavy-disk lock](../../server/internal/kb/heavydisk/heavydisk.go) | No | No | Cooperative `flock(2)` lock that heavy knowledge-base disk work shares with host tools such as a backup; never truncated, renamed or removed (`PERSONA_HEAVY_DISK_LOCK` overrides the path). |
 | `recordings/*/attachments/audio/` | [Manager meeting transcription](../../server/internal/recordingwire/rules.go) | No | No | Intermediate Hub-transcribed audio is deleted after minutes are written. |
 | `outbound_compose.jsonl*` | [Manager outbound composer](../../server/internal/assistant/outboundcomposeadapt/telemetry.go) | No | No | Bounded rotating anonymous telemetry log (`outbound_compose.jsonl` and `.1`, up to 20 MiB each) is transient operational diagnostics. |
 | `outbound_doc_writes.jsonl*` | [Manager outbound doc write ledger](../../server/internal/assistant/outboundcomposeadapt/doc_ledger.go) | No | No | Bounded rotating anonymous local doc write ledger (`outbound_doc_writes.jsonl` and `.1`, up to 10 MiB each) is transient operational diagnostics for zero-RPC staleness checks. |
@@ -118,6 +128,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `agy-usage/` | [Node Antigravity quota reads](../../server/internal/node/agentexec/agy/usagedir/usagedir.go) | No | No | One usage-only `~/.gemini` per Antigravity data directory: links to its sign-in and settings, rebuilt before every quota read, and closed whole as a secret folder. |
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
 | `logs/` | [Local services](../../server/internal/node/machineops/probe/storage.go) | No | No | Local service diagnostics have their own lifecycle. |
+| `.heavy-disk-pressure.json*` | [Manager host pressure sampler](../../server/internal/extension/hostpressure/snapshot.go) | No | No | The live host pressure snapshot (`tier`, `reasons`, `retry_after_ms`, `sampled_at`, `sampled_at_unix`), replaced atomically about once a second while the built-in Manager runs, and its temporary files. Host jobs read it without credentials; an old timestamp means no signal ([extensions.md](../extensions/extensions.md#host-pressure-hostpressure)). `PERSONA_HEAVY_DISK_PRESSURE` moves it (an absolute path) or switches it off (`off`). |
 | `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination, including the atomic runner-root record and its temporary staging files. The record preserves a private runner directory across restarts; it is not portable backup state. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. This exclusion also covers the [Web development helper](../../server/internal/update/webdev.py)'s disposable `update/development/repo-cache.git/` and `update/development/repo-cache.lock`. Neither is needed for rollback. |
 | `controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | The installation's live commit fence and private recovery checklist. These survive rollback in place. |
@@ -190,6 +201,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
 | `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/node/agentexec/cursor/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
+| `cursor-usage.off` | Operator and [Node Cursor CLI usage probe](../../server/internal/node/agentexec/cursor/usage_probe.go) | No | No | Local preference to skip Cursor CLI quota probes. |
 | `traex/` | [Node TraeX runtime](../../server/internal/node/traex_shim.go) | No | No | Files owned by the Node's local TraeX runtime. |
 | `attachments/mail/` | [Node mail tools](../../server/internal/node/mailattachment.go) | No | No | Mail attachments downloaded on the Node can be fetched again. |
 | `browser-downloads/` | [Node browser tool](../../server/internal/modules/computer-use/nodebrowser/browser.go) | No | No | Files downloaded by the browser tool live on the Node. |

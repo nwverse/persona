@@ -620,7 +620,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 			todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // every supervised task has a deadline (plan_due.go)
 		}
-		if err := s.queuePlanTodo(ctx, t); err != nil {
+		queue := s.queuePlanTodo
+		if todo.SomedayUntil != nil {
+			queue = s.takePlanTodo
+		}
+		if err := queue(ctx, t); err != nil {
 			t.Error = err.Error()
 			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
 			continue
@@ -1372,7 +1376,7 @@ func (s *Service) releaseStoppedAgents(ctx context.Context, id string, stopped [
 		}
 		t.UpdatedAt = now
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(id)
 	s.todos.writing.Unlock()
 	s.logf("task %s: let go of %d stopped agent(s) for the agent taking it over", id, len(stopped))
 	s.linksChanged(ctx)
@@ -1524,18 +1528,8 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	s.replaceTaskQueue(ctx, t, q, policy)
 }
 
-type todoRunStore interface {
-	ReadTodoRun(context.Context, string) (db.TodoRun, error)
-	QueueTodoRun(context.Context, string, bool, *db.TodoRun) (db.TodoRun, error)
-}
-
 func (s *Service) readTodoRun(ctx context.Context, id string) (*db.TodoRun, error) {
-	st, ok := s.store().(todoRunStore)
-	if !ok {
-		return nil, nil
-	}
-	run, err := st.ReadTodoRun(ctx, id)
-	return &run, err
+	return taskapp.ReadTodoRun(ctx, s.store(), id)
 }
 
 func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
@@ -1546,16 +1540,21 @@ func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
 	return err
 }
 
+// takePlanTodo is queuePlanTodo for a to-do put off to Someday that t's plan, just started, has taken over: it leaves
+// Someday with the same write (db.TakeTodoRun).
+func (s *Service) takePlanTodo(ctx context.Context, t *PlanTask) error {
+	_, err := s.markTodo(ctx, t.TodoID, func(st todoStore) (*db.TodoRow, error) {
+		row, run, err := taskapp.TakeTodoRun(ctx, st, t.TodoID, t.run == nil, t.run)
+		if err == nil {
+			t.run = run
+		}
+		return row, err
+	}, func(r *db.TodoRow) error { r.SomedayUntil = nil; return nil })
+	return err
+}
+
 func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, expected *db.TodoRun) (*db.TodoRun, error) {
-	st, ok := s.store().(todoRunStore)
-	if !ok {
-		return nil, nil
-	}
-	run, err := st.QueueTodoRun(ctx, id, restart, expected)
-	if err != nil {
-		return nil, err
-	}
-	return &run, nil
+	return taskapp.QueueTodoRun(ctx, s.store(), id, restart, expected)
 }
 
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
@@ -2174,52 +2173,66 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 	return p, i, err
 }
 
+func planIsStarted(p *TaskPlan) bool { return p.State == planStarted }
+func eachPlanTaskTodoID(p *TaskPlan, fn func(int, string)) {
+	for i, task := range p.Tasks {
+		fn(i, task.TodoID)
+	}
+}
+func directPlanMatch(todo Todo, p *TaskPlan) int {
+	if p == nil || p.Conversation != todo.Origin || (todo.Supervision != nil && todo.Supervision.Supervisor != "" && todo.Supervision.Supervisor != p.Conversation) {
+		return -1
+	}
+	if i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID }); i >= 0 {
+		return i
+	}
+	if len(p.Tasks) == 1 {
+		if t0 := p.Tasks[0]; t0.TodoID == "" && t0.ReservedTodoID == "" && !t0.Skipped && !t0.PermissionDeferred && t0.PermissionConfirmation == nil && t0.ExecutionDecisionID == "" {
+			return 0
+		}
+	}
+	return -1
+}
+func planIDOfTodo(t Todo) string { return t.PlanID }
+func loadTodoPlans(ctx context.Context, s *Service, todos []Todo) (map[string]*TaskPlan, error) {
+	return s.taskPlanMap(ctx, traytell.NonEmptyIDs(todos, planIDOfTodo))
+}
+func pickDedicatedWorkspaceTodo(ctx context.Context, s *Service, todos []Todo, machineID, cwd string, dirKey func(string) string) (Todo, bool, error) {
+	return traytell.PickBestWorkspace(todos, s.effectiveBoardMachine(machineID), cwd, dirKey,
+		func() func(string) string { return s.taskDirKey(ctx, machineID) },
+		func(p *TaskPlan, idx int) (string, string, bool) {
+			wsDir, ok := p.Tasks[idx].dedicatedWorkspaceDir()
+			return s.effectiveBoardMachine(p.Tasks[idx].Machine), wsDir, ok
+		},
+		func(t Todo) bool { return t.DoneAt == nil || t.failedStart() },
+		func(t Todo) time.Time { return t.UpdatedAt },
+		func(visit func(int, *TaskPlan, int)) error {
+			return traytell.ResolveAssignments(ctx, todos, planIDOfTodo, func(t Todo) string { return t.ID },
+				func(t Todo) bool { return todolist.Cold(t.CreatedAt) }, directPlanMatch, s.taskPlanMap, s.planHistoryOnce(), planHistoryLimit,
+				func(ctx context.Context, ids []string) (map[string][]*TaskPlan, error) {
+					return traytell.StartedBindings(ctx, &s.tasks.mu, s.store(), ids, planFromRow,
+						func(ctx context.Context) ([]*TaskPlan, error) { return s.planExecutionHistory(ctx) }, planIsStarted, eachPlanTaskTodoID)
+				}, planIsStarted, eachPlanTaskTodoID, visit)
+		})
+}
+
 // A standalone task can have no assignment. Ambiguous bindings are always
 // errors, even when the caller can start a standalone worker.
 func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
-	if todo.PlanID != "" {
-		p, loadErr := s.loadPlan(ctx, todo.PlanID)
-		if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
-			return nil, 0, loadErr
-		}
-		if loadErr == nil {
-			i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID })
-			sameOwner := p.Conversation == todo.Origin && (todo.Supervision == nil || todo.Supervision.Supervisor == "" || todo.Supervision.Supervisor == p.Conversation)
-			if i >= 0 && sameOwner {
-				return p, i, nil
+	return traytell.FindAssignment(ctx, todo.ID, todo.PlanID, todolist.Cold(todo.CreatedAt),
+		func(p *TaskPlan) int { return directPlanMatch(todo, p) },
+		func(ctx context.Context, id string, shared bool) (*TaskPlan, error) {
+			if shared {
+				plans, err := s.taskPlanMap(ctx, []string{id})
+				return plans[id], err
 			}
-		}
-	}
-	shared := history != nil
-	if !shared {
-		history = func(ctx context.Context) ([]*TaskPlan, error) {
-			return s.planAssignmentCandidates(ctx, todo.ID)
-		}
-	}
-	plans, err := history(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	var found *TaskPlan
-	foundAt := -1
-	for _, candidate := range plans {
-		if candidate.State != planStarted {
-			continue
-		}
-		for i, task := range candidate.Tasks {
-			if task.TodoID != todo.ID {
-				continue
+			p, err := s.loadPlan(ctx, id)
+			if errors.Is(err, errPlanNotFound) {
+				return nil, nil
 			}
-			if found != nil {
-				return nil, 0, errTaskNotInPlan
-			}
-			found, foundAt = candidate, i
-		}
-	}
-	if shared && (len(plans) >= planHistoryLimit || todolist.Cold(todo.CreatedAt)) {
-		return s.findPlanAssignment(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
-	}
-	return found, foundAt, nil
+			return p, err
+		},
+		history, planHistoryLimit, s.planAssignmentCandidates, planIsStarted, eachPlanTaskTodoID, errTaskNotInPlan)
 }
 
 // retryTask starts again the agent of a task that did not start (#1396): the same task as its plan has it (machine,

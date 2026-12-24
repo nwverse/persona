@@ -83,7 +83,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 6
+BACKUP_POLICY_VERSION = 10
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -130,6 +130,15 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
     RuntimePathSpec("managers/*/manager.log*", "excluded", False, False, "manager_logs", "Local Manager service logs are operational diagnostics."),
+    RuntimePathSpec("managers/*/bin/", "excluded", False, False, "manager_programs", "Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own."),
+    RuntimePathSpec("managers/*/node-attach.*", "excluded", False, False, "manager_node_attach", "Attach socket, locks, and log files of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/*.sock", "excluded", False, False, "manager_node_sockets", "Local sockets of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/run/", "excluded", False, False, "manager_runtime_processes", "Live process coordination of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/node-spool.jsonl*", "excluded", False, False, "manager_node_spool", "Delivery queue of a local Manager's resident Node, replayed by that Node."),
+    RuntimePathSpec("managers/*/owner-lines.json*", "excluded", False, False, "manager_node_owner_lines", "Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node."),
+    RuntimePathSpec("managers/*/report-outbox/", "excluded", False, False, "manager_worker_report_outbox", "Worker reports a local Manager's Node has not delivered yet; never restored over newer reports."),
+    RuntimePathSpec("managers/*/start-requests/", "excluded", False, False, "manager_start_requests", "Agent start reservations and receipts of a local Manager's Node."),
+    RuntimePathSpec("managers/*/finished-terminal-tails/", "excluded", False, False, "manager_finished_terminal_tails", "Terminal tails a local Manager's Node saved before reclaiming finished Agent panes."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
     RuntimePathSpec("managers/*/.lock", "excluded", False, False, "manager_config_lock", "The Manager configuration lock file on Windows."),
     RuntimePathSpec("managers/*/.manager-update.lock", "excluded", False, False, "manager_update_lock", "Process lock used by the Manager updater."),
@@ -145,6 +154,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("uploads/terminal/", "excluded", False, False, "terminal_uploads", "Short-lived terminal paste files are removed by the Node's upload sweep."),
     RuntimePathSpec(".search/", "excluded", False, False, "knowledge_search_index", "Full-text index can be rebuilt from the knowledge files.", "knowledge"),
     RuntimePathSpec(".lock", "excluded", False, False, "knowledge_lock", "Process lock for the active knowledge-base writer.", "knowledge"),
+    RuntimePathSpec(".heavy-disk.lock", "excluded", False, False, "knowledge_heavy_disk_lock", "Cooperative lock heavy knowledge-base disk work shares with host tools.", "knowledge"),
     RuntimePathSpec("recordings/*/attachments/audio/", "excluded", False, False, "meeting_audio", "Intermediate Hub-transcribed audio is deleted after minutes are written.", "knowledge"),
     RuntimePathSpec("outbound_compose.jsonl*", "excluded", False, False, "outbound_compose_telemetry", "Anonymous rotating outbound composer telemetry log is transient operational diagnostics.", "knowledge"),
     RuntimePathSpec("outbound_doc_writes.jsonl*", "excluded", False, False, "outbound_doc_write_ledger", "Anonymous rotating local doc write ledger for zero-RPC freshness hints is transient operational diagnostics.", "knowledge"),
@@ -173,6 +183,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("*.sock", "excluded", False, False, "sockets", "Top-level Unix sockets and their filesystem placeholders."),
     RuntimePathSpec("runtime.pipe", "excluded", False, False, "runtime_pipe", "The Windows Node recreates its private runtime pipe discovery record on startup."),
     RuntimePathSpec("runtime.pipe.tmp-*", "excluded", False, False, "runtime_pipe_staging", "Temporary files used to publish the Windows runtime endpoint atomically."),
+    RuntimePathSpec(".heavy-disk-pressure.json*", "excluded", False, False, "host_pressure_snapshot", "The Manager's live host pressure snapshot and its temporary files, replaced every second while it runs."),
     RuntimePathSpec("*.lock", "excluded", False, False, "locks", "Top-level process locks belong to the running installation."),
     RuntimePathSpec("*.run", "excluded", False, False, "run_markers", "Top-level running-service markers are local process state."),
     RuntimePathSpec("node-attach.*", "excluded", False, False, "node_attach", "Resident Node's attach socket, locks, and log files."),
@@ -229,6 +240,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("agy-proxy", "excluded", False, False, "agy_proxy", "Node-local Antigravity bridge endpoint information."),
     RuntimePathSpec("agy-hooks.off", "excluded", False, False, "agy_hooks_opt_out", "Local preference to leave Antigravity hooks uninstalled."),
     RuntimePathSpec("cursor-hooks.off", "excluded", False, False, "cursor_hooks_opt_out", "Local preference to leave Cursor CLI hooks uninstalled."),
+    RuntimePathSpec("cursor-usage.off", "excluded", False, False, "cursor_usage_opt_out", "Local preference to skip Cursor CLI quota probes."),
     RuntimePathSpec("traex/", "excluded", False, False, "traex_runtime", "Files owned by the Node's local TraeX runtime."),
     RuntimePathSpec("attachments/mail/", "excluded", False, False, "mail_downloads", "Mail attachments downloaded on the Node can be fetched again."),
     RuntimePathSpec("browser-downloads/", "excluded", False, False, "browser_downloads", "Files downloaded by the browser tool live on the Node."),
@@ -1163,6 +1175,84 @@ class ConninfoOption(ctypes.Structure):
     _fields_ = [(name, ctypes.c_char_p) for name in ("keyword", "envvar", "compiled", "val", "label", "dispchar")] + [("dispsize", ctypes.c_int)]
 
 
+def libpq_candidates():
+    names = ("libpq.5.dylib", "libpq.dylib") if sys.platform == "darwin" else ("libpq.so.5", "libpq.so")
+    seen = set()
+    candidates = []
+
+    def add_candidate(value):
+        if not value:
+            return
+        key = str(value)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(key)
+
+    add_candidate(ctypes.util.find_library("pq"))
+    lib_dirs = []
+    seen_dirs = set()
+
+    def add_dir(directory):
+        if not directory.is_absolute() or directory in seen_dirs:
+            return
+        seen_dirs.add(directory)
+        lib_dirs.append(directory)
+
+    for tool in ("pg_dump", "pg_restore", "psql", "pg_config"):
+        found = shutil.which(tool)
+        if not found:
+            continue
+        raw = Path(found)
+        paths = []
+        try:
+            resolved = raw.resolve(strict=True)
+            paths.append(resolved)
+        except OSError:
+            resolved = None
+        if raw.is_absolute() and raw != resolved:
+            paths.append(raw)
+        for tool_path in paths:
+            prefix = tool_path.parent.parent
+            add_dir(prefix / "lib")
+            add_dir(prefix / "lib" / "postgresql")
+
+    if sys.platform == "darwin":
+        for prefix in ("/opt/homebrew/opt/libpq/lib", "/opt/homebrew/lib",
+                       "/usr/local/opt/libpq/lib", "/usr/local/lib"):
+            add_dir(Path(prefix))
+
+    seen_real = set()
+    for directory in lib_dirs:
+        for name in names:
+            path = directory / name
+            try:
+                if not path.is_file():
+                    continue
+                real = str(path.resolve(strict=True))
+            except OSError:
+                continue
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            add_candidate(real)
+    if sys.platform != "darwin":
+        for soname in names:
+            add_candidate(soname)
+    return candidates
+
+
+def load_libpq():
+    for candidate in libpq_candidates():
+        try:
+            pq = ctypes.CDLL(candidate)
+            for symbol in ("PQconninfoParse", "PQconninfoFree", "PQfreemem"):
+                getattr(pq, symbol)
+            return pq
+        except (OSError, AttributeError):
+            continue
+    raise BackupValidationError("missing", "development backups require libpq beside PostgreSQL tools")
+
+
 def database_environment(database):
     if not isinstance(database, str) or not database or "\x00" in database:
         raise BackupValidationError("database", "invalid database connection")
@@ -1172,10 +1262,7 @@ def database_environment(database):
         return env
     # Use the same libpq parser as PostgreSQL tools, including escaped passwords,
     # query options and keyword strings. Never put the connection string in argv.
-    library = ctypes.util.find_library("pq")
-    if not library:
-        raise BackupValidationError("missing", "development backups require libpq beside PostgreSQL tools")
-    pq = ctypes.CDLL(library)
+    pq = load_libpq()
     pq.PQconninfoParse.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     pq.PQconninfoParse.restype = ctypes.POINTER(ConninfoOption)
     pq.PQconninfoFree.argtypes = [ctypes.POINTER(ConninfoOption)]

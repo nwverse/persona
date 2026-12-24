@@ -495,6 +495,17 @@ when the manager first saw the orphan, reset by a restart.
 | Older manager, new client | No `idle` arrives: the phase alone, as before. |
 | Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
 
+### Waiting tasks' cards beside the task list (#39368)
+
+`GET /api/v1/tasks?cards=waiting` adds `cards` to the answer ([todos.md](../assistant/todos.md), "Core Task read API").
+No capability names it: a reader looks at what came.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub and manager, new web | The waiting rows are drawn from the cards; no detail is read to fill in the list. |
+| Older hub or manager, new web | The unknown parameter is ignored and no card comes: the web reads the details of up to 30 waiting tasks, as before. In a merged list only the older manager's tasks are read so. |
+| New hub and manager, older web, iPhone or Android | They do not ask, and the answer is the one they had. |
+
 ### Why a working task works and what a needs-you task asks (#38669)
 
 Core Task summaries add two optional objects beside `idle`: `working: {reason, since?}` on a working task (`starting`,
@@ -1300,7 +1311,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 
-On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ### The owner's close while an Agent still runs (#25811)
 

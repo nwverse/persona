@@ -453,7 +453,7 @@ func (s *Service) releaseRoleStageAgent(ctx context.Context, todoID string, expe
 	if s.todos.activeBySession[key] == todoID {
 		delete(s.todos.activeBySession, key)
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(todoID)
 	s.todos.writing.Unlock()
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
@@ -605,6 +605,9 @@ func (h rolePipelineRouteHost) ApplyReceipt(ctx context.Context, todoID string, 
 func (h rolePipelineRouteHost) HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.s.hotSwapRole(ctx, todoID, in, now)
 }
+func (h rolePipelineRouteHost) Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return h.s.resumeRolePipeline(ctx, todoID, now)
+}
 func (h rolePipelineRouteHost) CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole {
 	return h.s.collaborationRoles(ctx)
 }
@@ -671,9 +674,54 @@ func (h rolePipelineManagerHost) Confirmed(ctx context.Context, todoID string, s
 	}
 	mode, planCap := confirmed.replacementPermission()
 	if confirmed == nil {
+		if autoMode, autoCap := h.s.autonomousPlanStagePermission(ctx, t); autoMode != "" {
+			return nil, autoMode, autoCap, nil
+		}
 		return nil, mode, planCap, nil
 	}
 	return confirmed, mode, planCap, nil
+}
+
+// autonomousPlanStagePermission recovers bypassPermissions for writable role-stage dispatches
+// when a TaskPlan opted into bypassPermissions OR inherited global full access without
+// any workspace/acceptEdits/deferred restriction and prior writer custody ran with bypass.
+func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo) (string, string) {
+	emitAgents := func(fn func(string, string)) {
+		for _, a := range t.Agents {
+			fn(a.MachineID, a.SessionID)
+		}
+	}
+	host := rolePipelineManagerHost{s}
+	var p *TaskPlan
+	var task PlanTask
+	var hasTask bool
+	if t.PlanID != "" {
+		loaded, err := s.loadPlan(ctx, t.PlanID)
+		if err != nil || loaded == nil || loaded.State != planStarted ||
+			!rolepipeline.SamePlanOwner(loaded.Conversation, t.Origin, supervisorOf(t)) {
+			return "", ""
+		}
+		p = loaded
+		idx := rolepipeline.MatchPlanTaskIndex(t.ID, len(p.Tasks), func(i int) (string, string, bool) {
+			return p.Tasks[i].TodoID, p.Tasks[i].ReservedTodoID, p.Tasks[i].Skipped
+		})
+		if idx >= 0 {
+			task, hasTask = p.Tasks[idx], true
+		}
+	}
+	explicitBypass := hasTask && rolepipeline.CanGrantAutonomousBypass(task.Permission, task.Readonly, task.PermissionDeferred, task.Capability)
+	if explicitBypass && rolepipeline.HasBypassWriterCustody(ctx, host, t.ID, emitAgents) {
+		return proto.ModeBypass, "full"
+	}
+	if hasTask && rolepipeline.PlanTaskRestrictsWritePermission(task.Readonly, task.PermissionDeferred, task.Permission, task.Capability) {
+		return "", ""
+	}
+	ceiling, _ := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true)
+	if ceiling == "full" && !rolepipeline.HasRestrictedWriterCustody(ctx, host, t.ID, emitAgents) &&
+		rolepipeline.HasBypassWriterCustody(ctx, host, t.ID, emitAgents) {
+		return proto.ModeBypass, "full"
+	}
+	return "", ""
 }
 func (h rolePipelineManagerHost) NonGit(ctx context.Context, todoID string, worker any) bool {
 	if confirmed, ok := worker.(*PlanTask); ok && confirmed != nil {
@@ -786,6 +834,10 @@ func (h rolePipelineManagerHost) MarkReviewState(ctx context.Context, todoID str
 // hotSwapRole changes the current stage's role in place, keeping its workspace and permission ceiling.
 func (s *Service) hotSwapRole(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	return rolepipeline.HotSwap(ctx, rolePipelineRouteHost{s}, todoID, in, now)
+}
+
+func (s *Service) resumeRolePipeline(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return rolepipeline.Resume(ctx, rolePipelineManagerHost{s}, todoID, now)
 }
 
 // personalHost runs one to-do's personal stage through the rolepipeline component.
