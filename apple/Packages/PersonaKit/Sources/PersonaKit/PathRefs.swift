@@ -253,7 +253,7 @@ public nonisolated struct PathMarkdown: Sendable {
             }
             if spots.count >= limit { break }
         }
-        self.spots = Self.keepingEmphasis(Array(spots.prefix(limit)), in: source, until: deadline)
+        self.spots = Self.keepingEmphasis(Array(spots.prefix(limit)), in: source)
         self.written = Array(written.prefix(limit))
         paths = PathRefs.unique(self.spots.map(\.ref))
         let ns = source as NSString
@@ -504,46 +504,74 @@ public nonisolated struct PathMarkdown: Sendable {
 
     /// The spots whose links leave the text's bold, italics and strikethrough as they are. Markdown opens and closes emphasis by the
     /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**里` would
-    /// show its asterisks. No rule of ours says which marks pair up: the parser reads the paragraph with the link and without,
-    /// and a path whose link changes anything stays words. Only a path with a mark beside it, or at its own edge, is looked at,
-    /// so nearly every answer costs nothing here.
-    private static func keepingEmphasis(_ spots: [Spot], in source: String, until deadline: ContinuousClock.Instant) -> [Spot] {
-        let ns = source as NSString
+    /// show its asterisks. No rule of ours says which marks pair up: the parser reads the paragraph with the links and without,
+    /// and a path whose link changes anything stays words.
+    ///
+    /// Most paths with a mark beside them need no reading: with a space on the marks' far side, or a sign at the path's edge
+    /// (`/work/…`), the marks read as before. What is read of one paragraph is counted in characters, not in time (a streaming
+    /// reply does this on the main thread): the same words always have the same links. A path there was no room for stays words with
+    /// a letter beyond its marks, where a link would undo them, and is a link with a sign there, where it hardly ever does.
+    private static func keepingEmphasis(_ spots: [Spot], in source: String) -> [Spot] {
+        let ns = source as NSString, limit = 1200, room = 2 * (limit + 50)
+        func scalar(_ at: Int) -> Unicode.Scalar? { at >= 0 && at < ns.length ? ns.substring(with: ns.rangeOfComposedCharacterSequence(at: at)).unicodeScalars.first : nil }
         func mark(_ at: Int) -> Bool { at >= 0 && at < ns.length && "*_~".utf16.contains(ns.character(at: at)) }
-        func touched(_ s: Spot) -> Bool {
-            let end = NSMaxRange(s.range)
-            return !s.code && [s.range.location - 1, s.range.location, end - 1, end].contains(where: mark)
+        /// Neither a space nor a sign, as the parser tells them.
+        func letter(_ at: Int) -> Bool {
+            scalar(at).map { $0.isASCII ? CharacterSet.alphanumerics.contains($0) : $0.properties.generalCategory != .spaceSeparator && !CharacterSet.punctuationCharacters.contains($0) } ?? false
         }
-        guard spots.contains(where: touched) else { return spots }
+        func space(_ at: Int) -> Bool { scalar(at).map { "\t\n\u{0C}\r".unicodeScalars.contains($0) || $0.properties.generalCategory == .spaceSeparator } ?? true }
+        /// The far sides of the marks beside a path that a link there may make read otherwise.
+        func far(_ s: Spot) -> [Int] {
+            var before = s.range.location - 1, after = NSMaxRange(s.range)
+            if mark(before) { let c = ns.character(at: before); while before >= 0, ns.character(at: before) == c { before -= 1 } }
+            if mark(after) { let c = ns.character(at: after); while after < ns.length, ns.character(at: after) == c { after += 1 } }
+            return (before < s.range.location - 1 && letter(s.range.location) && !space(before) ? [before] : [])
+                + (after > NSMaxRange(s.range) && letter(NSMaxRange(s.range) - 1) && !space(after) ? [after] : [])
+        }
+        func asks(_ s: Spot) -> Bool { !s.code && (!far(s).isEmpty || mark(s.range.location) || mark(NSMaxRange(s.range) - 1)) }
+        guard spots.contains(where: asks) else { return spots }
         var out: [Spot] = [], rest = spots[...]
         while let first = rest.first {
-            guard touched(first) else { out.append(first); rest = rest.dropFirst(); continue }
-            let limit = 8000, block = paragraph(around: first.range.location, in: ns, limit: limit)
+            guard asks(first) else { out.append(first); rest = rest.dropFirst(); continue }
+            let block = paragraph(around: first.range.location, in: ns, limit: limit)
             let here = rest.prefix { NSLocationInRange($0.range.location, block) }
             rest = rest.dropFirst(here.count)
-            let asked = block.length <= limit ? here.filter(touched) : [] // a line longer than that is not worth its reading
-            /// What is emphasized in the paragraph, character by character, with `links` made in it.
-            func emphasis(_ links: [Spot]) -> [UInt32]? {
+            let asked = here.filter(asks)
+            var left = block.length <= limit ? room : 0
+            /// The paragraph's words with `links` made in it, each stretch after what it is: bold, italic, struck through.
+            func emphasis(_ links: [Spot]) -> String? {
+                left -= block.length + 50
+                guard left >= 0 else { return nil }
                 let text = NSMutableString(string: ns.substring(with: block))
                 for s in links.reversed() {
                     text.replaceCharacters(in: NSRange(location: s.range.location - block.location, length: s.range.length),
                                            with: "[" + ns.substring(with: s.range) + "](" + PathLinkURL.scheme + ":a)")
                 }
                 guard let words = try? AttributedString(markdown: SingleTildeEscape.apply(text as String), options: .init(interpretedSyntax: .full)) else { return nil }
-                return words.runs.flatMap { run in
+                var out = "", last: InlinePresentationIntent?
+                for run in words.runs {
                     let kind = (run.inlinePresentationIntent ?? []).intersection([.stronglyEmphasized, .emphasized, .strikethrough])
-                    return words.unicodeScalars[run.range].map { $0.value << 8 | UInt32(truncatingIfNeeded: kind.rawValue) }
+                    if kind != last { out += "\u{0}\(kind.rawValue)"; last = kind }
+                    out += String(words.characters[run.range])
                 }
+                return out
             }
-            // Each by itself, since the others may not be there on the computer; then all of those together.
-            let written = asked.isEmpty ? nil : emphasis([])
-            var kept = written == nil ? [] : asked.filter { ContinuousClock.now < deadline && emphasis([$0]) == written }
-            if kept.count > 1, emphasis(kept) != written {
-                let alone = kept
-                kept = []
-                for s in alone where ContinuousClock.now < deadline && emphasis(kept + [s]) == written { kept.append(s) }
+            var kept: [Spot] = []
+            if let written = emphasis([]) {
+                // Marks with a path on both sides: either file may be missing on the computer, so each is tried without the other.
+                let shared = zip(asked, asked.dropFirst()).contains { a, b in (NSMaxRange(a.range)..<max(NSMaxRange(a.range), b.range.location)).allSatisfy(mark) }
+                if !shared, emphasis(asked) == written {
+                    kept = asked
+                } else {
+                    for s in asked {
+                        guard left >= block.length + 50 else { if !far(s).contains(where: letter) { kept.append(s) }; continue }
+                        if (!shared || emphasis([s]) == written) && emphasis(kept + [s]) == written { kept.append(s) }
+                    }
+                }
+            } else {
+                kept = asked.filter { !far($0).contains(where: letter) }
             }
-            out += here.filter { s in !touched(s) || kept.contains { $0.range == s.range } }
+            out += here.filter { s in !asks(s) || kept.contains { $0.range == s.range } }
         }
         return out
     }

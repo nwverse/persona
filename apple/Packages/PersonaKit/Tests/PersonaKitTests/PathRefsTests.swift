@@ -352,6 +352,14 @@ struct ProtectedRangesTests {
         }
     }
 
+    /// However long the paragraph, the same words have the same links every time: what is read is counted, not timed.
+    @Test(arguments: [300, 1190, 2400, 7900]) func theSameWordsAlwaysHaveTheSameLinks(size: Int) {
+        for (beyond, links) in [("里面。", 0), ("，里面。", 5)] {
+            let text = (0..<5).map { "先看顺序，**入口在 src/feature/app\($0).ts**\(beyond)" + String(repeating: "补充说明的文字，没有路径也没有标记。", count: max(0, size / 5 - 40) / 18) }.joined()
+            #expect((0..<20).allSatisfy { _ in PathMarkdown(text).spots.count == links }, "\(size) \(beyond)")
+        }
+    }
+
     /// Whatever stands around the paths, the words that are emphasized are the same with links as without.
     @Test func linkingChangesNoEmphasisInRandomText() throws {
         var state: UInt64 = 7
