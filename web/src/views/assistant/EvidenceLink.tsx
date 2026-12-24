@@ -116,6 +116,11 @@ function evidenceLink(raw: string | undefined, todoId: string, suppliedLabel?: s
   };
 }
 
+/** Whether EvidenceLink would draw a target; lets callers preserve their recorded-text fallback for self/unsafe links. */
+export function canRenderEvidenceLink(link: string | undefined, todoId: string): boolean {
+  return evidenceLink(link, todoId) !== undefined;
+}
+
 export function EvidenceLink({ link, label, todoId, verification = false, chip }: { link?: string; label?: string; todoId: string; verification?: boolean; /** A capsule, as a decision card's meta line draws it (#23243), in the fill that stands out from what it sits on. */ chip?: "field" | "surface" }) {
   const evidence = evidenceLink(link, todoId, label);
   if (!evidence || (verification && evidence.route?.name === "session")) return null;
