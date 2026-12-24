@@ -10,15 +10,21 @@ public struct WindowChrome: Equatable, Sendable {
 
     public var sidebarHidden: Bool
     public var fullScreen: Bool
+    /// The pairing screen has no sidebar to bring back.
+    public var pairing: Bool
 
-    public init(sidebarHidden: Bool, fullScreen: Bool) {
+    public init(sidebarHidden: Bool, fullScreen: Bool, pairing: Bool) {
         self.sidebarHidden = sidebarHidden
         self.fullScreen = fullScreen
+        self.pairing = pairing
     }
 
     /// How far down the page starts.
     public var pageInset: Int { sidebarHidden && !fullScreen ? Self.titleBarHeight : 0 }
     public var sidebarInset: Int { fullScreen ? 0 : Self.trafficLightInset }
+    /// The button beside the traffic lights that shows the sidebar again. In full screen it comes with the title bar, when
+    /// the pointer is at the top of the screen.
+    public var showsSidebarButton: Bool { sidebarHidden && !pairing }
 }
 
 /// What a double click on the title bar does: System Settings › Desktop & Dock.

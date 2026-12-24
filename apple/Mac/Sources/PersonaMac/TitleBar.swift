@@ -92,3 +92,35 @@ private final class CanvasView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { layer?.backgroundColor = Self.canvas.cgColor }
 }
+
+/// "Show sidebar" beside the traffic lights: the counterpart of the button in the sidebar's own header.
+final class SidebarButton: NSTitlebarAccessoryViewController {
+    private let label: String
+    private let onPress: () -> Void
+
+    init(label: String, onPress: @escaping () -> Void) {
+        self.label = label
+        self.onPress = onPress
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .leading
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func loadView() {
+        let button = NSButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: label) ?? NSImage(),
+                              target: self, action: #selector(press))
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        button.frame = NSRect(x: 8, y: 3, width: 28, height: 22)
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: WindowChrome.titleBarHeight))
+        holder.addSubview(button)
+        view = holder
+    }
+
+    @objc private func press() { onPress() }
+}

@@ -17,6 +17,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private var conversationFingerprint: Int?
     private var sidebarClock: Task<Void, Never>?
     private let pageTop = PageTop()
+    private var sidebarButton: SidebarButton?
     private var sidebarHiddenObservation: NSKeyValueObservation?
     private var chrome: WindowChrome?
     private var fullScreen = false
@@ -79,6 +80,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
             }
         }
         pageTop.isControl = { [weak self] in self?.isControl(at: $0) ?? false }
+        let button = SidebarButton(label: controller.l10n("Sidebar.Show")) { [weak self] in self?.toggleSidebar() }
+        window.addTitlebarAccessoryViewController(button)
+        sidebarButton = button
         // The user can also drag the sidebar shut.
         sidebarHiddenObservation = sidebarItem.observe(\.isCollapsed) { [weak self] _, _ in
             Task { @MainActor in self?.updateChrome() }
@@ -136,6 +140,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         guard let screen = HostedScreen.make("setup", controller: controller, state: link.isEmpty ? [:] : ["link": .string(link)]) else { return }
         replace(with: screen)
         currentRoute = AppRoute(name: "setup", path: "/")
+        updateChrome()
     }
 
     func showCompatibilityGuide(_ guide: HubCompatibilityGuide, checking: Bool, force: Bool = false) {
@@ -398,10 +403,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     private func updateChrome(sidebarHidden: Bool? = nil, animated: Bool = false) {
-        let next = WindowChrome(sidebarHidden: sidebarHidden ?? sidebarItem.isCollapsed, fullScreen: fullScreen)
+        let next = WindowChrome(sidebarHidden: sidebarHidden ?? sidebarItem.isCollapsed, fullScreen: fullScreen,
+                                pairing: currentRoute.name == "setup")
         guard next != chrome else { return }
         chrome = next
         pageTop.setInset(CGFloat(next.pageInset), animated: animated)
+        sidebarButton?.isHidden = !next.showsSidebarButton
         sidebar?.set("chromeInset", .int(next.sidebarInset))
     }
 
