@@ -67092,7 +67092,29 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "パスをコピー"
+            "value": "パスを写す"
+          }
+        }
+      }
+    },
+    "Copy Path [Worktree Menu]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Path"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝路径"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスを写す"
           }
         }
       }
