@@ -452,6 +452,23 @@ func (c *computer) until(what string, ok func() bool) {
 	}
 }
 
+// stays watches ok hold for longer than a send takes.
+func (c *computer) stays(what string, ok func() bool) {
+	c.t.Helper()
+	deadline := time.NewTimer(500 * time.Millisecond)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for ok() {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return
+		}
+	}
+	c.t.Fatalf("did not stay: %s", what)
+}
+
 func codeOf(err error) string {
 	var re *rpc.Error
 	if errors.As(err, &re) {

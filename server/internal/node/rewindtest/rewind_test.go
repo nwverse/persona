@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -297,7 +296,7 @@ func TestHeldMessagesGoInFirst(t *testing.T) {
 
 	sent := make(chan error, 1)
 	go func() { sent <- c.try("assistant.send", newer, nil) }()
-	time.Sleep(300 * time.Millisecond) // enough for it to go in when nothing holds it back
+	c.stays("the newer one behind them", func() bool { return len(c.taken()) == 1 })
 	release()
 	if err := <-sent; err != nil {
 		t.Fatal(err)
