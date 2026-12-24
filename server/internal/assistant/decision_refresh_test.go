@@ -315,7 +315,9 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 // what runs there, as after a restart, or leaves the session out of its list and does not say that it is gone. A
 // computer that is off runs nothing, and does not make the others unknown.
 func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
-	idle, working := []proto.Session{{SessionID: "s1", State: proto.StateIdle}}, []proto.Session{{SessionID: "s1", State: proto.StateWorking}}
+	row := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now()}
+	idle, working := []proto.Session{row}, []proto.Session{row}
+	working[0].Status = proto.StatusWorking // the hub works out the state from it
 	exists := func(answer string, err error) func(string, json.RawMessage) (any, error) {
 		return func(string, json.RawMessage) (any, error) { return json.RawMessage(answer), err }
 	}
@@ -343,11 +345,9 @@ func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
 		c.box(d.machines["box"])
 		d.mu.Unlock()
 		now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "laptop", SessionID: "s0"}, {MachineID: "box", SessionID: "s1"}}}
-		if got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now); got != c.want {
-			t.Errorf("%s: comes back %v, want %v", c.name, got, c.want)
-		}
-		if got := len(d.callsTo("box", devicewire.MethodSessionsExists)); got != c.asked {
-			t.Errorf("%s: the computer was asked %d times about the session, want %d", c.name, got, c.asked)
+		got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now)
+		if asked := len(d.callsTo("box", devicewire.MethodSessionsExists)); got != c.want || asked != c.asked {
+			t.Errorf("%s: comes back %v, want %v; its computer was asked %d times, want %d", c.name, got, c.want, asked, c.asked)
 		}
 	}
 }
