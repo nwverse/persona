@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -262,17 +263,35 @@ func TestDirectionEndpoints(t *testing.T) {
 	}
 }
 
-// The 20-leader limit holds for the owner's taps too.
+// The leader limit holds for the owner's taps too and localizes per request language.
 func TestDirectionLimit(t *testing.T) {
+	if leadersMost != 100 {
+		t.Fatalf("leadersMost = %d, want 100", leadersMost)
+	}
 	var ids []string
 	for i := range leadersMost + 1 {
-		ids = append(ids, fmt.Sprintf("side%02d", i))
+		ids = append(ids, fmt.Sprintf("side%03d", i))
 	}
 	s, _ := directionRouteEnv(t, ids...)
 	setSettings(t, s, func(v *Settings) { v.Leaders = ids[:leadersMost] })
-	if code, out := doRoute(t, s, http.MethodPost, "/api/v1/assistant/directions/"+ids[leadersMost]+"/make", "", ""); code != http.StatusConflict ||
-		!strings.Contains(string(out["error"]), "at most 20") {
-		t.Fatalf("the 21st direction: %d %s", code, out["error"])
+	if code, out := doRoute(t, s, http.MethodPost, "/api/v1/assistant/directions/"+ids[leadersMost]+"/make", "", ""); code != http.StatusConflict {
+		t.Fatalf("direction past limit: %d %s", code, out["error"])
+	} else {
+		var got string
+		want := i18n.T(i18n.Default, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost})
+		if err := json.Unmarshal(out["error"], &got); err != nil || got != want {
+			t.Fatalf("direction past limit error = %s, want %q", out["error"], want)
+		}
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/directions/"+ids[leadersMost]+"/make", nil)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(guardLangWriter{ResponseRecorder: rec, lang: lang}, req)
+		var out map[string]string
+		if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &out) != nil ||
+			out["error"] != i18n.T(lang, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost}) {
+			t.Fatalf("%s direction past limit: %d %s", lang, rec.Code, rec.Body.String())
+		}
 	}
 	// One already a leader is fine.
 	if code, _ := doRoute(t, s, http.MethodPost, "/api/v1/assistant/directions/"+ids[0]+"/make", "", ""); code != 200 {

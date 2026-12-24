@@ -5,10 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -258,6 +260,28 @@ func TestSetLeaders(t *testing.T) {
 	failSupervisionIf(t, !s.isLeader(ctx, "lead1") || s.isLeader(ctx, "conv1") || !s.supervises(ctx, "conv1") || s.supervises(ctx, "conv2"), "leaders after set")
 	if got, _ := s.getLeaders(ctx); got != `["lead1"]` {
 		t.Fatalf("get: %s", got)
+	}
+	sessions := []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
+	over := make([]string, leadersMost+1)
+	for i := range over {
+		id := fmt.Sprintf("lead-%03d", i)
+		over[i] = id
+		sessions = append(sessions, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	}
+	f.setSessions("server", sessions...)
+	if list, err := s.leaderList(ctx, s.settings(ctx), over[:leadersMost]); err != nil || len(list) != leadersMost {
+		t.Fatalf("leaderList at limit = %d, err = %v", len(list), err)
+	}
+	rawOver, _ := json.Marshal(over)
+	if _, err := s.setLeaders(ctx, rawOver); err == nil {
+		t.Fatal("setLeaders accepted more than leadersMost directions")
+	} else {
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			want := i18n.T(lang, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost})
+			if got := i18n.Localize(err, lang); got != want {
+				t.Fatalf("%s setLeaders limit error = %q, want %q", lang, got, want)
+			}
+		}
 	}
 }
 

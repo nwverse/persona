@@ -2,7 +2,6 @@ package convpins
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"time"
 
@@ -146,6 +145,11 @@ func pinRef(id, machine string) assistantwire.ConversationPin {
 	return assistantwire.ConversationPin{ConversationID: wireids.ConversationID(id), MachineID: wireids.MachineID(machine)}
 }
 
+// DirectionLimitError returns the localized refusal when active directions reach maxLeaders.
+func DirectionLimitError(maxLeaders int) error {
+	return i18n.Err("assistant-conversations.direction_limit", i18n.Args{"max": maxLeaders})
+}
+
 // Promote defaults a new direction to pinned. Repeated requests respect an
 // explicit unpin, and a full list never prevents promotion.
 func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
@@ -161,7 +165,7 @@ func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantw
 		return false, nil
 	}
 	if len(*leaders) >= maxLeaders {
-		return false, fmt.Errorf("at most %d directions: end one first", maxLeaders)
+		return false, DirectionLimitError(maxLeaders)
 	}
 	*leaders = append(slices.Clone(*leaders), id)
 	active := facts.visible(*pins)
