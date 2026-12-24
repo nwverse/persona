@@ -40,6 +40,8 @@ struct ConversationNotesProjectTests {
         let archived = try Self.session("arch", archived: true)
         let deleted = try Self.session("del", deleted: true)
         let health = try Self.session("h1", space: "health")
+        let spaceOrdinary = try Self.session("sp-chat", space: "space-ops")
+        let spaceLead = try Self.session("sp-lead", space: "space-ops")
         let aside = try Self.session("a1", origin: "aside")
         let inbox = try Self.session("i1", origin: "inbox")
         let task = try Self.session("t1", origin: "task")
@@ -51,10 +53,20 @@ struct ConversationNotesProjectTests {
         #expect(!ConversationNotesLogic.isEligible(archived, mainID: "main", backgroundSupervisor: "bg"))
         #expect(!ConversationNotesLogic.isEligible(deleted, mainID: "main", backgroundSupervisor: "bg"))
         #expect(!ConversationNotesLogic.isEligible(health, mainID: "main", backgroundSupervisor: "bg"))
+        #expect(!ConversationNotesLogic.isEligible(health, mainID: "main", backgroundSupervisor: "bg", isSpaceSupervisor: true))
+        #expect(!ConversationNotesLogic.isEligible(spaceOrdinary, mainID: "main", backgroundSupervisor: "bg"))
+        #expect(ConversationNotesLogic.isEligible(spaceLead, mainID: "main", backgroundSupervisor: "bg", isSpaceSupervisor: true))
         #expect(!ConversationNotesLogic.isEligible(aside, mainID: "main", backgroundSupervisor: "bg"))
         #expect(!ConversationNotesLogic.isEligible(inbox, mainID: "main", backgroundSupervisor: "bg"))
         #expect(!ConversationNotesLogic.isEligible(task, mainID: "main", backgroundSupervisor: "bg"))
         #expect(!ConversationNotesLogic.isEligible(coding, mainID: "main", backgroundSupervisor: "bg"))
+
+        // DirectionTree decodes space_supervisors and matches active space supervisor seats.
+        let treeJSON = #"{"directions":[],"space_supervisors":[{"id":"sp-lead","space_slug":"space-ops","scope":"space"}]}"#
+        let tree = try JSON.decoder.decode(DirectionTree.self, from: Data(treeJSON.utf8))
+        #expect(tree.isSpaceSupervisor("sp-lead", space: "space-ops"))
+        #expect(!tree.isSpaceSupervisor("sp-lead", space: "other-space"))
+        #expect(!tree.isSpaceSupervisor("sp-chat", space: "space-ops"))
     }
 
     @Test func directionNotesReadDegrades404ToEmptyAndWriteHandles409Conflict() async throws {
@@ -127,7 +139,7 @@ struct ConversationNotesProjectTests {
             throw APIError(status: 503, message: "Temporary outage")
         }
         hub.on("GET", "/api/v1/kb/projects",
-               json: #"{"items":[{"kind":"projects","id":"ops","name":"Ops"}]}"#)
+               json: #"{"items":[{"kind":"projects","id":"ops","name":"Ops","relevance":0}]}"#)
 
         let model = ConversationNotesProjectModel()
         await model.load(conversationID: "chat-retry", api: hub.client)
@@ -178,15 +190,19 @@ struct ConversationNotesProjectTests {
         hub.on("GET", "/api/v1/assistant/conversations/chat-1/project",
                json: #"{"conversation_id":"chat-1","project":"","suggestions":[{"project":"travel","name":"Travel"}]}"#)
         hub.on("GET", "/api/v1/kb/projects",
-               json: #"{"items":[{"kind":"projects","id":"alpha","name":"Alpha"},{"kind":"projects","id":"travel","name":"Travel"}]}"#)
+               json: #"{"items":[{"kind":"projects","id":"alpha","name":"Alpha","relevance":0},{"kind":"projects","id":"travel","name":"Travel","relevance":0}]}"#)
 
         let model = ConversationNotesProjectModel()
         await model.load(conversationID: "chat-1", api: hub.client)
         #expect(model.notesStatus == .ready)
         #expect(model.baselineNotes == "Initial")
         #expect(model.projectStatus == .ready)
-        // Suggested project precedes alphabetically earlier non-suggested project.
+        // Suggested project precedes alphabetically earlier non-suggested project and is cached in cachedOrderedProjects.
+        #expect(model.cachedOrderedProjects.map(\.slug) == ["travel", "alpha"])
         #expect(model.filteredProjectChoices.map(\.slug) == ["travel", "alpha"])
+        model.projectSearchQuery = "alp"
+        #expect(model.filteredProjectChoices.map(\.slug) == ["alpha"])
+        model.projectSearchQuery = ""
 
         // 409 conflict keeps user's draft and surfaces conflict recovery options.
         let conflictBody = Data(#"{"code":"notes_changed","error":"Conflict","notes":"Server v2","notes_at":"2026-12-25T09:00:00Z"}"#.utf8)
@@ -252,5 +268,41 @@ struct ConversationNotesProjectTests {
         #expect(entries[0].title == "Trip Plan" && entries[0].isPinned && !entries[0].isDirection)
         #expect(entries[1].title == "Roadmap" && entries[1].isPinned && entries[1].isDirection && entries[1].notes == "Keep weekly")
         #expect(entries[2].title == "Infra" && !entries[2].isPinned && entries[2].isDirection && entries[2].notes == "SLO 99.9%")
+    }
+
+    @Test func ownerContextResolvesPerManagerMainAndBackgroundSupervisor() throws {
+        let suite = "PersonaTests.ConversationNotesOwner." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) }, hubSelectionDefaults: defaults)
+
+        var defaultState = APIClient.AssistantState(machineID: "box", launcher: "claude", cwd: "/work", conversations: [])
+        defaultState.main = "main-default"
+        defaultState.backgroundSupervisor = "bg-default"
+        model.assistantByGroup[""] = defaultState
+
+        var workState = APIClient.AssistantState(machineID: "box", launcher: "claude", cwd: "/work", conversations: [])
+        workState.main = "main-work"
+        workState.backgroundSupervisor = "bg-work"
+        model.assistantByManager[AppModel.managerKey("", "work")] = workState
+
+        var workMain = try Self.session("main-work", title: "Work Main")
+        workMain.manager = "work"
+        var workBg = try Self.session("bg-work", title: "Work BG")
+        workBg.manager = "work"
+        var workSide = try Self.session("side-work", title: "Work Side")
+        workSide.manager = "work"
+
+        let mainOwner = model.conversationNotesOwnerContext(for: workMain)
+        #expect(mainOwner.mainID == "main-work")
+        #expect(mainOwner.backgroundSupervisor == "bg-work")
+        #expect(!ConversationNotesLogic.isEligible(workMain, mainID: mainOwner.mainID, backgroundSupervisor: mainOwner.backgroundSupervisor, isSpaceSupervisor: mainOwner.isSpaceSupervisor))
+
+        let bgOwner = model.conversationNotesOwnerContext(for: workBg)
+        #expect(!ConversationNotesLogic.isEligible(workBg, mainID: bgOwner.mainID, backgroundSupervisor: bgOwner.backgroundSupervisor, isSpaceSupervisor: bgOwner.isSpaceSupervisor))
+
+        let sideOwner = model.conversationNotesOwnerContext(for: workSide)
+        #expect(ConversationNotesLogic.isEligible(workSide, mainID: sideOwner.mainID, backgroundSupervisor: sideOwner.backgroundSupervisor, isSpaceSupervisor: sideOwner.isSpaceSupervisor))
     }
 }

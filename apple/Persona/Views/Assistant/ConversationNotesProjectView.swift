@@ -30,8 +30,15 @@ import SwiftUI
     private(set) var notesConflict: DirectionNotesConflict?
 
     private(set) var projectStatus: ProjectStatus = .idle
-    private(set) var projectView: ConversationProjectView?
-    private(set) var availableProjects: [TodoProject] = []
+    private(set) var projectView: ConversationProjectView? {
+        didSet { rebuildOrderedProjects() }
+    }
+    private(set) var availableProjects: [TodoProject] = [] {
+        didSet { rebuildOrderedProjects() }
+    }
+    /// Pre-ordered project list (bound first, then suggestions, then alphabetically) cached whenever `projectView`
+    /// or `availableProjects` changes so `body` never re-sorts on redraw (P3).
+    private(set) var cachedOrderedProjects: [TodoProject] = []
     private(set) var savingProject = false
     private(set) var projectError: String?
     var projectSearchQuery: String = ""
@@ -44,13 +51,16 @@ import SwiftUI
     var isNotesDirty: Bool { notesStatus == .ready && draftNotes != baselineNotes }
     var canSaveNotes: Bool { notesStatus == .ready && isNotesDirty && !isNotesTooLong && !savingNotes }
 
+    private func rebuildOrderedProjects() {
+        cachedOrderedProjects = Self.orderedProjects(view: projectView, list: availableProjects)
+    }
+
     /// Project choices ordered with the currently bound project first, suggested projects next, then remaining
-    /// knowledge-base projects alphabetically, filtered by `projectSearchQuery`.
+    /// knowledge-base projects alphabetically, filtered by `projectSearchQuery` without re-sorting in `body`.
     var filteredProjectChoices: [TodoProject] {
-        let ordered = Self.orderedProjects(view: projectView, list: availableProjects)
         let query = projectSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return ordered }
-        return ordered.filter {
+        guard !query.isEmpty else { return cachedOrderedProjects }
+        return cachedOrderedProjects.filter {
             $0.name.localizedStandardContains(query) || $0.slug.localizedStandardContains(query)
         }
     }
@@ -312,10 +322,12 @@ struct ConversationNotesProjectSection: View {
 
     private var isEligible: Bool {
         guard let session else { return false }
+        let owner = model.conversationNotesOwnerContext(for: session)
         return ConversationNotesLogic.isEligible(
             session,
-            mainID: model.assistantConfig?.main,
-            backgroundSupervisor: model.assistantConfig?.backgroundSupervisor
+            mainID: owner.mainID,
+            backgroundSupervisor: owner.backgroundSupervisor,
+            isSpaceSupervisor: owner.isSpaceSupervisor
         )
     }
 

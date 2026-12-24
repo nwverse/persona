@@ -8401,6 +8401,24 @@ final class AppModel {
 
     @ObservationIgnored private var deletingConversations: Set<SessionKey> = []
 
+    /// Resolves owner-scoped assistant identity (`mainID`, `backgroundSupervisor`, and active space-supervisor status)
+    /// for a conversation row so cross-manager / cross-hub views never evaluate eligibility against the wrong assistant's
+    /// main or background supervisor (`ConversationNotesProjectSection`).
+    func conversationNotesOwnerContext(for row: Session) -> (mainID: String?, backgroundSupervisor: String?, isSpaceSupervisor: Bool) {
+        let key = row.key
+        let defaultState = assistantByGroup[key.group]
+        let owner = row.manager ?? assistantItemManagers[key]
+        let ownedState = owner.flatMap { assistantByManager[Self.managerKey(key.group, $0)] }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || assistantShows(owner))
+        let settings = ownedState ?? (isShownScope ? assistantConfig : nil) ?? heldAssistant(key.group) ?? defaultState
+        let mainID = settings?.main ?? defaultState?.main
+        let backgroundID = settings?.backgroundSupervisor ?? defaultState?.backgroundSupervisor
+        let isDefaultManager = owner == nil || sameManager(owner, nil)
+        let isSpaceSup = key.group == (hub?.group ?? "") && isDefaultManager &&
+            (directionTree?.isSpaceSupervisor(key.sessionID, space: row.assistantSpace) ?? false)
+        return (mainID, backgroundID, isSpaceSup)
+    }
+
     func canDeleteAssistantConversation(_ row: Session) -> Bool {
         let key = row.key
         guard !row.isHealth || link(key.group)?.loadsHealth == true else { return false }
