@@ -107,6 +107,28 @@ func LinkPromotesReadonly(origin string, resolved *assistantwire.ResolvedLaunchW
 	return NonTaskPlanReadonly(origin, levelOf(resolved.Capability, resolved.LegacyMode))
 }
 
+// CustodyRowAutonomousFull reports whether a persisted custody resolved-launch snapshot granted full autonomous
+// capability (excluding explicit plan-mode launches) so a runtime-local EnterPlanMode shift cannot downgrade the
+// session level to workspace and stall ExitPlanMode.
+func CustodyRowAutonomousFull(resolvedLaunchJSON []byte, levelOf LevelOf) bool {
+	if len(resolvedLaunchJSON) == 0 || levelOf == nil {
+		return false
+	}
+	var w assistantwire.ResolvedLaunchWire
+	if json.Unmarshal(resolvedLaunchJSON, &w) != nil {
+		return false
+	}
+	return LinkAutonomousFull(&w, levelOf)
+}
+
+// LinkAutonomousFull interprets an in-memory subagent link's resolved launch for full autonomous capability.
+func LinkAutonomousFull(resolved *assistantwire.ResolvedLaunchWire, levelOf LevelOf) bool {
+	if resolved == nil || levelOf == nil || resolved.LegacyMode == proto.ModePlan {
+		return false
+	}
+	return levelOf(resolved.Capability, resolved.LegacyMode) == "full"
+}
+
 // ExplicitCallerPermission reports whether a task carries a non-blank caller-named permission pointer (X3/G20): the
 // caller named a mode, so the settlement must not absorb it into an allow-all default. Read-only tasks leave the
 // pointer empty and keep the readonly ceiling settlement.

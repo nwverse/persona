@@ -1,7 +1,9 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -84,8 +86,9 @@ func TestTemplateSettingsDryRunThenApply(t *testing.T) {
 }
 
 // Items a template may not change are answered one by one and the rest still run: a key this manager does not write,
-// a setting that grants permissions or speaks for the owner (standing authorizations, outbound identity, tasks.trust,
-// direction prompts), or a value or action its setter refuses.
+// a setting that grants permissions or alters outbound safeguards (standing authorizations, outbound identity,
+// outbound_user_confirm, outbound_privacy, agent_communication, inbox_automation, tasks.trust, direction prompts),
+// or a value or action its setter refuses.
 func TestTemplateSettingsStatuses(t *testing.T) {
 	hub := newBatchTestHub("en", false)
 	store := &platformtest.MemStore{}
@@ -95,6 +98,10 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 		{"key":"no.such.setting","value":1},
 		{"key":"assistant.standing_authorizations","value":{}},
 		{"key":"assistant.outbound_identity","value":"user"},
+		{"key":"assistant.outbound_user_confirm","value":false},
+		{"key":"assistant.outbound_privacy","value":"off"},
+		{"key":"assistant.agent_communication","value":true},
+		{"key":"assistant.inbox_automation","value":{}},
 		{"key":"tasks.trust","action":"add","value":{"machine":"server","directory":"/tmp/project"}},
 		{"key":"direction.demo.prompt","value":"override"},
 		{"key":"assistant.main_tasks_quiet","value":"loud"},
@@ -104,6 +111,10 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 	code, got := callTemplateSettings(t, s, body, "full")
 	want := []string{
 		settings.TemplateStatusUnsupported,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
@@ -120,8 +131,95 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 			t.Errorf("item %d (%s): %s, want %s (%+v)", i, got[i].Key, got[i].Status, status, got[i])
 		}
 	}
-	if got[5].Error == "" || got[6].Error == "" {
-		t.Errorf("refused items say why: %+v %+v", got[5], got[6])
+	if got[9].Error == "" || got[10].Error == "" {
+		t.Errorf("refused items say why: %+v %+v", got[9], got[10])
+	}
+
+	// Verify none of the excluded outbound safeguards can be written via non-dry-run apply either.
+	applyBody := `{"settings":[
+		{"key":"assistant.outbound_user_confirm","value":false},
+		{"key":"assistant.outbound_privacy","value":"off"},
+		{"key":"assistant.agent_communication","value":true}
+	]}`
+	code, got = callTemplateSettings(t, s, applyBody, "full")
+	if code != http.StatusOK || len(got) != 3 {
+		t.Fatalf("apply excluded: %d %+v", code, got)
+	}
+	for i, item := range got {
+		if item.Status != settings.TemplateStatusNotAllowed {
+			t.Errorf("apply excluded item %d (%s): got %q, want not_allowed", i, item.Key, item.Status)
+		}
+	}
+	if !settings.OutboundUserConfirm(t.Context(), store) {
+		t.Fatal("excluded assistant.outbound_user_confirm was modified")
+	}
+	var privacy string
+	if found, _ := store.Setting(t.Context(), "assistant.outbound_privacy", &privacy); found {
+		t.Fatalf("excluded assistant.outbound_privacy was written: %q", privacy)
+	}
+	var agentComm bool
+	if found, _ := store.Setting(t.Context(), "assistant.agent_communication", &agentComm); found {
+		t.Fatalf("excluded assistant.agent_communication was written: %v", agentComm)
+	}
+}
+
+type failingTemplateReadStore struct {
+	*platformtest.MemStore
+	failKey string
+	err     error
+}
+
+func (f *failingTemplateReadStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == f.failKey {
+		return false, f.err
+	}
+	return f.MemStore.Setting(ctx, key, out)
+}
+
+// A store/infrastructure error during setting preparation must report status "failed", not "invalid",
+// while an actual value validation error still reports "invalid".
+func TestTemplateSettingsPrepareStoreErrorIsFailed(t *testing.T) {
+	hub := newBatchTestHub("en", false)
+	store := &failingTemplateReadStore{
+		MemStore: &platformtest.MemStore{},
+		failKey:  settings.KBRewritePacingKey,
+		err:      errors.New("simulated store read error"),
+	}
+	s := newBatchService(t, hub, store)
+
+	body := `{"dry_run":true,"settings":[
+		{"key":"assistant.kb_rewrite_pacing","value":{"chat_min_lines":10}},
+		{"key":"assistant.kb_rewrite_pacing","value":"not-an-object"},
+		{"key":"assistant.main_tasks_quiet","value":false}
+	]}`
+	code, got := callTemplateSettings(t, s, body, "full")
+	if code != http.StatusOK || len(got) != 3 {
+		t.Fatalf("%d %+v", code, got)
+	}
+	if got[0].Status != settings.TemplateStatusFailed || !strings.Contains(got[0].Error, "simulated store read error") {
+		t.Errorf("store read error during prepare: got %+v, want status=failed", got[0])
+	}
+	if got[1].Status != settings.TemplateStatusInvalid || got[1].Error == "" {
+		t.Errorf("validation error during prepare: got %+v, want status=invalid", got[1])
+	}
+	if got[2].Status != settings.TemplateStatusChange {
+		t.Errorf("independent subsequent item: got %+v, want status=change", got[2])
+	}
+
+	// Storeless manager: a valid value change cannot persist and must report failed, while invalid value stays invalid.
+	storeless := newBatchService(t, hub, nil)
+	code, got = callTemplateSettings(t, storeless, `{"dry_run":true,"settings":[
+		{"key":"assistant.main_tasks_quiet","value":false},
+		{"key":"assistant.main_tasks_quiet","value":"bad"}
+	]}`, "full")
+	if code != http.StatusOK || len(got) != 2 {
+		t.Fatalf("storeless: %d %+v", code, got)
+	}
+	if got[0].Status != settings.TemplateStatusFailed {
+		t.Errorf("storeless prepare error: got %+v, want status=failed", got[0])
+	}
+	if got[1].Status != settings.TemplateStatusInvalid {
+		t.Errorf("storeless validation error: got %+v, want status=invalid", got[1])
 	}
 }
 

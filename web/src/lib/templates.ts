@@ -9,6 +9,8 @@
 // routes, and the manager refuses settings that grant permissions or speak for the owner.
 // Parsing, links and the plan are pure; applying takes its writers as arguments so it can be tested without a hub.
 import { PHONE_NAV_MODES, type PhoneNavMode } from "./phone-nav";
+import { BASE } from "./base";
+import { href } from "./router";
 import { SIDEBAR_ICON_MODES, type SidebarIconMode } from "./sidebar-icons";
 import { readPrefs, type SidebarPrefs } from "./sidebar-pages";
 import type { Json, JsonObject } from "./extensions";
@@ -197,8 +199,9 @@ export function templateParam(t: PersonaTemplate, builtIn: boolean): string {
   return builtIn ? t.id : toBase64Url(JSON.stringify(t));
 }
 
-export function templateLink(origin: string, t: PersonaTemplate, builtIn: boolean): string {
-  return `${origin}/settings?tab=general&template=${encodeURIComponent(templateParam(t, builtIn))}`;
+export function templateLink(origin: string, t: PersonaTemplate, builtIn: boolean, base = BASE): string {
+  const path = href({ name: "settings" }, base);
+  return `${origin}${path}?tab=general&template=${encodeURIComponent(templateParam(t, builtIn))}`;
 }
 
 /** Reads `?template=`, a pasted link or pasted JSON: a built-in's id (looked up in `builtIns`), or a template. */
@@ -308,6 +311,21 @@ export interface TemplateWords {
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const arrow = (a: string, b: string) => `${a} → ${b}`;
 
+function sameSidebarPages(a: SidebarPrefs, b: SidebarPrefs): boolean {
+  return same(a.order, b.order) && same(a.shown, b.shown) && same(a.hidden, b.hidden) && a.more === b.more;
+}
+
+function mergeTemplatePages(current: SidebarPrefs, pages: TemplateSidebarPages): SidebarPrefs {
+  const { order: _o, shown: _s, hidden: _h, more: _m, ...rest } = current;
+  const merged: SidebarPrefs = {
+    order: [...pages.order],
+    shown: [...pages.shown],
+    hidden: [...pages.hidden],
+  };
+  if (typeof pages.more === "boolean") merged.more = pages.more;
+  return { ...merged, ...rest };
+}
+
 function pagesWords(p: SidebarPrefs | null, w: TemplateWords): string {
   if (!p || (!p.order.length && !p.shown.length && !p.hidden.length && !p.groups?.length && p.more === undefined)) return w.pagesDefault;
   if (!p.order.length && !p.shown.length && !p.groups?.length) return w.pagesUnderMore(p.hidden.length);
@@ -362,8 +380,8 @@ async function run(t: PersonaTemplate, host: TemplateHost, dry: boolean): Promis
   }
   if (n?.pages !== undefined) {
     const now = host.sidebarPrefs();
-    const target = n.pages;
-    const changed = target === null ? pagesWords(now, w) !== w.pagesDefault : !same(now, target);
+    const target = n.pages === null ? null : mergeTemplatePages(now, n.pages);
+    const changed = target === null ? pagesWords(now, w) !== w.pagesDefault : !sameSidebarPages(now, target);
     await attempt({ part: "navigation", label: w.sidebarPages, detail: arrow(pagesWords(now, w), pagesWords(target, w)) }, changed, () => host.setSidebarPrefs(target));
   }
 
