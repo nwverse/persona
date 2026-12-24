@@ -274,7 +274,7 @@ func (n *Node) watchCodexStderr(p *assistantProc, agent, key string, stderr io.R
 	var tail []string
 	logLines(stderr, func(l string) {
 		if strings.Contains(l, "ERROR") && !strings.Contains(l, "unrecognized configuration") {
-			n.logger.Printf("assistant %s %s: %s", agent, key, l)
+			n.logger.Printf("assistant %s %s: %s", agent, key, redactSecrets(l))
 		}
 		if clean := strings.TrimSpace(ansiRe.ReplaceAllString(l, "")); clean != "" {
 			if tail = append(tail, clean); len(tail) > assistantStderrTail {

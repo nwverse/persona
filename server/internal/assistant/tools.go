@@ -289,7 +289,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
-		return s.healthTool(ctx, healthhost.ToolCall{Name: name, Machine: machine, Session: self, Args: args})
+		return s.healthTell().Tool(ctx, healthhost.ToolCall{Name: name, Machine: machine, Session: self, Args: args})
 	case "repository_add":
 		return s.toolRepositoryAdd(ctx, machine, self, args)
 	case "repositories_list", "repository_get":
@@ -2127,7 +2127,11 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	}
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
-		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, r.RecheckAt, r.RestateAt,
+		recheck := r.RecheckAt
+		if a, ok := s.askCopy(todo); ok && j == len(v.Reviews)-1 && decisionOpen(&a, t) {
+			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
+		}
+		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
 			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {
@@ -3132,10 +3136,14 @@ func agentsListLabel(c proto.Session) string {
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 
-// healthTools are advertised only to callers whose Health space is known from
-// the session snapshot or the node's attested caller directory.
+// healthTools are advertised only to callers the shared Health authorization admits: in LEGACY the known Health
+// space; in CLAIMED the exact claimed installation and a verified owner assistant Health conversation.
 func (s *Service) healthTools(ctx context.Context, machine, session string) []proto.Tool {
-	if !s.legacyHealthOn() || s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
+	if s.legacyHealthOn() {
+		if s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
+			return nil
+		}
+	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))

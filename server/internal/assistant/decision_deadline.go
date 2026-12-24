@@ -52,11 +52,6 @@ func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time,
 	return askround.CardDeadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), grantsByPress(a.Options, a.Recommend), now)
 }
 
-// defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
-func defaultReason(l i18n.Lang, loc *time.Location, deadline time.Time) string {
-	return askround.DefaultReason(l, loc, deadline)
-}
-
 // sweepDecisionDeadlines handles every decision whose deadline passed unanswered: the supervised tasks' and the
 // questions' that became to-dos.
 func (s *Service) sweepDecisionDeadlines(now time.Time) {
@@ -146,7 +141,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		case err != nil:
 			// A failed delivery keeps the deadline handled: the owner decides instead.
 			s.logf("task %s: deadline passed, the recommendation did not reach the agent: %v", id, err)
-			s.remindOverdue(ctx, id, asked)
+			s.remindOverdue(ctx, id, asked, now)
 		case result.taken:
 			s.logf("task %s: deadline passed unanswered: recommendation taken by default", id)
 		}
@@ -169,7 +164,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 	}
 	b.mu.Unlock()
 	s.logf("task %s: deadline passed without an executable default: reminded, not taken", id)
-	s.remindOverdue(ctx, id, asked)
+	s.remindOverdue(ctx, id, asked, now)
 }
 
 // deadlineAnswered marks the deadline of task id's decision asked at handled, because the owner answered it with a
@@ -186,8 +181,13 @@ func (s *Service) deadlineAnswered(ctx context.Context, id string, asked time.Ti
 
 // remindOverdue reminds the owner of task id's decision that cannot be undone and is past its deadline: the decision
 // push again (it says it is overdue), and its card again when it had one.
-func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time) {
-	_, _ = s.pushDecisionAbout(ctx, id, asked)
+func (s *Service) remindOverdue(ctx context.Context, id string, asked, now time.Time) {
+	held, _ := s.askCopy(id)
+	if sent, _ := s.pushDecisionAbout(ctx, id, asked); sent && !s.attentionMode().HoldsDecisions(ctx) && s.endWait(ctx, id, asked, now) {
+		if t, ok := s.todoNow(id); ok { // one still held for a briefing is not pushed a second time, and told as when it is
+			s.tellMainOfHeld(ctx, t, &held)
+		}
+	}
 	a, err := s.askRound(ctx, id, asked.Format(timeKeyLayout))
 	if err != nil || a == nil || a.MessageID == "" || a.DueAt.IsZero() || a.AgentReply != nil {
 		return
@@ -228,10 +228,6 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 }
 
 // ---- ask_user ----
-
-type askDeadline = askround.Deadline
-
-var askDeadlineOf = askround.DeadlineOf
 
 // askTodoDeadlineDue: question a's to-do is past its deadline, unanswered and not handled yet, or its default was
 // being sent when the assistant stopped (ByDefault, not answered, no claim held any more).
@@ -322,7 +318,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 		return nil
 	}
-	reason := defaultReason(l, loc, a.Deadline)
+	reason := askround.DefaultReason(l, loc, a.Deadline)
 	var choices []askChoice
 	for j, q := range a.Questions {
 		if j < len(a.Recommends) {
@@ -416,7 +412,7 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 // deadline: its recommended options, taken by default. Otherwise that it waits as a to-do, saying when its options are
 // taken by default (a deadline after the card's wait), or that its deadline passed and, as it cannot be undone, nothing
 // was taken.
-func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t Todo, d askDeadline) string {
+func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t Todo, d askround.Deadline) string {
 	moved := prompts.QuestionMovedToTodo{TodoID: t.ID, Title: t.Title}
 	if d.At.IsZero() {
 		return prompts.RenderQuestionMovedToTodo(moved)
