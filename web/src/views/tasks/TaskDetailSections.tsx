@@ -49,8 +49,9 @@ export function TaskDetailSections(s: Sections) {
   useEffect(() => {
     if (s.decisionFormOpen) setDecisionsOpen(true);
   }, [s.decisionFormOpen]);
+  const toggleExpanded = () => setDecisionsOpen((open) => !open);
   const decisions = s.decisions && <div data-task-story-prior-decisions>
-    <DisclosureHeader open={decisionsOpen} onToggle={() => setDecisionsOpen((open) => !open)}
+    <DisclosureHeader open={decisionsOpen} onToggle={toggleExpanded}
       controls={`${idBase}-story-decisions`} testId="task-story-decisions-toggle"
       className="flex min-h-9 w-full min-w-0 items-center gap-2 text-meta font-medium text-ink pointer-coarse:min-h-11">
       {t("task-story.prior_decisions", { count: s.decisionCount })}

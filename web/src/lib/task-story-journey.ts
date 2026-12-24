@@ -201,20 +201,21 @@ export function parseTodoJourney(value: unknown): TodoJourney | undefined {
   const next = record(raw.next_action);
   if (!next || text(next.action) === undefined || text(next.reason) === undefined) return undefined;
   const story = storyOf(raw.story);
+  const nextWire: TodoJourneyNextAction = {
+    action: next.action as string,
+    reason: next.reason as string,
+    target: text(next.target),
+    since: text(next.since),
+    age_seconds: typeof next.age_seconds === "number" && Number.isFinite(next.age_seconds) ? next.age_seconds : 0,
+    ref: text(next.ref),
+    wait: record(next.wait) as TodoJourneyNextAction["wait"],
+  };
   return {
     todo_id: raw.todo_id as string,
     title: raw.title as string,
     events: raw.events.map(eventOf).filter((event): event is TodoJourneyEvent => event !== undefined),
     count: typeof raw.count === "number" && Number.isFinite(raw.count) ? raw.count : raw.events.length,
-    next_action: {
-      action: next.action as string,
-      reason: next.reason as string,
-      target: text(next.target),
-      since: text(next.since),
-      age_seconds: typeof next.age_seconds === "number" && Number.isFinite(next.age_seconds) ? next.age_seconds : 0,
-      ref: text(next.ref),
-      wait: record(next.wait) as TodoJourneyNextAction["wait"],
-    },
+    next_action: nextWire,
     history_limits: Array.isArray(raw.history_limits) ? raw.history_limits.filter((item): item is string => typeof item === "string") : [],
     ...(story ? { story } : {}),
   };

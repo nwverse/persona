@@ -4,6 +4,7 @@ import { BASE, stripBase } from "../../lib/base";
 import { safeWebURL } from "../../lib/format";
 import { hubLinkTarget } from "../../lib/link-more";
 import { navigate, parse, routePath, type Route } from "../../lib/router";
+import type { WebUIPlacementEntryID } from "../../lib/ui-placements-registry";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 
@@ -156,6 +157,7 @@ export function EvidenceLink({ link, label, todoId, verification = false, chip }
 /** Optional structured evidence, compatible with hubs that still send only `link`. */
 export function EvidenceLinks({ ask, todoId, verification = false, chip }: {
   ask: Pick<TodoDecisionAsk, "link" | "links">; todoId: string; verification?: boolean; chip?: "field" | "surface";
+  placementId?: WebUIPlacementEntryID;
 }) {
   const links = ask.links;
   if (!Array.isArray(links) || links.length === 0) {

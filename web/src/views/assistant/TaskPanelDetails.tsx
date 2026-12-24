@@ -64,7 +64,7 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
   const legacyPR = prLink(todo.pr_url);
   const notes = todo.notes ?? todo.notes_preview;
 
-  const originLink = originConversation && originRoute ? (
+  const originLink = originConversation && originRoute && (
     <a
       href={href(originRoute)}
       data-testid="task-panel-origin-link"
@@ -76,7 +76,7 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
       <span className="truncate">{t("todos.detail_origin_label", { title: originConversation.label })}</span>
       <Icon name="arrowUpRight" size={11} stroke={2.2} className="shrink-0 opacity-75" />
     </a>
-  ) : undefined;
+  );
   const origin = (originLink || todo.brief) ? <>
     {originLink}
     {todo.brief && <div data-testid="task-panel-brief"><TaskBriefPanel todo={todo} /></div>}
@@ -86,7 +86,7 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
     <div className="min-w-0 space-y-3 p-4" data-testid="task-panel-details">
       {notes && <TaskDescription text={notes}><Markdown text={notes} small readOnly /></TaskDescription>}
       <TaskStoryScene todo={todo} glance={glance} current={current} decision={decision} origin={origin}
-        criteria={verification ? null : <ReviewChecklist todo={todo} lookup={lookup} compact hideWaitInfo />}>
+        criteria={!verification && <ReviewChecklist todo={todo} lookup={lookup} compact hideWaitInfo />}>
         {todo.covered_by && <CoveredByLine todo={todo} allTodos={allTodos} />}
         {waits && <div className="border-y border-line">
           <DisclosureSection testId="task-panel-wait" lazy headerClassName={FOLD} header={t("task-wait.details")} bodyClassName="pb-2 pl-5">

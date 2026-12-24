@@ -10,6 +10,7 @@ import { taskStory, type TaskStory as TaskStoryData } from "../../lib/task-story
 import type { TodoJourney } from "../../lib/task-story-journey";
 import { fetchTodoJourney } from "../../lib/task-story-journey";
 import type { Todo } from "../../lib/todos";
+import { visibleTaskStoryPlacements } from "./task-story-placements.test-fixture";
 import {
   TaskStoryCriteria,
   TaskStoryDecision,
@@ -45,6 +46,11 @@ const journey: TodoJourney = {
 vi.mock("../../lib/task-story-journey", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/task-story-journey")>();
   return { ...actual, fetchTodoJourney: vi.fn() };
+});
+
+vi.mock("./task-story-placements", async (original) => {
+  const actual = await original<typeof import("./task-story-placements")>();
+  return { ...actual, projectTaskStory: () => actual.projectTaskStory(visibleTaskStoryPlacements, "regular") };
 });
 
 let host: HTMLDivElement;

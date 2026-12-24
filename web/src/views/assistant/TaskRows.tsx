@@ -365,10 +365,11 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
     </div>
   );
-  if (!waitInfo && !opens && !storyLine) return pipelineRail ? (
+  if (!waitInfo && !opens) return pipelineRail || storyLine ? (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
+      {storyLine}
     </div>
   ) : row;
   return (

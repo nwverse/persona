@@ -4,6 +4,10 @@ import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
+import {
+  TASK_STORY_PLACEMENT_IDS,
+  type TaskStoryPlacementEntryID,
+} from "../assistant/task-story-placements";
 
 export const TASKS_DETAIL_TOOLBAR_REGION = "core/tasks.detail-toolbar" satisfies WebUIPlacementRegionID;
 
@@ -43,14 +47,33 @@ export const tasksDetailToolbarPlacementBinding = {
     [TASKS_HANDOFF]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [TASKS_WATCH_INFO]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [TASKS_ROLE_PIPELINE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    "core/tasks.story-claim-link": { defaultVisibility: "hidden" },
+    "core/tasks.story-latest-claim": { defaultVisibility: "hidden" },
+    "core/tasks.story-recorded-claim": { defaultVisibility: "hidden" },
+    "core/tasks.story-reported-claim": { defaultVisibility: "hidden" },
+    "core/tasks.story-summary-change": { defaultVisibility: "hidden" },
+    "core/tasks.story-scene-change": { defaultVisibility: "hidden" },
+    "core/tasks.story-criterion-evidence": { defaultVisibility: "hidden" },
+    "core/tasks.story-event-evidence": { defaultVisibility: "hidden" },
+    "core/tasks.story-history-events": { defaultVisibility: "hidden" },
+    "core/tasks.story-origin-event": { defaultVisibility: "hidden" },
+    "core/tasks.story-prior-decisions": { defaultVisibility: "hidden" },
+    "core/tasks.story-journey-body": { defaultVisibility: "hidden" },
+    "core/tasks.story-scene-journey": { defaultVisibility: "hidden" },
+    "core/tasks.story-shared-journey": { defaultVisibility: "hidden" },
+    "core/tasks.story-connected-view": { defaultVisibility: "hidden" },
+    "core/tasks.story-connected-journey": { defaultVisibility: "hidden" },
+    "core/tasks.story-decision-evidence": { defaultVisibility: "hidden" },
   },
 } as const;
 
 export type TasksDetailToolbarEntryID = keyof typeof tasksDetailToolbarPlacementBinding.entries;
-export type TasksDetailHeaderActionID = Exclude<TasksDetailToolbarEntryID, typeof TASKS_OPEN_DELIVERABLES | typeof TASKS_WATCH_INFO>;
+export type TasksDetailHeaderActionID = Exclude<TasksDetailToolbarEntryID,
+  typeof TASKS_OPEN_DELIVERABLES | typeof TASKS_WATCH_INFO | TaskStoryPlacementEntryID>;
 
 export const TASKS_DETAIL_TOOLBAR_ENTRY_IDS = Object.keys(tasksDetailToolbarPlacementBinding.entries) as TasksDetailToolbarEntryID[];
 const KNOWN_IDS = new Set<string>(TASKS_DETAIL_TOOLBAR_ENTRY_IDS);
+const STORY_IDS = new Set<string>(TASK_STORY_PLACEMENT_IDS);
 
 export interface ProjectedTasksDetailToolbar {
   /** Header actions rendered directly in the sticky detail bar, in projected order. */
@@ -95,17 +118,18 @@ export function projectTasksDetailToolbar(
   const explicitMoreHeader: TasksDetailHeaderActionID[] = [];
 
   for (const id of order) {
-    if (id === TASKS_OPEN_DELIVERABLES || id === TASKS_WATCH_INFO) continue;
+    if (id === TASKS_OPEN_DELIVERABLES || id === TASKS_WATCH_INFO || STORY_IDS.has(id)) continue;
+    const actionId = id as TasksDetailHeaderActionID;
     const vis = visibility[id];
     if (vis === "pinned") {
       if (cap === undefined || pinnedHeader.length < cap) {
-        pinnedHeader.push(id);
+        pinnedHeader.push(actionId);
       } else {
         visibility[id] = "more";
-        spilledHeader.push(id);
+        spilledHeader.push(actionId);
       }
     } else if (vis === "more") {
-      explicitMoreHeader.push(id);
+      explicitMoreHeader.push(actionId);
     }
   }
 
