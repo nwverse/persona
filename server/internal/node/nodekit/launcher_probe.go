@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // The bash/zsh launcher probe: node runs a ~/.zshrc launcher in a subshell with `claude`, `codex`, `traex`, `command`
@@ -177,9 +179,60 @@ func ParseLauncherProbe(out string) (agent, file string, args []string, env, she
 }
 
 // LauncherProbeOver is the environment of a file a launcher's function forwarded to: the file's own variables (script)
-// over the function's (env), and what the function took away less what the file sets again.
-func LauncherProbeOver(env, script map[string]string, unset []string) (map[string]string, []string) {
-	over := maps.Clone(env)
+// over what is left of the function's (passed) once what the files take out is gone. gone: the shell's variables (shell)
+// the agent does not get, the function's (unset) and the files', sorted. unsure: the text alone does not settle it.
+func LauncherProbeOver(passed, script, shell map[string]string, unset []string, readHead func(string) (string, error), files ...string) (over map[string]string, gone []string, unsure bool) {
+	given := maps.Clone(shell)
+	maps.Copy(given, passed)
+	left := maps.Clone(given)
+	for _, file := range files {
+		if head, err := readHead(file); err == nil {
+			dropVariables(head, left)
+		}
+	}
+	over, gone = maps.Clone(passed), slices.Clone(unset)
+	for k, v := range given {
+		now, kept := left[k]
+		if kept && now == v {
+			continue
+		}
+		delete(over, k) // taken out, or set over: only what the script spells out comes back
+		if _, inherited := shell[k]; inherited {
+			gone = append(gone, k)
+		}
+		if _, spelled := script[k]; !kept || !spelled {
+			unsure = true
+		}
+	}
 	maps.Copy(over, script)
-	return over, slices.DeleteFunc(slices.Clone(unset), func(k string) bool { _, set := over[k]; return set })
+	slices.Sort(gone)
+	gone = slices.DeleteFunc(slices.Compact(gone), func(k string) bool { _, set := over[k]; return set })
+	_, home := over["HOME"]
+	return over, gone, unsure || home
+}
+
+// dropVariables takes out of env what a script takes out of the environment it was given: what it unsets, wherever it
+// does (a branch may or may not run, so the value is not known), and what `env -u`, `env -i` or `exec -c` take from the
+// command that gets the script's arguments.
+func dropVariables(head string, env map[string]string) {
+	for _, line := range LogicalLines(head) {
+		segments, ok := shellcmd.Split(line)
+		if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		for _, segment := range segments {
+			words := segment.Words
+			for len(words) > 0 && slices.Contains([]string{"then", "else", "elif", "do", "{"}, words[0]) {
+				words = words[1:]
+			}
+			switch {
+			case len(words) > 0 && words[0] == "unset":
+				for _, name := range words[1:] {
+					delete(env, name)
+				}
+			case slices.ContainsFunc(words, func(w string) bool { return w == "$@" || w == "${@}" || w == "$*" || w == "${*}" }):
+				shellcmd.CommandEnvironment(NormalizeWrapperEnv(words, shellcmd.AssignRe.MatchString), env)
+			}
+		}
+	}
 }

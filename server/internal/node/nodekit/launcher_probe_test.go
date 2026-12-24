@@ -2,6 +2,7 @@ package nodekit
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,39 @@ import (
 	"testing"
 	"time"
 )
+
+// What a file takes out of the environment it was given is not the agent's, however the function set it (#40403).
+func TestLauncherProbeOverWhatAFileDrops(t *testing.T) {
+	fn := map[string]string{"A": "fn", "B": "fn"}
+	shell := map[string]string{"A": "sh", "C": "sh"}
+	text := func(head string) (string, error) { return head, nil } // the path is the text
+	for _, c := range []struct {
+		name, head   string
+		script, want map[string]string
+		gone         []string
+		unsure       bool
+	}{
+		{name: "nothing", head: `exec claude "$@"`, want: fn},
+		{name: "unset", head: "unset A B\nexec claude \"$@\"", want: map[string]string{}, gone: []string{"A"}, unsure: true},
+		{name: "unset in a branch", head: "if [ -n \"$X\" ]; then unset A; fi\nexec claude \"$@\"", want: map[string]string{"B": "fn"}, gone: []string{"A"}, unsure: true},
+		{name: "env -u", head: `exec env -u A claude "$@"`, want: map[string]string{"B": "fn"}, gone: []string{"A"}, unsure: true},
+		{name: "env -u joined and --unset=", head: `exec /usr/bin/env -uA --unset=B claude "$@"`, want: map[string]string{}, gone: []string{"A"}, unsure: true},
+		{name: "env -i", head: `exec env -i claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
+		{name: "exec -c", head: `exec -c claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
+		{name: "env -i, then set", head: `exec env -i A=new claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new"}, gone: []string{"C"}, unsure: true},
+		{name: "env -i, then set to what the text does not say", head: `exec env -i A="$X" claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
+		{name: "unset, then set again", head: "unset A\nexport A=new\nexec claude \"$@\"", script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}, unsure: true},
+		{name: "set over by the file", head: `A=new exec claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}},
+		{name: "a comment and another command's env -i", head: "# unset B\nT=$(env -i helper)\nenv -u B helper\nexec claude \"$@\"", want: fn},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			over, gone, unsure := LauncherProbeOver(fn, c.script, shell, nil, text, "#!/bin/sh\n"+c.head)
+			if !maps.Equal(over, c.want) || !slices.Equal(gone, c.gone) || unsure != c.unsure {
+				t.Errorf("env %v, unset %v, unsure %v", over, gone, unsure)
+			}
+		})
+	}
+}
 
 // A launcher the shell finds as a file is reported, never run, whether the shell finds it for the name itself or a
 // launcher's function forwards to it (`function mycc { command mycc "$@"; }`, #40403).
@@ -90,7 +124,7 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 					t.Errorf("unset %q", unset)
 				}
 				// The file's own values go over the function's, and what it sets again is no longer taken away.
-				over, still := LauncherProbeOver(env, map[string]string{"ANTHROPIC_MODEL": "from-the-file", "MYCC_PREFIX": "2"}, unset)
+				over, still, _ := LauncherProbeOver(env, map[string]string{"ANTHROPIC_MODEL": "from-the-file", "MYCC_PREFIX": "2"}, base, unset, nil)
 				if over["ANTHROPIC_AUTH_TOKEN"] != "from-the-function" || over["ANTHROPIC_MODEL"] != "from-the-file" || over["MYCC_PREFIX"] != "2" ||
 					!slices.Equal(still, []string{"MYCC_FROM_RC"}) {
 					t.Errorf("over %q, unset %q", over, still)
