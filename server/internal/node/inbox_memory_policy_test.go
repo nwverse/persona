@@ -42,7 +42,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	checkMemory := func(t *testing.T, id, base string, disabled bool) {
+	checkMemory := func(t *testing.T, n oneMemoryNode, id, base string, disabled bool) {
 		t.Helper()
 		path, err := n.assistantCompactionSettings(id, n.cwd, base, assistantCompaction{profile: n.privateProfile})
 		if err != nil {
@@ -61,8 +61,13 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 			t.Errorf("%s expected auto-memory disabled = %v", id, disabled)
 		}
 	}
-	checkMemory(t, "inbox-claude", baseSettings, true)
-	checkMemory(t, "ordinary-claude", "", false)
+	checkMemory(t, n, "inbox-claude", baseSettings, true)
+	checkMemory(t, n, "ordinary-claude", "", false)
+	t.Run("primary writer suppresses inherited local memory", func(t *testing.T) {
+		writer := newOneMemoryNode(t)
+		writer.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+		checkMemory(t, writer, "ordinary-claude", baseSettings, true)
+	})
 
 	// Defense-in-depth: if a Claude PermissionRequest hook ever fires for a write into the shared memory directory
 	// during an OriginInbox conversation, deny synchronously with a kb_update hint instead of popping an approval card.
@@ -108,10 +113,6 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	if hookResp.HookSpecificOutput.Decision.Behavior != "deny" || !strings.Contains(hookResp.HookSpecificOutput.Decision.Message, "kb_update") {
 		t.Fatalf("expected synchronous deny directing to kb_update, got %s", string(outBytes))
 	}
-	t.Run("primary writer suppresses inherited local memory", func(t *testing.T) {
-		n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
-		checkMemory(t, "ordinary-claude", baseSettings, true)
-	})
 }
 
 // End-to-end Claude spawn verifies both the child process environment and --settings JSON omit shared auto-memory for
