@@ -567,11 +567,11 @@ class ReviewOrchestrationTests(unittest.TestCase):
 
     def test_aggregation_caps_p2_to_two_but_keeps_blockers(self):
         findings = [
-            {"path": "a.py", "line": 1, "severity": "P2", "summary": "p2-0", "suggestion": "s"},
-            {"path": "a.py", "line": 2, "severity": "P1", "summary": "p1-0", "suggestion": "s"},
-            {"path": "a.py", "line": 3, "severity": "P2", "summary": "p2-1", "suggestion": "s"},
-            {"path": "a.py", "line": 4, "severity": "P0", "summary": "p0-0", "suggestion": "s"},
-            {"path": "a.py", "line": 5, "severity": "P2", "summary": "p2-2", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "p2-0", "suggestion": "s"},
+            {"path": "a.py", "line": 2, "severity": "P1", "category": "code", "summary": "p1-0", "suggestion": "s"},
+            {"path": "a.py", "line": 3, "severity": "P2", "category": "code", "summary": "p2-1", "suggestion": "s"},
+            {"path": "a.py", "line": 4, "severity": "P0", "category": "code", "summary": "p0-0", "suggestion": "s"},
+            {"path": "a.py", "line": 5, "severity": "P2", "category": "code", "summary": "p2-2", "suggestion": "s"},
         ]
         self._mocked_review([findings])
         kept = r.review("o/r", _pr(), ".", {})
@@ -579,10 +579,46 @@ class ReviewOrchestrationTests(unittest.TestCase):
                          ["p2-0", "p1-0", "p2-1", "p0-0"])
         self.assertEqual(sum(f["severity"] == "P2" for f in kept), 2)
 
+    def test_p1_only_findings_are_returned_for_blocking_policy(self):
+        p1 = {"path": "a.py", "line": 2, "severity": "P1", "category": "code",
+              "summary": "p1-0", "suggestion": "s"}
+        self._mocked_review([[p1]])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual(kept, [p1])
+
+    def test_finding_category_is_required_and_preserved_for_repair_routing(self):
+        self.assertIn("category", r.SCHEMA["properties"]["findings"]["items"]["required"])
+        self.assertEqual(set(r.SCHEMA["properties"]["findings"]["items"]["properties"]["category"]["enum"]),
+                         set(r.FINDING_CATEGORIES))
+        self.assertIn("architecture", r.SYSTEM_PROMPT)
+        self.assertIn("admission", r.SYSTEM_PROMPT)
+        self.assertIn("product", r.SYSTEM_PROMPT)
+        self.assertIn("automatic repair", r.SYSTEM_PROMPT)
+        p1 = {"path": "a.py", "line": 2, "severity": "P1", "category": "architecture",
+              "summary": "admission breach", "suggestion": "move to an extension"}
+        self._mocked_review([[p1]])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual(kept, [p1])
+        anchors = {"a.py": {2}}
+        invalid = dict(p1, category="other")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([invalid]), anchors)
+        missing = {key: value for key, value in p1.items() if key != "category"}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([missing]), anchors)
+
+    def test_pure_p2_findings_are_capped_to_two_nonblocking_notes(self):
+        p2s = [{"path": "a.py", "line": i, "severity": "P2", "category": "code",
+                "summary": "p2-%d" % i, "suggestion": "s"} for i in (1, 2, 3)]
+        self._mocked_review([p2s])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual([f["summary"] for f in kept], ["p2-1", "p2-2"])
+        self.assertTrue(all(f["severity"] == "P2" for f in kept))
+
     def test_dedupe_across_chunks_before_cap(self):
-        first = [{"path": "a.py", "line": 1, "severity": "P2", "summary": "same",
+        first = [{"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "same",
                   "suggestion": "first"}]
-        second = [{"path": "a.py", "line": 1, "severity": "P0", "summary": "same",
+        second = [{"path": "a.py", "line": 1, "severity": "P0", "category": "code", "summary": "same",
                    "suggestion": "upgraded"}]
         captured = []
 
@@ -779,8 +815,8 @@ class ChangedLineAnchorTests(unittest.TestCase):
         for path in (spaced, quoted):
             self.assertIn(2, anchors[path], path)
         findings = [
-            {"path": spaced, "line": 2, "severity": "P2", "summary": "spaced", "suggestion": "fix"},
-            {"path": quoted, "line": 2, "severity": "P2", "summary": "quoted", "suggestion": "fix"},
+            {"path": spaced, "line": 2, "severity": "P2", "category": "code", "summary": "spaced", "suggestion": "fix"},
+            {"path": quoted, "line": 2, "severity": "P2", "category": "code", "summary": "quoted", "suggestion": "fix"},
         ]
         parsed = r.parse_result(envelope(findings), anchors)
         self.assertEqual({item["path"] for item in parsed}, {spaced, quoted})
@@ -796,7 +832,7 @@ class ChangedLineAnchorTests(unittest.TestCase):
         head = fx.commit({})
         anchors = r.changed_lines(fx.root, base, head)
         self.assertEqual(anchors, {"a.py": {2}})
-        finding = {"path": "a.py", "line": 2, "severity": "P2",
+        finding = {"path": "a.py", "line": 2, "severity": "P2", "category": "code",
                    "summary": "note", "suggestion": "fix"}
         self.assertEqual(r.parse_result(envelope([finding]), anchors)[0]["line"], 2)
         # A long hunk also splits only on LF and never invents a hunk from U+2028 content.
@@ -825,7 +861,7 @@ class ChangedLineAnchorTests(unittest.TestCase):
         self.assertEqual(r.changed_paths(fx.root, base, head), [spaced])
         anchors = r.changed_lines(fx.root, base, head)
         self.assertEqual(anchors, {spaced: {2}})
-        finding = {"path": spaced, "line": 2, "severity": "P2",
+        finding = {"path": spaced, "line": 2, "severity": "P2", "category": "code",
                    "summary": "  note  ", "suggestion": "  fix  "}
         parsed = r.parse_result(envelope([finding]), anchors)
         self.assertEqual(parsed[0]["path"], spaced)

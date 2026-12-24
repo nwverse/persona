@@ -1186,6 +1186,24 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 	}
+	var doneWhen []string
+	if t.Supervision != nil {
+		doneWhen = t.Supervision.DoneWhen
+	}
+	reports, err := cleanCriterionReports(a.Criteria, doneWhen)
+	if err != nil {
+		return "", err
+	}
+	var findings []investigationFinding
+	if a.Findings != nil {
+		if len(*a.Findings) > 0 && (t.Supervision == nil || t.Supervision.Investigation == nil) {
+			return "", errors.New("report_to_supervisor findings require a task started with multi_issue_report: true")
+		}
+		findings, err = cleanInvestigationFindings(*a.Findings)
+		if err != nil {
+			return "", err
+		}
+	}
 	if a.Kind == upReportDone {
 		readonly, err := s.readonlyStage(ctx, t.ID)
 		if err != nil {
@@ -1222,17 +1240,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if a.Watch != nil {
 		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
-	}
-	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
-	if err != nil {
-		return "", err
-	}
-	var findings []investigationFinding
-	if a.Findings != nil {
-		findings, err = cleanInvestigationFindings(*a.Findings)
-		if err != nil {
-			return "", err
-		}
 	}
 	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
 	if !allowed {
