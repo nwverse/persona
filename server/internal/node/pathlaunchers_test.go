@@ -233,6 +233,31 @@ _claude_launchers() { printf '%-26s%-40s%s\n' claude-demo https://gw.example.com
 	}
 }
 
+// A function that forwards to the script of its own name has the script read with what it passed, never run (#40403).
+func TestProbeReadsAForwardedScript(t *testing.T) {
+	skipPOSIXOnWindows(t, "the launcher probe in bash and zsh login shells")
+	home := t.TempDir()
+	writeScript(t, filepath.Join(home, "bin", "claude"), "#!/bin/sh\nexit 0\n", 0o755) // never a real one
+	writeScript(t, filepath.Join(home, "bin", "mycc"), "#!/bin/sh\ntouch \"$HOME/ran\"\nexport ANTHROPIC_MODEL=m-script\nexec claude \"$@\"\n", 0o755)
+	rc := "export PATH=\"$HOME/bin:$PATH\"\nmycc() { ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_MODEL=m-fn command mycc --fn; }\n"
+	writeFile(t, filepath.Join(home, ".bashrc"), rc)
+	writeFile(t, filepath.Join(home, ".zshrc"), rc)
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	withScripts(t, nil) // the list does not have mycc: the function is what the shell runs
+	p, err := (&Node{home: home, dir: filepath.Join(home, ".persona")}).launcherProbe(context.Background(), "mycc", "--model", "m-1")
+	if err != nil || p.Agent != "claude" || !slices.Equal(p.Args, []string{"--fn"}) {
+		t.Fatalf("probe %+v (%v)", p, err)
+	}
+	if p.Env["ANTHROPIC_BASE_URL"] != "https://gw.example.com" || p.Env["ANTHROPIC_MODEL"] != "m-script" {
+		t.Errorf("env %v", p.Env)
+	}
+	if _, err := os.Stat(filepath.Join(home, "ran")); err == nil {
+		t.Error("the probe ran the script")
+	}
+}
+
 // Scripts that use claude for something are no wrappers: one that writes a wrapper with a here-document, a pipeline,
 // -p, a subcommand, a prompt; and a ${…} form other than ${NAME} is not guessed at.
 func TestWrapperScriptRefusals(t *testing.T) {
