@@ -1045,7 +1045,8 @@ class RegionBudgetTests(unittest.TestCase):
     def test_parse_accepts_the_repository_manifest(self):
         data = (ROOT / budgets.PATH).read_bytes()
         table = budgets.parse(data)
-        # Every row is kept; no hard-coded count, which each new region would break.
+        # Compare every row and independently pin the current manifest size.
+        self.assertEqual(len(table.regions), 70)
         self.assertEqual(sorted(table.regions), sorted(row["region"] for row in json.loads(data)["regions"]))
         self.assertIsNone(budgets.parse(None).budget_for("core/x", "web:compact"))
 
