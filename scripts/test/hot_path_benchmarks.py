@@ -126,7 +126,16 @@ def go_command(groups: list[str] | tuple[str, ...], benchtime: str = "") -> list
     return command
 
 
+def environment_overrides(scale: str, kb_entries: int | None) -> dict[str, str]:
+    environment = {"PERSONA_HOT_PATH_SCALE": scale}
+    if kb_entries is not None:
+        environment["PERSONA_KB_BENCH_ENTRIES"] = str(kb_entries)
+    return environment
+
+
 def git_changed_files(base: str) -> list[str]:
+    if not base or base.startswith("-"):
+        raise RuntimeError("--base must be a nonempty Git revision that does not start with '-'")
     try:
         merge_base = subprocess.check_output(
             ["git", "merge-base", "HEAD", base], cwd=ROOT, text=True, stderr=subprocess.PIPE
@@ -157,16 +166,26 @@ def read_changed_from(value: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def print_plan(groups: list[str], as_json: bool) -> None:
-    command = go_command(groups)
+def print_plan(groups: list[str], benchtime: str, scale: str, kb_entries: int | None, as_json: bool) -> None:
+    command = go_command(groups, benchtime)
+    environment = environment_overrides(scale, kb_entries)
     if as_json:
-        print(json.dumps({"groups": groups, "packages": packages_for(groups), "command": command}, indent=2))
+        print(json.dumps({
+            "groups": groups,
+            "packages": packages_for(groups),
+            "benchtime": benchtime,
+            "environment": environment,
+            "command": command,
+        }, indent=2))
         return
     if not groups:
         print("No hot-path benchmark group selected.")
         return
     print("Groups: " + ", ".join(groups))
     print("Packages: " + ", ".join(packages_for(groups)))
+    if benchtime:
+        print("Benchtime: " + benchtime)
+    print("Environment: " + " ".join(f"{key}={value}" for key, value in environment.items()))
     print("Run from server/: " + " ".join(command))
 
 
@@ -196,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.action == "plan":
-        print_plan(groups, args.json)
+        print_plan(groups, args.benchtime, args.scale, args.kb_entries, args.json)
         return 0
 
     command = go_command(groups, args.benchtime)
@@ -204,9 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         print("No hot-path benchmark group selected; nothing to run.")
         return 0
     environment = os.environ.copy()
-    environment["PERSONA_HOT_PATH_SCALE"] = args.scale
-    if args.kb_entries is not None:
-        environment["PERSONA_KB_BENCH_ENTRIES"] = str(args.kb_entries)
+    environment.update(environment_overrides(args.scale, args.kb_entries))
     print("+ " + " ".join(command), flush=True)
     completed = subprocess.run(command, cwd=SERVER, env=environment)
     return completed.returncode

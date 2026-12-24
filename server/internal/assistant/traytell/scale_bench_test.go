@@ -48,8 +48,8 @@ func hotPathTraySessions() ([]*proto.Session, []proto.Interaction) {
 			state, status = "unread", "done"
 		}
 		sessions[i] = &proto.Session{
-			MachineID: fmt.Sprintf("machine-%02d", i%8),
-			SessionID: fmt.Sprintf("session-%03d", i),
+			MachineID: "box",
+			SessionID: fmt.Sprintf("s%06d", i),
 			State:     state,
 			Status:    status,
 			UpdatedAt: time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC).Add(-time.Duration(i) * time.Minute),
@@ -119,6 +119,11 @@ func BenchmarkHotPathScalePoll(b *testing.B) {
 	b.Run("new_generation", func(b *testing.B) {
 		sessions, interactions := hotPathTraySessions()
 		in := hotPathTrayInput(interactions)
+		changed := append([]assistantwire.TrayTodo(nil), rows...)
+		for i := 0; i < min(8, len(changed)); i++ {
+			changed[i].Title = fmt.Sprintf("Synthetic changed task %06d", i)
+		}
+		changedRowsFn := trayRowsSlice(changed)
 		var teller Teller
 		teller.Round(1, rowsFn, load, in, sessions, time.UTC)
 		generation := uint64(1)
@@ -126,7 +131,11 @@ func BenchmarkHotPathScalePoll(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			generation = uint64(i + 2)
-			teller.Round(generation, rowsFn, load, in, sessions, time.UTC)
+			list := rowsFn
+			if i%2 == 0 {
+				list = changedRowsFn
+			}
+			teller.Round(generation, list, load, in, sessions, time.UTC)
 		}
 	})
 
