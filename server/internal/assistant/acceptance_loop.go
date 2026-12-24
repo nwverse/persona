@@ -215,23 +215,25 @@ func (s *Service) retryAcceptance(now time.Time) {
 			visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
 			storyUpdated := decideAsk(&cp)
 			if storyUpdated {
-				cp.Story = s.decisionStoryNoticeChecked(ctx, t, &cp)
+				cp.Story = s.decisionStoryNoticeFor(ctx, t, &cp)
 			}
 			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 			if err != nil {
 				// Persist newly uploaded img_keys and the refreshed story even when the card post
 				// fails transiently, so the next retry uses the same evidence and current context.
-				b.mu.Lock()
-				if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
-					if visualUpdated {
-						cur.VisualEvidence = cp.VisualEvidence.Clone()
+				if visualUpdated || storyUpdated {
+					b.mu.Lock()
+					if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+						if visualUpdated {
+							cur.VisualEvidence = cp.VisualEvidence.Clone()
+						}
+						if storyUpdated {
+							cur.Story = ownCopy(cp.Story)
+						}
+						s.saveAcceptLocked(ctx)
 					}
-					if storyUpdated {
-						cur.Story = ownCopy(cp.Story)
-					}
-					s.saveAcceptLocked(ctx)
+					b.mu.Unlock()
 				}
-				b.mu.Unlock()
 				s.logf("task %s: acceptance: %v (tried again on the next tick)", id, err)
 				continue
 			}

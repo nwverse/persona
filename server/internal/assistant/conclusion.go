@@ -259,20 +259,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	delivery := currentDelivery(t)
 	story := a.Story
 	if story == nil {
-		story = s.decisionStoryNoticeChecked(ctx, t, &a)
-	} else if !story.PolicyKnown {
-		// Upgrade an older persisted snapshot once without mutating the shared ask copy.
-		story = ownCopy(story)
-		policyAsk := a
-		policyAsk.Story = story
-		story.PolicyBlocked = s.askPolicyBlocked(ctx, t, &policyAsk)
-		story.PolicyKnown = true
+		story = s.decisionStoryNoticeFor(ctx, t, &a)
 	}
-	policyKnown, policyBlocked := false, false
-	if story != nil {
-		policyKnown, policyBlocked = story.PolicyKnown, story.PolicyBlocked
-	}
-	if story != nil && story.PolicyBlocked {
+	policyAsk := a
+	policyAsk.Story = story
+	policyBlocked := s.askPolicyBlocked(ctx, t, &policyAsk)
+	if policyBlocked {
 		story = nil
 	}
 	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
@@ -340,11 +332,6 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	var visualCue string
 	visual := a.VisualEvidence
-	if visual.HasAny() && !policyKnown {
-		policyAsk := a
-		policyAsk.Story = story
-		policyBlocked = s.askPolicyBlocked(ctx, t, &policyAsk)
-	}
 	if visual.HasAny() && policyBlocked {
 		visual = nil
 	}
@@ -662,7 +649,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.ForBriefing {
 			a.RaisedBy = in.RaisedBy
 		}
-		a.Story = s.decisionStoryNoticeChecked(ctx, t, &a)
+		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
 	}
 	if a.Reason == "" && in.Outcome == outcomeDone {
 		a.Reason = i18n.T(l, "assistant-reports.verdict_done_default")

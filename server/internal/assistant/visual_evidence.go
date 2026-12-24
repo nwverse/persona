@@ -429,13 +429,9 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 
 // ---- Privacy / Isolation Gate & Bounded Fail-Open Image Upload ----
 
-// askPolicyBlocked reports whether task t or its pending ask a must be withheld from outbound
-// Feishu surfaces (including uploading visual evidence to Feishu cloud, embedding visual evidence
-// on Feishu decision cards, and listing tasks on Feishu batch decision cards). It fails closed on
-// track/space isolation (Health/Redact/ConfirmOutbound), store lookup errors (via todoPolicyBlocked),
-// private "Just me" turns across the ask and all bound agents/conversations, and content-level
-// exitPolicy matches (including text inside a.VisualEvidence).
-func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
+// askStructuralPolicyBlocked is the live isolation check: no content model is called here, so
+// spaces, sessions and Just me state are re-evaluated on every redraw even when text is cached.
+func (s *Service) askStructuralPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
 	hintMachine := ""
 	if a != nil && strings.TrimSpace(a.MachineID) != "" {
 		hintMachine = strings.TrimSpace(a.MachineID)
@@ -482,6 +478,17 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 			return true
 		}
 	}
+	return false
+}
+
+// askPolicyBlocked reports whether task t or its pending ask a must be withheld from outbound
+// Feishu surfaces (including uploading visual evidence to Feishu cloud, embedding visual evidence
+// on Feishu decision cards, and listing tasks on Feishu batch decision cards). Structural privacy
+// is always live; only successful content tagging is memoized by exact text and policy context.
+func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
+	if s.askStructuralPolicyBlocked(ctx, t, a) {
+		return true
+	}
 
 	var visualText, storyText string
 	var parts []string
@@ -513,7 +520,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		}
 	}
 	combinedText := strings.Join(parts, "\n")
-	if combinedText == "" {
+	if combinedText == "" && storyText == "" && visualText == "" {
 		return false
 	}
 
@@ -523,15 +530,14 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 	}
 	checkExit := func(sid, space string) bool {
 		// Inspect story and visual evidence directly so long task notes cannot clip either past infoTagTurnText.
-		for _, text := range []string{storyText, visualText} {
+		// infotag.Tag already keys successful model-backed tags by text, focus, category version and model;
+		// failures are deliberately retried. No second policy cache can therefore go stale here.
+		for _, text := range []string{storyText, visualText, combinedText} {
 			if text != "" {
 				if pol := s.exitPolicy(ctx, text, sid, space); pol.Redact || pol.ConfirmOutbound {
 					return true
 				}
 			}
-		}
-		if pol := s.exitPolicy(ctx, combinedText, sid, space); pol.Redact || pol.ConfirmOutbound {
-			return true
 		}
 		return false
 	}

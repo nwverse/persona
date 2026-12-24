@@ -694,19 +694,101 @@ func TestDecisionStoryPrivacyChecksTextBeyondLongNotes(t *testing.T) {
 	t.Fatalf("story goal was not independently presented to the content policy model after %d notes bytes: %+v", len(cur.Notes), calls)
 }
 
-func TestDecisionStoryRedrawReusesPolicySnapshot(t *testing.T) {
+func TestDecisionStoryRedrawCachesContentPolicy(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
 	s.noInfoTag = false
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
-		Story: &taskStoryNotice{Goal: "Safe goal", PolicyKnown: true}}
-	for i := 0; i < 2; i++ {
-		if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") {
-			t.Fatalf("redraw %d lost safe story: %s", i, js)
-		}
+		Story: &taskStoryNotice{Goal: "Safe goal"}}
+	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") {
+		t.Fatalf("first render lost safe story: %s", js)
+	}
+	calls := f.infoTagCalls()
+	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") {
+		t.Fatalf("redraw lost safe story: %s", js)
+	}
+	if got := f.infoTagCalls(); got != calls {
+		t.Fatalf("unchanged content invoked tagging model again: first=%d second=%d", calls, got)
+	}
+}
+
+func TestDecisionStoryRedrawDoesNotCacheTaggingFailure(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	s.noInfoTag = false
+	f.mu.Lock()
+	f.infoTagFails = true
+	f.mu.Unlock()
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
+		Story: &taskStoryNotice{Goal: "Safe goal"}}
+	_ = s.decisionConclusionCard(context.Background(), todo, ask).JSON()
+	calls := f.infoTagCalls()
+	_ = s.decisionConclusionCard(context.Background(), todo, ask).JSON()
+	if got := f.infoTagCalls(); got <= calls {
+		t.Fatalf("failed content tagging was cached: first=%d second=%d", calls, got)
+	}
+}
+
+func TestDecisionStoryRedrawSeesNewlyAvailableTaggingModel(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	s.noInfoTag = true
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
+		Story: &taskStoryNotice{Goal: "Safe until checked"}}
+	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe until checked") {
+		t.Fatalf("initial card without a tagging model lost the story: %s", js)
 	}
 	if got := f.infoTagCalls(); got != 0 {
-		t.Fatalf("unchanged policy-checked story invoked tagging model %d times", got)
+		t.Fatalf("initial render unexpectedly called the model %d times", got)
+	}
+	s.noInfoTag = false
+	f.mu.Lock()
+	f.infoTag = `{"categories":["finance"]}`
+	f.mu.Unlock()
+	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); strings.Contains(js, "Safe until checked") {
+		t.Fatalf("redraw ignored the newly available tagging model: %s", js)
+	}
+	if f.infoTagCalls() == 0 {
+		t.Fatal("new tagging model was not consulted")
+	}
+}
+
+func TestDecisionStoryRedrawRechecksStructuralPrivacy(t *testing.T) {
+	needsLarkLayer(t)
+	s, _, todo, _, _ := conclusionService(t, false)
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
+		Story:          &taskStoryNotice{Goal: "Safe goal"},
+		VisualEvidence: &visualEvidence{Metrics: []visualMetricRow{{Metric: "Visible metric", Before: "1", After: "2"}}}}
+	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") || !strings.Contains(js, "Visible metric") {
+		t.Fatalf("clean initial card lost story/visual evidence: %s", js)
+	}
+	todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
+	js := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
+	for _, private := range []string{"Safe goal", "Visible metric"} {
+		if strings.Contains(js, private) {
+			t.Fatalf("redraw ignored the new Health space and leaked %q: %s", private, js)
+		}
+	}
+}
+
+func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, posts, _ := conclusionService(t, false)
+	s.noInfoTag = false
+	f.mu.Lock()
+	f.infoTag = `{"categories":["finance"]}`
+	f.mu.Unlock()
+	cur := todoNow(s, todo.ID)
+	cur.Images = []TodoImage{{ID: "private-image", Name: "Private health label.png"}}
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Approve update?",
+		Story: &taskStoryNotice{Goal: "Safe goal"}}
+	_ = s.postAsk(context.Background(), cur, ask)
+	cards := posts()
+	if len(cards) != 1 {
+		t.Fatalf("posted cards = %d, want 1", len(cards))
+	}
+	if strings.Contains(cards[0], "Private health label.png") {
+		t.Fatalf("card exposed a newly attached private image label: %s", cards[0])
 	}
 }
 

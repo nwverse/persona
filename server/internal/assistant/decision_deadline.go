@@ -204,7 +204,7 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 	visualUpdated := s.prepareVisualEvidence(ctx, t, a)
 	storyUpdated := decideAsk(a)
 	if storyUpdated {
-		a.Story = s.decisionStoryNoticeChecked(ctx, t, a)
+		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
 	}
 	mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, *a, true), askSummary(s.botLang(ctx), a), "")
 	if err != nil {
