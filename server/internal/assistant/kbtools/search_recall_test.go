@@ -127,6 +127,31 @@ func TestKBSearchSemanticKeepsSpaceAndSourcePermissions(t *testing.T) {
 	}
 }
 
+func TestKBSearchBackfillChecksCurrentEntitySensitivity(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "backfill", Text: "Old project archive excerpt", SourceRef: "kb-backfill:projects:warehouse:c03", Status: "active"},
+		}}}
+	})
+	tool := NewWithSync(h, reader)
+	args := []byte(`{"query":"archive excerpt","kind":"projects"}`)
+	out, err := tool.Tool(t.Context(), "kb_search", args)
+	if err != nil || len(semanticResults(t, out)) != 1 {
+		t.Fatalf("ordinary project backfill did not resolve: %s, %v", out, err)
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{SensitiveCategories: []string{"finance"}}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = tool.Tool(t.Context(), "kb_search", args)
+	if err != nil || len(semanticResults(t, out)) != 0 {
+		t.Fatalf("backfill exposed a project after classification: %s, %v", out, err)
+	}
+}
+
 func semanticResults(t *testing.T, output string) []assistantwire.KBSemanticMatch {
 	t.Helper()
 	header, _, _ := strings.Cut(output, "\n")

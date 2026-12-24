@@ -115,14 +115,17 @@ func hindsightSourceMatches(ref, kind string, messages bool) bool {
 	case strings.HasPrefix(ref, "remember-"):
 		return (kind == "" || kind == kb.KindDoc) && safeOpaqueSegment(ref[len("remember-"):])
 	}
+	sourceKind, _, ok := backfillSourceEntity(ref)
+	return ok && (kind == "" || sourceKind == kind) && (messages || sourceKind != kb.KindChat)
+}
+
+func backfillSourceEntity(ref string) (kind, id string, ok bool) {
 	parts := strings.SplitN(ref, ":", 3)
-	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() {
-		return false
+	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() || !safeOpaqueSegment(parts[2]) {
+		return "", "", false
 	}
-	if (kind != "" && parts[1] != kind) || (!messages && parts[1] == "chats") {
-		return false
-	}
-	return safeOpaqueSegment(parts[2])
+	id, _, _ = strings.Cut(parts[2], ":") // The optional suffix identifies a backfill chunk.
+	return parts[1], id, id != ""
 }
 
 func safeOpaqueSegment(value string) bool {
@@ -153,6 +156,10 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
 		sensitive, category, exists := e.EntitySensitivity(kind, id)
 		return exists && !kb.DocSensitive(sensitive, category)
+	}
+	if kind, id, ok := backfillSourceEntity(ref); ok {
+		sensitive, category, _ := e.EntitySensitivity(kind, id)
+		return !kb.DocSensitive(sensitive, category)
 	}
 	if docID, ok := strings.CutPrefix(ref, "remember-"); ok && safeOpaqueSegment(docID) {
 		sensitive, category, _ := e.EntitySensitivity(kb.KindDoc, docID)
