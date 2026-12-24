@@ -1717,6 +1717,7 @@ export async function writeClipboard(text: string): Promise<boolean> {
     return true;
   } catch {
     // http (not a secure context) has no async clipboard
+    const focused = document.activeElement as HTMLElement | null;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
@@ -1729,6 +1730,8 @@ export async function writeClipboard(text: string): Promise<boolean> {
       return false;
     } finally {
       ta.remove();
+      // selecting took the focus from the button pressed: a dialog's keyboard user stays where they were
+      focused?.focus({ preventScroll: true });
     }
   }
 }
