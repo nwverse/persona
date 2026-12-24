@@ -1566,7 +1566,9 @@ A sent bubble goes once the transcript shows its copy, but the copy can be on a 
 differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
 back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
 drawn as finished (`outgoing > 0`). A receipt plus a later message of the owner's in the transcript is enough to let the
-bubble go; without a receipt it always stays (`settle` in `web/src/lib/outbox.ts`).
+bubble go; without a receipt it always stays (`settle` in `web/src/lib/outbox.ts`). Tell "later" by the receipts'
+`created_at`, one clock at the hub, before comparing the browser's time with the computer's; and ask for the receipt as soon
+as a reload brings a message back, not after its minute runs out.
 
 ## Composer cleared only after delivery (#1176)
 

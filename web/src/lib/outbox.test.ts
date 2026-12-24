@@ -816,6 +816,118 @@ describe("automatic delivery checks", () => {
     expect(outbox()["m/a"]).toHaveLength(1);
   });
 
+  // The hub stamps every receipt with one clock (client_ops.created_at), whatever the computers' clocks say.
+  const first = "11111111-1111-4111-8111-111111111111", second = "22222222-2222-4222-8222-222222222222";
+  const stamped = (id: string, state: string, created: string, extra: object = {}) =>
+    response({ id, kind: "message", target: { path: "/api/v1/sessions/m/a/messages" }, state, created_at: created, ...extra });
+  const receipts = (all: Record<string, ReturnType<typeof response>>) => {
+    const fetcher = vi.fn((path: string) => Promise.resolve(all[path.split("/").at(-1)!] ?? response(null, 404)));
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  };
+  const doubt = (id: string, text: string, at: number) =>
+    keepFailed("m", "a", { id, text, images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+  const kept = (id: string, text: string, at: number, acceptedAt: number) => {
+    const stored = new Map([[`outbox-msg:m/a/${id}`, JSON.stringify({ id, text, at, acceptedAt, state: "sent", images: 1 })]]);
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; }, key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key),
+    });
+    resetRestoredForTests();
+    restoreOutbox("m", "a");
+  };
+
+  it.each([["still counts as just sent", 1000], ["is long past its minute", 20 * 60_000]])("asks for the receipt of a message a reload brought back at once, when it %s", async (_name, ago) => {
+    const at = Date.now() - ago;
+    page.visibilityState = "visible";
+    const fetcher = receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z") });
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledOnce();
+    settleOutbox("m", "a", [{ id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() }]);
+    expect(outbox()["m/a"]).toBeUndefined();
+  });
+
+  it("asks once for a message a reload brought back, and keeps it when the hub does not confirm it", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const fetcher = receipts({ [first]: stamped(first, "pending", "2026-12-24T10:00:00.1Z") });
+    kept(first, "Never delivered", at, at);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetcher).toHaveBeenCalledOnce();
+    settleOutbox("m", "a", [{ id: "line-9", client_msg_id: second, text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() }]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(outbox()["m/a"][0]).toMatchObject({ id: first, state: "sent" });
+  });
+
+  it("lets go of a delivered message when the hub took a later one seconds after it", async () => {
+    const at = Date.now();
+    doubt(first, "An earlier question", at);
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z"), [second]: stamped(second, "done", "2026-12-24T10:00:09Z") });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    const seen = [{ id: "line-9", client_msg_id: second, text: "A later question", images: [], ts: new Date(at + 9000).toISOString() }];
+    settleOutbox("m", "a", seen);
+    await vi.advanceTimersByTimeAsync(0);
+    settleOutbox("m", "a", seen);
+    expect(outbox()["m/a"]).toBeUndefined();
+  });
+
+  it("never lets a message without a receipt go because a later one is in", async () => {
+    const at = Date.now();
+    doubt(first, "Never delivered", at);
+    receipts({ [first]: stamped(first, "unknown", "2026-12-24T10:00:00.1Z"), [second]: stamped(second, "done", "2026-12-24T10:00:09Z") });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    const seen = [{ id: "line-9", client_msg_id: second, text: "A later question", images: [], ts: new Date(at + 600_000).toISOString() }];
+    for (let i = 0; i < 3; i++) { settleOutbox("m", "a", seen); await vi.advanceTimersByTimeAsync(1000); }
+    expect(outbox()["m/a"]).toHaveLength(1);
+  });
+
+  it.each([["left in doubt", { state: "failed", inDoubt: true }], ["cut off while it was sent", { state: "sending" }]])("does not take the first of two equal picture messages for the second, which was %s, after a reload", (_name, state) => {
+    const at = Date.now();
+    const stored = new Map([[`outbox-msg:m/a/${second}`, JSON.stringify({ id: second, text: "Is the example report ready", at, images: 1, ...state })]]);
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; }, key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key),
+    });
+    resetRestoredForTests();
+    resetOutboxClaimsForTests();
+    restoreOutbox("m", "a");
+    settleOutbox("m", "a", [typedPicture("line-1", new Date(at - 3000).toISOString())]);
+    expect(outbox()["m/a"]).toHaveLength(1);
+    // its own copy, written after it, still settles it
+    settleOutbox("m", "a", [typedPicture("line-2", new Date(at + 1000).toISOString())]);
+    expect(outbox()["m/a"]).toBeUndefined();
+  });
+
+  it("does not count a message the hub keeps for later as delivered", async () => {
+    const at = Date.now();
+    doubt(first, "Kept for later", at);
+    const body = btoa(JSON.stringify({ delivered: "later", undelivered: { id: first, text: "Kept for later", state: "waiting", at: "2026-12-24T10:00:00Z" } }));
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { result: { status: 200, body } }), [second]: stamped(second, "done", "2026-12-24T10:00:09Z") });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    const seen = [{ id: "line-9", client_msg_id: second, text: "A later question", images: [], ts: new Date(at + 600_000).toISOString() }];
+    for (let i = 0; i < 2; i++) { settleOutbox("m", "a", seen); await vi.advanceTimersByTimeAsync(1000); }
+    expect(outbox()["m/a"]).toHaveLength(1);
+  });
+
+  it("keeps the second of two messages with the same words when only the first is in the transcript", async () => {
+    const at = Date.now();
+    doubt(first, "Continue with the example", at);
+    doubt(second, "Continue with the example", at + 5000);
+    receipts({ [first]: stamped(first, "done", "2026-12-24T10:00:00Z"), [second]: stamped(second, "done", "2026-12-24T10:00:05Z") });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    const seen = [{ id: "line-8", client_msg_id: first, text: "Continue with the example", images: [], ts: new Date(at + 1000).toISOString() }];
+    for (let i = 0; i < 3; i++) { settleOutbox("m", "a", seen); await vi.advanceTimersByTimeAsync(1000); }
+    expect(outbox()["m/a"].map((e) => e.id)).toEqual([second]);
+  });
+
   it("does not make a delivered message look newly sent again at every focus", async () => {
     const at = Date.now();
     keepFailed("m", "a", { id: "first", text: "An earlier question", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
