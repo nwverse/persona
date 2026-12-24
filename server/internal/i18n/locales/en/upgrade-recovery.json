@@ -55,5 +55,5 @@
   "client_coverage_lockout_body": "Before raising the minimum, keep a reachable way to manage this server and confirm it works.",
   "client_coverage_lockout_web": "Open the Hub's bundled web interface in a browser; it is not subject to the native app minimum.",
   "client_coverage_lockout_local": "On the Hub machine, run personad upgrade check, then the local switch with --allow-client-incompat if you accept the risk.",
-  "client_coverage_lockout_restore": "If the switch already happened, restore the previous programs and databases from the paired recovery manifest and backup in the controlled-upgrade directory."
+  "client_coverage_lockout_restore": "If the switch already happened, restore and start the previous Hub program; this direct path creates no controlled-upgrade recovery manifest or database backup."
 }

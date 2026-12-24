@@ -58,6 +58,24 @@ import PersonaWire
         #expect(!readonlyChoice.fallback)
     }
 
+    /// Each unverified_cause says why the option can't be chosen and what to do instead, naming the launcher or the
+    /// computer it is about; "refresh" is left to a server that sends no cause, or one this build does not know.
+    @Test func blockedOfferSaysWhyAndWhatToDo() {
+        func copy(_ cause: String?, launcher: String? = "cc-wrap") -> (why: String, next: String?) {
+            AgentPermissionCopy.restriction(TodoExecutionPermission(launcher: launcher, reason: "unverified", unverifiedCause: cause), machine: "Build box")
+        }
+        let generic = copy(nil)
+        #expect(generic.next == nil)
+        #expect(copy("from-a-newer-server").why == generic.why)
+        #expect(copy("agent_unknown").why.contains("cc-wrap"))
+        #expect(copy("agent_unknown", launcher: nil).why != copy("agent_unknown").why)
+        #expect(copy("computer_offline").why.contains("Build box"))
+        let causes = ["agent_unknown", "agent_settings", "computer_offline", "target_unresolved", "card_outdated"]
+        #expect(Set(causes.map { copy($0).why }).count == causes.count)
+        #expect(Set(causes.compactMap { copy($0).next }).count == causes.count)
+        #expect(!causes.contains { copy($0).why == generic.why })
+    }
+
     @Test func decisionAnswersSendsExecutionFieldsAndRefreshesOnPermissionChange() async throws {
         let hub = FakeHub()
         var bodies: [[String: Any]] = []

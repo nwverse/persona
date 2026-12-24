@@ -1053,11 +1053,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if verdict == reviewCancelled && closing != nil {
 				closing.expected.CheckTx = s.chainCancelHandoffTxCheck(closing.expected.CheckTx, t)
 			}
-			if verdict == reviewAccepted && v.ResumedAt != nil && (stillStopped == nil || !stillStopped()) {
-				// Re-read under the write boundary's completionMu so a turn start
-				// that landed after the pre-check is observed before committing (#33827 P1).
-				resumedErr = s.staleAcceptRefusalAtWork(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt)
-				if resumedErr != nil {
+			if verdict == reviewAccepted {
+				if resumedErr = s.acceptWriteRefusal(t, curOpen, v.ResumedAt, stillStopped); resumedErr != nil {
 					return false
 				}
 			}
@@ -1558,7 +1555,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		} else {
 			phone = s.pushDecision(ctx, t.ID)
 		}
-		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), notHeld, waitBacklogHint, visualNotice,
+		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), directionwake.NoWaitReason(notHeld, decisionDeadline, grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
 			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, conclusion.Recommend != "", background,
 			overCount, reworkCap, maxTotalReworkRounds), nil
 	case reviewParked:

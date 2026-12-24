@@ -542,6 +542,80 @@ class WorkflowRegressions(unittest.TestCase):
         self.assertEqual(oci.version_tag("1.2.3"), "1.2.3")
         self.assertEqual(oci.filename("demo", "1.2.3"), "demo-1.2.3.tar.gz")
 
+    def test_freshness_shell_allows_non_extension_main_advances_and_blocks_stale_extension_commits(self):
+        text = (catalog.ROOT / ".github/workflows/extensions-publish.yml").read_text()
+        gate = text.split("\n  gate:\n", 1)[1].split("\n  packages:\n", 1)[0]
+        step = gate.split("Verify extension publish paths match the current main tip", 1)[1]
+        script = step.split("        run: |\n", 1)[1]
+        next_step = script.find("\n      - ")
+        if next_step != -1:
+            script = script[:next_step]
+        script = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                           for line in script.splitlines())
+        with tempfile.TemporaryDirectory(prefix="freshness-gate-") as directory:
+            root = pathlib.Path(directory)
+            origin = root / "origin.git"
+            work = root / "work"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+            git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+
+            def commit(rel, content, msg):
+                target = work / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                subprocess.run(["git", "-C", str(work), "add", rel], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", msg], check=True, env=git_env, capture_output=True)
+                return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"]).decode().strip()
+
+            base = commit("extensions/demo/persona-extension.json", '{"version":"1.0.0"}\n', "base")
+            non_ext = commit("web/src/app.ts", "export const x = 1;\n", "unrelated web change")
+            ext_bump = commit("extensions/demo/persona-extension.json", '{"version":"1.0.1"}\n', "extension bump")
+            subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+
+            # Diverged commit not on main ancestry.
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "side", base], check=True, capture_output=True)
+            diverged = commit("web/src/side.ts", "export const y = 2;\n", "diverged side commit")
+
+            def run_gate(github_sha, main_sha):
+                env = dict(os.environ, GITHUB_SHA=github_sha, MAIN_SHA=main_sha)
+                return subprocess.run(["/bin/bash", "-e", "-c", script], cwd=work, env=env,
+                                      capture_output=True, text=True, timeout=15)
+
+            # Non-extension advance on main passes.
+            ok = run_gate(base, non_ext)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # Extension path change between GITHUB_SHA and main_sha fails closed.
+            stale = run_gate(base, ext_bump)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("extensions/demo/persona-extension.json", stale.stderr)
+
+            # Non-ancestor (diverged) commit fails closed even with no extension changes.
+            not_ancestor = run_gate(diverged, non_ext)
+            self.assertNotEqual(not_ancestor.returncode, 0)
+            self.assertIn("not an ancestor", not_ancestor.stderr)
+
+    def test_cli_exception_handler_never_prints_empty_detail_for_missing(self):
+        source = (catalog.ROOT / "scripts/extensions/publish-oci.py").read_text()
+        self.assertIn("detail = str(error) or type(error).__name__", source)
+        result = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "import sys, pathlib; sys.path.insert(0, str(pathlib.Path('scripts/extensions').resolve())); "
+             "import oci; "
+             "err = oci.Missing(''); "
+             "detail = str(err) or type(err).__name__; "
+             "assert detail == 'Missing', detail; "
+             "err2 = oci.Missing(); "
+             "assert str(err2) == 'OCI resource not found', str(err2)"],
+            cwd=catalog.ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

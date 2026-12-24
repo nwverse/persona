@@ -89,11 +89,19 @@ struct QuestionDockTests {
 
     @MainActor @Test func footerFogDependsOnComposerStyle() {
         let overlap = ChatView.underDock
-        #expect(ChatView.footerFog(under: overlap, floatsComposer: true) == nil)
-        let fog = ChatView.footerFog(under: overlap, floatsComposer: false)
+        #expect(ChatView.footerFog(under: overlap, floatsComposer: true, hasStatusRows: false) == nil)
+        let fog = ChatView.footerFog(under: overlap, floatsComposer: false, hasStatusRows: true)
         #expect(fog?.height == ChatView.newestGap + overlap)
         #expect(fog?.solid == ChatView.underDockSolid)
-        #expect(ChatView.footerFog(under: 0, floatsComposer: false)?.solid == 0)
+        #expect(ChatView.footerFog(under: 0, floatsComposer: false, hasStatusRows: false)?.solid == 0)
+    }
+
+    @MainActor @Test func stackedGlassFooterShieldsEveryControlAndKeepsTheNewestGapClear() throws {
+        for overlap: CGFloat in [80, 156, 240] {
+            let fog = try #require(ChatView.footerFog(under: overlap, floatsComposer: true, hasStatusRows: true))
+            #expect(fog.solid == overlap)
+            #expect(fog.height - fog.solid == ChatView.newestGap)
+        }
     }
 
     @MainActor @Test func nonfloatingUnderFooterIsZeroWheneverDockOrTrayIsShowing() {

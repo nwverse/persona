@@ -49,8 +49,8 @@ export function withTrayRunning(entries: AssistantEntries, tray: ConversationTra
   return {
     entries: {
       ...entries, running, shelved, runningRoots: roots,
-      parked: entries.parked.filter((item) => !taken.has(item.key)),
-      review: entries.review.filter((item) => !taken.has(item.key)),
+      parked: entries.parked.filter((item) => !taken.has(trayKey(item))),
+      review: entries.review.filter((item) => !taken.has(trayKey(item))),
     },
     running: hub.n,
   };
