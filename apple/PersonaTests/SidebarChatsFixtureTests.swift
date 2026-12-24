@@ -121,4 +121,17 @@ struct SidebarChatsFixtureTests {
         #expect(try tags(#","tags":["旅行","家庭"]"#) == ["旅行", "家庭"])
         #expect(try tags("") == nil && tags(#","tags":"x""#) == nil)
     }
+
+    /// A summary that does not name the tags leaves the chat in its group; `[]` takes the last one off, and a complete
+    /// row is the whole truth (#38511; Android's `SummaryRowsTest`).
+    @Test func aSummaryRowKeepsTagsItDoesNotName() throws {
+        func row(_ fields: String) throws -> Session {
+            try JSON.decoder.decode(Session.self, from: Data(#"{"machine_id":"m","session_id":"s"\#(fields)}"#.utf8))
+        }
+        let old = try row(#","tags":["a","b"]"#)
+        #expect(try row(#","waiting":false"#).preservingDetails(from: old).tags == ["a", "b"])
+        #expect(try row(#","waiting":false,"tags":["c"]"#).preservingDetails(from: old).tags == ["c"])
+        #expect(try row(#","waiting":false,"tags":[]"#).preservingDetails(from: old).tags == [])
+        #expect(try row("").preservingDetails(from: old).tags == nil)
+    }
 }

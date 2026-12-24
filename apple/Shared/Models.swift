@@ -3531,6 +3531,8 @@ nonisolated extension Session {
         row.queuedUnconfirmed = old.queuedUnconfirmed
         row.queuedRelayed = old.queuedRelayed
         if row.withdrawnQueuedIDs == nil { row.withdrawnQueuedIDs = old.withdrawnQueuedIDs }
+        // Not known here, or a hub that leaves them out of a summary; a chat that lost its last tag says `[]` (#38511).
+        if row.tags == nil { row.tags = old.tags }
         if var loop = row.loop, (loop.prompt ?? "").isEmpty, let oldPrompt = old.loop?.prompt, !oldPrompt.isEmpty {
             loop.prompt = oldPrompt
             row.loop = loop
