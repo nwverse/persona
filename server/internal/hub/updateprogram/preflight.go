@@ -401,12 +401,13 @@ func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnap
 			observedManageable[id] = struct{}{}
 		}
 		build, _ := strconv.Atoi(app.Build)
-		floor := installupgrade.ApplyAppBuildFloor(app.Platform)
-		previous := current.CheckClient(proto.Protocol, build, app.ClientProtocol, app.MinHubProtocol, floor) != installupgrade.ClientCompatible()
+		// The cross-end inventory projection has no channel field, so inventory rows use the default
+		// unit; platform still selects platform-keyed floors such as "ios".
+		previous := current.CheckClient(proto.Protocol, app.Platform, "", build, app.ClientProtocol, app.MinHubProtocol) != installupgrade.ClientCompatible()
 		if !previous {
-			snapshot.AddClient(build, app.ClientProtocol, app.MinHubProtocol, active, requesting)
+			snapshot.AddClient(app.Platform, "", build, app.ClientProtocol, app.MinHubProtocol, active, requesting)
 		}
-		candidateReason := policy.CheckClient(protocol, build, app.ClientProtocol, app.MinHubProtocol, floor)
+		candidateReason := policy.CheckClient(protocol, app.Platform, "", build, app.ClientProtocol, app.MinHubProtocol)
 		if candidateReason == installupgrade.ClientCompatible() {
 			return
 		}
