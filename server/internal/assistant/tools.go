@@ -2112,6 +2112,10 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	t, _ := s.todoNow(todo)
 	v := cmp.Or(t.Supervision, &Supervision{})
 	*i = i.In(ctx, v.Round)
+	var raised time.Time // the latest round went back to its supervisor before: asking the same again confirms it
+	if a, ok := s.askCopy(todo); ok && decisionOpen(&a, t) {
+		raised = a.RaisedAt
+	}
 	s.questions.mu.Lock()
 	err := s.questions.cards.Reserve(id, *i, time.Now())
 	s.questions.mu.Unlock()
@@ -2127,7 +2131,11 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	}
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
-		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, r.RecheckAt, r.RestateAt,
+		recheck := r.RecheckAt
+		if j == len(v.Reviews)-1 {
+			recheck = maxTime(recheck, raised)
+		}
+		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
 			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {

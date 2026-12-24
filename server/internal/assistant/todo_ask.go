@@ -292,18 +292,12 @@ func (s *Service) askChanged(ctx context.Context) {
 	}
 }
 
-// pushDecision pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
+// pushDecisionErr pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
 // be decided and the option, in the words of its card, what the notification's OK needs to take it (the to-do, the
 // round), and how its push may answer it (the view's ask and lock-screen rule). True when the hub took it. None for a
 // decision without a recommendation (nothing for OK to take), for a task from a conversation of a space that redacts
-// (the lock screen says nothing of those) or a muted one.
-func (s *Service) pushDecision(ctx context.Context, id string) bool {
-	sent, _ := s.pushDecisionErr(ctx, id)
-	return sent
-}
-
-// pushDecisionErr is pushDecision that tells a push the hub did not take (the error: it may take it later) from one
-// that is not due (false, nil).
+// (the lock screen says nothing of those) or a muted one: those are not due (false, nil), and a push the hub did not
+// take is the error (it may take it later).
 func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) {
 	return s.pushDecisionAbout(ctx, id, time.Time{})
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -65,6 +66,7 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 		briefing func(*Service)
 	}{
 		{"cannot be undone", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, on},
+		{"cannot be undone, no briefing on", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, func(s *Service) { briefingOn(s, false) }},
 		{"others will see it", func() map[string]any { a := waitingDecision(); a["why_owner"] = whyVisible; return a }, on},
 		{"a deadline that is not taken by default", func() map[string]any {
 			a := waitingDecision()
@@ -328,12 +330,21 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 }
 
 // Until the owner answers it, a decision is in Needs you or was pushed to them at least once, whatever its deadline and
-// recommendation, held or not, with the briefing on, off or switched, and with pushes the hub does not take. It goes to
-// its supervisor only after the owner was told of it, with WaitNotice to answer one that waited; let lie there, it is
-// back in Needs you a day later, without a default, and pushed at most once in RemindEvery until it is answered.
+// recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with
+// immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with
+// WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and
+// pushed, at most once in RemindEvery until it is answered.
 func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
+		immersive := func() bool { // and whether the hub takes the next push
+			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
+			_ = s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
+			return mode == assistantwire.AttentionImmersive
+		}
 		on := rapid.Bool().Draw(rt, "a briefing is on")
 		briefingOn(s, on)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
@@ -344,15 +355,16 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 		} else if days > 0 {
 			args["deadline"], args["reversible"] = fmt.Sprint(24*days, "h"), true
 		}
+		unheard := immersive()
 		reviewTask(t, s, todo.ID, args)
-		first := askOf(s, todo.ID)
-		start, pushes := first.AskedAt, deadlinePushes(f, todo.ID)
-		if first.ForBriefing != (pushes == 0) {
-			rt.Fatalf("held %v with %d pushes", first.ForBriefing, pushes)
+		first, pushes, raised := askOf(s, todo.ID), deadlinePushes(f, todo.ID), false
+		start, waits := first.AskedAt, first.ForBriefing || first.Unpushed
+		var told, last, back time.Time
+		if !waits {
+			told, last = start, start
 		}
-		told, last, back, raised := start, start, time.Time{}, false
-		if first.ForBriefing {
-			told, last = time.Time{}, time.Time{}
+		if heard := pushes == 1 && !unheard; heard == waits {
+			rt.Fatalf("held %v, unpushed %v after %d pushes, immersive mode %v", first.ForBriefing, first.Unpushed, pushes, unheard)
 		}
 		answered := rapid.IntRange(0, 24*14).Draw(rt, "the hour the owner looks and answers")
 		for h := range 24 * 14 {
@@ -361,9 +373,7 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 				on = !on
 				briefingOn(s, on)
 			}
-			f.mu.Lock()
-			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
-			f.mu.Unlock()
+			unheard = immersive()
 			s.sweepDecisionDeadlines(now)
 			a, n := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
 			_, listed := s.todoAsks(context.Background())[todo.ID]
@@ -374,8 +384,8 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 				return
 			}
 			if n > pushes {
-				if n != pushes+1 || h < 13 || raised && last.After(back) && now.Sub(last) < directionwake.RemindEvery {
-					rt.Fatalf("hour %d: %d pushes more, the last at %v", h, n-pushes, last)
+				if n != pushes+1 || unheard || first.ForBriefing && h < 13 || raised && last.After(back) && now.Sub(last) < directionwake.RemindEvery {
+					rt.Fatalf("hour %d: %d pushes more, the last at %v, immersive mode %v", h, n-pushes, last, unheard)
 				}
 				pushes, last = n, now
 				if told.IsZero() {
@@ -386,13 +396,15 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 			case returned == listed, !listed && told.IsZero():
 				rt.Fatalf("hour %d: with its supervisor %v, in Needs you %v, the owner told at %v", h, returned, listed, told)
 			case returned && back.IsZero():
-				if back = now; first.ForBriefing && now.Sub(told) < directionwake.WaitNotice {
+				if back = now; waits && now.Sub(told) < directionwake.WaitNotice {
 					rt.Fatalf("hour %d: back with its supervisor %v after its push", h, now.Sub(told))
 				}
 			case returned && (raised || now.Sub(back) >= directionwake.RaiseAgainAfter):
 				rt.Fatalf("hour %d: with its supervisor since %v, raised again %v", h, back, raised)
 			case !returned && !back.IsZero():
-				raised = true
+				if raised = true; last.Before(back) && now.Sub(back) > 5*24*time.Hour {
+					rt.Fatalf("hour %d: raised again and not pushed", h)
+				}
 			}
 			if h >= answered && listed {
 				if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
@@ -406,22 +418,6 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 			}
 		}
 	})
-}
-
-// With no briefing on, a decision that cannot be undone is still pushed as before.
-func TestIrreversibleDecisionWithoutABriefingIsPushed(t *testing.T) {
-	s, f, todo, _, _ := conclusionService(t, false)
-	briefingOn(s, false)
-	waitsForReview(t, s, f, todo.ID, "两种走法。")
-	a := dropTableDecision()
-	a["can_wait"] = true
-	reviewTask(t, s, todo.ID, a)
-	if ask := askOf(s, todo.ID); ask == nil || ask.ForBriefing {
-		t.Fatalf("held: %+v", ask)
-	}
-	if n := deadlinePushes(f, todo.ID); n != 1 {
-		t.Fatalf("%d pushes, want 1", n)
-	}
 }
 
 // Answered from Needs you while it waits, a held decision is taken as any other and never pushed.

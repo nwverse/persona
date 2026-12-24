@@ -126,18 +126,20 @@ func TestRaiseAgainAndRemindDue(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name        string
-		raised, put time.Time
-		due         bool
+		name              string
+		raised, put, last time.Time
+		due               bool
 	}{
-		{"never raised again", time.Time{}, now.Add(-30 * 24 * time.Hour), false},
-		{"raised again now, never pushed", now, time.Time{}, true},
-		{"raised again, last pushed before", now.Add(-time.Hour), now.Add(-2 * 24 * time.Hour), true},
-		{"pushed an hour ago", now.Add(-time.Hour), now.Add(-time.Hour), false},
-		{"pushed under three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery + time.Minute), false},
-		{"pushed three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery), true},
+		{"never raised again", time.Time{}, now.Add(-30 * 24 * time.Hour), time.Time{}, false},
+		{"raised again now, never pushed", now, time.Time{}, time.Time{}, true},
+		{"raised again, last pushed before", now.Add(-time.Hour), now.Add(-2 * 24 * time.Hour), time.Time{}, true},
+		{"raised again, another one pushed just now", now, time.Time{}, now.Add(-RemindGap + time.Minute), false},
+		{"raised again, another one pushed an hour ago", now, time.Time{}, now.Add(-RemindGap), true},
+		{"pushed an hour ago", now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Hour), false},
+		{"pushed under three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery + time.Minute), now.Add(-RemindEvery + time.Minute), false},
+		{"pushed three days ago", now.Add(-5 * 24 * time.Hour), now.Add(-RemindEvery), now.Add(-RemindEvery), true},
 	} {
-		if got := RemindDue(c.raised, c.put, now) != ""; got != c.due {
+		if got := RemindDue(c.raised, c.put, c.last, now) != ""; got != c.due {
 			t.Errorf("%s: due %v, want %v", c.name, got, c.due)
 		}
 	}

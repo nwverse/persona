@@ -357,7 +357,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	legacyDecision(t, s, todo.ID, "先灰度还是直接全量")
-	if s.pushDecision(context.Background(), todo.ID) {
+	if sent, _ := s.pushDecisionErr(context.Background(), todo.ID); sent {
 		t.Fatal("a decision that recommends nothing was pushed")
 	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {

@@ -333,7 +333,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
+	nd := (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return findingDropNotice(l, i, o)
@@ -1007,18 +1007,19 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 			continue
 		}
 		at := now.UTC()
+		t, known := s.todoNow(w.todo)
 		switch again := directionwake.RaiseAgain(a.RecheckAt, now); {
+		case again && t.SomedayUntil != nil && t.SomedayUntil.After(now):
+			continue // the owner put the task off themselves
 		case again:
 			at = time.Time{}
 		case !a.RecheckAt.IsZero():
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
 			continue
-		case !decisionRecheckDue(&a, now) || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now):
+		case !decisionRecheckDue(&a, now) || a.Unpushed || directionwake.WithOwner(waitFacts(&a), a.PushedAt, now):
 			continue
-		default:
-			if t, ok := s.todoNow(w.todo); ok && s.reporterStopped(ctx, t.Origin) {
-				continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
-			}
+		case known && s.reporterStopped(ctx, t.Origin):
+			continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
 		}
 		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, at) {
 			continue

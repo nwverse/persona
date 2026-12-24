@@ -245,7 +245,16 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || !a.RaisedAt.IsZero() {
 		t.Errorf("the unrefreshed round was raised to the owner: %+v", a)
 	}
-	// Nothing for a day: the owner has it back as it was, and it is pushed once.
+	// Nothing for a day: the owner has it back as it was, and it is pushed once; not while they put the task off.
+	later := recheckedAt.Add(directionwake.RaiseAgainAfter + time.Minute)
+	if _, err := s.setTodoSomeday(t.Context(), todo.ID, &later); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	requireRefreshNotOwnerFacing(t, s, todo.ID)
+	if _, err := s.setTodoSomeday(t.Context(), todo.ID, nil); err != nil {
+		t.Fatal(err)
+	}
 	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
 	requireRefreshOwnerFacing(t, s, todo.ID)
 	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter + time.Hour))
@@ -269,6 +278,20 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "删掉旧表"}); rec.Code != http.StatusOK {
 		t.Fatalf("the fresh round is not answerable: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Let lie by its supervisor, a round is the owner's again in the stored state too, and takes their answer.
+func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
+	s, f, todo := newSupervisedServiceOn(t, todoTestDB(t))
+	_, recheckedAt := recheckPendingDecision(t, s, f, todo, dropTableDecision())
+	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	requireRefreshOwnerFacing(t, s, todo.ID)
+	if rec := answerAsk(s, todo.ID, map[string]string{"option": "先导出再删"}); rec.Code != http.StatusOK {
+		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
+	}
+	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+		t.Fatal("still waits for the owner after the answer")
 	}
 }
 

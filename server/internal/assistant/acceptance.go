@@ -117,6 +117,9 @@ type acceptAsk struct {
 	// at PushedAt: a pushed one's card is due from then (retryAcceptance), and it stays the owner's for a while (WithOwner).
 	ForBriefing bool      `json:"for_briefing,omitempty"`
 	PushedAt    time.Time `json:"pushed_at,omitzero"`
+	// Unpushed: its push when it was raised did not go out, or the attention mode held it back (markUnpushed). It stays
+	// the owner's, and the sweep pushes it.
+	Unpushed bool `json:"unpushed,omitempty"`
 	// RaisedBy: while a decision is held for a briefing, the conversation that raised it when the main conversation is
 	// to hear of it once it is pushed after all: the task's leader conversation, or the background supervisor, whose
 	// tasks' ledgers name the main conversation (heldEscalates, supervise_background.go).

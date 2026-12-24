@@ -23,6 +23,9 @@ const (
 	RaiseAgainAfter = 24 * time.Hour
 	// RemindEvery: a decision that is the owner's again is pushed once, then at most once in this long until answered.
 	RemindEvery = 3 * 24 * time.Hour
+	// RemindGap: two decisions that are the owner's again are not pushed closer together than this, so that several that
+	// came back at once do not ring one after the other.
+	RemindGap = time.Hour
 )
 
 // Why a can_wait decision is pushed all the same, in the words task_review answers with.
@@ -124,10 +127,10 @@ func RaiseAgain(returnedAt, now time.Time) bool {
 }
 
 // RemindDue says why a decision that is the owner's again since raisedAt (zero: it is not) is pushed at now ("": it is
-// not due). putAt is its last push that went out.
-func RemindDue(raisedAt, putAt, now time.Time) string {
+// not due). putAt is its last push that went out, last the last one of any such decision.
+func RemindDue(raisedAt, putAt, last, now time.Time) string {
 	switch {
-	case raisedAt.IsZero():
+	case raisedAt.IsZero() || !last.IsZero() && now.Sub(last) < RemindGap:
 		return ""
 	case putAt.Before(raisedAt):
 		return "its supervisor had it back for a day and did not raise it again"
