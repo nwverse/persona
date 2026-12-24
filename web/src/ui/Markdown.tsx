@@ -29,7 +29,7 @@ import { ComposerDraftPreview, ReplyPicturesContext } from "./reply-pictures-con
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES, CardItem } from "./AssistantCard";
 import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assistant-card-text";
-import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, useFileLabel, writtenText } from "./PathLinks";
 import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget } from "./session-links";
 import { linkify, normalizeMath, hasMath } from "./markdown-syntax";
 import { usePathLinks } from "../lib/path-presence";
@@ -48,7 +48,8 @@ import { MarkdownFileLinks, MarkdownOverride, MarkdownPartStart } from "./markdo
 import { MarkdownText } from "./markdown-text";
 import "./markdown-links.css";
 import "./stream/stream.css";
-import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyQuote, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyStreaming } from "./reply-streaming";
 import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
 import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
 import type { RenderRoot } from "./markdown-ir";
@@ -56,6 +57,7 @@ import { renderMarkdown } from "./markdown-render";
 import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { useBlockShare } from "./block-share";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
+import { SLOP } from "../lib/drawer";
 
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
@@ -146,7 +148,7 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
   if (draft && !path && (!route || route.kind === "none" || route.kind === "system")) return <span>{children}</span>;
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
   if (path && mid && !readOnly && MD_LINK_PATH.test(path)) {
-    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
+    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} address={href!} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
   }
   if (mid && href && path) {
     return <MachinePathLink mid={mid} cwd={cwd} path={href} line={targetLine} sid={activeAssistantSid} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
@@ -262,6 +264,7 @@ function MarkdownReviewLink({
   mid,
   cwd,
   path,
+  address,
   targetLine,
   hover,
   detected,
@@ -270,7 +273,9 @@ function MarkdownReviewLink({
 }: {
   mid: string;
   cwd?: string;
+  /** The file, resolved in `cwd`; `address` is the link's own, as written. */
   path: string;
+  address: string;
   targetLine?: number;
   hover?: string;
   detected?: boolean;
@@ -280,6 +285,7 @@ function MarkdownReviewLink({
   const externalReviewOn = useStore((s) => s.conn === "online" && s.loaded && s.features.includes("modules") && s.features.includes("module.external-review"));
   const [pop, setPop] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const { marked, label } = useFileLabel({ mid, cwd, path: address, detected, children });
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const timer = useRef(0);
   const touchRef = useRef(false);
@@ -307,7 +313,7 @@ function MarkdownReviewLink({
         href={pathHref(mid, cwd, path, targetLine)}
         title={pop ? undefined : hover}
         aria-label={detected ? hover : undefined}
-        className={detected ? "path-link" : undefined}
+        className={marked ? "path-link" : undefined}
         data-path={path}
         target="_blank"
         rel="noreferrer noopener"
@@ -340,7 +346,7 @@ function MarkdownReviewLink({
           if (e.key === "Escape") closeNow();
         }}
       >
-        {children}
+        {label}
       </a>
       {mounted && (
         <MarkdownReviewPopover
@@ -526,14 +532,18 @@ export function cellFits(node: unknown): boolean {
   return Boolean(node) && walk(node as HastNode);
 }
 
+/** Whether the page has text selected: a click that ends a selection is the selection's, not a copy. */
+function hasTextSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  return sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
+}
+
 function handleInlineCodeCopy(e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
   // Ignore fenced code blocks and code inside links.
   const el = e.currentTarget;
   if (el.closest("pre, a")) return;
   if ("key" in e && e.key !== "Enter" && e.key !== " ") return;
-  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-  const hasSelection = sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
-  if (!("key" in e) && hasSelection) return;
+  if (!("key" in e) && hasTextSelection()) return;
   e.preventDefault?.();
   const text = el.textContent ?? "";
   if (!text) return;
@@ -557,6 +567,9 @@ function textOf(node: React.ReactNode): string {
   if (node && typeof node === "object" && "props" in node) return textOf((node as { props: { children?: React.ReactNode } }).props.children);
   return "";
 }
+
+// What a click in a code block's body leaves to itself rather than copying the block.
+const BODY_CONTROLS = "a, button, input, select, textarea, label, summary, [role='button'], [role='link'], [contenteditable='true']";
 
 // A fenced block colors itself once the grammars are in and it is near the viewport (stream/highlight.ts, #2465): its
 // <code> takes rehype-highlight's classes and tokens. Copying takes its text, which highlighting does not change.
@@ -584,6 +597,19 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
     setCopied(true);
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  // a click or tap on the block's body copies it as Copy does (#34241): only one that stayed where it went down (a drag
+  // selects or scrolls), left nothing selected, was not a long press (its menu) or taken by the page to scroll, and did
+  // not land on a link or control in the block
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const handleBodyClick = (e: React.MouseEvent<HTMLPreElement>) => {
+    const start = press.current;
+    press.current = null;
+    if (!start || e.defaultPrevented || e.button !== 0 || Math.hypot(e.clientX - start.x, e.clientY - start.y) >= SLOP) return;
+    const hit = (e.target as Element).closest(BODY_CONTROLS);
+    if ((hit && e.currentTarget.contains(hit)) || hasTextSelection()) return;
+    handleCopy();
   };
 
   // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy. The bar and the notice
@@ -648,7 +674,15 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
         </div>
         {terminal && <div ref={setNotice} data-code-notice="" />}
       </div>
-      <pre ref={pre}>{lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}</pre>
+      <pre
+        ref={pre}
+        onPointerDown={(e) => (press.current = e.button === 0 ? { x: e.clientX, y: e.clientY } : null)}
+        onPointerCancel={() => (press.current = null)}
+        onContextMenu={() => (press.current = null)}
+        onClick={handleBodyClick}
+      >
+        {lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}
+      </pre>
     </div>
   );
 }

@@ -107,7 +107,6 @@ go server/cmd/persona-link core
 go server/cmd/persona-manager core
 go server/cmd/persona-memory-eval core
 go server/cmd/persona-node core
-go server/cmd/persona-projects core
 go server/cmd/personad core
 go server/cmd/second-opinion second-opinion
 go server/cmd/voicelint core
@@ -738,6 +737,8 @@ go server/internal/extension/denohost core
 go server/internal/extension/egress core
 go server/internal/extension/host core
 go server/internal/extension/hostmodule core
+go server/internal/extension/hostpressure core
+go server/internal/extension/hostpressure/pressurewire core
 go server/internal/extension/hubrelay core
 go server/internal/extension/negotiation core
 go server/internal/extension/sandbox core
@@ -821,6 +822,7 @@ go server/internal/identity core
 go server/internal/imageorient core
 go server/internal/jsonsubset core
 go server/internal/kb core
+go server/internal/kb/heavydisk core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kb/kbdocadapt core
@@ -1103,7 +1105,6 @@ go server/internal/supervise core
 go server/internal/supervise/liveness core
 go server/internal/sysmon core
 go server/internal/taskworkspace core
-go server/internal/teamdocs core
 go server/internal/telemetry core
 go server/internal/telemetry/webindex core
 go server/internal/terminalmaintenance core

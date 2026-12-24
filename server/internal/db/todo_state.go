@@ -150,7 +150,8 @@ func (d *DB) ListTodoStates(ctx context.Context, ids []string) (map[string]TodoS
 	return states, rows.Err()
 }
 
-var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
+// todoStateColumns are a TodoStateRow's columns as scanTodoState takes them, over todoStateTables, last_review and basis.
+var todoStateColumns = `t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -160,10 +161,14 @@ var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.x
 		t.done_at, t.someday_until, t.seen_at, t.reopened_at, t.done_by, t.done_reason, t.start_error,
 		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), last_review.value, s.waits,
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
-			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END
-	FROM todos t
+			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END`
+
+const todoStateTables = `todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
-	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
+	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id`
+
+var todoStateSelect = `SELECT ` + todoStateColumns + `
+	FROM ` + todoStateTables + `
 	` + todoStateLastReview + `
 	CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value) basis`
 
@@ -437,7 +442,8 @@ func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected
 
 // TakeTodoRun is QueueTodoRun for a to-do that a started plan has just taken over. The same write takes it out of
 // Someday, as a Retry does (RetryTodo): starting the plan is being on it again, whether its Agent starts at once or has
-// to wait (#39648). A later start of the same task goes through QueueTodoRun, so a to-do put off after that stays so.
+// to wait (#39648). It also ends an external wait recorded before. A later start of the same task goes through
+// QueueTodoRun, so a to-do put off, or a wait recorded, after that stays so.
 func (d *DB) TakeTodoRun(ctx context.Context, id string, restart bool, expected *TodoRun) (*TodoRow, TodoRun, error) {
 	return d.queueTodoRun(ctx, id, restart, expected, true)
 }
@@ -469,14 +475,18 @@ func (d *DB) queueTodoRun(ctx context.Context, id string, restart bool, expected
 				change.Lifecycle = "open"
 			}
 		}
-		if change.ExecutionState == "" && !putOff {
+		written := change.ExecutionState != "" || putOff
+		if written {
+			if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy}); err != nil {
+				return err
+			}
+			cur.StateRevision = edit.row.revision
+			run = edit.run()
+		}
+		if !take {
 			return nil
 		}
-		if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy}); err != nil {
-			return err
-		}
-		run = edit.run()
-		return nil
+		return endExternalWaitTx(ctx, tx, cur, written)
 	})
 	return row, run, err
 }

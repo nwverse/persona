@@ -538,6 +538,11 @@ struct AssistantActionBarTests {
         serverSuperseded.title = "Rebuild search index"
         serverSuperseded.startError = "computer offline"
 
+        var scalarSuperseded = todo("f-scalar", at: 15)
+        scalarSuperseded.title = "Refresh project index"
+        scalarSuperseded.startError = "computer offline"
+        scalarSuperseded.failedStartSuperseded = true
+
         let views: [String: TodoSummary] = [
             "f-server": TodoSummary(
                 phase: .done,
@@ -551,7 +556,7 @@ struct AssistantActionBarTests {
         let result = AssistantEntries.split(
             conversation: "main",
             main: "main",
-            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded],
+            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded, scalarSuperseded],
             sessions: [session("w1", "working", todo: "a-same")],
             interactions: [],
             plans: [:],
@@ -566,6 +571,7 @@ struct AssistantActionBarTests {
         #expect(result.finished.isEmpty)
         #expect(!result.starting.contains("f-same"))
         #expect(!result.starting.contains("f-server"))
+        #expect(!result.starting.contains("f-scalar"))
 
         // Covered/skipped plan tasks are never reported as startInFlight or failed.
         let coveredTask = PlanTask(
@@ -583,5 +589,53 @@ struct AssistantActionBarTests {
         skippedTodo.planID = "plan-skip"
         #expect(!AssistantEntries.startInFlight(skippedTodo, plans: [skippedPlan.id: skippedPlan]))
         #expect(AssistantEntries.status(skippedTodo, lookup: nil, plans: [skippedPlan.id: skippedPlan]) == .notStarted)
+    }
+
+    @Test func directionTrayAttributionMatchesEffectiveAndExplicitDirection() {
+        let needsUser: TodoItem = decode([
+            "id": "t-needs",
+            "title": "Approve rollout",
+            "origin": "main",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(20),
+            "updated_at": iso(5),
+            "supervision": ["supervisor": "main", "state": "needs_user"],
+            "ask": ["outcome": "decide", "verdict": "Choose rollout option", "asked_at": iso(5)],
+        ])
+        let userCheck: TodoItem = decode([
+            "id": "t-verify",
+            "title": "Verify release",
+            "origin": "other-chat",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(25),
+            "updated_at": iso(3),
+            "supervision": ["supervisor": "main", "state": "user_check"],
+            "ask": ["verdict": "Please verify", "asked_at": iso(3)],
+        ])
+        let explicitDir: TodoItem = decode([
+            "id": "t-explicit",
+            "title": "Explicit direction work",
+            "origin": "main",
+            "direction_id": "dir-2",
+            "created_at": iso(15),
+            "updated_at": iso(2),
+            "agents": [["machine_id": "mac", "session_id": "w1", "linked_at": iso(15)]],
+        ])
+
+        #expect(AssistantEntries.belongsToConversation(needsUser, conversation: "dir-1"))
+        #expect(AssistantEntries.belongsToConversation(userCheck, conversation: "dir-1"))
+        #expect(!AssistantEntries.belongsToConversation(needsUser, conversation: "dir-2"))
+        #expect(AssistantEntries.belongsToConversation(explicitDir, conversation: "dir-2"))
+        #expect(!AssistantEntries.belongsToConversation(explicitDir, conversation: ""))
+
+        let dir1 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-1")
+        #expect(ids(dir1.needsYou) == ["task:t-needs"])
+        #expect(ids(dir1.verify) == ["task:t-verify"])
+        #expect(dir1.running.isEmpty)
+
+        let dir2 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-2")
+        #expect(dir2.needsYou.isEmpty)
+        #expect(dir2.verify.isEmpty)
+        #expect(ids(dir2.running) == ["task:t-explicit"])
     }
 }

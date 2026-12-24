@@ -35,6 +35,21 @@ func (s *Service) physicalLogicalIndex(index map[[2]string]*db.LogicalConversati
 	return conversationhistory.IndexLookup(index, s.physicalAliases)(machine, session)
 }
 
+// rootMachine is the id conversation session is registered under when machine names the same computer by another id;
+// machine itself for one without a root, with conflicting roots or while the index cannot be read.
+func (s *Service) rootMachine(machine, session string) string {
+	machine, _ = s.readRootMachine(machine, session)
+	return machine
+}
+
+func (s *Service) readRootMachine(machine, session string) (string, error) {
+	return s.logicalHistory().ReadRootMachine(machine, session)
+}
+
+func (s *Service) sameConversationMachine(session, a, b string) bool {
+	return s.logicalHistory().SameConversationMachine(session, a, b)
+}
+
 // logicalSessionRoot maps a physical segment to its public root for memory matching; ordinary or unreadable ids stay as-is.
 func (s *Service) logicalSessionRoot(ctx context.Context, session string) string {
 	return s.logicalHistory().SessionRoot(s.assistantMachines(ctx, s.settings(ctx)), session)
