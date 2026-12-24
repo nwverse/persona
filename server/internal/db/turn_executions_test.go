@@ -253,6 +253,32 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	}
 }
 
+func TestHoldTurnKeepsItsFirstTime(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, _ := turnResumeTestRow(t, d, "owner-1")
+	if held, err := d.HoldTurn(ctx, turn, "waiting"); err != nil || !held {
+		t.Fatalf("first hold: %v %v", held, err)
+	}
+	first, err := d.RecoverableTurns(ctx, turn.Machine, turn.Session, 10)
+	if err != nil || len(first) != 1 || first[0].Reason != "waiting" || first[0].State != TurnRecoverable {
+		t.Fatalf("held row = %+v err=%v", first, err)
+	}
+	if held, err := d.HoldTurn(ctx, turn, "waiting"); err != nil || held {
+		t.Fatalf("repeated hold: %v %v", held, err)
+	}
+	again, err := d.RecoverableTurns(ctx, turn.Machine, turn.Session, 10)
+	if err != nil || len(again) != 1 || !again[0].UpdatedAt.Equal(first[0].UpdatedAt) {
+		t.Fatalf("repeated hold moved the wait: %+v err=%v", again, err)
+	}
+	if _, err := d.FinishTurnExecution(ctx, turn.Machine, turn.Session, turn.ClientMsgID, "", TurnDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := d.HoldTurn(ctx, turn, "other"); err != nil || held {
+		t.Fatalf("held a settled turn: %v %v", held, err)
+	}
+}
+
 func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 	d, _ := historyDB(t)
 	ctx := t.Context()

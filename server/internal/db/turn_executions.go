@@ -325,6 +325,20 @@ func (d *DB) InterruptedTurns(ctx context.Context, started time.Time, after Turn
 	return out, rows.Err()
 }
 
+// HoldTurn records why an unfinished, unclaimed turn is left open. Its update time then says
+// since when, so recording the same reason again changes nothing.
+func (d *DB) HoldTurn(ctx context.Context, t TurnExecution, reason string) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions SET reason=$7,updated_at=now()
+	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND epoch=$4
+	   AND owner_generation=$5 AND stop_generation=$6 AND reason<>$7
+	   AND state IN ('pending','running','recoverable')`,
+		t.Machine, t.Session, t.ClientMsgID, t.Epoch, t.OwnerGeneration, t.StopGeneration, reason)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // ConversationTurnControls returns the durable latest-input and Stop fences.
 func (d *DB) ConversationTurnControls(ctx context.Context, machine, session string) (ownerGen, stopGen int64, latest string, err error) {
 	err = d.pool.QueryRow(ctx, `SELECT owner_generation,stop_generation,latest_owner_input

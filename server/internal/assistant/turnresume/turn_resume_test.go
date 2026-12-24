@@ -282,6 +282,8 @@ func TestRecoverOneManualPathRecordsPersistentRestartNotice(t *testing.T) {
 	h := newResumeHarness()
 	h.fh.items = []proto.Item{{ID: "other#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "different input"}}
 	h.comp.RecoverOne(context.Background(), h.row())
+	h.pass(turnResumeInputGrace + time.Second)
+	h.comp.RecoverOne(context.Background(), h.row())
 
 	if row := h.row(); row.State != db.TurnNeedsManual {
 		t.Fatalf("manual recovery state = %q, want %q", row.State, db.TurnNeedsManual)
@@ -415,6 +417,14 @@ func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time,
 	})
 	slices.SortFunc(rows, key)
 	return rows[:min(limit, len(rows))], err
+}
+func (s *fakeTurnStore) HoldTurn(_ context.Context, t db.TurnExecution, reason string) (bool, error) {
+	r := s.rows[t.ClientMsgID]
+	if r.Reason == reason {
+		return false, nil
+	}
+	r.Reason, r.UpdatedAt = reason, time.Now()
+	return true, nil
 }
 func (s *fakeTurnStore) ConversationTurnControls(_ context.Context, _, _ string) (int64, int64, string, error) {
 	return s.ownerGen, s.stopGen, s.latest, nil

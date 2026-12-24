@@ -26,9 +26,12 @@ const (
 	turnResumeMinAge    = 8 * time.Second
 	// turnResumeMaxIdle bounds how long before the manager started the turn may have
 	// last been active and still count as interrupted by the restart.
-	turnResumeMaxIdle  = 30 * time.Minute
-	turnResumeClaimTTL = 2 * time.Minute
-	turnResumeBatch    = 50
+	turnResumeMaxIdle = 30 * time.Minute
+	// turnResumeInputGrace is how long an accepted input may be missing from the
+	// transcript after a restart. It can still be queued for another delivery.
+	turnResumeInputGrace = 3 * time.Minute
+	turnResumeClaimTTL   = 2 * time.Minute
+	turnResumeBatch      = 50
 	// turnResumeStallAfterGone is how long a process-gone continuation with no
 	// final answer is observed before it is handed to manual recovery. The clock
 	// only starts once assistant.execution says the runtime is no longer live;
@@ -277,6 +280,10 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		}
 		return
 	}
+	if reason == transcript.TurnResumeNoOwner {
+		c.awaitInput(ctx, t, started)
+		return
+	}
 	// Judge the interruption by the turn's own last activity: a long turn can have been
 	// admitted hours before the restart that killed it. The admission is itself an owner
 	// action, so it is the least this can be when the transcript has no later time.
@@ -376,6 +383,27 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		return
 	}
 	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls())
+}
+
+// inputMissing marks a turn whose accepted input the transcript does not show yet.
+const inputMissing = "waiting for the input to reach the transcript"
+
+// awaitInput gives an input that the transcript lacks time to be delivered: the runtime
+// may have accepted it without reading it, and it can be sent again after a restart. The
+// wait starts when the ledger first records it, so later restarts do not extend it.
+func (c *Component) awaitInput(ctx context.Context, t db.TurnExecution, started time.Time) {
+	if t.Reason == inputMissing {
+		if time.Since(t.UpdatedAt) >= turnResumeInputGrace {
+			c.manual(ctx, t, transcript.TurnResumeNoOwner, "")
+		}
+		return
+	}
+	if started.Sub(t.CreatedAt) > turnResumeMaxIdle {
+		return // nothing dates this input near the restart
+	}
+	if _, err := c.ledger().HoldTurn(ctx, t, inputMissing); err != nil {
+		c.host.Logf("turn resume %s: could not record the wait for its input: %v", shortID(t.Session), err)
+	}
 }
 
 // SettleLedger reconciles an end event under the manager's run context.
