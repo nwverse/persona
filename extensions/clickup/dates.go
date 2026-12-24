@@ -16,12 +16,15 @@ func msTime(raw string) (time.Time, bool) {
 	return time.UnixMilli(ms), true
 }
 
-// zoneOf is the named time zone, or UTC when the name is empty or unknown.
+// zoneOf is the named time zone. An empty or unknown name is this machine's local zone, as the extension protocol
+// asks: the manager leaves the name empty when it uses its own zone.
 func zoneOf(name string) *time.Location {
-	if loc, err := time.LoadLocation(strings.TrimSpace(name)); err == nil && name != "" {
-		return loc
+	if name = strings.TrimSpace(name); name != "" {
+		if loc, err := time.LoadLocation(name); err == nil {
+			return loc
+		}
 	}
-	return time.UTC
+	return time.Local
 }
 
 // dayIn is the calendar day of a ClickUp time in the named zone, for a person to read; "" when the task has none. A

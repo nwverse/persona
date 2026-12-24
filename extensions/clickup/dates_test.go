@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +23,8 @@ func ms(t time.Time) string { return strconv.FormatInt(t.UnixMilli(), 10) }
 
 func TestClickUpTimesAreReadAsMilliseconds(t *testing.T) {
 	raw := ms(dueAt)
-	for zone, want := range map[string]string{"": "2026-11-10", "UTC": "2026-11-10", "Asia/Shanghai": "2026-11-11", "No/Such_Zone": "2026-11-10"} {
+	local := dueAt.In(time.Local).Format(time.DateOnly) // an empty or unknown zone is this machine's own
+	for zone, want := range map[string]string{"": local, "UTC": "2026-11-10", "Asia/Shanghai": "2026-11-11", "No/Such_Zone": local} {
 		if got := dayIn(raw, zone); got != want {
 			t.Errorf("dayIn(%s, %q) = %q, want %q", raw, zone, got, want)
 		}
@@ -29,8 +32,8 @@ func TestClickUpTimesAreReadAsMilliseconds(t *testing.T) {
 	if got := stampIn(raw, "Asia/Shanghai"); got != "2026-11-11T00:30:00+08:00" {
 		t.Errorf("stampIn = %q", got)
 	}
-	if got := stampIn(raw, ""); got != "2026-11-10T16:30:00Z" {
-		t.Errorf("stampIn without a zone = %q", got)
+	if got := stampIn(raw, ""); got != dueAt.In(time.Local).Format(time.RFC3339) {
+		t.Errorf("stampIn without a zone = %q, want local time", got)
 	}
 	for _, none := range []string{"", "  ", "0", "-5"} {
 		if _, ok := msTime(none); ok {
@@ -140,5 +143,41 @@ func TestToolsGiveTimesAsRFC3339InTheHubZone(t *testing.T) {
 	one, err := a.callTool(t.Context(), "clickup_task", json.RawMessage(`{"task_id":"task-due"}`))
 	if err != nil || !strings.Contains(one, "due: 2026-11-11T00:30:00+08:00") {
 		t.Fatalf("%v %s", err, one)
+	}
+}
+
+// zoneHub is a hub whose time zone setting can change while the extension runs.
+type zoneHub struct {
+	zone string
+	err  error
+}
+
+func (h *zoneHub) Invalidate(string) error { return nil }
+func (h *zoneHub) RuntimeInfo(context.Context) (wire.HubInfo, error) {
+	return wire.HubInfo{Timezone: h.zone}, h.err
+}
+
+func TestToolsFollowATimeZoneChangedAfterStart(t *testing.T) {
+	a := datedClickUp(t)
+	hub := &zoneHub{zone: "UTC"}
+	a.hub = hub
+	read := func() string {
+		t.Helper()
+		text, err := a.callTool(t.Context(), "clickup_task", json.RawMessage(`{"task_id":"task-due"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+	if text := read(); !strings.Contains(text, "due: 2026-11-10T16:30:00Z") {
+		t.Errorf("with the hub in UTC:\n%s", text)
+	}
+	hub.zone = "America/Los_Angeles"
+	if text := read(); !strings.Contains(text, "due: 2026-11-10T08:30:00-08:00") {
+		t.Errorf("after the hub moved to Los Angeles:\n%s", text)
+	}
+	hub.err = errors.New("hub is away")
+	if text := read(); !strings.Contains(text, "due: 2026-11-11T00:30:00+08:00") {
+		t.Errorf("with the hub unreachable the zone given at start is used:\n%s", text)
 	}
 }

@@ -118,8 +118,9 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			return "", err
 		}
 		var b strings.Builder
+		zone := a.zone(ctx)
 		for _, item := range page.Tasks {
-			b.WriteString(formatTask(item, false, a.zone()))
+			b.WriteString(formatTask(item, false, zone))
 		}
 		if len(page.Tasks) == 0 {
 			b.WriteString("No assigned open tasks in this workspace.\n")
@@ -134,7 +135,7 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if err != nil {
 			return "", err
 		}
-		return clipText(formatTask(item, true, a.zone()), 90000), nil
+		return clipText(formatTask(item, true, a.zone(ctx)), 90000), nil
 	}
 	return "", fmt.Errorf("no tool %s", name)
 }
