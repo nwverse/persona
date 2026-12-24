@@ -135,6 +135,9 @@ type searchIndex struct {
 	state atomic.Pointer[indexState]
 	// looked: when a read-only store last compared the manifest with the one it read (UnixNano).
 	looked atomic.Int64
+	// lastUsed: when a search last used the in-memory snapshot (UnixNano). Idle unloading drops state without
+	// touching the segment files; the next search loads it again.
+	lastUsed atomic.Int64
 	// broken: a check of the index in state failed. It is not asked again until the writer rebuilt it. Set with mu
 	// held, and only of the state that failed the check (loadLocked, spoil).
 	broken atomic.Bool
@@ -171,6 +174,35 @@ func (ix *searchIndex) at(moment, name string) {
 
 func (s *Store) searchDir() string { return filepath.Join(s.Dir, SearchIndexDir) }
 
+// searchSnapIdleAfter is how long without a search the published in-memory snapshot is kept. Segment files stay on
+// disk; the next search pays one index read and then uses the new snapshot.
+const searchSnapIdleAfter = 10 * time.Minute
+
+// unloadIdle drops the published snapshot after searchSnapIdleAfter without a search. It skips the operation while
+// an update holds the writer lock or a search is loading/publishing state. Readers that already hold the immutable
+// snapshot finish safely; only the store's reference is released.
+func (ix *searchIndex) unloadIdle(now time.Time) {
+	last := ix.lastUsed.Load()
+	if last == 0 || now.Sub(time.Unix(0, last)) < searchSnapIdleAfter {
+		return
+	}
+	if !ix.update.TryLock() {
+		return
+	}
+	defer ix.update.Unlock()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	last = ix.lastUsed.Load()
+	if last == 0 || now.Sub(time.Unix(0, last)) < searchSnapIdleAfter {
+		return
+	}
+	if ix.state.Load() == nil {
+		return
+	}
+	ix.state.Store(nil)
+	ix.lastUsed.Store(0)
+}
+
 // current is the snapshot in use; nil when the index has not been read.
 func (ix *searchIndex) current() *searchSnap {
 	if st := ix.state.Load(); st != nil {
@@ -189,6 +221,7 @@ func (ix *searchIndex) snapshot(dir string, follow bool) *searchSnap {
 // the lock before its deadline falls back to scanning files (or stops when its context is done); it never queues
 // behind a slow index load for the caller's whole timeout.
 func (ix *searchIndex) snapshotContext(ctx context.Context, dir string, follow bool) *searchSnap {
+	ix.lastUsed.Store(time.Now().UnixNano())
 	if follow {
 		now, last := time.Now().UnixNano(), ix.looked.Load()
 		if now-last >= int64(indexFollowEvery) && ix.looked.CompareAndSwap(last, now) {
@@ -308,6 +341,7 @@ func (ix *searchIndex) loadLocked(dir string) (*indexState, error) {
 		return nil, err
 	}
 	ix.state.Store(st)
+	ix.lastUsed.Store(time.Now().UnixNano())
 	return st, nil
 }
 

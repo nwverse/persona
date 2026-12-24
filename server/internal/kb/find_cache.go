@@ -13,15 +13,21 @@ import (
 	"time"
 )
 
-// Cache byte limits bound findCache's live heap across file texts and known entry snapshots. File texts use a
-// scan-resistant admit-until-full policy (default 64 MiB) so sequential full-archive searches do not evict hot entries;
-// directory listings stay resident across walks and are pruned only when directories are deleted, avoiding walk
-// thrashing on large archives. Limits can be overridden with KB_FIND_*_CACHE_BYTES or Engine.SetFindCacheLimits.
+// Cache byte limits bound findCache's live heap across file texts, known entry snapshots and directory listings.
+// File texts use a scan-resistant admit-until-full policy (default 24 MiB) so sequential full-archive searches do
+// not evict hot entries; directory listings stay resident across walks while their combined estimate fits the
+// 12 MiB directory budget. Limits can be overridden with KB_FIND_*_CACHE_BYTES or Engine.SetFindCacheLimits /
+// SetFindDirsCacheBytes.
 const (
-	findCacheBytes             = 64 << 20
-	defaultFindKnownCacheBytes = int64(128 << 20)
+	findCacheBytes             = 24 << 20
+	defaultFindKnownCacheBytes = int64(32 << 20)
+	defaultFindDirsCacheBytes  = int64(12 << 20)
 	findTextCacheEnvBytes      = "KB_FIND_TEXT_CACHE_BYTES"
 	findKnownCacheEnvBytes     = "KB_FIND_KNOWN_CACHE_BYTES"
+	findDirsCacheEnvBytes      = "KB_FIND_DIRS_CACHE_BYTES"
+	findWalkIdleAfter          = 10 * time.Minute
+	findDirListingFixedBytes   = int64(160)
+	findDirEntryFixedBytes     = int64(64)
 )
 
 // findSettle: a file changed this recently is not kept. A write within the same mtime tick and of the same size
@@ -55,6 +61,7 @@ type findCache struct {
 	envOnce       sync.Once
 	maxTextBytes  atomic.Int64 // 0: findCacheBytes
 	maxKnownBytes atomic.Int64 // 0: defaultFindKnownCacheBytes
+	maxDirBytes   atomic.Int64 // 0: defaultFindDirsCacheBytes
 
 	mu    sync.Mutex
 	gen   uint64
@@ -66,11 +73,15 @@ type findCache struct {
 
 	// The walk (files): each directory's listing while its mtime holds (adding, removing or renaming an entry
 	// changes it), and the sorted result while no listing changed.
-	walkMu  sync.Mutex
-	walkGen uint64
-	dirs    map[string]*dirListing
-	walked  bool
-	walk    *dirWalk
+	walkMu   sync.Mutex
+	walkGen  uint64
+	dirs     map[string]*dirListing
+	dirBytes int64 // under walkMu: estimated bytes held by dirs
+	walked   bool
+	walk     *dirWalk
+	// walkAt is when the last walk/search finished using walk and scratch. Idle trimming drops both without
+	// discarding the bounded dirs map.
+	walkAt  time.Time
 	scratch [2][]*dirEnt // the files and days a walk gathers, reused by the next one
 
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
@@ -89,6 +100,9 @@ func (c *findCache) ensureEnvLimits() {
 		if c.maxKnownBytes.Load() <= 0 {
 			c.maxKnownBytes.Store(itemMetaEnvLimit(findKnownCacheEnvBytes, defaultFindKnownCacheBytes))
 		}
+		if c.maxDirBytes.Load() <= 0 {
+			c.maxDirBytes.Store(itemMetaEnvLimit(findDirsCacheEnvBytes, defaultFindDirsCacheBytes))
+		}
 	})
 }
 
@@ -106,6 +120,63 @@ func (c *findCache) knownLimit() int64 {
 		return v
 	}
 	return defaultFindKnownCacheBytes
+}
+
+func (c *findCache) dirsLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxDirBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultFindDirsCacheBytes
+}
+
+// SetFindDirsCacheBytes sets the byte cap for cached directory listings, immediately trimming older listings above
+// it. Non-positive values restore the default. Call it before or during searches; it takes the walk lock briefly.
+func (e *Engine) SetFindDirsCacheBytes(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = defaultFindDirsCacheBytes
+	}
+	c := &e.find
+	c.maxDirBytes.Store(maxBytes)
+	c.ensureEnvLimits()
+	c.walkMu.Lock()
+	defer c.walkMu.Unlock()
+	for c.dirBytes > maxBytes && c.evictDirLocked("") {
+	}
+}
+
+// trimWalkIdle releases the assembled walk and its reusable scratch slices after findWalkIdleAfter without dropping
+// the bounded directory listing cache. A search that is walking holds walkMu, so it is never interrupted; the next
+// walk rebuilds the assembled result from the cached listings.
+// touchWalkLocked records that a walk or ranked directory scan just used the cache. walkMu is held.
+func (c *findCache) touchWalkLocked() {
+	c.walkAt = time.Now()
+}
+
+func (c *findCache) trimWalkIdle(now time.Time) {
+	if !c.walkMu.TryLock() {
+		return
+	}
+	defer c.walkMu.Unlock()
+	if c.walkAt.IsZero() || now.Sub(c.walkAt) < findWalkIdleAfter {
+		return
+	}
+	c.walk = nil
+	c.walked = false
+	c.scratch = [2][]*dirEnt{}
+	c.walkAt = time.Time{}
+}
+
+// TrimIdleCaches releases large assembled read state after a period without searches: the find walk/scratch and the
+// search index's in-memory snapshot. Segment and log files on disk are untouched and the next search reloads them.
+func (e *Engine) TrimIdleCaches(now time.Time) {
+	if e == nil {
+		return
+	}
+	e.find.trimWalkIdle(now)
+	if e.Store != nil {
+		e.Store.search.unloadIdle(now)
+	}
 }
 
 // SetFindCacheLimits configures byte caps for findCache's file text and known-entry caches, immediately trimming
@@ -141,9 +212,10 @@ type dirWalk struct {
 }
 
 type dirListing struct {
-	stat fileStat
-	ents []dirEnt
-	gen  uint64
+	stat  fileStat
+	ents  []dirEnt
+	gen   uint64
+	bytes int64
 }
 
 // dirEnt is a directory's child with what the searches would otherwise work out for every file on every search.
@@ -216,18 +288,63 @@ func (c *findCache) probeDir(dir, rel string) *dirListing {
 		ents[i] = newDirEnt(rel, d.Name(), d.IsDir())
 	}
 	l := &dirListing{ents: ents}
+	l.bytes = dirListingBytes(dir, l)
 	if err == nil && !settling(st) {
 		l.stat = st
 	}
 	return l
 }
 
+// dirListingBytes estimates the retained bytes of a listing: its fixed maps/slices and the relative path strings.
+// dirEnt.name and id are slices of rel, so they do not add another copy of the name.
+func dirListingBytes(dir string, l *dirListing) int64 {
+	n := findDirListingFixedBytes + int64(len(dir)) + int64(len(l.ents))*findDirEntryFixedBytes
+	for i := range l.ents {
+		n += int64(len(l.ents[i].rel))
+	}
+	return n
+}
+
+// removeDirLocked drops dir from the cache and accounts for its bytes. walkMu is held.
+func (c *findCache) removeDirLocked(dir string) bool {
+	l := c.dirs[dir]
+	if l == nil {
+		return false
+	}
+	c.dirBytes -= l.bytes
+	if c.dirBytes < 0 {
+		c.dirBytes = 0
+	}
+	delete(c.dirs, dir)
+	return true
+}
+
+// evictDirLocked removes one cached directory, preferring listings the current walk did not visit. exclude keeps the
+// listing being inserted when every other directory is already gone. It reports whether anything was removed.
+func (c *findCache) evictDirLocked(exclude string) bool {
+	var victim string
+	for dir, l := range c.dirs {
+		if dir == exclude {
+			continue
+		}
+		if l.gen != c.walkGen {
+			victim = dir
+			break
+		}
+		if victim == "" {
+			victim = dir
+		}
+	}
+	return victim != "" && c.removeDirLocked(victim)
+}
+
 func (c *findCache) pruneDirsLocked(gen uint64) bool {
 	pruned := false
 	for dir, l := range c.dirs {
 		if l.gen != gen {
-			delete(c.dirs, dir)
-			pruned = true
+			if c.removeDirLocked(dir) {
+				pruned = true
+			}
 		}
 	}
 	return pruned
@@ -239,13 +356,25 @@ func (c *findCache) keepDir(dir string, l *dirListing) bool {
 		return false
 	}
 	if l.stat.path == "" {
-		delete(c.dirs, dir)
+		c.removeDirLocked(dir)
+		return true
+	}
+	// Replace an older listing of this directory before budgeting the new one.
+	c.removeDirLocked(dir)
+	if l.bytes <= c.dirsLimit() {
+		for c.dirBytes+l.bytes > c.dirsLimit() && c.evictDirLocked(dir) {
+		}
+	}
+	if c.dirBytes+l.bytes > c.dirsLimit() {
+		// The cap is not allowed to change walk results: this listing is used by the current walk but not retained,
+		// and "changed" makes the caller rebuild the assembled walk instead of treating it as unchanged.
 		return true
 	}
 	if c.dirs == nil {
 		c.dirs = map[string]*dirListing{}
 	}
 	c.dirs[dir] = l
+	c.dirBytes += l.bytes
 	return true
 }
 

@@ -535,6 +535,7 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
 func (e *Engine) walkLocked() *dirWalk {
 	c := &e.find
+	defer c.touchWalkLocked()
 	c.walkGen++
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]

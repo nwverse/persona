@@ -30,12 +30,19 @@ type entryIndex struct {
 	rows         map[string]*indexedEntry
 	order        *list.List // entity IDs, most recently used first
 	bytes        int64
-	maxBytes     atomic.Int64 // 0: defaultEntryIndexCacheBytes
+	maxBytes     atomic.Int64 // fallback when budget is nil (standalone tests)
+	budget       *entryIndexBudget
 	ranked       []*Entry
 	complete     bool // true only when every live ID is retained in rows and ranked
 	catalog      []entryFile
 	catalogBytes int64
 	zone         *time.Location
+}
+
+// entryIndexBudget is the single byte ceiling shared by the project and people indexes. The configured value is a
+// total for both, not a separate allowance for each.
+type entryIndexBudget struct {
+	maxBytes atomic.Int64 // 0: defaultEntryIndexCacheBytes
 }
 
 type indexedEntry struct {
@@ -56,31 +63,69 @@ func (idx *entryIndex) configureFromEnv() {
 }
 
 func (idx *entryIndex) byteLimit() int64 {
+	if idx.budget != nil {
+		if limit := idx.budget.maxBytes.Load(); limit > 0 {
+			return limit
+		}
+		return defaultEntryIndexCacheBytes
+	}
 	if limit := idx.maxBytes.Load(); limit > 0 {
 		return limit
 	}
 	return defaultEntryIndexCacheBytes
 }
 
-// SetEntryIndexCacheBytes sets the byte-level LRU cap for the Store's people and project listing caches,
-// immediately evicting excess rows. Non-positive values restore the default.
+// otherEntryIndex returns the other half of the shared budget. s.metaMu is held by the caller.
+func (s *Store) otherEntryIndex(idx *entryIndex) *entryIndex {
+	if idx == &s.projectList {
+		return &s.peopleList
+	}
+	return &s.projectList
+}
+
+// trimEntryCatalogsLocked keeps the two catalog snapshots within their shared reserve (at most half the total
+// budget). Larger catalogs are dropped first; they are only caches and are rebuilt on the next projection.
+func (s *Store) trimEntryCatalogsLocked(total int64) {
+	for s.projectList.catalogBytes+s.peopleList.catalogBytes > total/2 {
+		idx := &s.projectList
+		if s.peopleList.catalogBytes > idx.catalogBytes {
+			idx = &s.peopleList
+		}
+		if idx.catalogBytes == 0 {
+			return
+		}
+		idx.catalog = nil
+		idx.catalogBytes = 0
+	}
+}
+
+// evictEntryRowsToLocked evicts rows from idx down to rowBudget and invalidates its published ranking when rows go.
+func (idx *entryIndex) evictEntryRowsToLocked(rowBudget int64) {
+	if rowBudget < 0 {
+		rowBudget = 0
+	}
+	if idx.evictRowsLocked(rowBudget) {
+		idx.complete = false
+		idx.ranked = nil
+	}
+}
+
+// SetEntryIndexCacheBytes sets the shared byte-level LRU cap for the Store's people and project listing caches,
+// immediately evicting excess catalogs and rows. Non-positive values restore the default.
 func (s *Store) SetEntryIndexCacheBytes(maxBytes int64) {
 	if maxBytes <= 0 {
 		maxBytes = defaultEntryIndexCacheBytes
 	}
+	s.entryBudget.maxBytes.Store(maxBytes)
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	s.trimEntryCatalogsLocked(maxBytes)
+	rowBudget := maxBytes - s.projectList.catalogBytes - s.peopleList.catalogBytes
 	for _, idx := range []*entryIndex{&s.projectList, &s.peopleList} {
-		idx.maxBytes.Store(maxBytes)
-		if idx.catalogBytes > maxBytes/2 {
-			idx.catalog = nil
-			idx.catalogBytes = 0
-		}
-		rowBudget := maxBytes - idx.catalogBytes
-		if idx.evictRowsLocked(rowBudget) {
-			idx.complete = false
-			idx.ranked = nil
-		}
+		other := s.otherEntryIndex(idx)
+		idx.evictEntryRowsToLocked(rowBudget - other.bytes)
 	}
 }
 
@@ -306,9 +351,11 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		}
 	}
 	maxBytes := idx.byteLimit()
+	other := s.otherEntryIndex(idx)
+	s.trimEntryCatalogsLocked(maxBytes)
 	if usesCatalog {
 		catBytes := entryFilesBytes(catalog)
-		if catBytes <= maxBytes/2 {
+		if catBytes <= maxBytes/2-other.catalogBytes {
 			idx.catalog = catalog
 			idx.catalogBytes = catBytes
 		} else {
@@ -319,7 +366,13 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		idx.catalog = nil
 		idx.catalogBytes = 0
 	}
-	rowBudget := maxBytes - idx.catalogBytes
+	// Both indexes share row room after their catalog reserves. The other index cannot change during this function
+	// because s.metaMu is held, so budgeting against its current bytes keeps their sum under maxBytes.
+	rowBudget := maxBytes - idx.catalogBytes - other.catalogBytes
+	ownBudget := rowBudget - other.bytes
+	if ownBudget < 0 {
+		ownBudget = 0
+	}
 	ranked := make([]*Entry, 0, len(ids))
 	for _, id := range ids {
 		row := changes[id]
@@ -335,18 +388,21 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		if row := changes[id]; row != nil {
 			idx.removeRowLocked(id)
 			size := indexedEntryBytes(id, row)
-			if size <= rowBudget {
+			if size <= ownBudget {
 				row.size = size
 				row.elem = idx.order.PushFront(id)
 				idx.rows[id] = row
 				idx.bytes += size
-				idx.evictRowsLocked(rowBudget)
+				idx.evictRowsLocked(ownBudget)
 			}
 		} else if row := idx.rows[id]; row != nil && row.elem != nil {
 			idx.order.MoveToFront(row.elem)
 		}
 	}
-	idx.evictRowsLocked(rowBudget)
+	idx.evictRowsLocked(ownBudget)
+	if other.bytes > rowBudget {
+		other.evictEntryRowsToLocked(rowBudget - idx.bytes)
+	}
 	idx.zone = zone
 	if len(idx.rows) == len(ids) {
 		idx.complete = true

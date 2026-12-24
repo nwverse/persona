@@ -23,6 +23,7 @@ import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { lazyDialog } from "../LazyOverlay";
 import { clock, loadTone, Quiet, Rule } from "./MorningParts";
+import { kbCountLabel, kbCountsPending, type KBStats } from "./kb-stats";
 import { FleetCpuChart } from "./charts/FleetCpuChart";
 import { PushGradingChart } from "./charts/PushGradingChart";
 import { TodoStatusChart } from "./charts/TodoStatusChart";
@@ -244,8 +245,6 @@ export function Tokens() {
 const KB_ICON: Record<KBKind, IconName> = { projects: "layers", topics: "light", chats: "chat", people: "person", docs: "read", meetings: "video", events: "calendar", recordings: "mic" };
 
 /** The knowledge base's last day: how many entries changed and the newest three. Read once when Overview opens. */
-type KBStats = { entries: { total: number }; disk?: { bytes: number }; search_index?: { ready: boolean; updated_at?: string } };
-
 export function Knowledge() {
   const [recent, setRecent] = useState<KBEntry[] | null>(null);
   const hasStats = useStore((st) => st.features.includes("kb_stats"));
@@ -253,8 +252,20 @@ export function Knowledge() {
   useEffect(() => {
     if (!hasStats) return;
     let alive = true;
-    void api<KBStats>("/kb/stats").then((r) => { if (alive) setStats(r); }, () => {});
-    return () => { alive = false; };
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = () => {
+      void api<KBStats>("/kb/stats").then((r) => {
+        if (!alive) return;
+        setStats(r);
+        // A cold hub counts in the background; refresh this small summary until the first real counts arrive.
+        if (kbCountsPending(r)) retry = setTimeout(load, 3000);
+      }, () => {});
+    };
+    load();
+    return () => {
+      alive = false;
+      if (retry) clearTimeout(retry);
+    };
   }, [hasStats]);
   useEffect(() => {
     const ctrl = new AbortController();
@@ -285,7 +296,7 @@ export function Knowledge() {
       ))}
       {stats && (
         <p className="mt-2 text-label text-ink-3">
-          {[t("overview-morning.kb_total", { count: stats.entries.total }), stats.disk && bytes(stats.disk.bytes), stats.search_index?.updated_at && t("overview-morning.kb_indexed", { time: ago(stats.search_index.updated_at) })].filter(Boolean).join(" · ")}
+          {[kbCountLabel(stats, t("overview-morning.kb_counting"), (count) => t("overview-morning.kb_total", { count })), stats.disk && bytes(stats.disk.bytes), stats.search_index?.updated_at && t("overview-morning.kb_indexed", { time: ago(stats.search_index.updated_at) })].filter(Boolean).join(" · ")}
         </p>
       )}
     </section>
