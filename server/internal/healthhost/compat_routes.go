@@ -10,11 +10,12 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// CompatTransport performs one authenticated Manager-to-plugin Health compatibility request. The implementation is
-// in extmgr: it resolves the exact enabled Health installation and strips every client identity header before it
-// constructs the trusted internal request.
+// CompatTransport performs one authenticated host-to-extension HTTP request. The implementation is in extmgr: it
+// resolves the exact enabled installation, checks its serving generation and rebuilds the trusted request without
+// inheriting caller identity. installationID and path name the selected plugin's private surface; all protocol
+// headers are explicit.
 type CompatTransport interface {
-	ServeModuleCompat(w http.ResponseWriter, r *http.Request, suffix string) error
+	ServeInternalHTTP(w http.ResponseWriter, r *http.Request, installationID, path string, header http.Header) error
 }
 
 type compatRoute struct {
@@ -24,6 +25,8 @@ type compatRoute struct {
 	prefix bool
 	access int
 	query  []string
+	// waterImport runs the legacy Water snapshot/disable sequence before forwarding the validated import.
+	waterImport bool
 }
 
 // The access values are the closed permission classes, not a domain value object.
@@ -42,9 +45,15 @@ func CompatRoutes() []compatRoute {
 	return slices.Concat(intakeCompatRoutes(), archiveCompatRoutes(), strengthCompatRoutes())
 }
 
-// Compat serves an enumerated CLAIMED Health route. handled=false means the request must continue through the old
-// router: LEGACY is completely unchanged, history is untouched, and unmatched paths keep their existing behavior.
+// Compat serves an enumerated CLAIMED Health route without the legacy Water migration adapter.
 func Compat(w http.ResponseWriter, r *http.Request, projection func() Projection, transport CompatTransport) (handled bool) {
+	return CompatWithWater(w, r, projection, transport, nil)
+}
+
+// CompatWithWater also carries the legacy Water import sequence. handled=false means the request must continue
+// through the old router: LEGACY is completely unchanged, history is untouched, and unmatched paths keep their
+// existing behavior.
+func CompatWithWater(w http.ResponseWriter, r *http.Request, projection func() Projection, transport CompatTransport, water WaterExtensions) (handled bool) {
 	route, suffix, ok := matchCompatRoute(r)
 	if !ok {
 		return false
@@ -68,6 +77,14 @@ func Compat(w http.ResponseWriter, r *http.Request, projection func() Projection
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return true
 	}
+	if route.waterImport {
+		if transport == nil || water == nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return true
+		}
+		_ = serveClaimedWaterImport(w, r, transport, water) // it writes the response and returns transport failure only
+		return true
+	}
 	if transport == nil {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return true
@@ -85,7 +102,20 @@ func Compat(w http.ResponseWriter, r *http.Request, projection func() Projection
 	if lang := r.Header.Get("Accept-Language"); lang != "" {
 		out.Header.Set("Accept-Language", lang)
 	}
-	if err := transport.ServeModuleCompat(w, out, suffix); err != nil {
+	if r.Method == http.MethodGet && suffix == "/assistant/health/intake" && water != nil {
+		installed, err := water.WaterExtension(r.Context(), false)
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return true
+		}
+		if installed != nil {
+			out.Header.Set(compatWaterInstalledHeader, "1")
+			if installed.Enabled {
+				out.Header.Set(compatWaterEnabledHeader, "1")
+			}
+		}
+	}
+	if err := dispatchCompat(transport, w, out, suffix); err != nil {
 		// extmgr writes 503 itself when the plugin failed before producing a response. Once response bytes have been
 		// committed there is no safe status to rewrite; the interrupted body is not a success receipt.
 		return true

@@ -382,6 +382,10 @@ func TestCompatWorkoutRequiresTaskAndCommitsRawReceipt(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid workout = %d %s", rec.Code, rec.Body.String())
 	}
+	rec = compatTestRequest(t, handler, http.MethodGet, compatWorkoutsPath+"/"+compatWorkoutID, "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"found":false`) {
+		t.Fatalf("lookup before commit = %d %s", rec.Code, rec.Body.String())
+	}
 	rec = compatTestRequest(t, handler, http.MethodPost, compatWorkoutsPath, body,
 		map[string]string{"X-Health-Workout-Task": task})
 	if rec.Code != http.StatusOK || rec.Body.String() != "{\"accepted\":true}" {
@@ -395,10 +399,19 @@ func TestCompatWorkoutRequiresTaskAndCommitsRawReceipt(t *testing.T) {
 		!strings.Contains(string(receipt.CompatRaw), `"splits"`) || !strings.Contains(string(receipt.CompatRaw), `"future_series"`) {
 		t.Fatalf("raw report was not preserved: %+v", receipt)
 	}
+	rec = compatTestRequest(t, handler, http.MethodGet, compatWorkoutsPath+"/"+compatWorkoutID, "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"found":true`) {
+		t.Fatalf("lookup after commit = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = compatTestRequest(t, handler, http.MethodGet, compatWorkoutsPath+"/not-a-uuid", "", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid lookup id = %d %s", rec.Code, rec.Body.String())
+	}
 	rec = compatTestRequest(t, handler, http.MethodPost, compatWorkoutsPath, body,
 		map[string]string{"X-Health-Workout-Task": task})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("duplicate workout = %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Health-Workout-Duplicate") != "1" {
+		t.Fatalf("duplicate workout = %d %s duplicate=%q", rec.Code, rec.Body.String(),
+			rec.Header().Get("X-Health-Workout-Duplicate"))
 	}
 }
 
@@ -696,5 +709,50 @@ func TestCompatStrengthActionTranslation(t *testing.T) {
 	compatAdaptStrengthUIAction(req)
 	if req.Action != "save" {
 		t.Fatalf("modern save should remain unchanged, got %q", req.Action)
+	}
+}
+
+func TestCompatStrengthSetRemoveValues(t *testing.T) {
+	for _, action := range []string{"set", "remove", "set:2", "remove:3"} {
+		for _, tc := range []struct {
+			name      string
+			values    string
+			wantIndex string
+			wantSet   bool
+		}{
+			{name: "omitted"},
+			{name: "null", values: `,"values":null`},
+			{name: "empty object", values: `,"values":{}`},
+			{name: "valid index", values: `,"values":{"index":"4"}`, wantIndex: "4", wantSet: true},
+		} {
+			t.Run(action+"/"+tc.name, func(t *testing.T) {
+				body := fmt.Sprintf(`{"action":%q,"state":"{\"page\":\"strength\"}"}`, action)
+				if tc.values != "" {
+					body = fmt.Sprintf(`{"action":%q,"state":"{\"page\":\"strength\"}"%s}`, action, tc.values)
+				}
+				var req wire.UIRequest
+				if err := json.Unmarshal([]byte(body), &req); err != nil {
+					t.Fatal(err)
+				}
+				compatAdaptStrengthUIAction(&req) // must not panic on a nil map
+				if req.Action != "compat."+strings.Split(action, ":")[0] {
+					t.Fatalf("action = %q", req.Action)
+				}
+				if req.Values == nil {
+					t.Fatal("values map was not initialized")
+				}
+				if strings.Contains(action, ":") {
+					_, id, _ := strings.Cut(action, ":")
+					if req.Values["index"] != id {
+						t.Fatalf("index = %q, want action id %q", req.Values["index"], id)
+					}
+					return
+				}
+				index, present := req.Values["index"]
+				if present != tc.wantSet || index != tc.wantIndex {
+					t.Fatalf("index = %q present=%v, want %q present=%v", index, present, tc.wantIndex, tc.wantSet)
+				}
+			})
+		}
 	}
 }

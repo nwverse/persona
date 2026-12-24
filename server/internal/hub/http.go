@@ -319,6 +319,10 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
 			return
 		}
+		if p.ptc != nil && httpauth.PTCRouteRefused(h.apiMux, r) { // a ptc_ credential reaches the integration routes only
+			h.securityError(w, r, http.StatusForbidden, "route_forbidden", 0)
+			return
+		}
 		if public && p.ID == "" {
 			h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
 			return
@@ -381,7 +385,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			if !h.authorizeReadOnly(w, r, p) {
 				return
 			}
-		} else if !allowed(p, r.Method, r.URL.Path) {
+		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"
@@ -1065,60 +1069,16 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Stream each kept list to avoid copying the fleet before encoding.
-	var lists []stampedList
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	out := sessioncache.NewLegacyList(w, h.requestLang(r))
 	for _, m := range h.machinesNow() {
 		owner := h.machineOwner(m.cfg.ID)
 		if mid != "" && m.cfg.ID != mid || em != "" && owner != em || named != "" && owner != named {
 			continue
 		}
-		lists = append(lists, stampedList{h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner})
+		out.Add(h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner)
 	}
-	writeSessionLists(w, lists, h.requestLang(r))
-}
-
-// stampedList is a machine's list as kept, and the manager its sessions go out with.
-type stampedList struct {
-	list    []proto.Session
-	manager string
-}
-
-const sessionsFlushAt = 32 << 10
-
-// writeSessionLists streams bounded, manager-stamped rows without cloning the retained lists.
-func writeSessionLists(w http.ResponseWriter, lists []stampedList, lang i18n.Lang) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	var buf bytes.Buffer
-	buf.Grow(sessionsFlushAt + 8<<10)
-	buf.WriteString(`{"sessions":[`)
-	enc := json.NewEncoder(&buf) // escapes HTML, as writeJSON does
-	var scratch proto.Session
-	n := 0
-	for _, l := range lists {
-		for i := range l.list {
-			scratch = l.list[i] // a plain struct copy: the slices point into the kept list, only nilled here
-			scratch.Manager = l.manager
-			scratch.AttentionReason = sessioncache.AttentionReason(lang, scratch.AttentionReason)
-			scratch.CutLegacyList()
-			mark := buf.Len()
-			if n > 0 {
-				buf.WriteByte(',')
-			}
-			if enc.Encode(&scratch) != nil {
-				buf.Truncate(mark)
-				continue
-			}
-			buf.Truncate(buf.Len() - 1) // the '\n' Encode ends each value with
-			n++
-			if buf.Len() >= sessionsFlushAt {
-				if _, err := w.Write(buf.Bytes()); err != nil {
-					return // the client is gone
-				}
-				buf.Reset()
-			}
-		}
-	}
-	buf.WriteString("]}\n")
-	_, _ = w.Write(buf.Bytes())
+	out.Close()
 }
 
 type sessionStartRequest struct {
@@ -1720,6 +1680,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	engine := proto.EngineNames[cmp.Or(p.Host, startEngine(m.info))]
 	m.mu.Unlock()
 	res.LauncherNote = apierr.JoinNotes(h.requestLang(r), note, apierr.StartInstead(h.requestLang(r), engine, m.name(), res.Instead, res.Session))
+	if !listed && res.Session.SessionID != "" {
+		h.rememberRecentStart(m.cfg.ID, owner, res.Session)
+	}
 	res.Session = h.toldTo(r).Row(m.cfg.ID, res.Session)
 	writeJSON(w, res)
 	if p.TabName == "" && p.ResumeSessionID == "" && !desktopStartLauncher(resolvedLauncher) {
