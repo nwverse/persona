@@ -15,7 +15,7 @@ export function EdgeAuthBanner() {
   const state = useSyncExternalStore(subscribeSignInPreservation, signInPreservationState, signInPreservationState);
   const [busy, setBusy] = useState(false);
   if (!state.required) return null;
-  const signIn = async () => {
+  const recover = async () => {
     if (busy) return;
     setBusy(true);
     try {
@@ -25,6 +25,7 @@ export function EdgeAuthBanner() {
       setBusy(false);
     }
   };
+  const dismiss = () => dismissSignInRequired();
   return (
     <div
       role="status"
@@ -35,10 +36,10 @@ export function EdgeAuthBanner() {
         {state.saving || busy ? t("app.edge_auth_saving") : t("app.edge_auth_required")}
       </span>
       <span className="flex shrink-0 items-center gap-2">
-        <Button tone="secondary" size="sm" disabled={busy} onClick={() => void signIn()}>
+        <Button tone="secondary" size="sm" disabled={busy} onClick={() => void recover()}>
           {t("app.edge_auth_sign_in")}
         </Button>
-        <button type="button" className="whitespace-nowrap text-ink-3 hover:text-ink-2" onClick={dismissSignInRequired}>
+        <button type="button" className="whitespace-nowrap text-ink-3 hover:text-ink-2" onClick={dismiss}>
           {t("app.edge_auth_dismiss")}
         </button>
       </span>

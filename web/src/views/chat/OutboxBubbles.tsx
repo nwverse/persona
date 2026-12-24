@@ -72,6 +72,10 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
       if (ok) toast(t("chat-outboxbubbles.copied"), "ok");
     });
   };
+  const retry = (e: OutboxEntry, clearDraft?: string) => {
+    if (e.lostImages) return;
+    void retryOutbox(mid, sid, e.id, clearDraft);
+  };
   const handleRetry = async (e: OutboxEntry) => {
     if (checkLock.current || e.lostImages) return;
     checkLock.current = true;
@@ -126,7 +130,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                   </button>
                 )}
                 {canRetry && !e.inDoubt && e.clearable !== undefined && !e.lostImages && (
-                  <button type="button" onClick={() => void retryOutbox(mid, sid, e.id, e.clearable)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                  <button type="button" onClick={() => retry(e, e.clearable)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
@@ -146,7 +150,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, hasC
                   </button>
                 )}
                 {!e.inDoubt && canRetry && !e.lostImages && (
-                  <button type="button" onClick={() => void retryOutbox(mid, sid, e.id)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                  <button type="button" onClick={() => retry(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {e.afterRewind && retrySendLabel ? retrySendLabel : t("chat-outboxbubbles.retry")}
                   </button>
                 )}
