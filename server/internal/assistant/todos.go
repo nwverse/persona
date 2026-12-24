@@ -309,22 +309,23 @@ type todoBook struct {
 	// under it before storing (todo_pieces.go). Automatic links take it for memory changes and again for background persistence, so a
 	// removed workspace cannot gain a late stored agent. Agent snapshots do not take it. Taken before supervise.writeMu and mu, never
 	// while either is held; node calls and change notifications run after it is released.
-	writing             sync.Mutex
-	loaded              bool
-	gen                 atomic.Uint64
-	workCache           convworkapply.Cache
-	indexCache          fleetinventory.TodoIndexCache
-	cutoffs             fleetstate.CutoffIndex[Todo] // supersededCutoffs, between changes
-	todos               map[string]*Todo
-	childrenByTodo      todoMembership
-	closedByRelation    todoMembership
-	byWorkIdentity      todoMembership
-	deletedRequestGates map[string]bool
-	activeBySession     map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
-	refusedResumes      map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
-	snapshotSyncing     map[[2]string]bool          // (machine_id, session_id) whose title is being written
-	spacesByKey         map[string]string           // "<machine_id>/<space>" -> todo_id
-	botmux              map[string]botmuxSeen       // by machine: its botmux sessions' chats and dispatches (todo_sessions.go)
+	writing          sync.Mutex
+	loaded           bool
+	gen              atomic.Uint64
+	workCache        convworkapply.Cache
+	indexCache       fleetinventory.TodoIndexCache
+	cutoffs          fleetstate.CutoffIndex[Todo] // supersededCutoffs, between changes
+	marks            taskapp.SomedayMarks         // when each Someday mark was last written (todo_marks.go)
+	todos            map[string]*Todo
+	childrenByTodo   todoMembership
+	closedByRelation todoMembership
+	byWorkIdentity   todoMembership
+	deleted          fleetinventory.DeletedTodos
+	activeBySession  map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
+	refusedResumes   map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
+	snapshotSyncing  map[[2]string]bool          // (machine_id, session_id) whose title is being written
+	spacesByKey      map[string]string           // "<machine_id>/<space>" -> todo_id
+	botmux           map[string]botmuxSeen       // by machine: its botmux sessions' chats and dispatches (todo_sessions.go)
 
 	tokensMu sync.Mutex
 	tokens   map[string]*tokenSync // by machine (todo_sessions.go)
@@ -452,13 +453,8 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if gates, ok := st.(interface {
-		DeletedRequestGates(context.Context) (map[string]bool, error)
-	}); ok {
-		b.deletedRequestGates, err = gates.DeletedRequestGates(ctx)
-		if err != nil {
-			return err
-		}
+	if err := b.deleted.Load(ctx, st); err != nil {
+		return err
 	}
 	slist, err := st.ListAllTodoSpaces(ctx)
 	if err != nil {
@@ -735,12 +731,7 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 	var goneSnap *Todo
 	s.todos.mu.Lock()
 	if cur, ok := s.todos.todos[id]; ok {
-		if cur.RequireAcceptedAfter {
-			if s.todos.deletedRequestGates == nil {
-				s.todos.deletedRequestGates = make(map[string]bool)
-			}
-			s.todos.deletedRequestGates[id] = true
-		}
+		s.todos.deleted.Deleted(id, cur.RequireAcceptedAfter)
 		for _, a := range cur.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
 				delete(s.todos.activeBySession, [2]string{a.MachineID, a.SessionID})
@@ -1191,6 +1182,14 @@ func (s *Service) todosWhere(ctx context.Context, conversation string, keep func
 		return !isAskTodo(t.ID) && (conversation == "*" && taskapp.WildcardTracked(t.Origin, t.Supervision != nil) || conversation != "*" && t.Origin == conversation) && (keep == nil || keep(t))
 	})
 	return list
+}
+
+func trackedTodoHeaders(b *todoBook, keep func(*Todo) bool) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return records.SelectLocked(b.todos, nil, func(t *Todo) bool {
+		return !isAskTodo(t.ID) && taskapp.WildcardTracked(t.Origin, t.Supervision != nil) && (keep == nil || keep(t))
+	}, func(t *Todo) (Todo, bool) { return copyTodoLocked(t), true })
 }
 
 // todoView is todo id as the apps get it.
