@@ -1669,14 +1669,14 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 			Summary:            summaryText,
 			ChairID:            req.ChairID,
 			MinorityObjections: minorityObjections,
-			LinkedTodoIds:      slices.Clone(req.LinkedTodoIDs),
-			DecisionCardRef:    req.DecisionCardRef,
+			ProposedTodoIds:    slices.Clone(req.ProposedTodoIDs),
+			ProposedCardRef:    req.ProposedCardRef,
 			CreatedAt:          now,
 		}
 		run.ActiveTurn = nil
 		run.PendingQueue = nil
 
-		if req.RequiresOwnerDecision || req.DecisionCardRef != "" {
+		if req.RequiresOwnerDecision {
 			run.Status = collabwire.GroupRunStatusWaitingDecision
 			run.RoundtablePhase = collabwire.RoundtablePhaseWaitingDecision
 			run.StopReason = collabwire.RunStopReasonWaitingOwnerDecision

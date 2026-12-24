@@ -58,6 +58,17 @@ answers carry no references yet, so in practice the owner's evidence note is wha
 out of time or budget offers no round either. The time the owner takes between rounds counts toward the run's limit. The group's detail reports
 `next_round` (`available`, and the `limit` in the way), and clients only show it.
 
+## What a result links to
+
+A roundtable's resolution may link to todos and to one decision card (`links.go`). Only the owner links
+(`PUT …/runs/{run}/links`, which replaces the links). The chair may propose: lines `Link todo: <id>` or `Link card: <id>`
+at the end of its summary become `proposed_todo_ids` and `proposed_card_ref`, and are taken off the text. A proposal
+links nothing.
+
+Before saving, the manager checks each new target: a todo through the assistant, a decision card in its own interaction
+records, where only a question that is not private counts. A target that cannot be looked up is not linked. Links are
+references: they change neither the run nor the todo or card, and nobody is told.
+
 ## The review panel
 
 `Engine.RunReviewPanel(ctx, collabwire.ReviewPanelRequest)` asks two or three heterogeneous reviewers to judge the

@@ -286,7 +286,9 @@ func (e *Engine) commitChair(ctx context.Context, permit collabwire.TurnPermit, 
 		} else if over {
 			return ErrGuardrailTripped
 		}
-		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID, Converged: true, Summary: text}, permit.TurnID)
+		summary, todos, card := linkProposals(text)
+		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID,
+			Converged: true, Summary: summary, ProposedTodoIDs: todos, ProposedCardRef: card}, permit.TurnID)
 		return err
 	})
 }
