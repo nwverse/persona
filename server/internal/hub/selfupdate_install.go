@@ -279,10 +279,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		fail(err)
 		return
 	}
-	history := updateprogram.StageDeployedHistory(ctx, u.client, r, staged, func() (string, error) {
-		src, err := u.installSource(m)
-		return src.url, err
-	}, u.h.logf)
+	history := updateprogram.StageHubDeployedHistory(ctx, u.client, r, staged, u.installSource, u.h.logf)
 	// The programs the hub runs beside it (persona-hub and persona-manager): this platform's build of each, checked like personad. One
 	// the release has no build of keeps its old file (persona-hub and persona-manager only when no service runs it:
 	// unreplaced).
