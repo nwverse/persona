@@ -221,6 +221,8 @@ func (c *Component) runKBDiskRefresh(
 // kbStats is GET /api/v1/kb/stats' O(1) answer from e. It returns the latest completed count and disk snapshots
 // without blocking and schedules a backpressure-gated background refresh for each that is missing or stale.
 func (s *Component) kbStats(_ context.Context, e *kb.Engine, now time.Time) (assistantwire.KBStats, error) {
+	// Overview requests also give idle assembled caches a chance to release without a separate timer goroutine.
+	e.TrimIdleCaches(now)
 	counts, countsReady, countsDue := s.kbCounts.snapshot(e.Store.Dir, now)
 	disk, diskDue := s.kbDisk.snapshot(e.Store.Dir, now)
 	if countsDue || diskDue {

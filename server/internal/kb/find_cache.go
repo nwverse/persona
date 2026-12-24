@@ -145,14 +145,14 @@ func (e *Engine) SetFindDirsCacheBytes(maxBytes int64) {
 	}
 }
 
-// trimWalkIdle releases the assembled walk and its reusable scratch slices after findWalkIdleAfter without dropping
-// the bounded directory listing cache. A search that is walking holds walkMu, so it is never interrupted; the next
-// walk rebuilds the assembled result from the cached listings.
 // touchWalkLocked records that a walk or ranked directory scan just used the cache. walkMu is held.
 func (c *findCache) touchWalkLocked() {
 	c.walkAt = time.Now()
 }
 
+// trimWalkIdle releases the assembled walk and its reusable scratch slices after findWalkIdleAfter without dropping
+// the bounded directory listing cache. A search that is walking holds walkMu, so it is never interrupted; the next
+// walk rebuilds the assembled result from the cached listings.
 func (c *findCache) trimWalkIdle(now time.Time) {
 	if !c.walkMu.TryLock() {
 		return

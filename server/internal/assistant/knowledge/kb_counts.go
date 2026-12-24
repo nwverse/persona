@@ -154,7 +154,7 @@ func (c *Component) runKBCountsRefresh(
 		close(done)
 	}()
 	// Counts go first: they answer the overview's primary number and are usually much cheaper than the directory
-	// walk. When this scan ends, start a due disk measurement; while counts run, kbStats defers that trigger here.
+	// walk. Trigger a due disk measurement when this scan ends as well, for callers that started only counts.
 	defer func() {
 		if ctx.Err() == nil {
 			now := time.Now()

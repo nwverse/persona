@@ -101,12 +101,29 @@ func TestKBStats(t *testing.T) {
 		t.Fatalf("cold index %+v (%s)", cold.Search, raw["search_index"])
 	}
 	waitKBCountsRefresh(t, s)
+	// Another archive lane may briefly hold the heavy-disk lock; retry through the stats route until the first
+	// snapshot is ready rather than treating a lock deferral as a wrong count.
+	deadline := time.Now().Add(5 * time.Second)
+	var out assistantwire.KBStats
+	for {
+		code, out, raw = get()
+		if code != http.StatusOK {
+			t.Fatalf("stats status = %d", code)
+		}
+		if out.CountsReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first counts did not become ready: %+v", out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if out.CountsPending || out.Entries != want {
+		t.Fatalf("entries %+v ready=%v pending=%v, want %+v", out.Entries, out.CountsReady, out.CountsPending, want)
+	}
 	waitKBDiskRefresh(t, s)
 
-	code, out, raw := get()
-	if code != http.StatusOK || !out.CountsReady || out.CountsPending || out.Entries != want {
-		t.Fatalf("%d entries %+v ready=%v pending=%v, want %+v", code, out.Entries, out.CountsReady, out.CountsPending, want)
-	}
+	code, out, raw = get()
 	if out.Disk.Bytes <= 0 || out.Disk.IndexBytes != 0 || out.Disk.MeasuredAt.Before(start.Add(-time.Second)) || out.Search.Ready ||
 		!out.Search.UpdatedAt.IsZero() || strings.Contains(string(raw["search_index"]), "updated_at") {
 		t.Fatalf("disk %+v index %+v (%s)", out.Disk, out.Search, raw["search_index"])
