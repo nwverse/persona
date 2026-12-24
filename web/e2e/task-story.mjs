@@ -54,7 +54,8 @@ const story = {
   current: { status: "working", delivery_state: "merged", delivery_at: NOW, evidence: [{ kind: "task_record", ref: `todo:${taskID}` }] },
   next_action: { action: "verify_work", reason: "accepted_user_check", target: "verification", age_seconds: 0, evidence: [] },
   criteria_known: true,
-  criteria: [{ criterion: "Checks are verified", state: "met", verification: "verified", by: "judge", at: NOW, evidence_text: "Synthetic CI run 42 passed", evidence: [{ kind: "criterion_record", ref: "criterion:checks" }] }],
+  criteria: [{ criterion: "Checks are verified", state: "met", verification: "verified", by: "judge", at: NOW, evidence_text: "Synthetic CI run 42 passed", evidence: [{ kind: "criterion_record", ref: "criterion:checks" }] },
+    { criterion: "Publish the verified release", state: "pending", verification: "unknown", evidence: [{ kind: "criterion_record", ref: "criterion:publish" }] }],
   latest_change: { event_id: "merged-42", code: "pr_merged", at: NOW, params: { pr_title: "Release verification #42" }, verification: "observed", evidence: [{ kind: "pr_record", ref: "pr:42", url: evidenceURL }] },
   blockers_known: true,
   blockers: [],
@@ -62,6 +63,14 @@ const story = {
   pending_decision: null,
   prior_decisions_known: true,
   prior_decisions: [{ id: "decision-1", question: "Use the verified release candidate?", choice: "Yes", reason: "The checked candidate is ready.", source: "manual", created_at: AT, in_effect: true, verification: "recorded", evidence: [{ kind: "decision_record", ref: "decision:decision-1" }] }],
+  goal: { known: true, text: task.brief.goal, evidence: [{ kind: "brief_record", ref: "brief:story-brief" }] },
+  origin: { known: true, request: { text: task.notes }, evidence: [{ kind: "task_record", ref: `todo:${taskID}` }] },
+  relations: [
+    { from: `todo:${taskID}`, to: "decision:decision-1", relation: "decision", evidence: [] },
+    { from: `todo:${taskID}`, to: `pr:${evidenceURL}`, relation: "pr", evidence: [] },
+    { from: `todo:${taskID}`, to: "session:demo/story-worker", relation: "run", evidence: [] },
+    { from: `todo:${taskID}`, to: "criterion:publish", relation: "criterion", evidence: [] },
+  ],
   as_of: NOW,
   source_revision: "browser-story-revision-42",
   history_limits: [],
@@ -78,6 +87,21 @@ const journey = {
   next_action: { action: "verify_work", reason: "accepted_user_check", target: "verification", age_seconds: 0 },
   history_limits: [],
   story,
+};
+
+const storyPlacementIDs = [
+  "core/tasks.story-diagram", "core/tasks.story-claim-link", "core/tasks.story-latest-claim",
+  "core/tasks.story-recorded-claim", "core/tasks.story-reported-claim", "core/tasks.story-summary-change",
+  "core/tasks.story-scene-change", "core/tasks.story-event-evidence",
+  "core/tasks.story-history-events", "core/tasks.story-origin-event", "core/tasks.story-prior-decisions",
+  "core/tasks.story-journey-body", "core/tasks.story-scene-journey", "core/tasks.story-shared-journey",
+];
+const placementOwner = { kind: "hub_public", hub_scope: "story-browser", manager_id: manager };
+const placementBucket = { scope: "global", region_id: "core/tasks.detail-toolbar",
+  entries: storyPlacementIDs.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })) };
+const placements = {
+  layout: { owner: placementOwner, revision: "story-browser-layout", baseline: [placementBucket], overrides: [] },
+  recommendation: { digest: "story-browser-digest", baseline: [placementBucket] },
 };
 
 async function runPanorama(browser, width, height, theme) {
@@ -118,7 +142,8 @@ async function runPanorama(browser, width, height, theme) {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1/, "");
     let body = {};
-    if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
+    if (path === "/navigation/placements") body = placements;
+    else if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
     else if (path === "/sessions") body = { sessions };
     else if (path === "/interactions") body = { interactions: [] };
     else if (path === "/assistant") body = { machine_id: "demo", main, conversations: [sessions[0]], tasks: [], memory: [] };
@@ -133,7 +158,7 @@ async function runPanorama(browser, width, height, theme) {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
   });
   await context.routeWebSocket("**/api/v1/ws**", (ws) => {
-    ws.send(JSON.stringify({ type: "hello", server_version: "synthetic", hub_name: "Example hub", features: [] }));
+    ws.send(JSON.stringify({ type: "hello", server_version: "synthetic", hub_name: "Example hub", features: ["ui_placements_v1"], ui_placements_owner: placementOwner }));
     ws.onMessage((raw) => { if (String(raw).includes("app_ping")) ws.send(JSON.stringify({ type: "pong" })); });
   });
   const page = await context.newPage();
@@ -184,7 +209,8 @@ async function run(browser, width, height, theme) {
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1/, "");
     if (request.method() !== "GET") writes.push(`${request.method()} ${path}`);
     let body = {};
-    if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
+    if (path === "/navigation/placements") body = placements;
+    else if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
     else if (path === "/sessions") body = { sessions: [] };
     else if (path === "/interactions") body = { interactions: [] };
     else if (path === "/assistant") body = { machine_id: "demo", main: "demo-main", conversations: [], tasks: [], memory: [] };
@@ -201,7 +227,7 @@ async function run(browser, width, height, theme) {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
   });
   await context.routeWebSocket("**/api/v1/ws**", (ws) => {
-    ws.send(JSON.stringify({ type: "hello", server_version: "synthetic", hub_name: "Example hub", features: ["tasks_contracts_v1", "tasks_write_routes_v1"] }));
+    ws.send(JSON.stringify({ type: "hello", server_version: "synthetic", hub_name: "Example hub", features: ["tasks_contracts_v1", "tasks_write_routes_v1", "ui_placements_v1"], ui_placements_owner: placementOwner }));
     ws.onMessage((raw) => { if (String(raw).includes("app_ping")) ws.send(JSON.stringify({ type: "pong" })); });
   });
   const page = await context.newPage();
@@ -227,12 +253,22 @@ async function run(browser, width, height, theme) {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false, `${name}: no horizontal overflow`);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.screenshot({ path: join(shots, `${name}.png`), fullPage: true });
+    const diagram = page.locator("[data-task-story-diagram]");
+    await diagram.waitFor();
+    assert.equal(await diagram.getAttribute("data-source-revision"), "browser-story-revision-42");
+    const completedNode = page.locator('[data-select-node="completed-work"]');
+    await completedNode.click();
+    assert.equal(await completedNode.getAttribute("aria-pressed"), "true");
+    assert((await page.getByTestId("task-story-history").innerText()).includes("Release verification #42 merged"));
+    await page.screenshot({ path: join(shots, `${name}-diagram-selected.png`), fullPage: true });
+    await completedNode.click();
+    assert.equal(await completedNode.getAttribute("aria-pressed"), "false");
     await page.getByTestId("task-story-decisions-toggle").click();
     await page.screenshot({ path: join(shots, `${name}-prior-decisions.png`), fullPage: true });
     assert.deepEqual(errors, [], `${name}: no page errors`);
     assert.deepEqual(writes.filter((write) => write !== "PUT /assistant" && !write.includes("/today")), [], `${name}: no task or decision writes`);
     console.log(`PASS ${name}`);
-    return { name, screenshots: [`${name}.png`, `${name}-prior-decisions.png`] };
+    return { name, screenshots: [`${name}.png`, `${name}-diagram-selected.png`, `${name}-prior-decisions.png`] };
   } catch (error) {
     const history = page.getByTestId("task-story-history");
     if (await history.count()) console.log("history visibility", await history.evaluate((el) => {

@@ -293,6 +293,16 @@ export function deriveTaskStoryDiagram(
     const relation = relations.get(pair(from, to));
     edges.push({ from, to, kind: relation ?? "inferred" });
   }
+  // A real record relation may skip a semantic slot (for example request → current worker
+  // alongside request → merged PR). Preserve that direct evidence instead of pretending the
+  // intermediate change caused the worker. Sequential edges still provide the reading order.
+  const sequential = new Set(edges.map((edge) => pair(edge.from, edge.to)));
+  const layer = new Map(TASK_STORY_DIAGRAM_SLOTS.map((slot, index) => [slot, index]));
+  const direct = [...relations].filter(([key]) => !sequential.has(key)).map(([key, kind]) => {
+    const [from, to] = key.split("\u0000") as [TaskStoryDiagramSlot, TaskStoryDiagramSlot];
+    return { from, to, kind };
+  }).sort((a, b) => (layer.get(a.from)! - layer.get(b.from)!) || (layer.get(a.to)! - layer.get(b.to)!));
+  edges.push(...direct);
   const recorded = edges.filter((edge) => edge.kind === "recorded").length;
   if (recorded * 2 < edges.length) return asText("mostly-inferred");
 

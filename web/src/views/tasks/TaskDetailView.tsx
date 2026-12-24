@@ -52,7 +52,7 @@ import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { FindingDropScope } from "../assistant/FindingDropScope";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
-import { TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
+import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
 import { taskStory } from "../../lib/task-story";
 import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { ExecutionPermission, primaryExecutionOption, useExecutionChoice } from "../assistant/ExecutionPermission";
@@ -2393,6 +2393,7 @@ export function TaskDetailView({
               <TaskGlanceCard glance={glance} />
               <TaskStorySummary todo={storyTodo} glance={glance} />
             </>}
+            storyDiagram={<TaskStoryDiagramScene todo={storyTodo} />}
             attention={<>
             {/* Keep failures and pending questions actionable above every tab. */}
             {task.start_error && (
@@ -3247,7 +3248,7 @@ export function TaskDetailView({
                   </div>
                 )}
                 {criteria.length > 0 && (
-                  <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-1" data-task-story-criteria>
                     <div className="tasks-core-section-heading">
                       <span className="inline-flex items-baseline gap-2">
                         <span>{t("tasks-core.brief_criteria")}</span>
@@ -3258,19 +3259,27 @@ export function TaskDetailView({
                       {expectedTimeMeta}
                     </div>
                     <TaskStoryServedCriteria todo={storyTodo} glance={glance}>
-                    <ul className="tasks-core-criteria-list" data-testid="task-criteria-list">
-                      {criteria.map((c, idx) => {
-                        const storyCriterion = legacyStory.criteria.find((item) => item.entry.criterion === c.criterion);
-                        const fallbackMark = criterionMark(c.state);
-                        const mark = storyCriterion?.entry.mark ?? fallbackMark;
-                        const state = mark === fallbackMark ? criterionStateLabel(c.state)
-                          : mark === "dropped" ? t("task-story.criterion_dropped") : t(`criterion-review.acceptance_${mark}`);
-                        return <CriterionLine key={idx} text={c.criterion} mark={mark} state={state} evidence={c.evidence}
-                          confidence={storyCriterion?.confidence ?? "unknown"}
-                          byline={evidenceAuthorLabel(storyCriterion?.entry.by, { manager: task.manager, lookup: agentLookup })}
-                          bylineAt={storyCriterion?.entry.at} />;
-                      })}
-                    </ul>
+                    {(servedStory) => {
+                      const rows = servedStory
+                        ? servedStory.criteria.map((storyCriterion) => ({ storyCriterion, detail: criteria.find((c) => c.criterion === storyCriterion.entry.criterion) }))
+                        : criteria.map((detail) => ({ detail, storyCriterion: legacyStory.criteria.find((item) => item.entry.criterion === detail.criterion) }));
+                      return <ul className="tasks-core-criteria-list" data-testid="task-criteria-list">
+                        {rows.map(({ detail: c, storyCriterion }, idx) => {
+                          const fallbackMark = c ? criterionMark(c.state) : storyCriterion?.entry.mark ?? "open";
+                          const mark = storyCriterion?.entry.mark ?? fallbackMark;
+                          const state = mark === "dropped" ? t("task-story.criterion_dropped")
+                            : mark === "met" && storyCriterion?.confidence === "reported" ? t("task-story.criterion_reported_met")
+                              : mark === "met" && storyCriterion?.confidence === "unknown" ? t("task-story.criterion_met_unknown")
+                                : mark === "met" && storyCriterion?.confidence === "verified" ? t("task-story.criterion_verified_short")
+                                  : c && mark === fallbackMark ? criterionStateLabel(c.state) : t(`criterion-review.acceptance_${mark}`);
+                          return <CriterionLine key={idx} text={storyCriterion?.entry.criterion ?? c?.criterion ?? ""} mark={mark} state={state}
+                            evidence={storyCriterion?.entry.evidence || c?.evidence}
+                            confidence={storyCriterion?.confidence ?? "unknown"}
+                            byline={evidenceAuthorLabel(storyCriterion?.entry.by, { manager: task.manager, lookup: agentLookup })}
+                            bylineAt={storyCriterion?.entry.at} />;
+                        })}
+                      </ul>;
+                    }}
                     </TaskStoryServedCriteria>
                   </div>
                 )}

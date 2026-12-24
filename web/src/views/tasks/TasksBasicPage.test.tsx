@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { ago } from "../../lib/format";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
@@ -22,6 +23,16 @@ import {
 } from "./tasks-split-layout";
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
+
+vi.mock("../../lib/ui-placements-client", async (original) => {
+  const actual = await original<typeof import("../../lib/ui-placements-client")>();
+  const fixture = await import("../assistant/task-story-placements.test-fixture");
+  const snapshot = { ...fixture.visibleTaskStoryPlacements,
+    layout: { owner: { kind: "hub_public", hub_scope: "tasks-test", manager_id: "assistant" }, revision: "tasks-test", baseline: [], overrides: [] },
+    recommendation: { digest: "tasks-test", baseline: [] },
+  } as unknown as PublicPlacements;
+  return { ...actual, usePublicUIPlacements: () => snapshot };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2438,7 +2449,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     act(() => root.render(<TaskDetailView taskId={detail.task.id} manager="team-mgr" />));
     await flush();
     await expect.poll(() => host.querySelector("[data-task-story-criteria]")).not.toBeNull();
-    expect(host.querySelector('[data-testid="task-criteria-list"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-criteria-list"]')).not.toBeNull();
     const criterion = host.querySelector<HTMLElement>("[data-task-story-criterion]")!;
     expect(criterion.getAttribute("data-story-confidence")).toBe("unknown");
     expect(criterion.textContent).toContain("Zero board requests");

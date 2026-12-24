@@ -2,22 +2,24 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
+import { CriterionLine } from "./CriterionLine";
 import { reset } from "../../lib/store";
 import type { TaskGlance } from "../../lib/task-glance";
 import { taskStory, type TaskStory as TaskStoryData } from "../../lib/task-story";
 import type { TodoJourney } from "../../lib/task-story-journey";
 import { fetchTodoJourney } from "../../lib/task-story-journey";
 import type { Todo } from "../../lib/todos";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { visibleTaskStoryPlacements } from "./task-story-placements.test-fixture";
 import {
-  TaskStoryCriteria,
-  TaskStoryDecision,
+  TaskStoryDiagramScene,
   TaskStoryJourney,
   TaskStoryJourneyProvider,
   TaskStoryLatestChange,
   TaskStoryScene,
+  TaskStoryServedCriteria,
   TaskStorySummary,
 } from "./TaskStory";
 
@@ -48,9 +50,21 @@ vi.mock("../../lib/task-story-journey", async (importOriginal) => {
   return { ...actual, fetchTodoJourney: vi.fn() };
 });
 
+const diagramHost = vi.hoisted(() => ({ visible: false }));
+vi.mock("../tasks/tasks-detail-toolbar-placements", async (original) => {
+  const actual = await original<typeof import("../tasks/tasks-detail-toolbar-placements")>();
+  const visible = { effective: ["web:regular", "web:compact"].map((scope) => ({
+    scope, region_id: actual.TASKS_DETAIL_TOOLBAR_REGION,
+    entries: [{ id: actual.TASKS_STORY_DIAGRAM, visibility: "pinned", binding: { hosts: ["web"] } }],
+  })) } as unknown as PublicPlacements;
+  return { ...actual, projectTasksDetailToolbar: (_: PublicPlacements | undefined, form: "regular" | "compact") =>
+    actual.projectTasksDetailToolbar(diagramHost.visible ? visible : undefined, form) };
+});
+
+const storyHost = vi.hoisted(() => ({ visible: true }));
 vi.mock("./task-story-placements", async (original) => {
   const actual = await original<typeof import("./task-story-placements")>();
-  return { ...actual, projectTaskStory: () => actual.projectTaskStory(visibleTaskStoryPlacements, "regular") };
+  return { ...actual, projectTaskStory: () => actual.projectTaskStory(storyHost.visible ? visibleTaskStoryPlacements : undefined, "regular") };
 });
 
 let host: HTMLDivElement;
@@ -64,6 +78,8 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
   vi.mocked(fetchTodoJourney).mockReset().mockResolvedValue(journey);
+  diagramHost.visible = false;
+  storyHost.visible = true;
 });
 
 afterEach(() => {
@@ -75,6 +91,22 @@ afterEach(() => {
 
 function render(node: ReactNode) {
   act(() => root.render(node));
+}
+
+function journeyScene(row: Todo) {
+  return <TaskStoryJourneyProvider todo={row}><TaskStoryJourney todo={row} /></TaskStoryJourneyProvider>;
+}
+
+function TaskStoryCriteria({ story }: { story: TaskStoryData; todo: Todo }) {
+  return <section data-task-story-criteria><ul>{story.criteria.map((criterion, index) => {
+    const { entry, confidence } = criterion;
+    const state = entry.mark === "dropped" ? t("task-story.criterion_dropped")
+      : entry.mark === "met" && confidence === "reported" ? t("task-story.criterion_reported_met")
+        : entry.mark === "met" && confidence === "unknown" ? t("task-story.criterion_met_unknown")
+          : entry.mark === "met" ? t("task-story.criterion_verified_short") : t(`criterion-review.acceptance_${entry.mark}`);
+    return <CriterionLine key={index} text={entry.criterion} mark={entry.mark} state={state} evidence={entry.evidence}
+      confidence={confidence} byline={t(`task-story.confidence_${confidence}`)} bylineAt={entry.at} />;
+  })}</ul></section>;
 }
 
 async function flush() {
@@ -133,29 +165,6 @@ describe("Task Story evidence presentation", () => {
     expect(host.querySelector("[data-task-story-as-of-unknown]")?.textContent).toBe("As of unknown");
     expect(host.querySelector("[data-task-story-latest]")?.textContent).toContain("Latest verified change: unknown");
     expect(host.querySelector("[data-task-story-as-of]")).toBeNull();
-  });
-
-  it("keeps decision facts and evidence read-only", () => {
-    const row = todo({
-      supervision: { supervisor: "main", state: "needs_user" },
-      ask: {
-        outcome: "decide",
-        verdict: "Needs your decision",
-        question: "Release now?",
-        recommend: "Hold",
-        cost_of_waiting: "One day later",
-        asked_at: at(3),
-        link: "https://example.com/release-evidence",
-      },
-    });
-    const story = taskStory({ todo: row, glance, now: NOW });
-    render(<TaskStoryDecision story={story} todoId={row.id} />);
-    const decision = host.querySelector<HTMLElement>("[data-task-story-decision]")!;
-    expect(decision.textContent).toContain("Release now?");
-    expect(decision.textContent).toContain("Recommended: Hold");
-    expect(decision.textContent).toContain("Impact of waiting: One day later");
-    expect(decision.querySelector("a[href='https://example.com/release-evidence']")).not.toBeNull();
-    expect(decision.querySelector("button")).toBeNull();
   });
 
   it("orders the scene, folds origin/prior decisions and keeps raw history out of material Journey", async () => {
@@ -235,7 +244,7 @@ describe("Task Story evidence presentation", () => {
       ...journey,
       events: [{ id: "merged-safe", at: at(2), category: "pr", code: "pr_merged", params: { pr_title: "PR safe" }, url: "", deep_link: "https://example.com/pull/safe" }],
     });
-    render(<TaskStoryJourney todo={todo()} />);
+    render(journeyScene(todo()));
     await flush();
     expect(host.querySelector("[data-task-story-event='pr_merged'] a[href='https://example.com/pull/safe']")).not.toBeNull();
   });
@@ -265,10 +274,10 @@ describe("Task Story evidence presentation", () => {
     const pending = deferred<TodoJourney>();
     vi.mocked(fetchTodoJourney).mockResolvedValueOnce(before).mockImplementationOnce(() => pending.promise);
     const row = todo({ updated_at: at(10) });
-    render(<TaskStoryJourney todo={row} />);
+    render(journeyScene(row));
     await flush();
     expect(host.textContent).toContain("PR before");
-    render(<TaskStoryJourney todo={{ ...row, updated_at: at(0) }} />);
+    render(journeyScene({ ...row, updated_at: at(0) }));
     expect(host.textContent).toContain("PR before");
     expect(host.textContent).not.toContain("Reading Journey history");
     await act(async () => {
@@ -338,10 +347,10 @@ describe("Task Story evidence presentation", () => {
     const after = { ...journey, events: [{ id: "after-error", at: at(1), category: "pr", code: "pr_merged", params: { pr_title: "PR after retry" } }] };
     vi.mocked(fetchTodoJourney).mockResolvedValueOnce(before).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(after);
     const row = todo({ updated_at: at(10) });
-    render(<TaskStoryJourney todo={row} />);
+    render(journeyScene(row));
     await flush();
     expect(host.textContent).toContain("PR before error");
-    render(<TaskStoryJourney todo={{ ...row, updated_at: at(0) }} />);
+    render(journeyScene({ ...row, updated_at: at(0) }));
     await flush();
     expect(host.textContent).toContain("PR before error");
     expect(host.querySelector("[role=alert]")?.textContent).toContain("offline");
@@ -353,9 +362,71 @@ describe("Task Story evidence presentation", () => {
     expect(host.querySelector("[role=alert]")).toBeNull();
   });
 
+  it("keeps served criterion evidence visible with default settings", async () => {
+    storyHost.visible = false;
+    const row = todo();
+    vi.mocked(fetchTodoJourney).mockResolvedValue({
+      ...journey,
+      story: {
+        task: { id: row.id, title: row.title, title_known: true, evidence: [] },
+        current: { status: "working", delivery_state: "unknown", evidence: [] },
+        next_action: { action: "verify_work", reason: "accepted_user_check", age_seconds: 0 },
+        criteria_known: true,
+        criteria: [{ criterion: "Proof is visible", state: "met", verification: "verified", by: "judge", at: at(1), evidence_text: "Proof remains visible", evidence: [] }],
+        blockers_known: true, blockers: [], pending_decision_known: true, pending_decision: null,
+        prior_decisions_known: true, prior_decisions: [], as_of: at(0), source_revision: "default-evidence", history_limits: [],
+      },
+    });
+    render(<TaskStoryJourneyProvider todo={row}><TaskStoryServedCriteria todo={row} glance={glance}>
+      {(served) => <TaskStoryCriteria todo={row} story={served ?? taskStory({ todo: row, glance, now: NOW })} />}
+    </TaskStoryServedCriteria></TaskStoryJourneyProvider>);
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>("[data-task-story-criterion] button")!.click());
+    expect(host.textContent).toContain("Proof remains visible");
+  });
+
+  it("does not render empty origin or history sections with default settings", async () => {
+    storyHost.visible = false;
+    render(<TaskStoryScene todo={todo()} glance={glance} />);
+    await flush();
+    expect(host.querySelector("[data-testid='task-story-origin']")).toBeNull();
+    expect(host.querySelector("[data-testid='task-story-history']")).toBeNull();
+  });
+
+  it("mounts the live diagram only when its placement is visible and clears hidden evidence filtering", async () => {
+    const row = todo();
+    const scene = () => <TaskStoryJourneyProvider todo={row}>
+      <TaskStoryDiagramScene todo={row} />
+      <TaskStoryJourney todo={row} />
+    </TaskStoryJourneyProvider>;
+    render(scene());
+    await flush();
+    expect(host.querySelector("[data-task-story-diagram]")).toBeNull();
+
+    diagramHost.visible = true;
+    render(scene());
+    await flush();
+    const request = host.querySelector<HTMLButtonElement>('[data-select-node="request"]')!;
+    expect(request).not.toBeNull();
+    act(() => request.click());
+    expect(host.querySelector("[data-task-story-event='created']")).not.toBeNull();
+
+    diagramHost.visible = false;
+    render(scene());
+    await flush();
+    expect(host.querySelector("[data-task-story-diagram]")).toBeNull();
+    expect(host.querySelector("[data-task-story-event='created']")).toBeNull();
+    expect(host.querySelector("[data-task-story-filtered]")).toBeNull();
+
+    diagramHost.visible = true;
+    render(scene());
+    await flush();
+    expect(host.querySelector('[data-select-node="request"]')?.getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("renders unavailable history as unknown", async () => {
     vi.mocked(fetchTodoJourney).mockResolvedValue(null);
-    render(<TaskStoryJourney todo={todo()} />);
+    render(journeyScene(todo()));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();

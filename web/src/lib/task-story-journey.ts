@@ -133,6 +133,8 @@ export interface TodoStoryPendingDecision {
 /** Optional additive #40024 projection. Absent on older hubs; no Web status model is derived from it. */
 export interface TodoServedStory {
   task: { id: string; title?: string; title_known: boolean; evidence: TodoStoryEvidence[] };
+  goal?: { text?: string; known: boolean; evidence: TodoStoryEvidence[] };
+  origin?: { known: boolean; reason?: string; request?: { text?: string }; evidence: TodoStoryEvidence[] };
   current: { status: string; delivery_state: string; delivery_at?: string; evidence: TodoStoryEvidence[] };
   next_action: TodoJourneyNextAction & { evidence?: TodoStoryEvidence[] };
   criteria_known: boolean;
@@ -144,6 +146,9 @@ export interface TodoServedStory {
   pending_decision?: TodoStoryPendingDecision | null;
   prior_decisions_known: boolean;
   prior_decisions: TodoStoryDecision[];
+  relations?: { from: string; to: string; relation: string; evidence: TodoStoryEvidence[] }[];
+  relations_known?: boolean;
+  relations_truncated?: boolean;
   as_of: string;
   source_revision: string;
   history_limits: string[];

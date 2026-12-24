@@ -1,9 +1,9 @@
-import { createContext, useContext, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { formatDate, t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { fetchTodoJourney, type TodoJourney, type TodoJourneyEvent } from "../../lib/task-story-journey";
-import { storyEvidenceURL, taskStory, taskStoryEventText, type StoryCriterion, type TaskStory } from "../../lib/task-story";
+import { storyEvidenceURL, taskStory, taskStoryEventText, type TaskStory } from "../../lib/task-story";
 import type { TaskGlance } from "../../lib/task-glance";
 import type { Todo } from "../../lib/todos";
 import type { TaskDetailRow } from "../../features/tasks/types";
@@ -11,9 +11,11 @@ import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import type { WebUIPlacementEntryID } from "../../lib/ui-placements-registry";
 import { Button, cx, useNow } from "../../ui/atoms";
+import { TaskStoryDiagram } from "../tasks/TaskStoryDiagram";
+import { deriveTaskStoryDiagram, resolveTaskStoryDiagramSelection, type TaskStoryDiagramSelection, type TaskStoryDiagramSlot } from "../tasks/task-story-diagram";
+import { taskStoryDiagramStory } from "../tasks/task-story-diagram-story";
+import { projectTasksDetailToolbar } from "../tasks/tasks-detail-toolbar-placements";
 import { DisclosureSection } from "../../ui/DisclosureSection";
-import { AcceptanceEvidence } from "./AcceptanceEvidence";
-import { CriterionHead, CRITERION_BODY } from "./CriterionLine";
 import { canRenderEvidenceLink, EvidenceLinks } from "./EvidenceLink";
 import {
   projectTaskStory,
@@ -23,7 +25,6 @@ import {
   TASK_STORY_REPORTED_CLAIM,
   TASK_STORY_SUMMARY_CHANGE,
   TASK_STORY_SCENE_CHANGE,
-  TASK_STORY_CRITERION_EVIDENCE,
   TASK_STORY_EVENT_EVIDENCE,
   TASK_STORY_HISTORY_EVENTS,
   TASK_STORY_ORIGIN_EVENT,
@@ -31,9 +32,6 @@ import {
   TASK_STORY_JOURNEY_BODY,
   TASK_STORY_SCENE_JOURNEY,
   TASK_STORY_SHARED_JOURNEY,
-  TASK_STORY_CONNECTED_VIEW,
-  TASK_STORY_CONNECTED_JOURNEY,
-  TASK_STORY_DECISION_EVIDENCE,
 } from "./task-story-placements";
 
 const FOLD = "flex min-h-9 w-full min-w-0 items-center gap-2 text-meta font-medium text-ink pointer-coarse:min-h-11";
@@ -138,6 +136,8 @@ interface SharedJourney {
   key: string;
   state: JourneyState;
   retry: () => void;
+  selectedNodeId: TaskStoryDiagramSlot | null;
+  selectNode: (node: TaskStoryDiagramSlot | null) => void;
 }
 
 const TaskStoryJourneyContext = createContext<SharedJourney | undefined>(undefined);
@@ -159,54 +159,13 @@ export function TaskStorySummary({ todo, glance, showStatus = false }: { todo: T
   </div>;
 }
 
-function confidenceLabel(criterion: StoryCriterion): string {
-  const { entry, confidence } = criterion;
-  if (entry.mark === "dropped") return t("task-story.criterion_dropped");
-  if (entry.mark === "met" && confidence === "verified") return t("task-story.criterion_verified_short");
-  if (entry.mark === "met" && confidence === "reported") return t("task-story.criterion_reported_met");
-  if (entry.mark === "met") return t("task-story.criterion_met_unknown");
-  return t(`criterion-review.acceptance_${entry.mark}`);
-}
-
-function TaskStoryCriterionRow({ todo, criterion }: { todo: Todo; criterion: StoryCriterion }) {
-  const [open, setOpen] = useState(false);
-  const bodyId = useId();
-  const { entry, confidence } = criterion;
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(ONE_PANE);
-  const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
-  return <li data-task-story-criterion data-story-confidence={confidence} className="min-w-0 py-1">
-    <CriterionHead text={entry.criterion} mark={entry.mark} state={confidenceLabel(criterion)} open={open}
-      toggleExpanded={() => setOpen(!open)} bodyId={bodyId} confidence={confidence} />
-    <div id={bodyId} hidden={!open} className={CRITERION_BODY}>
-      {open && <>
-        {storyPlacement.showCriterionEvidence &&
-          <AcceptanceEvidence todo={todo} entry={entry as import("../../lib/supervision").ChecklistEntry} placementId={TASK_STORY_CRITERION_EVIDENCE} />}
-        {!entry.evidence && !entry.artifacts?.length && <p>{t("task-glance.no_evidence")}</p>}
-        <p data-task-story-criterion-source className="mt-1 text-submeta text-ink-3">{t(`task-story.confidence_${confidence}`)}{entry.at && <> · <time dateTime={entry.at}>{formatDate(entry.at, { dateStyle: "medium", timeStyle: "short" })}</time></>}</p>
-      </>}
-    </div>
-  </li>;
-}
-
-export function TaskStoryCriteria({ todo, story, heading = true }: { todo: Todo; story: TaskStory; heading?: boolean }) {
-  if (story.criteria.length === 0) return <section data-task-story-criteria className="text-meta text-ink-3">
-    <span className="font-medium text-ink-2">{t("task-story.criteria")}</span> · {t("task-story.unknown")}
-  </section>;
-  return <section data-task-story-criteria className="min-w-0">
-    {heading && <h3 className="text-meta font-semibold text-ink-2">{t("task-story.criteria")}</h3>}
-    <ul className="mt-1 divide-y divide-line">{story.criteria.map((criterion, index) => <TaskStoryCriterionRow key={`${criterion.entry.criterion}:${index}`} todo={todo} criterion={criterion} />)}</ul>
-  </section>;
-}
-
-/** Core detail keeps its legacy criteria DOM for older hubs and uses the provider's served criteria when available. */
-export function TaskStoryServedCriteria({ todo, glance, children }: { todo: Todo; glance: TaskGlance; children: ReactNode }) {
+/** Core detail renders served criteria through its existing CriterionLine mount, with a legacy render-prop fallback. */
+export function TaskStoryServedCriteria({ todo, glance, children }: { todo: Todo; glance: TaskGlance; children: (served: TaskStory | undefined) => ReactNode }) {
   const now = useNow(60_000);
   const shared = useContext(TaskStoryJourneyContext);
   const journey = shared?.key === journeyKey(todo) && shared.state.status === "ready" ? shared.state.journey : undefined;
   const story = useMemo(() => taskStory({ todo, glance, journey, now }), [todo, glance, journey, now]);
-  if (story.criteriaKnown === undefined) return <>{children}</>;
-  return <TaskStoryCriteria todo={todo} story={story} heading={false} />;
+  return <>{children(story.criteriaKnown === undefined ? undefined : story)}</>;
 }
 
 function EventEvidence({ event, todoId }: { event: TodoJourneyEvent; todoId: string; placementId?: WebUIPlacementEntryID }) {
@@ -256,7 +215,28 @@ function useJourney(todo: Pick<Todo, "id" | "manager" | "updated_at">) {
 
 export function TaskStoryJourneyProvider({ todo, children }: { todo: Todo; children: ReactNode }) {
   const { state, retry } = useJourney(todo);
-  return <TaskStoryJourneyContext.Provider value={{ key: journeyKey(todo), state, retry }}>{children}</TaskStoryJourneyContext.Provider>;
+  const key = journeyKey(todo);
+  const [selected, setSelected] = useState<{ key: string; node: TaskStoryDiagramSlot } | null>(null);
+  const selectedNodeId = selected?.key === key ? selected.node : null;
+  const selectNode = (node: TaskStoryDiagramSlot | null) => setSelected(node ? { key, node } : null);
+  return <TaskStoryJourneyContext.Provider value={{ key, state, retry, selectedNodeId, selectNode }}>{children}</TaskStoryJourneyContext.Provider>;
+}
+
+export function TaskStoryDiagramScene({ todo }: { todo: Todo }) {
+  const shared = useContext(TaskStoryJourneyContext);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(ONE_PANE);
+  const visible = projectTasksDetailToolbar(publicPlacements, narrow ? "compact" : "regular").showStoryDiagram;
+  const matches = shared?.key === journeyKey(todo);
+  const selectedNodeId = matches && visible ? shared.selectedNodeId : null;
+  useEffect(() => {
+    if (matches && !visible && shared.selectedNodeId) shared.selectNode(null);
+  }, [matches, visible, shared]);
+  const journey = matches && shared.state.status === "ready" ? shared.state.journey : undefined;
+  const story = useMemo(() => taskStoryDiagramStory(todo, journey), [todo, journey]);
+  if (!matches || !shared || !visible || shared.state.status !== "ready") return null;
+  return <TaskStoryDiagram story={story} connected={!shared.state.error} narrow={narrow}
+    selectedNodeId={selectedNodeId} onSelectNode={(selection) => shared.selectNode(selection?.node_id ?? null)} />;
 }
 
 function JourneyError({ error, retry }: { error: unknown; retry: () => void }) {
@@ -266,7 +246,7 @@ function JourneyError({ error, retry }: { error: unknown; retry: () => void }) {
   </div>;
 }
 
-function JourneyBody({ todo, state, retry }: { todo: Todo; state: JourneyState; retry: () => void; placementId?: WebUIPlacementEntryID }) {
+function JourneyBody({ todo, state, retry, selection }: { todo: Todo; state: JourneyState; retry: () => void; placementId?: WebUIPlacementEntryID; selection?: TaskStoryDiagramSelection | null }) {
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(ONE_PANE);
   const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
@@ -275,33 +255,31 @@ function JourneyBody({ todo, state, retry }: { todo: Todo; state: JourneyState; 
   const refreshError = state.error !== undefined && <JourneyError error={state.error} retry={retry} />;
   if (!state.journey || state.journey.events.length === 0) return <>{refreshError}<p data-task-story-history-unknown data-story-confidence="unknown" className="text-meta text-ink-3">{t("task-story.history_unknown")}</p></>;
   const story = taskStory({ todo, journey: state.journey, now: Date.now() });
+  const candidates = selection ? state.journey?.events ?? [] : story.history;
+  const history = selection ? candidates.filter((event) =>
+    selection.evidence_ids.includes(event.id) || (event.ref !== undefined && selection.evidence_ids.includes(event.ref))) : candidates;
   return <>
     {refreshError}
-    {story.history.length > 0 && storyPlacement.showHistoryEvents
-      ? <EventList events={story.history} todoId={todo.id} placementId={TASK_STORY_HISTORY_EVENTS} />
-      : story.history.length > 0 ? null : <p className="text-meta text-ink-3">{t("task-story.no_material_history")}</p>}
+    {history.length > 0 && storyPlacement.showHistoryEvents
+      ? <EventList events={history} todoId={todo.id} placementId={TASK_STORY_HISTORY_EVENTS} />
+      : history.length > 0 ? null : <p data-task-story-filtered={selection ? "" : undefined} className="text-meta text-ink-3">{t("task-story.no_material_history")}</p>}
     {story.historyLimits.length > 0 && <p data-task-story-history-limits className="mt-2 text-label text-ink-3">{t("task-story.history_limited")} · {story.historyLimits.map((limit) => t(["reopens_latest_only", "reviews_bounded", "field_edits_unavailable", "run_outcomes_from_current_links", "run_activity_from_current_sessions", "topology_current_only"].includes(limit) ? `task-story.history_limit_${limit}` : "task-story.history_limit_unknown")).join(" · ")}</p>}
   </>;
 }
 
-function TaskStoryJourneyView({ todo, state, retry }: { todo: Todo; state: JourneyState; retry: () => void; placementId?: WebUIPlacementEntryID }) {
+function TaskStoryJourneyView({ todo, state, retry, selectedNodeId }: { todo: Todo; state: JourneyState; retry: () => void; placementId?: WebUIPlacementEntryID; selectedNodeId?: TaskStoryDiagramSlot | null }) {
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(ONE_PANE);
   const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
+  const showDiagram = projectTasksDetailToolbar(publicPlacements, narrow ? "compact" : "regular").showStoryDiagram;
+  const selection = showDiagram && selectedNodeId && state.status === "ready"
+    ? resolveTaskStoryDiagramSelection(deriveTaskStoryDiagram(taskStoryDiagramStory(todo, state.journey), { narrow }), selectedNodeId)
+    : null;
+  if (!storyPlacement.showJourneyBody) return null;
   return <section data-task-story-history data-testid="task-story-history" className="min-w-0 rounded-control bg-surface p-3 shadow-hairline">
     <h3 className="mb-1 text-meta font-semibold text-ink-2">{t("task-story.history")}</h3>
-    {storyPlacement.showJourneyBody && <JourneyBody todo={todo} state={state} retry={retry} placementId={TASK_STORY_JOURNEY_BODY} />}
+    <JourneyBody todo={todo} state={state} retry={retry} selection={selection} placementId={TASK_STORY_JOURNEY_BODY} />
   </section>;
-}
-
-function ConnectedTaskStoryJourney({ todo }: { todo: Todo; placementId?: WebUIPlacementEntryID }) {
-  const { state, retry } = useJourney(todo);
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(ONE_PANE);
-  const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
-  return storyPlacement.showConnectedView
-    ? <TaskStoryJourneyView todo={todo} state={state} retry={retry} placementId={TASK_STORY_CONNECTED_VIEW} />
-    : null;
 }
 
 /** Material Journey history only; conversation rounds and raw tool logs stay in their existing surfaces. */
@@ -310,11 +288,9 @@ export function TaskStoryJourney({ todo }: { todo: Todo }) {
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(ONE_PANE);
   const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
-  if (shared?.key === journeyKey(todo)) return storyPlacement.showSharedJourney
-    ? <TaskStoryJourneyView todo={todo} state={shared.state} retry={shared.retry} placementId={TASK_STORY_SHARED_JOURNEY} />
-    : null;
-  return storyPlacement.showConnectedJourney
-    ? <ConnectedTaskStoryJourney todo={todo} placementId={TASK_STORY_CONNECTED_JOURNEY} />
+  if (shared?.key !== journeyKey(todo)) return null;
+  return storyPlacement.showSharedJourney
+    ? <TaskStoryJourneyView todo={todo} state={shared.state} retry={shared.retry} selectedNodeId={shared.selectedNodeId} placementId={TASK_STORY_SHARED_JOURNEY} />
     : null;
 }
 
@@ -336,7 +312,9 @@ export function TaskStoryScene({ todo, glance, current, description, decision, c
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(ONE_PANE);
   const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
-  const hasOrigin = Boolean(origin || story.origin || story.priorDecisions.length);
+  const showOrigin = Boolean(story.origin && storyPlacement.showOriginEvent);
+  const showPriorDecisions = story.priorDecisions.length > 0 && storyPlacement.showPriorDecisions;
+  const hasOrigin = Boolean(origin || showOrigin || showPriorDecisions);
   return <div data-task-story-scene className="min-w-0 space-y-3">
     <section className="min-w-0 space-y-2">
       {current}
@@ -346,35 +324,19 @@ export function TaskStoryScene({ todo, glance, current, description, decision, c
       {description}
     </section>
     {decision}
-    {criteria !== undefined ? criteria : <TaskStoryCriteria todo={todo} story={story} />}
+    {criteria}
     {hasOrigin && <DisclosureSection testId="task-story-origin" lazy headerClassName={FOLD}
       header={t("task-story.origin_decisions", { count: story.priorDecisions.length })} bodyClassName="space-y-2 pb-2 pl-5">
       {origin}
-      {story.origin && storyPlacement.showOriginEvent &&
+      {showOrigin && story.origin &&
         <EventList events={[story.origin]} todoId={todo.id} placementId={TASK_STORY_ORIGIN_EVENT} />}
-      {story.priorDecisions.length > 0 && storyPlacement.showPriorDecisions &&
+      {showPriorDecisions &&
         <EventList events={story.priorDecisions} todoId={todo.id} placementId={TASK_STORY_PRIOR_DECISIONS} />}
     </DisclosureSection>}
-    <section data-task-story-history data-testid="task-story-history" className="min-w-0">
+    {storyPlacement.showSceneJourney && <section data-task-story-history data-testid="task-story-history" className="min-w-0">
       <h3 className="mb-1 text-meta font-semibold text-ink-2">{t("task-story.history")}</h3>
-      {storyPlacement.showSceneJourney && <JourneyBody todo={todo} state={state} retry={retry} placementId={TASK_STORY_SCENE_JOURNEY} />}
-    </section>
+      <JourneyBody todo={todo} state={state} retry={retry} placementId={TASK_STORY_SCENE_JOURNEY} />
+    </section>}
     {children}
   </div>;
-}
-
-/** Read-only decision facts for focused Story consumers. The normal tray renders its existing DecisionRow instead. */
-export function TaskStoryDecision({ story, todoId }: { story: TaskStory; todoId: string }) {
-  const decision = story.decision;
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(ONE_PANE);
-  const storyPlacement = projectTaskStory(publicPlacements, narrow ? "compact" : "regular");
-  if (!decision) return null;
-  return <section data-task-story-decision className="space-y-1 rounded-control bg-field p-3 text-meta">
-    <p className="font-medium text-ink">{decision.text}</p>
-    {decision.impact && <p className="text-ink-2">{t("task-story.impact", { impact: decision.impact })}</p>}
-    {decision.recommendation && <p className="text-ink-2">{t("task-story.recommendation", { recommendation: decision.recommendation })}</p>}
-    {storyPlacement.showDecisionEvidence &&
-      <EvidenceLinks ask={decision.ask} todoId={todoId} placementId={TASK_STORY_DECISION_EVIDENCE} />}
-  </section>;
 }

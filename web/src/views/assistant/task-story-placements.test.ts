@@ -28,6 +28,6 @@ describe("Task Story placement projection", () => {
     expect(projected.showClaimLink).toBe(true);
     expect(projected.showLatestClaim).toBe(false);
     expect(Object.values(projected).filter(Boolean)).toHaveLength(1);
-    expect(TASK_STORY_PLACEMENT_IDS).toHaveLength(17);
+    expect(TASK_STORY_PLACEMENT_IDS).toHaveLength(14);
   });
 });

@@ -56,7 +56,7 @@ export function CriterionLine({ text, mark, state, evidence, confidence, byline,
     : mark === "met" && confidence === "unknown" ? t("task-story.criterion_met_unknown")
       : mark === "met" && confidence === "verified" ? t("task-story.criterion_verified_short") : state;
   return (
-    <li className="min-w-0" data-mark={mark} data-story-confidence={confidence}>
+    <li className="min-w-0" data-task-story-criterion data-mark={mark} data-story-confidence={confidence}>
       <CriterionHead text={text} mark={mark} state={shownState} open={open} toggleExpanded={() => setOpen(!open)} bodyId={bodyId} confidence={confidence} />
       <div id={bodyId} hidden={!open} className={CRITERION_BODY}>{open && <>
         <div>{evidence || t("task-glance.no_evidence")}</div>

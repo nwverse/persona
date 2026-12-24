@@ -178,6 +178,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskStory.tsx": taskStoryPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailHeaderContext.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailView.tsx": tasksDetailToolbarPlacementBinding,
+  "core/tasks.detail-toolbar:web/src/views/tasks/TaskStoryDiagram.tsx": tasksDetailToolbarPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/TerminalPanel.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/terminal/PaneActions.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/terminal/ShellPage.tsx": terminalActionsPlacementBinding,
