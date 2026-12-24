@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -334,7 +335,7 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 // once at most, and not in its first 13 hours.
 func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, posts, _ := conclusionServiceOn(t, &memStore{}, false)
+		s, f, todo, posts, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, false)
 		on := rapid.Bool().Draw(rt, "a briefing is on")
 		briefingOn(s, on)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
