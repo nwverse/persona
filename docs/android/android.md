@@ -8,6 +8,23 @@ minSdk 30 (Android 11), compileSdk 37, targetSdk 37. The UI comes in three langu
 In one sentence: on an Android phone, see the Agents in the engine of each of your computers (herdr, Herdr App, Orca, Tern or Paseo, one per computer, `docs/integrations/engines.md`), send messages, answer questions / approve plans / grant permissions, and press the options of terminal dialogs,
 without any push account.
 
+## Native Agent console templates (#40371)
+
+Settings › Agents › **Templates** (also discoverable via Settings search) imports the shared `persona_template: 1`
+link, base64url payload, or JSON (`NativeTemplates.kt`, `NativeTemplatesScreen.kt`, aligned with iOS #17129). The native
+preview separates `Will change`, `Already set`, and `Not applied` (hub navigation, extension, and assistant-settings
+parts) and never writes on import or link open. Applying the Agent console template (`browser.main_chat: "plain"`,
+`browser.agents_view: "active"`, `browser.settings_view: "short"`) persists the opt-in choice locally on this device in
+`NativeTemplateStore` (`SharedPreferences`, never synced to a hub or other devices); **Default** restores the standard
+Persona shell. Until a template is applied, the default Android UI is unchanged.
+
+When active, the console provides three native tabs: **Main chat**, **Agents** (with a **Running / External** segment
+inside Agents, defaulting to Running and listing live terminal Agents on online computers grouped by computer), and
+**Settings** (common categories plus **More Settings**, while search still finds every category). **Main chat** in plain
+mode keeps owner questions, replies, live work, and pending cards waiting on the owner while hiding finished background
+supervision rounds and briefing/day/inbox-suggestion feed lines. Shared `persona://template?template=…` and
+`…/settings?…&template=…` deep links open the Templates preview without applying automatically.
+
 ## Current implementation
 
 The body of this page was checked against commit `f3a13fdb7672927197cb8ac38bccb9c65671677b` of 2026-10-31. The current code is the multi-module redesign; per-item status is in [Android P0 status](../archive/android/android-p0-status.md). Verification records of the old version stay further down and do not count as acceptance of this version.

@@ -1,6 +1,7 @@
 import Foundation
 import LoomCore
 import PersonaMacKit
+import PersonaMacLoom
 import ServiceManagement
 
 /// Preferences stored locally on this Mac.
@@ -13,7 +14,7 @@ final class MacSettings {
     }
 
     static let conversationTreeSetting = "conversationTree"
-    private static let conversationTreeKey = "sidebar.conversationTree"
+    private static let conversationTreeKey = ConversationSidebar.conversationTreeKey
     static let switches = ["launchAtLogin", "island", "notifications", "closeToMenuBar", "dictation", "dictationPaste", conversationTreeSetting]
     static let choices: [String: [String]] = [
         "dictationKey": DictationKey.allCases.map(\.rawValue),
@@ -23,7 +24,7 @@ final class MacSettings {
     var island: Bool { defaults.object(forKey: "island") as? Bool ?? true }
     var notifications: Bool { defaults.object(forKey: "notifications") as? Bool ?? true }
     var closeToMenuBar: Bool { defaults.object(forKey: "closeToMenuBar") as? Bool ?? true }
-    private(set) lazy var conversationTree = defaults.object(forKey: Self.conversationTreeKey) as? Bool ?? true
+    private(set) lazy var conversationTree = ConversationSidebar.readConversationTreeEnabled(defaults: defaults)
     var launchAtLogin: Bool { SMAppService.mainApp.status == .enabled }
     /// Off until turned on: it needs the microphone and speech recognition, and Accessibility to paste.
     var dictation: Bool { defaults.object(forKey: "dictation") as? Bool ?? false }
