@@ -1,11 +1,13 @@
 package settings
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestMeetingCompanionDefaultsAndProjection(t *testing.T) {
@@ -89,5 +91,81 @@ func TestDecodeMeetingCompanionPatch(t *testing.T) {
 				t.Fatalf("got (%q, %v), want code %q and error", gotCode, gotErr, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestMeetingCompanionSettingsToolGetSet(t *testing.T) {
+	ctx := context.Background()
+	var state MeetingCompanionSettings
+	read := func(context.Context) MeetingCompanionSettings { return state }
+	save := func(_ context.Context, mutate func(*MeetingCompanionSettings)) error {
+		mutate(&state)
+		return nil
+	}
+	hasStore := func() bool { return true }
+
+	if got, err := MeetingCompanionSettingGet(MeetingLiveExplainerKey, read)(ctx); err != nil || got != "false" {
+		t.Fatalf("get explainer = (%q, %v), want (false, nil)", got, err)
+	}
+	if got, err := MeetingCompanionSettingGet(MeetingLiveExplainerContextKey, read)(ctx); err != nil || got != "(none)" {
+		t.Fatalf("get context = (%q, %v), want ((none), nil)", got, err)
+	}
+	if got, err := MeetingCompanionSettingGet(MeetingPrivateAskEnabledKey, read)(ctx); err != nil || got != "true" {
+		t.Fatalf("get private_ask_enabled = (%q, %v), want (true, nil)", got, err)
+	}
+	if got, err := MeetingCompanionSettingGet(MeetingPrivateAskModeKey, read)(ctx); err != nil || got != "direct" {
+		t.Fatalf("get private_ask_mode = (%q, %v), want (direct, nil)", got, err)
+	}
+
+	// Unchanged value returns summary without cardText/apply.
+	summary, card, apply, err := SetMeetingCompanionSetting(ctx, MeetingLiveExplainerKey, json.RawMessage(`false`), read, hasStore, save)
+	if err != nil || card != nil || apply != nil || !strings.Contains(summary, "unchanged") {
+		t.Fatalf("unchanged explainer = (%q, %v, %v, %v)", summary, card != nil, apply != nil, err)
+	}
+
+	// Flip explainer to true.
+	_, card, apply, err = SetMeetingCompanionSetting(ctx, MeetingLiveExplainerKey, json.RawMessage(`true`), read, hasStore, save)
+	if err != nil || card == nil || apply == nil {
+		t.Fatalf("set explainer true failed: err=%v", err)
+	}
+	if text := card(i18n.En); !strings.Contains(text, "true") {
+		t.Fatalf("explainer card text = %q", text)
+	}
+	if msg, err := apply(ctx); err != nil || !strings.Contains(msg, "true") {
+		t.Fatalf("apply explainer = (%q, %v)", msg, err)
+	}
+	if !MeetingLiveExplainerOn(state) {
+		t.Fatal("explainer was not saved as true")
+	}
+
+	// Set context & mode.
+	_, card, apply, err = SetMeetingCompanionSetting(ctx, MeetingLiveExplainerContextKey, json.RawMessage(`"  Distributed systems  "`), read, hasStore, save)
+	if err != nil || card == nil || apply == nil {
+		t.Fatalf("set context failed: err=%v", err)
+	}
+	if _, err := apply(ctx); err != nil {
+		t.Fatalf("apply context: %v", err)
+	}
+	if got, _ := MeetingCompanionSettingGet(MeetingLiveExplainerContextKey, read)(ctx); got != "Distributed systems" {
+		t.Fatalf("saved context = %q", got)
+	}
+
+	_, card, apply, err = SetMeetingCompanionSetting(ctx, MeetingPrivateAskModeKey, json.RawMessage(`"main_chat"`), read, hasStore, save)
+	if err != nil || card == nil || apply == nil {
+		t.Fatalf("set mode failed: err=%v", err)
+	}
+	if _, err := apply(ctx); err != nil {
+		t.Fatalf("apply mode: %v", err)
+	}
+	if got, _ := MeetingCompanionSettingGet(MeetingPrivateAskModeKey, read)(ctx); got != "main_chat" {
+		t.Fatalf("saved mode = %q", got)
+	}
+
+	// Invalid values are rejected.
+	if _, _, _, err := SetMeetingCompanionSetting(ctx, MeetingPrivateAskEnabledKey, json.RawMessage(`"yes"`), read, hasStore, save); err == nil {
+		t.Fatal("expected error for string bool")
+	}
+	if _, _, _, err := SetMeetingCompanionSetting(ctx, MeetingPrivateAskModeKey, json.RawMessage(`"bogus"`), read, hasStore, save); err == nil {
+		t.Fatal("expected error for bogus mode")
 	}
 }

@@ -1,8 +1,13 @@
 package settings
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -269,4 +274,159 @@ func ParseMeetingPrivateAskModeSetting(raw json.RawMessage) (string, error) {
 		return "", i18n.Err("assistant-meeting.bad_private_ask_mode")
 	}
 	return strings.TrimSpace(mode), nil
+}
+
+// MeetingCompanionSettingKeys lists the manager catalog keys bound for meeting companion settings.
+func MeetingCompanionSettingKeys() []string {
+	return []string{
+		MeetingLiveExplainerKey,
+		MeetingLiveExplainerContextKey,
+		MeetingPrivateAskEnabledKey,
+		MeetingPrivateAskModeKey,
+	}
+}
+
+func meetingCompanionOrNone(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "(none)"
+	}
+	return s
+}
+
+// MeetingCompanionSettingGet builds the persona_settings getter for one meeting companion key.
+func MeetingCompanionSettingGet(key string, read func(context.Context) MeetingCompanionSettings) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		c := read(ctx)
+		switch key {
+		case MeetingLiveExplainerKey:
+			return strconv.FormatBool(MeetingLiveExplainerOn(c)), nil
+		case MeetingLiveExplainerContextKey:
+			return meetingCompanionOrNone(MeetingLiveExplainerContext(c)), nil
+		case MeetingPrivateAskEnabledKey:
+			return strconv.FormatBool(MeetingPrivateAskEnabled(c)), nil
+		case MeetingPrivateAskModeKey:
+			return MeetingPrivateAskMode(c), nil
+		default:
+			return "", fmt.Errorf("unknown meeting companion setting %q", key)
+		}
+	}
+}
+
+// SetMeetingCompanionSetting prepares a persona_settings change for one meeting companion key.
+func SetMeetingCompanionSetting(
+	ctx context.Context,
+	key string,
+	raw json.RawMessage,
+	read func(context.Context) MeetingCompanionSettings,
+	hasStore func() bool,
+	save func(context.Context, func(*MeetingCompanionSettings)) error,
+) (summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) {
+	c := read(ctx)
+	switch key {
+	case MeetingLiveExplainerKey, MeetingPrivateAskEnabledKey:
+		trimmed := bytes.TrimSpace(raw)
+		if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
+			return "", nil, nil, errors.New("value must be true or false")
+		}
+		next, _ := strconv.ParseBool(string(trimmed))
+		before := MeetingLiveExplainerOn(c)
+		msgKey := "assistant-settings_tool.change_meeting_live_explainer"
+		if key == MeetingPrivateAskEnabledKey {
+			before = MeetingPrivateAskEnabled(c)
+			msgKey = "assistant-settings_tool.change_meeting_private_ask_enabled"
+		}
+		if next == before {
+			return key + " is unchanged", nil, nil, nil
+		}
+		if !hasStore() {
+			return "", nil, nil, errors.New("no database on this hub")
+		}
+		cardText = func(l i18n.Lang) string {
+			return i18n.T(l, msgKey, i18n.Args{"before": strconv.FormatBool(before), "after": strconv.FormatBool(next)})
+		}
+		apply = func(ctx context.Context) (string, error) {
+			if err := save(ctx, func(dst *MeetingCompanionSettings) {
+				if key == MeetingLiveExplainerKey {
+					dst.MeetingLiveExplainer = &next
+				} else {
+					dst.MeetingPrivateAskEnabled = &next
+				}
+			}); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s is %v now.", key, next), nil
+		}
+		return "", cardText, apply, nil
+
+	case MeetingLiveExplainerContextKey:
+		cleaned, err := ParseMeetingExplainerContextSetting(raw)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		before := MeetingLiveExplainerContext(c)
+		if cleaned == before {
+			return key + " is unchanged", nil, nil, nil
+		}
+		if !hasStore() {
+			return "", nil, nil, errors.New("no database on this hub")
+		}
+		cardText = func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_meeting_live_explainer_context", i18n.Args{
+				"before": meetingCompanionOrNone(before),
+				"after":  meetingCompanionOrNone(cleaned),
+			})
+		}
+		apply = func(ctx context.Context) (string, error) {
+			if err := save(ctx, func(dst *MeetingCompanionSettings) { dst.MeetingLiveExplainerContext = &cleaned }); err != nil {
+				return "", err
+			}
+			return key + " updated.", nil
+		}
+		return "", cardText, apply, nil
+
+	case MeetingPrivateAskModeKey:
+		mode, err := ParseMeetingPrivateAskModeSetting(raw)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		before := MeetingPrivateAskMode(c)
+		if mode == before {
+			return key + " is unchanged", nil, nil, nil
+		}
+		if !hasStore() {
+			return "", nil, nil, errors.New("no database on this hub")
+		}
+		label := func(l i18n.Lang, m string) string {
+			return i18n.T(l, "assistant-settings_tool.meeting_private_ask_mode_"+m)
+		}
+		cardText = func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_meeting_private_ask_mode", i18n.Args{
+				"before": label(l, before),
+				"after":  label(l, mode),
+			})
+		}
+		apply = func(ctx context.Context) (string, error) {
+			if err := save(ctx, func(dst *MeetingCompanionSettings) { dst.MeetingPrivateAskMode = &mode }); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s is %s now.", key, mode), nil
+		}
+		return "", cardText, apply, nil
+
+	default:
+		return "", nil, nil, fmt.Errorf("unknown meeting companion setting %q", key)
+	}
+}
+
+// MeetingCompanionSettingSet builds the persona_settings setter adapted for the root assistant package.
+func MeetingCompanionSettingSet[C any](
+	key string,
+	read func(context.Context) MeetingCompanionSettings,
+	hasStore func() bool,
+	save func(context.Context, func(*MeetingCompanionSettings)) error,
+	adapt func(string, func(i18n.Lang) string, func(context.Context) (string, error), error) (C, error),
+) func(context.Context, json.RawMessage) (C, error) {
+	return func(ctx context.Context, raw json.RawMessage) (C, error) {
+		return adapt(SetMeetingCompanionSetting(ctx, key, raw, read, hasStore, save))
+	}
 }
