@@ -59,16 +59,20 @@ func (t collabTransport) checkTurn(ctx context.Context, req collabwire.TurnDispa
 	return collabport.ErrStaleTurnPermit
 }
 
+// DispatchTurn asks the owner and, once approved, sends: nothing leaves without the approval.
 func (t collabTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (collabwire.TurnDispatchOutput, error) {
-	var empty collabwire.TurnDispatchOutput
-	live := func(check context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return t.checkTurn(check, req)
+	dispatch, err := t.ApproveTurn(ctx, req)
+	if err != nil {
+		return collabwire.TurnDispatchOutput{}, err
 	}
-	if err := live(ctx); err != nil {
-		return empty, err
+	return dispatch(ctx)
+}
+
+// ApproveTurn waits for the owner's answer to this one send. The executor calls it on its own, so the owner's time
+// does not count against the turn (collab.TurnApprover); what it returns sends req and nothing else.
+func (t collabTransport) ApproveTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (func(context.Context) (collabwire.TurnDispatchOutput, error), error) {
+	if err := t.checkTurn(ctx, req); err != nil {
+		return nil, err
 	}
 	m := req.Member
 	send := t.h.opts.DispatchCollabTurn
@@ -76,19 +80,19 @@ func (t collabTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDi
 	switch m.Binding.EndpointKind {
 	case collabwire.BindingEndpointKindPersonaConversation:
 		if m.Kind != collabwire.ParticipantKindPersonaAgent && m.Kind != collabwire.ParticipantKindLeaderAgent {
-			return empty, errCollabValue
+			return nil, errCollabValue
 		}
 	case collabwire.BindingEndpointKindCodingA2a:
 		a := m.Binding.AgentRef
 		if m.Kind != collabwire.ParticipantKindCodingAgent || a == nil || a.Machine == "" || a.Session == "" {
-			return empty, errCollabValue
+			return nil, errCollabValue
 		}
 		target = string(a.Machine) + "/" + string(a.Session)
 	default:
-		return empty, collabport.ErrUnreachableMember
+		return nil, collabport.ErrUnreachableMember
 	}
 	if send == nil || strings.TrimSpace(target) == "" || !collabwire.PermitMatches(req.Context.Permit, req.Permit) {
-		return empty, collabport.ErrUnreachableMember
+		return nil, collabport.ErrUnreachableMember
 	}
 	// The interaction is private: its preview contains the exact scoped prompt,
 	// and must not be mirrored to a channel or auto-approved by an Agent.
@@ -98,11 +102,11 @@ func (t collabTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDi
 		Text   string                        `json:"text"`
 	}{req.Permit, m.Binding, req.Prompt})
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	expires, ok := ctx.Deadline()
 	if !ok || !time.Now().Before(expires) {
-		return empty, context.DeadlineExceeded
+		return nil, context.DeadlineExceeded
 	}
 	summary := i18n.T(t.h.userLang(), "hub-collab.send", i18n.Args{
 		"group": req.Context.GroupName, "member": m.DisplayName, "target": target,
@@ -115,16 +119,24 @@ func (t collabTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDi
 		CreatedAt: time.Now().UTC(), ExpiresAt: expires.UTC(),
 	})
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	if r.UserDenied() && !r.Remembered {
-		return empty, collabport.ErrDispatchDenied
+		return nil, collabport.ErrDispatchDenied
 	}
 	if !r.UserAllowed() || r.Remembered || r.Always || r.AlwaysAllow != nil || r.Reason != "" || r.EditedText != "" {
-		return empty, errCollabUnavailable
+		return nil, errCollabUnavailable
 	}
-	if err := live(ctx); err != nil {
-		return empty, err
-	}
-	return send(ctx, req, live)
+	return func(ctx context.Context) (collabwire.TurnDispatchOutput, error) {
+		live := func(check context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return t.checkTurn(check, req)
+		}
+		if err := live(ctx); err != nil {
+			return collabwire.TurnDispatchOutput{}, err
+		}
+		return send(ctx, req, live)
+	}, nil
 }

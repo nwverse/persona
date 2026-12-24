@@ -149,6 +149,37 @@ func TestCollabRequiresFreshOwnerApproval(t *testing.T) {
 	}
 }
 
+// The approval card outlives the run's five-minute limit: the owner's time is not the Agent's.
+func TestCollabApprovalCardOutlivesTheRunLimit(t *testing.T) {
+	h := newTestManager(t)
+	h.store = newMemStore()
+	t.Cleanup(h.stopCollab)
+	tok := deviceToken("phone", roleFull)
+	yes := true
+	var open time.Duration
+	h.opts.Ask = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
+		open = time.Until(ix.ExpiresAt)
+		return proto.Resolution{Allow: &yes}, nil
+	}
+	h.opts.DispatchCollabTurn = func(ctx context.Context, _ collabwire.TurnDispatchRequest, live func(context.Context) error) (collabwire.TurnDispatchOutput, error) {
+		if due, ok := ctx.Deadline(); !ok || time.Until(due) > 5*time.Minute {
+			t.Errorf("the member's turn is due %v, want within the run's five minutes", due)
+		}
+		return collabwire.TurnDispatchOutput{Text: "done"}, live(ctx)
+	}
+	mux := h.routes()
+	call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":true}`)
+	_, created := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, `{"name":"Review","members":[{"participant_id":"lead","display_name":"Lead","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation","conversation_id":"c-lead"}}]}`)
+	groupID := created["group"].(map[string]any)["id"].(string)
+	if code, out := call(t, mux, http.MethodPost, "/api/v1/messaging/collab/conversations/"+groupID+"/messages", tok, `{"client_id":"start","text":"@lead review this"}`); code != http.StatusOK {
+		t.Fatalf("send: %d %v", code, out)
+	}
+	h.collab.executor.Wait()
+	if open < 14*time.Minute {
+		t.Fatalf("the card stays open for %v, want about fifteen minutes", open)
+	}
+}
+
 // A roundtable started from the web: the chair's members speak in order, one turn each, through their transports.
 func TestCollabRoundtableRoute(t *testing.T) {
 	h := newTestManager(t)
