@@ -84,8 +84,9 @@ import Observation
     /// The tree's live filed sessions, one observable box per direction (`takeFiled`): a filed session's turn redraws
     /// only the rows of its own direction, never the tree's readers (P5).
     @ObservationIgnored private var filed: [String: FiledBox] = [:]
-    /// The same sessions as only which ones each direction lists: what the sidebar's Recent leaves out. Set when that
-    /// changes, not for a turn's state, so the sidebar is not drawn again by every step of one (P5).
+    /// Which of Persona's conversations each direction lists: what the sidebar's Recent leaves out. Never an Agent, which
+    /// Recent has none of, and set only when one comes or goes: the tree lists the working and the waiting ones, so a
+    /// chat's turn starting or ending draws the sidebar again, as it does anyway, and an Agent's never does (P5).
     private(set) var filedChats: [String: Set<FiledChat>] = [:]
     /// What this run read of each direction (memory only), so a page opened again while the hub is out of reach still
     /// draws it (as Offline · time). Dropped after this device's writes, which make it stale.
@@ -485,33 +486,26 @@ import Observation
     }
 
     private func noteFiledChats() {
-        let now = filed.compactMapValues { b in b.sessions.isEmpty ? nil : Set(b.sessions.map(FiledChat.init)) }
+        let now = filed.compactMapValues { b -> Set<FiledChat>? in
+            let chats = b.sessions.filter { $0.assistant == true }
+            return chats.isEmpty ? nil : Set(chats.map { FiledChat(machineID: $0.machineID, sessionID: $0.sessionID) })
+        }
         if filedChats != now { filedChats = now }
     }
 }
 
-/// Which session a direction lists, without its state (`DirectionFilings.filedChats`).
+/// Which of Persona's conversations a direction lists, without its state (`DirectionFilings.filedChats`).
 nonisolated struct FiledChat: Hashable, Sendable {
     var machineID: String
     var sessionID: String
-    /// One of Persona's own conversations, which the hub names by the assistant's computer wherever it runs now.
-    var assistant: Bool
 
-    init(machineID: String, sessionID: String, assistant: Bool = false) {
-        self.machineID = machineID
-        self.sessionID = sessionID
-        self.assistant = assistant
-    }
-
-    init(_ s: DirectionTree.FiledSession) { self.init(machineID: s.machineID, sessionID: s.sessionID, assistant: s.assistant == true) }
-
-    /// Whether this is `s`: the same id on its computer, on the one it runs on now, or on the assistant's own (the web's
-    /// `matchesDisplayedPinnedConversation`). The same id on another computer is another session.
+    /// Whether this is `s`: the same id on its computer, on the one it runs on now, or on the assistant's own, by which
+    /// the hub may name it (the web's `matchesDisplayedPinnedConversation`). On any other computer it is another session.
     func names(_ s: Session, assistantMachine: String?) -> Bool {
         guard sessionID == s.sessionID else { return false }
         if machineID.isEmpty || machineID == s.machineID { return true }
         if let runs = s.executionMachineID, !runs.isEmpty, machineID == runs { return true }
-        return assistant && assistantMachine.map { !$0.isEmpty && $0 == machineID } ?? false
+        return assistantMachine.map { !$0.isEmpty && $0 == machineID } ?? false
     }
 }
 

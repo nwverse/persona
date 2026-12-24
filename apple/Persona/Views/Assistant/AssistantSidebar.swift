@@ -912,6 +912,14 @@ struct AssistantSidebar: View {
         ui.feed.archived(drawer?.isOut ?? true ? model.archivedConversations.count : nil)
     }
 
+    /// What the directions list and the moves out now, the same way: a closed drawer is not drawn again for them.
+    private var shownFilings: SidebarFeed.Filings {
+        guard drawer?.isOut ?? true else { return ui.feed.filings(nil) }
+        let filings = DirectionFilings.shared
+        guard filings.shows(model) else { return ui.feed.filings(.init()) }
+        return ui.feed.filings(.init(chats: filings.filedChats, moving: Set(filings.pending.keys)))
+    }
+
     @ViewBuilder private var whole: some View {
         let out = drawer?.isOut ?? true
         let all = shownConversations
@@ -2216,9 +2224,9 @@ extension AssistantSidebar {
         // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
         // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
         let tree = model.sidebarConversationTree
-        let filings = DirectionFilings.shared
-        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api),
-                                                 open: attentionOpen, filedChats: filings.shows(model) ? filings.filedChats : [:])
+        let filed = shownFilings
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen,
+                                                 filedChats: filed.chats, keeps: filed.moving.union(current.map { [$0] } ?? []))
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -3201,21 +3209,22 @@ nonisolated enum AssistantSidebarGroups {
 
     /// `recentLimit`: Recent's places for the other chats (`recentLimit(placement:)`); `limit`: the attention limit.
     /// `open`: the rows past the limit are shown too (a tap on the fold row). `filed`: the chats a direction drawn above
-    /// lists (`filed(_:under:)`), which Recent does not repeat; one waiting on you stays in Waiting for You. A chat the
-    /// owner moved to Agents (`listedInAgents`) is in neither. Both as on the web (`personaChatOrder`).
+    /// lists (`filed(_:under:)`), which Recent does not repeat, as on the web (`personaChatOrder`). A chat the owner moved
+    /// to Agents (`listedInAgents`) is not in Recent either. One waiting on you is in Waiting for You whichever it is: the
+    /// app's Agents list does not draw the moved ones, so nothing else would say so.
     static func sections(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?,
                          tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
                          recentLimit: Int = defaultRecentLimit, limit: Int = attentionLimit, open: Bool = false,
                          runningConversationHomes: Set<String> = [],
                          needsYouConversationHomes: Set<String> = [], filed: Set<SessionKey> = []) -> Sections {
         let listed = ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
-                             withTasks: withTasks, order: order).filter { $0.listedInAgents != true }
+                             withTasks: withTasks, order: order)
         func rowAttention(_ s: Session) -> Attention? {
             if needsYouConversationHomes.contains(s.sessionID) { return .waiting }
             return attention(of: s)
         }
         let waiting = listed.filter { rowAttention($0) == .waiting }
-        let rest = listed.filter { rowAttention($0) != .waiting && !filed.contains($0.key) }
+        let rest = listed.filter { rowAttention($0) != .waiting && $0.listedInAgents != true && !filed.contains($0.key) }
         let over = Array((waiting + rest.filter {
             !runningConversationHomes.contains($0.sessionID) && rowAttention($0) != nil
         }).dropFirst(limit))
@@ -3288,11 +3297,13 @@ nonisolated enum AssistantSidebarGroups {
     }
 
     /// `filedChats`: what the directions list, when their rows are drawn with it; none for a list without those rows
-    /// (Forward To). `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
+    /// (Forward To). `keeps`: the chats that stay in Recent all the same: the open one, whose row says where you are, and
+    /// one on its way to or from a direction. So does one with something of its own waiting on you, which the row under a
+    /// direction does not say. `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
     /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place). Recent's places
     /// follow the hub's `core/navigation.sidebar-conversations` placement limit (`recentLimit(placement:)`).
     @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool,
-                                 filedChats: [String: Set<FiledChat>] = [:]) -> Chats {
+                                 filedChats: [String: Set<FiledChat>] = [:], keeps: Set<SessionKey> = []) -> Chats {
         let main = model.assistantMain
         let background = model.assistantConfig?.backgroundSupervisor
         let orthogonal = model.conversationPinsOrthogonal
@@ -3319,6 +3330,11 @@ nonisolated enum AssistantSidebarGroups {
                 ? shownPinnedIDs.filter(leaders.contains) + allDirections.filter { $0.session == nil && $0.canDisclose }.map(\.id)
                 : allDirections.filter(\.canDisclose).map(\.id)
             filedRows = filed(all, under: shown, chats: filedChats, assistantMachine: model.assistantConfig?.machineID)
+                .subtracting(keeps)
+            if !filedRows.isEmpty, let nodes = model.sidebarConversationTree?.conversations {
+                let asking = Set(nodes.lazy.filter { SidebarConversationTaskPresentation.countsWithLooseRequests($0).needsYou > 0 }.map(\.id))
+                filedRows = filedRows.filter { !asking.contains($0.sessionID) }
+            }
         }
         let drawn = Self.sections(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
                                   withTasks: model.recentTaskChats, order: model.conversationOrder, recentLimit: recentPlaces, open: open,
@@ -3403,6 +3419,18 @@ final class SidebarFeed {
     func conversations(_ live: [Session]?) -> [Session] {
         if let live { last = live }
         return last
+    }
+
+    /// The chats the directions list (`DirectionFilings.filedChats`) and the ones on their way to or from one.
+    struct Filings {
+        var chats: [String: Set<FiledChat>] = [:]
+        var moving: Set<SessionKey> = []
+    }
+    private var lastFilings = Filings()
+
+    func filings(_ live: Filings?) -> Filings {
+        if let live { lastFilings = live }
+        return lastFilings
     }
 
     private var archivedCount = 0
