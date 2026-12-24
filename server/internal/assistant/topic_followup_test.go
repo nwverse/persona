@@ -28,9 +28,7 @@ func linkedFollowupTask(t *testing.T, database *db.DB, store Store) (*Service, *
 	holdDigest(s)
 	now := time.Now().UTC().Truncate(time.Second)
 	th := TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: "omt_example", Title: "Example questions"}
-	if err := database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)))
 	if _, err := s.bindThread(context.Background(), task.ID, th, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -662,9 +660,7 @@ func TestLinkedTopicFollowupSupervisorAckWriteIsRetryable(t *testing.T) {
 		seen.At = now.Add(-2 * superviseDedupWindow)
 		history[key] = seen
 	}
-	if err := database.PutSetting(ctx, superviseDedupKey, history); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, database.PutSetting(ctx, superviseDedupKey, history))
 	store.down.Store(false)
 	flushLinkedFollowup(s)
 	if linkedFollowupStoredPending(t, database, task.ID)["supervisor_told"] != true {
@@ -706,12 +702,15 @@ func TestLinkedTopicFollowupProvisionalSentIsNotAnAck(t *testing.T) {
 	s.sweepDeploys(now.Add(5 * time.Minute))
 	flushLinkedFollowup(s)
 	stopRelayTimer(s, "conv1")
-	s.sweepDeploys(now.Add(7 * time.Minute)) // marked as told, the topic's record ends
 	unseen(false)
 	own, reopened, at := s.queuedDigestSignals("conv1")[0], todoNow(s, task.ID), now.Add(time.Minute)
 	own.queuedCopy, reopened.ReopenedAt = true, &at
-	holds, err := s.topicFollowupSignalHolds(t.Context(), reopened, own)
-	failSupervisionIf(t, holds || err != nil, "a follow-up from before the task was reopened holds: %v %v", holds, err)
+	for _, record := range []string{"told", "ended"} { // the topic's next look ends the record of what is marked as told
+		current, _ := s.topicFollowupSignalHolds(t.Context(), todoNow(s, task.ID), own)
+		holds, err := s.topicFollowupSignalHolds(t.Context(), reopened, own)
+		failSupervisionIf(t, !current || holds || err != nil, "record %s: holds %v, after the task was reopened %v, %v", record, current, holds, err)
+		s.sweepDeploys(now.Add(7 * time.Minute))
+	}
 	for look := range 2 { // looked for once more, then sent again
 		advanceRelayLook(t, s, "conv1", look+1)
 		drainRelayTest(t, s, proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
