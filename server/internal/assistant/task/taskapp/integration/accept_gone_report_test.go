@@ -45,11 +45,12 @@ func unreadWorkerEnv(t *testing.T, followUp bool, readErr error, listed func(sid
 	return e
 }
 
-var notFound = &rpc.Error{Code: "not_found", Message: "transcript not found"}
+// transcriptNotFound is what a node answers session.items for a transcript it does not have (node.go, transcript_files.go).
+var transcriptNotFound = &rpc.Error{Code: "not_found", Message: "transcript not found"}
 
 // goneWorkerEnv: the worker's session is gone from box, and box answers not_found for its transcript.
 func goneWorkerEnv(t *testing.T) unconfirmedRecoveryEnv {
-	return unreadWorkerEnv(t, true, notFound, nil)
+	return unreadWorkerEnv(t, true, transcriptNotFound, nil)
 }
 
 // listedRow is the worker's idle row as box lists it; readable says whether it says its transcript can be read.
@@ -128,8 +129,10 @@ func TestAcceptanceWithAWorkerWhoseSessionIsGone(t *testing.T) {
 		e.wantSkippedNote(t, out, "its session no longer exists")
 	})
 	for name, env := range map[string]func(*testing.T) unconfirmedRecoveryEnv{
-		"listed, says it cannot be read":      func(t *testing.T) unconfirmedRecoveryEnv { return unreadWorkerEnv(t, false, nil, listedRow(false)) },
-		"listed, its transcript is not_found": func(t *testing.T) unconfirmedRecoveryEnv { return unreadWorkerEnv(t, false, notFound, listedRow(true)) },
+		"listed, says it cannot be read": func(t *testing.T) unconfirmedRecoveryEnv { return unreadWorkerEnv(t, false, nil, listedRow(false)) },
+		"listed, its transcript is not_found": func(t *testing.T) unconfirmedRecoveryEnv {
+			return unreadWorkerEnv(t, false, transcriptNotFound, listedRow(true))
+		},
 	} {
 		t.Run("no transcript ("+name+"): accepted, saying whose report was not read", func(t *testing.T) {
 			e := env(t)
@@ -140,6 +143,13 @@ func TestAcceptanceWithAWorkerWhoseSessionIsGone(t *testing.T) {
 			e.wantSkippedNote(t, out, "its runtime keeps no transcript")
 		})
 	}
+	t.Run("no longer listed, an ordinary read error: refused, naming the worker and the computer", func(t *testing.T) {
+		e := unreadWorkerEnv(t, false, nil, nil)
+		_, err := e.acceptAnswer(t, 3*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "on box") || !strings.Contains(err.Error(), "could not be read in full") {
+			t.Fatalf("accepted past a report that might still be read: %v", err)
+		}
+	})
 	t.Run("listed and readable, the read failed this time: refused, naming the worker and the computer", func(t *testing.T) {
 		e := unreadWorkerEnv(t, false, nil, listedRow(true))
 		_, err := e.acceptAnswer(t, 3*time.Second)
