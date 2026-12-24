@@ -3,8 +3,9 @@
 // is available, lets the owner send a quick reply into the conversation, and reports call end.
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { api } from "../../lib/api";
+import { api, ApiError, errorText } from "../../lib/api";
 import { Icon } from "../../ui/icons";
+import { isConfirmedUndeliveredError } from "../inbox/outbound-senders";
 import type { IncomingCallView } from "./IncomingCall";
 
 export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; onDone: () => void }) {
@@ -14,6 +15,7 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
     return opener ? [{ who: "persona", text: opener }] : [];
   });
   const [sending, setSending] = useState(false);
+  const [failure, setFailure] = useState("");
   const startedAt = useRef(Date.now());
 
   useEffect(() => {
@@ -39,6 +41,7 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
     const text = reply.trim();
     if (!text || sending) return;
     setSending(true);
+    setFailure("");
     try {
       if (call.machine_id && call.conversation_id) {
         await api(`/machines/${encodeURIComponent(call.machine_id)}/sessions/${encodeURIComponent(call.conversation_id)}/send`, {
@@ -47,9 +50,13 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
         });
       }
       setLines((prev) => [...prev, { who: "owner", text }]);
-      setReply("");
-    } catch {
-      // Keep draft so the owner can retry.
+      setReply((now) => (now.trim() === text ? "" : now));
+    } catch (e) {
+      // The draft stays in the field. A reply that may have arrived (no answer in time) is not called unsent.
+      const unsent = isConfirmedUndeliveredError(e) && !(e instanceof ApiError && e.status === 408);
+      setFailure(unsent
+        ? t("assistant-urgentcall.fallback_send_failed", { error: errorText(e) })
+        : t("assistant-urgentcall.fallback_send_unconfirmed"));
     } finally {
       setSending(false);
     }
@@ -118,6 +125,11 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
           {t("assistant-urgentcall.fallback_send")}
         </button>
       </div>
+      {failure && (
+        <p role="alert" data-testid="walkie-talkie-error" className="max-h-20 overflow-y-auto text-label text-red [overflow-wrap:anywhere]">
+          {failure}
+        </p>
+      )}
 
       <button
         type="button"
