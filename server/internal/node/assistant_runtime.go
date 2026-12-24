@@ -311,7 +311,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	isGuest := ctxGuestTools != nil || len(guestTools) > 0 || guestKind != "" || isRoom || infoGuest
 	visitor := !isGuest && (nodekit.VisitorFrom(ctx) || n.isVisitorSession(id))
-	n.noteVisitorSent(id)
 	if visitor && id == "" && (launcher == "pi-web" || h.agent() == piAgent) &&
 		(!h.canPreparePiVisitor(launcher) || hasInput || n.state == nil || newIDFrom(ctx) == "") {
 		return "", nodekit.ErrVisitorMismatch

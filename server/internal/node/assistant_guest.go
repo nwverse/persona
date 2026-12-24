@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -128,10 +127,13 @@ func newIDFrom(ctx context.Context) string {
 // conversation, not a second one. A state alone is not: a guest's is written before its first process starts, and
 // one that failed to start left nothing to resume; its start asked again starts it.
 func (n *Node) knowsConversation(id string) bool {
+	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
+}
+
+func (n *Node) localSessionProc(id string) *assistantProc {
 	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	return p != nil || n.transcriptPath(id) != ""
+	defer n.mu.Unlock()
+	return n.processes.Session(id)
 }
 
 // errGuestAgent refuses a guest conversation anything but Claude Code on the CLI.
@@ -530,6 +532,9 @@ func (n *Node) peerInAssistantOrRuntimeTree(c net.Conn) bool {
 	if _, ok := assistantIn(line, n.localAssistantRoots()); ok {
 		return true
 	}
+	if slices.ContainsFunc(line[1:], func(p int) bool { _, ok := n.liveClaudeForPID(p); return ok || len(n.panesForKnownPID(p)) > 0 }) {
+		return true // an Agent's
+	}
 	if n.runtimes != nil {
 		if n.runtimes.assistantIn(line) != nil {
 			return true
@@ -545,7 +550,7 @@ func (n *Node) peerInAssistantOrRuntimeTree(c net.Conn) bool {
 // closed/revoked runtime workers, and assistant/runtime peers whose session state has not finished loading yet,
 // without blocking unrelated terminal launchers while hub state reloads.
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
-	if n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+	if n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.visitorCommand(c) {
 		return true
 	}
 	if n.state == nil || n.recordsLoaded() || !n.peerInAssistantOrRuntimeTree(c) {
@@ -554,7 +559,15 @@ func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Con
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return true
 	}
-	return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c)
+	return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.visitorCommand(c)
+}
+
+// visitorCommand says whether the process at c is a command in a visitor's session: not the session's own process, nor
+// what starts it (personad launch, before the conversation's process is ready).
+func (n *Node) visitorCommand(c net.Conn) bool {
+	id, unsure := n.requestOf(c, 1)
+	p := n.localSessionProc(id)
+	return len(unsure) > 0 || id != "" && (p == nil || p.hasStarted())
 }
 
 // localGuestLauncherBootstrap reports whether c is the initial `personad launch` bootstrap of a local Claude guest
@@ -580,9 +593,7 @@ func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, laun
 	if !ok || !local || id == "" {
 		return nil, false
 	}
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
+	p := n.localSessionProc(id)
 	if p == nil || !p.guest || p.agent != "claude" || !p.attributable() || p.hasStarted() || p.guestLaunchDone.Load() {
 		return nil, false
 	}
@@ -755,71 +766,116 @@ func (n *Node) isVisitorSession(id string) bool {
 	return n.sessionFlag(id, func(st sessionState) bool { return st.Visitor }, func(p *assistantProc) bool { return p.visitor })
 }
 
-// requestOf says whose session the process at c is in: session, a visitor's; or unsure, the visitors' it may be of. What
-// a request says of itself is not asked: a visitor's command says what it likes. Neither, when it is none of theirs.
-func (n *Node) requestOf(c net.Conn) (session string, unsure []string) {
-	runs, some := n.state.visitors()
-	if !some {
+// visitorIn says which visitor's session a request from the processes of line (the one that asks, then its parents) is of:
+// session; or unsure, the visitors' it may be of. What a request says of itself is not asked. self is a runtime's own
+// process, whose requests are not a command's (0 none).
+func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
+	at, live := n.visitorsNow()
+	if !live {
 		return "", nil
 	}
-	var line []int
-	if pid, err := peerPID(c); err == nil {
-		line = lineage(pid, parentPID)
+	n.mu.Lock()
+	started := n.lastPanes == nil // the terminals have yet to be listed
+	n.mu.Unlock()
+	if started {
+		_ = n.refreshHosts(context.Background())
 	}
-	own := nodekit.Below(line, nodeLineage())
-	roots, owners := n.localAssistantRoots(), false
-	for _, pid := range own {
+	delete(at, self)
+	line, roots := nodekit.Below(line, nodeLineage()), n.localAssistantRoots()
+	for _, pid := range line {
 		ids := []string{roots[pid]}
 		if c, ok := n.liveClaudeForPID(pid); ok {
-			if ids = append(ids, c.SessionID); strings.HasPrefix(c.Entrypoint, "sdk") && !n.isVisitorSession(c.SessionID) {
-				ids = ids[:1] // a program's own, which any session may have started
-			}
+			ids = append(ids, c.SessionID)
 		}
 		for _, pane := range n.panesForKnownPID(pid) {
 			ids = append(ids, n.paneCaller(pane))
 		}
-		for _, id := range ids {
-			if n.isVisitorSession(id) {
-				return id, nil
-			}
-			owners = owners || id != ""
+		if i := slices.IndexFunc(ids, n.isVisitorSession); i >= 0 {
+			return ids[i], nil
 		}
 	}
-	if id, _, ok := n.runtimeWorkerSessionInLine(own, nil, parentPID); ok && n.isVisitorSession(id) {
+	if id, _, ok := n.runtimeWorkerSessionInLine(line, nil, parentPID); ok && n.isVisitorSession(id) {
 		return id, nil
 	}
-	h, _ := n.runtimes.localIn(own)
-	session, unsure, shared := nodekit.WhoseProcess(n.processesOf(line), n.visitorSpans(runs))
-	if !shared && (owners || h != nil && h.agent() != piAgent) {
-		unsure = nil
+	for id := range n.state.visitors() { // a terminal of which its engine alone tells what runs there
+		if a, runs := n.agent(id); runs && n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) {
+			return id, nil
+		}
 	}
-	return session, unsure
+	return at.Of(line)
 }
 
-// processesOf are line's processes; a Pi's may run several sessions.
-func (n *Node) processesOf(line []int) []nodekit.Process {
-	return nodekit.ProcessesOf(line, nodeLineage(), n.runtimes.pidsOf(piAgent))
+// requestOf is visitorIn for the process at c, or for its parents alone (from 1).
+func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
+	if pid, err := peerPID(c); err == nil {
+		line := lineage(pid, parentPID)
+		return n.visitorIn(line[min(from, len(line)):], 0)
+	}
+	return "", nil
 }
 
-func (n *Node) visitorSpans(runs map[string]nodekit.VisitorRun) (out []nodekit.VisitorSpan) {
-	for id, r := range runs {
-		row, _, listed := n.runtimes.rowOf(id)
-		out = append(out, r.Span(id, row, listed, n.bootAt, time.Now()))
+// visitorsNow are the processes in which Pi runs visitors' sessions now, and whether any visitor's session may be running.
+func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
+	at = nodekit.VisitorProcesses{}
+	pis := n.runtimes.listing(piAgent)
+	for id, st := range n.state.visitors() {
+		row, h, listed := n.runtimes.rowOf(id)
+		listed = listed && row.Status != proto.StatusOffline
+		switch pid, alone := nodekit.VisitorProcessRunning(st.VisitorProcess); {
+		case listed && h.agent() == piAgent && h.id() == "pi-files": // sent to by the companion; pi-web has yet to say so
+			live = true
+			for pid, web := range pis {
+				if web.id() == "pi-web" {
+					at.Add(pid, id, false)
+				}
+			}
+		case listed:
+			if live = true; h.agent() == piAgent { // another's worker has a process of its own
+				at.Add(runtimeConnPID(h), id, nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1)
+			}
+		case pis[pid] != nil: // that process runs it no more
+		case pid > 0:
+			live = true
+			at.Add(pid, id, alone)
+		case !live && h == nil: // a conversation runs while the node has its process; an Agent until it is known to have ended
+			_, live = n.agent(id)
+			live = live || n.localSessionProc(id) != nil || !nodekit.Ended(st.StopCause) && !n.isAssistantSession(id)
+		}
 	}
-	return out
+	return at, live
+}
+
+// noteVisitorProcesses keeps where Pi runs each visitor's session, for when it is not connected.
+func (n *Node) noteVisitorProcesses() {
+	at, _ := n.visitorsNow()
+	for id, st := range n.state.visitors() {
+		if now := at.Where(id); now != st.VisitorProcess {
+			n.state.update(id, func(st *sessionState) bool { st.VisitorProcess = now; return true })
+		}
+	}
+}
+
+// visitors are the records of the visitors' sessions.
+func (s *stateFile) visitors() map[string]sessionState {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nodekit.Select(s.Sessions, func(st sessionState) bool { return st.Visitor })
 }
 
 // bindRequest makes req, a request for tools from c, one of the visitor's session it comes from, whatever it names; false
-// when it may be of a visitor's and nothing tells.
+// when it may be of a visitor's and does not name that one.
 func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bool {
 	if req.Kind != "mcp.tools" && req.Kind != "mcp.call" && req.Kind != "cli.call" {
 		return true
 	} else if n.awaitStateLoaded(ctx) != nil {
 		return req.Kind == "mcp.tools" // which says itself that the records are not there
 	}
-	id, unsure := n.requestOf(c)
+	id, unsure := n.requestOf(c, 0)
 	if len(unsure) == 1 && req.SessionID == unsure[0] {
-		id, unsure = unsure[0], nil // theirs either way
+		id, unsure = unsure[0], nil
 	}
 	if id != "" {
 		req.SessionID = id
@@ -833,62 +889,18 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 	return len(unsure) == 0
 }
 
-// runtimeMayAsk says whether runtime h may ask for tools as session ("" or one it does not run: for none it names).
-func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string) bool {
+// runtimeMayAsk says whether runtime h may ask for tools as session: not when it runs inside a visitor's session of
+// another, nor for a session it does not run while it runs a visitor's (unnamed: that is asked too).
+func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
 	if n.awaitStateLoaded(ctx) != nil {
 		return false
 	}
-	runs, some := n.state.visitors()
-	return !some || nodekit.RuntimeMayAsk(n.processesOf(lineage(runtimeConnPID(h), parentPID)), n.visitorSpans(runs), nodekit.OwnPi(h.agent(), h.id()),
-		h.agent() == piAgent && !n.runtimes.owns(h, session))
-}
-
-// noteVisitorRuns keeps when each visitor's session on Pi is active, and where, as its runtimes list it now.
-func (n *Node) noteVisitorRuns() {
-	runs, _ := n.state.visitors()
-	for id, r := range runs {
-		row, h, listed := n.runtimes.rowOf(id)
-		if !listed && !r.LiveIn(n.runtimes.pidsOf(piAgent)) {
-			continue // its runtime may come back
-		} // else its runtime does not run it any more
-		if next := r.Listed(row, runtimeConnPID(h), listed && nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1, time.Now()); next != nil {
-			n.state.update(id, func(st *sessionState) bool { st.VisitorRun = next; return true })
-		}
+	pid := runtimeConnPID(h)
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(n.runtimes.owns(h, id) && (session == id || session == "")) {
+		return false
 	}
-}
-
-// noteVisitorSent: a message goes to session id.
-func (n *Node) noteVisitorSent(id string) {
-	if n.state == nil || id == "" {
-		return
-	}
-	n.state.update(id, func(st *sessionState) bool {
-		if st.VisitorRun != nil {
-			st.VisitorRun = st.VisitorRun.Sent(time.Now())
-		}
-		return st.VisitorRun != nil
-	})
-}
-
-// visitors are the runs of the visitors' sessions that can run commands, and whether there is any visitor's session. One
-// from before runs were kept has been there since it started, if that is known.
-func (s *stateFile) visitors() (runs map[string]nodekit.VisitorRun, some bool) {
-	if s == nil {
-		return nil, false
-	}
-	runs = map[string]nodekit.VisitorRun{}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, st := range s.Sessions {
-		if !st.Visitor {
-			continue
-		}
-		some = true
-		if st.VisitorRun != nil || st.Launcher == piAgent || st.Launcher == "pi-web" {
-			runs[id] = *cmp.Or(st.VisitorRun, nodekit.NewVisitorRun(st.StartedAt))
-		}
-	}
-	return runs, some
+	at, _ := n.visitorsNow()
+	return !unnamed || h.agent() != piAgent || at[pid] == nil || n.runtimes.owns(h, session)
 }
 
 func (n *Node) isRouterSession(id string) bool {

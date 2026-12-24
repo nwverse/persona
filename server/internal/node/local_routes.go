@@ -597,6 +597,6 @@ func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
 	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 		return false
 	}
-	visitor, unsure := n.requestOf(c)
+	visitor, unsure := n.requestOf(c, 0)
 	return visitor == "" && len(unsure) == 0
 }

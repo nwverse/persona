@@ -35,7 +35,7 @@ func (n *Node) claimPiVisitor(before map[string]bool, id string) error {
 	s := n.state
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &sessionState{Visitor: true, VisitorRun: nodekit.NewVisitorRun(time.Now())}, func(*sessionState) bool { return true }) {
+	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &sessionState{Visitor: true}, func(*sessionState) bool { return true }) {
 		return nodekit.ErrVisitorMismatch
 	}
 	return nil

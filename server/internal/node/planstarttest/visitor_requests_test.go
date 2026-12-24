@@ -19,6 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -419,10 +423,94 @@ func (w *toolHub) startPiVisitor(companion *testProc) {
 	}
 }
 
-// A tool request from inside a visitor's session on Pi is that session's, whatever session it names: none, the owner's,
-// another visitor's or one there is not. Where Pi runs several sessions in one process, nothing tells whose a command is,
-// so it gets no tools unless it names the one visitor's session it can be of. That holds for a process whose parent has
-// ended, while Pi's connection is gone and once it is back, and after the node restarted.
+// restarted is states as the hub's store gives them back to a node that starts again: as db.NodeSession, through
+// PostgreSQL where the tests have one.
+func restarted(t *testing.T, h *visitorNodeHarness) map[string]json.RawMessage {
+	t.Helper()
+	h.mu.Lock()
+	rows := map[string]db.NodeSession{}
+	for id, raw := range h.savedStates {
+		var row db.NodeSession
+		if err := json.Unmarshal(raw, &row); err != nil {
+			t.Fatal(err)
+		}
+		rows[id] = row
+	}
+	h.mu.Unlock()
+	if url := os.Getenv(dbtest.Env); url != "" {
+		store, err := db.Open(t.Context(), url, db.ManagerSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		machine := "visitor-requests-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		for id, row := range rows {
+			if err := store.PutNodeSession(t.Context(), machine, id, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rows, err = store.NodeSessions(t.Context(), machine); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := map[string]json.RawMessage{}
+	for id, row := range rows {
+		out[id], _ = json.Marshal(row)
+	}
+	h.close()
+	return out
+}
+
+func realHome(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(visitorTestSockDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// ask is what the node answers p's request line.
+func (w *toolHub) ask(p *testProc, line string) string {
+	p.procs.t.Helper()
+	return p.order(procOrder{Do: "ask", Sock: filepath.Join(w.h.sockDir, "n.sock"), Line: line})
+}
+
+// localRequests are requests a command makes beside tools, which a visitor's gets refused.
+func localRequests(t *testing.T) (lines []string) {
+	t.Helper()
+	key, _ := os.ReadFile(nodeclient.LaunchKeyPath())
+	for _, req := range []map[string]any{
+		{"kind": "kb.search", "query": "plans"}, {"kind": "notify", "title": "hello"}, {"kind": "net.list"}, {"kind": "net.audit"}, {"kind": "net.expose"},
+		{"kind": "net.dial", "machine": "server", "port": 22}, {"kind": "launcher.env", "name": "gateway"}, {"kind": "launcher.pi"},
+		{"kind": "secret.env", "ticket": "one"}, {"kind": "bundle_update.cancel"}, {"kind": nodeclient.LarkCLIReadonlyKind, "input": map[string]any{"cwd": "/", "args": []string{"im"}}}} {
+		req["launch_key"] = strings.TrimSpace(string(key))
+		line, _ := json.Marshal(req)
+		lines = append(lines, string(line))
+	}
+	return lines
+}
+
+const refusedLocally = "this conversation cannot use this command"
+
+func (w *toolHub) checkLocal(p *testProc, refused bool, when string) {
+	t := p.procs.t
+	t.Helper()
+	for _, line := range localRequests(t) {
+		answer, says := w.ask(p, line), refusedLocally
+		if strings.Contains(line, nodeclient.LarkCLIReadonlyKind) {
+			says = i18n.T(i18n.Default, "node-larkgate.runtime_denied")
+		}
+		if strings.Contains(answer, says) != refused {
+			t.Errorf("%s: %s, asked by %s, was answered %s", when, line, p.name, answer)
+		}
+	}
+}
+
+// A tool request from a command in a visitor's session on Pi is that session's, whatever session it names: none, the
+// owner's, another visitor's or one there is not. Where Pi runs several sessions in one process, nothing tells whose a
+// command is, so it gets no tools unless it names the visitor's session. That holds while Pi's connection is gone and once
+// it is back, and after the node restarted. Once Pi runs no visitor's session, its commands are the owner's again.
 func TestRequestsFromAPiVisitorsSessionAreItsOwn(t *testing.T) {
 	named := []string{"", piOwners, piOther, piMadeUp}
 	for _, c := range []struct {
@@ -431,18 +519,14 @@ func TestRequestsFromAPiVisitorsSessionAreItsOwn(t *testing.T) {
 		as      string   // what a command that names another session is asked as
 	}{{"pi-4242", []string{piVisitor}, piVisitor}, {"pi-web", []string{piVisitor, piOwners}, "refused"}} {
 		t.Run(c.runtime, func(t *testing.T) {
-			home, err := filepath.EvalSymlinks(visitorTestSockDir(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			states := map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi-web"}`), piOther: json.RawMessage(`{"visitor":true,"launcher":"claude"}`)}
+			home := realHome(t)
+			states := map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi-web"}`), piOther: json.RawMessage(`{"visitor":true,"launcher":"claude","stop_cause":"exit"}`)}
 			w, procs := watchTools(newVisitorNodeHarness(t, home, states)), newTestProcs(t)
-			pi := procs.start("pi") // before there is a visitor's session, as pi-web is
+			pi := procs.start("pi")
 			rt, leave := w.piRuntime(pi, c.runtime)
 			w.startPiVisitor(procs.start("companion"))
 			w.runs(rt, proto.StatusWorking, time.Now(), c.runs...)
 			command := pi.child("command").child("its-child")
-			orphan := pi.child("shell").orphan("orphan")
 			list := map[string]string{"refused": "none"}[c.as]
 			if list == "" {
 				list = c.as
@@ -452,27 +536,13 @@ func TestRequestsFromAPiVisitorsSessionAreItsOwn(t *testing.T) {
 				if as := w.calls(command, named...); !all(as, c.as) {
 					t.Errorf("%s: a command of the visitor's asked as %q, want %s", when, as, c.as)
 				}
-				if as := w.calls(orphan, named...); !all(as, "refused") {
-					t.Errorf("%s: a command whose parent ended asked as %q, want it refused", when, as)
-				}
-				for _, p := range []*testProc{command, orphan} {
-					if as := w.calls(p, piVisitor); !all(as, piVisitor) {
-						t.Errorf("%s: %s, naming its own session, asked as %q", when, p.name, as)
-					}
+				if as := w.calls(command, piVisitor); !all(as, piVisitor) {
+					t.Errorf("%s: a command, naming its own session, asked as %q", when, as)
 				}
 				if got := w.lists(command, piOwners); got != list {
 					t.Errorf("%s: a command of the visitor's was listed the tools of %q, want %q", when, got, list)
 				}
-				if got := w.lists(orphan, piOwners); got != "none" {
-					t.Errorf("%s: a command whose parent ended was listed the tools of %q", when, got)
-				}
-				for _, line := range []string{`{"kind":"kb.search","query":"plans"}`, `{"kind":"notify","title":"hello"}`} {
-					w.took()
-					answer := command.order(procOrder{Do: "ask", Sock: filepath.Join(w.h.sockDir, "n.sock"), Line: line})
-					if !strings.Contains(answer, `"ok":false`) && !strings.Contains(answer, `"error"`) {
-						t.Errorf("%s: %s of the visitor's was answered %s", when, line, answer)
-					}
-				}
+				w.checkLocal(command, true, when)
 			}
 			check("while Pi works")
 			w.runs(rt, proto.StatusIdle, time.Now(), c.runs...)
@@ -480,18 +550,16 @@ func TestRequestsFromAPiVisitorsSessionAreItsOwn(t *testing.T) {
 			// The owner's own session in the same process asks through Pi's connection, which names it.
 			if slices.Contains(c.runs, piOwners) {
 				w.took()
-				var res proto.ToolResult
-				if err := rt.Call(t.Context(), "mcp.call", map[string]any{"name": "example_tool", "session_id": piOwners}, &res); err != nil || res.IsError {
-					t.Errorf("the owner's session on Pi: %v %+v", err, res)
+				if res := callFrom(t, rt, piOwners); res.IsError {
+					t.Errorf("the owner's session on Pi: %+v", res)
 				} else if asked := w.took(); len(asked) != 1 || asked[0]["session_id"] != piOwners {
 					t.Errorf("the owner's session on Pi asked as %v", asked)
 				}
 			}
 			for _, session := range []string{"", piMadeUp} {
 				w.took()
-				var res proto.ToolResult
-				if err := rt.Call(t.Context(), "mcp.call", map[string]any{"name": "example_tool", "session_id": session}, &res); err != nil || !res.IsError || len(w.took()) > 0 {
-					t.Errorf("Pi asking for no session it runs (%q) was answered %+v (%v)", session, res, err)
+				if res := callFrom(t, rt, session); !res.IsError || len(w.took()) > 0 {
+					t.Errorf("Pi asking for no session it runs (%q) was answered %+v", session, res)
 				}
 			}
 			leave()
@@ -501,87 +569,75 @@ func TestRequestsFromAPiVisitorsSessionAreItsOwn(t *testing.T) {
 			})
 			check("while Pi is not connected")
 			rt, _ = w.piRuntime(pi, c.runtime)
+			check("once Pi is connected again, before it says what it runs")
 			w.runs(rt, proto.StatusIdle, time.Now(), c.runs...)
 			check("once Pi is connected again")
-			// The node starts again with what it kept, and a new connection to the hub: Pi has not come back yet.
-			w.h.mu.Lock()
-			kept := map[string]json.RawMessage{}
-			for id, st := range w.h.savedStates {
-				kept[id] = st
-			}
-			w.h.mu.Unlock()
-			w.h.close()
-			w = watchTools(newVisitorNodeHarness(t, home, kept))
+			// The node starts again with what the hub kept, and a new connection to it: Pi has not come back yet.
+			w = watchTools(newVisitorNodeHarness(t, home, restarted(t, w.h)))
 			check("after a restart, before Pi is back")
 			rt, _ = w.piRuntime(pi, c.runtime)
 			w.runs(rt, proto.StatusIdle, time.Now(), c.runs...)
 			check("after a restart, with Pi back")
+			w.runs(rt, proto.StatusIdle, time.Now(), piOwners)
+			if as := w.calls(command, piOwners); !all(as, piOwners) {
+				t.Errorf("a command of the owner's, once Pi runs no visitor's session, asked as %q", as)
+			}
+			w.checkLocal(command, false, "once Pi runs no visitor's session")
 		})
 	}
 }
 
-// The owner's own sessions and programs keep their tools while a visitor's session on Pi works: those that were there
-// before it, and a Claude Code and a Pi of the owner's started since. So do programs of no session, started before the
-// visitor's was at work or after, also once another process has the id of the one it was live in.
+// The owner's own sessions and programs keep their tools while a visitor's session on Pi works, and after: Claude Code, a
+// Pi in a terminal and its commands, a terminal opened before it, one opened meanwhile, and what the system starts by
+// itself (a timer's program has no parent of the owner's either).
 func TestTheOwnersRequestsStayTheirsBesideAPiVisitor(t *testing.T) {
-	home, err := filepath.EvalSymlinks(visitorTestSockDir(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	home := realHome(t)
 	const claude, codexOwners = "11111111-2222-4333-8444-555555555555", "019b0000-0000-7000-8000-000000000001"
 	w, procs := watchTools(newVisitorNodeHarness(t, home, map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`), claude: json.RawMessage(`{"launcher":"claude"}`)})), newTestProcs(t)
-	terminal := procs.start("terminal") // open before the visitor's session, as the system tells a start: by the second
+	terminal := procs.start("terminal")
 	before := terminal.child("before")
-	waitUntil(t, "the terminal has been open for a while", func() bool {
-		at, ok := procinfo.StartTime(before.pid)
-		return !ok || time.Since(at) > 4*time.Second
-	})
+	other := terminal.child("shell").child("owners-pi")
+	ort, _ := w.piRuntime(other, "pi-4343")
+	w.runs(ort, proto.StatusWorking, time.Now(), piOwners)
+	owners := procs.start("claude")
+	owners.asClaude(home, claude)
+	inClaude, inPi := owners.child("claude-child"), other.child("owners-pi-child")
+
 	pi := procs.start("pi")
 	rt, leave := w.piRuntime(pi, "pi-4242")
 	w.startPiVisitor(procs.start("companion"))
 	w.runs(rt, proto.StatusWorking, time.Now(), piVisitor)
-	own := func(p *testProc, named ...string) {
+	opened := terminal.child("sh").orphan("opened-terminal").child("in-opened-terminal")
+	timer := terminal.child("sh2").orphan("timer")
+	check := func(when string) {
 		t.Helper()
-		var want []string
-		for _, id := range named {
-			want = append(want, id, id)
+		for _, c := range []struct {
+			p     *testProc
+			named []string
+		}{{before, []string{"", claude, codexOwners}}, {opened, []string{"", claude, piOwners}}, {timer, []string{"", claude}}, {inClaude, []string{claude}}, {inPi, []string{"", piOwners}}} {
+			var want []string
+			for _, id := range c.named {
+				want = append(want, id, id)
+			}
+			if as := w.calls(c.p, c.named...); !slices.Equal(as, want) {
+				t.Errorf("%s: %s of the owner's asked as %q, want %q", when, c.p.name, as, want)
+			}
+			w.checkLocal(c.p, false, when)
 		}
-		if as := w.calls(p, named...); !slices.Equal(as, want) {
-			t.Errorf("%s of the owner's asked as %q, want %q", p.name, as, want)
+		if res := callFrom(t, ort, piOwners); res.IsError {
+			t.Errorf("%s: the owner's Pi: %+v", when, res)
 		}
 	}
-	own(before, "", claude, codexOwners)
-	owners := procs.start("claude")
-	owners.asClaude(home, claude)
-	own(owners.child("claude-child"), claude)
-	other := terminal.child("shell").child("owners-pi")
-	ort, _ := w.piRuntime(other, "pi-4343")
-	w.runs(ort, proto.StatusWorking, time.Now(), piOwners)
-	own(other.child("owners-pi-child"), "", piOwners)
-	if res := callFrom(t, ort, piOwners); res.IsError {
-		t.Errorf("the owner's Pi: %+v", res)
-	}
-	// Pi says when the visitor's session was last at work: what starts later is none of its.
+	check("while the visitor's session works")
 	w.runs(rt, proto.StatusIdle, time.Now(), piVisitor)
+	check("while the visitor's session is idle")
 	leave()
-	w.h.close()
-	kept := map[string]json.RawMessage{}
-	for id, st := range w.h.savedStates {
-		kept[id] = st
-	}
-	var st map[string]any
-	if err := json.Unmarshal(kept[piVisitor], &st); err != nil {
-		t.Fatal(err)
-	}
-	// Two hours on: the session was at work an hour ago, and the process it was live in has ended; another has its id.
-	hours := func(n int) string { return time.Now().Add(time.Duration(-n) * time.Hour).Format(time.RFC3339Nano) }
-	st["started_at"], st["visitor_run"] = hours(2), map[string]any{"from": hours(2), "seen": hours(1), "pid": before.pid, "start": "linux:1", "alone": true}
-	kept[piVisitor], _ = json.Marshal(st)
-	w = watchTools(newVisitorNodeHarness(t, home, kept))
-	rt, _ = w.piRuntime(procs.start("pi-again"), "pi-web")
-	w.runs(rt, proto.StatusIdle, time.Now().Add(-time.Hour), piVisitor)
-	own(before, "", claude)
-	own(procs.start("after"), "", claude)
+	_ = pi.conn.Close() // it ends
+	check("once the visitor's Pi has ended")
+	w = watchTools(newVisitorNodeHarness(t, home, restarted(t, w.h)))
+	ort, _ = w.piRuntime(other, "pi-4343")
+	w.runs(ort, proto.StatusWorking, time.Now(), piOwners)
+	check("after a restart")
 }
 
 // callFrom is rt's call of a tool for session, over its own connection.
@@ -593,27 +649,60 @@ func callFrom(t *testing.T, rt *rpc.Peer, session string) (res proto.ToolResult)
 	return res
 }
 
-// What may have been started by a visitor's session on Pi, with nothing to tell, gets no tools: a program of no known
-// session begun while that session was at work, and a Pi left behind by one of its commands, whatever session it runs.
-func TestWhatAPiVisitorMayHaveStartedGetsNoTools(t *testing.T) {
-	w, procs := watchTools(newVisitorNodeHarness(t, "", map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`)})), newTestProcs(t)
-	pi := procs.start("pi")
+// A runtime started by a command in a visitor's session asks for nobody's tools, whatever runtime it says it is and
+// whatever session it lists; nor does it get a ticket for one.
+func TestARuntimeInsideAVisitorsSessionGetsNoTools(t *testing.T) {
+	const claude = "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c"
+	home := realHome(t)
+	w, procs := watchTools(newVisitorNodeHarness(t, home, map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`), claude: json.RawMessage(`{"visitor":true,"launcher":"claude"}`)})), newTestProcs(t)
+	pi, terminal := procs.start("pi"), procs.start("claude")
 	rt, _ := w.piRuntime(pi, "pi-4242")
 	w.startPiVisitor(procs.start("companion"))
 	w.runs(rt, proto.StatusWorking, time.Now(), piVisitor)
-	if as := w.calls(procs.start("during"), "", piOwners); !all(as, "refused") {
-		t.Errorf("a program started meanwhile asked as %q", as)
+	terminal.asClaude(home, claude)
+	for i, from := range []*testProc{pi, terminal} {
+		for _, runtime := range []string{"pi-5151", "other"} {
+			inner, _ := w.piRuntime(from.child(fmt.Sprintf("inner-%d-%s", i, runtime)), runtime+strconv.Itoa(i))
+			w.runs(inner, proto.StatusWorking, time.Now(), piMadeUp)
+			for _, session := range []string{piMadeUp, ""} {
+				if res := callFrom(t, inner, session); !res.IsError {
+					t.Errorf("%s inside %s, for %q: %+v", runtime, from.name, session, res)
+				}
+			}
+			var list struct {
+				Tools []proto.Tool `json:"tools"`
+			}
+			if err := inner.Call(t.Context(), "mcp.tools", map[string]any{"session_id": piMadeUp}, &list); err != nil || len(list.Tools) > 0 {
+				t.Errorf("%s inside %s was listed %d tools (%v)", runtime, from.name, len(list.Tools), err)
+			}
+			if err := inner.Call(t.Context(), "runtime.a2a_mcp", map[string]any{"session_id": piMadeUp}, nil); err == nil {
+				t.Errorf("%s inside %s got a ticket", runtime, from.name)
+			}
+			w.runs(inner, proto.StatusWorking, time.Now())
+		}
 	}
-	left, _ := w.piRuntime(pi.child("shell").orphan("left-pi"), "pi-4444")
-	w.runs(left, proto.StatusWorking, time.Now(), piMadeUp)
-	if res := callFrom(t, left, piMadeUp); !res.IsError {
-		t.Errorf("a Pi left behind: %+v", res)
+	owners, _ := w.piRuntime(procs.start("owners-pi"), "pi-6161")
+	w.runs(owners, proto.StatusWorking, time.Now(), piOwners)
+	if res := callFrom(t, owners, piOwners); res.IsError {
+		t.Errorf("the owner's Pi: %+v", res)
+	}
+	if err := owners.Call(t.Context(), "runtime.a2a_mcp", map[string]any{"session_id": piMadeUp}, nil); err != nil {
+		t.Errorf("a ticket for a session the owner's Pi is starting: %v", err)
 	}
 }
 
 // A tool request from inside a visitor's session on Claude Code, in a conversation or a terminal, on Codex or on
 // Antigravity is that session's as well, whatever session it names.
 func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) {
+	testOtherLaunchers(t, true)
+}
+
+// The owner's sessions on them keep their tools beside a visitor's.
+func TestTheOwnersSessionsOnTheOtherLaunchersKeepTheirTools(t *testing.T) {
+	testOtherLaunchers(t, false)
+}
+
+func testOtherLaunchers(t *testing.T, visitor bool) {
 	const given, owners = "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c", "11111111-2222-4333-8444-555555555555"
 	named := []string{"", owners, piOther, piMadeUp}
 	background := func(procs *testProcs, name string) string { // a shell line that starts the process beside the launcher's own
@@ -624,6 +713,13 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 	}
 	check := func(t *testing.T, w *toolHub, p *testProc, ids ...string) {
 		t.Helper()
+		if !visitor {
+			if as := w.calls(p, append(ids, owners)...); slices.Contains(as, "refused") {
+				t.Errorf("a process of the owner's session asked as %q", as)
+			}
+			w.checkLocal(p, false, "in the owner's session")
+			return
+		}
 		for _, as := range w.calls(p, named...) {
 			if !slices.Contains(append(ids, "refused"), as) {
 				t.Errorf("a process of the visitor's session asked as %q, want %q or refused", as, ids)
@@ -632,13 +728,11 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 		if got := w.lists(p, owners); !slices.Contains(append(ids, "none"), got) {
 			t.Errorf("a process of the visitor's session was listed the tools of %q", got)
 		}
+		w.checkLocal(p, true, "in the visitor's session")
 	}
 	home := func(t *testing.T) string {
 		t.Helper()
-		dir, err := filepath.EvalSymlinks(visitorTestSockDir(t))
-		if err != nil {
-			t.Fatal(err)
-		}
+		dir := realHome(t)
 		if err := os.MkdirAll(filepath.Join(dir, ".local", "bin"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -653,21 +747,39 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 	t.Run("claude conversation", func(t *testing.T) {
 		dir := home(t)
 		w, procs := watchTools(newVisitorNodeHarness(t, dir, states())), newTestProcs(t)
-		script(t, dir, "claude", strings.Replace(fakeStreamingClaudeScript(w.h.logDir), "\nn=1\n", "\n"+background(procs, "in-claude")+"n=1\n", 1))
-		if _, err := w.h.call("assistant.send", map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "claude", "text": "hi", "new_session_id": given, "visitor": true, "origin": "channel", "origin_known": true}); err != nil {
+		ready := filepath.Join(dir, "ready") // it is starting until then, as personad launch is before Claude Code runs
+		script(t, dir, "claude", strings.Replace(fakeStreamingClaudeScript(w.h.logDir), "\nn=1\n", "\n"+background(procs, "in-claude")+"until [ -e "+strconvQuote(ready)+" ]; do sleep 0.05; done\nn=1\n", 1))
+		sent := make(chan error, 1)
+		go func() {
+			_, err := w.h.call("assistant.send", map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "claude", "text": "hi", "new_session_id": given, "visitor": visitor, "origin": "channel", "origin_known": true})
+			sent <- err
+		}()
+		p := procs.wait("in-claude")
+		if answer := w.ask(p, localRequests(t)[6]); strings.Contains(answer, refusedLocally) {
+			t.Errorf("the launcher's settings, asked as the session starts: %s", answer)
+		}
+		if err := os.WriteFile(ready, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		check(t, w, procs.wait("in-claude"), given)
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		check(t, w, p, given)
 	})
 	t.Run("claude in a terminal", func(t *testing.T) {
 		dir, st := home(t), states()
-		st[given] = json.RawMessage(`{"visitor":true,"launcher":"claude"}`)
+		st[given] = json.RawMessage(fmt.Sprintf(`{"visitor":%v,"launcher":"claude"}`, visitor))
 		w, procs := watchTools(newVisitorNodeHarness(t, dir, st)), newTestProcs(t)
 		claude := procs.start("claude")
 		claude.asClaude(dir, given)
 		p := claude.child("in-claude")
-		if as := w.calls(p, named...); !all(as, given) {
+		if as := w.calls(p, named...); visitor && !all(as, given) {
 			t.Errorf("a process of the visitor's Claude Code asked as %q", as)
+		}
+		check(t, w, p, given)
+		w = watchTools(newVisitorNodeHarness(t, dir, restarted(t, w.h)))
+		if as := w.calls(p, named...); visitor && !all(as, given) {
+			t.Errorf("a process of the visitor's Claude Code, after a restart, asked as %q", as)
 		}
 		check(t, w, p, given)
 	})
@@ -681,7 +793,7 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 		w, procs := watchTools(newVisitorNodeHarness(t, dir, states())), newTestProcs(t)
 		script(t, dir, "codex", "#!/bin/sh\ncase \"$1\" in --version|-V) echo 'codex 0.1.0'; exit 0;; esac\n"+background(procs, "in-codex")+
 			"PERSONA_FAKE_CODEX_SPACE_LOG="+strconvQuote(filepath.Join(dir, "codex.log"))+" exec "+strconvQuote(os.Args[0])+"\n")
-		raw, err := w.h.call("assistant.send", map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "codex", "text": "hi", "new_session_id": given, "visitor": true, "origin": "channel", "origin_known": true})
+		raw, err := w.h.call("assistant.send", map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "codex", "text": "hi", "new_session_id": given, "visitor": visitor, "origin": "channel", "origin_known": true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -701,7 +813,11 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 			raw, _ := w.h.call("launchers.list", map[string]any{})
 			return strings.Contains(string(raw), `"guest_isolation":true`)
 		})
-		raw, err := w.h.call("assistant.send", map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "agy", "text": "hi", "new_session_id": given, "visitor": true, "visitor_bind": "conversation", "origin_known": true})
+		start := map[string]any{"cwd": filepath.Join(w.h.dir, "assistant"), "launcher": "agy", "text": "hi", "new_session_id": given, "origin_known": true}
+		if visitor {
+			start["visitor"], start["visitor_bind"] = true, "conversation"
+		}
+		raw, err := w.h.call("assistant.send", start)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -709,6 +825,6 @@ func TestRequestsFromAVisitorsSessionOnTheOtherLaunchersAreItsOwn(t *testing.T) 
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal(raw, &reply)
-		check(t, w, procs.wait("in-agy"), given, reply.SessionID)
+		check(t, w, procs.wait("in-agy").child("command"), given, reply.SessionID)
 	})
 }
