@@ -34,13 +34,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	return e.forgetSourceWithIndex(source, archiveSources, unindex, nil, false)
 }
 
-// PurgeSourceWithIndex invalidates mixed-source derived material before
-// removing its associations. The next cognition pass uses live sources.
-func (e *Engine) PurgeSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
-	return e.PurgeSourceWithPrepare(source, archiveSources, unindex, nil)
-}
-
-// PurgeSourceWithPrepare saves the connector's chat selection before any local file is removed.
+// PurgeSourceWithPrepare invalidates mixed-source derived material before removing its associations, so the next
+// cognition pass uses live sources. prepare saves the connector's chat selection before any local file is removed.
 func (e *Engine) PurgeSourceWithPrepare(source string, archiveSources []string, unindex func(string, []string) error, prepare func([]*Chat) error) (Forgotten, error) {
 	return e.forgetSourceWithIndex(source, archiveSources, unindex, prepare, true)
 }

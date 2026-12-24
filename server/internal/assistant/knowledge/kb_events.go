@@ -54,21 +54,10 @@ func (c *Component) reconcileSourceEvents(ctx context.Context, e *kb.Engine) (bo
 	return events[len(events)-1].Position < last, nil
 }
 
-// ConsumeSourceEvents is an internal manager port. A successful callback must
+// consumeSourceEvents delivers the events after a consumer's checkpoint. A successful callback must
 // mean the consumer has durably settled that EventID, including an intentional
 // rejection. A retry after a lost acknowledgement receives the same EventID.
 // Consumers never change the source cursor and may stop independently.
-func (c *Component) ConsumeSourceEvents(ctx context.Context, consumer kbwire.EventConsumer, limit int, settle func(context.Context, kbwire.DurableEvent) error) (int, error) {
-	if limit <= 0 || limit > kbwire.SourceEventPageMost || settle == nil {
-		return 0, errors.New("invalid source event consumption")
-	}
-	e, err := c.Get(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return c.consumeSourceEvents(ctx, e, consumer, limit, settle)
-}
-
 func (c *Component) consumeSourceEvents(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, limit int, settle func(context.Context, kbwire.DurableEvent) error) (int, error) {
 	if limit <= 0 || limit > kbwire.SourceEventPageMost || settle == nil {
 		return 0, errors.New("invalid source event consumption")

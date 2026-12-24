@@ -155,34 +155,14 @@ func (h *Manager) resumeConnectorPurge(ctx context.Context, st memorypurge.Store
 	return out, errors.Join(err, loadErr)
 }
 
-// resolvePurgeEngine only admits an adapter for the exact live installation
-// and enabled dataset. Legacy memory_sources has no receipt/readback method.
+// resolvePurgeEngine only admits the granted archive writer for its exact live
+// installation and dataset. Legacy memory_sources has no receipt or readback.
 func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
-	if h.extensions == nil {
+	grant, ok := h.memoryRetainGrant()
+	if !ok || grant.target != target {
 		return nil
 	}
-	if h.opts.MemoryPurgeEngine == nil {
-		grant, ok := h.memoryRetainGrant()
-		if !ok || grant.target != target {
-			return nil
-		}
-		return archiveMemoryPurge{manager: h, grant: grant}
-	}
-	for _, src := range h.extensions.reg.MemorySources() {
-		if !src.On {
-			continue
-		}
-		p := h.extensions.reg.Snapshot(src.Extension)
-		configured, configuredOK := h.extensions.retainPurgeTarget(p)
-		if !(src.Contribution == target.Dataset && slices.Contains(memoryPurgeTargets(p), target)) && !(configuredOK && configured == target) {
-			continue
-		}
-		hp := h.extensions.get(src.Extension)
-		if hp != nil && hp.proc != nil {
-			return h.opts.MemoryPurgeEngine(target)
-		}
-	}
-	return nil
+	return archiveMemoryPurge{manager: h, grant: grant}
 }
 
 // A configured dataset can have a different identity from its contribution.

@@ -117,21 +117,11 @@ func searchSourceMatches(ref, kind, space string, messages bool) bool {
 	if kb.SearchPathMatches(ref, kind, messages) {
 		return true
 	}
-	// Hindsight cites durable documents instead of the KB archive path. Keep opaque refs bounded and
-	// conservative because they cannot prove a requested kind or message scope on their own.
-	return hindsightSourceMatches(ref, kind, messages)
-}
-
-func hindsightSourceMatches(ref, kind string, messages bool) bool {
-	switch {
-	case strings.HasPrefix(ref, "doc-"):
-		return kind == "" && messages && isHexDigest(ref[len("doc-"):])
-	case strings.HasPrefix(ref, "legacy-md:"):
-		return kind == "" && messages && safeOpaqueSegment(ref[len("legacy-md:"):])
-	case strings.HasPrefix(ref, "remember-"):
-		return (kind == "" || kind == kb.KindDoc) && safeOpaqueSegment(ref[len("remember-"):])
+	// Imported notes have no local entity, so they cannot prove a requested kind or message scope.
+	if note, ok := strings.CutPrefix(ref, "legacy-md:"); ok {
+		return kind == "" && messages && safeOpaqueSegment(note)
 	}
-	sourceKind, _, ok := backfillSourceEntity(ref)
+	sourceKind, _, ok := retainedSourceEntity(ref)
 	return ok && (kind == "" || sourceKind == kind) && (messages || sourceKind != kb.KindChat)
 }
 
@@ -160,7 +150,11 @@ func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
 	return err == nil && found && string(kb.ChatRetainSourceID(chat)) == ref && len(chat.SensitiveCategories) == 0
 }
 
-func backfillSourceEntity(ref string) (kind, id string, ok bool) {
+// retainedSourceEntity resolves the coordinate of a retained document or backfill chunk to its local entity.
+func retainedSourceEntity(ref string) (kind, id string, ok bool) {
+	if id, ok := strings.CutPrefix(ref, "remember-"); ok {
+		return kb.KindDoc, id, safeOpaqueSegment(id)
+	}
 	parts := strings.SplitN(ref, ":", 3)
 	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() || !safeOpaqueSegment(parts[2]) {
 		return "", "", false
@@ -195,19 +189,17 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 		return false
 	}
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
-		sensitive, category, exists := e.EntitySensitivity(kind, id)
-		return exists && !kb.DocSensitive(sensitive, category)
+		return searchEntityVisible(e, kind, id)
 	}
-	if kind, id, ok := backfillSourceEntity(ref); ok {
-		sensitive, category, _ := e.EntitySensitivity(kind, id)
-		return !kb.DocSensitive(sensitive, category)
-	}
-	if docID, ok := strings.CutPrefix(ref, "remember-"); ok && safeOpaqueSegment(docID) {
-		sensitive, category, _ := e.EntitySensitivity(kb.KindDoc, docID)
-		if kb.DocSensitive(sensitive, category) {
-			return false
-		}
+	if kind, id, ok := retainedSourceEntity(ref); ok {
+		return searchEntityVisible(e, kind, id)
 	}
 	sensitive, category, _ := e.EntitySensitivityFromRel(ref)
 	return !kb.DocSensitive(sensitive, category)
+}
+
+// searchEntityVisible hides what the owner deleted or marked sensitive after the engine stored it.
+func searchEntityVisible(e *kb.Engine, kind, id string) bool {
+	sensitive, category, exists := e.EntitySensitivity(kind, id)
+	return exists && !kb.DocSensitive(sensitive, category)
 }

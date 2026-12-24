@@ -193,9 +193,11 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 		return nil, err
 	}
 	if pending != nil {
-		if !pending.Ref.Equal(ref) || pending.ArchiveSource != chat.Source || pending.Connector != chat.Connector {
+		if !pending.Ref.Equal(ref) || pending.ArchiveSource != chat.Source {
 			return nil, errRetainChanged
 		}
+		// An older chat gains its connector on a later read. Ownership is no part of the staged request.
+		pending.Connector = chat.Connector
 		if !slices.Equal(pending.Categories, cats) {
 			return nil, nil // The old request no longer carries the current classification.
 		}
@@ -305,8 +307,11 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		return nil, err
 	}
 	if pending != nil && (!pending.Ref.Equal(ref) || pending.Bytes != len(material.Content) ||
-		pending.ArchiveSource != material.ArchiveSource || pending.Connector != material.Connector || !slices.Equal(pending.Categories, cats)) {
+		pending.ArchiveSource != material.ArchiveSource || !slices.Equal(pending.Categories, cats)) {
 		return nil, errRetainChanged
+	}
+	if pending != nil {
+		pending.Connector = material.Connector
 	}
 	material.Categories = cats
 	return &material, nil

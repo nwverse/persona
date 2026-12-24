@@ -267,7 +267,7 @@ func TestDurableConsumerKeepsCheckpointIndependentWhenNodeOffline(t *testing.T) 
 		t.Fatalf("reconciled DB events: %d %v", frontier, err)
 	}
 	var delivered []kbwire.SourceEventID
-	if n, err := s.ConsumeSourceEvents(ctx, "engine-a", 10, func(_ context.Context, event kbwire.DurableEvent) error {
+	if n, err := s.consumeSourceEvents(ctx, e, "engine-a", 10, func(_ context.Context, event kbwire.DurableEvent) error {
 		delivered = append(delivered, event.EventID)
 		return offline
 	}); n != 0 || !errors.Is(err, offline) {
@@ -276,7 +276,7 @@ func TestDurableConsumerKeepsCheckpointIndependentWhenNodeOffline(t *testing.T) 
 	if cp, err := store.KBEventCheckpoint(ctx, stream, "engine-a"); cp != 0 || err != nil {
 		t.Fatalf("offline checkpoint: %d %v", cp, err)
 	}
-	if n, err := s.ConsumeSourceEvents(ctx, "engine-b", 10, func(context.Context, kbwire.DurableEvent) error { return nil }); n != 2 || err != nil {
+	if n, err := s.consumeSourceEvents(ctx, e, "engine-b", 10, func(context.Context, kbwire.DurableEvent) error { return nil }); n != 2 || err != nil {
 		t.Fatalf("independent engine: %d %v", n, err)
 	}
 	// The consumer settled the first event but its checkpoint was lost.
@@ -287,11 +287,11 @@ func TestDurableConsumerKeepsCheckpointIndependentWhenNodeOffline(t *testing.T) 
 		settled[event.EventID] = true
 		return nil
 	}
-	if n, err := s.ConsumeSourceEvents(ctx, "engine-a", 10, apply); n != 0 || err == nil {
+	if n, err := s.consumeSourceEvents(ctx, e, "engine-a", 10, apply); n != 0 || err == nil {
 		t.Fatalf("lost acknowledgement: %d %v", n, err)
 	}
 	store.failAck = false
-	if n, err := s.ConsumeSourceEvents(ctx, "engine-a", 10, apply); n != 2 || err != nil {
+	if n, err := s.consumeSourceEvents(ctx, e, "engine-a", 10, apply); n != 2 || err != nil {
 		t.Fatalf("replayed delivery: %d %v", n, err)
 	}
 	if len(settled) != 2 || len(delivered) != 4 || delivered[0] != delivered[1] || delivered[1] != delivered[2] {
@@ -362,7 +362,7 @@ func TestDurableConsumerReconcilesEventGap(t *testing.T) {
 	if err := store.AdvanceKBEventCheckpoint(ctx, stream, "engine", 1); !errors.Is(err, kbwire.ErrSourceEventGap) {
 		t.Fatalf("acknowledged an absent event: %v", err)
 	}
-	if n, err := s.ConsumeSourceEvents(ctx, "engine", 10, func(context.Context, kbwire.DurableEvent) error { return nil }); n != 4 || err != nil {
+	if n, err := s.consumeSourceEvents(ctx, e, "engine", 10, func(context.Context, kbwire.DurableEvent) error { return nil }); n != 4 || err != nil {
 		t.Fatalf("consume after reconciliation: %d %v", n, err)
 	}
 	if err := store.AdvanceKBEventCheckpoint(ctx, stream, "engine", 1); err != nil {

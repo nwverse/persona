@@ -63,7 +63,7 @@ func TestDurableEventRecoversAfterFileCommitBeforeDBAppend(t *testing.T) {
 			if len(events) != 1 || events[0].EventID != intent.Event.EventID || events[0].Position != 1 {
 				t.Fatalf("recovered receipts: %+v", events)
 			}
-			if status, err := reopened.VerifySourceRef(events[0].SourceRefs[0]); status != kbwire.SourceAvailable || err != nil {
+			if status, err := verifySourceRef(reopened, events[0].SourceRefs[0]); status != kbwire.SourceAvailable || err != nil {
 				t.Fatalf("recovered reference: %s, %v", status, err)
 			}
 			entries, err := os.ReadDir(reopened.sourceEventPath())
@@ -132,16 +132,16 @@ func TestDurableSourceUpdateCreatesOnlyNewRevision(t *testing.T) {
 			t.Fatal("a new commit reused the previous revision")
 		}
 	}
-	if status, err := s.VerifySourceRef(first); status != kbwire.SourceSuperseded || err != nil {
+	if status, err := verifySourceRef(s, first); status != kbwire.SourceSuperseded || err != nil {
 		t.Fatalf("old day revision: %s, %v", status, err)
 	}
 	current := events[2].SourceRefs[0]
-	if status, err := s.VerifySourceRef(current); status != kbwire.SourceAvailable || err != nil {
+	if status, err := verifySourceRef(s, current); status != kbwire.SourceAvailable || err != nil {
 		t.Fatalf("current revision: %s, %v", status, err)
 	}
 	forged := current
 	forged.SourceRevision = "unknown-revision"
-	if status, err := s.VerifySourceRef(forged); status != kbwire.SourceUnverified || err != nil {
+	if status, err := verifySourceRef(s, forged); status != kbwire.SourceUnverified || err != nil {
 		t.Fatalf("reference without a commit receipt: %s, %v", status, err)
 	}
 	saved, _ := s.Chat(string(current.ChatID))
@@ -153,7 +153,7 @@ func TestDurableSourceUpdateCreatesOnlyNewRevision(t *testing.T) {
 	if err := os.RemoveAll(s.path(KindChat, string(first.ChatID))); err != nil {
 		t.Fatal(err)
 	}
-	if status, err := s.VerifySourceRef(current); status != kbwire.SourceUnavailable || err != nil {
+	if status, err := verifySourceRef(s, current); status != kbwire.SourceUnavailable || err != nil {
 		t.Fatalf("deleted source: %s, %v", status, err)
 	}
 	ingest([]SourceMessage{m}, 1)
@@ -161,7 +161,12 @@ func TestDurableSourceUpdateCreatesOnlyNewRevision(t *testing.T) {
 	if last.SourceID != first.SourceID || last.SourceEpoch == first.SourceEpoch {
 		t.Fatalf("recreated source identity: %+v", last)
 	}
-	if status, err := s.VerifySourceRef(current); status != kbwire.SourceUnavailable || err != nil {
+	if status, err := verifySourceRef(s, current); status != kbwire.SourceUnavailable || err != nil {
 		t.Fatalf("deleted epoch reappeared: %s, %v", status, err)
 	}
+}
+
+func verifySourceRef(s *Store, ref kbwire.DurableSourceRef) (kbwire.SourceAvailability, error) {
+	_, _, status, err := s.ReadSourceRef(ref)
+	return status, err
 }

@@ -153,18 +153,18 @@ func TestPurgeMixedPersonProfileRecomputedAfterRetry(t *testing.T) {
 		t.Fatalf("missing mixed-source fixture: %s", sum)
 	}
 	indexFailure := errors.New("index unavailable")
-	if _, err := e.PurgeSourceWithIndex("erase", nil, func(kind string, ids []string) error {
+	if _, err := e.PurgeSourceWithPrepare("erase", nil, func(kind string, ids []string) error {
 		if kind == KindPerson && slices.Contains(ids, p.ID) {
 			return indexFailure
 		}
 		return nil
-	}); !errors.Is(err, indexFailure) {
+	}, nil); !errors.Is(err, indexFailure) {
 		t.Fatalf("purge should remain retryable: %v", err)
 	}
 	if pending, _ := s.Person(p.ID); !slices.Contains(pending.Chats, "erase-a") {
 		t.Fatal("source association was lost before cleaning its derivatives")
 	}
-	if _, err := e.PurgeSourceWithIndex("erase", nil, nil); err != nil {
+	if _, err := e.PurgeSourceWithPrepare("erase", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.VerifyForgottenSource(t.Context(), "erase", nil); err != nil {
@@ -222,7 +222,7 @@ func TestPurgeMixedSourceArtifactRecomputed(t *testing.T) {
 	if err := s.putTopicMark(KindChat, "keep-b", topicMark{Summary: "previous"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.PurgeSourceWithIndex("erase", nil, nil); err != nil {
+	if _, err := e.PurgeSourceWithPrepare("erase", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.VerifyForgottenSource(t.Context(), "erase", nil); err != nil {
@@ -260,7 +260,7 @@ func TestPurgeLateCompressionCannotWriteRecreatedChat(t *testing.T) {
 		t.Fatal("missing chat")
 	}
 	m.during = func() {
-		if _, err := e.PurgeSourceWithIndex(src.Name(), nil, nil); err != nil {
+		if _, err := e.PurgeSourceWithPrepare(src.Name(), nil, nil, nil); err != nil {
 			t.Error(err)
 			return
 		}

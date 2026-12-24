@@ -147,3 +147,90 @@ func TestMemoryPurgeArchiveVerifiesTargetBeforeReopen(t *testing.T) {
 		t.Fatalf("purge calls=%d, inspections=%d, receipts=%+v", purgeCalls, inspectCalls, i.Receipts)
 	}
 }
+
+// The engine keeps one purge open while the retain queue passes the deleted chat's remaining events. A partial write
+// that the engine tracks without a verified copy is still removed.
+func TestMemoryPurgeArchiveSettlesAcrossRevisionsAndPartialWrites(t *testing.T) {
+	h, store, binding := retainTestManager(t)
+	chat := kbwire.RetainPurgeChat{ChatID: "example-one", SourceID: "source-one", SourceEpoch: "epoch-one"}
+	candidate := kbwire.RetainPurgeCandidate{RetainPurgeChat: chat, StreamID: "archive", Day: "2026-01-01", Revision: 8}
+	partial := candidate
+	partial.Day = "2026-01-02"
+	candidates := &archivePurgeTestStore{retainTrustTestStore: store, candidates: []kbwire.RetainPurgeCandidate{candidate, partial}}
+	h.store = candidates
+	h.extensions.memory.replaceEngines(retainConfig(binding))
+	grant, _ := h.memoryRetainGrant()
+	receipts := map[string]memoryPurgeResult{}
+	attempts := map[string]int{}
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
+			raw, err := json.Marshal(params)
+			if err != nil {
+				return err
+			}
+			var p struct {
+				OperationID string                `json:"operation_id"`
+				PurgeID     string                `json:"purge_id"`
+				ID          string                `json:"id"`
+				Source      memoryRetainSourceRef `json:"source"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return err
+			}
+			var v any
+			switch method {
+			case "memory.receipt":
+				receipt, ok := receipts[p.OperationID]
+				if !ok {
+					return &rpc.Error{Code: "forbidden"}
+				}
+				v = receipt
+			case "memory.inspect":
+				for _, receipt := range receipts {
+					if receipt.DocumentID == p.ID && receipt.Status == "complete" {
+						return &rpc.Error{Code: "forbidden"}
+					}
+				}
+				return &rpc.Error{Code: "conflict"}
+			case "memory.purge":
+				documentID := "doc-" + retainIdentity(p.Source.ID, p.Source.Segment)
+				attempts[documentID]++
+				receipt := memoryPurgeResult{ID: p.PurgeID, Status: "complete", DocumentID: documentID, Revision: p.Source.Revision, Verified: memoryPurgeReadbacks[:]}
+				if len(receipts) == 1 && attempts[documentID] == 1 {
+					receipt.Status, receipt.Verified, receipt.Pending = "pending", nil, []string{"drain_operations"}
+				}
+				receipts[p.PurgeID], v = receipt, receipt
+			default:
+				t.Fatalf("unexpected RPC %q", method)
+			}
+			raw, err = json.Marshal(v)
+			*out.(*json.RawMessage) = raw
+			return err
+		})
+	}
+	ctx := t.Context()
+	st := memorypurge.StoreOf(h.store)
+	i, err := memorypurge.Accept(ctx, st, "forget-archive", assistantwire.PurgeSelector{Source: "example"}, []assistantwire.PurgeTarget{grant.target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memorypurge.PrepareArchive(ctx, st, i.Tombstone, []kbwire.RetainPurgeChat{chat}); err != nil {
+		t.Fatal(err)
+	}
+	if i, err = memorypurge.ArchiveDone(ctx, st, i.Tombstone, assistantwire.KBForgotten{Chats: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, verified := range []bool{false, true} {
+		i, err = memorypurge.ResumeEngines(ctx, st, i, h.resolvePurgeEngine)
+		l, loadErr := memorypurge.Load(ctx, st)
+		if err != nil || loadErr != nil || memorypurge.TargetBlocked(l, grant.target) == verified {
+			t.Fatalf("want verified=%t, receipts=%+v, purge=%v load=%v", verified, i.Receipts, err, loadErr)
+		}
+		for n := range candidates.candidates {
+			candidates.candidates[n].Revision = 15
+		}
+	}
+	if len(receipts) != 2 {
+		t.Fatalf("purged %d documents, want 2", len(receipts))
+	}
+}

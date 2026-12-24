@@ -3,6 +3,8 @@ package kbtools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +30,6 @@ func (r semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.Me
 	return []extmgr.MemorySourceRead{{Extension: "hindsight-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true,
 		Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "semantic-1", Text: "Hindsight semantic result", SourceRef: "docs/semantic.json", Status: "active"},
-			{ID: "semantic-doc", Text: "Hindsight semantic document result", SourceRef: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Status: "active"},
 			{ID: "semantic-hex", Text: "Hindsight semantic digest result", SourceRef: r.chatRef, Status: "active"},
 			{ID: "semantic-legacy", Text: "Hindsight semantic legacy note result", SourceRef: "legacy-md:memory-notes.md", Status: "active"},
 			{ID: "semantic-remember", Text: "Hindsight semantic remember result", SourceRef: "remember-remember-0123456789abcdef01234567", Status: "active"},
@@ -41,12 +42,13 @@ func TestKBSearchIncludesPrimarySemanticResults(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{}); err != nil {
 		t.Fatal(err)
 	}
+	_, ref := archiveSemanticChat(t, h)
 	reader := semanticReadFunc(func(_ wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
 		if !includeAssistantOnly {
 			return nil
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
-			{ID: "chat", Text: "The warehouse sign-off arrived Tuesday.", SourceRef: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Status: "active"},
+			{ID: "chat", Text: "The warehouse sign-off arrived Tuesday.", SourceRef: ref, Status: "active"},
 			{ID: "summary", Text: "The warehouse project has started field testing.", SourceRef: "project:warehouse", Status: "active"},
 		}}}
 	})
@@ -242,12 +244,12 @@ func semanticResults(t *testing.T, output string) []assistantwire.KBSemanticMatc
 func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
+	putRetainedEntities(t, h)
 	out, err := NewWithSync(h, semanticMemoryReader{chatRef: ref}).Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","limit":10}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"Hindsight semantic document result",
 		"Hindsight semantic digest result",
 		"Hindsight semantic legacy note result",
 		"Hindsight semantic remember result",
@@ -262,6 +264,7 @@ func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {
 func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
+	putRetainedEntities(t, h)
 	tool := NewWithSync(h, semanticMemoryReader{chatRef: ref})
 	out, err := tool.Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","kind":"topics","messages":false,"limit":10}`))
 	if err != nil {
@@ -271,7 +274,6 @@ func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 		t.Fatalf("topic opaque SourceRef missing: %s", out)
 	}
 	for _, unwanted := range []string{
-		"Hindsight semantic document result",
 		"Hindsight semantic digest result",
 		"Hindsight semantic legacy note result",
 		"Hindsight semantic remember result",
@@ -290,7 +292,6 @@ func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 		t.Fatalf("docs kind filter missed remember/doc results: %s", docsOut)
 	}
 	for _, unwanted := range []string{
-		"Hindsight semantic document result",
 		"Hindsight semantic digest result",
 		"Hindsight semantic legacy note result",
 		"Hindsight semantic topic result",
@@ -365,7 +366,7 @@ func TestKBSearchChatsKindIncludesIncrementalArchiveMemory(t *testing.T) {
 	}
 }
 
-func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
+func TestSearchSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 	tests := []struct {
 		name     string
 		ref      string
@@ -374,9 +375,7 @@ func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 		want     bool
 	}{
 		{name: "empty ref", ref: "", messages: true},
-		{name: "document default", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", messages: true, want: true},
-		{name: "document kind is unknown", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", kind: "topics", messages: true},
-		{name: "document messages disabled", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", messages: false},
+		{name: "provider document id", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", messages: true},
 		{name: "bare digest default", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", messages: true, want: true},
 		{name: "bare digest chats kind", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", kind: "chats", messages: true, want: true},
 		{name: "bare digest kind is unknown", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", kind: "docs", messages: true},
@@ -410,5 +409,56 @@ func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 				t.Fatalf("searchSourceMatches(%q, %q, %t) = %t, want %t", tt.ref, tt.kind, tt.messages, got, tt.want)
 			}
 		})
+	}
+}
+
+const retainedRememberID = "remember-0123456789abcdef01234567"
+
+func putRetainedEntities(t *testing.T, h *fakeHost) {
+	t.Helper()
+	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "Example rule", Tags: kb.RememberTags}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	topic := filepath.Join(h.e.Store.Dir, kb.KindTopic, "memory-lab")
+	if err := os.MkdirAll(topic, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(topic, "meta.json"), []byte(`{"slug":"memory-lab","name":"Memory lab"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
+	h := newHost(t)
+	putRetainedEntities(t, h)
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "remember", Text: "Remembered rule", SourceRef: "remember-" + retainedRememberID, Status: "active"},
+			{ID: "topic", Text: "Topic excerpt", SourceRef: "kb-backfill:topics:memory-lab:c03", Status: "active"},
+		}}}
+	})
+	search := func() int {
+		t.Helper()
+		out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"excerpt"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(semanticResults(t, out))
+	}
+	if got := search(); got != 2 {
+		t.Fatalf("live entities returned %d memories, want 2", got)
+	}
+	for _, path := range []string{"docs/" + retainedRememberID + ".json", "topics/memory-lab"} {
+		if err := os.RemoveAll(filepath.Join(h.e.Store.Dir, filepath.FromSlash(path))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := kb.NewStore(h.e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.Store = reopened
+	if got := search(); got != 0 {
+		t.Fatalf("%d memories of deleted entities were still visible", got)
 	}
 }

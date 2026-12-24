@@ -2114,6 +2114,9 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   segment-level rejection must advance the checkpoint and leave a diagnostic without copying private content.
 - Keep the archive writer's scoped dataset separate from the legacy memory pool when clearing data. Save the exact
   chat scope before local removal, then require independent extension readback for matching retained documents.
+- A pending deletion must stay resumable while its inputs move. The retain queue keeps passing a deleted chat's remaining
+  events, so a revision taken from the queue grows between retries and cannot be part of the deletion's identity. Bound
+  the engine's scan by the records it manages: a full scan of a shared bank can outlast the call timeout every time.
 
 - A saturated match counter says nothing about the rank of unread files (#33752). Check a late title and a
   missing-body document after the count fills, both with and without the index. Budget navigation rows in encoded

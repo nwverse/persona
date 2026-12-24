@@ -1895,8 +1895,16 @@ keeps only its reference and size. The consumer reloads the file and its current
 Superseded, deleted, and sensitive summaries are skipped. Later revisions of a summary use the same provider document
 identity. Existing durable receipts can be replayed under the current grant.
 
+Deleting a connector's archive also clears its retained documents. The manager settles each document with the private
+`memory.receipt`, `memory.inspect` and `memory.purge` calls in the same scope, and uses `memory.recall` to confirm access
+when it finds nothing to delete. For `memory.inspect`, `forbidden` means that the engine holds nothing for that document,
+and `conflict` means that it tracks the document without a verified copy, which still needs a purge. A retry keeps its
+`purge_id` and can carry a higher `source_revision`. A completed purge covers the whole document at any revision. Recall
+and retain stay closed for the dataset until every document is verified.
+
 `kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
-and source sensitivity. It packs deduplicated matches in the provider's relevance order within a 3 KiB JSON budget.
+and source sensitivity. A retained match is dropped once its local
+document or entity is deleted. It packs deduplicated matches in the provider's relevance order within a 3 KiB JSON budget.
 
 Each entry (`MemoryEntry`):
 

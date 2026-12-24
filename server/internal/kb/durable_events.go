@@ -324,13 +324,6 @@ func (s *Store) hasSourceRef(ref kbwire.DurableSourceRef) (bool, error) {
 	return slices.ContainsFunc(event.SourceRefs, func(stored kbwire.DurableSourceRef) bool { return sameSourceRef(ref, stored) }), nil
 }
 
-// VerifySourceRef rechecks the current archive identity and retained material.
-// The caller uses the normal permission-checked KB reads to obtain any text.
-func (s *Store) VerifySourceRef(ref kbwire.DurableSourceRef) (kbwire.SourceAvailability, error) {
-	_, _, status, err := s.ReadSourceRef(ref)
-	return status, err
-}
-
 // ReadSourceRef takes the source metadata and the retained bytes under the
 // same archive lock as verification. The caller must apply its current
 // authorization before delivering any material outside the archive.

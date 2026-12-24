@@ -227,6 +227,11 @@ func (r *archivePurgeRun) documentAbsent(doc memoryRetainSourceRef, documentID s
 		r.authorized = true
 		return true, nil
 	}
+	if memoryPurgeCode(err, "conflict") {
+		// The engine tracks the document but holds no verified copy, such as a partial write.
+		r.authorized = true
+		return false, nil
+	}
 	if err == nil && (result.Source.ID != doc.ID || result.Source.Segment != doc.Segment || result.Source.Revision == 0 || result.Source.Revision > doc.Revision) {
 		err = ErrMemoryResponseInvalid
 	}
@@ -252,9 +257,11 @@ func (r archivePurgeRun) call(method string, params, result any) error {
 	return nil
 }
 
-func memoryPurgeDenied(err error) bool {
+func memoryPurgeDenied(err error) bool { return memoryPurgeCode(err, "forbidden") }
+
+func memoryPurgeCode(err error, code string) bool {
 	var remote *rpc.Error
-	return errors.As(err, &remote) && remote.Code == "forbidden"
+	return errors.As(err, &remote) && remote.Code == code
 }
 
 func verifyMemoryPurgeResult(r memoryPurgeResult, operation, document string, revision uint64) (bool, error) {
@@ -264,7 +271,9 @@ func verifyMemoryPurgeResult(r memoryPurgeResult, operation, document string, re
 	if r.Status == "pending" {
 		return false, nil
 	}
-	if r.Status != "complete" || r.Revision != revision || len(r.Pending) != 0 || slices.ContainsFunc(memoryPurgeReadbacks[:], func(check string) bool {
+	// The candidate revision grows while the retain queue passes the source's remaining events. A completed purge
+	// leaves a tombstone for the whole document, so an earlier revision still settles it.
+	if r.Status != "complete" || len(r.Pending) != 0 || slices.ContainsFunc(memoryPurgeReadbacks[:], func(check string) bool {
 		return !slices.Contains(r.Verified, check)
 	}) {
 		return false, ErrMemoryResponseInvalid

@@ -64,8 +64,8 @@ func TestMemoryRetainRememberSensitiveGrant(t *testing.T) {
 		allow: func(cats []string) bool { return false },
 		write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error { called = true; return nil }}
 	c.BindExtensions(p)
-	if _, err := consumeRetainTest(t, c, e, store, p.consumer, now); err == nil {
-		t.Fatal("sensitive grant denial did not stop delivery")
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 1 || err != nil {
+		t.Fatalf("denied document blocked the queue: %d, %v", n, err)
 	}
 	if called {
 		t.Fatal("provider received an unauthorized sensitive remember")

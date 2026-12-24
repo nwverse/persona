@@ -162,6 +162,44 @@ func TestMemoryRetainRechecksClassificationAfterStaging(t *testing.T) {
 	}
 }
 
+func TestMemoryRetainResumesAfterChatGainsConnector(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	retainTestIngest(t, e, "thread", "one", "archived example", now)
+	id := kb.ChatID("example", "thread")
+	if _, err := e.ApplyUserWithRetain(kb.KindChat, id, kb.UserUpdate{Update: kb.Update{Summary: "An owner-written summary."}}); err != nil {
+		t.Fatal(err)
+	}
+	sourceEventHead(t, e, 2)
+	var sent []kbwire.RetainMaterial
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		sent = append(sent, material)
+		if len(sent)%2 == 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}}
+	c.BindExtensions(p)
+	// Both the chat segment and its summary are staged under one connector and retried under another.
+	for i, want := range []int{0, 1, 1} {
+		chat, ok := e.Store.Chat(id)
+		if !ok {
+			t.Fatal("missing chat")
+		}
+		chat.Connector = fmt.Sprintf("connector-%d", i)
+		if err := e.Store.PutChat(chat); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+		if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != want || errors.Is(err, errRetainChanged) || (err == nil) != (i == 2) {
+			t.Fatalf("round %d settled %d events: %v", i, n, err)
+		}
+	}
+	if len(sent) != 4 || sent[1].Connector != "connector-1" || sent[1].Content != sent[0].Content || sent[3].Connector != "connector-2" || sent[3].Content != sent[2].Content {
+		t.Fatalf("staged requests changed on retry: %+v", sent)
+	}
+}
+
 func TestMemoryRetainPurgeCapturesChatScopeBeforeDeleting(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
 	ctx := t.Context()

@@ -33,7 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -70,9 +69,6 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
-	// MemoryPurgeEngine overrides the adapter for the granted archive writer.
-	// Adapters must supply durable receipts and independent readback.
-	MemoryPurgeEngine    func(assistantwire.PurgeTarget) memorypurge.Engine
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
