@@ -29,20 +29,20 @@ func testCodeWriteRequest(t *testing.T, name string) mcpdedup.Request {
 func TestDenyCodeWriteExplainsModeAndUnsupportedTool(t *testing.T) {
 	ctx := context.Background()
 	facts := CodeWriteFacts{
-		Level: assistantwire.CodeModeLevelWrite, Assistant: true,
+		level: assistantwire.CodeModeLevelWrite, assistant: true,
 	}
 
 	if got := DenyCodeWrite(ctx, "server", testCodeWriteRequest(t, "owner_action_prepare"), facts, nil); got != "" {
 		t.Fatalf("plan preparation must stay allowed, got %q", got)
 	}
 
-	facts.Level = assistantwire.CodeModeLevelRead
+	facts.level = assistantwire.CodeModeLevelRead
 	reason := DenyCodeWrite(ctx, "server", testCodeWriteRequest(t, "task_update"), facts, nil)
 	if !strings.Contains(reason, `"read"`) || !strings.Contains(reason, "requestWrite") {
 		t.Fatalf("read-mode reason should name the mode and entry point: %q", reason)
 	}
 
-	facts.Level = assistantwire.CodeModeLevelWrite
+	facts.level = assistantwire.CodeModeLevelWrite
 	reason = DenyCodeWrite(ctx, "server", testCodeWriteRequest(t, "kb_update"), facts, nil)
 	for _, want := range []string{"kb_update", "not supported for Code Mode writes", "tool-search/dispatch"} {
 		if !strings.Contains(reason, want) {
@@ -54,7 +54,7 @@ func TestDenyCodeWriteExplainsModeAndUnsupportedTool(t *testing.T) {
 func TestDenyCodeWriteKeepsRequestValidationAndSessionGates(t *testing.T) {
 	ctx := context.Background()
 	req := testCodeWriteRequest(t, "task_update")
-	facts := CodeWriteFacts{Level: assistantwire.CodeModeLevelWrite}
+	facts := CodeWriteFacts{level: assistantwire.CodeModeLevelWrite}
 
 	// A hash alone does not make the request valid; the caller is not marked
 	// assistant in this facts fixture. Validation must fail first and avoid
@@ -73,7 +73,7 @@ func TestDenyCodeWriteKeepsRequestValidationAndSessionGates(t *testing.T) {
 	if got := DenyCodeWrite(ctx, "server", invalidReq, facts, nil); !strings.Contains(got, "invalid or not bound") {
 		t.Fatalf("invalid request reason = %q", got)
 	}
-	facts.Assistant = false
+	facts.assistant = false
 	if got := DenyCodeWrite(ctx, "server", req, facts, nil); !strings.Contains(got, "attested owner assistant") {
 		t.Fatalf("caller reason = %q", got)
 	}

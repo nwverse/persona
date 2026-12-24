@@ -941,6 +941,39 @@ func TestWritePreflightBeforeToolCalls(t *testing.T) {
 			return PlanPrepared(json.RawMessage(`{}`)), nil
 		})), WithWriteTargets("task_update"))
 
+	const write = `await requestWrite("kb_update", {}, "x");`
+	const read = `const r = tools.kb_search({}); `
+	for _, tc := range []struct {
+		name, code, reason string
+		reads              int64
+	}{
+		{"guard", read + `if (!r.ok) return "skip"; ` + write, "", 1},
+		{"return", "return 1; " + write, "", 0},
+		{"throw", `throw new Error("stop"); ` + write, "stop", 0},
+		{"block", "{ return 1; " + write + " }", "", 0},
+		{"loop", "for (;;) { if (true) return 1; } " + write, "", 0},
+		{"switch", "switch (1) { case 1: return 1; } " + write, "", 0},
+		{"catch", "try { throw 1; } catch (e) { return 1; } " + write, "", 0},
+		{"finally", "try {} finally { return 1; } " + write, "", 0},
+		{"runtime denial", read + "if (r.ok) return 1; " + write, "kb_update", 1},
+		{"nested function", read + "if (r.ok) { function f() { return 1; } } " + write, "kb_update", 0},
+		{"assignment", read + "let x; x = " + write, "kb_update", 0},
+		{"argument", read + `String(await requestWrite("kb_update", {}, "x"));`, "kb_update", 0},
+		{"and assignment", "let x = false; x &&= " + write, "", 0},
+		{"or assignment", "let x = true; x ||= " + write, "", 0},
+		{"nullish assignment", "let x = 1; x ??= " + write, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls.Load()
+			out, err := exec.Execute(context.Background(), NewRequest(tc.code))
+			if err != nil || out.OK() != (tc.reason == "") || !strings.Contains(out.Error(), tc.reason) ||
+				calls.Load()-before != tc.reads || hookCalls.Load() != 0 {
+				t.Errorf("ok=%v reason=%q reads=%d want=%d writes=%d err=%v", out.OK(), out.Error(), calls.Load()-before, tc.reads, hookCalls.Load(), err)
+			}
+		})
+	}
+	calls.Store(0)
+
 	readOnly, err := NewExecutor(caller, testCatalog()).Execute(context.Background(),
 		NewRequest(`await requestWrite("task_update", {id: "todo_1"}, "x"); return "done";`))
 	if err != nil || readOnly.OK() || !strings.Contains(readOnly.Error(), "write requests are not enabled") {

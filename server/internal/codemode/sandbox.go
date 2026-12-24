@@ -1253,12 +1253,69 @@ func validateWriteIntents(code string, run *sandboxRun) error {
 			}
 		}
 	}
+	_, err = preflightStatements(body, run)
+	return err
+}
+
+// Return true when an explicit exit can skip the remaining statements.
+// Within conditional paths only look for exits. Never enter nested functions.
+func preflightStatements(body []ast.Statement, run *sandboxRun) (bool, error) {
 	for _, statement := range body {
+		if block, ok := statement.(*ast.BlockStatement); ok {
+			if exits, err := preflightStatements(block.List, run); exits || err != nil {
+				return exits, err
+			}
+			continue
+		}
 		if err := checkInevitableWriteStatement(statement, run); err != nil {
-			return err
+			return false, err
+		}
+		if mayExitScript(statement) {
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
+}
+
+func mayExitScript(statement ast.Statement) bool {
+	switch s := statement.(type) {
+	case *ast.ReturnStatement, *ast.ThrowStatement:
+		return true
+	case *ast.BlockStatement:
+		for _, child := range s.List {
+			if mayExitScript(child) {
+				return true
+			}
+		}
+	case *ast.IfStatement:
+		return mayExitScript(s.Consequent) || mayExitScript(s.Alternate)
+	case *ast.WhileStatement:
+		return mayExitScript(s.Body)
+	case *ast.DoWhileStatement:
+		return mayExitScript(s.Body)
+	case *ast.ForStatement:
+		return mayExitScript(s.Body)
+	case *ast.ForInStatement:
+		return mayExitScript(s.Body)
+	case *ast.ForOfStatement:
+		return mayExitScript(s.Body)
+	case *ast.WithStatement:
+		return mayExitScript(s.Body)
+	case *ast.LabelledStatement:
+		return mayExitScript(s.Statement)
+	case *ast.SwitchStatement:
+		for _, clause := range s.Body {
+			for _, child := range clause.Consequent {
+				if mayExitScript(child) {
+					return true
+				}
+			}
+		}
+	case *ast.TryStatement:
+		return mayExitScript(s.Body) || s.Catch != nil && mayExitScript(s.Catch.Body) ||
+			s.Finally != nil && mayExitScript(s.Finally)
+	}
+	return false
 }
 
 func firstExpression(statements []ast.Statement) (ast.Expression, bool) {
@@ -1274,12 +1331,6 @@ func firstExpression(statements []ast.Statement) (ast.Expression, bool) {
 
 func checkInevitableWriteStatement(statement ast.Statement, run *sandboxRun) error {
 	switch s := statement.(type) {
-	case *ast.BlockStatement:
-		for _, child := range s.List {
-			if err := checkInevitableWriteStatement(child, run); err != nil {
-				return err
-			}
-		}
 	case *ast.ExpressionStatement:
 		return checkInevitableWriteExpression(s.Expression, run)
 	case *ast.ReturnStatement:
@@ -1323,7 +1374,14 @@ func checkInevitableWriteExpression(expr ast.Expression, run *sandboxRun) error 
 		if err := checkWriteCall(e, run); err != nil {
 			return err
 		}
-		return checkInevitableWriteExpression(e.Callee, run)
+		if err := checkInevitableWriteExpression(e.Callee, run); err != nil {
+			return err
+		}
+		for _, arg := range e.ArgumentList {
+			if err := checkInevitableWriteExpression(arg, run); err != nil {
+				return err
+			}
+		}
 	case *ast.NewExpression:
 		return checkInevitableWriteExpression(e.Callee, run)
 	case *ast.AwaitExpression:
@@ -1333,17 +1391,9 @@ func checkInevitableWriteExpression(expr ast.Expression, run *sandboxRun) error 
 	case *ast.UnaryExpression:
 		return checkInevitableWriteExpression(e.Operand, run)
 	case *ast.AssignExpression:
-		return checkInevitableWriteExpression(e.Left, run)
+		return checkWriteOperands(e.Operator, e.Left, e.Right, run)
 	case *ast.BinaryExpression:
-		// &&, || and ?? can skip the right operand; only the left operand is
-		// guaranteed to execute. Other binary operators evaluate both sides.
-		if e.Operator == token.LOGICAL_AND || e.Operator == token.LOGICAL_OR || e.Operator == token.COALESCE {
-			return checkInevitableWriteExpression(e.Left, run)
-		}
-		if err := checkInevitableWriteExpression(e.Left, run); err != nil {
-			return err
-		}
-		return checkInevitableWriteExpression(e.Right, run)
+		return checkWriteOperands(e.Operator, e.Left, e.Right, run)
 	case *ast.ConditionalExpression:
 		return checkInevitableWriteExpression(e.Test, run)
 	case *ast.SequenceExpression:
@@ -1393,6 +1443,18 @@ func checkInevitableWriteExpression(expr ast.Expression, run *sandboxRun) error 
 		// are not preflighted rather than guessed.
 	}
 	return nil
+}
+
+func checkWriteOperands(op token.Token, left, right ast.Expression, run *sandboxRun) error {
+	if err := checkInevitableWriteExpression(left, run); err != nil {
+		return err
+	}
+	// Goja normalizes logical assignments to the same tokens as &&, || and ??.
+	switch op {
+	case token.LOGICAL_AND, token.LOGICAL_OR, token.COALESCE:
+		return nil
+	}
+	return checkInevitableWriteExpression(right, run)
 }
 
 func checkWriteCall(call *ast.CallExpression, run *sandboxRun) error {

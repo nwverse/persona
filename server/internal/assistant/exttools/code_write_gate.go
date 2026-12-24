@@ -14,14 +14,24 @@ import (
 // CodeWriteFacts are the conversation facts the root package resolves before
 // asking this component to explain a Code Mode write rejection.
 type CodeWriteFacts struct {
-	Level      assistantwire.CodeModeLevel
-	ToolSet    string
-	Background bool
-	Room       bool
-	Guest      bool
-	Visitor    string
-	Assistant  bool
-	Catalog    func(context.Context, string, string, bool, bool) ([]proto.Tool, error)
+	level      assistantwire.CodeModeLevel
+	toolSet    string
+	background bool
+	room       bool
+	guest      bool
+	visitor    string
+	assistant  bool
+	catalog    func(context.Context, string, string, bool, bool) ([]proto.Tool, error)
+}
+
+// NewCodeWriteFacts captures the caller and session checks used by DenyCodeWrite.
+func NewCodeWriteFacts(level assistantwire.CodeModeLevel, toolSet string, background, room, guest bool,
+	visitor string, assistant bool, catalog func(context.Context, string, string, bool, bool) ([]proto.Tool, error),
+) CodeWriteFacts {
+	return CodeWriteFacts{
+		level: level, toolSet: toolSet, background: background, room: room,
+		guest: guest, visitor: visitor, assistant: assistant, catalog: catalog,
+	}
 }
 
 // DenyCodeWrite explains why a Code Mode write is rejected, or returns "" when
@@ -34,32 +44,32 @@ func DenyCodeWrite(ctx context.Context, machine string, req mcpdedup.Request, fa
 	if !req.ValidCodeWrite() {
 		return "The Code Mode write request is invalid or not bound to this assistant session; call the write tool directly with a fresh op id."
 	}
-	if !facts.Level.AllowsWrite() {
-		return fmt.Sprintf("Code Mode is %q in this conversation, so requestWrite is unavailable; use the normal write tool directly.", facts.Level)
+	if !facts.level.AllowsWrite() {
+		return fmt.Sprintf("Code Mode is %q in this conversation, so requestWrite is unavailable; use the normal write tool directly.", facts.level)
 	}
-	if facts.ToolSet != "" {
+	if facts.toolSet != "" {
 		return "Code Mode writes are unavailable in this restricted tool set; use the normal write tool directly."
 	}
 	if origin := req.Origin(); origin != "" && origin != "user" {
 		return "Code Mode writes from this conversation origin are not allowed; use the normal write tool directly."
 	}
-	if facts.Background {
+	if facts.background {
 		return "Code Mode writes are unavailable in a background supervisor conversation; use the normal write tool directly."
 	}
-	if facts.Room {
+	if facts.room {
 		return "Code Mode writes are unavailable in a meeting room; use the normal write tool directly."
 	}
-	if facts.Guest {
+	if facts.guest {
 		return "Code Mode writes are unavailable for guests; use the normal guest tool path."
 	}
-	if facts.Visitor != "" {
+	if facts.visitor != "" {
 		return "Code Mode writes are unavailable for visitor conversations; use the normal tool path."
 	}
-	if !facts.Assistant {
+	if !facts.assistant {
 		return "This process is not the attested owner assistant for this session; use the normal write tool from that conversation."
 	}
 	if req.Name() != ownercard.PrepareTool {
-		_, err := CodeWriteOffer(ctx, machine, session, req.Name(), provider, facts.Catalog)
+		_, err := CodeWriteOffer(ctx, machine, session, req.Name(), provider, facts.catalog)
 		if err != nil {
 			message := err.Error()
 			if !strings.Contains(message, "not supported for Code Mode writes") &&

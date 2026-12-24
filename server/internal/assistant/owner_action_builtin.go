@@ -166,11 +166,11 @@ func (s *Service) finishOwnerBuiltin(ctx context.Context, execution ownerActionE
 }
 
 func (s *Service) codeWriteDenialReason(ctx context.Context, machine string, p mcpdedup.Request) string {
-	return exttools.DenyCodeWrite(ctx, machine, p, exttools.CodeWriteFacts{
-		Level: s.CodeModeLevel(ctx), ToolSet: toolSetOf(ctx), Background: s.isBackgroundSession(ctx, p.SessionID()),
-		Room: s.isRoom(p.SessionID()), Guest: s.isGuest(ctx, machine, p.SessionID()), Visitor: s.visitor(ctx, machine, p.SessionID()),
-		Assistant: s.assistantCaller(ctx, machine, p.SessionID()), Catalog: s.sessionMCPToolsChecked,
-	}, s.ext)
+	return exttools.DenyCodeWrite(ctx, machine, p, exttools.NewCodeWriteFacts(
+		s.CodeModeLevel(ctx), toolSetOf(ctx), s.isBackgroundSession(ctx, p.SessionID()),
+		s.isRoom(p.SessionID()), s.isGuest(ctx, machine, p.SessionID()), s.visitor(ctx, machine, p.SessionID()),
+		s.assistantCaller(ctx, machine, p.SessionID()), s.sessionMCPToolsChecked,
+	), s.ext)
 }
 
 func (s *Service) codeWriteOffer(ctx context.Context, machine, session, name string) (string, error) {
