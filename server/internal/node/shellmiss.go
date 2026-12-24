@@ -36,7 +36,7 @@ const (
 
 // shellMissWords are what any of shellMissLines has in it: a screen without one is not read again for them.
 var shellMissWords = []string{"not found", "No such file", "no such file", "ermission denied", "Unknown command",
-	"bad interpreter", "not executable"}
+	"bad interpreter", "not executable", "cannot run its program"}
 
 // mayHaveShellMiss: the screen has a word of a shell's not-found line, or a line a shell prefixed with its name, which
 // is how a not-found line in another language starts (localShellMiss).
@@ -399,6 +399,15 @@ func (p *startProbe) verdict(screen string, shellBack func() bool) (refused erro
 		if _, rest, ok := strings.Cut(screen, marker); ok && shellBack() {
 			code, _, _ := strings.Cut(rest, "\n")
 			return refusal("launcher_failed", "The Windows Agent exited before becoming ready (exit "+strings.TrimSpace(code)+")", map[string]any{"launcher": p.launcher}), ""
+		}
+	}
+	if i := strings.LastIndex(screen, p.anchor); p.anchor != "" && i >= 0 {
+		// `personad launch` found no program for a local launcher: its own line, after the typed command.
+		lines := strings.Split(screen[i:], "\n")
+		if program, ok := nodekit.LocalProgramMissing(p.launcher, lines); ok {
+			line := lines[slices.IndexFunc(lines, func(l string) bool { _, ok := nodekit.LocalProgramMissing(p.launcher, []string{l}); return ok })]
+			return refusal(proto.CodeLauncherMissing, strings.TrimSpace(line),
+				map[string]any{"launcher": p.launcher, "program": program}), ""
 		}
 	}
 	for _, m := range shellMisses(screen, p.anchor, p.knows, p.startFile) {

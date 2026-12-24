@@ -624,7 +624,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	var exe string
 	if resp.Local {
 		if exe, err = localProgram(resp.Program); err != nil {
-			return fmt.Errorf("personad launch %s: %w", name, err)
+			return errors.New(nodekit.LocalProgramLine(name, cmp.Or(resp.Program, "claude"), err))
 		}
 	} else if os.Getenv(managedModelProbeEnv) == "1" {
 		// Prefer the probe's on-disk CLI before agentExecutable would look in the user's shell.

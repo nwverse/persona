@@ -238,6 +238,8 @@ type assistantProc struct {
 
 	turnError     string // the latest turn failed on the model service, as Codex's app-server said it (#2571)
 	turnErrorKind string // proto.TurnErrorTransient, User or UsageLimit
+	// localFirstTurn: what a new conversation on a local launcher owes after its first turn (assistant_local_launcher.go)
+	localFirstTurn *localFirstTurn
 
 	// written: the user's messages written to Claude, in order, until its command_lifecycle says it started, cancelled
 	// or finished them; the ones it said it queued are the conversation's queue (assistant_queue.go, #4342).
@@ -2679,6 +2681,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				kinds = n.claudeResultKinds(p.id)
 			}
 			recovering := n.recoverAssistantResult(p, ev.IsError, ev.Result, kinds...)
+			var lost string
+			if !recovering && !ev.IsError {
+				lost, _ = p.checkFirstTurn()
+			}
 			n.answerOnly.ObserveResult(p.id, recovering) // a recovery retry keeps the answer-only fence (#33624 R5-P2)
 			if !recovering {
 				n.clearAssistantRecovery(p, !ev.IsError)
@@ -2711,6 +2717,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				// line for it at all (a start refused before the model ran).
 				if text, kind := p.startNotice.Wrap(claudeTurnFailure(ev.IsError, ev.Result, kinds)); text != "" {
 					p.turnError, p.turnErrorKind = text, kind
+				}
+				if lost != "" {
+					p.turnError, p.turnErrorKind = lost, proto.TurnErrorUser
 				}
 			}
 			if p.supervisionDecisions.Active() {

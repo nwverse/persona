@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -357,5 +358,18 @@ func TestStartProbeSeesARejectedLine(t *testing.T) {
 				t.Errorf("rejected %q, want %q", got, tc.rejected)
 			}
 		})
+	}
+}
+
+// `personad launch`'s own line for a local launcher's missing program ends the start in a pane, naming the program.
+func TestStartVerdictReadsAMissingLocalProgram(t *testing.T) {
+	p := &startProbe{anchor: probeID, program: "/opt/p/personad", launcher: "mycc"}
+	line := nodekit.LocalProgramLine("mycc", "gone", errors.New("executable file not found in $PATH"))
+	screen := typed("$ ", "/opt/p/personad launch mycc") + "\n" + line + "\n$ "
+	refused, _ := p.verdict(screen, shellBack)
+	var re *rpc.Error
+	if !mayHaveShellMiss(screen) || !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing ||
+		!strings.Contains(string(re.Data), `"program":"gone"`) {
+		t.Fatalf("refused %v", refused)
 	}
 }

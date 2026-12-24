@@ -5,16 +5,20 @@ package localclitest_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -63,17 +67,26 @@ printf '%s\0' "$0" "$@" > "$run.args"
 env -0 | grep -z -E '^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_|ANTHROPIC_|MYCC_)' > "$run.env"
 echo "$$" >> "$FAKE_DIR/runs"
 prev=
+sid=
 for a in "$@"; do
   if [ "$prev" = --resume ] && ! ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$a.jsonl" >/dev/null 2>&1; then
     echo "No conversation found with session ID: $a" >&2
     exit 1
   fi
+  case "$prev" in --resume|--session-id) sid=$a ;; esac
   prev=$a
 done
 echo '{"type":"system","subtype":"init"}'
 while IFS= read -r line; do
   case "$line" in
-    *'"type":"user"'*) echo '{"type":"result","subtype":"success"}' ;;
+    *'"type":"control_request"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id" ;;
+    *'"type":"user"'*)
+      dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/-assistant"
+      mkdir -p "$dir"
+      printf '{"type":"user","message":{"role":"user","content":"hello"}}\n' >> "$dir/$sid.jsonl"
+      echo '{"type":"result","subtype":"success"}' ;;
   esac
 done
 `
@@ -305,13 +318,43 @@ func (h *harness) waitRuns(n int) []run {
 	}
 }
 
-// chat sends a first message of a new main chat on launcher, as the hub does.
-func (h *harness) chat(launcher string) {
+// chat sends a first message of a new main chat on launcher, as the hub does, and returns the conversation's id.
+func (h *harness) chat(launcher string) string {
 	h.t.Helper()
-	params := map[string]any{"launcher": launcher, "cwd": filepath.Join(h.home, ".p", "assistant"), "text": "hello",
-		"model_fingerprint": "local-1"}
-	var res map[string]any
-	h.call("assistant.send", params, &res)
+	id, err := h.send(launcher)
+	if err != nil {
+		h.t.Fatalf("assistant.send: %v", err)
+	}
+	return id
+}
+
+func (h *harness) send(launcher string) (string, error) {
+	ctx, cancel := context.WithTimeout(h.t.Context(), time.Minute)
+	defer cancel()
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	err := h.manager.Call(ctx, "assistant.send", map[string]any{"launcher": launcher,
+		"cwd": filepath.Join(h.home, ".p", "assistant"), "text": "hello", "model_fingerprint": "local-1"}, &res)
+	return res.SessionID, err
+}
+
+// ended waits for conversation id's turn to be over and returns the error it ended with, "" for none.
+func (h *harness) ended(id string) string {
+	h.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		var res struct {
+			Sessions []proto.Session `json:"sessions"`
+		}
+		h.call("sessions.list", map[string]any{}, &res)
+		i := slices.IndexFunc(res.Sessions, func(s proto.Session) bool { return s.SessionID == id })
+		if i >= 0 && res.Sessions[i].Status != proto.StatusWorking {
+			return res.Sessions[i].TurnError
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the turn of %s did not end: %+v", id, res.Sessions)
+		}
+	}
 }
 
 // launch is `personad launch <launcher> args…` typed in an interactive shell that has the function of that name, as in
@@ -439,9 +482,12 @@ func TestLocalLauncherConfigDirectory(t *testing.T) {
 			l.Env = "CLAUDE_CONFIG_DIR=~/.claude-registered"
 			h := start(t, name, l)
 			want := filepath.Join(h.home, ".claude-registered")
-			h.chat(name)
+			id := h.chat(name)
 			if got := h.waitRuns(1)[0].env["CLAUDE_CONFIG_DIR"]; got != want {
 				t.Fatalf("main chat CLAUDE_CONFIG_DIR = %q, want %q", got, want)
+			}
+			if got := h.ended(id); got != "" {
+				t.Fatalf("the turn's record is where it belongs, yet: %s", got)
 			}
 			h.launch(name)
 			if got := h.waitRuns(2)[1].env["CLAUDE_CONFIG_DIR"]; got != want {
@@ -573,5 +619,105 @@ func TestLocalLauncherConversationSwitchesToClaude(t *testing.T) {
 				t.Fatalf("pulled %v, want %s", h.pulled, name)
 			}
 		})
+	}
+}
+
+// A script that sends Claude Code to a directory of its own, whatever was chosen, leaves a new conversation where
+// Persona cannot read it: the first turn says so, naming the chosen directory.
+func TestLocalLauncherThatMovesTheConfigDirectory(t *testing.T) {
+	name := names[0]
+	l := local(name)
+	l.Env = "CLAUDE_CONFIG_DIR=~/.claude-registered"
+	h := start(t, name, l)
+	fakeexe.WriteMode(t, h.script, "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"$HOME/.elsewhere\"\n"+
+		"exec \"$HOME/real/bin/claude\" \"$@\"\n", 0o700)
+	got := h.ended(h.chat(name))
+	want := filepath.Join(h.home, ".claude-registered")
+	if !strings.Contains(got, want) || !strings.Contains(got, "CLAUDE_CONFIG_DIR") {
+		t.Fatalf("turn error = %q, want it to name %s", got, want)
+	}
+}
+
+// A registered program that is not there is the launcher's refusal, naming it: nothing runs.
+func TestLocalLauncherProgramMissing(t *testing.T) {
+	name := names[0]
+	l := local(name)
+	l.Program = "~/real/bin/gone"
+	h := start(t, name, l)
+	_, err := h.send(name)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeLauncherMissing {
+		t.Fatalf("err = %v", err)
+	}
+	var data map[string]string
+	if err := json.Unmarshal(re.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data["launcher"] != name || data["program"] != l.Program || data["delivered"] != "none" ||
+		!strings.Contains(re.Message, filepath.Join(h.home, "real", "bin", "gone")) {
+		t.Fatalf("data %v, message %q", data, re.Message)
+	}
+	if runs := h.runs(); len(runs) != 0 {
+		t.Fatalf("claude ran: %v", runs)
+	}
+}
+
+// A program that is not Claude Code, or a script that drops the arguments, never answers: the message is not written
+// to a conversation, and nothing of its process group is left.
+func TestLocalLauncherThatDoesNotAnswer(t *testing.T) {
+	for i, c := range []struct{ name, script string }{
+		{"exits", "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> \"$FAKE_DIR/input\"\nexit 3\n"},
+		{"hangs", "#!/bin/sh\nsleep 300 &\necho $! > \"$FAKE_DIR/child\"\n" +
+			"while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$FAKE_DIR/input\"; done\nwait\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			name := names[i]
+			h := start(t, name, local(name))
+			fakeexe.WriteMode(t, h.script, c.script, 0o700)
+			_, err := h.send(name)
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != assistantwire.CodeAssistantStartFailed || !strings.Contains(re.Message, name) {
+				t.Fatalf("err = %v", err)
+			}
+			input, _ := os.ReadFile(filepath.Join(h.fakeDir, "input"))
+			if !strings.Contains(string(input), `"initialize"`) || strings.Contains(string(input), "hello") {
+				t.Fatalf("the program read %q, want only the handshake", input)
+			}
+			if c.name != "hangs" {
+				return
+			}
+			b, err := os.ReadFile(filepath.Join(h.fakeDir, "child"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the script's child %d is still running", pid)
+				}
+			}
+		})
+	}
+}
+
+// A conversation the program cannot resume fails in Claude Code's own words, not as a program that does not answer.
+func TestLocalLauncherKeepsTheResumeError(t *testing.T) {
+	const id = "a4406000-0000-4000-8000-000000000014"
+	name := names[0]
+	h := startWith(t, name, func(h *harness) map[string]any {
+		return map[string]any{id: h.oldSession(id, name, filepath.Join(h.home, ".claude-own"))}
+	}, local(name))
+	fakeexe.WriteMode(t, h.script, "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"$HOME/.elsewhere\"\n"+
+		"exec \"$HOME/real/bin/claude\" \"$@\"\n", 0o700)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	err := h.manager.Call(ctx, "assistant.send", map[string]any{"launcher": name, "session_id": id,
+		"cwd": filepath.Join(h.home, ".p", "assistant"), "text": "go on", "model_fingerprint": "local-1"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "No conversation found") || strings.Contains(err.Error(), "did not answer") ||
+		strings.Contains(err.Error(), "没有应答") {
+		t.Fatalf("err = %v", err)
 	}
 }

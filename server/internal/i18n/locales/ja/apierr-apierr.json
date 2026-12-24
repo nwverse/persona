@@ -5,6 +5,8 @@
   "claude_missing_here": "このコンピューターにはまだ Claude Code がインストールされていません。",
   "launcher_missing": "{machine} でモデルの入口「{launcher}」が見つかりません。削除された可能性があります。",
   "launcher_missing_here": "このコンピューターでモデルの入口「{launcher}」が見つかりません。削除された可能性があります。",
+  "launcher_missing_program": "{machine} の「{launcher}」が実行するプログラム {program} がないか、実行できません。",
+  "launcher_missing_program_here": "このコンピュータの「{launcher}」が実行するプログラム {program} がないか、実行できません。",
   "model_not_offered": "モデルの入口「{launcher}」はモデル「{model}」を提供していません。",
   "model_not_offered_available": "モデルの入口「{launcher}」はモデル「{model}」を提供していません。利用可能なモデル：{models}。",
   "not_logged_in": "{machine} のこの会話の Claude Code プロファイルにログインしていません。{machine} でそのプロファイルにログインするか、API キーを使ってください。",
