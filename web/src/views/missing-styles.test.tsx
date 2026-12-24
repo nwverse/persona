@@ -17,7 +17,7 @@ let host: HTMLElement;
 let root: Root;
 let show: (route: Route, dialog?: boolean) => Promise<void>;
 
-const whole = () => document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]');
+const whole = () => document.head.querySelector<HTMLLinkElement>('link[href^="./all.css"]');
 const text = () => host.textContent;
 const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const comes = () => act(async () => whole()!.onload!(new Event("load")));

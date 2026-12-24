@@ -529,10 +529,12 @@ one stylesheet.
 - **When it does not come** (a deploy took it away, the network is gone, or nothing answers for 20 seconds), the drawn
   conversation stays usable with the part: nothing it draws waits longer than the 3 seconds above, and the page is not
   reloaded for it. The file is asked for again after 1, 4 and 15 seconds, then every 30, and at once when the network is
-  back or the page is shown again; a hidden page does not ask. From the second failure on the page also looks for a new
-  build (`src/lib/new-version.ts`), which ends in the usual reload or notice when a deploy is the cause. Only a page that
-  needs the file says **This page didn't load**, in its own place, when its request and another one failed. Opened again it
-  asks at once, and it is drawn by itself once the file comes. Tests: `src/views/missing-styles.test.tsx`.
+  back or the page is shown again; a hidden page does not ask. After a request that nothing answered the address gets a
+  number (`?1`): Chromium would join a request for the same address to the one still open. From the second failure on
+  the page also looks for a new build (`src/lib/new-version.ts`), which ends in the usual reload or notice when a deploy
+  is the cause. Only a page that needs the file says **This page didn't load**, in its own place, when its request and
+  another one failed. Opened again it asks at once, and it is drawn by itself once the file comes. Tests:
+  `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.

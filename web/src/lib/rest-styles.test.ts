@@ -4,7 +4,7 @@ import { StylesMissingError } from "./chunk-recovery";
 
 const PART = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
 const links = () => [...document.head.querySelectorAll("link")].map((l) => l.getAttribute("href"));
-const whole = () => document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]');
+const whole = () => document.head.querySelector<HTMLLinkElement>('link[href^="./all.css"]');
 const load = () => import("./rest-styles");
 const comes = () => whole()!.onload!(new Event("load"));
 const fails = () => void whole()!.dispatchEvent(new Event("error"));
@@ -99,6 +99,7 @@ describe("a whole stylesheet that does not come", () => {
     expect(whole()).toBeNull();
     await later(1_000);
     const second = whole()!;
+    expect(second.getAttribute("href")).toBe("./all.css?1"); // the browser would join the same address to the first request
     first.dispatchEvent(new Event("error"));
     expect(whole()).toBe(second);
     await later(39_999);

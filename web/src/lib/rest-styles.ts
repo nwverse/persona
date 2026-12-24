@@ -43,6 +43,7 @@ function follow(part: HTMLLinkElement): Sheet {
   let out: HTMLLinkElement | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let failed = 0;
+  let unanswered = 0;
   let done!: () => void;
   const arrived = new Promise<void>((resolve) => { done = resolve; });
   const ask = () => {
@@ -54,7 +55,8 @@ function follow(part: HTMLLinkElement): Sheet {
     // Nothing drawn yet needs it, so what is still on its way goes first, unless a press asked for it: the page that opens
     // then waits for it.
     if (!failed && !restCatalogAskedByInput()) link.fetchPriority = "low";
-    link.href = part.dataset.wholeHref!;
+    // A new address after a request that nothing answered: with the same one the browser waits on for that request.
+    link.href = part.dataset.wholeHref! + (unanswered ? `?${unanswered}` : "");
     const fail = () => {
       if (out !== link) return; // given up on already
       clearTimeout(timer);
@@ -72,7 +74,10 @@ function follow(part: HTMLLinkElement): Sheet {
       done();
     };
     link.onerror = fail;
-    timer = setTimeout(fail, ANSWER_MS * Math.min(failed + 1, 3));
+    timer = setTimeout(() => {
+      unanswered++;
+      fail();
+    }, ANSWER_MS * Math.min(failed + 1, 3));
     part.after(link);
   };
   // Nobody looks at a hidden page: it asks when it is shown.
