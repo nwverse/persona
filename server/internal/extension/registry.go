@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -244,8 +245,9 @@ type Registry struct {
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload
-	mu          sync.Mutex
+	mu          registryMu // Unlock advances the write generation that MCPToolOffers' cache is keyed by
 	extensions  map[string]*Extension
+	mcpOffers   atomic.Pointer[mcpToolOffers]
 	// settingsEpoch is odd while a mutation is active and even after its last overlapping mutation finishes.
 	settingsEpoch  map[string]uint64
 	settingsActive map[string]int
@@ -598,7 +600,7 @@ func (r *Registry) fromRow(row Record) *Extension {
 // List is every plugin, by id.
 func (r *Registry) List() []*Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	out := make([]*Extension, 0, len(r.extensions))
 	for _, p := range r.extensions {
 		out = append(out, p)
@@ -607,11 +609,11 @@ func (r *Registry) List() []*Extension {
 	return out
 }
 
-// Snapshots is every plugin, by id, as stable snapshots. Manifests and schemas are immutable and shared;
-// mutable records and their slices are copied under the registry lock.
+// Snapshots is every plugin, by id, as stable snapshots. Manifests (raw and parsed) and schemas are immutable and
+// shared; mutable records and their other slices are copied under the registry lock.
 func (r *Registry) Snapshots() []*Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return r.snapshotsLocked()
 }
 
@@ -620,7 +622,7 @@ func (r *Registry) Snapshots() []*Extension {
 // pair an installation with its replacement's settings.
 func (r *Registry) CatalogSnapshots() ([]*Extension, []Record, map[string]uint64) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	var dormant []Record
 	for _, row := range r.dormant {
 		if row.Source == SourceInstalled && r.extensions[row.ID] == nil {
@@ -642,7 +644,7 @@ func (r *Registry) snapshotsLocked() []*Extension {
 // Get is the plugin with id, nil when there is none.
 func (r *Registry) Get(id string) *Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return r.extensions[r.canonicalID(id)]
 }
 
@@ -650,7 +652,7 @@ func (r *Registry) Get(id string) *Extension {
 // configuration are immutable and shared; the mutable record and its slices are copied under the registry lock.
 func (r *Registry) Snapshot(id string) *Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return snapshotExtension(r.extensions[r.canonicalID(id)])
 }
 
@@ -659,7 +661,8 @@ func snapshotExtension(p *Extension) *Extension {
 		return nil
 	}
 	out := *p
-	out.Record.Manifest = slices.Clone(p.Record.Manifest)
+	// The raw manifest is shared, not copied: the registry only ever replaces Record.Manifest with new bytes (load,
+	// upgrade, rollback) and never writes into them, so a snapshot cannot see a later manifest change (#40134).
 	out.Record.Config = slices.Clone(p.Record.Config)
 	out.Record.ExpectedConfig = slices.Clone(p.Record.ExpectedConfig)
 	if p.Record.ExpectedOrigin != nil {
@@ -699,7 +702,7 @@ func snapshotExtension(p *Extension) *Extension {
 // grant covers every scope but the ones only granted by name (InEveryScope).
 func (r *Registry) HubScopeAllowed(id, scope string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	p := r.extensions[id]
 	return p != nil && p.Record.Enabled && p.Problem == "" &&
 		((p.Record.Granted.FullHub() && InEveryScope(scope)) || slices.Contains(p.Record.Granted.Hub, scope))
@@ -709,7 +712,7 @@ func (r *Registry) HubScopeAllowed(id, scope string) bool {
 // did not exist under that grant (models: a purpose of its own in Settings › Models).
 func (r *Registry) HubScopeGranted(id, scope string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	p := r.extensions[id]
 	return p != nil && p.Record.Enabled && p.Problem == "" && slices.Contains(p.Record.Granted.Hub, scope)
 }
