@@ -168,10 +168,11 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 }
 
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
-	c.reconcile(ctx, t, false)
+	c.reconcile(ctx, t, nil)
 }
 
-func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, endEvent bool) {
+func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session) {
+	endEvent := end != nil
 	if gate, ok := c.host.(conversationDisabledHost); ok && gate.ConversationDisabled(ctx, t.Machine, t.Session) {
 		return
 	}
@@ -258,7 +259,14 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, endEvent 
 		return
 	}
 	if endEvent {
-		// Only the startup sweep may dispatch a continuation.
+		// The settled session's error must belong to this owner turn. A stop
+		// during teardown leaves the row for startup, as does a synthetic
+		// no-output or stopped error. Only the startup sweep can dispatch.
+		if reason == transcript.TurnResumeEligible && ctx.Err() == nil &&
+			!proto.SilentTurnKind(end.TurnErrorKind) && (end.Capabilities == nil || end.Capabilities.StopCause != proto.StopRestart) &&
+			boundary.MatchesOwnerFailure(end.TurnError) {
+			c.finish(ctx, t, db.TurnNeedsManual, "runtime turn failed before restart")
+		}
 		return
 	}
 	if reason == transcript.TurnResumeEligible {
@@ -348,7 +356,12 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, endEvent 
 	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls())
 }
 
-func (c *Component) SettleLedger(ctx context.Context, machine, physicalSession string) {
+// SettleLedger reconciles an end event under the manager's run context.
+func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto.Session) {
+	if ctx.Err() != nil {
+		return
+	}
+	physicalSession := sess.SessionID
 	ledger := c.ledger()
 	st := c.logicalStore()
 	if ledger == nil || st == nil {
@@ -401,7 +414,7 @@ func (c *Component) SettleLedger(ctx context.Context, machine, physicalSession s
 			return
 		}
 		for _, t := range rows {
-			c.reconcile(ctx, t, true)
+			c.reconcile(ctx, t, &sess)
 		}
 		return
 	}

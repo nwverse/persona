@@ -99,7 +99,7 @@ func TestResumeStallManualWaitsForLiveProcess(t *testing.T) {
 // prove a final answer before the durable turn can become done.
 func TestSettleLedgerDoesNotSettleToolOnlyTurn(t *testing.T) {
 	h := newResumeHarness()
-	h.comp.SettleLedger(t.Context(), "m1", "s1")
+	h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
 	if row := h.row(); row.State == db.TurnDone || h.sends() != 0 {
 		t.Fatalf("turn-end hint without answer: state=%s sends=%d", row.State, h.sends())
 	}
@@ -115,10 +115,83 @@ func TestSettleLedgerDoesNotSettleToolOnlyTurn(t *testing.T) {
 	}
 }
 
+func TestFailedOwnerTurnDoesNotRecoverOnRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name, words, kind string
+	}{
+		{"usage limit", "You've hit your session limit", proto.TurnErrorUsageLimit},
+		{"API error", "API Error: upstream unavailable", proto.TurnErrorTransient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			now := time.Now()
+			h.fs.rows[rapidOwnerID].CreatedAt = now.Add(-time.Minute)
+			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-time.Minute)
+			h.fh.historyOK = true
+			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind}
+			h.fh.items = append(h.fh.items, proto.Item{ID: "failed#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: tc.words})
+
+			h.comp.SettleLedger(t.Context(), "m1", h.fh.historyRow)
+			if row := h.row(); row.State != db.TurnNeedsManual {
+				t.Errorf("live manager did not settle the failure: state=%s", row.State)
+			}
+			New(h.host).Sweep(t.Context(), now)
+
+			if row := h.row(); row.State != db.TurnNeedsManual || h.sends() != 0 || len(h.fh.restartNotices) != 0 {
+				t.Fatalf("failed owner turn: state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
+			}
+		})
+	}
+}
+
+func TestRestartFailureEndStillAllowsRecovery(t *testing.T) {
+	for _, mode := range []string{"manager cancelled", "restart stop cause", "runtime process killed", "failure belongs to another turn"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newResumeHarness()
+			now := time.Now()
+			h.fs.rows[rapidOwnerID].CreatedAt = now.Add(-time.Minute)
+			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-time.Minute)
+			h.fh.historyOK = true
+			h.fh.historyRow = proto.Session{
+				SessionID: "s1", Status: proto.StatusInterrupted, TurnError: "upstream unavailable", TurnErrorKind: proto.TurnErrorTransient,
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch mode {
+			case "manager cancelled":
+				cancel()
+			case "restart stop cause":
+				h.fh.historyRow.Capabilities = &proto.SessionCapabilities{StopCause: proto.StopRestart}
+			case "runtime process killed":
+				h.fh.historyRow.TurnError = "agy acp exited (SIGTERM)"
+				h.fh.historyRow.TurnErrorKind = proto.TurnErrorStopped
+			}
+			failure := proto.Item{ID: "failed#0", Seq: 13, Role: "system", Kind: proto.KindNotice, Text: "API Error: " + h.fh.historyRow.TurnError}
+			if mode == "failure belongs to another turn" {
+				failure.Seq = 9
+				h.fh.items = append([]proto.Item{failure}, h.fh.items...)
+			} else {
+				h.fh.items = append(h.fh.items, failure)
+			}
+
+			h.comp.SettleLedger(ctx, "m1", h.fh.historyRow)
+			if row := h.row(); row.State != db.TurnPending {
+				t.Fatalf("shutdown or unrelated end settled the owner turn: state=%s", row.State)
+			}
+			for range 2 {
+				New(h.host).Sweep(t.Context(), now)
+			}
+			if row := h.row(); row.State != db.TurnResuming || h.sends() != 1 || len(h.fh.restartNotices) != 0 {
+				t.Fatalf("interrupted owner turn: state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
+			}
+		})
+	}
+}
+
 func TestSettleLedgerAcceptsVerifiedFinalAnswer(t *testing.T) {
 	h := newResumeHarness()
 	h.fh.items = append(h.fh.items, proto.Item{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "final answer"})
-	h.comp.SettleLedger(context.Background(), "m1", "s1")
+	h.comp.SettleLedger(context.Background(), "m1", proto.Session{SessionID: "s1"})
 
 	if row := h.row(); row.State != db.TurnDone {
 		t.Fatalf("answered turn state = %q, want %q", row.State, db.TurnDone)
@@ -134,7 +207,7 @@ func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) 
 	if h.row().State != db.TurnResuming {
 		t.Fatalf("initial continuation state = %q, want %q", h.row().State, db.TurnResuming)
 	}
-	h.comp.SettleLedger(t.Context(), "m1", "s1")
+	h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
 	if row := h.row(); row.State != db.TurnResuming || len(h.fh.restartNotices) != 0 {
 		t.Fatal("a delayed original end settled a continuation before delivery")
 	}
@@ -143,7 +216,7 @@ func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) 
 		proto.Item{ID: "empty#0", Seq: 14, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
 		proto.Item{ID: "end#0", Seq: 15, Kind: "turn_duration"},
 	)
-	New(h.host).SettleLedger(t.Context(), "m1", "s1")
+	New(h.host).SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
 
 	if row := h.row(); row.State != db.TurnNeedsManual {
 		t.Fatalf("failed continuation state = %q, want %q", row.State, db.TurnNeedsManual)
@@ -151,7 +224,7 @@ func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) 
 	if got := len(h.fh.restartNotices); got != 1 {
 		t.Fatalf("restart notices = %d, want one", got)
 	}
-	h.comp.SettleLedger(context.Background(), "m1", "s1")
+	h.comp.SettleLedger(context.Background(), "m1", proto.Session{SessionID: "s1"})
 	if got := len(h.fh.restartNotices); got != 1 {
 		t.Fatalf("repeated failed settlement notices = %d, want one", got)
 	}
@@ -166,7 +239,7 @@ func TestSettleLedgerDoesNotMisreportLateFinalAnswer(t *testing.T) {
 			ClientMsgID: continuationID, Text: prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "en"})},
 		proto.Item{ID: "answer#0", Seq: 14, Role: "assistant", Kind: proto.KindText, Text: "late final answer"},
 	)
-	h.comp.SettleLedger(context.Background(), "m1", "s1")
+	h.comp.SettleLedger(context.Background(), "m1", proto.Session{SessionID: "s1"})
 
 	if row := h.row(); row.State != db.TurnDone {
 		t.Fatalf("late answered continuation state = %q, want %q", row.State, db.TurnDone)
@@ -192,7 +265,7 @@ func TestSettleLedgerCancelsStoppedOrSupersededTurn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newResumeHarness()
 			tc.edit(h)
-			h.comp.SettleLedger(context.Background(), "m1", "s1")
+			h.comp.SettleLedger(context.Background(), "m1", proto.Session{SessionID: "s1"})
 			if row := h.row(); row.State != db.TurnCancelled {
 				t.Fatalf("cancelled turn state = %q, want %q", row.State, db.TurnCancelled)
 			}

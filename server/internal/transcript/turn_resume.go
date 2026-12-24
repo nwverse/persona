@@ -43,6 +43,7 @@ type TurnResumeBoundary struct {
 	lastItemID        string
 	toolCalls         int
 	dangling          []TurnResumeDanglingCall
+	ownerFailure      string
 	hasFinalAnswer    bool
 	continuationEnded bool
 	continuationSeen  bool
@@ -56,6 +57,16 @@ func (b TurnResumeBoundary) ToolCalls() int          { return b.toolCalls }
 func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
 func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
 func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
+
+// MatchesOwnerFailure ties a settled session's error to the owner's own
+// transcript segment. Runtimes can add an API Error prefix to the transcript.
+func (b TurnResumeBoundary) MatchesOwnerFailure(text string) bool {
+	return b.ownerFailure != "" && b.ownerFailure == resumeFailureText(text)
+}
+
+func resumeFailureText(text string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "API Error:"))
+}
 
 // DanglingCalls returns the tool calls whose result is absent (killed while running). The resume
 // prompt names them so the model can verify whether they took effect before repeating anything.
@@ -260,6 +271,15 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		inOwnerOpening = false
 		switch phase {
 		case phaseOwner:
+			switch {
+			case (it.Role == "assistant" || it.Role == "system") &&
+				(it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
+				(it.IsError || assistantwire.CutOff(it.Text)):
+				ownerAnswered = false
+				out.ownerFailure = resumeFailureText(it.Text)
+			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
+				out.ownerFailure = ""
+			}
 			if clearsResumeAnswer(it) {
 				ownerAnswered = false
 			}
