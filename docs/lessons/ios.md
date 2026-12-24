@@ -811,7 +811,9 @@ from colliding with its buttons.
   It does not share it: with a column of one long code word, the Grid drew a short label column near its widest (111 pt
   where its share was 28 pt), and the table ran past the reply's right edge, clipped, with no fade and nothing to scroll
   (400 pt drawn in a 330 pt reply). Narrowest widths shared out by the plan alone did not help while a range was left. Now a
-  table that fits has each column's width fixed at its share of the width (`TablePlan.shared`). Inline code was also measured
+  table that fits has each column's width fixed at its share of the width (`TablePlan.shared`), and short of room no column of
+  words goes under about four characters (`readableLine`; a label column two characters a line read worse than scrolling):
+  the table scrolls instead. Inline code was also measured
   in the body font while drawn monospaced at 0.94 em; cells are measured run by run in their drawn faces (`CellFonts`).
   Never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them, `LiftTables`)
   against the reply's width in a plain reply, a quote, a list and Persona's box.

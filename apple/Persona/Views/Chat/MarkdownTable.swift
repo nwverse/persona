@@ -9,8 +9,8 @@ import PersonaWire
 /// width the table was drawn at (`shared`): the long columns share what is left and wrap. Where there
 /// is room, a column's narrowest keeps its figures (`6,120 / 14,800`) and short lines (`about 0.8 h`) whole and leaves a
 /// column of sentences a few words' width, so the sentences wrap and the numbers do not; where there is not, only its
-/// longest word stays whole. Only when even that does not fit does the table scroll, each column then fixed at its
-/// one-line width, capped.
+/// longest word stays whole, or a few characters of a column of words (`readableLine`). Only when even that does not fit
+/// does the table scroll, each column then fixed at its one-line width, capped.
 ///
 /// Nothing here depends on the width a table had in an earlier layout (#21184): the columns are worked out from the
 /// table's words alone, and the width they share is the one the Grid is offered. When the columns waited for the width
@@ -36,9 +36,12 @@ nonisolated struct TablePlan: Equatable {
     /// piece kept on one line where there is room (`MarkdownTableText.Measure.whole`; empty: the minimum). available: the
     /// width for the columns' text (the cells' padding and borders already taken off), nil when not known yet (the table
     /// fits until it is, its figures whole).
-    static func fit(natural: [CGFloat], minimum: [CGFloat], whole: [CGFloat] = [], available: CGFloat?) -> TablePlan {
+    /// readable: each column's narrowest when the table is short of room (`MarkdownTableText.Measure.readable`; empty:
+    /// its longest piece): a column of Chinese one or two characters a line reads worse than a table that scrolls.
+    static func fit(natural: [CGFloat], minimum: [CGFloat], whole: [CGFloat] = [], readable: [CGFloat] = [],
+                    available: CGFloat?) -> TablePlan {
         let n = natural.count
-        let mins = (0..<n).map { min(minimum[$0], natural[$0]) }
+        let mins = (0..<n).map { min(max(readable.indices.contains($0) ? readable[$0] : 0, minimum[$0]), natural[$0]) }
         let kept = (0..<n).map { min(max(whole.indices.contains($0) ? whole[$0] : 0, mins[$0]), natural[$0]) }
         let widest = (0..<n).map { natural[$0] }
         guard let available else { return TablePlan(minimum: kept, maximum: widest, scrolls: false) }
@@ -86,6 +89,9 @@ nonisolated enum MarkdownTableText {
         /// lines no wider than `shortLine` ems (`about 0.8 h`) whole, and a column of sentences at least `sentenceLine`
         /// ems (or its widest cell), so it wraps into lines and not into single characters.
         var whole: [CGFloat] = []
+        /// Each column's narrowest where the table is short of room: `readableLine` ems (or its widest cell, or its longest
+        /// piece if that is wider), so a column of words keeps a few characters a line or the table scrolls (#39801).
+        var readable: [CGFloat] = []
         /// Each column's alignment (`alignments`).
         var alignments: [TextAlignment] = []
     }
@@ -95,6 +101,8 @@ nonisolated enum MarkdownTableText {
     /// The narrowest a column of sentences is drawn where there is room, in ems: a label wraps between its words, not after
     /// its first character.
     static let sentenceLine: CGFloat = 5
+    /// The narrowest a column of words is drawn when the table is short of room, in ems: about four Chinese characters.
+    static let readableLine: CGFloat = 4
 
     private static let memo = TextMemo<Measure>(limit: 200)
 
@@ -234,7 +242,8 @@ nonisolated enum MarkdownTableText {
                 }
             }
             for c in 0..<n { whole[c] = max(whole[c], min(natural[c], sentenceLine * fontSize)) }
-            return Measure(natural: natural, minimum: minimum, whole: whole, alignments: alignments(markdown))
+            let readable = (0..<n).map { max(minimum[$0], min(natural[$0], readableLine * fontSize)) }
+            return Measure(natural: natural, minimum: minimum, whole: whole, readable: readable, alignments: alignments(markdown))
         }
     }
 
@@ -341,7 +350,7 @@ struct FittedTable: View {
         #endif
         let measure = preparation.measure(config.content, fontSize: fontSize)
         let chrome = TablePlan.chrome(columns: measure.natural.count)
-        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum, whole: measure.whole,
+        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum, whole: measure.whole, readable: measure.readable,
                                  available: (width ?? Self.recentWidth).map { $0 - chrome })
         let table = Self.drawn(config.label)
             .environment(\.tableColumns, plan)

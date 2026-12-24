@@ -33,6 +33,20 @@ struct TablePlanTests {
         #expect(TablePlan.shared([10, 10], upTo: [12, 100], in: 50) == [12, 38])
     }
 
+    /// Short of room, a column of words keeps about four characters a line (`readable`) or the table scrolls (#39801):
+    /// a label column squeezed to two characters a line read worse than a table that scrolls.
+    @Test func aColumnOfWordsKeepsAFewCharactersOrTheTableScrolls() {
+        let natural: [CGFloat] = [110, 600, 900], minimum: [CGFloat] = [15, 160, 75], readable: [CGFloat] = [60, 160, 75]
+        #expect(TablePlan.fit(natural: natural, minimum: minimum, readable: readable, available: 280).scrolls)
+        let fits = TablePlan.fit(natural: natural, minimum: minimum, readable: readable, available: 300)
+        #expect(!fits.scrolls && fits.minimum == fits.maximum)
+        #expect(zip(fits.minimum, readable).allSatisfy { $0 >= $1 })
+        // Without the readable floor the same table fitted with a 15 pt label column.
+        #expect(!TablePlan.fit(natural: natural, minimum: minimum, available: 280).scrolls)
+        // A column whose words are shorter than the floor keeps its own width.
+        #expect(TablePlan.fit(natural: [30, 100], minimum: [10, 50], readable: [30, 60], available: 200).minimum[0] == 30)
+    }
+
     /// A column's narrowest is never more than its one-line width (a short header measured whole).
     @Test func minimumIsAtMostNatural() {
         let p = TablePlan.fit(natural: [16, 40], minimum: [20, 90], available: 300)
@@ -88,6 +102,14 @@ struct TablePlanTests {
         #expect(broken.whole[0] < broken.natural[0], "a line of words longer than a short line wraps")
         let narrow = measure("第 3 部")
         #expect(narrow.whole == narrow.natural, "never more than its widest cell")
+    }
+
+    /// A column of words measures about four characters as its readable narrowest, a short cell its own width.
+    @Test func readableNarrowestOfAColumn() {
+        let words = MarkdownTableText.measure("| t |\n| --- |\n| 一二三四五六七八九十 |", fontSize: 15)
+        #expect(words.readable[0] == MarkdownTableText.readableLine * 15)
+        let short = MarkdownTableText.measure("| t |\n| --- |\n| 是 |", fontSize: 15)
+        #expect(short.readable[0] == short.natural[0])
     }
 
     /// Before the width is known the table fits: it is drawn as the Grid shares whatever width it is offered.
