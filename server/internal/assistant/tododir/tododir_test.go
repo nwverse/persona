@@ -215,18 +215,18 @@ func TestClaimPromotedDirectionIDs(t *testing.T) {
 	promotedAt := t0.Add(time.Hour)
 
 	candidates := []ClaimCandidate{
-		NewClaimCandidate("t_sup", "", "side", "", "", "side", t0.UnixNano(), t0.UnixNano()),
-		NewClaimCandidate("t_sup_child", "t_sup", "main", "", "", "", t0.Add(time.Minute).UnixNano(), t0.Add(time.Minute).UnixNano()),
-		NewClaimCandidate("t_sup_child_other_sup", "t_sup", "side", "", "", "main", t0.Add(time.Minute).UnixNano(), t0.Add(time.Minute).UnixNano()),
-		NewClaimCandidate("t_unsup_origin", "", "side", "", "", "", t0.Add(5*time.Minute).UnixNano(), t0.Add(5*time.Minute).UnixNano()),
-		NewClaimCandidate("t_unsup_conv", "", "main", "side", "", "", t0.Add(6*time.Minute).UnixNano(), t0.Add(6*time.Minute).UnixNano()),
-		NewClaimCandidate("t_unsup_conv_moved", "", "side", "other", "", "", t0.Add(7*time.Minute).UnixNano(), t0.Add(7*time.Minute).UnixNano()),
-		NewClaimCandidate("t_handed_back", "", "side", "", "", "main", t0.Add(8*time.Minute).UnixNano(), t0.Add(8*time.Minute).UnixNano()),
-		NewClaimCandidate("t_other_dir", "", "side", "", "lead_other", "side", t0.Add(9*time.Minute).UnixNano(), t0.Add(9*time.Minute).UnixNano()),
-		NewClaimCandidate("t_after_end", "", "side", "", "", "", endedAt.Add(time.Minute).UnixNano(), endedAt.Add(time.Minute).UnixNano()),
-		NewClaimCandidate("t_after_end_child", "t_after_end", "main", "", "", "", endedAt.Add(2*time.Minute).UnixNano(), endedAt.Add(2*time.Minute).UnixNano()),
-		NewClaimCandidate("t_cleared_after_promo", "", "side", "", "", "side", t0.UnixNano(), promotedAt.Add(time.Minute).UnixNano()),
-		NewClaimCandidate("t_created_after_promo", "", "side", "", "", "side", promotedAt.Add(time.Minute).UnixNano(), promotedAt.Add(time.Minute).UnixNano()),
+		NewClaimCandidate("t_sup", "", "side", "", "", "side", t0, t0),
+		NewClaimCandidate("t_sup_child", "t_sup", "main", "", "", "", t0.Add(time.Minute), t0.Add(time.Minute)),
+		NewClaimCandidate("t_sup_child_other_sup", "t_sup", "side", "", "", "main", t0.Add(time.Minute), t0.Add(time.Minute)),
+		NewClaimCandidate("t_unsup_origin", "", "side", "", "", "", t0.Add(5*time.Minute), t0.Add(5*time.Minute)),
+		NewClaimCandidate("t_unsup_conv", "", "main", "side", "", "", t0.Add(6*time.Minute), t0.Add(6*time.Minute)),
+		NewClaimCandidate("t_unsup_conv_moved", "", "side", "other", "", "", t0.Add(7*time.Minute), t0.Add(7*time.Minute)),
+		NewClaimCandidate("t_handed_back", "", "side", "", "", "main", t0.Add(8*time.Minute), t0.Add(8*time.Minute)),
+		NewClaimCandidate("t_other_dir", "", "side", "", "lead_other", "side", t0.Add(9*time.Minute), t0.Add(9*time.Minute)),
+		NewClaimCandidate("t_after_end", "", "side", "", "", "", endedAt.Add(time.Minute), endedAt.Add(time.Minute)),
+		NewClaimCandidate("t_after_end_child", "t_after_end", "main", "", "", "", endedAt.Add(2*time.Minute), endedAt.Add(2*time.Minute)),
+		NewClaimCandidate("t_cleared_after_promo", "", "side", "", "", "side", t0, promotedAt.Add(time.Minute)),
+		NewClaimCandidate("t_created_after_promo", "", "side", "", "", "side", promotedAt.Add(time.Minute), promotedAt.Add(time.Minute)),
 	}
 
 	// First-time promotion claims all owned unassigned tasks and their unassigned descendants,

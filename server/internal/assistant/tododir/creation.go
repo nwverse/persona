@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -50,11 +51,18 @@ type ClaimCandidate struct {
 }
 
 // NewClaimCandidate constructs a ClaimCandidate snapshot for promoted-direction task claiming.
-func NewClaimCandidate(id, partOf, origin, conversationID, directionID, supervisor string, createdAt, updatedAt int64) ClaimCandidate {
+func NewClaimCandidate(id, partOf, origin, conversationID, directionID, supervisor string, createdAt, updatedAt time.Time) ClaimCandidate {
+	var cns, uns int64
+	if !createdAt.IsZero() {
+		cns = createdAt.UnixNano()
+	}
+	if !updatedAt.IsZero() {
+		uns = updatedAt.UnixNano()
+	}
 	return ClaimCandidate{
 		id: id, partOf: partOf, origin: origin, conversationID: conversationID,
 		directionID: directionID, supervisor: supervisor,
-		createdAt: createdAt, updatedAt: updatedAt,
+		createdAt: cns, updatedAt: uns,
 	}
 }
 
