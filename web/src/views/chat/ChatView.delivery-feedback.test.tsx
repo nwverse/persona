@@ -99,6 +99,7 @@ const { outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_
 const { beginMessageSend, configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true });
+await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });

@@ -130,6 +130,7 @@ const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
 await import("./NotFoundNotice");
 const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 await preloadQueuePanel();
+await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
