@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/quota"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -236,7 +237,7 @@ func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 			t.Setenv("PERSONA_TEST_AGY_LOG_PATH", logFile)
 			t.Setenv("PERSONA_TEST_AGY_PID", pidFile)
 			t.Setenv("PERSONA_TEST_AGY_TOKEN_FILE", tokenFile)
-			t.Setenv(agyServerTokenEnv, "stale-parent-token")
+			t.Setenv(agyinput.ServerTokenEnv, "stale-parent-token")
 			t.Setenv("PERSONA_TEST_AGY_BLOCK_ACP", map[bool]string{true: "1"}[mode == "cancel during ACP"])
 			quotaRequested, statusRequested := make(chan struct{}, 1), make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
