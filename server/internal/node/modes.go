@@ -278,7 +278,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		if patch.SetCwd() {
 			st.Cwd = patch.Cwd()
 		}
-		if preserveOrClearPlanThen(st, prevMode, mode) {
+		if preserveOrClearPlanThen(st, prevMode, mode, false) {
 			changed = true
 		}
 		if patch.SetAppMode() {
@@ -787,7 +787,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 }
 func applyStoppedSettingsPatch(v *sessionState, patch modelpool.StoppedSettingsPatch) {
 	if patch.SetMode() {
-		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode())
+		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode(), false)
 		v.AppMode, v.AppModeExplicit, v.AppModeAt = patch.Mode(), true, patch.ModeAt()
 	}
 	if patch.SetEffort() {

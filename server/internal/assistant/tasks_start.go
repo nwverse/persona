@@ -38,7 +38,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
@@ -1146,52 +1145,10 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 // Terminal-backed sessions (including pi/omp inside a terminal pane) and assistant conversations never match.
 func runtimeCanClose(c proto.Session) bool { return idleclose.RuntimeCanClose(c) }
 
-// runtimeCanInterruptOnly reports whether c is a non-terminal runtime session without session.close
-// (such as Antigravity Desktop, DSH, Managed Agents, or opencode TUI) whose execution is controlled by session.interrupt.
-func runtimeCanInterruptOnly(c proto.Session) bool {
-	return c.SourceKind == proto.SourceRuntime &&
-		!c.Assistant &&
-		c.PaneID == "" &&
-		c.Capabilities != nil &&
-		!c.Capabilities.Terminal &&
-		(c.Capabilities.Close == nil || !*c.Capabilities.Close) &&
-		c.Capabilities.Interrupt
-}
+func runtimeCanInterruptOnly(c proto.Session) bool { return taskapp.RuntimeCanInterruptOnly(c) }
 
-// stopContinuedAgent stops one active predecessor Agent during a task_plan(continues=...) handoff (#16231).
-// Terminal-backed Agents always use session.stop so their terminal pane stays open (#4754).
-// Non-terminal runtime sessions use their declared lifecycle control: session.close when Capabilities.Close is true
-// (e.g. native Antigravity companion, Paseo, Opencode companion, Grok, Orca, T3Code, Cindy, Pi Web), or
-// session.interrupt when Close is unavailable and Interrupt is true while busy (e.g. Antigravity Desktop, DSH,
-// Managed Agents, Opencode TUI). The legacy close fallback requires a successful list that shows no terminal
-// for the session. A listed idle read-only session needs no fallback.
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
-	targetID := a.SessionID
-	if listed && sess.SessionID != "" && (sess.PaneID != "" || runtimeCanClose(sess) || runtimeCanInterruptOnly(sess)) {
-		targetID = sess.SessionID
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	switch {
-	case listErr == nil && runtimeCanClose(sess):
-		return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
-	case listed && runtimeCanInterruptOnly(sess):
-		if !taskapp.RuntimeSessionBusy(sess) {
-			return nil
-		}
-		return s.call(cctx, a.MachineID, "session.interrupt", map[string]any{"session_id": targetID}, nil)
-	default:
-		err := s.call(cctx, a.MachineID, deviceSessionStop, map[string]any{"session_id": targetID}, nil)
-		canFallbackClose := listErr == nil &&
-			!sess.Assistant &&
-			sess.PaneID == "" &&
-			!(listed && taskapp.UncontrollableIdleSession(sess)) &&
-			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
-		if canFallbackClose && isNoTerminalStopError(err) {
-			return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
-		}
-		return err
-	}
+	return taskapp.StopContinuedAgent(ctx, a.MachineID, a.SessionID, sess, listed, listErr, deviceSessionStop, "session.close", runtimeCanClose, s.call)
 }
 
 // stopContinuedTaskAgents is an explicit handoff, not the idle task-closure pass: stop the old process but keep its
@@ -1230,101 +1187,32 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			sess, hasSess = c, true
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
-		if listErr != nil {
-			return nil, continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, listErr)
-		}
-		if !hasSess {
-			if listed {
-				sess, hasSess = liveRow, true
-			} else {
-				sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
-			}
-		}
-		if s.sessionUnresolvedApproval(sess) || (listed && s.sessionUnresolvedApproval(liveRow)) {
-			return nil, handoffBlockerError{
-				code: "unresolved_approval",
-				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID),
-			}
-		}
-		// A finished, view-only Codex history row has no process control to invoke. Its
-		// explicit final/idle status can settle a timed-out predecessor, but absence
-		// of capabilities alone must never release live or unknown work.
-		if todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut && listed &&
-			liveRow.SourceKind == "codex_history" && !liveRow.Assistant && !liveRow.IsSubagent &&
-			(liveRow.Status == proto.StatusDone || liveRow.Status == proto.StatusIdle) &&
-			!taskapp.RuntimeSessionBusy(liveRow) && liveRow.PendingInteractions == 0 && liveRow.Loop == nil &&
-			liveRow.PaneID == "" && liveRow.Capabilities != nil && liveRow.Capabilities.Read &&
-			!liveRow.Capabilities.Send && !liveRow.Capabilities.Terminal && !liveRow.Capabilities.Interrupt &&
-			(liveRow.Capabilities.Close == nil || !*liveRow.Capabilities.Close) {
-			isStopped = true
-		}
-		// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
-		// "listed but stopped" only reaches stop for the companion-uuid verification call and may be
-		// reconciled by an authoritative not_found from the node.
-		liveListed := listed && !isStopped
-		confirmedMissing := false
-		if !isStopped && !listed {
-			var info struct {
-				SessionID string          `json:"session_id"`
-				StopCause proto.StopCause `json:"stop_cause"`
-			}
-			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := s.call(cctx, a.MachineID, "session.info", map[string]any{"session_id": a.SessionID}, &info)
-			cancel()
-			confirmedMissing = taskapp.SessionConfirmedMissing(err)
-			// timed_out is written only after the original stop succeeds. Pair it with
-			// the node's still-current timeout provenance: a resumed process clears that
-			// mark. Snapshot absence alone is not evidence of a stopped Agent.
-			timeoutStopped := err == nil && info.SessionID == a.SessionID && info.StopCause == proto.StopTimeout &&
-				todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut &&
-				!taskapp.RuntimeSessionBusy(sess) && !s.sessionUnresolvedApproval(sess) && sess.Loop == nil
-			if confirmedMissing || timeoutStopped {
-				s.endSessionCards(a.MachineID, a.SessionID)
-				isStopped = true
-			} else if s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
-				// Absent from the hub cache without an authoritative missing confirmation on a
-				// listed connection (for example, stale hub cache while node says exists:true,
-				// closed listing gate, or probe error): refuse to stop or close it.
-				return nil, continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, nil)
-			}
-		}
-		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
-		// double attribution made the node omit the alias, so presence alone cannot certify it stopped:
-		// always ask the node's raw-pane authority for that form even when the list says stopped, unless
-		// session.info already certified confirmed_missing (which vetoes on raw pane attribution and presence lock).
-		if (!isStopped || agyCompanionIDRe.MatchString(a.SessionID)) && !confirmedMissing {
-			target := sess
-			if listed {
-				target = liveRow
-			}
-			err := s.stopContinuedAgent(ctx, a, target, listed, listErr)
-			switch {
-			case err == nil:
-				s.endSessionCards(a.MachineID, a.SessionID)
-			case listed && isNoTerminalStopError(err) && taskapp.UncontrollableIdleSession(target):
-				s.logf("continues: agent %s/%s on to-do %s is read-only, has no terminal or launcher control, and is idle; treating it as stopped and releasing its link",
-					a.MachineID, a.SessionID, todo.ID)
-				s.endSessionCards(a.MachineID, a.SessionID)
-			case liveListed || !stopErrSaysSessionGone(err, a.SessionID):
-				// A session the list shows live, or any uncertain/refusal error, stays fail-closed: the handoff fails
-				// and a retry can reconcile it. Only an absent row plus the computer's own "no such session" answer is
-				// the idempotent already-gone case (an orphaned agy worker after its companion restarted).
-				return nil, fmt.Errorf("continues: cannot stop agent %s/%s on to-do %s: %w", a.MachineID, a.SessionID, todo.ID, err)
-			default:
-				s.logf("continues: agent %s/%s on to-do %s is no longer on its computer; letting its stale link go: %v",
-					a.MachineID, a.SessionID, todo.ID, err)
-				s.endSessionCards(a.MachineID, a.SessionID)
-			}
+		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
+			agyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut,
+			sess, hasSess, liveRow, isStopped, listed, listErr,
+			s.sessionUnresolvedApproval,
+			func() error {
+				return handoffBlockerError{code: "unresolved_approval", msg: fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID)}
+			},
+			func(err error) error {
+				return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, err)
+			},
+			s.call,
+			func(c context.Context) bool {
+				return s.probeUnlistedSession(c, a.MachineID, a.SessionID, false) == sessionPresenceMissing
+			},
+			func() { s.endSessionCards(a.MachineID, a.SessionID) },
+			func(target proto.Session) error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) },
+			func(err error) bool { return stopErrSaysSessionGone(err, a.SessionID) },
+			s.logf); err != nil {
+			return nil, err
 		}
 		stopped = append(stopped, a)
 	}
 	return stopped, nil
 }
 
-func isNoTerminalStopError(err error) bool {
-	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == "no_terminal"
-}
+func isNoTerminalStopError(err error) bool { return taskapp.IsNoTerminalStopError(err) }
 
 // todoAgentReleaser is the store's letting go of one agent link (released_at only); a store without it keeps that in
 // memory only.

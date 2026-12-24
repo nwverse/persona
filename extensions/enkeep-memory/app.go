@@ -226,6 +226,17 @@ type app struct {
 	wirePlaces wirePlacesState
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
+	// recallIndex is the bounded value-free hot projection backing memory.recall.
+	// It is rebuilt after Publish and swapped atomically; nil before the first build.
+	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
+	recallSessMu sync.Mutex
+	recallSess   map[string]*recallSessionState
+	// recallMaxSessions overrides the default registry cap in tests; 0 uses const.
+	recallMaxSessions int
+	// recallFB is the best-effort append-only miss-recall feedback sink.
+	recallFBmu sync.Mutex
+	recallFB   *recallFeedbackSink
 	// claimsLogMu protects the latest content-free applicability-corrections log
 	// readability status surfaced in enkeep_rerun_status when claims_read=on.
 	claimsLogMu     sync.Mutex
