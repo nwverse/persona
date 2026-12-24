@@ -476,7 +476,7 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 	var claudeConfigDir string
 	if agent == "claude" {
 		var configDirs []string
-		if managed && managedClaudeUsesDefaultGatewayProfile(m) {
+		if managed && !m.Local && managedClaudeUsesDefaultGatewayProfile(m) {
 			// The default profile can hold another gateway's model settings and discovery cache.
 			claudeConfigDir = filepath.Join(dir, "claude-config")
 			if err := os.Mkdir(claudeConfigDir, 0o700); err != nil {
@@ -492,7 +492,8 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 		args = []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 			"--settings", n.claudeSettings(ctx, name, ours, dir, configDirs...)}
 	}
-	if managed && (agent == "claude" && canProbeManagedClaudeDirectly() || agent == "codex" && canProbeManagedCodexDirectly()) {
+	// A local launcher goes through the interactive login shell, whose rc files may export the credentials it uses.
+	if managed && !m.Local && (agent == "claude" && canProbeManagedClaudeDirectly() || agent == "codex" && canProbeManagedCodexDirectly()) {
 		if agent == "codex" {
 			args = []string{"app-server"}
 		}

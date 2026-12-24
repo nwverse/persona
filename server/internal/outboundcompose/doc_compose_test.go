@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/visiblewrite"
@@ -49,52 +48,33 @@ func referenceMergedRegister(recReg visiblewrite.AudienceRegister, recExplicit b
 	return visiblewrite.RegisterEngineer
 }
 
-func TestCoreComposeSurfacePromptRoutingAndPurity(t *testing.T) {
-	// Verify prompt purity: pure English, zero CJK runes in either system prompt.
-	for name, prompt := range map[string]string{
-		"im":  coreIMComposeSystemPrompt,
-		"doc": coreDocComposeSystemPrompt,
-	} {
-		for _, r := range prompt {
-			if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
-				t.Fatalf("%s system prompt contains non-English CJK rune %q", name, r)
-			}
-		}
-	}
-
-	// Verify doc system prompt embeds Outcome -> Causality -> Supporting Metrics, Working-Note Isolation
-	// (with internal-code omission scoped cleanly to non-engineer registers), and pre_send_warnings.
-	for _, want := range []string{
-		"Outcome -> Causality -> Supporting Metrics",
-		"Working-note isolation",
-		"for non-engineer registers",
-		"pre_send_warnings",
-		"cross_team",
-		"general",
-		"external",
-	} {
-		if !strings.Contains(coreDocComposeSystemPrompt, want) {
-			t.Fatalf("coreDocComposeSystemPrompt missing %q", want)
-		}
-	}
-
-	// 1. IM surface (AudienceIMDM + ChannelIM) routes to coreIMComposeSystemPrompt.
-	imComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
-		return NewCompletionResponse(`{"text":"Canary finished cleanly."}`, false, "m-im", 40, 12), nil
+func TestCoreComposeSurfacePromptRoutingAndMissingPromptFailOpen(t *testing.T) {
+	// 0. Missing system prompt fails open cleanly without invoking the model.
+	uncalled := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
+		t.Fatal("completer must not be called when system prompt is empty")
+		return CompletionResponse{}, nil
 	}}
 	imIntent := NewOutboundIntent(
 		NewRecipientProfile(AudienceIMDM, true, 1, visiblewrite.RegisterEngineer, visiblewrite.PrivacyExternalShared, "peer"),
 		visiblewrite.PurposeInform,
 		WithDisclosableFacts([]DisclosableFact{NewDisclosableFact("Canary finished cleanly.", visiblewrite.EpistemicObserved, "ci")}),
 	)
-	if res := CoreCompose(context.Background(), imComp, imIntent, newTestIMEnvelope("act-im-route", "raw"), ContextPack{}, DefaultIMDeadline, nil); !res.Adopted() {
-		t.Fatalf("IM CoreCompose failed: %+v", res)
-	}
-	if imComp.last.SystemPrompt() != coreIMComposeSystemPrompt {
-		t.Fatal("IM surface did not route to coreIMComposeSystemPrompt")
+	if res := CoreCompose(context.Background(), uncalled, imIntent, newTestIMEnvelope("act-empty-prompt", "raw"), ContextPack{}, DefaultIMDeadline, nil); res.Adopted() || !res.Degraded() || res.Outcome() != OutcomeSkippedUnconfigured || res.Fallback() != FallbackModelUnconfigured || res.ModelCalled() || uncalled.calls != 0 {
+		t.Fatalf("missing system prompt must fail open as skipped_unconfigured without model call, got %+v calls=%d", res, uncalled.calls)
 	}
 
-	// 2. AudienceDoc alone (with non-doc ChannelIM) routes to coreDocComposeSystemPrompt.
+	// 1. IM surface (AudienceIMDM + ChannelIM) routes to IM surface prompt.
+	imComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
+		return NewCompletionResponse(`{"text":"Canary finished cleanly."}`, false, "m-im", 40, 12), nil
+	}}
+	if res := CoreCompose(context.Background(), imComp, imIntent, newTestIMEnvelope("act-im-route", "raw"), ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts()); !res.Adopted() {
+		t.Fatalf("IM CoreCompose failed: %+v", res)
+	}
+	if imComp.last.SystemPrompt() != testIMSystemPrompt {
+		t.Fatalf("IM surface routed to %q, want %q", imComp.last.SystemPrompt(), testIMSystemPrompt)
+	}
+
+	// 2. AudienceDoc alone (with non-doc ChannelIM) routes to doc surface prompt.
 	audDocComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(`{"text":"## Summary\n\nCanary finished cleanly."}`, false, "m-doc", 50, 16), nil
 	}}
@@ -103,22 +83,22 @@ func TestCoreComposeSurfacePromptRoutingAndPurity(t *testing.T) {
 		visiblewrite.PurposeInform,
 		WithDisclosableFacts([]DisclosableFact{NewDisclosableFact("Canary finished cleanly.", visiblewrite.EpistemicObserved, "ci")}),
 	)
-	if res := CoreCompose(context.Background(), audDocComp, audDocIntent, newTestIMEnvelope("act-aud-doc", "raw"), ContextPack{}, DefaultDocDeadline, nil); !res.Adopted() {
+	if res := CoreCompose(context.Background(), audDocComp, audDocIntent, newTestIMEnvelope("act-aud-doc", "raw"), ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts()); !res.Adopted() {
 		t.Fatalf("AudienceDoc + ChannelIM CoreCompose failed: %+v", res)
 	}
-	if audDocComp.last.SystemPrompt() != coreDocComposeSystemPrompt {
-		t.Fatal("AudienceDoc with ChannelIM did not route to coreDocComposeSystemPrompt")
+	if audDocComp.last.SystemPrompt() != testDocSystemPrompt {
+		t.Fatalf("AudienceDoc with ChannelIM routed to %q, want %q", audDocComp.last.SystemPrompt(), testDocSystemPrompt)
 	}
 
-	// 3. ChannelDoc alone (with non-doc AudienceIMDM) routes to coreDocComposeSystemPrompt.
+	// 3. ChannelDoc alone (with non-doc AudienceIMDM) routes to doc surface prompt.
 	chDocComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(`{"text":"## Summary\n\nCanary finished cleanly."}`, false, "m-doc", 50, 16), nil
 	}}
-	if res := CoreCompose(context.Background(), chDocComp, imIntent, newTestDocEnvelope("act-ch-doc", "raw", visiblewrite.RegisterCrossTeam), ContextPack{}, DefaultDocDeadline, nil); !res.Adopted() {
+	if res := CoreCompose(context.Background(), chDocComp, imIntent, newTestDocEnvelope("act-ch-doc", "raw", visiblewrite.RegisterCrossTeam), ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts()); !res.Adopted() {
 		t.Fatalf("AudienceIMDM + ChannelDoc CoreCompose failed: %+v", res)
 	}
-	if chDocComp.last.SystemPrompt() != coreDocComposeSystemPrompt {
-		t.Fatal("ChannelDoc with AudienceIMDM did not route to coreDocComposeSystemPrompt")
+	if chDocComp.last.SystemPrompt() != testDocSystemPrompt {
+		t.Fatalf("ChannelDoc with AudienceIMDM routed to %q, want %q", chDocComp.last.SystemPrompt(), testDocSystemPrompt)
 	}
 }
 
@@ -181,8 +161,8 @@ func TestCoreComposeDocAudienceTieredAndWorkingNoteIsolation(t *testing.T) {
 
 			// Synthesized output drops internal codes and moves working-note verification into pre_send_warnings.
 			synthComp := &stubCompleter{fn: func(_ context.Context, req CompletionRequest) (CompletionResponse, error) {
-				if req.SystemPrompt() != coreDocComposeSystemPrompt {
-					t.Errorf("expected coreDocComposeSystemPrompt")
+				if req.SystemPrompt() != testDocSystemPrompt {
+					t.Errorf("expected testDocSystemPrompt, got %q", req.SystemPrompt())
 				}
 				var payload struct {
 					Recipient struct {
@@ -200,7 +180,7 @@ func TestCoreComposeDocAudienceTieredAndWorkingNoteIsolation(t *testing.T) {
 					false, "doc-m1", 80, 35,
 				), nil
 			}}
-			res := CoreCompose(context.Background(), synthComp, intent, env, ContextPack{}, DefaultDocDeadline, nil)
+			res := CoreCompose(context.Background(), synthComp, intent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts())
 			if reg.AllowsOmittingInternalSymbols() {
 				if !res.Adopted() || res.Degraded() {
 					t.Fatalf("%s must adopt synthesized doc omitting internal codes: reject=%q guards=%v", reg, res.RejectCode(), res.GuardCodes())
@@ -224,7 +204,7 @@ func TestCoreComposeDocAudienceTieredAndWorkingNoteIsolation(t *testing.T) {
 					false, "doc-m1", 80, 30,
 				), nil
 			}}
-			fabRes := CoreCompose(context.Background(), fabComp, intent, env, ContextPack{}, DefaultDocDeadline, nil)
+			fabRes := CoreCompose(context.Background(), fabComp, intent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts())
 			if fabRes.Adopted() || !fabRes.SafetyRejected() {
 				t.Fatalf("%s unexpectedly accepted fabricated symbol FAKE_METRIC_9", reg)
 			}
@@ -235,7 +215,7 @@ func TestCoreComposeDocAudienceTieredAndWorkingNoteIsolation(t *testing.T) {
 					false, "doc-m1", 80, 30,
 				), nil
 			}}
-			fabURLRes := CoreCompose(context.Background(), fabURLComp, intent, env, ContextPack{}, DefaultDocDeadline, nil)
+			fabURLRes := CoreCompose(context.Background(), fabURLComp, intent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts())
 			if fabURLRes.Adopted() || !fabURLRes.SafetyRejected() || fabURLRes.RejectCode() != "fabricated_url" {
 				t.Fatalf("%s unexpectedly accepted fabricated URL: adopted=%v reject=%q", reg, fabURLRes.Adopted(), fabURLRes.RejectCode())
 			}
@@ -259,7 +239,7 @@ func TestCoreComposeDocSynthesisRegressions(t *testing.T) {
 		}
 		return NewCompletionResponse(`{"text":"## Throughput\n\nThroughput improved to 120req/s."}`, false, "m", 40, 15), nil
 	}}
-	if res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultDocDeadline, nil); !res.Adopted() {
+	if res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts()); !res.Adopted() {
 		t.Fatalf("env=cross_team + unset intent failed to adopt: reject=%q guards=%v", res.RejectCode(), res.GuardCodes())
 	}
 
@@ -275,7 +255,7 @@ func TestCoreComposeDocSynthesisRegressions(t *testing.T) {
 	warnComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(string(payload), false, "m", 40, 20), nil
 	}}
-	warnRes := CoreCompose(context.Background(), warnComp, intent, env, ContextPack{}, DefaultDocDeadline, nil)
+	warnRes := CoreCompose(context.Background(), warnComp, intent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts())
 	if !warnRes.Adopted() {
 		t.Fatalf("expected adopted result: %+v", warnRes)
 	}
@@ -313,7 +293,7 @@ func TestCoreComposeDocSynthesisRegressions(t *testing.T) {
 		}
 		return NewCompletionResponse(`{"text":"## Throughput\n\nThroughput improved to 120req/s."}`, false, "m", 40, 15), nil
 	}}
-	dropSlotRes := CoreCompose(context.Background(), dropSlotComp, slotIntent, env, ContextPack{}, DefaultDocDeadline, nil)
+	dropSlotRes := CoreCompose(context.Background(), dropSlotComp, slotIntent, env, ContextPack{}, DefaultDocDeadline, nil, testSurfacePrompts())
 	if dropSlotRes.Adopted() || !dropSlotRes.SafetyRejected() || !slices.Contains(dropSlotRes.GuardCodes(), visiblewrite.DiagUnresolvedReference.String()) {
 		t.Fatalf("drop_placeholder must fail closed with unresolved_reference: adopted=%v safety=%v guards=%v",
 			dropSlotRes.Adopted(), dropSlotRes.SafetyRejected(), dropSlotRes.GuardCodes())
@@ -436,8 +416,8 @@ func TestCoreComposeDocSynthesisAndRegisterPrecedenceRapid(t *testing.T) {
 		resolvedHits[resolved]++
 
 		comp := &stubCompleter{fn: func(_ context.Context, req CompletionRequest) (CompletionResponse, error) {
-			if req.SystemPrompt() != coreDocComposeSystemPrompt {
-				rt.Fatalf("doc call did not use coreDocComposeSystemPrompt")
+			if req.SystemPrompt() != testDocSystemPrompt {
+				rt.Fatalf("doc call did not use testDocSystemPrompt")
 			}
 			var parsed struct {
 				Recipient struct {
@@ -474,7 +454,7 @@ func TestCoreComposeDocSynthesisAndRegisterPrecedenceRapid(t *testing.T) {
 			return NewCompletionResponse(string(b), false, "rapid-doc", 50, 25), nil
 		}}
 
-		res := CoreCompose(context.Background(), comp, intent, env, pack, DefaultDocDeadline, nil)
+		res := CoreCompose(context.Background(), comp, intent, env, pack, DefaultDocDeadline, nil, testSurfacePrompts())
 
 		// Warning truncation & sanitization bounds hold across all outputs.
 		if len(res.PreSendWarnings()) > coreMaxPreSendWarnings {

@@ -119,14 +119,25 @@ Who it serves: people who name terminal tabs in herdr and want Agents on iOS to 
 
 ## Directions and pinned chats (#4352)
 
-**Ordinary pins (#31269).** On iPhone and iPad, `AppModel` reads the selected manager's `pinned_conversations`
+**Ordinary pins (#31269) and unified conversation capabilities (#40579).** On iPhone and iPad, `AppModel` reads the selected manager's `pinned_conversations`
 when `conversation_pins_supported` is true. The sidebar and Forward put **Pinned** after **Directions**, before
 Waiting for You and Recent. Rearranging other chats preserves the hidden slots of pinned chats. The Home widget
 picker prioritizes pins among recent chats without giving them the direction role.
 
+Pinned conversations and active direction leads are protected from accidental deletion in `RemovalRules.conversation`
+and `AppModel.canDeleteAssistantConversation`, matching the hub's `400 conversation_protected` guard; unpinning an
+ordinary conversation restores deletion eligibility immediately. Any active non-main, non-built-in assistant
+conversation can edit its standing notes (`GET /api/v1/assistant/directions/{id}` with 404 degrading to empty on older
+hubs, and `PUT /api/v1/assistant/directions/{id}/notes` with 409 `notes_changed` conflict recovery) and bind a
+knowledge-base project (`GET`/`PUT /api/v1/assistant/conversations/{id}/project`) directly inside Session Overview
+(`ConversationNotesProjectSection`). Settings › Persona & Memory › About Me (`AssistantNotesView` /
+`SettingsConversationNotesSection`) lists standing notes for both pinned conversations and active directions
+(deduplicated), without requiring a pinned chat to be promoted to a legacy direction first.
+
 On standalone macOS, `PersonaMacLoom` shows the same ordered pins between Directions and Recent, even with the
-conversation tree off. `AppController` refreshes the assistant profile on `assistant_settings` and the tree on
-`directions`. Without the capability, the Mac omits the Pinned section.
+conversation tree off, and enforces the same pinned/direction deletion guard in
+`ConversationSidebar.AssistantRoster.canDeleteConversation`. `AppController` refreshes the assistant profile on
+`assistant_settings` and the tree on `directions`. Without the capability, the Mac omits the Pinned section.
 
 One tree from the hub drives the sidebar, the To-dos page and the Agents page: `GET /api/v1/assistant/directions/tree`
 (`DirectionTree` in `apple/Shared/DirectionTree.swift`, `APIClient.directionsTree`, 404 → nil; with `?conversation_homes=1`

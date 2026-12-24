@@ -1590,6 +1590,9 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 			key = v
 		}
 	}
+	if arg("program") != "" && i18n.Has(key+"_program") {
+		key += "_program" // a local launcher whose program is not there or cannot be run
+	}
 	if arg("machine_name") == "" && i18n.Has(key+"_here") {
 		key += "_here" // "this computer"
 	}
@@ -1598,7 +1601,7 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		pane = i18n.T(l, "apierr-apierr.terminal_default_shell")
 	}
 	return i18n.T(l, key, i18n.Args{"machine": arg("machine_name"), "launcher": arg("launcher"), "missing": arg("missing"),
-		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file")})
+		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file"), "program": arg("program")})
 }
 
 // Reason is the failure in an error body read back from another hub or service: the original text when the summary

@@ -92,6 +92,11 @@ they never set its height and the headings stand evenly apart, folded or not.
 **Pinned directions** in older versions are now **Directions** (`assistant.leaders`). The separate **Pinned**
 section holds ordinary chats in the manager's order (#31269). It appears only when there are pins to show;
 they take no slots in Waiting for You or Recent. Pin and Unpin change neither supervision nor filings.
+Pinned conversations and active direction leads are protected from accidental deletion across iOS and standalone macOS
+(`RemovalRules.conversation`, `AppModel.canDeleteAssistantConversation`, and
+`ConversationSidebar.AssistantRoster.canDeleteConversation`), matching the server's `conversation_protected` refusal;
+unpinning restores delete eligibility immediately. Every active non-main conversation supports standing notes and
+knowledge-base project binding without needing legacy direction promotion (#40579).
 
 A direction is usually its leader conversation; since #8236
 it can instead be an outside reporting direction with no Persona conversation. Both kinds stay in the hub's order under
