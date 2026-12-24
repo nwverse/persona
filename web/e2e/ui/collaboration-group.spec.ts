@@ -439,3 +439,48 @@ for (const [theme, language, width] of screens) {
     expect(changes.slice(3)).toEqual([{ share_summary: summary.id }, { revoke_binding: binding.id }]);
   });
 }
+
+for (const [theme, language, width] of screens) {
+  test(`A roundtable waits for the owner between rounds (${language}, ${theme})`, async ({ openApp, page }, info) => {
+    const posts: string[] = [];
+    let next: { available: boolean; limit?: string } = { available: true };
+    const run: CollabRun = { id: "run-1", group_id: group.id, status: "running", epoch: 1, current_round: 1, causal_hops: 0,
+      policy: { mode: "roundtable", chair_id: "chair" }, roundtable_phase: "feedback_window", started_at: AT, updated_at: AT };
+    const member = (id: string, name: string, role: string) => ({ group_id: group.id, participant_id: id, display_name: name,
+      kind: "persona_agent", role, binding: { endpoint_kind: "persona_conversation", conversation_id: `c-${id}` }, joined_at: AT });
+    const message = (position: number, id: string, name: string, text: string) => ({ id: `m${position}`, group_id: group.id, run_id: run.id,
+      round: 1, epoch: 1, position, revision: 1, sender_id: id, sender_name: name, sender_kind: "persona_agent", kind: "statement", text, created_at: AT });
+    await openApp({
+      path: roomPath, theme, viewport: { width, height: 844 }, storage: { "persona.language": language, "messages.home": "1" },
+      apiOverride(path, req) {
+        if (path === "/settings/collab") return { enabled: true, writable: true };
+        if (path === "/messaging") return { sources: [source] };
+        if (path === "/messaging/collab/status") return { configured: true, signed_in: true, connected: true };
+        if (path === "/messaging/collab/conversations") return { conversations: [group] };
+        if (path === "/collab/groups") return { groups: [group] };
+        if (path === "/collab/groups/room") {
+          return { group, active_run: run, runs: [run], next_round: next,
+            members: [member("chair", "Host", "chair"), member("ann", "Ann", "member"), member("bob", "Bob", "member")],
+            messages: [message(1, "ann", "Ann", "Ship every two weeks."), message(2, "bob", "Bob", "Monthly: the QA pass takes a week.")] };
+        }
+        if (path.startsWith("/collab/groups/room/runs/run-1/") && req.method() === "POST") {
+          posts.push(path.split("/").at(-1)!);
+          if (path.endsWith("/next-round")) next = { available: false, limit: "no_new_evidence" };
+          return { accepted: true, run };
+        }
+      },
+    });
+    const controls = page.getByTestId("collab-round-controls");
+    const button = (name: RegExp) => controls.getByRole("button", { name });
+    await expect(button(/^(Another round|再来一轮)$/)).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+    for (const each of await controls.getByRole("button").all()) await expectInsideViewport(each);
+    await page.screenshot({ path: info.outputPath("round-choice.png"), scale: "css" });
+    await button(/^(Ask chair what to do|听听主持人建议)$/).click();
+    await button(/^(Another round|再来一轮)$/).click();
+    await expect(controls.getByRole("button")).toHaveCount(1);
+    await expect(button(/^(Ask chair to summarize|请主持人总结)$/)).toBeEnabled();
+    await page.screenshot({ path: info.outputPath("round-limit.png"), scale: "css" });
+    expect(posts).toEqual(["advice", "next-round"]);
+  });
+}

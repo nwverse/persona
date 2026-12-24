@@ -114,6 +114,12 @@ export interface CollabBudget {
   used_run_tokens: number;
 }
 
+/** Whether the owner may open another round of the roundtable that waits for them, and which limit stands in the way. */
+export interface CollabNextRound {
+  available: boolean;
+  limit?: "max_rounds_reached" | "no_new_evidence" | (string & {});
+}
+
 export interface CollabGroupDetail {
   group: CollabGroup;
   members: CollabMember[];
@@ -121,6 +127,7 @@ export interface CollabGroupDetail {
   runs: CollabRun[];
   messages: CollabMessage[];
   budget?: CollabBudget;
+  next_round?: CollabNextRound;
 }
 
 export interface CollabMemberInput {
@@ -205,6 +212,13 @@ export const stopCollabRun = (groupId: string, runId: string, reason = "") =>
 /** Requests a chair turn. Sending still needs the owner's permission on the resulting card. */
 export const requestCollabSummary = (groupId: string, runId: string) =>
   api<{ accepted: boolean }>(`${groupPath(groupId)}/runs/${enc(runId)}/summary`, { method: "POST", json: {} });
+
+/** Asks the chair whether another round is worth it. It only suggests, and its turn needs the owner's permission too. */
+export const requestCollabAdvice = (groupId: string, runId: string) =>
+  api<{ accepted: boolean }>(`${groupPath(groupId)}/runs/${enc(runId)}/advice`, { method: "POST", json: {} });
+
+export const startCollabNextRound = (groupId: string, runId: string) =>
+  api<{ run: CollabRun }>(`${groupPath(groupId)}/runs/${enc(runId)}/next-round`, { method: "POST", json: {} });
 
 export const takeOverCollabGroup = (groupId: string, reason = "") =>
   api<{ run?: CollabRun }>(`${groupPath(groupId)}/takeover`, { method: "POST", json: { reason } });

@@ -13,8 +13,10 @@ import {
   pauseCollabRun,
   relayCollabDraft,
   requestCollabRevision,
+  requestCollabAdvice,
   requestCollabSummary,
   splitLateReplies,
+  startCollabNextRound,
   startCollabRoundtable,
   stopCollabRun,
   takeOverCollabGroup,
@@ -35,6 +37,7 @@ import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
+import { CollabRoundControls } from "./CollabRoundControls";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
@@ -242,11 +245,10 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const chair = detail.group.default_policy?.chair_id || mentionable.find((m) => m.role === "chair")?.participant_id;
   const canRoundtable = chair && mentionable.some((m) => m.participant_id !== chair && m.binding.endpoint_kind !== "ensemble_relay");
   const roundtable = !readOnly && canRoundtable ? roundtableDraft : null;
-  // Sending the summary request schedules a separate approval for the chair. It never approves that turn.
-  const summaryRequest = run?.status === "running" && run.policy?.mode === "roundtable"
-    && run.roundtable_phase === "feedback_window" && !run.active_turn ? {
-      confirm: () => void control("summary", () => requestCollabSummary(conversationId, run.id)),
-    } : undefined;
+  // Everyone has spoken and the roundtable waits for the owner. Asking the chair schedules a separate approval for its
+  // turn. It never approves that turn.
+  const awaiting = run?.status === "running" && run.policy?.mode === "roundtable"
+    && run.roundtable_phase === "feedback_window" && !run.active_turn ? run : undefined;
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -294,13 +296,14 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         )}
         {error && <p role="alert" className="text-submeta text-red">{error}</p>}
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {summaryRequest && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-submeta text-ink-2">{t("messages.collab_summary_prompt")}</span>
-              <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={summaryRequest.confirm}>
-                {t("messages.collab_summary")}
-              </Button>
-            </div>
+          {awaiting && (
+            <CollabRoundControls
+              next={detail.next_round}
+              busy={busy}
+              onNextRound={() => void control("next-round", () => startCollabNextRound(conversationId, awaiting.id))}
+              onAdvice={() => void control("advice", () => requestCollabAdvice(conversationId, awaiting.id))}
+              onSummary={() => void control("summary", () => requestCollabSummary(conversationId, awaiting.id))}
+            />
           )}
           {run?.status === "running" && (
             /* pauses the active collaboration run */

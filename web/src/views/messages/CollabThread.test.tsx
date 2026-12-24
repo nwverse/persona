@@ -239,6 +239,30 @@ describe("CollabThread", () => {
     expect(provider.send).not.toHaveBeenCalled();
   });
 
+  it("leaves another round to the owner and only asks the chair for a suggestion", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    run.policy = { mode: "roundtable", chair_id: "implementer" };
+    run.roundtable_phase = "feedback_window";
+    run.active_turn = undefined;
+    d.members[1].role = "chair";
+    d.next_round = { available: true };
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const button = (key: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === t(key));
+    const posts = () => calls.filter((c) => c.method === "POST").map((c) => c.url.replace(/^.*\/collab/, ""));
+    await act(async () => button("messages.collab_advice")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice"]);
+    // The refusal comes from the server's limits, with the way forward; the summary stays possible.
+    d.next_round = { available: false, limit: "no_new_evidence" };
+    await act(async () => button("messages.collab_next_round")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice", "/groups/grp_1/runs/run_7/next-round"]);
+    expect(button("messages.collab_next_round")).toBeUndefined();
+    expect(button("messages.collab_advice")).toBeUndefined();
+    expect(host.textContent).toContain(t("messages.collab_round_no_evidence"));
+    expect(button("messages.collab_summary")).toBeDefined();
+  });
+
   it("shows no controls to a read-only viewer", async () => {
     const provider = collabProvider();
     stubCollabFetch(groupDetail());
