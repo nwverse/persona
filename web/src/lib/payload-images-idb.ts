@@ -1,4 +1,12 @@
 import { BASE } from "./base";
+import type { PayloadImage } from "./payload-images";
+
+interface ImageRecord {
+  namespace: string;
+  id: string;
+  updatedAt: number;
+  images: PayloadImage[];
+}
 
 const STORE = "images";
 const DATABASE = `persona.payloadImages:${encodeURIComponent(BASE)}`;
@@ -34,7 +42,7 @@ function database(): Promise<IDBDatabase> {
 }
 
 /** Resolve after the transaction commits, including readwrite durability. */
-export function transaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore, done: (value: T) => void) => void): Promise<T> {
+function transaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore, done: (value: T) => void) => void): Promise<T> {
   return database().then((db) => new Promise<T>((resolve, reject) => {
     let value: T;
     let settled = false;
@@ -60,6 +68,46 @@ export function transaction<T>(mode: IDBTransactionMode, work: (store: IDBObject
       fail(error);
     }
   }));
+}
+
+export function get(namespace: string, id: string): Promise<ImageRecord | undefined> {
+  return transaction("readonly", (store, done) => {
+    const request = store.get([namespace, id]);
+    request.onsuccess = () => done(request.result as ImageRecord | undefined);
+  });
+}
+
+export function put(record: ImageRecord): Promise<void> {
+  return transaction("readwrite", (store, done) => {
+    const request = store.put(record);
+    request.onsuccess = () => done(undefined);
+  });
+}
+
+export function remove(namespace: string, id: string): Promise<void> {
+  return transaction("readwrite", (store, done) => {
+    const request = store.delete([namespace, id]);
+    request.onsuccess = () => done(undefined);
+  });
+}
+
+export function removeNamespace(namespace: string): Promise<void> {
+  return transaction("readwrite", (store, done) => {
+    const request = store.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) { done(undefined); return; }
+      if ((cursor.value as ImageRecord).namespace === namespace) cursor.delete();
+      cursor.continue();
+    };
+  });
+}
+
+export function clear(): Promise<void> {
+  return transaction("readwrite", (store, done) => {
+    const request = store.clear();
+    request.onsuccess = () => done(undefined);
+  });
 }
 
 export async function closeForTests(): Promise<void> {

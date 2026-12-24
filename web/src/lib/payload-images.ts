@@ -9,19 +9,9 @@ export interface PayloadImage {
   data: string;
 }
 
-interface ImageRecord {
-  namespace: string;
-  id: string;
-  updatedAt: number;
-  images: PayloadImage[];
-}
-
 const tails = new Map<string, Promise<void>>();
 const failedRecords = new Map<string, unknown>();
-
-function transaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore, done: (value: T) => void) => void): Promise<T> {
-  return import("./payload-images-idb").then((db) => db.transaction(mode, work));
-}
+const loadStore = () => import("./payload-images-idb");
 
 function recordKey(namespace: string, id: string) {
   return JSON.stringify([namespace, id]);
@@ -46,29 +36,14 @@ function enqueue(namespace: string, id: string, write: () => Promise<void>, reco
 export function savePayloadImages(namespace: string, id: string, images: readonly PayloadImage[]): Promise<void> {
   if (!images.length) return deletePayloadImages(namespace, id);
   return enqueue(namespace, id, async () => {
-    const record: ImageRecord = {
-      namespace,
-      id,
-      updatedAt: Date.now(),
-      images: images.map((image) => ({ ...image })),
-    };
-    await transaction("readwrite", (store, done) => {
-      const request = store.put(record);
-      request.onsuccess = () => done(undefined);
-    });
-  });
-}
-
-async function deletePayloadImagesNow(namespace: string, id: string): Promise<void> {
-  await transaction("readwrite", (store, done) => {
-    const request = store.delete([namespace, id]);
-    request.onsuccess = () => done(undefined);
+    const db = await loadStore();
+    await db.put({ namespace, id, updatedAt: Date.now(), images: images.map((image) => ({ ...image })) });
   });
 }
 
 export function deletePayloadImages(namespace: string, id: string): Promise<void> {
   failedRecords.delete(recordKey(namespace, id));
-  return enqueue(namespace, id, () => deletePayloadImagesNow(namespace, id), false);
+  return enqueue(namespace, id, async () => (await loadStore()).remove(namespace, id), false);
 }
 
 /** Reads after any queued write for the same record, so a flush followed by a reload observes the latest payload. */
@@ -77,10 +52,7 @@ export async function readPayloadImages<T extends PayloadImage = PayloadImage>(n
   const pending = tails.get(key);
   if (pending) await pending;
   try {
-    const record = await transaction<ImageRecord | undefined>("readonly", (store, done) => {
-      const request = store.get([namespace, id]);
-      request.onsuccess = () => done(request.result as ImageRecord | undefined);
-    });
+    const record = await (await loadStore()).get(namespace, id);
     return record?.images?.length ? record.images.map((image) => ({ ...image })) as T[] : undefined;
   } catch {
     return undefined;
@@ -99,16 +71,7 @@ export async function deletePayloadImageNamespace(namespace: string): Promise<vo
     }
   }
   try {
-    await transaction("readwrite", (store, done) => {
-      const request = store.openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) { done(undefined); return; }
-        const record = cursor.value as ImageRecord;
-        if (record.namespace === namespace) cursor.delete();
-        cursor.continue();
-      };
-    });
+    await (await loadStore()).removeNamespace(namespace);
   } catch {
     // Storage may be unavailable; the record is already absent from this page's memory.
   }
@@ -129,10 +92,7 @@ export async function clearPayloadImages(): Promise<void> {
   await flushPayloadImages();
   failedRecords.clear();
   try {
-    await transaction("readwrite", (store, done) => {
-      const request = store.clear();
-      request.onsuccess = () => done(undefined);
-    });
+    await (await loadStore()).clear();
   } catch {
     // No database or blocked storage: there is nothing this call can remove.
   }
@@ -140,7 +100,7 @@ export async function clearPayloadImages(): Promise<void> {
 
 export async function resetPayloadImagesForTests(): Promise<void> {
   await flushPayloadImages();
-  await (await import("./payload-images-idb")).closeForTests();
+  await (await loadStore()).closeForTests();
   tails.clear();
   failedRecords.clear();
 }
