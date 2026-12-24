@@ -725,7 +725,7 @@ func TestLocalLauncherProgramMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if data["launcher"] != name || data["program"] != l.Program || data["delivered"] != "none" ||
-		!strings.Contains(re.Message, filepath.Join(h.home, "real", "bin", "gone")) {
+		!strings.Contains(re.Message, l.Program) || !strings.Contains(re.Message, filepath.Join("h", "real", "bin", "gone")) {
 		t.Fatalf("data %v, message %q", data, re.Message)
 	}
 	if runs := h.runs(); len(runs) != 0 {
@@ -806,7 +806,8 @@ func TestLocalLauncherCheckNamesTheModelThatAnswered(t *testing.T) {
 }
 
 // A run uses more than one model, and a gateway may answer an alias with another vendor's: any of the run's models
-// satisfies the one asked for, and an alias answered by a model that is not Claude's names no family to compare.
+// satisfies the one asked for. An alias answered by a model that is not Claude's names no family to compare, but only
+// in a run that used none of Claude's.
 func TestLocalLauncherCheckReadsEveryModelThatAnswered(t *testing.T) {
 	name := names[0]
 	h := start(t, name, local(name))
@@ -823,7 +824,10 @@ func TestLocalLauncherCheckReadsEveryModelThatAnswered(t *testing.T) {
 		{`"claude-haiku-4-5-20251001":{},"claude-opus-9":{}`, "claude-opus-9", true},
 		{`"claude-haiku-4-5-20251001":{},"claude-opus-9":{}`, "sonnet", false},
 		{`"glm-5":{}`, "opus", true},
-		{`"glm-5":{},"claude-haiku-4-5-20251001":{}`, "sonnet", true},
+		{`"glm-5":{},"claude-haiku-4-5-20251001":{}`, "sonnet", false},
+		{`"claude-sonnet-4-6-pinned":{},"glm-air":{}`, "opus", false},
+		{`"vendor-main-model-longest":{},"claude-haiku-4-5":{}`, "opus", false},
+		{`"vendor-main-model-longest":{},"vendor-small":{}`, "opus", true},
 		{`"glm-5":{}`, "claude-opus-9", false},
 	} {
 		answer(c.usage)
@@ -859,11 +863,12 @@ func TestLauncherCheckShowsTheMainModel(t *testing.T) {
 	const main = "vendor-main-model-with-the-longest-name"
 	answer(`"a-small":{},"claude-haiku-4-5-20251001":{},"` + main + `":{}`)
 	for _, launcher := range []string{name, gateway.Name} {
-		for _, asked := range []string{"default", "opus"} {
-			shown(launcher, asked, main)
-		}
+		shown(launcher, "default", main)
 	}
+	shown(gateway.Name, "opus", main)
 	shown(gateway.Name, "haiku", main)
+	answer(`"a-small":{},"` + main + `":{}`)
+	shown(name, "opus", main)
 }
 
 // A work session on a local launcher needs the registered program, not a claude on PATH.
@@ -900,6 +905,32 @@ func TestLocalLauncherThatDoesNotAnswerKeepsItsSecrets(t *testing.T) {
 	_, err := h.send(name)
 	if err == nil || !strings.Contains(err.Error(), "error: export") || strings.Contains(err.Error(), token) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A script that quits by itself leaves its last words in the start's error: a key among them is masked, whether an
+// earlier conversation is resumed or the shell found no such command.
+func TestLocalLauncherThatQuitsKeepsItsSecrets(t *testing.T) {
+	const token, id = "sk-synthetic-4406-000111222333444555666777888999", "a4406000-0000-4000-8000-000000000016"
+	name := names[0]
+	for _, c := range []struct {
+		what, exit string
+		resume     bool
+	}{{"resumed", "exit 3", true}, {"command not found", "exit 127", false}} {
+		t.Run(c.what, func(t *testing.T) {
+			h := startWith(t, name, func(h *harness) map[string]any {
+				return map[string]any{id: h.oldSession(id, name, filepath.Join(h.home, ".claude"))}
+			}, local(name))
+			fakeexe.WriteMode(t, h.script, "#!/bin/sh\necho '+ export ANTHROPIC_AUTH_TOKEN="+token+"' >&2\n"+c.exit+"\n", 0o700)
+			var extra []string
+			if c.resume {
+				extra = []string{"session_id", id}
+			}
+			_, err := h.send(name, extra...)
+			if err == nil || !strings.Contains(err.Error(), "+ export") || strings.Contains(err.Error(), token) {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }
 

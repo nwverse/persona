@@ -280,7 +280,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 			isError := r.IsError()
 			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
 			if n.localLauncher(name) { // any model of the run may be the one asked for
-				res.Model = r.Answered(func(m string) bool { return ranModel(m, o.model) })
+				res.Model = r.Answered(o.model, func(m string) bool { return ranModel(m, o.model) })
 			}
 			if turn.on && r.Subtype() == "error_max_turns" {
 				// The model answered with a tool call, which the one turn allowed did not run: the request went through.

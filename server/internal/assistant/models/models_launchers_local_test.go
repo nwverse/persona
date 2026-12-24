@@ -687,3 +687,76 @@ func TestLocalLauncherTestWithoutAComputerRunsWhereItIsRegistered(t *testing.T) 
 		})
 	}
 }
+
+// purposeView sets purpose to the launcher of name when asked to, and returns what the settings page reads of it.
+func purposeView(t *testing.T, s *Component, purpose, set string) ModelPurpose {
+	t.Helper()
+	path := "/api/v1/model-config/purposes/" + purpose
+	if set != "" {
+		if r := request(s, "PATCH", path, `{"provider":"launcher.`+set+`","revision":0}`); r.Code != http.StatusOK {
+			t.Fatalf("set %s: %d %s", purpose, r.Code, r.Body)
+		}
+	}
+	r := request(s, "GET", path, "")
+	var out struct {
+		Purpose ModelPurpose `json:"purpose"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil || r.Code != http.StatusOK {
+		t.Fatalf("%s: %d %s (%v)", purpose, r.Code, r.Body, err)
+	}
+	return out.Purpose
+}
+
+// A background use on a computer too old for its local launcher says to update it, not that the provider is missing.
+func TestLocalLauncherPurposeStatusOnAnOutdatedComputer(t *testing.T) {
+	name := localNames[0]
+	s, f := localFixture(t)
+	saveLocal(t, s, name, "")
+	if got := purposeView(t, s, "kb", name); got.Status != ModelUnverified {
+		t.Fatalf("status %q", got.Status)
+	}
+	setLocalDevs(f, localDevs{old: map[string]bool{"server": true}})
+	want := s.purposeScopeStatus(t.Context(), s.RequestCtxLang(t.Context()), "launcher."+name, "server")
+	if got := purposeView(t, s, "kb", ""); want == "" || got.Status != want {
+		t.Fatalf("status %q, want %q", got.Status, want)
+	}
+}
+
+// A registration for another computer says nothing of the model this computer's launcher of the name runs.
+func TestLocalLauncherElsewhereLendsNoModelToAPurpose(t *testing.T) {
+	name := localNames[0]
+	s, _ := localFixture(t)
+	savedLauncherView(t, s, "POST", "/api/v1/launchers",
+		`{"name":"`+name+`","local":true,"model":"registered-model","share":"selected","scope_machines":["mac"]}`)
+	got := purposeView(t, s, "kb", name)
+	efforts := 0
+	for _, f := range got.Fields {
+		if f == "effort" {
+			efforts++
+		}
+	}
+	if got.Effective.Provider != "launcher."+name || got.Effective.Model != "" || efforts > 1 {
+		t.Fatalf("effective %+v, fields %v", got.Effective, got.Fields)
+	}
+}
+
+// Where the registration applies, or with no registration at all, a purpose shows the provider's model as before.
+func TestPurposeShowsItsProviderModel(t *testing.T) {
+	name := localNames[0]
+	for what, body := range map[string]string{
+		"a local launcher registered here": `{"name":"` + name + `","local":true,"model":"registered-model","share":"all"}`,
+		"no local registration":            "",
+	} {
+		t.Run(what, func(t *testing.T) {
+			s, f := localFixture(t)
+			own := []proto.Launcher{{Name: name, Agent: "claude", Model: "registered-model"}}
+			f.zshrc["server"], f.zshrc["mac"] = own, own
+			if body != "" {
+				savedLauncherView(t, s, "POST", "/api/v1/launchers", body)
+			}
+			if got := purposeView(t, s, "kb", name); got.Effective.Model != "registered-model" {
+				t.Fatalf("effective %+v", got.Effective)
+			}
+		})
+	}
+}

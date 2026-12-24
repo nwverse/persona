@@ -117,6 +117,9 @@ func (p *assistantProc) startFailure() error {
 	if tail == "" {
 		tail = "没有输出"
 	}
+	// The error reaches the client and the log: keys are masked, the conversation's id, which looks like one, is not.
+	id := cmp.Or(p.id, "\x00")
+	tail = strings.ReplaceAll(redactSecrets(strings.ReplaceAll(tail, id, "\x00")), "\x00", id)
 	return fmt.Errorf("%s 没有启动起来（%s 后退出），消息没有送达：%s", p.launcher, time.Since(p.born).Round(100*time.Millisecond), tail)
 }
 

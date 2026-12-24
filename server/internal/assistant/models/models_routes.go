@@ -74,7 +74,7 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 	p.ProviderIDs = c.purposeProviderIDs(p, providers, stored, roomHere)
 	var effectiveProvider ModelProvider
 	for _, v := range providers {
-		if v.ID == p.Effective.Provider {
+		if v.ID == p.Effective.Provider && !c.registeredElsewhere(v, stored, p.MachineID) {
 			effectiveProvider = v
 			if p.Effective.Model == "" {
 				p.Effective.Model = v.Model
@@ -82,6 +82,7 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 			if p.Kind == "api" && providerOffersAPIEffort(v) {
 				p.Fields = append(p.Fields, "effort")
 			}
+			break
 		}
 	}
 	if p.Candidates != nil {
@@ -106,7 +107,7 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 	p.Status = ModelUnverified
 	if room := roomNotClaudeStatus(l, p, providers, stored, roomHere); room != "" {
 		p.Status = room // it follows a main chat on Codex, say: no room starts until a Claude Code launcher is picked here
-	} else if scope := c.purposeScopeStatus(ctx, l, p.Effective.Provider, p.MachineID); p.Kind == "launcher" && scope != "" {
+	} else if scope := c.purposeScopeStatus(ctx, l, p.Effective.Provider, p.MachineID); scope != "" && (p.Kind == "launcher" || c.localProvider(ctx, p.Effective.Provider)) {
 		p.Status = scope // the provider is out of the main chat's computer's scope: why it does not run there
 	} else if (p.ID == PurposeReviewCode || p.ID == PurposeReviewPlan) && p.Effective.Provider == "" {
 		p.Status = ModelUnverified

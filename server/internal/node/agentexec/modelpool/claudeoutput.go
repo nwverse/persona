@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -30,8 +31,22 @@ func (r ClaudeResult) Model() string       { return r.model }
 func (r ClaudeResult) Millis() int         { return r.millis }
 func (r ClaudeResult) Usage() aiwire.Usage { return r.usage }
 
-// Answered is Model where match accepts it, else the first of the run's other models it accepts, else Model.
-func (r ClaudeResult) Answered(match func(string) bool) string {
+// Answered is the model to hold a run that asked for asked to: Model where match accepts it, else the first of the
+// run's other models it accepts, else Model. A tier alias may be answered by a model that names no Claude family, but
+// only in a run that used none of Claude's: otherwise the answer is one of those, for match to refuse.
+func (r ClaudeResult) Answered(asked string, match func(string) bool) string {
+	claude := func(m string) bool { return strings.Contains(strings.ToLower(m), "claude") }
+	alias := slices.Contains([]string{"opus", "sonnet", "haiku", "fable"}, strings.ToLower(proto.TrimModelWindow(asked)))
+	used := r.first(claude) // a Claude model the run used, else Model
+	got := r.first(func(m string) bool { return match(m) && (!alias || claude(m) || !claude(used)) })
+	if alias && claude(used) && !claude(got) {
+		return used
+	}
+	return got
+}
+
+// first is Model where match accepts it, else the first other one it accepts, else Model.
+func (r ClaudeResult) first(match func(string) bool) string {
 	if !match(r.model) {
 		if i := slices.IndexFunc(r.models, match); i >= 0 {
 			return r.models[i]
