@@ -369,6 +369,10 @@ func TestAgentReplyDeliveryIdempotencyAndChunkProgress(t *testing.T) {
 		}
 		conn2, be2, _, _, now2 := setupAgentTest(t, regCfg(), dir)
 		conn2.agent.hub = fh.api()
+		// Start the restarted backend's ID sequence far from the first life so a forgotten stored ID fails.
+		be2.mu.Lock()
+		be2.genSeq = 1000
+		be2.mu.Unlock()
 		var secondIDs []string
 		be2.onSendTextWith = func(_, msgID, _ string, _ *Message) (SendReceipt, error) {
 			secondIDs = append(secondIDs, msgID)
@@ -419,6 +423,10 @@ func TestAgentReplyDeliveryIdempotencyAndChunkProgress(t *testing.T) {
 		}
 		conn2, be2, _, _, now2 := setupAgentTest(t, regCfg(), dir)
 		conn2.agent.hub = fh.api()
+		// Start the restarted backend's ID sequence far from the first life so a forgotten stored ID fails.
+		be2.mu.Lock()
+		be2.genSeq = 2000
+		be2.mu.Unlock()
 		var afterIDs []string
 		var sawHead, sawTail bool
 		be2.onSendTextWith = func(_, msgID, text string, _ *Message) (SendReceipt, error) {
