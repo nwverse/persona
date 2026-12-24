@@ -523,6 +523,85 @@ EOF
 			wantOwner: true,
 			wantClass: proto.DecisionIrreversible,
 		},
+		// --- Untrusted inline env vars, redirects, and global options must NOT drop Git redlines ---
+		{
+			name:      "redline_git_branch_delete_with_GIT_PAGER",
+			command:   `GIT_PAGER=cat git branch -D old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_force_with_untrusted_env",
+			command:   `FOO=bar git push --force origin main`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_reset_hard_with_dynamic_env",
+			command:   `FOO=$BAR git reset --hard HEAD~1`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_branch_delete_with_file_redirect",
+			command:   `git branch -D old > /tmp/out.txt`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_force_with_subshell",
+			command:   `(git push -f origin main)`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_C_glob_branch_delete",
+			command:   `git -C * branch -D old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_C_brace_push_force",
+			command:   `git -C {repo} push -f origin main`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_unsafe_c_branch_delete",
+			command:   `git -c core.pager=cat branch -D old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_unsafe_c_send_email",
+			command:   `git -c core.pager=cat send-email --to=dev@example.com HEAD~1`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
+		{
+			name:      "redline_git_separate_git_dir_reset_hard",
+			command:   `git --git-dir /repo/.git reset --hard HEAD~1`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_git_unsafe_c_commit_with_comments_stays_owner_only",
+			command:   `git -c core.pager=cat commit -m "Update comments"`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
+		{
+			name:      "fail_closed_git_C_glob_commit_with_comments_stays_owner_only",
+			command:   `git -C * commit -m "Update comments"`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
+		{
+			name:      "fail_closed_git_env_GIT_PAGER_commit_with_comments_stays_owner_only",
+			command:   `GIT_PAGER=cat git commit -m "Update comments"`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
 	}
 
 	for _, tc := range cases {
