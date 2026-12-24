@@ -35,7 +35,9 @@ func (e *Engine) beginOwnerWait(ctx context.Context, permit collabwire.TurnPermi
 func (e *Engine) endOwnerWait(ctx context.Context, permit collabwire.TurnPermit, since time.Time) (collabwire.TurnPermit, error) {
 	defer e.lock()()
 	now := e.now()
-	unused := ownerApprovalWait - min(ownerApprovalWait, max(0, now.Sub(since)))
+	// Deadlines are saved as wall time, so the wait is measured in it too: Go's monotonic clock stops while the
+	// computer sleeps.
+	unused := ownerApprovalWait - min(ownerApprovalWait, max(0, now.Round(0).Sub(since.Round(0))))
 	return e.moveTurnDeadlineLocked(ctx, permit, -unused, now)
 }
 
