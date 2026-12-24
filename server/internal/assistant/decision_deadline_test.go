@@ -459,15 +459,15 @@ func TestTimeoutAutoDefaultNeverGrantsExecute(t *testing.T) {
 	if _, err := e.s.runTool(ctx, "server", "m1", "task_review", mustJSON(review)); err != nil {
 		t.Fatal(err)
 	}
-	pastDeadline(t, e.s, todo.ID)
+	raised := askOf(e.s, todo.ID)
+	e.s.accept.asks[todo.ID].Deadline, e.s.accept.asks[todo.ID].Reversible = time.Now().Add(-time.Minute), true // as an earlier server saved it
 	e.s.sweepDecisionDeadlines(time.Now())
-	rows, err := store.ListTodoDecisions(ctx, todo.ID, false)
-	if err != nil || len(rows) < 2 {
-		t.Fatalf("decisions after deadline sweep = %+v (%v)", rows, err)
+	if a := askOf(e.s, todo.ID); !raised.Deadline.IsZero() || raised.Reversible || !a.AcceptedAt.IsZero() || a.ByDefault || a.DueAt.IsZero() {
+		t.Fatalf("a card only the owner's press answers: raised %+v, past an earlier server's deadline %+v; want no default either time", raised, a)
 	}
-	row := rows[len(rows)-1]
-	if row.Choice != "Execute fix" || row.Source != db.DecisionAgent || row.GrantsExecute {
-		t.Fatalf("auto-default gained execute authority: %+v", row)
+	row := db.TodoDecisionRow{ID: "dec_default", TodoID: todo.ID, Choice: "Execute fix", Source: db.DecisionAgent, CreatedAt: time.Now()} // an earlier server's
+	if _, err := store.InsertTodoDecision(ctx, row); err != nil {
+		t.Fatal(err)
 	}
 	if got := ownerDecisionProvenance(context.WithValue(ctx, ownerDecisionCardKey{}, true), todo, acceptAsk{ByDefault: true, Conclusion: true, Outcome: outcomeDecide}, DecisionOption{Label: "Execute fix", GrantsExecute: true}, db.TodoDecisionRow{Source: db.DecisionAgent}); got.GrantsExecute || got.Source != db.DecisionAgent {
 		t.Fatalf("ownerDecisionProvenance did not reject ByDefault: %+v", got)

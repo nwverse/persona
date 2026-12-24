@@ -129,7 +129,21 @@ func DeadlineOf(ix proto.Interaction) (Deadline, bool) {
 	for _, q := range a.Questions {
 		d.Recommends = append(d.Recommends, strings.TrimSpace(q.Recommend))
 	}
+	d.Reversible = d.Reversible && !RecommendsGrant(a)
 	return d, true
+}
+
+// RecommendsGrant reports whether a question recommends an option that grants execution. Only the owner's own answer
+// grants it, so such a card is never answered by default: its owner is only reminded at the deadline.
+func RecommendsGrant(a DeadlineArgs) bool {
+	for _, q := range a.Questions {
+		if slices.ContainsFunc(q.Options, func(o proto.QuestionOption) bool {
+			return o.GrantsExecute && strings.TrimSpace(o.Label) == strings.TrimSpace(q.Recommend)
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeadlineText is the card/push line for a deadline; empty without one.

@@ -800,7 +800,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	decisionDeadline := deadline
 	reversible := false
 	switch {
-	case parkDelayConsent, findingDrop:
+	case parkDelayConsent, findingDrop, grantsByPress(decision.Options, decision.Recommend):
 		// No answer is not consent: this card has no deadline and its recommendation is never taken by default.
 		decisionDeadline, reversible = time.Time{}, false
 	case !deadline.IsZero():

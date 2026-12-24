@@ -71,6 +71,7 @@ var (
 	// decisionSettle: how long after its review (or after its ask was taken) a needs_user task may be without an ask
 	// before that counts as undecidable: the ask is being written, or the answer is on its way to the agent.
 	decisionSettle = 10 * time.Minute
+	grantsByPress  = permconfirm.GrantsByPress // a recommendation only the owner's press can grant: never taken by default
 )
 
 // DecisionOption is one option of a decision: its optional stable id, its
@@ -327,7 +328,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
+	nd := (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return findingDropNotice(l, i, o)
