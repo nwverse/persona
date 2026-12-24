@@ -76,6 +76,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.move-direction", more),
 				web("core/conversation.background-activity", more),
 				web("core/conversation.direction-handoff", hidden),
+				web("core/conversation.rewind-list", hidden),
 			},
 		},
 		{
@@ -118,7 +119,6 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.preview", hidden),
 				web("core/conversation.open-in-lark", hidden),
 				web("core/conversation.important-turns", hidden),
-				web("core/conversation.rewind", more),
 				web("core/conversation.session-info", hidden),
 				web("core/conversation.rename-space", hidden),
 				web("core/conversation.copy-folder", hidden),
@@ -151,6 +151,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.checkpoint-fork-adopt", hidden),
 				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// "Rewind to here" on messages drawn without a menu of their own (supervision, relayed and scheduled ones). The
+			// turns can be chosen from the list without it.
+			Scope: "global", RegionID: "core/conversation.rewind",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.rewind-turn", hidden),
 			},
 		},
 		{

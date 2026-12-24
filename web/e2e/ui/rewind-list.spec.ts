@@ -1,5 +1,6 @@
-// Rewinding a Persona conversation to any point: the list from the chat's ⋯ menu, the confirmation, a turn nobody typed, a refused
-// last turn, and a conversation that offers only the owner's messages. PERSONA_REWIND_SHOTS=<directory> keeps the screenshots.
+// Rewinding a Persona conversation to any point: the confirmation, the list it leads to, a turn nobody typed, a refused last turn, a
+// running one, the entries that are off until Interface Layout turns them on, and a conversation that offers only the owner's
+// messages. PERSONA_REWIND_SHOTS=<directory> keeps the screenshots.
 import { mkdirSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import { expect, MACHINE, MAIN_ID, MAIN_SESSION, test } from "./fixtures/mock-hub";
@@ -51,6 +52,7 @@ function hubFor({ capabilities = {}, session = {}, refused = false, preview = {}
   const items = `/sessions/${MACHINE.id}/${MAIN_ID}`;
   const api = ({ path, method, body, search }: { path: string; method: string; body: unknown; search: string }) => {
     if (path === "/assistant") return { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [row], tasks: [], memory: [] } };
+    if (path === "/navigation/placements") return { body: PLACEMENTS };
     if (path === "/sessions") return { body: { sessions: [row] } };
     if (path === items) return { body: { session: row } };
     if (path === `${items}/items`) {
@@ -80,7 +82,32 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: `${OUT}/${name}.png` });
 }
 
+const OWNER = { kind: "hub_public", hub_scope: "mock", manager_id: "mock" };
+const region = (scope: string, region_id: string, id: string, visibility: string) => ({ scope, region_id, entries: [{ id, visibility, binding: { hosts: ["web"] } }] });
+const REGIONS = [["core/conversation.header", "core/conversation.rewind-list", "more"], ["core/conversation.rewind", "core/conversation.rewind-turn", "pinned"]] as const;
+/** The hub's answer once the owner turned both rewind entries on in Interface Layout. */
+const TURNED_ON = ["web:regular", "web:compact"].flatMap((scope) => REGIONS.map(([at_, id, on]) => region(scope, at_, id, on)));
+const PLACEMENTS = {
+  layout: { owner: OWNER, revision: "mock-1", baseline: [], overrides: TURNED_ON },
+  recommendation: { digest: "mock", baseline: REGIONS.map(([at_, id]) => region("global", at_, id, "hidden")) },
+  effective: TURNED_ON,
+};
+const ON = { features: ["ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER } };
+
+/** "Rewind to here" in a message's own menu, as it is before anything is turned on. */
+async function rewindTo(page: Page, words: string) {
+  await page.getByText(words).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Conversation only/ }).click();
+}
+
 async function openList(page: Page) {
+  await rewindTo(page, "Book the second hotel, please.");
+  await page.getByTestId("rewind-choose").click();
+  await expect(page.locator("[data-rewind-list]")).toBeVisible();
+}
+
+async function openListFromHeader(page: Page) {
   await page.locator("[data-chat-header]").getByRole("button", { name: "More actions", exact: true }).click();
   await page.getByRole("menuitem", { name: "Rewind…", exact: true }).click();
   await expect(page.locator("[data-rewind-list]")).toBeVisible();
@@ -121,6 +148,7 @@ for (const v of [
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.getByText("Chat rewound")).toBeVisible();
     expect(state.posts).toEqual([
+      { target_item_id: "ask#0", restore: "preview" },
       { target_item_id: "sup#0", restore: "preview" },
       { target_item_id: "sup#0", restore: "conversation", reason: "rewind", expected_history: "h1" },
     ]);
@@ -139,13 +167,13 @@ for (const v of [
     const page = await openApp({ theme: v.theme, viewport: v.viewport, api });
     const back = page.getByTestId("rewind-refused").last();
     await expect(back).toBeVisible();
-    await expect(page.getByTestId("rewind-refused-more").last()).toBeVisible();
     await shot(page, `refused-${v.mode}`);
     await back.click();
     await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
     expect(state.posts[0]).toEqual({ target_item_id: "badA#0", restore: "preview" });
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByTestId("rewind-refused-more").last().click();
+    await shot(page, `refused-confirm-${v.mode}`);
+    // the cause may be an earlier turn: the confirmation leads further back
+    await page.getByTestId("rewind-choose").click();
     await expect(page.locator("[data-rewind-row]").first()).toBeVisible();
   });
 }
@@ -162,24 +190,35 @@ test("a running turn is stopped by the rewind, and what waits is named", async (
   await expect.poll(() => state.posts.at(-1)).toEqual({ target_item_id: "relay#0", restore: "conversation", reason: "rewind", stop: true, expected_history: "h1" });
 });
 
-test("a relayed message and a reply have Rewind to here of their own", async ({ openApp }) => {
-  const { state, api } = hubFor({});
+test("nothing new shows until it is turned on in Interface Layout", async ({ openApp }) => {
+  const { api } = hubFor({});
   const page = await openApp({ viewport: DESKTOP, api });
+  await page.locator('[data-items~="relay#0"]').first().hover();
+  await expect(page.getByTestId("rewind-here")).toHaveCount(0);
+  await page.locator("[data-chat-header]").getByRole("button", { name: "More actions", exact: true }).click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Rewind…", exact: true })).toHaveCount(0);
+});
+
+test("turned on, the list is in the chat's menu and a relayed message has Rewind to here; a reply always has it", async ({ openApp }) => {
+  const { state, api } = hubFor({});
+  const page = await openApp({ viewport: DESKTOP, api, ...ON });
+  await openListFromHeader(page);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   const relayed = page.locator('[data-items~="relay#0"]').first();
   await relayed.hover();
   await shot(page, "relayed-message-hover-desktop-light");
   await page.locator(".group\\/rewind", { has: relayed }).getByTestId("rewind-here").click();
   await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.getByText("I can book it once you confirm the dates.").click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await rewindTo(page, "I can book it once you confirm the dates.");
   await expect.poll(() => state.posts.map((p) => p.target_item_id)).toEqual(["relay#0", "askA#0"]);
 });
 
 test("without the capability only the owner's messages can be chosen, and the rest say why", async ({ openApp }) => {
   const { state, api } = hubFor({ session: { agent: "codex", can_fork: false }, capabilities: { rewind_any_point: undefined } });
-  const page = await openApp({ viewport: PHONE, api });
-  await openList(page);
+  const page = await openApp({ viewport: PHONE, api, ...ON });
+  await openListFromHeader(page);
   await expect(page.locator('[data-rewind-row="sup#0"]')).toHaveAttribute("data-blocked", "not_yours");
   await expect(page.locator('[data-rewind-row="sup#0"]')).toContainText("Only your own messages can be rewound in this chat. Pick one before this.");
   await shot(page, "older-or-codex-phone-light");

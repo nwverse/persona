@@ -1,5 +1,5 @@
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
-import { lazy, Suspense, useId, useMemo } from "react";
+import { lazy, Suspense, useId, useMemo, type ReactNode } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
 import { injectedOf } from "../../lib/injected";
 import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
@@ -32,6 +32,8 @@ import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
 
 export type SourceProps = {
+  /** "Rewind to here" for a message drawn as a row: inside it, once opened. */
+  rewindHere?: ReactNode;
   msg: UserMessage;
   mid: string;
   sid: string;
@@ -45,7 +47,6 @@ export const FADE = "[mask-image:linear-gradient(to_bottom,black_70%,transparent
 const ScheduledTaskMessage = lazy(() => import("./ScheduledTaskMessage"));
 const SystemEventSummaryText = lazy(() => import("./SystemEventSummaryCard"));
 const SupervisionInput = lazy(() => import("./SupervisionInput"));
-const RewindHere = lazy(() => import("./RewindHere").then((m) => ({ default: m.RewindHere })));
 
 /** Opens the conversation a relayed message came from (#23779). The lookup happens on press, not on every store
  *  change: first a session row with that id on any computer (the page names its machine), then the assistant's own
@@ -128,7 +129,7 @@ function supervisionWords(text: string): string {
   return [title, body].filter(Boolean).join("\n\n");
 }
 
-function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
+function SupervisionRoleActivity({ msg, mid, sid, activity, rewindHere }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
   const { scope, manager } = useChatContext();
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}source:${msg.id}`);
@@ -167,13 +168,13 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-        <Suspense fallback={null}><RewindHere itemId={msg.id} className="-ml-2 self-start" /></Suspense>
+        {rewindHere}
       </>}
     </div>
   </section>;
 }
 
-function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
+function RelayedSourceMessage({ msg, mid, sid, rewindHere }: SourceProps) {
   const { scope } = useChatContext();
   const [open, setOpen] = useExpanded(`${scope}source:${msg.id}`);
   const source = msg.source!;
@@ -284,7 +285,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {full.more}
-        {promoted && <Suspense fallback={null}><RewindHere itemId={msg.id} className="-ml-2 self-start" /></Suspense>}
+        {rewindHere}
       </>}
     </div>
   );

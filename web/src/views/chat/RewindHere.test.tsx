@@ -3,9 +3,10 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { rewindPointAction } from "../shell/chat/ReplyBar";
+import { rewindActions, rewindTarget } from "../shell/chat/ReplyBar";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
-import { RefusedTurnRecovery, RewindHere } from "./RewindHere";
+import { RefusedTurnRecovery } from "./RefusedTurnRecovery";
+import { RewindHere } from "./RewindHere";
 import { projectRewind, REWIND_REGION, REWIND_TURN, rewindPlacementBinding } from "./rewind-placements";
 
 const placements = vi.hoisted(() => ({ current: undefined as unknown }));
@@ -19,7 +20,7 @@ let root: Root;
 let host: HTMLDivElement;
 let opened: (string | undefined)[];
 const chat = (over: Partial<ChatActions> = {}): ChatActions =>
-  ({ draftKey: "m/s", title: "", canCompose: true, speaker: "Persona", images: () => [], rewindPoint: { open: (id?: string) => { opened.push(id); } }, ...over }) as unknown as ChatActions;
+  ({ draftKey: "m/s", title: "", canCompose: true, speaker: "Persona", images: () => [], rewind: { open: (id?: string) => { opened.push(id); } }, ...over }) as unknown as ChatActions;
 const show = (node: ReactNode, actions: ChatActions | null = chat()) => act(() => root.render(<ChatActionsContext.Provider value={actions}>{node}</ChatActionsContext.Provider>));
 const buttons = () => [...host.querySelectorAll("button")];
 
@@ -39,7 +40,7 @@ describe("Rewind to here outside a message's menu", () => {
     show(<RewindHere itemId="sup#0" />);
     act(() => buttons()[0].click());
     expect(opened).toEqual(["sup#0"]);
-    show(<RewindHere itemId="sup#0" />, chat({ rewindPoint: undefined }));
+    show(<RewindHere itemId="sup#0" />, chat({ rewind: undefined }));
     expect(buttons()).toEqual([]);
     show(<RewindHere itemId="line12#0" />);
     expect(buttons()).toEqual([]);
@@ -55,21 +56,28 @@ describe("Rewind to here outside a message's menu", () => {
   });
 
   it("works for the error over the composer, which has no chat context", () => {
-    show(<RefusedTurnRecovery itemId="refusal#0" rewind={{ open: (id) => { opened.push(id); } }} />, null);
+    show(<RefusedTurnRecovery itemId="refusal#0" onRewindTo={(id) => { opened.push(id); }} />, null);
     act(() => buttons()[0].click());
     expect(opened).toEqual(["refusal#0"]);
   });
 });
 
-describe("rewindPointAction", () => {
-  it("is one row for any message or reply, off only where the point is out of reach", () => {
-    const [row] = rewindPointAction("a1#0", chat(), "");
+describe("the message menu's Rewind to here", () => {
+  const open = (id?: string) => { opened.push(id); };
+  it("names any stored item where the conversation goes back to any point, else only the owner's message", () => {
+    expect(rewindTarget({ open }, undefined, "a1#0")).toBe("a1#0");
+    expect(rewindTarget({ open }, "u1#0", "u1#0")).toBe("u1#0");
+    expect(rewindTarget({ open }, undefined, "line12#0")).toBeUndefined();
+    expect(rewindTarget({}, undefined, "a1#0")).toBeUndefined();
+    expect(rewindTarget(undefined, undefined, "a1#0")).toBeUndefined();
+  });
+
+  it("opens the confirmation from the row every message already has", async () => {
+    const [row] = rewindActions("a1#0", "", { block: "", assistant: true, allowImageOnly: true, run: async (id) => open(id) });
     expect(row).toMatchObject({ key: "rewind", label: t("rewind.menu"), disabled: false });
-    expect(row.children).toBeUndefined();
-    void row.onSelect();
+    const [only, ...rest] = row.children as { key: string; onSelect: () => unknown }[];
+    expect([only.key, rest]).toEqual(["rewind-conversation", []]);
+    await only.onSelect();
     expect(opened).toEqual(["a1#0"]);
-    expect(rewindPointAction("u1#0", chat(), "before_compact")[0]).toMatchObject({ disabled: true, hint: t("chat-rewind-edit.block_before_compact") });
-    expect(rewindPointAction("u1#0", chat({ viewingHistory: true }), "")).toEqual([]);
-    expect(rewindPointAction("u1#0", chat({ rewindPoint: undefined }), "")).toEqual([]);
   });
 });

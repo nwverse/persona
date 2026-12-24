@@ -397,7 +397,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(54);
+    expect(WORKBENCH_REGIONS.length).toBe(55);
     for (const id of [
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
@@ -405,6 +405,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/composer.attachments-menu",
       "core/conversation.checkpoint-fork",
       "core/conversation.background-drawer",
+      "core/conversation.rewind",
       "core/model.agy-accounts",
       "core/shell.side-workspace",
       "core/schedules.attention",
@@ -2434,8 +2435,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // task outcomes settings row and core/message.background-activity (default hidden =
     // folded, #36137) each add one, core/message.add-to-outline (#38708) adds one,
     // core/files.touched-only, the chat header tag group, core/agents.row-select and draft preview each add one,
-    // and graduating core/agents.launch-bar (#40162) lowers its 3 secondary options to hidden by default.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("23");
+    // and graduating core/agents.launch-bar (#40162) lowers its 3 secondary options to hidden by default;
+    // the rewind list and Rewind to here on messages nobody typed (#40310) each add one.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("25");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

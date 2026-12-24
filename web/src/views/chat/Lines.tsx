@@ -2,7 +2,6 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Transcript notices, recaps and model errors. Background continuation belongs to the normal execution summary.
 import { lazy, memo, Suspense, useId, useMemo, useState } from "react";
 import { lineItemIds } from "../../lib/chat-search";
-import type { ChatActions } from "./chat-actions";
 import { useChatContext } from "./chat-context";
 import { useExpanded } from "./expanded";
 import { useReveal } from "./search-reveal";
@@ -34,8 +33,7 @@ import { summarizeBackgroundRound } from "./background-round-summary";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
-const RefusedTurnRecovery = lazy(() => import("./RewindHere").then((m) => ({ default: m.RefusedTurnRecovery })));
-const RewindHere = lazy(() => import("./RewindHere").then((m) => ({ default: m.RewindHere })));
+const RefusedTurnRecovery = lazy(() => import("./RefusedTurnRecovery").then((m) => ({ default: m.RefusedTurnRecovery })));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
 const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
@@ -183,7 +181,6 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
         open={open} controls={open ? detail : undefined} onToggle={() => setOpen((o) => !o)} />
       {open && <div id={detail} className={activity ? "min-w-0 border-t border-line px-3.5 py-2.5" : undefined}>
         <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>
-        {!props.trace && <Suspense fallback={null}><RewindHere itemId={line.lines.find((child) => child.kind === "segment")?.seg.user?.id ?? ids[0]} className="mt-2 -ml-2" /></Suspense>}
       </div>}
     </section>
   );
@@ -357,7 +354,7 @@ export const errorKey = (line: APIErrorLine) => `${line.id}#${line.count}`;
 
 /** The error the chat stopped on, over the composer (cindy's ErrorBanner, #5313): the card the chat would draw, with what
  *  can be done about it now (Fix it, Retry, Edit last message) and ✕. While it is here the chat leaves the line out. */
-export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCode, exhausted, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, refusedAt, rewind, onDismiss }: {
+export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCode, exhausted, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, refusedAt, onRewindTo, onDismiss }: {
   line: APIErrorLine;
   assistant?: boolean;
   /** The session's launcher keeps a text-derived fallback fix scoped when the hub has no turn_error_code. */
@@ -381,7 +378,7 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   compactingToResend?: boolean;
   /** The refused turn's item, when the error is a refusal: where "Rewind to before this turn" goes, and the chat's way there. */
   refusedAt?: string;
-  rewind?: ChatActions["rewindPoint"];
+  onRewindTo?: (itemId: string) => void;
   onDismiss: () => void;
 }) {
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
@@ -407,7 +404,7 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
       onCompactAndResend={compactKind ? onCompactAndResend : undefined}
       compactingToResend={compactingToResend}
       refusedAt={refusedAt}
-      rewind={rewind}
+      onRewindTo={onRewindTo}
       onDismiss={onDismiss}
     />
   );
@@ -422,7 +419,7 @@ function UsageLimitLine({ text, onDismiss }: { text: string; onDismiss?: () => v
 /** A model API error (cindy's error notice): why, in words, whether it passes by itself under it, then its actions; the
  *  ids, the status code, how many times in a row and the original are under "Error details". One the user must fix (not
  *  signed in, a wrong key, a model that is not there) says so instead, with "Fix it" (docs/assistant/onboarding.md 4.4). */
-function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted, refusedAt, rewind }: { refusedAt?: string; rewind?: ChatActions["rewindPoint"]; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted, refusedAt, onRewindTo }: { refusedAt?: string; onRewindTo?: (itemId: string) => void; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
   const compactKind = compactResendKind(info.code, turnErrorCode);
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");
@@ -499,7 +496,7 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
               {t("rewind.edit_last")}
             </Button>
           )}
-          {info.code === "safeguards" && <Suspense fallback={null}><RefusedTurnRecovery itemId={refusedAt} rewind={rewind} /></Suspense>}
+          {info.code === "safeguards" && <Suspense fallback={null}><RefusedTurnRecovery itemId={refusedAt} onRewindTo={onRewindTo} /></Suspense>}
         </>
       }
       details={

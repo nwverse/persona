@@ -86,6 +86,13 @@ export default function RewindPicker({ mid, sid, session, speaker, start, liveIt
       .then(onClose, (e: unknown) => { setFailure(e instanceof Error ? e.message : errorText(e)); setRunning(false); });
   };
   const failed = failure || confirm.error;
+  // The button that led from one step to the other goes with its step, and the focus with it: keep it in the dialog, for the keys.
+  const body = useRef<HTMLDivElement>(null);
+  const step = Boolean(point);
+  useEffect(() => {
+    const el = body.current;
+    if (el && !el.closest('[role="dialog"]')?.contains(document.activeElement)) el.focus();
+  }, [step]);
   return (
     <Dialog open onClose={close} title={heading} width={520} footer={point ? (
       <>
@@ -95,9 +102,9 @@ export default function RewindPicker({ mid, sid, session, speaker, start, liveIt
           : <Button tone="danger" busy={running} disabled={!ready} onClick={run} testId="rewind-confirm">{t(stop ? "chat-rewind-list.stop_and_rewind" : "chat-rewind-list.rewind")}</Button>}
       </>
     ) : undefined}>
-      {point
+      <div ref={body} tabIndex={-1} className="outline-none">{point
         ? <Confirmation point={point} chosen={chosen || undefined} items={items} liveItems={liveItems} turns={turns} preview={confirm.preview} loading={anyPoint && !confirm.preview && !failed} error={failed} anyPoint={anyPoint} speaker={speaker} />
-        : <TurnList session={session} turns={turns} list={list} onPick={(turn) => setPoint({ id: turn.id, turn })} onFork={onFork && ((id) => { onClose(); onFork(id); })} />}
+        : <TurnList session={session} turns={turns} list={list} onPick={(turn) => setPoint({ id: turn.id, turn })} onFork={onFork && ((id) => { onClose(); onFork(id); })} />}</div>
     </Dialog>
   );
 }

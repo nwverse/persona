@@ -1383,8 +1383,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const openRewind = useCallback((item?: string) => setRewindAt({ chat: draftKey, item }), [draftKey]);
   const openRewindList = useCallback(() => openRewind(), [openRewind]);
   const rewindListOn = isAssistantChat && canRewind && !viewingHistory;
-  const rewindPoint = useMemo(() => (rewindListOn && session?.capabilities?.rewind_any_point === true ? { open: openRewind } : undefined),
-    [rewindListOn, session?.capabilities?.rewind_any_point, openRewind]);
+  const openRewindAt = rewindListOn && session?.capabilities?.rewind_any_point === true ? openRewind : undefined;
   const composerLockedByHistory = Boolean(reCtl?.composerLocked);
   const editingLast = Boolean(reCtl?.editingSubmitting);
   const startInPlaceEdit = useCallback((msg: UserMessage, editText?: string) => {
@@ -1440,6 +1439,30 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const source = getSession(mid, sid);
     if (source) void import("../../../lib/side-question-promote").then((m) => m.promoteSideQuestion(source)).catch((error) => toast(errorText(error), "error"));
   }, [mid, sid]);
+  // Rewind identifies a prompt by target_item_id (or counting from the live end). A detached window cannot supply that, except
+  // where any item can be named: then the confirmation opens and does the rewind.
+  const rewind = useMemo<ChatActions["rewind"]>(() => (canRewind && (openRewindAt || !detached) && !viewingHistory ? {
+    block: rewindLive,
+    code: rewindCode,
+    editInPlace: editInPlaceCap,
+    assistant: isAssistantChat,
+    open: openRewindAt,
+    run: (messageId, text, restore) => openRewindAt ? Promise.resolve(openRewindAt(messageId))
+      : new Promise<void>((resolve, reject) => dispatchReIntent({ kind: "rewind_to", messageId, text, restore, resolve, reject })),
+    checkpointFork: (turn: number) => {
+      const current = getState().assistant;
+      if (current?.workspace_checkpoint_rewind !== true) return;
+      void import("../../chat/CheckpointForkDialog").then(
+        (m) => m.openCheckpointForkDialog({
+          mid, sid, turn,
+          manager: session?.manager ?? mainCache?.manager,
+          assistant: Boolean(assistant),
+          rolesEnabled: current.collaboration_roles === true,
+        }),
+        (e: unknown) => toast(errorText(e), "error"),
+      );
+    },
+  } : undefined), [canRewind, openRewindAt, detached, viewingHistory, rewindLive, rewindCode, editInPlaceCap, isAssistantChat, dispatchReIntent, mid, sid, session?.manager, mainCache?.manager, assistant]);
   const actions = useMemo<ChatActions>(
     () => ({
       draftKey,
@@ -1481,28 +1504,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       images: () => items.current.filter((i) => i.kind === "image"),
       fork: canFork ? (itemId: string) => void forkAt(mid, sid, itemId, Boolean(assistant), session?.space, session?.manager) : undefined,
       assistant: Boolean(assistant),
-      // Rewind identifies a prompt by target_item_id (or counting from the live end). A detached window cannot supply that.
-      rewind: canRewind && !detached && !viewingHistory ? {
-        block: rewindLive,
-        code: rewindCode,
-        editInPlace: editInPlaceCap,
-        assistant: isAssistantChat,
-        run: (messageId, text, restore) => new Promise<void>((resolve, reject) => dispatchReIntent({ kind: "rewind_to", messageId, text, restore, resolve, reject })),
-        checkpointFork: (turn: number) => {
-          const current = getState().assistant;
-          if (current?.workspace_checkpoint_rewind !== true) return;
-          void import("../../chat/CheckpointForkDialog").then(
-            (m) => m.openCheckpointForkDialog({
-              mid, sid, turn,
-              manager: session?.manager ?? mainCache?.manager,
-              assistant: Boolean(assistant),
-              rolesEnabled: current.collaboration_roles === true,
-            }),
-            (e: unknown) => toast(errorText(e), "error"),
-          );
-        },
-      } : undefined,
-      rewindPoint,
       inPlaceEdit: inPlaceEditActions,
       viewingHistory,
       branchSwitchers: reCtl?.branchSwitchers,
@@ -1512,8 +1513,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       publishReview: ({ markdown, itemId }: { markdown: string; itemId?: string }) =>
         setReviewShare({ open: true, draft: { markdown, itemId, mid, sid, cwd: session?.cwd, defaultTitle: title } }),
     }),
-    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, rewindPoint, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
+    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, viewingHistory, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, mid, sid, assistant, persona.name, forwardFrom, picker],
   );
+  const chat = useMemo<ChatActions>(() => ({ ...actions, rewind }), [actions, rewind]);
   // the assistant works on any computer, so its @ menu offers workspaces too
   const skillLauncher = usePickedLauncher(conversationKey(mid, sid));
   const legacyModel = usePickedModel(conversationKey(mid, sid));
@@ -5217,8 +5219,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const commentImagePicker = canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined;
   useEffect(() => {
     if (notFound || !mid || !sid) return;
-    return registerChatActions(mid, sid, { actions, onAddCommentImages: commentImagePicker });
-  }, [notFound, mid, sid, actions, commentImagePicker]);
+    return registerChatActions(mid, sid, { actions: chat, onAddCommentImages: commentImagePicker });
+  }, [notFound, mid, sid, chat, commentImagePicker]);
   const composerBlocked = gate.blocked ?? noRowBlock ?? (section?.pending ? { label: t("assistant-assistantchat.segment_starting") } : undefined);
   const showFollowUpToggle = canSteer && (isAssistantMode || Boolean(session && agentQueuesFollowUp(session))) &&
     interjectAvailable && !readOnlySession && !composerDisabled && !composerBlocked;
@@ -5543,7 +5545,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       <div ref={setStageEl} data-chat-stage className="shrink-0 empty:hidden" />
       <div className="relative min-h-0 flex-1">
-        <ChatActionsContext.Provider value={actions}>
+        <ChatActionsContext.Provider value={chat}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
           <div data-chat-content className="mx-auto flex w-full max-w-(--chat-stream-max) flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
             {sectionScope && <Suspense fallback={null}>
@@ -5976,7 +5978,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             onCompactAndResend={canOfferCompactResend ? () => void compactAndResend() : undefined}
             compactingToResend={compactingToResend || (isAssistant && compacting)}
             refusedAt={bannerError.info.code === "safeguards" ? refusedTurnItem(bannerError.item, live.items) : undefined}
-            rewind={rewindPoint}
+            onRewindTo={openRewindAt}
             onDismiss={dismissBanner}
           />
         )}

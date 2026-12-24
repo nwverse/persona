@@ -101,19 +101,19 @@
 1. **Client changes** (`feature`):
    - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
    - Offer rewind on every turn, reply and tool step, with a preview before confirming and Stop and rewind on a running turn.
-   - Add the list of turns to the conversation menu, and the two actions under a refused turn.
+   - Add the list of turns, and Rewind to before this turn under a refused turn, whose confirmation leads to the list.
 2. **Impact**: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
 3. **Rollout**: Clients without the change keep rewinding the owner's own messages of an idle conversation.
 4. **Client status**:
    - **Server** (`shipped`): Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
-   - **Web** (`shipped`): List, confirmation, message menus, folded turns and the refusal's actions.
+   - **Web** (`shipped`): List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
    - **iOS** (`gap`): Keeps the eligibility.json rule.
    - **Android** (`gap`): Keeps the eligibility.json rule.
    - **Harmony** (`gap`): Keeps the eligibility.json rule.
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
    - Issues: [#40310](https://github.com/nwverse/persona/issues/40310)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind_stop.go`, `web/src/lib/rewind-points.ts`, `web/src/views/chat/RewindDialog.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind_stop.go`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 

@@ -34,7 +34,6 @@ const SOURCES: Record<string, RewindTurnSource> = {
 /** The turns of the loaded items, oldest first, whoever started them: a message or a picture that went in as input, or a
  *  background task's notice that woke Persona. A message taken in midway or taken back starts none. */
 export function rewindTurns(items: readonly Item[]): RewindTurn[] {
-  const out: RewindTurn[] = [];
   const at = new Map<string, RewindTurn>();
   let reply: string | undefined;
   for (const it of items) {
@@ -60,9 +59,8 @@ export function rewindTurns(items: readonly Item[]): RewindTurn[] {
       item: inputOf(it, Boolean(injected), source?.kind), replyBefore: reply,
     };
     at.set(entryOf(it), turn);
-    out.push(turn);
   }
-  return out;
+  return [...at.values()];
 }
 
 function inputOf(it: Item, injected: boolean, sourceKind?: string): RewindEditItemInput {
