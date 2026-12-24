@@ -2,7 +2,7 @@ import { needsAnswer } from "./format";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./background-work";
 import { cardDismissed, cardFiled, cardSent, hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
-import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
+import { cardBucket, taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
 import { isFinishedCleared } from "./finished-cleared";
 import { finishedAt, hubNeedsYou, hubNeedsYouSection, JUST_DONE_MS, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, supersededFailedStarts, triage } from "./todo-triage";
@@ -477,7 +477,8 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       ? bucket === "open" && !supervised
       : !todo.done_at && WAITS_ON_YOU.has(status) && !supervisedInterrupted && !held;
     const decision = taskAwaitsDecision(todo) && !briefingHeld;
-    const userCheck = !approvalElsewhere && !briefingHeld && !todo.done_at && reviewState(todo) === "user_check";
+    const unfinishedElsewhere = approvalElsewhere && (routedAsks.length > 0 || runsLive(todo, entryStatus(todo, liveLookup, plans), liveLookup));
+    const userCheck = !unfinishedElsewhere && !briefingHeld && !todo.done_at && reviewState(todo) === "user_check";
     // The global badge skips quiet tasks. Explicit reviews can still ask the owner in the conversation tray. A quiet
     // user_check the hub itself still lists as needs_you (reason verify) is un-quieted here so that authoritative view
     // is honored — this also covers an older hub during rolling upgrade. With #15680's projection the hub instead sends
@@ -485,7 +486,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const supervisesHere = todo.supervision?.supervisor === conversation;
     // A quiet task handed to another supervisor belongs to that supervisor, not to its origin or direction (#34324).
     const supervisedElsewhere = Boolean(todo.supervision?.supervisor && !supervisesHere);
-    const ownsHere = isMain || supervisesHere || (!supervisedElsewhere && (todo.origin === conversation || todo.effective_direction_id === conversation || todo.direction_id === conversation));
+    const ownsHere = isMain || supervisesHere || (!supervisedElsewhere && taskInConversation(todo, conversation));
     const ownerActionDeferred = Boolean(activeDecisionLater(todo) || input.deferred?.[decisionLaterKey(todo)] || decisionDismissed(todo));
     const hubNeedsYouHere = hubNeedsYouSection(todo) === true;
     const quietOwnerDecision = !ownerActionDeferred && (

@@ -416,10 +416,7 @@ func clearSupervisionResumed(ctx context.Context, s *Service, id string, work ti
 }
 
 func taskWorkingSince(s *Service, id string) time.Time {
-	s.tasks.mu.Lock()
-	at := s.tasks.working[id]
-	s.tasks.mu.Unlock()
-	return cmp.Or(at, time.Now())
+	return cmp.Or(taskWorkAt(s, id), time.Now())
 }
 
 // checkStaleAccept runs stopped-round reconciliation first, then falls back to resumedReview.
@@ -450,6 +447,7 @@ func checkStaleAccept(ctx context.Context, s *Service, tp *Todo, verdict string,
 			active, activeDetail = roundbind.HasActiveWorkingAndDetail(s.proveStoppedAgents(ctx, *tp, currentTaskAgents(raw, supersededAgents(*tp, raw))))
 			return active
 		}, func() bool { return confirmUnconfirmedIdle(ctx, s, tp, uKey, allowReconcile) }, func() bool { return tp.Supervision.ResumedAt == nil }, detailErr, ledgerRefusal,
+		func() func() bool { c, _ := resumedNoNewWork(ctx, s, *tp); return c },
 		func() { *tp = reconcileStoppedResumedForAccept(ctx, s, *tp, false) }, func() { *tp = reconcileStoppedResumedForAccept(ctx, s, *tp, true) },
 		func() (func() bool, bool) { return s.resumedReview(ctx, *tp) })
 }
