@@ -2,20 +2,17 @@
 // sent ones as plain bubbles until the transcript has them, failed ones with why and "Retry" / "Delete" ("Clear and send" when the
 // computer's input box holds text it can clear), uncertain ones with their reason (waiting for approval on the computer, when
 // the computer said so) and a read-only "Check" if automatic reconciliation is inconclusive.
+import { useRef, useState } from "react";
 import { findContextBlocks } from "../../lib/compatibility";
 import { contextBody } from "../../lib/context-body";
-import { discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
-import { onDemand } from "../../lib/on-demand";
+import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxCheck, type OutboxEntry } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
-import { tagAttrs } from "../../lib/turns";
-import { toast } from "../../ui/atoms";
+import { parseUserText, tagAttrs } from "../../lib/turns";
+import { copyText, toast } from "../../ui/atoms";
 import { UserBubble } from "./SegmentView";
 import { useChatActions } from "./chat-actions";
 import { matchesQueuedEntry } from "./queue-match";
 import { t } from "../../i18n";
-
-const readActions = onDemand(() => import("./OutboxReadActions"));
-export const preloadOutboxReadActions = readActions.load;
 
 function matchesInboxHandoff(raw: string, entry: OutboxEntry): boolean {
   if (!entry.inboxItemId) return false;
@@ -57,8 +54,37 @@ export function deleteFailed(mid: string, sid: string, id: string) {
 
 export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, settledAt = Infinity, hasCurrentTerminal, online = true }: { mid: string; sid: string; entries: OutboxEntry[]; queued?: string[]; canRetry?: boolean; settledAt?: number; hasCurrentTerminal?: boolean; online?: boolean }) {
   const retrySendLabel = useChatActions()?.retrySendLabel;
+  const [checking, setChecking] = useState<string>();
+  const checkLock = useRef(false);
+  const run = async (e: OutboxEntry, resend: boolean) => {
+    if (checkLock.current) return;
+    checkLock.current = true;
+    setChecking(e.id);
+    const notify = (result: OutboxCheck) => {
+      if (result === "unavailable") toast(t("lib-outbox.delivery_check_failed"), "error");
+      else if (result === "unread") toast(t("lib-outbox.delivered_unread"), "info");
+      else if (result === "unknown") toast(t(heldOnComputer(e) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
+    };
+    try {
+      if (resend) {
+        const receipts = await import("../../lib/outbox-receipts").catch(() => undefined);
+        if (receipts) await receipts.resendOutbox(mid, sid, e.id, notify);
+        else notify("unavailable");
+      } else notify(await checkOutbox(mid, sid, e.id));
+    } finally {
+      checkLock.current = false;
+      setChecking(undefined);
+    }
+  };
+  const check = (e: OutboxEntry) => run(e, false);
+  const handleRetry = (e: OutboxEntry) => run(e, true);
+  const retry = (e: OutboxEntry, clearDraft?: string) => void retryOutbox(mid, sid, e.id, clearDraft);
+  const handleCopyMessage = (e: OutboxEntry) => {
+    void copyText(parseUserText(e.text).text).then((ok) => {
+      if (ok) toast(t("chat-outboxbubbles.copied"), "ok");
+    });
+  };
   const visible = dedupeQueuedOutbox(entries, queued);
-  const ReadActions = readActions.useModule(visible.some((entry) => entry.inDoubt))?.OutboxReadActions;
   if (!visible.length) return null;
   return (
     <>
@@ -101,15 +127,27 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
                   </button>
                 )}
                 {canRetry && !e.inDoubt && e.clearable !== undefined && !e.lostImages && (
-                  <button type="button" onClick={() => void retryOutbox(mid, sid, e.id, e.clearable)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                  <button type="button" onClick={() => retry(e, e.clearable)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && ReadActions && (
-                  <ReadActions mid={mid} sid={sid} entry={e} canCheck={Boolean(e.checkFailed && !waiting)} canResend={canResend} />
+                {e.inDoubt && e.checkFailed && !waiting && (
+                  <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                    {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
+                  </button>
+                )}
+                {e.inDoubt && Boolean(parseUserText(e.text).text.trim()) && (
+                  <button type="button" data-testid="outbox-copy" onClick={() => handleCopyMessage(e)} className="whitespace-nowrap font-medium text-ink-2 hover:underline">
+                    {t("chat-outboxbubbles.copy")}
+                  </button>
+                )}
+                {e.inDoubt && canResend && (
+                  <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} data-testid="outbox-resend" onClick={() => void handleRetry(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                    {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.resend")}
+                  </button>
                 )}
                 {!e.inDoubt && canRetry && !e.lostImages && (
-                  <button type="button" onClick={() => void retryOutbox(mid, sid, e.id)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                  <button type="button" onClick={() => retry(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {e.afterRewind && retrySendLabel ? retrySendLabel : t("chat-outboxbubbles.retry")}
                   </button>
                 )}

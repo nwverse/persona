@@ -100,7 +100,6 @@ const { beginMessageSend, configureMessageFeedback, receiveMessageSend, resetMes
 const { pickLauncher, pickModel } = await import("../../lib/assistant-chat");
 
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true });
-await (await import("./OutboxBubbles")).preloadOutboxReadActions();
 await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

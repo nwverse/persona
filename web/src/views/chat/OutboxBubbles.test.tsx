@@ -4,9 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initI18n, t } from "../../i18n";
 import type { OutboxEntry } from "../../lib/outbox";
-import { dedupeQueuedOutbox, OutboxBubbles, preloadOutboxReadActions } from "./OutboxBubbles";
-
-await preloadOutboxReadActions();
+import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
 
 function entry(over: Partial<OutboxEntry> & { id: string; text: string }): OutboxEntry {
   return {
