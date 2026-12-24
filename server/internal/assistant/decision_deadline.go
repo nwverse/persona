@@ -318,7 +318,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		// The owner's own decision, past its deadline: P0 even in the hub's low-distraction mode.
 		s.push(withCard(ctx, askDeadlineCardSource(a)), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 			Title: i18n.T(l, "assistant-ask_todo.overdue_title"),
-			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now),
+			Body:  clip(oneLine(t.Title), 120) + "\n" + askround.CardDeadlineText(l, loc, a.Deadline, false, a.RecommendsGrant(), now),
 			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 		return nil
 	}

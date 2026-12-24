@@ -82,3 +82,16 @@ func TestCardDeadlineTextOfAGrant(t *testing.T) {
 		t.Errorf("a card without a deadline says %q", got)
 	}
 }
+
+// The note on a recommended option that grants execution says the owner has to choose it, beside one that cannot be undone.
+func TestRecommendedGrantNote(t *testing.T) {
+	at := time.Date(2026, 11, 10, 9, 30, 0, 0, time.UTC)
+	qs := []proto.Question{{Question: "A", Options: []proto.QuestionOption{{Label: "Allow", GrantsExecute: true}}}, {Question: "B", Options: []proto.QuestionOption{{Label: "Delete"}}}}
+	askround.MarkRecommended(i18n.En, time.UTC, qs, askround.Deadline{At: at, Recommends: []string{"Allow", "Delete"}})
+	if got := qs[0].Options[0].Description; got != "Recommended · deadline 11-10 09:30 (only you can allow this, never taken automatically)" {
+		t.Errorf("grant: %q", got)
+	}
+	if got := qs[1].Options[0].Description; got != "Recommended · deadline 11-10 09:30 (cannot be undone, never taken automatically)" {
+		t.Errorf("another option: %q", got)
+	}
+}

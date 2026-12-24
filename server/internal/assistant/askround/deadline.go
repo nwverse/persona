@@ -153,13 +153,20 @@ func grantsLabel(options []proto.QuestionOption, label string) bool {
 // withoutGrantDefault is saved question a without the default an earlier server gave it, when a recommended option
 // grants execution: it keeps its deadline, which then only reminds.
 func withoutGrantDefault(a AskTodo) AskTodo {
-	for i, q := range a.QuestionDetails {
-		if i < len(a.Recommends) && grantsLabel(q.Options, a.Recommends[i]) {
-			a.Reversible, a.ByDefault = false, false
-			break
-		}
+	if a.RecommendsGrant() {
+		a.Reversible, a.ByDefault = false, false
 	}
 	return a
+}
+
+// RecommendsGrant reports whether an option saved question a recommends grants execution.
+func (a AskTodo) RecommendsGrant() bool {
+	for i, q := range a.QuestionDetails {
+		if i < len(a.Recommends) && grantsLabel(q.Options, a.Recommends[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // CardDeadlineText is DeadlineText for a decision whose recommendation may grant execution: its deadline only reminds,
@@ -212,7 +219,7 @@ func MarkRecommended(l i18n.Lang, loc *time.Location, qs []proto.Question, d Dea
 	if !d.Reversible {
 		key = "assistant-ask_todo.option_recommended_irreversible"
 	}
-	note := i18n.T(l, key, i18n.Args{"when": d.At.In(loc).Format("01-02 15:04")})
+	args := i18n.Args{"when": d.At.In(loc).Format("01-02 15:04")}
 	for i := range qs {
 		if i >= len(d.Recommends) {
 			return
@@ -222,6 +229,10 @@ func MarkRecommended(l i18n.Lang, loc *time.Location, qs []proto.Question, d Dea
 			o := &qs[i].Options[j]
 			if strings.TrimSpace(o.Label) != d.Recommends[i] {
 				continue
+			}
+			note := i18n.T(l, key, args)
+			if o.GrantsExecute { // its deadline only reminds because the owner has to choose it, not because it cannot be undone
+				note = i18n.T(l, "assistant-ask_todo.option_recommended_grant", args)
 			}
 			if desc := strings.TrimSpace(o.Description); desc != "" {
 				o.Description = note + "\n" + desc

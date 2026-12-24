@@ -159,7 +159,7 @@ func ValidateReviewPostDecision(verdict string, decided, hasVisual, canWait, has
 // NeedsUserReviewReply formats the tool_result text returned after task_review(verdict="needs_user").
 func NeedsUserReviewReply(
 	todoID, deadlineStr, whyOwner, notHeld, waitBacklogHint, visualNotice string,
-	reversible, over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, hasRecommend, background bool,
+	reversible, grants, over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, hasRecommend, background bool,
 	overCount, reworkCap, maxTotalReworkRounds int,
 ) string {
 	pushed := ""
@@ -172,6 +172,8 @@ func NeedsUserReviewReply(
 			"recorded on the to-do as taken at the deadline). Their answer on the card, the push or the to-do ends that; if they answer you "+
 			"anywhere else (in this chat), review the task with their decision (task_review) before then, or the recommendation is still taken.",
 			deadlineStr)
+	case grants:
+		pushed = fmt.Sprintf(" It is never taken by default (%s): at the deadline (%s) the user is only reminded again, nothing is taken.", whyOwner, deadlineStr)
 	default:
 		pushed = fmt.Sprintf(" It cannot be undone: at the deadline (%s) the user is only reminded again, nothing is taken.", deadlineStr)
 	}
