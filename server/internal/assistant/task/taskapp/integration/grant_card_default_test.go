@@ -3,26 +3,28 @@ package integration_test
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A read-only task's card that recommends letting the work run commands waits for the owner's press: it is raised with
-// no deadline and no default, also when the assistant asks for one, because a default grants nothing. The same card
-// recommending to stop keeps the ordinary 24-hour default.
+// A read-only task's card that recommends letting the work run commands waits for the owner's press, because a default
+// grants nothing: it is raised without the ordinary 24-hour default, a default asked for is refused, and a deadline that
+// asks for none only reminds. The same card recommending to stop keeps the ordinary default.
 func TestGrantCardWaitsForTheOwnersPress(t *testing.T) {
 	for _, tc := range []struct {
 		name, recommend string
 		args            map[string]any
 		deadline        time.Duration
+		ends, refused   string
 	}{
-		{name: "nothing said", recommend: "Allow"},
-		{name: "a default asked for", recommend: "Allow", args: map[string]any{"deadline": "2h", "reversible": true}},
-		{name: "a recommendation that grants nothing", recommend: "Stop", deadline: 24 * time.Hour},
+		{name: "nothing said", recommend: "Allow", ends: askround.DefaultNever},
+		{name: "a default asked for", recommend: "Allow", args: map[string]any{"deadline": "2h", "reversible": true}, refused: "reversible must be false"},
+		{name: "a deadline without a default", recommend: "Allow", args: map[string]any{"deadline": "2h", "reversible": false}, deadline: 2 * time.Hour, ends: askround.DefaultNever},
+		{name: "a recommendation that grants nothing", recommend: "Stop", deadline: 24 * time.Hour, ends: askround.DefaultTaken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub := newPermTestHub()
@@ -55,18 +57,17 @@ func TestGrantCardWaitsForTheOwnersPress(t *testing.T) {
 			for k, v := range tc.args {
 				args[k] = v
 			}
-			raw, _ := json.Marshal(args)
-			if res := svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv1", Name: "task_review", Arguments: raw}); res.IsError {
-				t.Fatalf("task_review: %+v", res)
+			if out, err := runToolOn(t, svc, "server", "conv1", "task_review", args); (err != nil) != (tc.refused != "") || err != nil && !strings.Contains(err.Error(), tc.refused) {
+				t.Fatalf("task_review: %q %v, want refused with %q", out, err, tc.refused)
+			}
+			if tc.refused != "" {
+				return
 			}
 			todos()
-			ask, want := list.Todos[0].Ask, askround.DefaultNever
-			if tc.deadline > 0 {
-				want = askround.DefaultTaken
-			}
-			if ask == nil || ask.Default != want || ask.Deadline.IsZero() != (tc.deadline == 0) ||
+			ask := list.Todos[0].Ask
+			if ask == nil || ask.Default != tc.ends || ask.Deadline.IsZero() != (tc.deadline == 0) ||
 				tc.deadline > 0 && (time.Until(ask.Deadline) > tc.deadline || time.Until(ask.Deadline) < tc.deadline-time.Minute) {
-				t.Fatalf("ask = %+v, want default %q and a deadline in %v", ask, want, tc.deadline)
+				t.Fatalf("ask = %+v, want default %q and a deadline in %v", ask, tc.ends, tc.deadline)
 			}
 		})
 	}

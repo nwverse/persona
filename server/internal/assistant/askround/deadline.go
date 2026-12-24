@@ -137,13 +137,42 @@ func DeadlineOf(ix proto.Interaction) (Deadline, bool) {
 // grants it, so such a card is never answered by default: its owner is only reminded at the deadline.
 func RecommendsGrant(a DeadlineArgs) bool {
 	for _, q := range a.Questions {
-		if slices.ContainsFunc(q.Options, func(o proto.QuestionOption) bool {
-			return o.GrantsExecute && strings.TrimSpace(o.Label) == strings.TrimSpace(q.Recommend)
-		}) {
+		if grantsLabel(q.Options, q.Recommend) {
 			return true
 		}
 	}
 	return false
+}
+
+func grantsLabel(options []proto.QuestionOption, label string) bool {
+	return slices.ContainsFunc(options, func(o proto.QuestionOption) bool {
+		return o.GrantsExecute && strings.TrimSpace(o.Label) == strings.TrimSpace(label)
+	})
+}
+
+// withoutGrantDefault is saved question a without the default an earlier server gave it, when a recommended option
+// grants execution: it keeps its deadline, which then only reminds.
+func withoutGrantDefault(a AskTodo) AskTodo {
+	for i, q := range a.QuestionDetails {
+		if i < len(a.Recommends) && grantsLabel(q.Options, a.Recommends[i]) {
+			a.Reversible, a.ByDefault = false, false
+			break
+		}
+	}
+	return a
+}
+
+// CardDeadlineText is DeadlineText for a decision whose recommendation may grant execution: its deadline only reminds,
+// because the owner has to press it, not because it cannot be undone.
+func CardDeadlineText(l i18n.Lang, loc *time.Location, deadline time.Time, reversible, grants bool, now time.Time) string {
+	if !grants || deadline.IsZero() {
+		return DeadlineText(l, loc, deadline, reversible, now)
+	}
+	args := i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")}
+	if now.Before(deadline) {
+		return i18n.T(l, "assistant-reports.deadline_grant", args)
+	}
+	return i18n.T(l, "assistant-reports.deadline_grant_overdue", args)
 }
 
 // DeadlineText is the card/push line for a deadline; empty without one.

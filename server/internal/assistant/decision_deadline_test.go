@@ -454,7 +454,7 @@ func TestTimeoutAutoDefaultNeverGrantsExecute(t *testing.T) {
 		t.Fatal(err)
 	}
 	review := ryokanDecision()
-	review["todo_id"], review["recommend"], review["deadline"], review["reversible"] = todo.ID, "Execute fix", "30m", true
+	review["todo_id"], review["recommend"] = todo.ID, "Execute fix" // no deadline named: the 24-hour default must not be added
 	review["options"] = []map[string]any{{"label": "Keep read-only", "leads_to": "Inspect only"}, {"label": "Execute fix", "leads_to": "Apply writable fix", "grants_execute": true}}
 	if _, err := e.s.runTool(ctx, "server", "m1", "task_review", mustJSON(review)); err != nil {
 		t.Fatal(err)

@@ -148,6 +148,14 @@ func GrantsByPress(options []assistantwire.TodoDecisionOption, recommend string)
 	})
 }
 
+// NoDefaultReason is why a decision is never taken by default, for task_review's answer: the grant, else its why_owner.
+func NoDefaultReason(options []assistantwire.TodoDecisionOption, recommend, whyOwner string) string {
+	if GrantsByPress(options, recommend) {
+		return "only the user's own press grants execution"
+	}
+	return whyOwner
+}
+
 // DecisionOriginShort renders a concise source title + date reference for a decision card.
 func DecisionOriginShort(l i18n.Lang, loc *time.Location, outsideID, outsideKind, outsideSource string, from *assistantwire.TodoDecisionOrigin, clipWord func(string, int) string) string {
 	if outsideID != "" {

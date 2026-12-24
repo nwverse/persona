@@ -84,7 +84,7 @@ func MissingNextStepAdvisory(recommendations []string, note, reason string, open
 }
 
 // ValidateReviewDeadline validates a parsed task_review deadline against decision and reversibility rules.
-func ValidateReviewDeadline(deadline time.Time, parseErr error, decided bool, reversible *bool, neverDefault, hasFollowUp bool, whyOwner string) error {
+func ValidateReviewDeadline(deadline time.Time, parseErr error, decided bool, reversible *bool, neverDefault, hasFollowUp, grants bool, whyOwner string) error {
 	switch {
 	case parseErr != nil:
 		return parseErr
@@ -98,9 +98,27 @@ func ValidateReviewDeadline(deadline time.Time, parseErr error, decided bool, re
 		return fmt.Errorf("deadline: a decision whose why_owner is %s is never taken by default: reversible must be false (the user is only reminded at the deadline)", whyOwner)
 	case *reversible && hasFollowUp:
 		return fmt.Errorf("deadline: a decision option with follow_up_message is never taken by default: reversible must be false")
+	case *reversible && grants:
+		return fmt.Errorf("deadline: a recommended option with grants_execute is never taken by default: reversible must be false (the user is only reminded at the deadline)")
 	default:
 		return nil
 	}
+}
+
+// DecisionDefault is the deadline a raised decision gets and whether its recommendation is taken there unanswered.
+// cardOnly: no answer is not consent (a delayed park, findings to drop), so it has no deadline at all. ownerOnly: only the
+// owner may take the recommendation (it cannot be undone, others will see it, it sends a follow-up, it grants execution):
+// a deadline the review gave only reminds them, and none is added. Any other decision without one is taken at after.
+func DecisionDefault(deadline time.Time, reversible *bool, cardOnly, ownerOnly bool, after time.Time) (time.Time, bool) {
+	switch {
+	case cardOnly:
+		return time.Time{}, false
+	case !deadline.IsZero():
+		return deadline, !ownerOnly && reversible != nil && *reversible
+	case ownerOnly:
+		return time.Time{}, false
+	}
+	return after, reversible == nil || *reversible
 }
 
 // ValidateReviewPreDecision checks verdict-scoped task_review arguments before decision parsing.

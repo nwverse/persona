@@ -49,7 +49,7 @@ func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time,
 		}
 		return i18n.T(l, "assistant-reports.deadline_manual_resume_overdue", args)
 	}
-	return deadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options) && !grantsByPress(a.Options, a.Recommend), now)
+	return askround.CardDeadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), grantsByPress(a.Options, a.Recommend), now)
 }
 
 // defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
