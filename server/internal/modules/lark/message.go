@@ -17,15 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// ---- a message to the bot ----
-
-// FeishuMessage is feishu.message: the owner's message in the bot's private chat (the hub checked who it is from),
-// taken once and handled in the background, one at a time in the order they came (feishuTurn).
-//
-// Handled each on its own, a message slower to get through (its reaction, a picture to download, a quote to read)
-// was overtaken by the next one. The later message went into the conversation first, and the one answer covering
-// both went under the earlier message. A message right after "/new …" could also read the target before the new
-// conversation was set, and start one more.
+// FeishuMessage handles feishu.message in arrival order (feishuTurn) so replies and commands stay ordered.
 func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	var ev botcard.MessageEvent
 	if err := json.Unmarshal(p.Event, &ev); err != nil {
@@ -196,17 +188,12 @@ func (s core) feishuMessageOpt(ev botcard.MessageEvent, st FeishuStatus, action 
 	}
 }
 
-const (
-	botImagesMax = 4
-)
+const botImagesMax = 4
 
-// botSend passes a message on to its target and starts the run that answers it.
 func (s core) botSend(ctx context.Context, ev *botcard.MessageEvent, content botcard.Content, t botTarget) error {
 	return s.botSendIn(ctx, ev, content, t, nil)
 }
 
-// botSendIn is botSend for a message said in a topic. It imports no quotes or forwards from that group,
-// and the run's progress, answer and notes go back into that thread (runTo).
 func (s core) botSendIn(ctx context.Context, ev *botcard.MessageEvent, content botcard.Content, t botTarget, topic *feishuTopic) error {
 	rt, err := s.resolveBotTarget(ctx, t)
 	if err != nil {
