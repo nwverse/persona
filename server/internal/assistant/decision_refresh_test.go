@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -308,18 +309,34 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	back("a day after its turn", true)
 }
 
-// A connected computer that has not said yet what runs on it, as after a restart, may have the Agent at work; one that is
-// off has not.
+// A decision does not come back while an Agent of its task may be at work: also when its computer is on but has not said
+// what runs there, as after a restart, or leaves the session out of its list and does not say that it is gone. A
+// computer that is off runs nothing, and does not make the others unknown.
 func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
-	s, _, d := boxInventory()
-	now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	idle, working := []proto.Session{{SessionID: "s1", State: proto.StateIdle}}, []proto.Session{{SessionID: "s1", State: proto.StateWorking}}
+	exists := func(answer string, err error) func(string, json.RawMessage) (any, error) {
+		return func(string, json.RawMessage) (any, error) { return json.RawMessage(answer), err }
+	}
 	for _, c := range []struct {
-		name                 string
-		unlisted, away, want bool
-	}{{"listed", false, false, true}, {"not listed yet", true, false, false}, {"off", true, true, true}} {
+		name string
+		box  func(n *fleetNode)
+		want bool
+	}{
+		{"idle", func(n *fleetNode) { n.sessions = idle }, true},
+		{"working", func(n *fleetNode) { n.sessions = working }, false},
+		{"not listed yet", func(n *fleetNode) { n.sessions, n.unlisted = idle, true }, false},
+		{"left out, and still there", func(n *fleetNode) { n.call = exists(`{"exists":true}`, nil) }, false},
+		{"left out, and no answer", func(n *fleetNode) { n.call = exists(`{}`, errors.New("no answer")) }, false},
+		{"left out, and gone", func(n *fleetNode) { n.call = exists(`{"exists":false}`, nil) }, true},
+		{"off", func(n *fleetNode) { n.sessions, n.unlisted, n.away = working, true, true }, true},
+	} {
+		s, _, d := boxInventory()
+		d.add("laptop", "Laptop")
 		d.mu.Lock()
-		d.machines["box"].unlisted, d.machines["box"].away = c.unlisted, c.away
+		d.machines["laptop"].away = true
+		c.box(d.machines["box"])
 		d.mu.Unlock()
+		now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "laptop", SessionID: "s0"}, {MachineID: "box", SessionID: "s1"}}}
 		if got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now); got != c.want {
 			t.Errorf("%s: comes back %v, want %v", c.name, got, c.want)
 		}
