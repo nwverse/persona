@@ -242,7 +242,7 @@ struct ExecutionPermissionBox: View {
                         .accessibilityIdentifier("execution-permission.blocked")
                     if let next = restriction.next {
                         Text(next)
-                            .font(Theme.Font.caption)
+                            .font(Theme.Font.label)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
