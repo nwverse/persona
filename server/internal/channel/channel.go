@@ -537,6 +537,10 @@ type Message struct {
 
 	MachineID         string   `json:"machine_id,omitempty"`
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
+	// GuestWindowRoute is an in-process routing hint set only by the assistant's full-session guest binder. It pairs the
+	// stable private-chat window key with the answer topic so one binding covers both. It never crosses the wire and a
+	// plugin payload cannot set it (json:"-").
+	GuestWindowRoute bool `json:"-"`
 }
 
 // Blob is a picture or a file (Data is base64 on the wire).
