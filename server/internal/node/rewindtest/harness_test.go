@@ -376,6 +376,19 @@ func (c *computer) send(text string) {
 	c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": text, "origin_known": true}, nil)
 }
 
+// sendNamingFile sends a message that names a file in the conversation's directory, and returns the file.
+func (c *computer) sendNamingFile() string {
+	c.t.Helper()
+	dir := identity.AssistantDir(c.home)
+	notes := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(notes, []byte("x"), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+	named := fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="test-box" cwd="%s" launcher="claude" runtime="">notes.txt</persona-context>`, dir) + "\nread the notes"
+	c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": named, "origin_known": true, "client_msg_id": "msg-1", "task_input": true}, nil)
+	return notes
+}
+
 type rewindAnswer struct {
 	Prompt       string `json:"prompt"`
 	Anchor       string `json:"anchor_uuid"`

@@ -388,13 +388,7 @@ func TestAHeldMessageRefusedForGoodIsKeptForTheOwner(t *testing.T) {
 	for _, gone := range []bool{false, true} {
 		t.Run(fmt.Sprintf("file gone %v", gone), func(t *testing.T) {
 			c := running(t)
-			dir := identity.AssistantDir(c.home)
-			notes := filepath.Join(dir, "notes.txt")
-			if err := os.WriteFile(notes, []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			named := fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="test-box" cwd="%s" launcher="claude" runtime="">notes.txt</persona-context>`, dir) + "\nread the notes"
-			c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": named, "origin_known": true, "client_msg_id": "msg-1", "task_input": true}, nil)
+			notes := c.sendNamingFile()
 			c.send("the second one")
 			c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
 			if gone {
@@ -464,6 +458,40 @@ func TestAHeldMessageKeepsItsSkill(t *testing.T) {
 	c.got("the running question", "tidy the notes")
 	if !strings.Contains(c.taken()[1], filepath.Join(dir, "SKILL.md")) {
 		t.Fatalf("it lost its skill: %s", c.taken()[1])
+	}
+}
+
+// A segment that is retired while messages wait for it takes none of them any more, and nothing else is sent to it: the manager
+// gets each right away, with the conversation they were for.
+func TestARetiredSegmentGivesUpItsHeldMessages(t *testing.T) {
+	c := running(t)
+	notes := c.sendNamingFile()
+	c.send("the second one")
+	c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
+	if err := os.Remove(notes); err != nil { // refused for good, and with a deaf manager it stays, and the one behind it too
+		t.Fatal(err)
+	}
+	deaf := func(v bool) { c.mu.Lock(); defer c.mu.Unlock(); c.deaf = v }
+	deaf(true)
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.stays("both held", func() bool { return len(c.taken()) == 1 && len(c.last().Held) == 2 })
+	deaf(false)
+	c.call("assistant.segment.retire", map[string]any{"session_id": conversation, "segment_epoch": 2}, nil)
+	c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+	if taken := c.taken(); len(taken) != 1 {
+		t.Fatalf("the retired segment took %q", taken)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.kept) != 2 || !strings.Contains(c.kept[0].Message.Text, "read the notes") || c.kept[1].Message.Text != "the second one" {
+		t.Fatalf("the manager was given %+v", c.kept)
+	}
+	for _, k := range c.kept {
+		if k.SessionID != conversation || k.Reason == "" {
+			t.Fatalf("the manager was given %+v", k)
+		}
 	}
 }
 
