@@ -291,16 +291,15 @@ func TestGroupTurnListensAfterATakeover(t *testing.T) {
 					}
 					return v, nil
 				}
-				go func() {
-					time.Sleep(10*time.Second + time.Millisecond)
-					if mode == "ran out of time" {
+				time.AfterFunc(10*time.Second+time.Millisecond, func() {
+					switch mode {
+					case "ran out of time":
 						end(context.DeadlineExceeded)
-						return
-					}
-					if mode != "during a read" {
+					case "during a read": // the read takes over by itself
+					default:
 						takeOver()
 					}
-				}()
+				})
 				released := 0
 				out, err := b.Dispatch(ctx, req, live, nil, allow, start, read, func(string, string) { released++ })
 				waited := time.Since(begun) - 10*time.Second
