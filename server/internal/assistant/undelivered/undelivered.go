@@ -77,6 +77,18 @@ var undeliveredTick = 15 * time.Second
 // avoiding noisy 15s polling when sessions.changed will wake delivery immediately once compaction settles.
 var undeliveredCompactionFallback = time.Minute
 
+// undeliveredCompactionSettleWait is the short retry after the session list already reports compaction done but the
+// node still answers busy/compacting for a moment: its process clears the compaction flag only when the command's
+// result event arrives, which can lag the compact_boundary record (or be delayed by a process recycle). Retrying on
+// the fallback minute would leave the message waiting for no reason (#incident); the short interval drains it within
+// seconds once the node accepts input again.
+var undeliveredCompactionSettleWait = 3 * time.Second
+
+// undeliveredCompactionSettleWindow bounds how long the short settle retries continue after the list first reported
+// the compaction ended before falling back to the low-frequency interval, so a node stuck reporting compacting does
+// not get a 3s poll forever.
+var undeliveredCompactionSettleWindow = 30 * time.Second
+
 // undeliveredMaxBytes bounds one kept message (its words and pictures as the app sent them): a bigger one is not kept
 // and the app gets the failure as before.
 const undeliveredMaxBytes = 16 << 20
@@ -121,6 +133,11 @@ type KeptMessage struct {
 	// (assistantwire.CodeConversationCompacting). A session list that shows it still compacting does not wake it;
 	// one that shows compaction ended (done, failed, or cleared) wakes it at once.
 	WaitCompaction bool `json:"wait_compaction,omitempty"`
+	// CompactionEndedAt is when the session list first reported the conversation's compaction ended while this
+	// message still waited. The node may keep its in-process compaction flag for a moment longer (until the command's
+	// result event), so a refusal right after that list is retried on the short settle interval rather than the
+	// compaction fallback minute. Zero while the list still shows compaction running or this is not a compaction wait.
+	CompactionEndedAt time.Time `json:"compaction_ended_at,omitempty"`
 	// WaitAvailable: the latest try was refused before anything ran because the model cannot run on the account now
 	// (unavailableRefusal: an unknown model, a sign-in or account verification needed, a usage limit). Every such try
 	// flips the conversation's row to working and back, which is not news that the model or the account changed, so a
@@ -251,7 +268,9 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 			return k.Shown(), nil
 		}
 	}
-	waitCompaction := p.Code == assistantwire.CodeConversationCompacting
+	compacting := p.Code == assistantwire.CodeConversationCompacting ||
+		(p.Code == assistantwire.CodeConversationBusy && p.Reason == assistantwire.BusyReasonCompacting)
+	waitCompaction := compacting
 	waitBackground := p.Code == assistantwire.CodeConversationBusy && p.Blocker == proto.UndeliveredBlockerBackgroundTasks
 	nextAt := now.Add(undeliveredBackoff[0])
 	if waitCompaction {
@@ -259,7 +278,10 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	}
 	k := KeptMessage{ID: id, Machine: p.MachineID, Session: p.SessionID, Params: params, Human: p.Human, Lang: string(lang), CredentialID: p.CredentialID, OriginDeviceID: p.OriginDeviceID,
 		At: now, State: proto.UndeliveredWaiting, Attempts: 1, NextAt: nextAt,
-		Error: undeliveredbg.Reason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy, WaitBackground: waitBackground, WaitCompaction: waitCompaction}
+		Error: undeliveredbg.Reason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy && !compacting, WaitBackground: waitBackground, WaitCompaction: waitCompaction}
+	if compacting {
+		k.Error = undeliveredbg.Reason(lang, assistantwire.CodeConversationCompacting)
+	}
 	if waitBackground {
 		k.Blocker, k.BackgroundTasks, k.BackgroundTasksCount = proto.UndeliveredBlockerBackgroundTasks, slices.Clone(p.BackgroundTasks), max(p.BackgroundTasksCount, len(p.BackgroundTasks))
 		k.Error = undeliveredbg.BackgroundTasksReason(lang, k.BackgroundTasks, k.BackgroundTasksCount, now)
@@ -555,10 +577,17 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 			if q[i].WaitAvailable {
 				continue // the list says nothing about the model or the account (#33276)
 			}
+			wasWaitingCompaction := q[i].WaitCompaction
 			var didWake bool
 			q[i].WaitCompaction, q[i].WaitBackground, q[i].NextAt, didWake = undeliveredbg.WakeWait(
 				q[i].WaitIdle, q[i].WaitBackground, q[i].WaitCompaction, q[i].inDoubt(),
 				q[i].State, q[i].Machine, row.Status, d.MachineID, compacting, bgRunning, q[i].NextAt, now)
+			if compacting {
+				q[i].CompactionEndedAt = time.Time{}
+			} else if didWake && wasWaitingCompaction {
+				// The list reports the compaction ended; the node may still answer compacting until its result event.
+				q[i].CompactionEndedAt = now
+			}
 			woke = woke || didWake
 		}
 	}
@@ -762,7 +791,9 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			c.host.Logf("undelivered: %s requires launcher sign-in; kept as failed for owner retry", textfmt.Short(id))
 		default: // refused before anything was typed: tried again with backoff
 			code := undeliveredbg.ErrCode(err)
-			compacting := code == assistantwire.CodeConversationCompacting
+			reason := undeliveredbg.ErrReason(err)
+			compacting := code == assistantwire.CodeConversationCompacting ||
+				(code == assistantwire.CodeConversationBusy && assistantwire.BusyReason(reason) == assistantwire.BusyReasonCompacting)
 			blocker, bgTasks, bgCount := undeliveredbg.ErrBackgroundTasks(err)
 			waitBackground := code == assistantwire.CodeConversationBusy && blocker == proto.UndeliveredBlockerBackgroundTasks
 			unavailable := unavailableRefusal(err)
@@ -770,6 +801,11 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			saveErr = c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
 				if compacting {
 					m.NextAt = now.Add(undeliveredCompactionFallback)
+					// The list already reported the compaction ended: the node's in-process flag can lag until its
+					// result event; retry on the short settle interval while that window lasts instead of the minute.
+					if !m.CompactionEndedAt.IsZero() && now.Sub(m.CompactionEndedAt) <= undeliveredCompactionSettleWindow {
+						m.NextAt = now.Add(undeliveredCompactionSettleWait)
+					}
 				} else {
 					m.Attempts++
 					m.NextAt = now.Add(undeliveredWait(m.Attempts))
@@ -777,11 +813,14 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				if waitBackground {
 					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = proto.UndeliveredBlockerBackgroundTasks, bgTasks, bgCount
 					m.Error = undeliveredbg.BackgroundTasksReason(i18n.Lang(m.Lang), bgTasks, bgCount, now)
+				} else if compacting {
+					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
+					m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), assistantwire.CodeConversationCompacting)
 				} else {
 					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
 					m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), code)
 				}
-				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = code == assistantwire.CodeConversationBusy, waitBackground, compacting, false
+				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = code == assistantwire.CodeConversationBusy && !compacting, waitBackground, compacting, false
 				m.WaitAvailable = unavailable
 				// Nothing typed: the mark is as before the try. A first try's is cleared (the next need not look
 				// first); an owner's Retry after a try in doubt still has that try to look for, and stays a Retry.
