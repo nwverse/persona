@@ -78,14 +78,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
-		if isHexDigest(ref) {
-			if chatSources == nil {
-				chatSources = searchChatSources(readCtx, e)
-			}
-			if !searchChatSourceNotSensitive(e, chatSources[kbwire.SourceID(ref)], ref) {
-				continue
-			}
-		} else if !searchSourceNotSensitive(e, ref) {
+		if !visibleSearchSource(readCtx, e, entry, &chatSources) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
@@ -147,7 +140,7 @@ func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
 		return false
 	}
 	chat, found, err := e.Store.ChatStrict(id)
-	return err == nil && found && string(kb.ChatRetainSourceID(chat)) == ref && len(chat.SensitiveCategories) == 0
+	return err == nil && found && string(kb.ChatRetainSourceID(chat)) == ref && len(chat.SensitiveCategories) == 0 && !kb.AutomatedFeed(chat)
 }
 
 // retainedSourceEntity resolves the coordinate of a retained document or backfill chunk to its local entity.
@@ -205,4 +198,15 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	sensitive, category, exists := e.EntitySensitivity(kind, id)
 	return exists && !kb.DocSensitive(sensitive, category)
+}
+
+func visibleSearchSource(ctx context.Context, e *kb.Engine, entry memoryapp.Entry, chats *map[kbwire.SourceID]string) bool {
+	ref := entry.SourceRef()
+	if !isHexDigest(ref) {
+		return searchSourceNotSensitive(e, ref)
+	}
+	if *chats == nil {
+		*chats = searchChatSources(ctx, e)
+	}
+	return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(entry.Assistant("").Text)
 }

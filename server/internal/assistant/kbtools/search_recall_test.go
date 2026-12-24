@@ -475,3 +475,67 @@ func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
 		t.Fatalf("%d memories of deleted entities were still visible", got)
 	}
 }
+
+func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
+	h := newHost(t)
+	id, ref := archiveSemanticChat(t, h)
+	const query = "warehouse delivery"
+	calls := 0
+	tagged := true
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if !private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
+			t.Fatalf("unexpected query %v", p)
+		}
+		var rows []wire.MemoryEntry
+		for i, text := range []string{"warehouse delivery on Tuesday", "warehouse moved", "warehouse delivery health check bbb123456 failures=5", "warehouse delivery medical diagnosis", "warehouse delivery elsewhere", "warehouse delivery restricted", "warehouse delivery missing"} {
+			r := wire.MemoryEntry{ID: string(rune('a' + i)), Text: text, Layer: "fact", Domain: "work", SourceRef: ref, Status: "active"}
+			switch i {
+			case 4:
+				r.OriginSpace = "other"
+			case 5:
+				r.Categories = []string{"health"}
+			case 6:
+				r.SourceRef = strings.Repeat("a", 64)
+			}
+			rows = append(rows, r)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: rows}}
+	})
+	c := NewWithSync(h, reader)
+	for _, q := range []string{"", "warehouse", "medical diagnosis", "<context>private", strings.Repeat("x", 2049)} {
+		if len(c.MainFacts(t.Context(), q)) != 0 || calls != 0 {
+			t.Fatal("private or empty query was shared")
+		}
+	}
+	if got := c.MainFacts(t.Context(), query); len(got) != 1 || !strings.HasSuffix(got[0].ID(), "/a") {
+		t.Fatalf("expected one fact, got %d", len(got))
+	}
+	tagged = false
+	if len(c.MainFacts(t.Context(), query)) != 0 {
+		t.Fatal("untagged result")
+	}
+	tagged = true
+	if _, err := h.e.ApplyUser(kb.KindChat, id, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.MainFacts(t.Context(), query)) != 0 {
+		t.Fatal("reclassified source")
+	}
+}
+
+type lateFacts struct{ semanticReadFunc }
+
+func (lateFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	<-ctx.Done()
+	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "late", Status: "active", Layer: "fact", Text: "warehouse delivery", SourceRef: "legacy-md:notes.md"}}}}}}
+}
+
+func TestMainFactsTimeout(t *testing.T) {
+	c := NewWithSync(newHost(t), lateFacts{})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if len(c.MainFacts(ctx, "warehouse delivery")) != 0 || ctx.Err() != nil {
+		t.Fatal("late result delivered or caller deadline exhausted")
+	}
+}

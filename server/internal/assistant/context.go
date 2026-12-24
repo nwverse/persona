@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
@@ -74,8 +75,8 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		return s.compactRecoveryContext(ctx, p)
 	}
 	background := s.isBackgroundSession(ctx, p.SessionID)
-	// The direct prompt profile's main conversation (settings directPromptOn): the direct snapshot, with memory and
-	// topics left to the tools (docs/assistant/assistant.md "Prompt profiles").
+	// The direct prompt profile's main conversation (settings directPromptOn): the direct snapshot with owner rules
+	// and bounded primary facts (docs/assistant/assistant.md "Prompt profiles").
 	direct := !background && s.settings(ctx).directPromptOn() && s.isMain(ctx, p.SessionID)
 	// A direction leader under the same profile (leaderDirect): its role line, the direct snapshot of its own scope, and
 	// the owner's rulebooks and decisions for it; its role policy and direction notes stay in its system prompt exactly
@@ -114,7 +115,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		contextbudget.Step(ctx, "memory")
 		switch {
 		case direct, leaderDirect:
-			// The owner's rules, and decisions for the direction, stay; memory, project notes and topics are read with the tools.
+			// Keep the owner's rules and decisions for the direction.
 			snapshot = appendSnapshotSection(snapshot, s.rulebooks().DirectSection(ctx, true, p.MachineID, p.SessionID, dedup, s.ownersPersonal, s.canReadPersonalMemory, normalizeMemoryLine))
 			snapshot = appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, p.MachineID, p.SessionID))
 		default:
@@ -123,6 +124,21 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
 			if !background && mainKnown {
 				snapshot = appendSnapshotSection(snapshot, s.topics().Section(ctx, p.MachineID, p.SessionID, ""))
+			}
+		}
+		if mainKnown && !background && p.Query != "" && s.isMain(ctx, p.SessionID) && memoryapp.SceneConfigured(s.memoryExtension) &&
+			s.canReadPersonalMemory(ctx, p.MachineID, p.SessionID) &&
+			!s.meetingHooks().JustMeNow(p.MachineID, p.SessionID) && !s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID) {
+			f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
+			if f.MemoryMain && !f.Scene.InSpace() && f.TopicKnown && len(f.Topic) == 0 {
+				facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(ctx, p.Query)
+				if len(facts) > 0 {
+					visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
+					section, sent := memoryapp.MainFacts(visible, f.MemoryLang, dedup, normalizeMemoryLine)
+					contextbudget.TurnOnly(ctx, section)
+					snapshot = appendSnapshotSection(snapshot, section)
+					s.journalMemory(ctx, p.SessionID, "", "entity", sent)
+				}
 			}
 		}
 	}

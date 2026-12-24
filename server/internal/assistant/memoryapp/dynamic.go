@@ -173,3 +173,61 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 	}
 	return candidates
 }
+
+// MainFactMatcher requires two distinct, significant terms in the body.
+// A successful query RPC alone says nothing about nearest-neighbour quality.
+// Keep long numeric identifiers exact to avoid mixing up similar tickets.
+func MainFactMatcher(query string) func(Entry) bool {
+	terms := slices.DeleteFunc(sceneTerms(query), func(t string) bool { return memrecall.EntityStopwords[t] })
+	if len(terms) < relevantTerms {
+		return nil
+	}
+	var ids []string
+	for _, t := range terms {
+		if len(t) >= 6 && strings.Trim(t, "0123456789") == "" {
+			ids = append(ids, t)
+		}
+	}
+	return func(e Entry) bool {
+		r := e.record
+		if !e.sceneMatched || r.Layer != "fact" || r.Domain == "health" || r.OriginSpace != "" || len(r.Categories) != 0 ||
+			r.Standing || e.where != nil || e.who != nil || e.when != nil {
+			return false
+		}
+		for _, id := range ids {
+			if !memrecall.MatchASCIIWholeWord(r.Text, id) {
+				return false
+			}
+		}
+		match := termMatch{terms: terms}
+		return scanTerms(sceneFiller.Replace(r.Text), true, match.hit)
+	}
+}
+
+// MainFacts renders only policy-selected facts, in provider order. Charge
+// the actual prompt including the heading and skip oversized lines whole.
+func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
+	d := prompts.StandingMemory{Language: lang}
+	var sent []proto.AssistantEntry
+	var section string
+	for _, e := range entries {
+		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
+		if key == "" || dedup.Has(id, key) {
+			continue
+		}
+		line := textfmt.OneLine(prompts.ContextBody(e.Guarded(lang)))
+		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
+		next := prompts.RenderEntityMemory(d)
+		if len(next) > 1536 {
+			d.Entries = d.Entries[:len(d.Entries)-1]
+			continue
+		}
+		section = next
+		dedup.Add(id, key)
+		sent = append(sent, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+		if len(sent) == 3 {
+			break
+		}
+	}
+	return section, sent
+}

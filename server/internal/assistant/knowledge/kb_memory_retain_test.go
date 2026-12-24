@@ -136,6 +136,12 @@ func TestMemoryRetainClassificationConflictLetsNextEventThrough(t *testing.T) {
 // stream goes on past them. A chat the owner writes in, an untagged one, a chat's own summary and a remembered item do.
 func TestMemoryRetainSkipsAutomatedFeeds(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
+	// Archive every fixture so the retain lane, not ingestion defaults, decides what reaches the writer.
+	selection := kb.Defaults()
+	for _, rule := range []string{kb.RuleOfficial, kb.RuleGroup, kb.RuleBot} {
+		selection.Messages.Rules[rule] = kb.MessageRule{On: true}
+	}
+	e.Selection = func() *kb.Selection { return &selection }
 	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
 	ingest := func(thread, kind, importance string, mine bool) {
 		t.Helper()
@@ -467,5 +473,25 @@ func TestMemoryRetainLaneRejectsUnauthorizedSourceAndClearsPurgedPending(t *test
 	}
 	if cp, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || cp != 2 {
 		t.Fatalf("purged source settlement: %d, %v", cp, err)
+	}
+}
+
+func TestMemoryRetainRepliedStatusDay(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	const report = "Post-deploy health check revision 123abc456 failures=12"
+	msgs := []kb.SourceMessage{{ID: "one", Text: report, SenderName: "Example", At: now}, {ID: "two", Text: "thanks", Mine: true, At: now.Add(time.Minute)}}
+	if n, err := e.Ingest(t.Context(), kbSentSource{}, kb.SourceChat{ID: "notices", Kind: "dm"}, msgs); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	retainTestIngest(t, e, "normal", "one", "Review revision 123abc456 failures=12", now)
+	var sent []string
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { sent = append(sent, m.Content); return nil }}
+	c.BindExtensions(p)
+	if _, err := consumeRetainTest(t, c, e, store, p.consumer, now); err != nil {
+		t.Fatal(err)
+	}
+	if all := strings.Join(sent, " "); strings.Contains(all, report) || !strings.Contains(all, "Review revision") {
+		t.Fatal("incorrect status filtering")
 	}
 }

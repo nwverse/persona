@@ -196,14 +196,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindPerson,
-			id:         p.ID,
-			name:       p.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  p.Relevance,
-		})
+		hits = append(hits, styleHit{kind: kb.KindPerson, id: p.ID, name: p.Name, style: style, longestHit: hitLen, relevance: p.Relevance})
 	}
 
 	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
@@ -247,30 +240,15 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindChat,
-			id:         c.ID,
-			name:       c.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  c.Relevance,
-		})
+		hits = append(hits, styleHit{kind: kb.KindChat, id: c.ID, name: c.Name, style: style, longestHit: hitLen, relevance: c.Relevance})
 	}
 
 	if len(hits) == 0 {
 		return nil
 	}
 	slices.SortStableFunc(hits, func(x, y styleHit) int {
-		if c := cmp.Compare(y.longestHit, x.longestHit); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(y.relevance, x.relevance); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.kind, y.kind); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.id, y.id)
+		return cmp.Or(cmp.Compare(y.longestHit, x.longestHit), cmp.Compare(y.relevance, x.relevance),
+			cmp.Compare(x.kind, y.kind), cmp.Compare(x.id, y.id))
 	})
 	if len(hits) > memoryMainKBStyleMaxCount {
 		hits = hits[:memoryMainKBStyleMaxCount]

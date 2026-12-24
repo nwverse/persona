@@ -299,3 +299,23 @@ func TestMemorySceneSemanticAndLocalMatching(t *testing.T) {
 		}
 	}
 }
+
+func TestMainFactQueryBudgetAndDedup(t *testing.T) {
+	var entries []Entry
+	for i, text := range []string{strings.Repeat("x", 1600), "warehouse delivery today", "warehouse delivery today", "warehouse delivery later", "warehouse delivery tomorrow", "warehouse delivery next week"} {
+		entries = append(entries, Entry{record: wire.MemoryEntry{ID: strconv.Itoa(i), Status: "active", Layer: "fact", Text: text}}.AtSource("source", true, true))
+	}
+	matches := MainFactMatcher("Warehouse delivery")
+	if !matches(entries[1]) || matches(entries[1].AtSource("source", true, false)) || MainFactMatcher("warehouse") != nil ||
+		MainFactMatcher("warehouse delivery 1234567")(entries[1]) {
+		t.Fatal("query evidence")
+	}
+	d := memrecall.NewTurnDedup()
+	text, sent := MainFacts(entries, "English", d, strings.ToLower)
+	if len(text) > 1536 || len(sent) != 3 || strings.Count(text, "today") != 1 || strings.Contains(text, "next week") {
+		t.Fatal("budget or duplicate")
+	}
+	if text, _ := MainFacts(entries[:5], "English", d, strings.ToLower); text != "" {
+		t.Fatal("repeated fact")
+	}
+}
