@@ -1670,6 +1670,13 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   waiting count the switch carries, labels use `--text-submeta` on one line, glyphs are the sidebar's (`home`, `agent`,
   `at`, `gear`), and the bar gives its room to the composer while the keyboard is up. Who it serves: people who use
   Persona mainly as a console for their Agents and reach these four places with one thumb.
+- **Lean looks (web, opt-in, #16898)**: a template's `browser.main_chat: "plain"`, `agents_view: "active"`,
+  `settings_view: "short"` and `sidebar_view: "agents"` (`web/src/lib/looks.ts`, `docs/web/web.md` "Lean looks (#16898)")
+  take away what an Agent console does not use. The main chat keeps questions, replies and what waits on the owner;
+  Agents shows the Agents a terminal (herdr) still has a pane for, by computer; Settings v2 lists common categories
+  (General, Assistant, Models, Agents, Integrations, Hub) and ends with a **More settings** row; the Agents sidebar
+  hides the Pages and Persona chats sections. They hide things and add nothing in the default view, which stays
+  pixel-identical.
 - **A page's own bottom bar above a terminal (web, #24421)**: on a touch screen or a phone, the Terminal page (`/shell`,
   `web/src/views/terminal/ShellPage.tsx`) puts what it switches between at the bottom instead of the header: the computer
   switcher, the **My terminals** strip of tabs and **+**, in one row on `bg-page` with a hairline above, directly above
