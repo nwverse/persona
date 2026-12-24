@@ -315,6 +315,102 @@ func TestLoopDeliversQueuedMessagesInOrderOnce(t *testing.T) {
 	}
 }
 
+// When a pass itself takes time (the send call blocks), the wait after it must be measured from the wall clock to
+// NextAt, not from the pass start: otherwise the pass duration is waited a second time and a settle retry lands late.
+func TestLoopDeadlineWaitExcludesPassDuration(t *testing.T) {
+	oldTick, oldSettle, oldMin := undeliveredTick, undeliveredCompactionSettleWait, undeliveredLoopMinWait
+	undeliveredTick = time.Hour
+	undeliveredCompactionSettleWait = 500 * time.Millisecond
+	undeliveredLoopMinWait = 10 * time.Millisecond
+	t.Cleanup(func() {
+		undeliveredTick, undeliveredCompactionSettleWait, undeliveredLoopMinWait = oldTick, oldSettle, oldMin
+	})
+
+	c, h := newBook(t)
+	var mu sync.Mutex
+	var firstStart, firstEnd, secondStart time.Time
+	sends := 0
+	slow := time.NewTimer(300 * time.Millisecond)
+	t.Cleanup(func() { slow.Stop() })
+	h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		if method != assistantwire.DeviceSessionSend {
+			return nil, nil
+		}
+		mu.Lock()
+		sends++
+		n := sends
+		if n == 1 {
+			firstStart = time.Now()
+		} else if n == 2 {
+			secondStart = time.Now()
+		}
+		mu.Unlock()
+		if n == 1 {
+			<-slow.C
+			mu.Lock()
+			firstEnd = time.Now()
+			mu.Unlock()
+			return nil, compactionRefusal()
+		}
+		return nil, nil
+	})
+
+	// The list already reports compaction ended, so the refusal after the slow send uses the short settle window.
+	c.Seen(seenCompaction(proto.CompactionDone))
+	if _, err := c.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
+		MachineID: "server", SessionID: "conv1",
+		Params: map[string]any{"text": "slow pass", "client_msg_id": "msg-slow"},
+		Human:  true, Lang: "en", Code: assistantwire.CodeConversationCompacting,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := &c.undelivered
+	b.mu.Lock()
+	b.st["conv1"][0].NextAt = time.Now().Add(-time.Second)
+	// Drop the wake KeepUndelivered queued: otherwise the loop's first select takes it and runs an empty pass that
+	// hides the difference between waiting from pass start and waiting from pass end.
+	if b.wake != nil {
+		select {
+		case <-b.wake:
+		default:
+		}
+	}
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Loop(ctx); close(done) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Loop did not stop after ctx cancellation")
+		}
+	}()
+
+	waitFor(t, 2*time.Second, "the retry after the slow pass", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return sends >= 2
+	})
+	cancel()
+	<-done
+
+	mu.Lock()
+	second, end, start := secondStart, firstEnd, firstStart
+	mu.Unlock()
+	if second.IsZero() || end.IsZero() {
+		t.Fatalf("missing timings: firstEnd=%v secondStart=%v", end, second)
+	}
+	// The refusal sets NextAt one settle interval after the slow call returns; the timer must fire about then.
+	// Waiting from the pass start instead adds the ~300ms pass duration and pushes the gap past the upper bound.
+	gap := second.Sub(end)
+	if gap < 380*time.Millisecond || gap > 650*time.Millisecond {
+		t.Fatalf("retry gap after pass end = %v (pass took %v), want ~500ms; deadline wait must not include the pass", gap, end.Sub(start))
+	}
+}
+
 // A conversation disabled by health settings keeps its expired NextAt and is not sent, but the loop must not treat
 // that stale deadline as a zero-interval wake: it keeps the global tick cadence until the conversation is enabled
 // again and the message goes out (review finding: busy spin).

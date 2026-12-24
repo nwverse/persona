@@ -555,13 +555,14 @@ func (c *Component) Loop(ctx context.Context) {
 	timer := time.NewTimer(undeliveredTick)
 	defer timer.Stop()
 	for {
-		// The pass start, not the time after it: a short retry whose deadline falls during the pass is considered
-		// due by this pass and is not used to spin the next iteration at once.
+		// The pass start filters deadlines already due when the pass began (a disabled conversation or a failed
+		// save keeps such a deadline); the wait itself is measured from now, after the pass, so the pass duration
+		// (a slow send call) is not waited a second time.
 		started := time.Now()
 		c.undeliveredPass(ctx, started)
 		wait := undeliveredTick
 		if next, ok := c.nextDeadline(started); ok {
-			if d := next.Sub(started); d > 0 && d < wait {
+			if d := time.Until(next); d > 0 && d < wait {
 				wait = d
 			}
 		}
