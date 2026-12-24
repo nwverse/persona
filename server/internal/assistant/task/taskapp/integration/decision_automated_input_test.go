@@ -128,6 +128,24 @@ func (e decisionEnv) waitPaused(t *testing.T, want bool) {
 	})
 }
 
+// waitDecisionStaysOpen polls until timeout and fails if the decision pauses in the window:
+// event handling is asynchronous, so a single read immediately after Notify is not enough.
+func waitDecisionStaysOpen(t *testing.T, e decisionEnv, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	tk := time.NewTicker(10 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		if got := e.ledger(t); got.AgentReply != nil {
+			t.Fatalf("decision paused while it should stay open: %+v", got)
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		<-tk.C
+	}
+}
+
 func forwardedEnvelope() string {
 	return inboxcontext.ForwardEnvelope("github", "gh:1", "reviewer", "CI failed", "Please re-check.",
 		"todo_1", "https://example/repo/pull/1", "pull_request")
@@ -193,10 +211,7 @@ func TestAttestedUserSpokeCompactDoesNotPauseDecision(t *testing.T) {
 	startDecisionBus(t, e.svc, url)
 	peer := <-peerCh
 	pushUserSpoke(t, peer, assistantwire.UserSpokeSenderPerson, e.session, "/compact")
-	time.Sleep(200 * time.Millisecond)
-	if got := e.ledger(t); got.AgentReply != nil {
-		t.Fatalf("authenticated /compact paused the decision: %+v", got)
-	}
+	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
 }
 
 func TestAttestedOwnerPastePausesDecision(t *testing.T) {
@@ -217,10 +232,7 @@ func TestUnattestedAutomatedSpokeDoesNotPauseDecision(t *testing.T) {
 	peer := <-peerCh
 	// Sender=other: the manager's text provenance gate still rejects the envelope.
 	pushUserSpoke(t, peer, assistantwire.UserSpokeSenderOther, e.session, forwardedEnvelope())
-	time.Sleep(200 * time.Millisecond)
-	if got := e.ledger(t); got.AgentReply != nil {
-		t.Fatalf("automated spoke paused the decision: %+v", got)
-	}
+	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
 }
 
 // The hook path reads the turn's prompt and honors source classification even when an older
@@ -297,10 +309,7 @@ func TestAttestedCompactInSupervisorConversationDoesNotHandBack(t *testing.T) {
 	if err := peer.Notify(assistantwire.EventUserSpoke, params); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
-	if got := e.ledger(t); got.AgentReply != nil {
-		t.Fatalf("authenticated /compact in the supervisor chat paused the decision: %+v", got)
-	}
+	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
 	// ...and a real option choice in the same supervisor chat does: proves the reverse
 	// supervision lookup was hit rather than silently finding no candidates.
 	choice := assistantwire.UserSpokeParams{
