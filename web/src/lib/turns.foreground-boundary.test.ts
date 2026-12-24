@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import { foregroundTurnOf, segments } from "./turns";
+import type { Item } from "./types";
+
+// Mirrors server/internal/transcript/settled_turns.go (TestSettledTurnMaskAndActiveTurnStartSeq):
+// - "wake input settles prior turn while mid-turn queued and tool results do not"
+// - "real system-notice and tool-result Wake items settle prior turns and isolate late turn_duration"
+// - the trailing queuedWake assertion (a queued wake stays inside the open turn).
+const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({
+  id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra,
+});
+const tool = (seq: number, id: string): Item => ({
+  id: `t${seq}#0`, seq, role: "assistant", kind: "tool_use", tool_use_id: id, tool_name: "Bash", tool_input: {},
+});
+const wake = (seq: number, extra: Partial<Item> = {}): Item => ({
+  id: `w${seq}#0`, seq, role: "system", kind: "notice", text: "Background task finished", wake: true, ...extra,
+});
+const duration = (seq: number, userItemID?: string): Item => ({
+  id: `d${seq}#0`,
+  seq,
+  role: "system",
+  kind: "turn_duration" as Item["kind"],
+  ...(userItemID ? { turn_duration: { duration_ms: 1000, source: "test", user_item_id: userItemID } } : {}),
+} as Item);
+const interrupted = (seq: number): Item => ({
+  id: `n${seq}#0`, seq, role: "system", kind: "notice", text: "Interrupted",
+}); // i18n-ignore: transcript marker
+
+const last = (items: Item[]) => segments(items).at(-1)!;
+const hasPendingTool = (items: Item[]) =>
+  foregroundTurnOf(last(items))?.steps.some((s) => s.kind === "tool" && !s.result) ?? false;
+
+describe("foreground boundary follows the server's current turn input group (#40722)", () => {
+  it("closes the wake turn when its duration names the wake itself", () => {
+    const items = [u(1, "first"), wake(2), tool(3, "live-after-wake"), duration(4, "w2#0")];
+    const segs = segments(items);
+    expect(segs.at(-1)!.foregroundBoundary?.id).toBe("d4#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
+  it("closes the original turn (including its earlier segment) when a queued message joined it", () => {
+    const items = [u(1, "first"), tool(2, "old"), u(3, "steer", { queued: true }), tool(4, "live"), duration(5, "u1#0")];
+    const segs = segments(items);
+    expect(segs).toHaveLength(2);
+    expect(segs[0].foregroundBoundary?.id).toBe("d5#0");
+    expect(segs[1].foregroundBoundary?.id).toBe("d5#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
+  it("also closes when the duration names the queued follow-up block in the same turn", () => {
+    const items = [u(1, "first"), tool(2, "old"), u(3, "steer", { queued: true }), tool(4, "live"), duration(5, "u3#0")];
+    const segs = segments(items);
+    expect(segs[0].foregroundBoundary?.id).toBe("d5#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
+  it("still ignores a late duration for the previous input after a real new input", () => {
+    const items = [u(1, "first"), tool(2, "old"), u(3, "next turn"), tool(4, "new-live"), duration(5, "u1#0")];
+    const segs = segments(items);
+    expect(segs.at(-1)!.foregroundBoundary).toBeUndefined();
+    expect(hasPendingTool(items)).toBe(true);
+  });
+
+  it("ignores a late duration naming the previous input after a wake started", () => {
+    const items = [u(1, "first"), wake(2), tool(3, "woken-live"), duration(4, "u1#0")];
+    expect(last(items).foregroundBoundary?.id).toBe("w2#0");
+    expect(hasPendingTool(items)).toBe(true);
+  });
+
+  it("does not advance the boundary for a wake that is still queued", () => {
+    const items = [u(1, "keep working"), tool(2, "live"), wake(3, { queued: true })];
+    expect(last(items).foregroundBoundary).toBeUndefined();
+    expect(hasPendingTool(items)).toBe(true);
+  });
+
+  it("accepts a duration without user_item_id from older hubs as a positional close", () => {
+    const items = [u(1, "first"), tool(2, "live"), duration(3)];
+    expect(last(items).foregroundBoundary?.id).toBe("d3#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
+  it("keeps the Interrupted boundary and the real wake boundary", () => {
+    const closed = [u(1, "go"), tool(2, "old"), interrupted(3)];
+    expect(last(closed).foregroundBoundary?.id).toBe("n3#0");
+    expect(foregroundTurnOf(last(closed))?.steps).toHaveLength(0);
+
+    const woken = [u(1, "go"), tool(2, "old"), wake(3), tool(4, "new")];
+    expect(last(woken).foregroundBoundary?.id).toBe("w3#0");
+    expect(hasPendingTool(woken)).toBe(true);
+  });
+});
