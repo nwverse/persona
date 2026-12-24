@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type planHistory struct {
@@ -115,4 +117,31 @@ func TestConversationPlanReads(t *testing.T) {
 		return total
 	}
 	t.Logf("task JSON bytes per conversation read: history=%d open=%d queued=%d", payload(all), payload(openRows), payload(queued))
+}
+
+// A long conversation with a single queued plan should only need the existing
+// partial index, even when every plan has the same state.
+func TestConversationPlanQueueIndex(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	if _, err := d.pool.Exec(ctx, `INSERT INTO task_plans (id, conversation, tasks, state, has_queue)
+		SELECT 'sample-' || n, 'sample', CASE WHEN n = 1 THEN '[{"queue":{}}]'::jsonb ELSE '[{}]'::jsonb END,
+			'started', n = 1 FROM generate_series(1, 4096) n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, "ANALYZE task_plans"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.pool.Query(ctx, "EXPLAIN "+startedQueuedTaskPlansSQL, "sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(lines, "\n")
+	if !strings.Contains(plan, "task_plans_has_queue") {
+		t.Fatalf("missing partial queue index:\n%s", plan)
+	}
+	t.Log(plan)
 }

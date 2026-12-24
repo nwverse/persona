@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command persona-sandbox-init forwards the sandbox proxy and supervises its guest.
 //
 //persona:layer application

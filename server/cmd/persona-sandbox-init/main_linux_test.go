@@ -39,6 +39,26 @@ func checkExit(t *testing.T, err error, want int) {
 	}
 }
 
+// Only the process wrapper and its accept loop belong in this executable.
+func TestInitDependencies(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", ".")
+		cmd.Env = append(os.Environ(), "GOARCH="+arch, "CGO_ENABLED=0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("list Linux %s dependencies: %v\n%s", arch, err, out)
+		}
+		const module = "github.com/nwverse/persona/server/"
+		for _, dep := range strings.Fields(string(out)) {
+			switch dep {
+			case module + "cmd/persona-sandbox-init", module + "internal/osproc/sandboxinit", module + "internal/acceptloop":
+			default:
+				t.Errorf("Linux %s init links unexpected package %s", arch, dep)
+			}
+		}
+	}
+}
+
 func TestInitExitAndFlags(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

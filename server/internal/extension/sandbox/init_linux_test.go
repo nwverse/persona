@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -48,4 +50,32 @@ func TestLinuxSiblingInitAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(self, SelfPath)
+}
+
+func TestLinuxSiblingInitInBubblewrap(t *testing.T) {
+	dir := os.Getenv("PERSONA_TEST_SANDBOX_BIN")
+	if dir == "" {
+		t.Skip("release binaries not supplied")
+	}
+	sup := Probe()
+	if sup.Bwrap == "" {
+		t.Skip("bubblewrap unavailable: " + sup.Why)
+	}
+	run := t.TempDir()
+	plan := Plan{
+		ID: "fixture", Self: filepath.Join(dir, "persona-manager"),
+		Command: "/bin/sh", Args: []string{"-ec", "test -x /run/persona/personad && test -x /run/persona/persona-sandbox-init && cat /proc/self/oom_score_adj"},
+		Data: t.TempDir(), Run: run, ProxySocket: filepath.Join(run, "proxy.sock"), OOMScoreAdj: 500,
+	}
+	name, args, env := Linux(sup.Bwrap, plan)
+	if name != filepath.Join(dir, "persona-sandbox-init") {
+		t.Fatalf("unexpected launcher %q", name)
+	}
+	cmd := exec.CommandContext(t.Context(), name, args...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	score, parseErr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || parseErr != nil || score < plan.OOMScoreAdj {
+		t.Fatalf("sandbox launch: %v, inherited adjustment: %q", err, out)
+	}
 }
