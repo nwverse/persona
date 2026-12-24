@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { api, ApiError, credentialOwner, sessionPath } from "./api";
 import type { Seen } from "./echo";
 import { isUUID } from "./format";
-import { clearFailure, CLOCK_SLACK_MS, failureDetails, inDoubtReason, isFastSettleCommand, outboxKey, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
+import { checkOutbox, clearFailure, CLOCK_SLACK_MS, failureDetails, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
 
@@ -45,6 +45,20 @@ interface Verdict {
   gone?: true;
 }
 
+export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, auth: Parameters<typeof api>[1]): Promise<Verdict> {
+  let op: ClientOperation | undefined;
+  let missing = false;
+  let unavailable = false;
+  try {
+    op = await api<ClientOperation>(`/ops/${encodeURIComponent(entry.id)}`, auth);
+  } catch (err) {
+    // A gateway or an older hub can return its own 404. Only the operation lookup can prove there is no receipt.
+    missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
+    unavailable = !missing;
+  }
+  return judge(op, missing, entry, mid, sid) ?? { result: unavailable ? "unavailable" : "unknown" };
+}
+
 /** What a receipt settles; undefined when it settles nothing. `missing`: the hub says it has no such operation. */
 export function judge(op: ClientOperation | undefined, missing: boolean, entry: OutboxEntry, mid: string, sid: string): Verdict | undefined {
   const settled = { clearable: undefined, checkFailed: undefined, unconfirmedEcho: undefined };
@@ -53,7 +67,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   const delivered = receipt?.state === "failed" || receipt?.state === "unknown" ? outcome?.body.delivered : undefined;
   if (receipt && (receipt.state === "done" || delivered === "yes")) {
     // "later": the hub keeps it to send by itself, which is no delivery yet. A command never reaches the model.
-    if (isKept(outcome?.body as KeptReply | undefined) || isFastSettleCommand(entry)) {
+    if (isKept(outcome?.body as KeptReply | undefined) || (!entry.lostImages && isFastSettleCommand(entry))) {
       return { result: "applied", patch: { ...clearFailure, ...settled, state: "sent", newId: undefined, inDoubt: undefined,
         acceptedAt: entry.state === "sent" ? entry.acceptedAt : Date.now() } };
     }
@@ -75,6 +89,18 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
     return { result: "not_applied", patch: { ...clearFailure, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined } };
   }
   return undefined;
+}
+
+/** Recheck before an explicit Resend. The hub answers an already delivered id from its receipt, so sending it
+ *  again needs a new id and is allowed only if the bubble already explained the possible duplicate. */
+export async function resendOutbox(mid: string, sid: string, id: string, onCheck?: (result: OutboxCheck) => void): Promise<boolean> {
+  const entry = outboxEntry(mid, sid, id);
+  if (entry?.state !== "failed" || !entry.unconfirmedEcho || entry.lostImages) return false;
+  const checked = await checkOutbox(mid, sid, id);
+  if (entry.delivered && checked === "unread") return retryOutboxEntry(mid, sid, id, undefined, true).sent;
+  onCheck?.(checked);
+  if (checked !== "not_applied" || outboxEntry(mid, sid, id)?.inDoubt) return false;
+  return retryOutboxEntry(mid, sid, id).sent;
 }
 
 /** One read per id: a receipt's time never changes. */

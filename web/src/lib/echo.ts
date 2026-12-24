@@ -125,12 +125,12 @@ export function echoed<T>(sent: T[], users: Seen[], describe: (t: T) => Sent, cl
   return found;
 }
 
-/** The items the hub tied to a sent message, one per message (any role or kind: the user row, its images, a queued
- *  copy, the notice a /compact became): what a caller passes to `echoed` / `isEcho` besides the user messages. */
+/** The items the hub tied to a sent message, one per message (the user row, its images, the notice a /compact became).
+ *  A queued copy only says where the message waits. */
 export function taggedSeen(items: Item[]): Seen[] {
   const seen = new Map<string, Seen>();
   for (const it of items) {
-    if (!it.client_msg_id || seen.has(it.client_msg_id)) continue;
+    if (it.queued || !it.client_msg_id || seen.has(it.client_msg_id)) continue;
     seen.set(it.client_msg_id, { id: it.id, client_msg_id: it.client_msg_id, text: it.text ?? "", images: it.kind === "image" ? [it] : [], ts: it.ts });
   }
   return [...seen.values()];

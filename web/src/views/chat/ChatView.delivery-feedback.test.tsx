@@ -94,11 +94,13 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { reloadForSignIn } = await import("../../lib/edge-auth");
 const { setToken } = await import("../../lib/api");
-const { applyCompleteSessions, getSession, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
+const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
 const { beginMessageSend, configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
+const { pickLauncher, pickModel } = await import("../../lib/assistant-chat");
 
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true });
+await (await import("./OutboxBubbles")).preloadOutboxReadActions();
 await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -126,6 +128,8 @@ beforeEach(() => {
   transcript.retrying = false;
   transcript.reload.mockClear();
   captured.onSend = undefined;
+  pickLauncher("hub/c1", undefined);
+  pickModel("hub/c1", undefined);
   captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", state: "idle", status: "idle" } as Session;
   applyCompleteSessions([captured.session]);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(json({}))));
@@ -190,11 +194,10 @@ describe("ChatView edge auth interception and delivery feedback", () => {
   });
 
   it.each(["idle", "working"] as const)(
-    "degrades an HTTP 200 OK un-echoed message at 60s in %s state instead of vanishing and reconciles before resending",
+    "keeps an HTTP 200 OK un-echoed message at 60s in %s state",
     async (sessionState) => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const posted: Array<{ client_msg_id: string; text: string }> = [];
-      let opState: "done" | "failed" | "pending" = "done";
       vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith("/messages")) {
@@ -206,7 +209,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
           return Promise.resolve(json({
             id,
             kind: "message",
-            state: opState,
+            state: "done",
             target: { path: "/api/v1/sessions/hub/c1/messages" },
           }));
         }
@@ -216,7 +219,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
         machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
         state: sessionState, status: sessionState,
       } as Session;
-      applyCompleteSessions([captured.session]);
+      applyCompleteSessions([captured.session], [], { conn: "online" });
 
       act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
       await flush();
@@ -238,11 +241,11 @@ describe("ChatView edge auth interception and delivery feedback", () => {
       expect(outboxRow?.querySelector('[data-in-doubt="unknown"]')).not.toBeNull();
       expect(outboxRow?.querySelector('[data-testid="outbox-copy"]')?.textContent).toBe(t("chat-outboxbubbles.copy"));
       const resendBtn = outboxRow?.querySelector<HTMLButtonElement>('[data-testid="outbox-resend"]');
-      expect(resendBtn?.textContent).toBe(t("chat-outboxbubbles.resend"));
       // No redundant second unknown status row below the unconfirmed outbox bubble.
       expect(host.querySelector('[data-message-feedback="unknown"]')).toBeNull();
 
       if (sessionState === "idle") {
+        expect(resendBtn?.textContent).toBe(t("chat-outboxbubbles.resend"));
         expect(outboxRow?.textContent).toContain(t("lib-outbox.delivery_unknown"));
         expect(outboxRow?.textContent).toContain(t("chat-outboxbubbles.check"));
         // When the transcript eventually echoes the message, the unconfirmed bubble settles cleanly.
@@ -253,17 +256,13 @@ describe("ChatView edge auth interception and delivery feedback", () => {
         await flush();
         expect(host.querySelector("[data-outbox]")).toBeNull();
       } else {
+        expect(resendBtn).toBeNull();
         // Working + delivered uses neutral copy and does not preset checkFailed (no Check button upfront).
         expect(outboxRow?.textContent).toContain(t("lib-outbox.delivered_waiting_echo"));
         expect(outboxRow?.textContent).not.toContain(t("lib-outbox.delivery_unknown"));
         expect(outboxRow?.textContent).not.toContain(t("chat-outboxbubbles.check"));
 
-        // resend-after-delivered: clicking Resend checks /ops/:id first, sees done and says it is unread, and NEVER duplicates POST.
-        opState = "done";
-        await act(async () => { resendBtn!.click(); });
-        await flush();
         expect(posted).toHaveLength(1);
-        expect(host.querySelector("[data-outbox]")?.textContent).toContain(t("lib-outbox.delivered_unread"));
       }
     },
   );
@@ -305,6 +304,10 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
     await flush();
 
+    captured.session = { ...captured.session, state: "idle", status: "idle" };
+    act(() => applyCompleteSessions([captured.session], [], { conn: "online" }));
+    await flush();
+
     // Pending receipt: clicking Resend must NOT re-POST; it surfaces Check and toasts still_unknown.
     const resendBtn = host.querySelector<HTMLButtonElement>('[data-testid="outbox-resend"]');
     await act(async () => { resendBtn!.click(); });
@@ -320,6 +323,35 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     expect(posted).toHaveLength(2);
     expect(posted[1].client_msg_id).not.toBe(posted[0].client_msg_id);
     expect(posted[1].text).toBe("Check before resend");
+  });
+
+  it("keeps the launcher and model chosen at send time when a pending bubble degrades later", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) =>
+      String(input).endsWith("/messages") ? Promise.resolve(json({ ok: true })) : Promise.resolve(json({}))));
+    pickLauncher("hub/c1", "synthetic-launcher");
+    pickModel("hub/c1", "synthetic-model");
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    await act(async () => {
+      expect(await captured.onSend!({ text: "Preserve the original send configuration", images: [] })).toBe(true);
+    });
+    await flush();
+
+    pickLauncher("hub/c1", "later-launcher");
+    pickModel("hub/c1", "later-model");
+    await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
+    await flush();
+
+    const row = getState().outbox[outboxKey("hub", "c1")]?.[0];
+    expect(row).toMatchObject({
+      text: "Preserve the original send configuration",
+      launcher: "synthetic-launcher",
+      model: "synthetic-model",
+      state: "failed",
+      unconfirmedEcho: true,
+    });
   });
 
   it("fast-settles a slash command past 60s without leaving an unconfirmed bubble", async () => {
@@ -339,6 +371,28 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     await flush();
     expect(host.querySelector("[data-outbox]")).toBeNull();
     expect(host.querySelector("[data-user-bubble]")).toBeNull();
+  });
+
+  it("does not let another flight's unconfirmed bubble suppress the current unknown status", async () => {
+    const at = Date.now();
+    const failedA = {
+      id: "flight-a", text: "Message A", images: [], at, state: "failed" as const,
+      inDoubt: true, checkFailed: true as const, unconfirmedEcho: true as const, error: "Unconfirmed",
+    };
+    const failedB = { ...failedA, id: "flight-b", text: "Message B" };
+    setOutbox(outboxKey("hub", "c1"), [failedA]);
+    const a = beginMessageSend("hub", "c1", "flight-a", "Message A");
+    const b = beginMessageSend("hub", "c1", "flight-b", "Message B");
+    a.finish("delivered");
+    b.finish("unknown");
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(host.querySelector('[data-message-feedback="unknown"]')).not.toBeNull();
+
+    act(() => setOutbox(outboxKey("hub", "c1"), [failedA, failedB]));
+    await flush();
+    expect(host.querySelector('[data-message-feedback="unknown"]')).toBeNull();
   });
 
   it("shows accurate delivered-waiting copy and a real Refresh button that reloads items", async () => {

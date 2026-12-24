@@ -121,7 +121,7 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
@@ -130,6 +130,7 @@ const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
 await import("./NotFoundNotice");
 const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 await preloadQueuePanel();
+await (await import("./OutboxBubbles")).preloadOutboxReadActions();
 await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2239,10 +2240,152 @@ describe("a delivered message nothing says was read", () => {
       state: "failed", inDoubt: true, delivered: true, unconfirmedEcho: true, error: t("lib-outbox.delivered_unread") }]));
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();
     const words = host.querySelector("[data-chat-content]")!.textContent!;
-    expect(words).toContain(t("lib-outbox.delivered_unread"));
+    expect(words).toContain(t("lib-outbox.delivered_waiting_echo"));
     expect(words.indexOf("An earlier question")).toBeLessThan(words.indexOf("A later question"));
     expect(words).not.toMatch(/已工作|Worked for/);
     expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
     expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+});
+
+describe("a queued message restored after reload", () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const text = "Send me the latest count";
+  const key = outboxKey("hub", "c1");
+  let priorConnection: Pick<ReturnType<typeof getState>, "conn" | "link">;
+  let row: Session;
+  let sentAt: number;
+  let receipt: "read" | "unconfirmed";
+  const iso = (at: number) => new Date(at).toISOString();
+  const bubble = () => host.querySelector(`[data-outbox="${id}"]`);
+  const resend = () => bubble()?.querySelector('[data-testid="outbox-resend"]') ?? null;
+  const render = () => act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+  async function show(session: Session | undefined = row) {
+    captured.session = session;
+    await render();
+    await flush();
+  }
+  async function checkReceipt() {
+    await act(async () => { await checkOutbox("hub", "c1", id); });
+  }
+  function connection(conn: typeof priorConnection.conn, nextTry = 0) {
+    act(() => applyCompleteSessions([row], [], { conn, link: { ...priorConnection.link, networkUp: true, nextTry } }));
+  }
+  function expectWaiting() {
+    expect(bubble()?.textContent).toContain(t("lib-outbox.delivered_waiting_echo"));
+    expect(resend()).toBeNull();
+    expect(host.querySelector("[data-queue-edit], [data-send-now]")).toBeNull();
+  }
+
+  beforeEach(() => {
+    const { conn, link } = getState();
+    priorConnection = { conn, link };
+    captured.features = [];
+    captured.assistant = { machine_id: "hub", main: "c1", conversations: [] };
+    sentAt = Date.now() - SENT_GRACE_MS - 1_000;
+    row = { machine_id: "hub", session_id: "c1", cwd: "/code", title: "Conversation", assistant: true,
+      agent: "claude", state: "working", status: "working", state_since: iso(sentAt - 10_000),
+      capabilities: { send: true, queue_edit: true, queue_send_now: true } };
+    transcript.items = [{ id: "prompt", seq: 1, role: "user", kind: "text", text: "Count the results", ts: iso(sentAt - 10_000) }];
+    receipt = "unconfirmed";
+    keepOutgoing(key, { id, text, images: [], at: sentAt, acceptedAt: sentAt, state: "sent" });
+    vi.mocked(fetch).mockImplementation(async (input) => String(input).endsWith(`/ops/${id}`) ? json({
+      id, kind: "message", state: "done", model_input: receipt, created_at: iso(sentAt),
+      target: { path: "/api/v1/sessions/hub/c1/messages" },
+    }) : json({}));
+    connection("online");
+  });
+
+  afterEach(() => {
+    transcript.items = [];
+    captured.assistant = undefined;
+    captured.machines = undefined;
+    act(() => applyCompleteSessions([], [], priorConnection));
+  });
+
+  it("waits without Resend while the turn runs, even before the receipt arrives", async () => {
+    await show();
+    expect(bubble()).not.toBeNull();
+    expect(resend()).toBeNull();
+    await checkReceipt();
+    expectWaiting();
+  });
+
+  it("restores the real queue actions while the matching queue row is available", async () => {
+    await show({ ...row, queued: [text] });
+    expect(bubble()).toBeNull();
+    await checkReceipt();
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain(text);
+    expect(host.querySelector("[data-queue-edit]")).not.toBeNull();
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+    expect(bubble()).toBeNull();
+    await show();
+    expectWaiting();
+  });
+
+  it.each(["idle", "interrupted", "offline"] as const)("allows Resend after the hub reports %s", async (status) => {
+    await show();
+    await checkReceipt();
+    expectWaiting();
+    await show({ ...row, status, state: status === "interrupted" ? "offline" : status, state_since: iso(sentAt + 250) });
+    expect(bubble()?.textContent).toContain(t("lib-outbox.delivered_unread"));
+    expect(resend()).not.toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/messages"))).toBe(false);
+  });
+
+  it("allows Resend when the hub says the executing computer went away", async () => {
+    const execution_machine_id = "execution";
+    await show({ ...row, execution_machine_id });
+    await checkReceipt();
+    expectWaiting();
+    captured.machines = [{ id: execution_machine_id, name: "Computer", online: false } as Machine];
+    await show({ ...row, execution_machine_id });
+    expect(resend()).not.toBeNull();
+  });
+
+  it("waits for session state instead of treating missing or pre-send idle state as the end", async () => {
+    captured.session = undefined;
+    await render();
+    await flush();
+    await checkReceipt();
+    expectWaiting();
+    await show({ ...row, state: "idle", status: "idle" });
+    expectWaiting();
+    await show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250) });
+    expect(resend()).not.toBeNull();
+  });
+
+  it("waits through a disconnect and the socket reconnect grace", async () => {
+    await show();
+    await checkReceipt();
+    connection("offline");
+    await show({ ...row, status: "idle", state: "idle", state_since: iso(sentAt + 250) });
+    expectWaiting();
+    connection("connecting");
+    expectWaiting();
+    connection("online", Date.now() + 1_000);
+    expectWaiting();
+    connection("online");
+    expect(resend()).not.toBeNull();
+  });
+
+  it.each(["transcript", "receipt"] as const)("retires the bubble once with read evidence from the %s", async (source) => {
+    await show();
+    await checkReceipt();
+    expectWaiting();
+    if (source === "transcript") {
+      const followUp = { id: "follow-up", seq: 2, role: "user", kind: "text", text, client_msg_id: id, ts: iso(sentAt) };
+      transcript.items = [...transcript.items, { ...followUp, queued: true }];
+      await show();
+      expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).not.toBeNull();
+      transcript.items = [transcript.items[0], followUp];
+      await show();
+    } else {
+      receipt = "read";
+      await checkReceipt();
+    }
+    expect(bubble()).toBeNull();
+    expect(host.querySelector("[data-chat-content]")?.textContent?.split(text).length).toBe(source === "transcript" ? 2 : 1);
+    expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).toBeNull();
   });
 });

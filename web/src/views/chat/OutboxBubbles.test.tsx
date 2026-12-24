@@ -4,7 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initI18n, t } from "../../i18n";
 import type { OutboxEntry } from "../../lib/outbox";
-import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
+import { dedupeQueuedOutbox, OutboxBubbles, preloadOutboxReadActions } from "./OutboxBubbles";
+
+await preloadOutboxReadActions();
 
 function entry(over: Partial<OutboxEntry> & { id: string; text: string }): OutboxEntry {
   return {
@@ -169,6 +171,25 @@ describe("OutboxBubbles", () => {
     expect([...status!.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
       t("chat-outboxbubbles.check"),
       t("chat-outboxbubbles.copy"),
+      t("chat-outboxbubbles.delete"),
+    ]);
+  });
+
+  it("hides ordinary Retry and Clear-and-send when a definite failed entry lost its images", async () => {
+    await initI18n("en");
+    const lost = entry({
+      id: "lost-definite",
+      text: "Check the attached image",
+      state: "failed",
+      newId: true,
+      lostImages: true,
+      clearable: "stale computer draft",
+      error: "refused",
+    });
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[lost]} />));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect([...alert!.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
       t("chat-outboxbubbles.delete"),
     ]);
   });

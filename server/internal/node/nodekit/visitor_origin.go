@@ -2,8 +2,8 @@ package nodekit
 
 import (
 	"fmt"
-	"maps"
 	"slices"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,6 +29,31 @@ func VisitorProcessRunning(kept string) (pid int, alone bool) {
 	return 0, false
 }
 
+// NoteVisitorProcesses keeps where each visitor's session runs (runsIn, which is told what is kept) in its record's
+// process, one call at a time (one), each from the records as the call before left them. A record that was changed since it
+// was read stays as it is. runsIn is never asked inside update: it waits for the runtimes' lock, which others hold while
+// they wait, over the engine's, for the records'.
+func NoteVisitorProcesses[R any](one *sync.Mutex, visitors func() map[string]R, update func(session string, change func(*R) bool) bool,
+	process func(*R) *string, runsIn func(session, kept string) string) {
+	one.Lock()
+	defer one.Unlock()
+	for session, record := range visitors() {
+		was := *process(&record)
+		now := runsIn(session, was)
+		if now == was {
+			continue
+		}
+		update(session, func(r *R) bool {
+			kept := process(r)
+			if *kept != was {
+				return false
+			}
+			*kept = now
+			return true
+		})
+	}
+}
+
 // VisitorProcesses are the visitors' sessions that run now, by the runtime's process they run in.
 type VisitorProcesses map[int][]visitorAt
 
@@ -37,30 +62,11 @@ type visitorAt struct {
 	alone   bool
 }
 
-// Add notes that session runs in pid, alone there or beside others.
+// Add notes that session runs in pid (0: not told), alone there or beside others.
 func (v VisitorProcesses) Add(pid int, session string, alone bool) {
-	v[pid] = append(v[pid], visitorAt{session, alone})
-}
-
-// Keep notes that session still runs where its record says (kept), when the runtime that lists it now, whose process and
-// its parents are line, was started from there: a command of the session's does not take it elsewhere.
-func (v VisitorProcesses) Keep(kept, session string, line []int) {
-	if pid, alone := VisitorProcessRunning(kept); slices.Contains(line[1:], pid) {
-		v.Add(pid, session, alone)
+	if pid > 0 {
+		v[pid] = append(v[pid], visitorAt{session, alone})
 	}
-}
-
-// Where is the process session runs in, as its record keeps it: where it was (kept) if it still runs there.
-func (v VisitorProcesses) Where(session, kept string) string {
-	was, _ := VisitorProcessRunning(kept)
-	for _, pid := range append([]int{was}, slices.Sorted(maps.Keys(v))...) {
-		for _, at := range v[pid] {
-			if at.session == session {
-				return visitorProcess(pid, at.alone)
-			}
-		}
-	}
-	return ""
 }
 
 // Of says whose request one from line (its process, then the process's parents) is: session, the visitor's that runs

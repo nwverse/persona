@@ -5,7 +5,7 @@
   "delivery_unknown": "Delivery is uncertain. Use Check to look for this message.",
   "delivered_unread": "Delivered, not confirmed as read",
   "cancelled": "Cancelled",
-  "delivered_waiting_echo": "Delivered to the server, waiting for the transcript to update.",
+  "delivered_waiting_echo": "Waiting to be read",
   "delivery_failed": "Confirmed failure",
   "delivery_not_recorded": "The Persona server has no record of this send. You can retry.",
   "delivery_check_failed": "Couldn’t check delivery. Your message is kept. Check your connection and retry the check.",

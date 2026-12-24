@@ -38,7 +38,8 @@ vi.mock("./router", () => ({ navigate: vi.fn() }));
 vi.mock("./edge-auth", async (actual) => ({ ...(await actual<typeof import("./edge-auth")>()), reloadForSignIn: vi.fn(() => true) }));
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
-import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resendOutbox, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { resendOutbox } from "./outbox-receipts";
 import { askPersona as askPersonaLoaded, askPersonaOfWithContext } from "./ask-persona";
 import { beginMessageSend, messageFeedback, resetMessageFeedback } from "./message-send";
 import type { ChatLine } from "./turns";
@@ -51,6 +52,7 @@ import { getState } from "./store";
 import { toast } from "../ui/atoms";
 import { t } from "../i18n";
 import { skillContext, skillDraft, splitSkillDraft } from "./skill-mentions";
+import { dismissSignInRequired, preserveForSignInReload } from "./sign-in-preservation";
 
 function response(body: unknown, status = 200) {
   return { ok: status < 400, status, text: async () => JSON.stringify(body) };
@@ -119,6 +121,14 @@ describe("which bubbles stay", () => {
     expect(settle(list, copies, 1000).map((e) => e.id)).toEqual(["b", "d"]);
     // Once the transcript finally echoes the degraded message, it settles cleanly.
     expect(settle(kept, [{ id: "u4", text: "ordinary message", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("does not fast-settle a lost-image command before image hydration can finish", () => {
+    const at = 1000 - SENT_GRACE_MS;
+    const lost = entry({ id: "lost-command", text: "/compact", at, acceptedAt: at, lostImages: true });
+    const kept = settle([lost], [], 1000);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ id: "lost-command", state: "failed", lostImages: true, unconfirmedEcho: true });
   });
 
   it("drops a failed one the hub tied a copy to (it went in after all), and only that one", () => {
@@ -1374,8 +1384,23 @@ describe("messages kept across a reload", () => {
     }
   });
 
+  it("counts a kept ChatView flight as unsent work before it enters the outbox store", () => {
+    store.clear();
+    delete outbox()["m/s"];
+    keepOutgoing("m/s", { id: "chat-flight", text: "Synthetic in-flight words", images: [], at: Date.now() });
+    expect(outbox()["m/s"]).toBeUndefined();
+    expect(preserveForSignInReload()).toBe(false);
+    forgetOutgoing("m/s", "chat-flight");
+    dismissSignInRequired();
+  });
+
   it("reconciles via checkOutbox before resending: never re-posts when applied or pending, only re-posts on not_applied or missing", async () => {
     expect(isFastSettleCommand({ text: "/compact", images: [] })).toBe(true);
+    expect(isFastSettleCommand({ text: "/clear_history", images: [] })).toBe(true);
+    expect(isFastSettleCommand({ text: "/compact now", images: [] })).toBe(false);
+    expect(isFastSettleCommand({ text: '<persona-file path="/tmp/a.pdf" name="a.pdf" />\n\n/compact', images: [] })).toBe(false);
+    expect(isFastSettleCommand({ text: '<persona-context kind="page" title="Synthetic">Body</persona-context>\n\n/compact', images: [] })).toBe(false);
+    expect(isFastSettleCommand({ text: "/compact?full=1", images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "Check /compact docs", images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "/compact", images: [{ mime: "image/png", data: "AA==" }] })).toBe(false);
 
@@ -1469,6 +1494,120 @@ describe("messages kept across a reload", () => {
     } finally {
       getState().sessions = {};
     }
+  });
+
+  it("merges a degraded pending send into the richer stored record instead of replacing it", () => {
+    const id = "merge-pending";
+    outbox()["m/s"] = [entry({
+      id,
+      text: "Original words",
+      state: "sent",
+      at: 5_000,
+      acceptedAt: 5_500,
+      launcher: "old-launcher",
+      model: "old-model",
+      code: "peer_held",
+      relay: "plugin_outdated",
+      inboxItemId: "inbox-42",
+      lostImages: true,
+      dialogMachine: "m",
+      dialogSession: "s",
+    })];
+
+    degradePendingToUnconfirmed("m", "s", {
+      id,
+      text: "Original words",
+      images: [],
+      at: 5_000,
+      acceptedAt: 5_500,
+      launcher: "send-time-launcher",
+      model: "send-time-model",
+      editGroupId: "group-7",
+      reuseImagesFromItemId: "source-9",
+      afterRewind: true,
+    });
+
+    expect(outbox()["m/s"]).toHaveLength(1);
+    expect(outbox()["m/s"][0]).toMatchObject({
+      id,
+      state: "failed",
+      inDoubt: true,
+      unconfirmedEcho: true,
+      acceptedAt: 5_500,
+      launcher: "send-time-launcher",
+      model: "send-time-model",
+      editGroupId: "group-7",
+      reuseImagesFromItemId: "source-9",
+      afterRewind: true,
+      code: "peer_held",
+      relay: "plugin_outdated",
+      inboxItemId: "inbox-42",
+      dialogMachine: "m",
+      dialogSession: "s",
+      lostImages: true,
+      images: [],
+    });
+  });
+
+  it("keeps an accepted operation unconfirmed without restarting the transcript grace period", async () => {
+    const now = Date.now();
+    const id = "77777777-7777-4777-8777-777777777777";
+    degradePendingToUnconfirmed("m", "s", {
+      id, text: "Applied once", images: [], at: now - 2_000, acceptedAt: now - 1_000,
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({
+      id, kind: "message", state: "done", target: { path: "/api/v1/sessions/m/s/messages" },
+    })));
+
+    expect(await checkOutbox("m", "s", id)).toBe("unread");
+    expect(outbox()["m/s"].find((e) => e.id === id)).toMatchObject({
+      state: "failed", acceptedAt: now - 1_000, delivered: true, inDoubt: true, unconfirmedEcho: true,
+    });
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!).acceptedAt).toBe(now - 1_000);
+
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + SENT_GRACE_MS + 1_000);
+    try {
+      settleOutbox("m", "s", []);
+      expect(outbox()["m/s"].find((e) => e.id === id)).toMatchObject({ state: "failed", delivered: true });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("retryOutboxEntry rejects a recovered entry whose images were lost instead of posting without them", async () => {
+    const id = "lost-images-retry";
+    outbox()["m/s"] = [entry({ id, text: "Bring the screenshot", state: "failed", newId: true, lostImages: true })];
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = retryOutboxEntry("m", "s", id);
+    expect(result.id).toBe(id);
+    expect(await result.sent).toBe(false);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(outbox()["m/s"].find((e) => e.id === id)).toMatchObject({ state: "failed", lostImages: true, images: [] });
+  });
+
+  it("keeps lostImages and the original image count across flushes and another reload", async () => {
+    const now = Date.now();
+    const id = "lost-count-across-reloads";
+    const at = now - SENT_GRACE_MS - 1_000;
+    keepOutgoing("m/s", {
+      id, text: "/compact", images: [{ mime: "image/png", data: "AAAA" }], at, acceptedAt: at, state: "sent",
+    });
+
+    reload();
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", lostImages: true, images: [] });
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!).images).toBe(1);
+
+    // A preservation flush before hydration must not rewrite the count to zero or drop the marker.
+    keepOutgoing("m/s", outbox()["m/s"][0]);
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!)).toMatchObject({ images: 1, lostImages: true });
+
+    reload();
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", lostImages: true, images: [] });
+    expect(await retryOutboxEntry("m", "s", id).sent).toBe(false);
   });
 
   it("refuses resendOutbox without sending when reload dropped attached images (lostImages=true)", async () => {
@@ -1762,13 +1901,14 @@ describe("messages kept across a reload", () => {
     expect(outbox()["m/s"]).toMatchObject([{ id: "img-reload", images: [], state: "failed", restored: true, error: t("lib-outbox.not_confirmed_images") }]);
   });
 
-  it("preserves an image-only message across same-tab navigation without writing to localStorage", () => {
+  it("preserves image-only metadata so its pictures can be restored after a full reload", () => {
     const imgs = [{ mime: "image/jpeg", data: "CCCC" }];
     const at = Date.now();
     restoreOutbox("m", "s");
     keepOutgoing("m/s", { id: "img-only", text: "", images: imgs, at });
     acceptOutgoing("m/s", "img-only", at);
-    expect(store.size).toBe(0);
+    expect(store.size).toBe(1);
+    expect(JSON.parse(store.get("outbox-msg:m/s/img-only")!).images).toBe(1);
 
     restoreOutbox("m", "s");
     expect(outbox()["m/s"]).toMatchObject([{ id: "img-only", text: "", state: "sent", images: imgs }]);
@@ -1903,6 +2043,8 @@ describe("messages kept across a reload", () => {
     expect(canRecoverEdgeAuthToDraft({ text: "with image", images: [{ mime: "image/png", data: "AA==" }] })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: '<persona-context kind="page">body</persona-context>\n\nask', images: [] })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: '<persona-file path="/tmp/a.pdf" name="a.pdf" />\n\nask', images: [] })).toBe(false);
+    expect(canRecoverEdgeAuthToDraft({ text: "> Original quoted passage\n\nReply to it", images: [] })).toBe(false);
+    expect(canRecoverEdgeAuthToDraft({ text: "Comment without a leading quote block", images: [], quote: true })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], reuseImagesFromItemId: "item-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], editGroupId: "grp-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "rewound prompt", images: [], afterRewind: true })).toBe(false);
