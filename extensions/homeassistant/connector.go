@@ -60,7 +60,7 @@ var tools = []tool{
 func callSchema(secure bool) map[string]any {
 	what := "要调用的服务，如 turn_on、turn_off、toggle、set_temperature、open_cover、select_option、set_value"
 	if secure {
-		what = "要调用的服务：门锁 lock / unlock / open，警戒 alarm_arm_home / alarm_arm_away / alarm_disarm"
+		what = "要调用的服务：门锁 lock / unlock / open，警戒 alarm_arm_home / alarm_arm_away / alarm_disarm，车库门和大门 open_cover / close_cover / stop_cover，阀门 open_valve / close_valve，脚本和场景 turn_on"
 	}
 	props := map[string]any{
 		"entity_id": map[string]any{"description": "一个实体 id，或同一类型（domain）的几个", "oneOf": []any{
@@ -78,10 +78,10 @@ func callSchema(secure bool) map[string]any {
 
 var actions = []tool{
 	{Name: callAction,
-		Description: "在 Home Assistant 里操作设备：对一个或几个同类型的实体调用一个服务（开关灯、调亮度、调空调温度和模式、开关窗帘、执行场景……），或者按区域批量操作（area + domain，如「关掉客厅所有灯」：area 客厅、domain light、service turn_off）。只能操作扩展设置允许的类型；门锁和警戒用 " + secureAction + "。用户在手机上确认后才执行。",
+		Description: "在 Home Assistant 里操作设备：对一个或几个同类型的实体调用一个服务（开关灯、调亮度、调空调温度和模式、开关窗帘……），或者按区域批量操作（area + domain，如「关掉客厅所有灯」：area 客厅、domain light、service turn_off）。只能操作扩展设置允许的类型；门锁、警戒、车库门和大门、阀门、脚本、场景用 " + secureAction + "（脚本和场景也可以用 " + runAction + "）。用户在手机上确认后才执行。",
 		InputSchema: callSchema(false)},
 	{Name: secureAction,
-		Description: "在 Home Assistant 里操作门锁和警戒（上锁、开锁、布防、撤防）。每次都要用户在手机上确认。",
+		Description: "在 Home Assistant 里操作门锁和警戒（上锁、开锁、布防、撤防）、车库门和大门、阀门，以及脚本和场景。每次都要用户自己在手机上确认。",
 		InputSchema: callSchema(true)},
 }
 
@@ -125,6 +125,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		pin(p.Name, p.Args, w.pin())
 		return map[string]any{"action": map[string]string{"name": p.Name, "visible": w.visible()}, "summary": w.summary(a)}, nil
 	case "actions.do":
+		a.warmStates(ctx, p.Name)
 		w, err := a.readWrite(p.Name, p.Args)
 		if err != nil {
 			return nil, err
@@ -135,6 +136,21 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		return a.do(ctx, p.RequestID, w)
 	}
 	return nil, ext.UnknownMethod("connector." + method)
+}
+
+// warmStates reads the states when none were read since the process started: a cover's card confirmed across a restart
+// would otherwise be refused, since a cover never read may be a garage door (callPath). A failed read leaves it so.
+func (a *app) warmStates(ctx context.Context, action string) {
+	h, _, _ := a.client()
+	if action != callAction || !h.configured() {
+		return
+	}
+	h.mu.Lock()
+	read := h.states != nil
+	h.mu.Unlock()
+	if !read {
+		_, _ = h.States(ctx, 0)
+	}
 }
 
 // status answers from memory: not configured, or how the last request went.
@@ -212,7 +228,7 @@ func (a *app) readCall(name string, raw json.RawMessage) (call, error) {
 	case len(args.EntityID) > 0 && args.Area != "":
 		return c, bad("entity_id 和 area 只写一个")
 	case args.Area != "" && c.Secure:
-		return c, bad("门锁和警戒要一个个写 entity_id，不能按区域批量操作")
+		return c, bad(secureAction + " 要一个个写 entity_id，不能按区域批量操作")
 	case args.Area != "":
 		if err := a.readArea(&c, args.Area, strings.ToLower(strings.TrimSpace(args.Domain))); err != nil {
 			return c, err
@@ -242,7 +258,7 @@ func (a *app) readCall(name string, raw json.RawMessage) (call, error) {
 	if c.Service = strings.TrimSpace(args.Service); !serviceRE.MatchString(c.Service) {
 		return c, bad("service 要是服务名，如 turn_on")
 	}
-	if err := a.canWrite(c.Domain, c.Secure); err != nil {
+	if err := a.callPath(c); err != nil {
 		return c, bad(err.Error())
 	}
 	for _, k := range []string{"entity_id", "device_id", "area_id", "floor_id", "label_id"} {
@@ -360,7 +376,14 @@ func (a *app) summary(c call) string {
 		out += "，参数 " + clip(string(b), 300)
 	}
 	if c.Secure {
-		out = "【门锁 / 警戒】" + out
+		tag := "门锁 / 警戒"
+		switch c.Domain {
+		case "cover":
+			tag = "车库门 / 大门"
+		case "valve", "script", "scene":
+			tag = domainName(c.Domain)
+		}
+		out = "【" + tag + "】" + out
 	}
 	return out
 }
@@ -374,6 +397,7 @@ func orDash(s string) string {
 
 var serviceNames = map[string]string{
 	"turn_on": "打开", "turn_off": "关闭", "toggle": "切换开关", "open_cover": "打开", "close_cover": "关上", "stop_cover": "停下",
+	"open_valve": "打开", "close_valve": "关上", "stop_valve": "停下",
 	"set_temperature": "设温度", "set_hvac_mode": "设模式", "set_fan_mode": "设风速", "lock": "上锁", "unlock": "开锁", "open": "打开门",
 	"alarm_arm_home": "在家警戒", "alarm_arm_away": "离家警戒", "alarm_disarm": "撤防", "press": "按下", "select_option": "选择",
 	"set_value": "设数值", "media_play_pause": "播放 / 暂停", "volume_set": "设音量", "start": "开始", "return_to_base": "回充",
@@ -928,7 +952,7 @@ func (a *app) toolEntity(ctx context.Context, eid string) (string, error) {
 			}
 			sort.Strings(names)
 			via := callAction
-			if slices.Contains(secureDomains, s.Domain()) {
+			if ownerOnly(s) {
 				via = secureAction
 			}
 			fmt.Fprintf(&b, "能调用的服务（用 %s）：%s\n", via, strings.Join(names, "、"))

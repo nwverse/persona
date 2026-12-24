@@ -6,7 +6,8 @@
 //     brightness, temperature, open / close, …), its attributes and its recent history.
 //   - connectors (id homeassistant): read tools (homeassistant_overview, homeassistant_search, homeassistant_entity,
 //     homeassistant_history) for the assistant, and two write actions (homeassistant_call, and
-//     homeassistant_secure_call for locks and alarms) that go through the hub's gate: the phone confirms them.
+//     homeassistant_secure_call for locks, alarms, garage doors, valves, scripts and scenes) that go through the
+//     hub's gate: the phone confirms them.
 //
 // Writes only ever call a service on named entities of a domain the configuration allows; a tap in the page is the
 // user's own and calls the service directly.
@@ -279,6 +280,44 @@ func (a *app) canWrite(domain string, secure bool) error {
 		return &locErr{
 			zh: fmt.Sprintf("homeassistant_secure_call 只管门锁和警戒；%s 用 homeassistant_call", domain),
 			en: fmt.Sprintf("homeassistant_secure_call is only for locks and alarms; use homeassistant_call for %s", domain),
+		}
+	}
+	return nil
+}
+
+// callPath says why c may not go through the action it came by (nil: it may): what the owner always confirms
+// (ownerOnly) goes through homeassistant_secure_call and nothing else does. It reads only what is cached. A cover that
+// was not read yet may be a garage door, so homeassistant_call refuses it.
+func (a *app) callPath(c call) error {
+	if err := a.canWrite(c.Domain, slices.Contains(secureDomains, c.Domain)); err != nil {
+		return err // not writable at all
+	}
+	h, _, _ := a.client()
+	for _, e := range c.Entities {
+		s, known := h.cachedState(e)
+		if !known {
+			s = State{EntityID: e}
+		}
+		owner, unread := ownerOnly(s), !known && c.Domain == "cover"
+		switch {
+		case c.Secure && !owner && !unread:
+			return &locErr{
+				zh: fmt.Sprintf("homeassistant_secure_call 只管门锁和警戒、车库门和大门、阀门、脚本和场景；%s 用 homeassistant_call", e),
+				en: fmt.Sprintf("homeassistant_secure_call is only for locks and alarms, garage doors and gates, valves, scripts and scenes; use homeassistant_call for %s", e),
+			}
+		case c.Secure:
+		case slices.Contains(secureDomains, c.Domain):
+			return a.canWrite(c.Domain, false)
+		case owner:
+			return &locErr{
+				zh: fmt.Sprintf("%s 每次都要用户自己确认：用 homeassistant_secure_call（运行脚本和场景也可以用 homeassistant_run）", e),
+				en: fmt.Sprintf("%s always needs the owner's confirmation: use homeassistant_secure_call (homeassistant_run also runs scripts and scenes)", e),
+			}
+		case unread:
+			return &locErr{
+				zh: fmt.Sprintf("还没读过 %s，分不出它是窗帘还是车库门：先用 homeassistant_search 看一下", e),
+				en: fmt.Sprintf("%s has not been read yet, so it may be a garage door: look it up with homeassistant_search first", e),
+			}
 		}
 	}
 	return nil
