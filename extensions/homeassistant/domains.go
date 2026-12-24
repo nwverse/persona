@@ -25,9 +25,9 @@ var defaultWritable = []string{"light", "switch", "fan", "cover", "climate", "me
 var secureDomains = []string{"lock", "alarm_control_panel"}
 
 // ownerDomains are the other domains whose services the assistant calls only through homeassistant_secure_call: water
-// and gas valves, and the scripts and scenes that may open a door themselves (homeassistant_run, the owner's in every
-// tier too, runs those as well). The page treats them as before: a tap there is the owner's own.
-var ownerDomains = []string{"valve", "script", "scene"}
+// and gas valves, and the scripts, scenes and automations that may open a door themselves (homeassistant_run, the
+// owner's in every tier too, runs those as well). The page treats them as before: a tap there is the owner's own.
+var ownerDomains = []string{"valve", "script", "scene", "automation"}
 
 // entrance: a cover that lets people in (a garage door, a gate, a door), by its device class. Curtains, blinds and
 // covers with no device class are not.

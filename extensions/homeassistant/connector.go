@@ -60,7 +60,7 @@ var tools = []tool{
 func callSchema(secure bool) map[string]any {
 	what := "要调用的服务，如 turn_on、turn_off、toggle、set_temperature、open_cover、select_option、set_value"
 	if secure {
-		what = "要调用的服务：门锁 lock / unlock / open，警戒 alarm_arm_home / alarm_arm_away / alarm_disarm，车库门和大门 open_cover / close_cover / stop_cover，阀门 open_valve / close_valve，脚本和场景 turn_on"
+		what = "要调用的服务：门锁 lock / unlock / open，警戒 alarm_arm_home / alarm_arm_away / alarm_disarm，车库门和大门 open_cover / close_cover / stop_cover，阀门 open_valve / close_valve，脚本和场景 turn_on，自动化 trigger / turn_on / turn_off"
 	}
 	props := map[string]any{
 		"entity_id": map[string]any{"description": "一个实体 id，或同一类型（domain）的几个", "oneOf": []any{
@@ -78,10 +78,10 @@ func callSchema(secure bool) map[string]any {
 
 var actions = []tool{
 	{Name: callAction,
-		Description: "在 Home Assistant 里操作设备：对一个或几个同类型的实体调用一个服务（开关灯、调亮度、调空调温度和模式、开关窗帘……），或者按区域批量操作（area + domain，如「关掉客厅所有灯」：area 客厅、domain light、service turn_off）。只能操作扩展设置允许的类型；门锁、警戒、车库门和大门、阀门、脚本、场景用 " + secureAction + "（脚本和场景也可以用 " + runAction + "）。用户在手机上确认后才执行。",
+		Description: "在 Home Assistant 里操作设备：对一个或几个同类型的实体调用一个服务（开关灯、调亮度、调空调温度和模式、开关窗帘……），或者按区域批量操作（area + domain，如「关掉客厅所有灯」：area 客厅、domain light、service turn_off）。只能操作扩展设置允许的类型；门锁、警戒、车库门和大门、阀门、脚本、场景、自动化用 " + secureAction + "（脚本、场景和自动化也可以用 " + runAction + "）。用户在手机上确认后才执行。",
 		InputSchema: callSchema(false)},
 	{Name: secureAction,
-		Description: "在 Home Assistant 里操作门锁和警戒（上锁、开锁、布防、撤防）、车库门和大门、阀门，以及脚本和场景。每次都要用户自己在手机上确认。",
+		Description: "在 Home Assistant 里操作门锁和警戒（上锁、开锁、布防、撤防）、车库门和大门、阀门，以及脚本、场景和自动化。每次都要用户自己在手机上确认。",
 		InputSchema: callSchema(true)},
 }
 
@@ -380,7 +380,7 @@ func (a *app) summary(c call) string {
 		switch c.Domain {
 		case "cover":
 			tag = "车库门 / 大门"
-		case "valve", "script", "scene":
+		case "valve", "script", "scene", "automation":
 			tag = domainName(c.Domain)
 		}
 		out = "【" + tag + "】" + out

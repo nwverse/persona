@@ -6,8 +6,8 @@
 //     brightness, temperature, open / close, …), its attributes and its recent history.
 //   - connectors (id homeassistant): read tools (homeassistant_overview, homeassistant_search, homeassistant_entity,
 //     homeassistant_history) for the assistant, and two write actions (homeassistant_call, and
-//     homeassistant_secure_call for locks, alarms, garage doors, valves, scripts and scenes) that go through the
-//     hub's gate: the phone confirms them.
+//     homeassistant_secure_call for locks, alarms, garage doors, valves, scripts, scenes and automations) that go
+//     through the hub's gate: the phone confirms them.
 //
 // Writes only ever call a service on named entities of a domain the configuration allows; a tap in the page is the
 // user's own and calls the service directly.
@@ -302,16 +302,16 @@ func (a *app) callPath(c call) error {
 		switch {
 		case c.Secure && !owner && !unread:
 			return &locErr{
-				zh: fmt.Sprintf("homeassistant_secure_call 只管门锁和警戒、车库门和大门、阀门、脚本和场景；%s 用 homeassistant_call", e),
-				en: fmt.Sprintf("homeassistant_secure_call is only for locks and alarms, garage doors and gates, valves, scripts and scenes; use homeassistant_call for %s", e),
+				zh: fmt.Sprintf("homeassistant_secure_call 只管门锁和警戒、车库门和大门、阀门、脚本、场景和自动化；%s 用 homeassistant_call", e),
+				en: fmt.Sprintf("homeassistant_secure_call is only for locks and alarms, garage doors and gates, valves, scripts, scenes and automations; use homeassistant_call for %s", e),
 			}
 		case c.Secure:
 		case slices.Contains(secureDomains, c.Domain):
 			return a.canWrite(c.Domain, false)
 		case owner:
 			return &locErr{
-				zh: fmt.Sprintf("%s 每次都要用户自己确认：用 homeassistant_secure_call（运行脚本和场景也可以用 homeassistant_run）", e),
-				en: fmt.Sprintf("%s always needs the owner's confirmation: use homeassistant_secure_call (homeassistant_run also runs scripts and scenes)", e),
+				zh: fmt.Sprintf("%s 每次都要用户自己确认：用 homeassistant_secure_call（脚本、场景和自动化也可以用 homeassistant_run）", e),
+				en: fmt.Sprintf("%s always needs the owner's confirmation: use homeassistant_secure_call (homeassistant_run also runs scripts, scenes and automations)", e),
 			}
 		case unread:
 			return &locErr{

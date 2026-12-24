@@ -10,10 +10,9 @@ import (
 )
 
 // Locks, alarms, garage doors and valves go through secureAction, whose name says neither "unlock" nor "disarm";
-// runAction runs scripts and scenes that may open a door, and editAction writes an automation that may do so later with
-// nobody asked: the manifest keeps all three for the owner in every
-// orchestration tier (confirm_owner), and on a card under an allow rule (confirm_always). The ordinary call stays
-// with the tier.
+// runAction runs scripts, scenes and automations that may open a door, and editAction writes an automation that may do
+// so later with nobody asked: the manifest keeps all three for the owner in every orchestration tier (confirm_owner),
+// and on a card under an allow rule (confirm_always). The ordinary call stays with the tier.
 func TestSecureCallIsTheOwnersInEveryTier(t *testing.T) {
 	raw, err := os.ReadFile("persona-extension.json")
 	if err != nil {
@@ -53,13 +52,14 @@ func TestSecureCallIsTheOwnersInEveryTier(t *testing.T) {
 	}
 }
 
-// ownerKeptApp has a garage door, a gate, a curtain, a cover with no class, a valve, a script and a scene. Nothing is
-// read yet.
+// ownerKeptApp has a garage door, a gate, a curtain, a cover with no class, a valve, a script, a scene and an
+// automation. Nothing is read yet.
 func ownerKeptApp(t *testing.T) (*app, *richHA) {
 	t.Helper()
 	r := newRichHA(t)
 	for eid, class := range map[string]string{"cover.garage": "garage", "cover.gate": "gate", "cover.front": "door",
-		"cover.curtain": "curtain", "cover.plain": "", "valve.main": "water", "script.leaving": "", "scene.night": ""} {
+		"cover.curtain": "curtain", "cover.plain": "", "valve.main": "water", "script.leaving": "", "scene.night": "",
+		"automation.arrive": ""} {
 		attrs := map[string]any{"friendly_name": eid}
 		if class != "" {
 			attrs["device_class"] = class
@@ -68,12 +68,14 @@ func ownerKeptApp(t *testing.T) (*app, *richHA) {
 	}
 	r.areas = `[["yard","院子",["cover.garage","cover.curtain"]]]`
 	r.services = `[{"domain":"cover","services":{"open_cover":{},"close_cover":{}}},{"domain":"valve","services":{"open_valve":{},"close_valve":{}}},` +
-		`{"domain":"script","services":{"turn_on":{},"turn_off":{}}},{"domain":"scene","services":{"turn_on":{}}}]`
+		`{"domain":"script","services":{"turn_on":{},"turn_off":{}}},{"domain":"scene","services":{"turn_on":{}}},` +
+		`{"domain":"automation","services":{"trigger":{},"turn_on":{},"turn_off":{},"toggle":{}}}]`
 	return richApp(t, r, Config{}), r
 }
 
-// Garage doors (and gates and doors), valves, scripts and scenes run only through an action the manifest keeps for the
-// owner: homeassistant_call, which the autonomous tier may run by itself, refuses them, on the card and when it runs.
+// Garage doors (and gates and doors), valves, scripts, scenes and automations run only through an action the manifest
+// keeps for the owner: homeassistant_call, which the autonomous tier may run by itself, refuses them, on the card and
+// when it runs.
 func TestOwnerKeptEntitiesNeedTheSecureCall(t *testing.T) {
 	a, r := ownerKeptApp(t)
 	if _, err := a.home(context.Background(), 0); err != nil {
@@ -150,5 +152,41 @@ func TestUnreadCoverIsNotAssumedACurtain(t *testing.T) {
 	b, r2 := ownerKeptApp(t)
 	if _, err := doAction(t, b, callAction, curtain, "curtain"); err != nil || r2.lastCall() != "cover.open_cover [cover.curtain] {}" {
 		t.Fatalf("a curtain after a restart: %v %q", err, r2.lastCall())
+	}
+}
+
+// An automation may open a door: triggering it, and switching it on or off, is the owner's by entity and by area, read
+// yet or not. The secure call and homeassistant_run, both in confirm_owner, still take it.
+func TestAutomationsNeedTheOwner(t *testing.T) {
+	a, r := ownerKeptApp(t)
+	r.areas = `[["yard","院子",["automation.arrive"]]]`
+	call := func(service string) map[string]any {
+		return map[string]any{"entity_id": "automation.arrive", "service": service}
+	}
+	refused := func(args map[string]any, req string) {
+		t.Helper()
+		if _, err := describe(t, a, callAction, args); err == nil || !strings.Contains(err.Error(), secureAction) {
+			t.Errorf("%v: describe through %s: %v", args, callAction, err)
+		}
+		if _, err := doAction(t, a, callAction, args, req); err == nil || r.lastCall() != "" {
+			t.Fatalf("%v ran through %s: %v %q", args, callAction, err, r.lastCall())
+		}
+	}
+	refused(call("trigger"), "unread")
+	callT(t, a, id+"_search", map[string]any{"area": "院子"})
+	for _, service := range []string{"trigger", "turn_on", "turn_off", "toggle"} {
+		refused(call(service), service)
+	}
+	refused(map[string]any{"area": "院子", "domain": "automation", "service": "trigger"}, "area")
+	contains(t, callT(t, a, id+"_entity", map[string]any{"entity_id": "automation.arrive"}), "用 "+secureAction)
+
+	if _, err := describe(t, a, runAction, map[string]any{"entity_id": "automation.arrive", "op": "trigger"}); err != nil {
+		t.Errorf("describe through %s: %v", runAction, err)
+	}
+	if card, err := describe(t, a, secureAction, call("trigger")); err != nil || !strings.HasPrefix(card, "【自动化】") {
+		t.Errorf("describe through %s: %q %v", secureAction, card, err)
+	}
+	if _, err := doAction(t, a, secureAction, call("trigger"), "secure"); err != nil || r.lastCall() != "automation.trigger [automation.arrive] {}" {
+		t.Fatalf("do: %v %q", err, r.lastCall())
 	}
 }
