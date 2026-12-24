@@ -19,7 +19,8 @@ var screens = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN `),
 	// A word for a secret followed by one: "password: x", "密码为 x", "password hunter2".
 	regexp.MustCompile(secretWords + `\s*(?:[:=：＝]|是|为|為|は)\s*\S`),
-	regexp.MustCompile(secretWords + `\s*(?:[!-~]{3,}\d[!-~]*|[!-~]*\d[!-~]{3,})`),
+	regexp.MustCompile(`(?:验证码|授权码|暗証番号|密码|口令|パスワード)\s*\d{4,}`),
+	regexp.MustCompile(`\bPIN(?:\s*(?:码|碼|code|is|是|为|:|：))?\s*\d{4,8}\b|(?i:\bpin\s*(?:code|is|:|：|码)\s*\d{4,8}\b)`),
 	regexp.MustCompile(secretWords + `\s+[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}\b`),
 	regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]{12,}`),
 	// Local paths, also as host:/path and C:/path.
@@ -47,12 +48,23 @@ var screens = []*regexp.Regexp{
 
 const secretWords = `(?i)(?:password|passwd|passphrase|passcode|\bpwd\b|secret|token|api[ _-]?key|bearer|密码|口令|密钥|令牌|验证码|授权码|パスワード|暗証番号)`
 
+// secretValue finds what stands where a secret would: after a word for one, "is" or a bracket.
+var secretValue = regexp.MustCompile(secretWords + `(?:\s+is\s+|\s*[(（\[【「『"'“‘<]\s*|\s*)([!-~]{4,})`)
+
+// notSecret are terms that look like a mix of letters and digits but name a method.
+var notSecret = regexp.MustCompile(`(?i)^(?:base(?:32|58|64)|oauth\d|sha-?\d+|md5|utf-?\d+|ed25519|argon2|x509|ipv\d|\dfa|p256|rs256|es256|hs256|web3|k8s|i18n)\b`)
+
 var longWord = regexp.MustCompile(`[A-Za-z0-9+/_=-]{24,}`)
 
 // mayLeave reports whether a text holds nothing that must stay in Persona.
 func mayLeave(text string) bool {
 	for _, re := range screens {
 		if re.MatchString(text) {
+			return false
+		}
+	}
+	for _, m := range secretValue.FindAllStringSubmatch(text, -1) {
+		if v := m[1]; strings.ContainsFunc(v, unicode.IsDigit) && strings.ContainsFunc(v, unicode.IsLetter) && !notSecret.MatchString(v) {
 			return false
 		}
 	}

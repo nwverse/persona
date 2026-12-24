@@ -555,3 +555,21 @@ func TestSyncLedgerHasEachWriteOnce(t *testing.T) {
 		w.mustRun()
 	})
 }
+
+func TestMayLeaveSecretsInWords(t *testing.T) {
+	for _, bad := range []string{
+		"password is hunter2Xy", "The API key is a1b2c3d4", "密码（hunter2Xy）", "密码(hunter2Xy)", "wifi password [hunter2Xy]", "口令「hunter2Xy」", "PIN 4821", "PIN码 4821", "PIN: 482913", "pin code 4821", "pin is 4821",
+	} {
+		if mayLeave(bad) {
+			t.Errorf("let %q leave", bad)
+		}
+	}
+	for _, fine := range []string{
+		"Password is required", "The token is expired", "password is 8 characters", "Password (optional)", "密码（可选）", "密码（至少8位）", "token (JWT)", "Token is base64 encoded", "token (OAuth2)", "密钥（SHA256）",
+		"Pin 2027 roadmap to the top", "Pin 3 messages", "PIN entry screen", "Pinned 2048 game", "Spin 4821", "Is the password field accessible", "API key 2026 rotation plan",
+	} {
+		if !mayLeave(fine) {
+			t.Errorf("held back %q", fine)
+		}
+	}
+}
