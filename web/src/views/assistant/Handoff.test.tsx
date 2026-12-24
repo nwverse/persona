@@ -1769,4 +1769,35 @@ describe("covered and superseded hand-offs (#21809)", () => {
     expect(closedLinkedCard!.querySelector('[data-handoff-state="done"]')?.textContent).toBe(TODO_STATUS_INFO.done.label);
     expect(closedLinkedCard!.textContent).not.toContain(t("assistant-tasks.handoff_closed"));
   });
+
+  it("never labels an unenriched narrow failed-start summary as Done", async () => {
+    const plan: TaskPlan = {
+      id: "plan-narrow-failed-start",
+      conversation,
+      state: "started",
+      created_at: at,
+      tasks: [
+        { title: "Idle failed start", prompt: "run", machine: agent.machine_id, cwd: "/example", todo_id: "todo_idle_failed" },
+        { title: "Retry needed start", prompt: "run", machine: agent.machine_id, cwd: "/example", todo_id: "todo_retry_failed" },
+      ],
+    };
+    const narrowFailedTodos: Todo[] = [
+      { id: "todo_idle_failed", title: "Idle failed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "idle", idle: { reason: "start_failed", since: at } },
+      { id: "todo_retry_failed", title: "Retry needed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "needs_you", needs: { kind: "retry", label: "Retry" } },
+    ];
+    getFeedState().plans[plan.id] = plan;
+    await show({ id: "ev-narrow-failed", conversation, at, kind: "plan", ref: plan.id }, narrowFailedTodos, []);
+
+    expect(host.querySelector('[data-handoff-summary-state="failed"]')?.textContent).toBe(
+      t("assistant-tasks.multi_handoff_failed", { count: 2 }),
+    );
+    expect(host.querySelector('[data-handoff-summary-state="done"]')).toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    const [idleFailedCard, retryFailedCard] = cards();
+    for (const card of [idleFailedCard!, retryFailedCard!]) {
+      expect(card.querySelector('[data-handoff-state="failed"]')?.textContent).toBe(t("lib-state-labels.failed"));
+      expect(card.querySelector('[data-handoff-state="done"]')).toBeNull();
+    }
+  });
 });
