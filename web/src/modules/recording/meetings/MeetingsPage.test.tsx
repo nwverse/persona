@@ -497,4 +497,40 @@ describe("MeetingsPage hub recorder failure rollback and unmount completion", ()
     expect(recorder.recording()?.phase).toBe("ended");
     recorder.clearRecording();
   });
+
+  it("defaults pre-recording explainer to off, remembers optional context in localStorage, and sends initial explainer config", async () => {
+    stubDesktopBridge(true);
+    localStorage.setItem("persona.meetings.consented.device", "1");
+    const { MeetingsPage } = await import("./MeetingsPage");
+    await act(async () => root.render(<MeetingsPage />));
+    await act(async () => {});
+
+    const toggle = host.querySelector('[data-testid="meeting-quickstart-explainer-toggle"]') as HTMLButtonElement;
+    const ctxInput = host.querySelector('[data-testid="meeting-quickstart-explainer-context"]') as HTMLInputElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(ctxInput.value).toBe("");
+
+    await act(async () => {
+      toggle.click();
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(ctxInput, "Distributed consensus & inference");
+      ctxInput.dispatchEvent(new Event("input", { bubbles: true }));
+      ctxInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(localStorage.getItem("persona.meetings.explainer_context")).toBe("Distributed consensus & inference");
+
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+
+    expect(apiMock.uploads).toHaveLength(1);
+    expect(apiMock.uploads[0].body).toMatchObject({
+      explainer: { enabled: true, context: "Distributed consensus & inference" },
+    });
+  });
 });

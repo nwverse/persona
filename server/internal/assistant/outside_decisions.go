@@ -88,7 +88,6 @@ func copyAcceptAsk(a *acceptAsk) acceptAsk {
 	cp.OptionFollowUps = cloneCompositeBotMessages(a.OptionFollowUps)
 	cp.VisualEvidence = a.VisualEvidence.Clone()
 	cp.Links = append([]visualLink(nil), a.Links...)
-	cp.Story = ownCopy(a.Story)
 	if a.From != nil {
 		from := *a.From
 		cp.From = &from

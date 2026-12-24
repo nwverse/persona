@@ -22,6 +22,8 @@ import (
 // botReady is feishu.status with the bot paired and its task reports on.
 var botReady = FeishuStatus{Ready: true, Enabled: true, Owner: "ou_me", Features: FeishuFeatures{Main: true, Cards: true, Reports: true}}
 
+var errLarkDown = errors.New("feishu: 503")
+
 // acceptSend is how one "Please verify" send ends: err without lost did not land; lost landed, but its answer was lost
 // (a timeout), and err is what the caller sees. during, when set, runs while the send is under way (the book unlocked).
 type acceptSend struct {
@@ -100,8 +102,6 @@ func (l *acceptLark) sent() (cards, keys []string) {
 	defer l.mu.Unlock()
 	return append([]string(nil), l.cards...), append([]string(nil), l.keys...)
 }
-
-var errLarkDown = errors.New("feishu: 503")
 
 // retryService is cardlessService with the bot ready and Feishu as given; the task is working on box/s1.
 func retryService(t *testing.T, next ...acceptSend) (*Service, *fakeHub, *acceptLark, string) {

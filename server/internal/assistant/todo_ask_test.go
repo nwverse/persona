@@ -688,22 +688,6 @@ func TestUserCheckSummaryAndEvidenceOnListAndBrief(t *testing.T) {
 }
 
 func TestVerificationDetailsFromOlderAsks(t *testing.T) {
-	const web = "https://hub.example.com"
-	const verdict = "Done: please verify the result"
-	w := awaitingAccept{todo: "trip", machine: "node", session: "worker",
-		review: &TaskReview{Verdict: reviewAccepted, Note: "  The route is ready. "}}
-	for _, tc := range []struct {
-		reason, link, wantSummary, wantLink string
-	}{
-		{"", web + "/s/node/worker?tab=chat", "The route is ready.", ""},
-		{" Checked both routes. ", web + "/todos/trip", "Checked both routes.", ""},
-		{verdict, "https://example.com/team/trips/pull/7", "", "https://example.com/team/trips/pull/7"},
-	} {
-		w.ask = acceptAsk{Reason: tc.reason, Link: tc.link}
-		if summary, link := w.verificationDetails(web, verdict); summary != tc.wantSummary || link != tc.wantLink {
-			t.Errorf("details = %q, %q; want %q, %q", summary, link, tc.wantSummary, tc.wantLink)
-		}
-	}
 	s, _, todo := acceptedForUserCheck(t)
 	before := listedAsk(t, s, todo.ID)
 	s.accept.mu.Lock()

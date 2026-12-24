@@ -429,9 +429,14 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 
 // ---- Privacy / Isolation Gate & Bounded Fail-Open Image Upload ----
 
-// askStructuralPolicyBlocked is the live isolation check: no content model is called here, so
-// spaces, sessions and Just me state are re-evaluated on every redraw even when text is cached.
-func (s *Service) askStructuralPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
+// askPolicyBlocked reports whether task t or its pending ask a must be withheld from outbound
+// Feishu surfaces (including uploading visual evidence to Feishu cloud, embedding visual evidence
+// on Feishu decision cards, and listing tasks on Feishu batch decision cards). It fails closed on
+// track/space isolation (Health/Redact/ConfirmOutbound), store lookup errors (via todoPolicyBlocked),
+// private "Just me" turns across the ask and all bound agents/conversations, and content-level
+// exitPolicy matches (including the story and text inside a.VisualEvidence). The structural checks come
+// first and run live on every redraw: only infotag's successful content tags are ever reused.
+func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
 	hintMachine := ""
 	if a != nil && strings.TrimSpace(a.MachineID) != "" {
 		hintMachine = strings.TrimSpace(a.MachineID)
@@ -478,18 +483,6 @@ func (s *Service) askStructuralPolicyBlocked(ctx context.Context, t Todo, a *acc
 			return true
 		}
 	}
-	return false
-}
-
-// askPolicyBlocked reports whether task t or its pending ask a must be withheld from outbound
-// Feishu surfaces (including uploading visual evidence to Feishu cloud, embedding visual evidence
-// on Feishu decision cards, and listing tasks on Feishu batch decision cards). Structural privacy
-// is always live; only successful content tagging is memoized by exact text and policy context.
-func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
-	if s.askStructuralPolicyBlocked(ctx, t, a) {
-		return true
-	}
-
 	var visualText, storyText string
 	var parts []string
 	if title := strings.TrimSpace(t.Title); title != "" {
@@ -508,9 +501,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		if c := fullCostOfWaiting(a); c != "" {
 			parts = append(parts, c)
 		}
-		if a.Story != nil {
-			storyText = strings.Join([]string{a.Story.Goal, a.Story.WhyNow, a.Story.Impact}, "\n")
-		}
+		storyText = a.Story.PolicyText()
 		for _, o := range a.Options {
 			parts = append(parts, o.Label, o.LeadsTo)
 		}

@@ -44,6 +44,25 @@ func ExpiredQuestionDeadline(a AskTodo) (time.Time, string) {
 	}
 }
 
+// DecisionDeadline is the deadline a decision's to-do shows and what happens at it. Takes: its recommendation can still
+// be taken by default. OwnerOnly: only the owner can decide it. Blocked: its answer is recorded but did not reach the
+// agent, so it has no default and no deadline (#25490).
+func DecisionDeadline(deadline, due time.Time, takes, ownerOnly, blocked bool) (time.Time, string) {
+	switch {
+	case takes && !deadline.IsZero() && due.IsZero() && !blocked:
+		return deadline, DefaultTaken
+	case !ownerOnly && deadline.IsZero():
+		return time.Time{}, ""
+	case blocked || !due.IsZero() && due.Before(deadline):
+		// Handled before its deadline (the owner answered, asked for the background): nothing more happens at it. By the
+		// record, not the clock, so the list stays the same bytes while nothing changes.
+		return time.Time{}, DefaultNever
+	}
+	// It cannot be undone, others will see it, or its default failed at the deadline: the decision still waits past it
+	// and its row says by how long (#18758).
+	return deadline, DefaultNever
+}
+
 // Deadline is a question's deadline and each question's recommended option in question order.
 type Deadline = askroundwire.Deadline
 

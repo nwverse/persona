@@ -330,7 +330,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	nd := (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
-			return findingDropNotice(l, i, o)
+			return decisionformat.FindingDropNotice(l, i, o)
 		}
 		if fu := optionFollowUpMessage(a, i); fu != nil {
 			return formatCompositeFollowUpPlainLine(l, fu)
@@ -396,7 +396,8 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 		Choice:   decisionText(choice), Reason: clip(oneLine(leadsTo), 600),
 		Source: db.DecisionManual, CreatedAt: at,
 	}
-	if len(drops) > 0 || !structured && row.Choice == "Drop" {
+	grantedDrop := len(drops) > 0 || !structured && row.Choice == "Drop"
+	if grantedDrop {
 		row.DropsFindings = slices.Clone(drops)
 		row.SourceMessage = findingOwnerDecisionPrefix + row.ID
 		row.Reason = cmp.Or(row.Reason, "The owner chose Drop for this investigation finding.")
@@ -416,19 +417,9 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 	s.deadlineAnswered(ctx, id, a.AskedAt)
 	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
 	completeDismissal()
-	finding, _ := taskapp.FindingDropNames(a.Reason)
-	if structured {
-		if len(drops) == 0 {
-			drops = findingDropScope(a.Options)
-		}
-		finding = strings.Join(drops, ", ")
-	}
-	l := s.botLang(ctx)
 	s.signal(superviseSignal{
 		Todo: id, Kind: sigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: i18n.T(l, "assistant-reports.finding_drop_to_supervisor", i18n.Args{
-			"finding": finding, "decision": row.ID, "option": clip(oneLine(choice), 120),
-		}),
+		Detail: taskapp.FindingNotice(s.botLang(ctx), a.Reason, a.Options, row, grantedDrop),
 	})
 	return acceptResult{taken: true, supervisorHandled: true}, nil
 }

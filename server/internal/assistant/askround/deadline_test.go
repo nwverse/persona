@@ -109,3 +109,28 @@ func TestExpiredQuestionDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestDecisionDeadline(t *testing.T) {
+	at := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	before, after := at.Add(-time.Hour), at.Add(time.Hour)
+	for _, tc := range []struct {
+		name                      string
+		deadline, due             time.Time
+		takes, ownerOnly, blocked bool
+		want                      time.Time
+		wantDefault               string
+	}{
+		{name: "none"},
+		{name: "none, owner only", ownerOnly: true, wantDefault: askround.DefaultNever},
+		{name: "taken at the deadline", deadline: at, takes: true, ownerOnly: true, want: at, wantDefault: askround.DefaultTaken},
+		{name: "cannot be taken", deadline: at, want: at, wantDefault: askround.DefaultNever},
+		{name: "default failed at the deadline", deadline: at, due: at, takes: true, want: at, wantDefault: askround.DefaultNever},
+		{name: "reminded after it", deadline: at, due: after, want: at, wantDefault: askround.DefaultNever},
+		{name: "handled before it", deadline: at, due: before, takes: true, wantDefault: askround.DefaultNever},
+		{name: "answer blocked", deadline: at, takes: true, blocked: true, wantDefault: askround.DefaultNever},
+	} {
+		if got, def := askround.DecisionDeadline(tc.deadline, tc.due, tc.takes, tc.ownerOnly, tc.blocked); !got.Equal(tc.want) || def != tc.wantDefault {
+			t.Errorf("%s: %v %q, want %v %q", tc.name, got, def, tc.want, tc.wantDefault)
+		}
+	}
+}

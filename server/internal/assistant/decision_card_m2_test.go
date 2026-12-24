@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"html"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -20,6 +22,25 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
+
+// storyFields are a notification story's ledger fields, which a workspace.StoryNotice keeps to itself.
+type storyFields struct {
+	Goal            string    `json:"goal"`
+	WhyNow          string    `json:"why_now"`
+	Impact          string    `json:"impact"`
+	SourceRevision  string    `json:"source_revision"`
+	DecisionAskedAt time.Time `json:"decision_asked_at,omitzero"`
+	Scene           string    `json:"scene"`
+}
+
+func storyNotice(t *testing.T, fields storyFields) *workspace.StoryNotice {
+	notice := pureCoreJSON[workspace.StoryNotice](t, mustJSON(fields))
+	return &notice
+}
+
+func storyFieldsOf(t *testing.T, notice *workspace.StoryNotice) storyFields {
+	return pureCoreJSON[storyFields](t, mustJSON(notice))
+}
 
 // TestDecisionCardM2WorstCaseFirstScreenAndCollapsible tests a synthetic worst-case decision card
 // across en, zh-Hans, and ja: 3 verbose options, long verification metrics, raw evidence URL,
@@ -443,12 +464,9 @@ func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 			{Label: "Hold", LeadsTo: "Keeps paused."},
 		},
 		CostOfWaiting: "Delays next run.",
-		Story: &taskStoryNotice{
-			Goal: "Keep the nightly rollout safe", WhyNow: "The next rollout window is tonight",
-			Impact: "Delays next run.", SourceRevision: "9", Scene: "/todos/" + todo.ID,
-		},
-		Link:    "https://code.example.com/team/service-alpha/-/merge_requests/102",
-		AskedAt: now.Add(-time.Minute), AcceptedAt: now, Chosen: "Enable", OptionTaken: true,
+		Story:         storyNotice(t, storyFields{Goal: "Keep the nightly rollout safe", WhyNow: "The next rollout window is tonight", Impact: "Delays next run."}),
+		Link:          "https://code.example.com/team/service-alpha/-/merge_requests/102",
+		AskedAt:       now.Add(-time.Minute), AcceptedAt: now, Chosen: "Enable", OptionTaken: true,
 	}
 	js := s.conclusionCard(context.Background(), todo, ask).JSON()
 	if err := botcard.ValidateOverflowActions(js); err != nil {
@@ -505,7 +523,7 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 		}
 		attempts = append(attempts, attempt{card: in.Card, uuid: in.UUID})
 		if len(attempts) == 1 {
-			return nil, errLarkDown // the provider outcome is lost; the durable ask survives
+			return nil, errors.New("feishu: 503") // the provider outcome is lost; the durable ask survives
 		}
 		return map[string]any{"message_id": "om_decision_retry"}, nil
 	})
@@ -514,7 +532,7 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	if a == nil || a.Story == nil || a.MessageID != "" {
 		t.Fatalf("decision after lost post = %+v, want a pending cardless ask with story", a)
 	}
-	wantStory := *a.Story
+	wantStory := storyFieldsOf(t, a.Story)
 	webResponse := serve(s, http.MethodGet, "/api/v1/todos/"+todo.ID+"/journey", "")
 	if webResponse.Code != http.StatusOK {
 		t.Fatalf("read Web Journey story: %d %s", webResponse.Code, webResponse.Body.String())
@@ -549,10 +567,7 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	s.accept.mu.Unlock()
 	s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 	restored := askOf(s, todo.ID)
-	if restored == nil || restored.Story == nil || restored.MessageID != "om_decision_retry" ||
-		restored.Story.SourceRevision != wantStory.SourceRevision || restored.Story.Goal != wantStory.Goal ||
-		restored.Story.WhyNow != wantStory.WhyNow || restored.Story.Impact != wantStory.Impact ||
-		!restored.Story.DecisionAskedAt.Equal(wantStory.DecisionAskedAt) {
+	if restored == nil || restored.Story == nil || restored.MessageID != "om_decision_retry" || storyFieldsOf(t, restored.Story) != wantStory {
 		t.Fatalf("restored decision = %+v, want the same story semantics and one delivered retry", restored)
 	}
 	s.retryAcceptance(a.AskedAt.Add(20 * time.Minute))
@@ -563,59 +578,6 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 		if !strings.Contains(attempts[1].card, want) {
 			t.Errorf("retried decision card lacks %q: %s", want, attempts[1].card)
 		}
-	}
-}
-
-func TestTaskStoryNoticeKeepsUnknownAndRevision(t *testing.T) {
-	at := time.Unix(1_700_000_200, 0).UTC()
-	todo := Todo{ID: "todo_story", Title: "Task title", StateRevision: 12, UpdatedAt: at, Brief: &TaskBrief{
-		briefRecord: briefRecord{Goal: "Ship the owner-visible result", Reason: "The release is waiting"},
-	}}
-	story := taskStoryNoticeOf(todo)
-	if story == nil || story.Goal != "Ship the owner-visible result" || story.WhyNow != "The release is waiting" ||
-		story.SourceRevision != "12" || !story.AsOf.Equal(at) || story.Scene != "/todos/todo_story" {
-		t.Fatalf("task story = %+v", story)
-	}
-	decision := decisionStoryNoticeOf(todo, &acceptAsk{CostOfWaiting: "Verification slips"})
-	if decision.Impact != "Verification slips" {
-		t.Fatalf("decision story = %+v", decision)
-	}
-	unknown := taskStoryNoticeOf(Todo{ID: "todo_unknown"})
-	if unknown == nil || unknown.Goal != "" || unknown.WhyNow != "" || unknown.text(i18n.En) != "" {
-		t.Fatalf("missing history invented story context: %+v", unknown)
-	}
-	sharedUnknown := taskStoryNoticeFromShared(&assistantwire.TodoStory{
-		Task: assistantwire.TodoStoryTask{ID: assistantwire.TodoJourneyID("todo_unknown"), Title: "Known title", TitleKnown: true},
-		Goal: assistantwire.TodoStoryText{Known: false}, SourceRevision: "shared-unknown",
-	})
-	if sharedUnknown == nil || sharedUnknown.Goal != "" || sharedUnknown.SourceRevision != "shared-unknown" {
-		t.Fatalf("unknown shared goal fell back to task title: %+v", sharedUnknown)
-	}
-}
-
-func TestTaskStoryNoticeLegacyFallback(t *testing.T) {
-	needsLarkLayer(t)
-	s, _, _, _, _ := conclusionService(t, false)
-	at := time.Unix(1_700_000_300, 0).UTC()
-	legacy := Todo{ID: "todo_not_in_shared_projection", Title: "Legacy title", StateRevision: 12, UpdatedAt: at, Brief: &TaskBrief{
-		briefRecord: briefRecord{Goal: "Legacy goal", Reason: "Legacy reason"},
-	}}
-	story := s.taskStoryNoticeFor(context.Background(), legacy)
-	if story == nil || story.Goal != "Legacy goal" || story.WhyNow != "Legacy reason" || story.SourceRevision != "12" || story.Scene != "/todos/"+legacy.ID {
-		t.Fatalf("legacy task fallback = %+v", story)
-	}
-	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: at, CostOfWaiting: "Legacy impact", Recommend: "Approve"}
-	decision := s.decisionStoryNoticeFor(context.Background(), legacy, &ask)
-	if decision == nil || decision.Impact != "Legacy impact" || decision.SourceRevision != "12" || !decision.DecisionAskedAt.Equal(at) {
-		t.Fatalf("legacy decision fallback = %+v", decision)
-	}
-}
-
-func TestDecisionResolvedNoteDoesNotCreditWithdrawalToOwner(t *testing.T) {
-	at := time.Unix(1_700_000_275, 0).UTC()
-	note := decisionResolvedNote(i18n.En, time.UTC, &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AcceptedAt: at, WithdrawnAt: at})
-	if !strings.Contains(note, "Withdrawn by the requester") || strings.Contains(note, "Decided by you") {
-		t.Fatalf("withdrawn decision note = %q", note)
 	}
 }
 
@@ -637,7 +599,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 		CostOfWaitingFull: "One full release window", Deadline: at.Add(time.Hour), Reversible: true,
 		Options: []DecisionOption{{Label: "Hold", LeadsTo: "Wait"}, {Label: "Ship", LeadsTo: "Release"}}}
 	prepared := s.decisionStoryNoticeFor(ctx, *cur, &ask)
-	if prepared == nil || prepared.SourceRevision == "" {
+	if prepared == nil || storyFieldsOf(t, prepared).SourceRevision == "" {
 		t.Fatalf("prepared story = %+v", prepared)
 	}
 	s.accept.mu.Lock()
@@ -655,7 +617,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shared == nil || shared.SourceRevision != prepared.SourceRevision {
+	if shared == nil || shared.SourceRevision != storyFieldsOf(t, prepared).SourceRevision {
 		t.Fatalf("prepared/persisted revisions diverged: prepared=%+v persisted=%+v", prepared, shared)
 	}
 	gotPending, _ := json.Marshal(shared.PendingDecision.Ask)
@@ -681,7 +643,7 @@ func TestDecisionStoryPrivacyChecksTextBeyondLongNotes(t *testing.T) {
 	cur.Notes = strings.Repeat("Ordinary project notes. ", 100)
 	const goal = "Story goal after the combined-text clipping boundary"
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(),
-		Story: &taskStoryNotice{Goal: goal, WhyNow: "Story why", Impact: "Story impact"}}
+		Story: storyNotice(t, storyFields{Goal: goal, WhyNow: "Story why", Impact: "Story impact"})}
 	_ = s.askPolicyBlocked(context.Background(), cur, &ask)
 	f.mu.Lock()
 	calls := append([]modelCall(nil), f.infoTagAsked...)
@@ -699,7 +661,7 @@ func TestDecisionStoryRedrawCachesContentPolicy(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	s.noInfoTag = false
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
-		Story: &taskStoryNotice{Goal: "Safe goal"}}
+		Story: storyNotice(t, storyFields{Goal: "Safe goal"})}
 	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") {
 		t.Fatalf("first render lost safe story: %s", js)
 	}
@@ -720,7 +682,7 @@ func TestDecisionStoryRedrawDoesNotCacheTaggingFailure(t *testing.T) {
 	f.infoTagFails = true
 	f.mu.Unlock()
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
-		Story: &taskStoryNotice{Goal: "Safe goal"}}
+		Story: storyNotice(t, storyFields{Goal: "Safe goal"})}
 	_ = s.decisionConclusionCard(context.Background(), todo, ask).JSON()
 	calls := f.infoTagCalls()
 	_ = s.decisionConclusionCard(context.Background(), todo, ask).JSON()
@@ -734,7 +696,7 @@ func TestDecisionStoryRedrawSeesNewlyAvailableTaggingModel(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	s.noInfoTag = true
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
-		Story: &taskStoryNotice{Goal: "Safe until checked"}}
+		Story: storyNotice(t, storyFields{Goal: "Safe until checked"})}
 	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe until checked") {
 		t.Fatalf("initial card without a tagging model lost the story: %s", js)
 	}
@@ -753,21 +715,23 @@ func TestDecisionStoryRedrawSeesNewlyAvailableTaggingModel(t *testing.T) {
 	}
 }
 
+// A space that turned private since the last draw withholds the story and the visual evidence, and only them.
 func TestDecisionStoryRedrawRechecksStructuralPrivacy(t *testing.T) {
 	needsLarkLayer(t)
 	s, _, todo, _, _ := conclusionService(t, false)
-	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
-		Story:          &taskStoryNotice{Goal: "Safe goal"},
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Approve safe update?",
+		Story:          storyNotice(t, storyFields{Goal: "Sensitive story goal", WhyNow: "Sensitive story why", Impact: "Sensitive story impact"}),
 		VisualEvidence: &visualEvidence{Metrics: []visualMetricRow{{Metric: "Visible metric", Before: "1", After: "2"}}}}
-	if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") || !strings.Contains(js, "Visible metric") {
-		t.Fatalf("clean initial card lost story/visual evidence: %s", js)
-	}
+	clean := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
 	todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
-	js := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
-	for _, private := range []string{"Safe goal", "Visible metric"} {
-		if strings.Contains(js, private) {
-			t.Fatalf("redraw ignored the new Health space and leaked %q: %s", private, js)
+	private := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
+	for _, text := range []string{"Sensitive story goal", "Sensitive story why", "Sensitive story impact", "Visible metric"} {
+		if !strings.Contains(clean, text) || strings.Contains(private, text) {
+			t.Errorf("%q: on the clean card %t, want true; after the Health space %t, want false", text, strings.Contains(clean, text), strings.Contains(private, text))
 		}
+	}
+	if !strings.Contains(private, "Approve safe update?") {
+		t.Fatalf("privacy gate removed the existing safe decision instead of only its story: %s", private)
 	}
 }
 
@@ -781,7 +745,7 @@ func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
 	cur := todoNow(s, todo.ID)
 	cur.Images = []TodoImage{{ID: "private-image", Name: "Private health label.png"}}
 	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Approve update?",
-		Story: &taskStoryNotice{Goal: "Safe goal"}}
+		Story: storyNotice(t, storyFields{Goal: "Safe goal"})}
 	_ = s.postAsk(context.Background(), cur, ask)
 	cards := posts()
 	if len(cards) != 1 {
@@ -789,27 +753,6 @@ func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
 	}
 	if strings.Contains(cards[0], "Private health label.png") {
 		t.Fatalf("card exposed a newly attached private image label: %s", cards[0])
-	}
-}
-
-func TestDecisionStoryHonorsOutboundPrivacy(t *testing.T) {
-	needsLarkLayer(t)
-	s, _, todo, _, _ := conclusionService(t, false)
-	todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
-	ask := acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Headline: "Approve safe update?", Reason: "Approve safe update?", AskedAt: time.Now().UTC(),
-		Story: &taskStoryNotice{
-			Goal: "Sensitive story goal", WhyNow: "Sensitive story why", Impact: "Sensitive story impact", Scene: "/todos/" + todo.ID,
-		},
-	}
-	js := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
-	for _, private := range []string{"Sensitive story goal", "Sensitive story why", "Sensitive story impact"} {
-		if strings.Contains(js, private) {
-			t.Errorf("privacy-blocked decision leaked %q: %s", private, js)
-		}
-	}
-	if !strings.Contains(js, "Approve safe update?") {
-		t.Fatalf("privacy gate removed the existing safe decision instead of only its story: %s", js)
 	}
 }
 

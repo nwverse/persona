@@ -147,31 +147,6 @@ func acceptedNote(l i18n.Lang, a *acceptAsk) string {
 	return i18n.T(l, "assistant-reports.accepted")
 }
 
-// decisionResolvedNote keeps the existing what/outcome note and adds who resolved it and when.
-// AcceptedAt and the actor flags come from the durable decision round, never from card prose.
-func decisionResolvedNote(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
-	note := acceptedNote(l, a)
-	if !decideAsk(a) || a.AcceptedAt.IsZero() {
-		return note
-	}
-	whoKey := "decision_resolved_by_owner"
-	switch {
-	case !a.WithdrawnAt.IsZero():
-		whoKey = "decision_resolved_withdrawn"
-	case a.ByDefault:
-		whoKey = "decision_resolved_by_default"
-	case a.Superseded, a.BySupervisor:
-		whoKey = "decision_resolved_by_supervisor"
-	case a.AgentReply != nil && a.AgentReply.Handled:
-		whoKey = "decision_resolved_by_agent"
-	}
-	when := a.AcceptedAt.In(loc).Format("2006-01-02 15:04")
-	resolved := i18n.T(l, "assistant-reports.decision_resolved_at", i18n.Args{
-		"who": i18n.T(l, "assistant-reports."+whoKey), "when": when,
-	})
-	return strings.Join([]string{note, resolved}, "\n")
-}
-
 // conclusionCard is a conclusion's card: for non-decision outcomes, the verdict line, the link, and "Got it";
 // for decisions (outcomeDecide), a dedicated decision header/tag, concise first-screen headline and compact
 // options (strictly bounded so primary buttons stay in the mobile first screen), and a collapsed detail panel
@@ -257,15 +232,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		color, tagColor = botcard.Grey, botcard.Neutral
 	}
 	delivery := currentDelivery(t)
-	story := a.Story
-	if story == nil {
-		story = s.decisionStoryNoticeFor(ctx, t, &a)
+	if a.Story == nil {
+		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
 	}
-	policyAsk := a
-	policyAsk.Story = story
-	policyBlocked := s.askPolicyBlocked(ctx, t, &policyAsk)
+	policyBlocked := s.askPolicyBlocked(ctx, t, &a)
 	if policyBlocked {
-		story = nil
+		a.Story = nil
 	}
 	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
 		Tag(i18n.T(l, "assistant-reports.tag_decision"), tagColor)
@@ -290,7 +262,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 	}
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
-	c.Note(story.text(l))
+	c.Note(a.Story.Text(l))
 
 	optionsNeedDetail := hasOptionLeadsOverflow(&a)
 	var clippedRecommend string
@@ -314,7 +286,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	// Never fit consent scope into the truncated option preview or folded evidence.
 	for i, o := range a.Options {
 		if len(o.DropsFindings) > 0 {
-			c.Markdown(botcard.EscapeMarkdown(findingDropNotice(l, i, o)))
+			c.Markdown(botcard.EscapeMarkdown(decisionformat.FindingDropNotice(l, i, o)))
 		}
 	}
 
@@ -360,10 +332,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return false
 	}
 	deadlineShownInMeta := tryMeta(deadlineLine)
-	costShownInMeta := false
-	if story == nil || story.Impact == "" {
-		costShownInMeta = tryMeta(costLine)
-	}
+	costShownInMeta := !a.Story.HasImpact() && tryMeta(costLine)
 	tryMeta(visualCue)
 	tryMeta(originShort)
 	if len(metaParts) > 0 {
@@ -450,7 +419,8 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 
 	if !a.AcceptedAt.IsZero() {
-		noteText := decisionResolvedNote(l, loc, &a)
+		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault,
+			a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
 		appendTail := func(dst *botcard.Card) {
 			dst.Note(noteText)
 			appendLinksTo(dst)

@@ -147,8 +147,8 @@ func TestDecisionButtonReceiptMatchesCard(t *testing.T) {
 			mu.Unlock()
 			if len(cards) == 0 || !strings.Contains(cards[len(cards)-1], want) {
 				t.Errorf("refreshed card lacks %q: %v", want, cards)
-			} else if wantStory.Goal != "" && !strings.Contains(cards[len(cards)-1], wantStory.Goal) {
-				t.Errorf("refreshed card lost story goal %q: %v", wantStory.Goal, cards)
+			} else if goal := storyFieldsOf(t, &wantStory).Goal; !strings.Contains(cards[len(cards)-1], goal) {
+				t.Errorf("refreshed card lost story goal %q: %v", goal, cards)
 			}
 			s.accept.mu.Lock()
 			s.accept.asks = nil

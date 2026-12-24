@@ -200,24 +200,14 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 	if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) || ownerDecisionReturned(t.Supervision) {
 		return
 	}
-	s.prepareDecisionTodoImages(t, a)
-	visualUpdated := s.prepareVisualEvidence(ctx, t, a)
-	storyUpdated := decideAsk(a)
-	if storyUpdated {
-		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
-	}
+	visualUpdated := s.prepareAskCard(ctx, t, a)
 	mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, *a, true), askSummary(s.botLang(ctx), a), "")
 	if err != nil {
-		if visualUpdated || storyUpdated {
+		if visualUpdated || decideAsk(a) {
 			b := &s.accept
 			b.mu.Lock()
 			if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(a.AskedAt) {
-				if visualUpdated {
-					cur.VisualEvidence = a.VisualEvidence.Clone()
-				}
-				if storyUpdated {
-					cur.Story = ownCopy(a.Story)
-				}
+				cur.keepPrepared(a, visualUpdated)
 				s.saveAcceptLocked(ctx)
 			}
 			b.mu.Unlock()
@@ -228,12 +218,7 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 	b := &s.accept
 	b.mu.Lock()
 	if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(a.AskedAt) {
-		if visualUpdated {
-			cur.VisualEvidence = a.VisualEvidence.Clone()
-		}
-		if storyUpdated {
-			cur.Story = ownCopy(a.Story)
-		}
+		cur.keepPrepared(a, visualUpdated)
 		cur.Messages = append(cur.Messages, mid)
 		s.saveAcceptLocked(ctx)
 	}

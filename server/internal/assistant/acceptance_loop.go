@@ -211,25 +211,15 @@ func (s *Service) retryAcceptance(now time.Time) {
 			}
 			cp := copyAcceptAsk(a)
 			b.mu.Unlock()
-			s.prepareDecisionTodoImages(t, &cp)
-			visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
-			storyUpdated := decideAsk(&cp)
-			if storyUpdated {
-				cp.Story = s.decisionStoryNoticeFor(ctx, t, &cp)
-			}
+			visualUpdated := s.prepareAskCard(ctx, t, &cp)
 			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 			if err != nil {
 				// Persist newly uploaded img_keys and the refreshed story even when the card post
 				// fails transiently, so the next retry uses the same evidence and current context.
-				if visualUpdated || storyUpdated {
+				if visualUpdated || decideAsk(&cp) {
 					b.mu.Lock()
 					if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
-						if visualUpdated {
-							cur.VisualEvidence = cp.VisualEvidence.Clone()
-						}
-						if storyUpdated {
-							cur.Story = ownCopy(cp.Story)
-						}
+						cur.keepPrepared(&cp, visualUpdated)
 						s.saveAcceptLocked(ctx)
 					}
 					b.mu.Unlock()
@@ -240,12 +230,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Lock()
 			var done *acceptAsk
 			if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
-				if visualUpdated {
-					a.VisualEvidence = cp.VisualEvidence.Clone()
-				}
-				if storyUpdated {
-					a.Story = ownCopy(cp.Story)
-				}
+				a.keepPrepared(&cp, visualUpdated)
 				a.MessageID, a.Messages = mid, append(a.Messages, mid)
 				if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {
 					c := copyAcceptAsk(a) // passed while the card went out: it says so too (one passed before says so already)

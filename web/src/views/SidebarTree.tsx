@@ -5,6 +5,7 @@ import { SidebarOrderMark } from "./SidebarOrderMark";
 import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
+import { useActiveAgentsView } from "../lib/looks";
 import { engineName } from "../lib/engine-names";
 import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { filedSessionRoute } from "../lib/filed-session-route";
@@ -1145,6 +1146,9 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the tab is read from `latest`; its key names the tab
     [onNodeMenu, tab.key],
   );
+  // Running now (#16898): the herdr tab name and the Agent session name each get their own line instead of competing
+  // for one line; the default list keeps its inline tab prefix.
+  const stacked = useActiveAgentsView();
   const row = (
     <SessionRow
       s={tab.lead}
@@ -1157,7 +1161,8 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
       // a long tab name stops at 40% of the line, truncated, so it never runs under the "N agents" button (endRoom) or
       // hides the agent's title, and a long title never hides it either (SessionRow)
       prefix={tab.label}
-      prefixClass="min-w-0 truncate text-[11.5px] text-ink-3 tabular-nums"
+      prefixClass={stacked ? "block line-clamp-2 whitespace-normal break-words text-submeta leading-4 text-ink-3 tabular-nums" : "min-w-0 truncate text-[11.5px] text-ink-3 tabular-nums"}
+      stackPrefix={stacked}
       showTodoTag={single}
       onMenu={single ? onRowMenu : onTabMenu}
       menuLabel={single ? undefined : t("sidebar.tab_actions")}

@@ -120,7 +120,11 @@ func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	sess := agentSession()
 	sess.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "Need the owner to approve access"}
 	head, text := doneAlertIn(i18n.En, sess, false)
-	notice := ft.s.taskStoryNoticeFor(ctx, todoNow(ft.s, todo.ID))
+	notice := pureCoreJSON[struct {
+		Goal           string `json:"goal"`
+		WhyNow         string `json:"why_now"`
+		SourceRevision string `json:"source_revision"`
+	}](t, mustJSON(taskWorkspaceOf(ft.s).TaskStoryNotice(ctx, journeyTodo{t: todoNow(ft.s, todo.ID)})))
 	webResponse := serve(ft.s, http.MethodGet, "/api/v1/todos/"+todo.ID+"/journey", "")
 	if webResponse.Code != http.StatusOK {
 		t.Fatalf("read Web blocker story: %d %s", webResponse.Code, webResponse.Body.String())
@@ -129,7 +133,7 @@ func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	if err := json.Unmarshal(webResponse.Body.Bytes(), &projected); err != nil {
 		t.Fatal(err)
 	}
-	if notice == nil || projected.Story == nil || notice.SourceRevision == "" || notice.SourceRevision != projected.Story.SourceRevision ||
+	if projected.Story == nil || notice.SourceRevision == "" || notice.SourceRevision != projected.Story.SourceRevision ||
 		notice.Goal != projected.Story.Goal.Text || notice.WhyNow != projected.Story.Origin.Reason {
 		t.Fatalf("blocker Web/Feishu story diverged: Web=%+v Feishu=%+v", projected.Story, notice)
 	}

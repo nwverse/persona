@@ -214,6 +214,17 @@ func TestFindingHelpers(t *testing.T) {
 	if !FindingCriteriaSupervisorMet(met) || !FindingActionMet(met, next) {
 		t.Fatal("supervisor-verified met criterion was rejected")
 	}
+	oldAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cycleAt := oldAt.Add(time.Minute)
+	dated := []db.TodoCriterion{{Criterion: next, State: "met", Evidence: "checked", At: &oldAt, By: "supervisor:conv1"}}
+	if FindingActionMetSince(dated, next, &cycleAt, nil) || FindingActionMetSince(dated, next, nil, &cycleAt) ||
+		FindingCriteriaSupervisorMetSince(dated, &cycleAt, nil) || FindingActionMetSince(met, next, &cycleAt, nil) {
+		t.Fatal("stale or undated criterion passed reopened/resumed cycle check")
+	}
+	fresh := []db.TodoCriterion{{Criterion: next, State: "met", Evidence: "rechecked", At: &cycleAt, By: "supervisor:conv1"}}
+	if !FindingActionMetSince(fresh, next, &cycleAt, &cycleAt) || !FindingCriteriaSupervisorMetSince(fresh, &cycleAt, &cycleAt) {
+		t.Fatal("fresh reopened/resumed criterion was rejected")
+	}
 	if FindingCriteriaSupervisorMet(nil) || FindingActionMet([]db.TodoCriterion{{Criterion: next, State: "met", Evidence: "checked", By: "agent"}}, next) {
 		t.Fatal("non-supervisor or empty criteria unexpectedly passed")
 	}
@@ -422,5 +433,65 @@ func TestOwnerCancellationAndDeletedAbandonmentHelpers(t *testing.T) {
 	}
 	if got := FormatCloseoutBoundCriteria([]string{"  ", "Check logs", "Verify fix"}); got != "(2) Check logs; Verify fix" {
 		t.Fatalf("FormatCloseoutBoundCriteria = %q", got)
+	}
+}
+
+func TestUpdateDeletedOwnerAbandonment(t *testing.T) {
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	active := db.TodoDecisionRow{
+		ID: "d1", TodoID: "child", Choice: "Stop work",
+		Source: db.DecisionCard, SourceMessage: "m1", SourceMachine: "box", SourceSession: "s1",
+		CreatedAt: base,
+	}
+	superseded := active
+	superseded.SupersededBy = "d2"
+	readErr := fmt.Errorf("transient decision read error")
+
+	// Covered finding without abandonment skips cleanly without reading decisions.
+	var deleted map[string]string
+	reads := 0
+	loadOK := func() ([]db.TodoDecisionRow, error) {
+		reads++
+		return []db.TodoDecisionRow{active}, nil
+	}
+	changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, db.TodoDecisionRow{}, base, nil, true, loadOK)
+	if err != nil || changed || reads != 0 || len(deleted) != 0 {
+		t.Fatalf("covered without abandonment = (%v, %v, reads=%d, deleted=%v), want (false, nil, 0, empty)", changed, err, reads, deleted)
+	}
+
+	// Uncovered finding without abandonment fails closed.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, db.TodoDecisionRow{}, base, nil, false, loadOK); err == nil || changed {
+		t.Fatalf("uncovered without abandonment = (%v, %v), want error", changed, err)
+	}
+
+	// Transient read failure propagates error and does not mutate deleted map.
+	loadFail := func() ([]db.TodoDecisionRow, error) { return nil, readErr }
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadFail); err != readErr || changed || len(deleted) != 0 {
+		t.Fatalf("transient read failure = (%v, %v, deleted=%v), want (false, readErr, empty)", changed, err, deleted)
+	}
+
+	// Inactive abandonment fails closed when uncovered, but skips cleanly when covered.
+	loadSuperseded := func() ([]db.TodoDecisionRow, error) { return []db.TodoDecisionRow{superseded}, nil }
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadSuperseded); err == nil || changed {
+		t.Fatalf("inactive uncovered = (%v, %v), want error", changed, err)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, true, loadSuperseded); err != nil || changed {
+		t.Fatalf("inactive covered = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Active abandonment writes marker once and is idempotent on repeat.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadOK); err != nil || !changed || deleted["child"] != active.ID {
+		t.Fatalf("active archive = (%v, %v, deleted=%v), want (true, nil, d1)", changed, err, deleted)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadOK); err != nil || changed {
+		t.Fatalf("repeat archive = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Rollback (mark=false) removes marker without touching loadDecisions.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", false, active, base, nil, false, loadFail); err != nil || !changed || len(deleted) != 0 {
+		t.Fatalf("rollback = (%v, %v, deleted=%v), want (true, nil, empty)", changed, err, deleted)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", false, active, base, nil, false, loadFail); err != nil || changed {
+		t.Fatalf("repeat rollback = (%v, %v), want (false, nil)", changed, err)
 	}
 }

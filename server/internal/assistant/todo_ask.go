@@ -1,21 +1,19 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -103,34 +101,11 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 	if w.ask.Conclusion {
 		return "", ""
 	}
-	summary = strings.TrimSpace(w.ask.Reason)
-	var reviewedLink string
+	summaries, links := []string{w.ask.Reason}, []string{w.ask.Link}
 	if r := w.review; r != nil {
-		summary = cmp.Or(summary, strings.TrimSpace(r.Reason), strings.TrimSpace(r.Note))
-		reviewedLink = r.Link
+		summaries, links = append(summaries, r.Reason, r.Note), []string{r.Link, w.ask.Link}
 	}
-	if summary == strings.TrimSpace(verdict) {
-		summary = ""
-	}
-	for _, raw := range []string{reviewedLink, w.ask.Link} {
-		link = askEvidenceLink(raw, web, w.todo)
-		if link == "" {
-			continue
-		}
-		u, _ := url.Parse(link) // askEvidenceLink has validated it.
-		path := strings.TrimRight(u.EscapedPath(), "/")
-		if path == "/todos" && u.Query().Get("id") == w.todo {
-			continue // An older hub linked to a task with a query parameter.
-		}
-		u.RawQuery, u.Fragment, u.ForceQuery = "", "", false
-		target := strings.TrimRight(u.String(), "/")
-		if isSelfTodoLink := cardreport.IsSelfTodoLink(target, web, w.todo); isSelfTodoLink || (w.session != "" &&
-			(target == sessionLink(web, w.machine, w.session, false) || (web == "" && path == deeplink.Session(w.machine, w.session)))) {
-			continue
-		}
-		return summary, link
-	}
-	return summary, ""
+	return cardreport.VerificationDetails(summaries, links, verdict, web, w.todo, w.machine, w.session)
 }
 
 // todoAsks are the open asks by to-do id, in the request's language: the ones the briefing lists (not passed, not ended,
@@ -216,17 +191,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		a.ForBriefing = w.ask.ForBriefing
 		a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
 		if hasFindingDropOption(a.Options) {
-			a.Options = slices.Clone(a.Options)
-			for i, o := range a.Options {
-				if len(o.DropsFindings) > 0 {
-					// Old rows read leads_to, text-only readers use question. Keep
-					// the exact notice so structured rows can omit only our copies.
-					notice := findingDropNotice(l, i, o)
-					a.Options[i].FindingDropNotice = notice
-					a.Options[i].LeadsTo = notice + "\n" + o.LeadsTo
-					a.Question += "\n\n" + notice
-				}
-			}
+			a.Options, a.Question = decisionformat.NoteFindingDrops(l, a.Options, a.Question)
 		}
 		if w.ask.Answer == nil {
 			a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
@@ -241,21 +206,8 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		switch {
-		case !findingDropCard(w.ask.Reason, w.ask.Options) && !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
-			a.Deadline, a.Default = w.ask.Deadline, defaultTaken
-		case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
-			// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
-			// default did not reach the agent, or its answer is recorded (blocked: no default and no deadline, #25490).
-			a.Default = defaultNever
-			// Kept once handled at or after it (the reminder, a default that failed there): the decision still waits and
-			// its row says by how long (#18758). One handled before it (the owner answered, asked for the background) has
-			// nothing more to happen at it and stays unlisted. By the record, not the clock, so the list stays the same
-			// bytes while nothing changes.
-			if d := w.ask.Deadline; !d.IsZero() && !answerBlocked(&w.ask) && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
-				a.Deadline = d
-			}
-		}
+		takes := !findingDropCard(w.ask.Reason, w.ask.Options) && w.ask.Reversible && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents)
+		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", answerBlocked(&w.ask))
 	}
 	a.Risk = askRisk(&w.ask, agents)
 	return a

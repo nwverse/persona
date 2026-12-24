@@ -55,6 +55,39 @@ func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want
 	return h.s.todoRunSessions(ctx, machine, want)
 }
 
+// decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story
+// and the Web's keep one revision before and after the round's claim is saved.
+func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptAsk) *workspace.StoryNotice {
+	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
+		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
+	if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+		round.review = r
+	}
+	return taskWorkspaceOf(s).DecisionStoryNotice(ctx, journeyTodo{t: s.withBrief(t)},
+		journey.PendingDecision(s.projectTodoAsk(ctx, s.location(ctx), round)), a.AskedAt, a.CostOfWaiting)
+}
+
+// prepareAskCard readies ask a for a card, the to-do's images and their labels before the story the privacy check
+// reads with them. It says whether the visual evidence changed; a decision's story is always the current one.
+func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptAsk) (visualUpdated bool) {
+	s.prepareDecisionTodoImages(t, a)
+	visualUpdated = s.prepareVisualEvidence(ctx, t, a)
+	if decideAsk(a) {
+		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
+	}
+	return visualUpdated
+}
+
+// keepPrepared keeps on the ledger's ask what prepareAskCard readied on its copy, whether or not the card went out.
+func (a *acceptAsk) keepPrepared(prepared *acceptAsk, visualUpdated bool) {
+	if visualUpdated {
+		a.VisualEvidence = prepared.VisualEvidence.Clone()
+	}
+	if decideAsk(prepared) {
+		a.Story = prepared.Story
+	}
+}
+
 type mergeTrainTiming struct {
 	QueuedAt time.Time `json:"queued_at"`
 	LeftAt   time.Time `json:"left_at,omitzero"`
