@@ -114,7 +114,8 @@ import type { GlideOptions } from "../../chat/glide";
 import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "../../chat/CollapsedComposerModel";
-import { agentCommands, canClearTerminalSession, canRequestTerminalClear } from "../../../lib/composer-commands";
+import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUseGoalCommand } from "../../../lib/composer-commands";
+import { goalCommand } from "../../../lib/goal-command";
 import { compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
 import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type OutgoingPayload } from "../../../lib/compact-resend";
@@ -4917,7 +4918,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
       const clear = clears || directionClear.available
         ? mainCommands(clears === "fresh" ? t("assistant-assistantchat.segment_menu") : undefined) : [];
-      return [...side, ...clear, ...(session ? [permissionsCommand()] : [])];
+      const goal = canUseGoalCommand(session, true) ? [goalCommand()] : [];
+      return [...side, ...clear, ...goal, ...(session ? [permissionsCommand()] : [])];
     },
     [assistant, clears, directionClear.available, session, hubFeatures, clearTarget, embedded, canSideQuestion],
   );
@@ -5961,7 +5963,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </PageBoundary>
         )}
         {/* the goal it works toward, right over the composer as cindy's goal indicator (#5421) */}
-        {chromePlacements.showGoalBar && session?.goal && !assistant && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
+        {chromePlacements.showGoalBar && session?.goal && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
         </div>
         {/* Host-protected Stop control for an active background round when the optional status bar is hidden or in WaitingView (#33413). */}
         {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(wait)) && (
