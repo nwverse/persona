@@ -27,6 +27,8 @@ describe("the effect of a tool approval", () => {
     ["git push --force-if-includes origin feat/x", "irreversible"],
     ["git push origin +main", "irreversible"],
     ["git push origin +HEAD:main", "irreversible"],
+    ["git push origin +refs/heads/*:refs/heads/*", "irreversible"],
+    ["git push origin :refs/heads/*", "irreversible"],
     ["git push origin --delete feat/old", "irreversible"],
     ["git push --exec=./hook.sh origin feat/x", "unknown"],
     ["git push --receive-pack=./pack.sh origin feat/x", "unknown"],

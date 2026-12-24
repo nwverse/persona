@@ -301,6 +301,8 @@ describe("multiline line continuations and literal git commit heredocs", () => {
       "git push origin -d feat/old",
       "git push origin :feat/old",
       "git push origin +:feat/old",
+      "git push origin :refs/heads/*",
+      "git push origin +:refs/heads/*",
     ]) {
       const ix: Interaction = { ...card, tool_input: { command } };
       expect(approvalAction(ix), command).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
@@ -319,6 +321,8 @@ describe("multiline line continuations and literal git commit heredocs", () => {
       "git push --force-if-includes origin feat/x",
       "git push origin +main",
       "git push origin +HEAD:refs/heads/main",
+      "git push origin +refs/heads/*:refs/heads/*",
+      "git push --force origin feat/*",
     ]) {
       const ix: Interaction = { ...card, tool_input: { command } };
       expect(approvalAction(ix), command).toEqual({ verbs: ["push"], impact: "irreversible", complex: false });

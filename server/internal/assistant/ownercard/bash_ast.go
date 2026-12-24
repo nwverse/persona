@@ -280,12 +280,14 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return "", true
 
 	case "reflog":
+		if len(rest) > 0 {
+			if first, firstPat, ok := literalWordWithPattern(rest[0]); ok && firstPat == wordNoPattern && (first == "delete" || first == "expire") {
+				return "git reflog delete", true
+			}
+		}
 		args, allLit := literalWordsExactFirst(rest)
 		if !allLit {
 			return "", false
-		}
-		if len(args) > 0 && (args[0] == "delete" || args[0] == "expire") {
-			return "git reflog delete", true
 		}
 		if len(args) == 0 || args[0] == "show" || args[0] == "exists" {
 			if gitReadCommandHasUnsafeFlag(args) {
@@ -296,33 +298,18 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return "", false
 
 	case "symbolic-ref":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
-		}
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if a == "--delete" || a == "-d" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'd')) {
-				return "git symbolic-ref delete", true
-			}
+		if hasGitDeleteFlag(rest, true) {
+			return "git symbolic-ref delete", true
 		}
 		// Any other symbolic-ref invocation (including setting a ref) fails closed.
 		return "", false
 
 	case "checkout", "switch":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
+		if hasGitFlag(rest, func(a string) bool { return a == "-f" || a == "--force" }) {
+			return "git " + sub + " delete", true
 		}
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if a == "-f" || a == "--force" {
-				return "git " + sub + " delete", true
-			}
+		if _, allLit := literalWords(rest); !allLit {
+			return "", false
 		}
 		return "", true
 
@@ -331,6 +318,11 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		// merge/revert may carry -m; handle message-bearing subcommands safely.
 		if sub == "merge" || sub == "revert" {
 			return gitMessageCommandRiskText(rest, false)
+		}
+		if sub == "worktree" && len(rest) > 0 {
+			if first, firstPat, ok := literalWordWithPattern(rest[0]); ok && firstPat == wordNoPattern && (first == "remove" || first == "prune") {
+				return "git worktree delete", true
+			}
 		}
 		var args []string
 		var allLit bool
@@ -341,10 +333,6 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		}
 		if !allLit {
 			return "", false
-		}
-		// Check redlines on subcommands that can delete or discard work.
-		if sub == "worktree" && len(args) > 0 && (args[0] == "remove" || args[0] == "prune") {
-			return "git worktree delete", true
 		}
 		if sub == "rebase" {
 			for _, a := range args {
@@ -376,8 +364,12 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 
 	case "notes":
 		if len(rest) > 0 {
-			if _, p, ok := literalWordWithPattern(rest[0]); !ok || p != wordNoPattern {
+			first, p, ok := literalWordWithPattern(rest[0])
+			if !ok || p != wordNoPattern {
 				return "", false
+			}
+			if first == "remove" || first == "prune" {
+				return "git notes delete", true
 			}
 		}
 		return gitNotesRiskText(rest)
@@ -395,54 +387,34 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return gitMessageCommandRiskText(rest, false)
 
 	case "branch":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
+		if hasGitDeleteFlag(rest, true) {
+			return "git branch delete", true
 		}
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if a == "--delete" || a == "-d" || a == "-D" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "dD")) {
-				return "git branch delete", true
-			}
+		if _, allLit := literalWords(rest); !allLit {
+			return "", false
 		}
 		return "", true
 
 	case "push":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
-		}
-		return gitPushRiskText(args)
+		return gitPushWordsRiskText(rest)
 
 	case "clean":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
+		if hasGitFlag(rest, func(a string) bool {
+			return a == "--force" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f'))
+		}) {
+			return "git clean delete", true
 		}
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if a == "--force" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) {
-				return "git clean delete", true
-			}
+		if _, allLit := literalWords(rest); !allLit {
+			return "", false
 		}
 		return "", true
 
 	case "reset":
-		args, allLit := literalWords(rest)
-		if !allLit {
-			return "", false
+		if hasGitFlag(rest, func(a string) bool { return a == "--hard" }) {
+			return "git reset delete", true
 		}
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if a == "--hard" {
-				return "git reset delete", true
-			}
+		if _, allLit := literalWords(rest); !allLit {
+			return "", false
 		}
 		return "", true
 	}
@@ -480,77 +452,118 @@ func isBenignGitConfigOverride(cfg string) bool {
 	return false
 }
 
-func hasGitDeleteFlag(words []*syntax.Word, allowShortD bool) bool {
+// hasGitFlag scans words before `--` using literalWordValue (stopping on `--`, skipping non-literal
+// or globbed operands without losing an explicit destructive flag elsewhere in the invocation).
+func hasGitFlag(words []*syntax.Word, match func(string) bool) bool {
 	for _, w := range words {
-		val, ok := literalWordValue(w)
+		val, pat, ok := literalWordWithPattern(w)
 		if !ok {
 			continue
 		}
-		if val == "--" {
+		if pat == wordNoPattern && val == "--" {
 			break
 		}
-		if val == "--delete" || (allowShortD && (val == "-d" || val == "-D" || (strings.HasPrefix(val, "-") && !strings.HasPrefix(val, "--") && strings.ContainsAny(val[1:], "dD")))) {
+		if pat == wordNoPattern && match(val) {
 			return true
 		}
 	}
 	return false
 }
 
-// gitPushRiskText inspects `git push` arguments:
-//   - `--exec` / `--receive-pack` (separate or `=value`) can execute arbitrary programs -> fail closed.
-//   - Ref deletion (`--delete`, `-d`, bundled `-d`, `:ref`, `+:ref`) or force-push (`-f`, bundled `-f`,
-//     `--force`, `--force-with-lease`, `--force-with-lease=...`, `--force-if-includes`, `+refspec`)
-//     -> irreversible redline ("git push delete").
-//   - Ordinary non-force push -> safe for supervisor ("", true).
-func gitPushRiskText(args []string) (string, bool) {
+func hasGitDeleteFlag(words []*syntax.Word, allowShortD bool) bool {
+	return hasGitFlag(words, func(val string) bool {
+		return val == "--delete" || (allowShortD && (val == "-d" || val == "-D" ||
+			(strings.HasPrefix(val, "-") && !strings.HasPrefix(val, "--") && strings.ContainsAny(val[1:], "dD"))))
+	})
+}
+
+// gitPushWordsRiskText inspects `git push` AST argument words directly so unquoted wildcard
+// force/delete refspecs (such as `+refs/heads/*:refs/heads/*` or `:refs/heads/feat/*`) and
+// explicit force/delete flags paired with globbed arguments (such as `git push --force origin feat/*`)
+// are always preserved as the irreversible redline rather than falling back to raw text without keywords.
+//
+// Rules:
+//   - `--exec` / `--receive-pack` (separate or `=value`) -> fail closed (`"", false`) so any hook path
+//     is scanned verbatim (including outward/delete words in the hook name).
+//   - Ref deletion (`--delete`, `-d`, bundled `-d`, `:ref`, `+:ref`, including wildcard refspecs like
+//     `:refs/heads/*`) or force-push (`-f`, bundled `-f`, `--force`, `--force-with-lease`,
+//     `--force-with-lease=...`, `--force-if-includes`, `+refspec`, including `+refs/heads/*:refs/heads/*`)
+//     -> irreversible redline (`"git push delete", true`).
+//   - Any remaining non-literal or unsafe-glob word (such as `--delete?` or `$(...)`) when no explicit
+//     force/delete redline was proven -> fail closed (`"", false`).
+//   - Ordinary non-force push -> safe for supervisor (`"", true`).
+func gitPushWordsRiskText(words []*syntax.Word) (string, bool) {
 	afterDashDash := false
 	skipNext := false
 	hasIrreversible := false
-	for _, a := range args {
+	hasUnsafeWord := false
+	for _, w := range words {
 		if skipNext {
 			skipNext = false
+			if _, ok := literalWordValue(w); !ok {
+				hasUnsafeWord = true
+			}
+			continue
+		}
+		val, pat, ok := literalWordWithPattern(w)
+		if !ok {
+			hasUnsafeWord = true
 			continue
 		}
 		if !afterDashDash {
-			if a == "--" {
+			if pat == wordNoPattern && val == "--" {
 				afterDashDash = true
 				continue
 			}
-			if a == "--exec" || strings.HasPrefix(a, "--exec=") ||
-				a == "--receive-pack" || strings.HasPrefix(a, "--receive-pack=") {
+			if val == "--exec" || strings.HasPrefix(val, "--exec=") ||
+				val == "--receive-pack" || strings.HasPrefix(val, "--receive-pack=") {
 				return "", false
 			}
-			if a == "--delete" || a == "-d" ||
-				a == "--force" || a == "-f" ||
-				a == "--force-with-lease" || strings.HasPrefix(a, "--force-with-lease=") ||
-				a == "--force-if-includes" {
-				hasIrreversible = true
-				continue
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "df") {
-				hasIrreversible = true
-				continue
-			}
-			if a == "-o" || a == "--push-option" || a == "--repo" {
-				skipNext = true
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
+			if pat == wordNoPattern {
+				if val == "--delete" || val == "-d" ||
+					val == "--force" || val == "-f" ||
+					val == "--force-with-lease" || strings.HasPrefix(val, "--force-with-lease=") ||
+					val == "--force-if-includes" {
+					hasIrreversible = true
+					continue
+				}
+				if strings.HasPrefix(val, "-") && !strings.HasPrefix(val, "--") && strings.ContainsAny(val[1:], "df") {
+					hasIrreversible = true
+					continue
+				}
+				if val == "-o" || val == "--push-option" || val == "--repo" {
+					skipNext = true
+					continue
+				}
+				if strings.HasPrefix(val, "-") {
+					continue
+				}
+			} else if strings.HasPrefix(val, "-") {
+				// Option-like glob such as `--delete?` could expand to a destructive flag: fail closed.
+				hasUnsafeWord = true
 				continue
 			}
 		}
 		// Refspec: `:<dst>` / `+:<dst>` deletes, `+<src>:<dst>` or `+<branch>` force-updates.
-		if strings.HasPrefix(a, "+") && len(a) > 1 {
+		// Check leading `+` / `:` even when the refspec body contains wildcards (e.g. `+refs/heads/*:refs/heads/*`,
+		// `:refs/heads/feat/*`), since Git itself treats `+` and `:` as force/delete prefixes.
+		if strings.HasPrefix(val, "+") && len(val) > 1 {
 			hasIrreversible = true
 			continue
 		}
-		if strings.HasPrefix(a, ":") && a != ":" {
+		if strings.HasPrefix(val, ":") && val != ":" {
 			hasIrreversible = true
 			continue
+		}
+		if !isSafeLiteralArgPattern(val, pat) {
+			hasUnsafeWord = true
 		}
 	}
 	if hasIrreversible {
 		return "git push delete", true
+	}
+	if hasUnsafeWord {
+		return "", false
 	}
 	return "", true
 }

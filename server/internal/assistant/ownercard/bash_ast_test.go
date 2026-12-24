@@ -463,6 +463,66 @@ EOF
 			wantOwner: true,
 			wantClass: proto.DecisionIrreversible,
 		},
+		{
+			name:      "redline_git_push_wildcard_force_refspec",
+			command:   `git push origin +refs/heads/*:refs/heads/*`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_wildcard_delete_refspec",
+			command:   `git push origin :refs/heads/feat/*`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_wildcard_plus_colon_delete_refspec",
+			command:   `git push origin +:refs/heads/*`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_force_with_wildcard_branch",
+			command:   `git push origin --force feat/*`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_push_force_with_leading_wildcard",
+			command:   `git push -f origin *`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_branch_delete_with_leading_wildcard",
+			command:   `git branch -D *`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_tag_delete_with_leading_wildcard",
+			command:   `git tag -d *`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_clean_force_with_leading_wildcard",
+			command:   `git clean -fd *`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_reset_hard_with_dynamic_ref",
+			command:   `git reset --hard $TARGET_SHA`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_checkout_force_with_leading_wildcard",
+			command:   `git checkout -f *`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
 	}
 
 	for _, tc := range cases {
