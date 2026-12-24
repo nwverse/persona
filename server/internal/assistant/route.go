@@ -416,8 +416,11 @@ func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 }
 
 func (s *Service) backfillPromotedDirectionTodos(ctx context.Context) {
-	cfg := s.settings(ctx)
-	convpins.BackfillPromotedDirectionTodos(ctx, cfg.Main, cfg.Leaders, short, func(ctx context.Context, id string) (time.Time, bool) {
+	leaders, ok := s.directionLeadIDs(ctx)
+	if !ok {
+		return
+	}
+	convpins.BackfillPromotedDirectionTodos(ctx, s.settings(ctx).Main, leaders, short, func(ctx context.Context, id string) (time.Time, bool) {
 		d, known, loaded := s.directionSnapshot(ctx, id)
 		return d.At, loaded && known && d.Outside == nil && d.EndedAt == nil
 	}, s.directionTodoOps())
