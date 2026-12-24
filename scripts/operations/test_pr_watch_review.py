@@ -579,6 +579,21 @@ class ReviewOrchestrationTests(unittest.TestCase):
                          ["p2-0", "p1-0", "p2-1", "p0-0"])
         self.assertEqual(sum(f["severity"] == "P2" for f in kept), 2)
 
+    def test_p1_only_findings_are_returned_for_blocking_policy(self):
+        p1 = {"path": "a.py", "line": 2, "severity": "P1",
+              "summary": "p1-0", "suggestion": "s"}
+        self._mocked_review([[p1]])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual(kept, [p1])
+
+    def test_pure_p2_findings_are_capped_to_two_nonblocking_notes(self):
+        p2s = [{"path": "a.py", "line": i, "severity": "P2",
+                "summary": "p2-%d" % i, "suggestion": "s"} for i in (1, 2, 3)]
+        self._mocked_review([p2s])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual([f["summary"] for f in kept], ["p2-1", "p2-2"])
+        self.assertTrue(all(f["severity"] == "P2" for f in kept))
+
     def test_dedupe_across_chunks_before_cap(self):
         first = [{"path": "a.py", "line": 1, "severity": "P2", "summary": "same",
                   "suggestion": "first"}]
