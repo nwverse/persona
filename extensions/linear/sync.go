@@ -746,7 +746,7 @@ func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, pers
 		if field == fieldPlace {
 			return c.s.hub.File(ctx, row, c.places.direction[value])
 		}
-		return c.s.hub.UpdatePersonal(ctx, l.TodoID, title, finished)
+		return c.s.hub.UpdatePersonal(ctx, row, title, finished)
 	})
 	if !done || err != nil {
 		return false, err

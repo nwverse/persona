@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -759,5 +762,78 @@ func TestSyncItemsThatWaitedAfterUnlinking(t *testing.T) {
 	w.mustRun()
 	if got := titles(); !slices.Equal(got, []string{"Fix the footer", "Fix the footer", "Reworded"}) {
 		t.Fatalf("%q", got)
+	}
+}
+
+// The personal to-dos module is optional and off by default. Without it the hub has none of its
+// routes, and Linear's changes go through the hub's own to-do route.
+func TestSyncWithoutThePersonalTodosModule(t *testing.T) {
+	w := newSyncWorld(t)
+	w.noModule = true
+	w.on(syncAuto, false, false)
+	w.todo("todo_1", "Buy milk", nil)
+	w.mustRun()
+	w.each(func(it *syncIssue) { it.Title = "Buy oat milk" })
+	w.mustRun()
+	if got := w.get("todo_1", "title"); got != "Buy oat milk" {
+		t.Fatalf("the rename did not arrive: %v", got)
+	}
+	w.each(func(it *syncIssue) { it.State = syncStates["st-done"] })
+	w.mustRun()
+	if w.get("todo_1", "done_at") == nil {
+		t.Fatal("the completion did not arrive")
+	}
+	w.each(func(it *syncIssue) { it.State = syncStates["st-todo"] })
+	w.mustRun()
+	if w.get("todo_1", "done_at") != nil {
+		t.Fatal("the reopening did not arrive")
+	}
+	if l := w.link(); l.Notice != "" || l.Pending != nil || w.state().LastErr != "" {
+		t.Fatalf("%+v, %q", l, w.state().LastErr)
+	}
+	w.quiet()
+}
+
+// The core route takes any to-do, so an edit made there must not land on one that changed since
+// it was looked at, and an Agent's task is still left to Persona.
+func TestSyncWithoutTheModuleKeepsItsGuards(t *testing.T) {
+	w := newSyncWorld(t)
+	w.noModule = true
+	w.on(syncAuto, false, false)
+	w.todo("todo_1", "Write the summary", nil)
+	w.mustRun()
+	row, err := w.a.sync.hub.Get(t.Context(), "todo_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.set("todo_1", "state_revision", 7.0)
+	if err := w.a.sync.hub.UpdatePersonal(t.Context(), row, ptr("Stale"), nil); !errors.Is(err, errTodoChanged) {
+		t.Fatalf("a stale edit: %v", err)
+	}
+	w.set("todo_1", "item_type", "task")
+	w.each(func(it *syncIssue) { it.State = syncStates["st-done"] })
+	w.mustRun()
+	if w.get("todo_1", "done_at") != nil || w.link().Hints[fieldStatus].Linear != statusDone {
+		t.Fatalf("closed an Agent's task: %+v", w.link())
+	}
+}
+
+// A hub that is only failing is not one without the module: nothing is written past the check
+// for handed-over work.
+func TestSyncWaitsWhenTheModuleOnlyFails(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(status)
+			_, _ = rw.Write([]byte(`{"code":"synthetic","error":"synthetic"}`))
+		}))
+		hub, err := newHubTodos(srv.URL, "synthetic-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hub.OpenWork(t.Context(), "todo_1"); !errors.Is(err, errTodoLater) {
+			t.Errorf("HTTP %d: %v", status, err)
+		}
+		srv.Close()
 	}
 }

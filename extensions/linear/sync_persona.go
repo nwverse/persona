@@ -31,7 +31,7 @@ type todoHub interface {
 	List(ctx context.Context) (rows []todoRow, partial bool, err error)
 	Get(ctx context.Context, id string) (todoRow, error)
 	CreateFromIssue(ctx context.Context, issueID, title, notes string) (string, error)
-	UpdatePersonal(ctx context.Context, id string, title *string, done *bool) error
+	UpdatePersonal(ctx context.Context, row todoRow, title *string, done *bool) error
 	// OpenWork reports whether a personal to-do has work handed to an Agent that is not over.
 	OpenWork(ctx context.Context, id string) (bool, error)
 	NoteLink(ctx context.Context, todoID, issueID, text string) error
@@ -125,7 +125,13 @@ func (h *hubTodos) CreateDirection(ctx context.Context, name, project string) (s
 // read. It is marked personal in the same edit: an item without a type would be the direction's
 // lead to pull and hand to an Agent, and nobody asked for that.
 func (h *hubTodos) File(ctx context.Context, row todoRow, directionID string) error {
-	body, err := json.Marshal(map[string]any{"direction_id": directionID, "item_type": "personal", "expected_version": row.StateRevision})
+	return h.edit(ctx, row, map[string]any{"direction_id": directionID, "item_type": "personal"})
+}
+
+// edit changes a to-do through the hub's own route, unless it changed since it was read.
+func (h *hubTodos) edit(ctx context.Context, row todoRow, change map[string]any) error {
+	change["expected_version"] = row.StateRevision
+	body, err := json.Marshal(change)
 	if err != nil || !todoIDPattern.MatchString(row.ID) {
 		return errTodoRefused
 	}
@@ -216,14 +222,29 @@ func (h *hubTodos) CreateFromIssue(ctx context.Context, issueID, title, notes st
 	return res.TodoID, hubWriteError(err)
 }
 
-// UpdatePersonal goes through the personal checklist's own route, which refuses a plain task.
-func (h *hubTodos) UpdatePersonal(ctx context.Context, id string, title *string, done *bool) error {
-	_, err := h.sdk.UpdatePersonalTodoItem(ctx, id, ext.UpdatePersonalTodoItemRequest{Title: title, Done: done})
-	return hubWriteError(err)
+// UpdatePersonal goes through the personal checklist's own route, which refuses a plain task. That
+// route belongs to an optional module; on a hub without it the to-do itself is edited, which the
+// caller has just read to be a personal one, and only if it is still as it was read.
+func (h *hubTodos) UpdatePersonal(ctx context.Context, row todoRow, title *string, done *bool) error {
+	_, err := h.sdk.UpdatePersonalTodoItem(ctx, row.ID, ext.UpdatePersonalTodoItemRequest{Title: title, Done: done})
+	if !ext.IsExtensionRouteAbsent(err) {
+		return hubWriteError(err)
+	}
+	change := map[string]any{}
+	if title != nil {
+		change["title"] = *title
+	}
+	if done != nil {
+		change["done"] = *done
+	}
+	return h.edit(ctx, row, change)
 }
 
 func (h *hubTodos) OpenWork(ctx context.Context, id string) (bool, error) {
 	list, err := h.sdk.ListPersonalTodoItems(ctx)
+	if ext.IsExtensionRouteAbsent(err) {
+		return false, nil // the module that hands over from the checklist is off
+	}
 	if err != nil {
 		return false, errTodoLater
 	}

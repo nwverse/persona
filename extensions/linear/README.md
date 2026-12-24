@@ -99,7 +99,9 @@ assistant worded for you.
 
 **Handed-over work.** Completing, canceling or renaming the issue of an Agent's task, or of a
 to-do you handed to an Agent or a conversation, only shows on the tab. It is finished in
-Persona. A task that failed to start stays open in Linear.
+Persona. A task that failed to start stays open in Linear. What was handed over is known from the
+hub's optional personal to-dos module. While that module is off, changes from Linear still reach
+personal to-dos, but work handed over from one while it was on is not seen.
 
 **Conflicts.** Each link keeps the values both sides last agreed on, so only a real change is
 carried over and the sync's own writes never come back. When both sides changed the same
