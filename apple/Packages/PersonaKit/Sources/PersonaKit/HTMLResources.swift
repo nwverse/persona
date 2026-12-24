@@ -107,7 +107,6 @@ public nonisolated enum HTMLResources {
         return Result(html: out, loaded: await reader.loaded, missing: await reader.missing)
     }
 
-    /// A style sheet's url(…) read in, its @import "x.css" put in its place (three levels deep at most).
     /// Where `ref` points from `dir`: with a scope as the scope reads paths, with none also from the home folder (`~/…`).
     private static func path(_ dir: String?, _ ref: String, unscoped: Bool) -> String? {
         unscoped ? HTMLReadScope.unscopedPath(dir: dir, ref: ref) : HTMLReadScope.localPath(dir: dir, ref: ref)
@@ -118,6 +117,7 @@ public nonisolated enum HTMLResources {
         unscoped ? HTMLReadScope.unscopedPageFolder(path, home: nil) : HTMLReadScope.pageFolder(path, home: nil)
     }
 
+    /// A style sheet's url(…) read in, its @import "x.css" put in its place (three levels deep at most).
     private static func inlineCSS(_ css: String, dir: String?, unscoped: Bool, reader: Reader, depth: Int) async -> String {
         var out = css
         if depth < 3 {
