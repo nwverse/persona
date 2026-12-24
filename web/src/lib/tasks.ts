@@ -40,29 +40,10 @@ export function emptyTaskIndex(): TaskIndex {
  *  session row's `background_ended` is the authoritative outcome the call badge must fall back to. */
 const RETAINED_OUTCOME_STATUSES = new Set(["completed", "failed", "killed", "stopped", "ended"]);
 
-/** Evidence from a complete (non-summary) session row for reconciling tasks whose retained outcome aged out.
- *  Summary/delta rows omit both `background` and `background_ended` and must not be used as proof of absence. */
-export interface BackgroundRowEvidence {
-  /** The row is a complete session lookup/list row: it carries `background` and `background_ended`. */
-  complete: boolean;
-  /** Tasks the node still lists as running. */
-  background?: BackgroundTask[];
-  /** The row's last activity time; only a row at least as new as the launch proves the list caught up. */
-  updated_at?: string;
-}
-
-/** Evidence from a session row loaded as a complete detail/full row. Bounded summaries, legacy list rows, delta
- *  upserts and an unloaded session must never prove a task ended; the turn ending never does either. */
-export function backgroundRowEvidence(session: Session | undefined): BackgroundRowEvidence | undefined {
-  if (!session || !isCompleteSessionRow(session)) return undefined;
-  return { complete: true, background: session.background, updated_at: session.updated_at };
-}
-
 /** The chat, its earlier stretches and the background transcript share confirmed outcomes across row updates. */
 export function buildSessionTaskIndex(items: Item[], mid: string, sid: string, session: Session | undefined): TaskIndex {
   const row = session?.machine_id === mid && session.session_id === sid ? session : undefined;
-  const outcomes = sessionTaskOutcomes(mid, sid);
-  return buildTaskIndex(items, row?.background_ended, backgroundRowEvidence(row), outcomes);
+  return buildTaskIndex(items, row?.background_ended, isCompleteSessionRow(row) ? row : undefined, sessionTaskOutcomes(mid, sid));
 }
 
 /** Keep the first specific outcome in evidence order, falling back to a generic end. */
@@ -72,12 +53,12 @@ function preferOutcome(first: TaskNote | undefined, next: TaskNote | undefined):
 }
 
 function rememberOutcome(outcomes: Map<string, TaskNote> | undefined, id: string, note: TaskNote) {
-  const previous = outcomes?.get(id);
-  if (previous?.status === note.status && previous.exit_code === note.exit_code && previous.kind === note.kind) return;
-  outcomes?.set(id, { kind: note.kind, status: note.status, task_id: id, exit_code: note.exit_code });
+  if (outcomes && outcomes.get(id) !== note) {
+    outcomes.set(id, { kind: note.kind, status: note.status, task_id: id, exit_code: note.exit_code });
+  }
 }
 
-export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?: BackgroundRowEvidence, outcomes?: Map<string, TaskNote>): TaskIndex {
+export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], complete?: Pick<Session, "background" | "updated_at">, outcomes?: Map<string, TaskNote>): TaskIndex {
   const x = emptyTaskIndex();
   const byTask = new Map<string, string>();
   const uses = new Map<string, Item>();
@@ -115,7 +96,7 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?
       x.reports.set(call, [...(x.reports.get(call) ?? []), it]);
     }
   }
-  if (!ended.length && !row?.complete && !outcomes) return x;
+  if (!ended.length && !complete && !outcomes) return x;
   const retained = new Map<string, TaskNote>();
   for (const t of ended) {
     if (!t.id || !t.status || !RETAINED_OUTCOME_STATUSES.has(t.status)) continue;
@@ -134,8 +115,8 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?
       if (note.status !== "ended" || !previous) rememberOutcome(outcomes, t.id, note);
     }
   }
-  const updated = row?.complete ? Date.parse(row.updated_at ?? "") : NaN;
-  const running = Number.isFinite(updated) ? new Set((row?.background ?? []).map((t) => t.id)) : undefined;
+  const updated = Date.parse(complete?.updated_at ?? "");
+  const running = complete && new Set((complete.background ?? []).map((t) => t.id));
   for (const [id, call] of byTask) {
     const notes = x.notes.get(call) ?? [];
     const notice = notes.findLast((n) => RETAINED_OUTCOME_STATUSES.has(n.status));
@@ -192,26 +173,28 @@ export function took(s: number): string {
 
 export type Tone = "green" | "red" | "neutral" | "orange";
 
+function taskState(status: string | undefined) {
+  switch (status) {
+    case "completed": return "lib-tasks.state_done";
+    case "failed": return "lib-tasks.state_failed";
+    case "killed":
+    case "stopped": return "lib-tasks.state_stopped";
+    case "ended": return "lib-tasks.state_ended";
+    case "waiting": return "lib-tasks.state_waiting";
+  }
+}
+
 /** The outcome as a status pill (done green, failed red, stopped plain, waiting amber), with how long it ran. */
 export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: string; tone: Tone } | null {
   let ran = "";
   const s = Date.parse(startedAt ?? ""), e = Date.parse(at ?? "");
   if (n.status !== "event" && Number.isFinite(s) && Number.isFinite(e) && e > s) ran = took(Math.floor((e - s) / 1000));
   const withRan = (w: string) => (ran ? `${w} · ${ran}` : w);
-  switch (n.status) {
-    case "completed":
-    case "ended":
-      return { text: withRan(t("lib-tasks.state_done")), tone: "green" };
-    case "failed":
-      return { text: withRan(n.exit_code !== undefined ? t("lib-tasks.exit_code", { code: n.exit_code }) : t("lib-tasks.state_failed")), tone: "red" };
-    case "killed":
-    case "stopped":
-      return { text: withRan(t("lib-tasks.state_stopped")), tone: "neutral" };
-    case "waiting":
-      return { text: t("lib-tasks.state_waiting"), tone: "orange" };
-    case "event":
-      return { text: t("lib-tasks.state_event"), tone: "neutral" };
-  }
+  const state = taskState(n.status);
+  if (n.status === "event") return { text: t("lib-tasks.state_event"), tone: "neutral" };
+  if (n.status === "waiting") return { text: t("lib-tasks.state_waiting"), tone: "orange" };
+  if (n.status === "failed" && n.exit_code !== undefined) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
+  if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
   if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
   return null;
 }
@@ -219,9 +202,10 @@ export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: 
 /** The badge on the call that started background work: "Background · running" / "Background · done" / "Background · 3 events". */
 export function taskBadge(notes: TaskNote[]): { text: string; failed: boolean } {
   const events = notes.filter((n) => n.status === "event").length;
-  const last = [...notes].reverse().find((n) => n.status !== "event");
-  if (!last || last.status === "running" || last.kind === "agent" && !["completed", "failed", "killed", "stopped", "ended", "waiting"].includes(last.status ?? "")) return { text: events > 0 ? t("lib-tasks.badge_events", { count: events }) : t("lib-tasks.badge_running"), failed: false };
-  const state = last.status === "failed" ? t("lib-tasks.state_failed") : last.status === "killed" || last.status === "stopped" ? t("lib-tasks.state_stopped") : last.status === "waiting" ? t("lib-tasks.state_waiting") : last.status === "ended" ? t("lib-tasks.state_ended") : t("lib-tasks.state_done");
+  const last = notes.findLast((n) => n.status !== "event");
+  const key = taskState(last?.status);
+  if (!last || !key) return { text: events > 0 ? t("lib-tasks.badge_events", { count: events }) : t("lib-tasks.badge_running"), failed: false };
+  const state = t(key);
   return { text: events > 0 ? t("lib-tasks.badge_state_events", { state, count: events }) : t("lib-tasks.badge_state", { state }), failed: taskFailed(last) };
 }
 
@@ -289,11 +273,6 @@ export function loopNext(loop: LoopInfo, now: number): string {
         : t("lib-tasks.until_hours", { count: m / 60 });
   return t("lib-tasks.next_wake", { time: hhmm(next), until });
 }
-
-/** What tells the agent to end its /loop: nothing outside Claude can cancel a scheduled wakeup or its cron job. */
-export const STOP_LOOP_MESSAGE =
-  // i18n-ignore: an instruction to the agent, not interface text
-  "停止当前的 /loop：调用 ScheduleWakeup(stop: true) 结束循环（如果用 CronCreate 建过定时任务，用 CronDelete 删掉），不要再安排下一次唤醒，回复一句「循环已停止」即可。";
 
 /** "40s" / "5m 12s" / "1h 5m". */
 export function elapsed(fromIso: string | undefined, now: number): string {

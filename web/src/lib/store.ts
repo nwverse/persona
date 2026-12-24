@@ -24,7 +24,6 @@ import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATU
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
 import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
-import { clearSessionTaskOutcomes } from "./session-task-outcomes";
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
@@ -2790,7 +2789,6 @@ function clearAssistantReads() {
   shownAssistantRead = undefined;
 }
 onCredentialChange(clearAssistantReads);
-onCredentialChange(clearSessionTaskOutcomes);
 
 // refresh() calls, numbered the same way: one that started before the last one applied, or before reset(), is older
 // than what the page shows and is dropped whole.
@@ -3723,7 +3721,6 @@ export function reset() {
   resetSeenVisit();
   disconnect();
   clearConversationDeletions();
-  clearSessionTaskOutcomes();
   resetMessageFeedback();
   cursor = NO_CURSOR; // another login: another stream
   hubAway = false; // and its own first connection

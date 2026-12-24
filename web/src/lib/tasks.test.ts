@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseAPIError } from "./api-errors";
-import { agentStatus, attachedAgentNotices, backgroundRowEvidence, buildTaskIndex, isLaunchReceipt, loopCadence, loopLabel, loopNext, loopShortLabel, stableSubagents, taskBadge, taskPill, terminalCalls, wakeSummary } from "./tasks";
+import { agentStatus, attachedAgentNotices, buildSessionTaskIndex, buildTaskIndex, isLaunchReceipt, loopCadence, loopLabel, loopNext, loopShortLabel, stableSubagents, taskBadge, taskPill, terminalCalls, wakeSummary } from "./tasks";
 import { agentSummary, loopTask, modelChipLabel, subagentEnded } from "./task-more";
 import type { BackgroundTask, Item, Session, Subagent } from "./types";
 import type { Step } from "./turns";
@@ -98,7 +98,7 @@ describe("buildTaskIndex", () => {
       id: `bn${i + 10}`, kind: "shell", status: "completed",
       started_at: "2026-12-24T13:50:00Z", ended_at: `2026-12-24T13:5${i}:00Z`,
     }));
-    const x = buildTaskIndex(items, laterEnded, { complete: true, background: [], updated_at: "2026-12-24T13:59:00Z" });
+    const x = buildTaskIndex(items, laterEnded, { background: [], updated_at: "2026-12-24T13:59:00Z" });
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已结束");
   });
 
@@ -108,7 +108,6 @@ describe("buildTaskIndex", () => {
       ...launched("call2", "bn2", "2026-12-24T13:48:01Z", "sleep 90"),
     ];
     const x = buildTaskIndex(items, [], {
-      complete: true,
       background: [{ id: "bn2", kind: "shell", started_at: "2026-12-24T13:48:01Z" }],
       updated_at: "2026-12-24T13:59:00Z",
     });
@@ -118,26 +117,29 @@ describe("buildTaskIndex", () => {
 
   it("does not infer an end from a bounded summary or delta row", () => {
     const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
-    const x = buildTaskIndex(items, [], { complete: false, background: [], updated_at: "2026-12-24T13:59:00Z" });
+    const summary: Session = { machine_id: "m", session_id: "summary", title: "Demo", cwd: "/demo", status: "idle", waiting: false, updated_at: "2026-12-24T13:59:00Z" };
+    const x = buildSessionTaskIndex(items, "m", "summary", summary);
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
   });
 
   it("does not flash ended before the node's running list caught up with a fresh launch", () => {
     const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
     // Row predates the launch result: its empty background list is stale, not proof of termination.
-    const x = buildTaskIndex(items, [], { complete: true, background: [], updated_at: "2026-12-24T13:47:50Z" });
+    const x = buildTaskIndex(items, [], { background: [], updated_at: "2026-12-24T13:47:50Z" });
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
   });
 
   it("only reconciles with evidence from a complete loaded session row", () => {
     const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
-    expect(backgroundRowEvidence(undefined)).toBeUndefined();
-    expect(backgroundRowEvidence({ ...({ machine_id: "m", session_id: "s" } as Session), waiting: true })).toBeUndefined();
     // An unmarked row object (e.g. a legacy list or delta replacement) is not complete evidence either.
     const plain: Session = { machine_id: "m", session_id: "s", title: "Demo", cwd: "/demo", status: "idle", background: [], updated_at: "2026-12-24T13:59:00Z" };
-    expect(backgroundRowEvidence(plain)).toBeUndefined();
-    const x = buildTaskIndex(items, [], backgroundRowEvidence(plain));
+    const x = buildSessionTaskIndex(items, "m", "s", plain);
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
+  });
+
+  it("shows a generic end separately from known success or an unrecognized status", () => {
+    expect(taskPill({ kind: "shell", status: "ended" })).toEqual({ text: "已结束", tone: "neutral" });
+    expect(taskBadge([{ kind: "shell", status: "unknown" }]).text).toBe("后台 · 进行中");
   });
 });
 
