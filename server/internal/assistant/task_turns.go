@@ -2027,11 +2027,11 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	if !ok || t.DoneAt != nil || closed && (roundbind.MissedTurnPredatesRound(end.At, resumedAt, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
 		return time.Time{}, false
 	}
-	keepWait, later, recoveredEndAt := t.waitReportedInTurn(items), false, time.Time{}
-	if b := t.currentRuntimeBlock(); b != nil && b.Closeout {
-		keepWait, later = roundbind.CloseoutStop(b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID, b.Since, source.UpdatedAt)
+	keepWait, moot, recoveredEndAt := t.waitReportedInTurn(items), false, time.Time{}
+	if b := t.currentRuntimeBlock(); b != nil && b.Closeout { // only closeout parks carry Automatic (park_closeout.go)
+		keepWait, moot = roundbind.CloseoutStop(b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID, b.Since, source.UpdatedAt, t.Supervision.state(t), lastAutomatic(t.Supervision) != nil)
 	}
-	if closed && !later && t.automaticReviewFollowsTurn(end.At) {
+	if closed && !moot && t.automaticReviewFollowsTurn(end.At) {
 		recoveredEndAt = end.At
 	}
 	s.taskWorks(codereview.WithTurnStartSource(ctx, source.MachineID, source.SessionID), t, nativeLoop, keepWait, recoveredEndAt, reserved)

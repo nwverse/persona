@@ -46,11 +46,13 @@ func AutomaticReviewFollowsTurn(state string, endAt, reviewAt time.Time, verdict
 }
 
 // CloseoutStop compares the stop (updatedAt) of a turn whose start nobody heard with the native stop a recovered
-// closeout wait stands for (since), when both are the same session's (same). keep: it is that stop, and the wait
-// its closeout reported stays. later: a newer stop, so the turn is work the closeout's automatic park never judged,
-// and that park is not the review after it (AutomaticReviewFollowsTurn) even when it was written after the turn ended.
-func CloseoutStop(same bool, since, updatedAt time.Time) (keep, later bool) {
-	return same && updatedAt.Equal(since), same && updatedAt.After(since)
+// closeout wait stands for (since), when both are the same session's (same). keep: it is that stop, and the wait its
+// closeout reported stays. moot: a newer stop while the review state is "parked" and the latest review is that
+// closeout's automatic park (closeoutPark). The turn is work the park never judged, so the park is not the review after
+// it (AutomaticReviewFollowsTurn) even when it was written after the turn ended. Any other review that follows the turn,
+// and a timeout intent, still do.
+func CloseoutStop(same bool, since, updatedAt time.Time, state string, closeoutPark bool) (keep, moot bool) {
+	return same && updatedAt.Equal(since), same && updatedAt.After(since) && state == "parked" && closeoutPark
 }
 
 // TimeoutIntentFollowsTurn reports whether supervision recorded its timeout intent at or after the turn ended.

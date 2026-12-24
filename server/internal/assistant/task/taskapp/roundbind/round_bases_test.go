@@ -112,21 +112,24 @@ func TestRapidAutomaticReviewFollowsTurn(t *testing.T) {
 	})
 }
 
-// A stop of the closeout's own session is the closeout's stop (keep) or a newer one (later), never both; another
-// session's stop is neither. The recorded example failed before: the turn stopped a minute after the closeout's stop and
+// A stop of the closeout's own session is the closeout's stop (keep) or a newer one, never both; another session's stop
+// is neither. A newer stop is moot only while the closeout's automatic park is the review that holds: in another state
+// (a timeout intent, a needs-user or timed-out review) or after another latest review, the automatic review after the
+// turn is kept as before. The recorded example failed before: the turn stopped a minute after the closeout's stop and
 // ended just before its automatic park was written, and its recovered start kept that park as the review after it.
 func TestRapidCloseoutStop(t *testing.T) {
 	since := time.Unix(1_800_000_000, 0)
-	if keep, later := CloseoutStop(true, since, since.Add(time.Minute)); keep || !later {
-		t.Fatalf("a newer stop of the same session: keep %t, later %t", keep, later)
+	if keep, moot := CloseoutStop(true, since, since.Add(time.Minute), "parked", true); keep || !moot {
+		t.Fatalf("a newer stop of the same session under its closeout's park: keep %t, moot %t", keep, moot)
 	}
 	rapid.Check(t, func(t *rapid.T) {
 		since := time.Unix(rapid.Int64Range(0, 2_000_000_000).Draw(t, "closeout stop"), 0)
 		offset := rapid.OneOf(rapid.Just(int64(0)), rapid.Int64Range(-int64(time.Hour), -1), rapid.Int64Range(1, int64(time.Hour))).Draw(t, "stop offset (ns)")
-		same := rapid.Bool().Draw(t, "same session")
-		keep, later := CloseoutStop(same, since, since.Add(time.Duration(offset)))
-		if keep != (same && offset == 0) || later != (same && offset > 0) || keep && later {
-			t.Fatalf("CloseoutStop(%t, %v, %+d ns) = keep %t, later %t", same, since, offset, keep, later)
+		same, park := rapid.Bool().Draw(t, "same session"), rapid.Bool().Draw(t, "latest review is the closeout's park")
+		state := rapid.SampledFrom([]string{"parked", "timed_out", "timeout_closing", "needs_user", "rework", ""}).Draw(t, "state")
+		keep, moot := CloseoutStop(same, since, since.Add(time.Duration(offset)), state, park)
+		if keep != (same && offset == 0) || moot != (same && offset > 0 && state == "parked" && park) || keep && moot {
+			t.Fatalf("CloseoutStop(%t, %v, %+d ns, %q, %t) = keep %t, moot %t", same, since, offset, state, park, keep, moot)
 		}
 	})
 }
