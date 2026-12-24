@@ -81,7 +81,10 @@ type fakeHub struct {
 	fullByItemID   map[string]hubTurnItem
 	reporters      []map[string]any
 	todos          []map[string]any
+	assistantMain  string
+	assistantMach  string
 	onStart        func(body map[string]any) (int, map[string]any)
+	onSessionStart func(body map[string]any) (int, map[string]any)
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -187,6 +190,46 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	case r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/rename") || strings.HasSuffix(r.URL.Path, "/unread-promote")):
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/assistant":
+		fh.mu.Lock()
+		mainID, mach := fh.assistantMain, fh.assistantMach
+		fh.mu.Unlock()
+		if mach == "" {
+			mach = "mac-default"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"machine_id":      mach,
+			"main":            mainID,
+			"main_machine_id": mach,
+		})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+		fh.mu.Lock()
+		onSess := fh.onSessionStart
+		fh.mu.Unlock()
+		if onSess != nil {
+			code, resp := onSess(body)
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		fh.mu.Lock()
+		fh.nextSessionSeq++
+		sid := fmt.Sprintf("direct_%d", fh.nextSessionSeq)
+		mid, _ := body["machine_id"].(string)
+		if mid == "" {
+			mid = "mac-default"
+		}
+		launcher, _ := body["launcher"].(string)
+		model, _ := body["model"].(string)
+		effort, _ := body["effort"].(string)
+		fh.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"machine_id": mid,
+			"session_id": sid,
+			"launcher":   launcher,
+			"model":      model,
+			"effort":     effort,
+		})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions":
 		fh.mu.Lock()
 		sessions := append([]hubSession(nil), fh.sessions...)

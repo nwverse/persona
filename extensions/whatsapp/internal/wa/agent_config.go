@@ -34,25 +34,29 @@ const (
 )
 
 type rawConfigJSON struct {
-	QuietPresence           *bool    `json:"quiet_presence"`
-	MaxStorageMB            *int     `json:"max_storage_mb"`
-	Agent                   *bool    `json:"agent"`
-	AgentTriggerPrefix      *bool    `json:"agent_trigger_prefix"`
-	AgentTriggerSelfMention *bool    `json:"agent_trigger_self_mention"`
-	AgentPrefix             *string  `json:"agent_prefix"`
-	AgentPrefixAliases      []string `json:"agent_prefix_aliases"`
-	AgentLauncher           *string  `json:"agent_launcher"`
-	AgentMachine            *string  `json:"agent_machine"`
-	AgentLaunchers          []string `json:"agent_launchers"`
-	AgentMachines           []string `json:"agent_machines"`
-	AgentPermissionMode     *string  `json:"agent_permission_mode"`
-	AgentLiveProgress       *string  `json:"agent_live_progress"`
-	AgentContinue           *string  `json:"agent_continue"`
-	AgentContinueHours      *int     `json:"agent_continue_hours"`
-	AgentContinueGate       *bool    `json:"agent_continue_gate"`
-	AgentContinueIdleHours  *int     `json:"agent_continue_idle_hours"`
-	AgentContinueMaxTokens  *int     `json:"agent_continue_max_tokens"`
-	AgentReplySuffix        *string  `json:"agent_reply_suffix"`
+	QuietPresence           *bool                  `json:"quiet_presence"`
+	MaxStorageMB            *int                   `json:"max_storage_mb"`
+	Agent                   *bool                  `json:"agent"`
+	AgentTriggerPrefix      *bool                  `json:"agent_trigger_prefix"`
+	AgentTriggerSelfMention *bool                  `json:"agent_trigger_self_mention"`
+	AgentPrefix             *string                `json:"agent_prefix"`
+	AgentPrefixAliases      []string               `json:"agent_prefix_aliases"`
+	AgentRoutesListPrefix   *string                `json:"agent_routes_list_prefix"`
+	AgentPrefixRoutes       []AgentRouteConfigItem `json:"agent_prefix_routes"`
+	AgentModelAliases       []AgentRouteConfigItem `json:"agent_model_aliases"`
+	AgentTrustedRules       []AgentTrustedRule     `json:"agent_trusted_rules"`
+	AgentLauncher           *string                `json:"agent_launcher"`
+	AgentMachine            *string                `json:"agent_machine"`
+	AgentLaunchers          []string               `json:"agent_launchers"`
+	AgentMachines           []string               `json:"agent_machines"`
+	AgentPermissionMode     *string                `json:"agent_permission_mode"`
+	AgentLiveProgress       *string                `json:"agent_live_progress"`
+	AgentContinue           *string                `json:"agent_continue"`
+	AgentContinueHours      *int                   `json:"agent_continue_hours"`
+	AgentContinueGate       *bool                  `json:"agent_continue_gate"`
+	AgentContinueIdleHours  *int                   `json:"agent_continue_idle_hours"`
+	AgentContinueMaxTokens  *int                   `json:"agent_continue_max_tokens"`
+	AgentReplySuffix        *string                `json:"agent_reply_suffix"`
 }
 
 // ParseConfig parses the extension configuration JSON from initialize.
@@ -91,6 +95,18 @@ func parseConfigStrict(raw json.RawMessage) (Config, error) {
 	}
 	if c.AgentPrefixAliases != nil {
 		cfg.AgentPrefixAliases = append([]string(nil), c.AgentPrefixAliases...)
+	}
+	if c.AgentRoutesListPrefix != nil {
+		cfg.AgentRoutesListPrefix = strings.TrimSpace(*c.AgentRoutesListPrefix)
+	}
+	if c.AgentPrefixRoutes != nil {
+		cfg.AgentPrefixRoutes = append([]AgentRouteConfigItem(nil), c.AgentPrefixRoutes...)
+	}
+	if c.AgentModelAliases != nil {
+		cfg.AgentModelAliases = append([]AgentRouteConfigItem(nil), c.AgentModelAliases...)
+	}
+	if c.AgentTrustedRules != nil {
+		cfg.AgentTrustedRules = append([]AgentTrustedRule(nil), c.AgentTrustedRules...)
 	}
 	if c.AgentLauncher != nil {
 		cfg.AgentLauncher = strings.TrimSpace(*c.AgentLauncher)
@@ -146,6 +162,15 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateAgentPrefixes(); err != nil {
+		return err
+	}
+	if err := c.validateAgentRoutesAndAliases(); err != nil {
+		return err
+	}
+	if err := c.validateAgentRoutesListPrefix(); err != nil {
+		return err
+	}
+	if err := c.validateAgentTrustedRules(); err != nil {
 		return err
 	}
 	if err := c.validateAgentPicks(); err != nil {

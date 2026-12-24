@@ -149,10 +149,13 @@ type agentRunner struct {
 	persist sync.Mutex
 	sendMu  sync.Mutex
 
-	mu         sync.Mutex
-	runs       []*AgentRun
-	sentIDs    map[string]time.Time
-	handledIDs map[string]time.Time
+	mu             sync.Mutex
+	runs           []*AgentRun
+	sentIDs        map[string]time.Time
+	handledIDs     map[string]time.Time
+	routeCooldowns map[string]routeCooldownEntry
+	routeQueries   map[string]time.Time
+	sleepFn        func(context.Context, time.Duration) error
 
 	wg sync.WaitGroup
 }
@@ -519,43 +522,45 @@ func matchDefaultPrefix(text string, cfg Config) (task, matchedPrefix string, ok
 }
 
 // matchAgentMessage checks whether m should trigger /agent under cfg.
-func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, matchedPrefix string, ok bool) {
+func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, matchedPrefix string, route *agentPrefixRoute, ok bool) {
 	cfg := a.cfg()
 	if !cfg.Agent {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if a.isSentID(m.ChatJID, m.ID) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	suffix := cfg.agentReplySuffix()
 	if agentReplyText(m.Text, suffix) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if !m.Mine {
-		// Non-owner messages never trigger in PR 1 (trusted sender rules are added in PR 2).
-		return "", "", false
+		chatJID := m.ChatJID
+		if a.conn != nil && a.conn.store != nil {
+			chatJID = CanonicalizeChatJID(chatJID, a.conn.store)
+		}
+		return a.matchTrustedAgent(m, cfg, chatJID, chatKind)
 	}
 	text := m.Text
 	if m.MentionsSelf {
 		text = stripStructuredSelfMentions(text, m.SelfMentionTokens)
 	}
 	if agentReplyText(text, suffix) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if cfg.agentPrefixOn() {
-		// Strip any leading @mention tokens before matching trigger prefixes (matching Feishu behavior).
 		candidate := stripLeadingMentions(text)
-		if t, p, matched := matchDefaultPrefix(candidate, cfg); matched {
-			return t, p, true
+		if t, p, rt, matched := matchAgentPrefixDetail(candidate, cfg, true); matched {
+			return t, p, rt, true
 		}
 	}
 	if m.MentionsSelf && cfg.agentSelfMentionOn() {
-		return strings.TrimSpace(text), "", true
+		return strings.TrimSpace(text), "", nil, true
 	}
-	return "", "", false
+	return "", "", nil, false
 }
 
 // shouldSkipInbox reports whether an incoming message belongs to /agent traffic and must not
@@ -564,14 +569,15 @@ func (a *agentRunner) shouldSkipInbox(m Message, chatKind string) bool {
 	if a == nil || !a.cfg().Agent {
 		return false
 	}
-	suffix := a.cfg().agentReplySuffix()
+	cfg := a.cfg()
+	suffix := cfg.agentReplySuffix()
 	if a.isSentID(m.ChatJID, m.ID) || agentReplyText(m.Text, suffix) {
 		return true
 	}
-	if whatsappAgentStop(m, suffix) {
+	if whatsappAgentStop(m, suffix) || whatsappAgentRoutesList(m, cfg) {
 		return true
 	}
-	if _, _, ok := a.matchAgentMessage(m, chatKind); ok {
+	if _, _, _, ok := a.matchAgentMessage(m, chatKind); ok {
 		return true
 	}
 	return false
@@ -626,7 +632,10 @@ func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
 	if a.stopEvent(chatJID, m) {
 		return
 	}
-	task, matchedPrefix, ok := a.matchAgentMessage(m, chatKind)
+	if a.routesListEvent(chatJID, m) {
+		return
+	}
+	task, matchedPrefix, route, ok := a.matchAgentMessage(m, chatKind)
 	if !ok {
 		return
 	}
@@ -640,7 +649,7 @@ func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix)
+		a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix, route)
 	}()
 }
 
@@ -670,7 +679,7 @@ func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time
 	return true
 }
 
-func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m Message, task, matchedPrefix string) {
+func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m Message, task, matchedPrefix string, route *agentPrefixRoute) {
 	cfg := a.cfg()
 	a.mu.Lock()
 	run := a.findLocked(func(r *AgentRun) bool {
@@ -681,14 +690,18 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 		return
 	}
 	var pick agentPick
-	if m.Mine {
+	if m.Mine && route == nil {
 		pick, task = cfg.agentPick(task)
 	}
 	run.MatchedPrefix = matchedPrefix
+	if route != nil {
+		run.RoutePrefix, run.RouteTarget, run.RouteSource, run.RouteKey = route.Prefix, route.Target, route.Source, route.key()
+		run.RouteLauncher, run.RouteModel, run.RouteEffort = route.Launcher, route.Model, route.Effort
+	}
 	run.Task = clipRunes(task, 500)
 	run.NamedLauncher, run.NamedMachine = pick.Launcher, pick.Machine
 
-	var resume, resumeMachine string
+	var resume, resumeMachine, resumedRouteTarget, resumedCandidateKey string
 	var prevSettledFollowUp bool
 	var restarted string
 	gateContext := false
@@ -704,14 +717,15 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 			restarted = resumeRestartNote(verdict, idleFor, 0)
 			a.logf("whatsapp agent: %s opens a new conversation instead of %s, idle %s", run.MessageID, prev.SessionID, idleFor.Round(time.Minute))
 		} else {
-			resume, resumeMachine = prev.SessionID, prev.MachineID
+			resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = prev.SessionID, prev.MachineID, prev.RouteTarget, prev.RouteCandidateKey
 			prevSettledFollowUp = explicitFollowUp &&
-				!prev.MainSession && prev.RouteTarget != "main" &&
+				!prev.MainSession && prev.RouteTarget != agentRouteTargetMain &&
 				prev.isSettledForFollowUp() &&
 				!a.hasOpenRunForSessionLocked(run, prev.MachineID, prev.SessionID)
 			gateContext = gated && !a.hasOpenRunForSessionLocked(run, prev.MachineID, prev.SessionID)
 		}
 	}
+	routePromote := route != nil && route.Promote
 	autoFollowUpPromote := m.Mine && prevSettledFollowUp
 	a.mu.Unlock()
 	a.save()
@@ -724,7 +738,7 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 				a.mu.Unlock()
 				restarted = resumeRestartNote(verdict, 0, sess.ContextTokens)
 				a.logf("whatsapp agent: %s opens a new conversation instead of %s, context %d of %d", run.MessageID, resume, sess.ContextTokens, sess.ContextWindow)
-				resume, resumeMachine = "", ""
+				resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = "", "", "", ""
 				autoFollowUpPromote = false
 			}
 		}
@@ -749,6 +763,9 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 	if matchedPrefix != "" {
 		prefix = matchedPrefix
 	}
+	if route != nil {
+		prefix = route.Prefix
+	}
 	in := prompts.AgentChatInput{
 		Title:     chatTitle,
 		Prefix:    prefix,
@@ -766,21 +783,59 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 			in.Sender = m.SenderJID
 		}
 	}
-	promptFn := func(resumed bool) string {
+	promptWithMode := func(resumed, direct bool) string {
 		in.Resumed = resumed
+		in.DirectSession = direct
 		return prompts.RenderAgentChat(in)
 	}
 
-	s, err := a.startDefault(cctx, resumeMachine, resume, promptFn, cfg.AgentLauncher, pick)
-	if s.replaced && resume != "" {
+	var s agentStarted
+	var err error
+	if route != nil {
+		s, err = a.startRouteWithResilience(cctx, resumeMachine, resume, resumedRouteTarget, resumedCandidateKey, promptWithMode, cfg.AgentLauncher, route)
+	} else {
+		direct := resumedRouteTarget == agentRouteTargetSession
+		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick)
+	}
+	if (s.replaced && resume != "") || (err == nil && (s.actualTarget != "" || s.actualCandidateKey != "")) {
 		a.mu.Lock()
-		run.Replaces = resume
+		if s.replaced && resume != "" {
+			run.Replaces = resume
+		}
+		if err == nil {
+			if s.actualTarget != "" {
+				run.RouteTarget = s.actualTarget
+			}
+			if s.actualCandidateKey != "" {
+				run.RouteCandidateKey = s.actualCandidateKey
+			}
+			if s.fallbackFrom != "" {
+				if s.launcher != "" {
+					run.RouteLauncher = s.launcher
+				}
+				if s.model != "" {
+					run.RouteModel = s.model
+				}
+				if s.effort != "" {
+					run.RouteEffort = s.effort
+				}
+			}
+		}
 		a.mu.Unlock()
 	}
 
+	namedLauncher := pick.Launcher
+	if route != nil && route.Launcher != "" {
+		namedLauncher = route.Launcher
+	}
+	shouldPromote := err == nil && !s.keepTitle && (routePromote || autoFollowUpPromote)
 	a.finishStart(ctx, run, chatTitle, s, err, func() {
-		a.tellLauncher(ctx, run, pick.Launcher, s.launcher)
-		if err == nil && autoFollowUpPromote {
+		if s.fallbackFrom != "" {
+			a.tellRouteFallback(ctx, run, s.fallbackFrom, s.fallbackTo)
+		} else {
+			a.tellLauncher(ctx, run, namedLauncher, s.launcher)
+		}
+		if shouldPromote {
 			a.promoteSessionUnread(ctx, s.machineID, s.sessionID)
 		}
 	})
@@ -1061,7 +1116,7 @@ func (a *agentRunner) readsAsRequest(body string) bool {
 	if agentReplyText(body, cfg.agentReplySuffix()) {
 		return false
 	}
-	_, _, ok := matchDefaultPrefix(stripLeadingMentions(body), cfg)
+	_, _, _, ok := matchAgentPrefixDetail(stripLeadingMentions(body), cfg, true)
 	return ok
 }
 

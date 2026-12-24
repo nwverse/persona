@@ -17,6 +17,10 @@ type Config struct {
 	AgentTriggerSelfMention bool
 	AgentPrefix             string
 	AgentPrefixAliases      []string
+	AgentRoutesListPrefix   string
+	AgentPrefixRoutes       []AgentRouteConfigItem
+	AgentModelAliases       []AgentRouteConfigItem
+	AgentTrustedRules       []AgentTrustedRule
 	AgentLauncher           string
 	AgentMachine            string
 	AgentLaunchers          []string
