@@ -81,7 +81,7 @@ nonisolated enum AgentPermissionCopy {
                     String(localized: "To go on: have Persona close this read-only task and start a new one that names the computer and folder. [Agent Permissions]"))
         case (_, "card_outdated"):
             return (String(localized: "This card no longer matches the task’s current conversation or folder. [Agent Permissions]"),
-                    String(localized: "Ask Persona for a new card. [Agent Permissions]"))
+                    String(localized: "If it still says this after a refresh, ask Persona for a new card. [Agent Permissions]"))
         default:
             return (String(localized: "Couldn’t verify permissions. Refresh and try again. [Agent Permissions]"), nil)
         }

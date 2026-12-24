@@ -330638,25 +330638,25 @@
         }
       }
     },
-    "Ask Persona for a new card. [Agent Permissions]": {
+    "If it still says this after a refresh, ask Persona for a new card. [Agent Permissions]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ask Persona for a new card."
+            "value": "If it still says this after a refresh, ask Persona for a new card."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona に新しいカードを出してもらってください。"
+            "value": "更新しても変わらない場合は、Persona に新しいカードを出してもらってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "让 Persona 重新发一张卡。"
+            "value": "刷新后还是这样，就让 Persona 重新发一张卡。"
           }
         }
       }
