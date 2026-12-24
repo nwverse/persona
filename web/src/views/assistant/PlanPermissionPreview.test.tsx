@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { ApiError } from "../../lib/api";
 import type { PlanPermissionPreview, TaskPermissionPreview, TaskPlan } from "../../lib/feed";
 import { loadPages } from "../../lib/lazy-page";
+import type { PlanUnverifiedCause } from "../../lib/plan-permissions-wire";
 import { getState } from "../../lib/store";
 
 const { previewPlanPermissions, startPlan } = vi.hoisted(() => ({ previewPlanPermissions: vi.fn(), startPlan: vi.fn() }));
@@ -190,7 +191,7 @@ describe("the owner's own confirmation of an unverified row", () => {
 
 // An unverified row the owner can't confirm says why it can't start and what to do, by the hub's unverified_cause.
 describe("why an unverified row can't start", () => {
-  const rows = (causes: (string | undefined)[]): PlanPermissionPreview => ({ permissions: causes.map((cause, i) => makePreview({
+  const rows = (causes: (PlanUnverifiedCause | undefined)[]): PlanPermissionPreview => ({ permissions: causes.map((cause, i) => makePreview({
     requested: "bypassPermissions", reason: "unverified", unverified_cause: cause, machine: i ? "linux" : "mac", launcher: i ? "" : "ship-wrap", revision: `v${i}`,
   })), ready_count: 0, blocked_count: causes.length });
   const notes = () => [...host.querySelectorAll("[data-plan-permission-unverified]")].map((n) => n.textContent ?? "");
@@ -206,10 +207,11 @@ describe("why an unverified row can't start", () => {
     expect(host.querySelector("[data-plan-permission-confirm]")).toBeNull();
   });
 
-  it("says what to do for a target it couldn't settle, and for a hub that sends no cause", async () => {
-    previewPlanPermissions.mockResolvedValue(rows(["target_unresolved", undefined]));
+  it("says what to do for a target it couldn't settle, and for a hub that sends no cause or a newer one", async () => {
+    previewPlanPermissions.mockResolvedValue(rows(["target_unresolved", undefined, "from_a_newer_server" as PlanUnverifiedCause]));
     await render(plan);
-    const [target, older] = notes();
+    const [target, older, newer] = notes();
+    expect(newer).toBe(older);
     expect(target).toContain("没法提前定下这项任务要用的电脑、文件夹或启动器");
     expect(older).toContain("无法在 Linux 上确认所选权限");
     expect(older).toContain("点「调整启动设置」选好电脑");

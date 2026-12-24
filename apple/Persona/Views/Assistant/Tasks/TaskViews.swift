@@ -873,23 +873,23 @@ struct PlanTaskRow: View {
     }
 
     /// Why an unverified row can't start and what the owner can do, by the hub's unverified_cause (a hub from before it
-    /// sends none: the generic sentence); `edit` is the card's Edit button.
+    /// sends none, a newer one may send one this app does not know: the generic sentence); `edit` is the card's Edit button.
     private static func unverifiedText(_ preview: TaskPermissionPreview, machine: String) -> (why: String, next: String) {
         let edit = String(localized: "Edit [Task Views 928324]")
         let pickComputer = String(localized: "Tap “\(edit)” to pick a computer, or tell Persona what to change. [Agent Permissions]")
         switch preview.unverifiedCause {
-        case "agent_unknown":
+        case .agentUnknown?:
             let launcher = preview.launcher
             return (launcher.isEmpty
                     ? String(localized: "Persona can’t tell which Agent this task’s launcher runs, so it can’t check this permission for you. [Agent Permissions]")
                     : String(localized: "Persona can’t tell which Agent the launcher “\(launcher)” runs, so it can’t check this permission for you. [Agent Permissions]"),
                     String(localized: "Ask Persona to switch to a launcher it recognizes, such as Claude Code or Codex, or tap “\(edit)” to pick another computer. [Agent Permissions]"))
-        case "computer_offline":
+        case .computerOffline?:
             return (String(localized: "\(machine) isn’t connected right now. [Agent Permissions]"),
                     String(localized: "Start it once the computer is back, or tap “\(edit)” to pick another one. [Agent Permissions]"))
-        case "target_unresolved":
+        case .targetUnresolved?:
             return (String(localized: "Persona couldn’t settle ahead of time the computer, folder or launcher this task needs. [Agent Permissions]"), pickComputer)
-        default:
+        case .unknown?, nil:
             return (String(localized: "Couldn’t verify the requested permissions on \(machine). [Agent Permissions]"), pickComputer)
         }
     }
