@@ -55,8 +55,11 @@ func TestReplyAboutAGrant(t *testing.T) {
 	if got := reply("", "", true, true); strings.Contains(got, taken) || !strings.Contains(got, why) {
 		t.Errorf("held: %q", got)
 	}
-	if got := reply(later, directionwake.NoWaitNeverDefault, true, false); strings.Contains(got, "cannot be undone") || strings.Count(got, why) != 2 {
+	if got := reply(later, directionwake.NoWaitNeverDefault, true, false); strings.Contains(got, "cannot be undone") || !strings.Contains(got, "can_wait was ignored (its deadline only reminds the user: "+why+")") {
 		t.Errorf("not held: %q", got)
+	}
+	if got := reply("", directionwake.NoWaitNeverDefault, true, false); !strings.Contains(got, "can_wait was ignored ("+directionwake.NoWaitNeverDefault+")") {
+		t.Errorf("not held for its why_owner: %q", got)
 	}
 	if got := reply(later, directionwake.NoWaitDeadline, true, false); !strings.Contains(got, directionwake.NoWaitDeadline) {
 		t.Errorf("another reason was replaced: %q", got)

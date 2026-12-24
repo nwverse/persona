@@ -206,8 +206,8 @@ func NeedsUserReviewReply(
 			"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s%s",
 			todoID, was, where, pushed, heldMainNote) + waitBacklogHint + visualNotice
 	}
-	if grants && notHeld == directionwake.NoWaitNeverDefault {
-		notHeld = whyOwner
+	if grants && deadlineStr != "" && notHeld == directionwake.NoWaitNeverDefault {
+		notHeld = "its deadline only reminds the user: " + whyOwner
 	}
 	if notHeld != "" {
 		pushed += " can_wait was ignored (" + notHeld + "): it is pushed as usual."
