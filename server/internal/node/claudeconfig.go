@@ -1,10 +1,12 @@
 package node
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -68,9 +70,27 @@ func (n *Node) readClaudeSettings() (map[string]any, error) {
 }
 
 // readSettingsFile is the node symbol white-box callers use; the read/decode core lives in
-// node/agentexec/claude (ReadSettingsMap).
+// node/agentexec/claude (ReadSettingsRaw). The root keeps the historical generic-map surface:
+// the strict execution domain carries values as json.RawMessage, and this thin adapter decodes
+// them to the map[string]any node callers and tests index.
 func readSettingsFile(path string) (map[string]any, error) {
-	return claude.ReadSettingsMap(path)
+	raw, err := claude.ReadSettingsRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	// A JSON null document decodes to a nil map; preserve that distinction from a missing file.
+	if raw == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(raw))
+	for key, value := range raw {
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
+			return nil, fmt.Errorf("%s is not valid JSON: %w", path, err)
+		}
+		out[key] = decoded
+	}
+	return out, nil
 }
 
 // getClaudeSettings returns the editable options with their current values. The catalog projection, legacy-effort
@@ -110,11 +130,15 @@ func (n *Node) setClaudeSetting(key string, value any) error {
 	return nil
 }
 
-// settingValue is key's value in raw (nil unset); a dotted key is one inside an object. The lookup
-// core lives in node/agentexec/claude.SettingMapValue; the node keeps this map[string]any helper
-// because several node callers read generic settings maps.
+// settingValue is key's value in raw (nil unset); a dotted key is one inside an object. The node
+// keeps this generic map[string]any helper because several node callers read decoded settings
+// maps; the typed json.RawMessage equivalent in the execution domain is claude.RawSettingValue.
 func settingValue(raw map[string]any, key string) any {
-	return claude.SettingMapValue(raw, key)
+	if obj, leaf, nested := strings.Cut(key, "."); nested {
+		m, _ := raw[obj].(map[string]any)
+		return m[leaf]
+	}
+	return raw[key]
 }
 
 // agentConfigMu serializes every read-edit-write of an agent's own settings file: RPCs are handled concurrently and the

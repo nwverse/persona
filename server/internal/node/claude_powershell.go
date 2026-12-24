@@ -12,11 +12,32 @@ import (
 
 const claudePowerShellToolEnv = claude.PowerShellToolEnv
 
-// claudePowerShellPolicy changes only the session overlay; the user's profile files stay untouched. The map is the
-// typed JSON boundary: node validates and extracts PATH, the sink owns the path decision. The pure policy core lives
-// in node/agentexec/claude (ApplyPowerShellSettingsPolicy).
+// claudePowerShellPolicy changes only the session overlay; the user's profile files stay untouched. The node keeps the
+// generic map surface its callers and white-box tests use; the strict execution-domain core takes typed
+// json.RawMessage values and mutates the same document.
 func claudePowerShellPolicy(settings map[string]any, pwsh string) error {
-	return claude.ApplyPowerShellSettingsPolicy(settings, pwsh)
+	raw := make(map[string]json.RawMessage, len(settings))
+	for key, value := range settings {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		raw[key] = encoded
+	}
+	if err := claude.ApplyPowerShellSettingsPolicy(raw, pwsh); err != nil {
+		return err
+	}
+	for key := range settings {
+		delete(settings, key)
+	}
+	for key, encoded := range raw {
+		var decoded any
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			return err
+		}
+		settings[key] = decoded
+	}
+	return nil
 }
 
 func claudePowerShellSettings(ctx context.Context, dir, settings, cwd, home string) (string, error) {

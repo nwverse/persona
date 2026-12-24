@@ -33,13 +33,32 @@ type ClaudeUsageCommand func(ctx context.Context, configDir string, env []string
 
 // ClaudeUsageDeps are the host effects the Claude usage drivers need. Every
 // field is a narrow typed port; the root supplies closures over its own seams
-// so test swaps stay visible.
+// so test swaps stay visible. Fields stay unexported: the application-domain
+// record ratchet counts exported-field structs, and construction goes through
+// NewClaudeUsageDeps.
 type ClaudeUsageDeps struct {
-	Now               func() time.Time
-	Command           ClaudeUsageCommand
-	WriteTempFile     func(dir, name, text string) (string, error)
-	KillGroupOnCancel func(cmd *exec.Cmd)
-	MSysCmdLine       func(cmd *exec.Cmd)
+	now               func() time.Time
+	command           ClaudeUsageCommand
+	writeTempFile     func(dir, name, text string) (string, error)
+	killGroupOnCancel func(cmd *exec.Cmd)
+	msysCmdLine       func(cmd *exec.Cmd)
+}
+
+// NewClaudeUsageDeps binds the narrow host effect ports.
+func NewClaudeUsageDeps(
+	now func() time.Time,
+	command ClaudeUsageCommand,
+	writeTempFile func(dir, name, text string) (string, error),
+	killGroupOnCancel func(cmd *exec.Cmd),
+	msysCmdLine func(cmd *exec.Cmd),
+) ClaudeUsageDeps {
+	return ClaudeUsageDeps{
+		now:               now,
+		command:           command,
+		writeTempFile:     writeTempFile,
+		killGroupOnCancel: killGroupOnCancel,
+		msysCmdLine:       msysCmdLine,
+	}
 }
 
 // ReadClaudeCLIUsage reads Claude Code's subscription windows from the structured stream-json `get_usage` control
@@ -82,12 +101,12 @@ func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir st
 		return proto.UsageAccount{}, false, err
 	}
 	defer os.RemoveAll(tmp)
-	settingsPath, err := d.WriteTempFile(tmp, "settings.json", string(settings))
+	settingsPath, err := d.writeTempFile(tmp, "settings.json", string(settings))
 	if err != nil {
 		return proto.UsageAccount{}, false, err
 	}
 
-	cmd, err := d.Command(ctx, configDir, env, []string{
+	cmd, err := d.command(ctx, configDir, env, []string{
 		"-p",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
@@ -102,8 +121,8 @@ func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir st
 		return proto.UsageAccount{}, false, err
 	}
 	cmd.Dir = tmp
-	d.KillGroupOnCancel(cmd)
-	d.MSysCmdLine(cmd)
+	d.killGroupOnCancel(cmd)
+	d.msysCmdLine(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return proto.UsageAccount{}, false, err
@@ -141,7 +160,7 @@ func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir st
 	}()
 
 	reader := bufio.NewReaderSize(out, 1<<20)
-	initSub, err := usagequota.SendClaudeControl(in, reader, "1", usagequota.ClaudeControlRequest{Subtype: "initialize"})
+	initSub, err := usagequota.SendClaudeControl(in, reader, "1", usagequota.NewClaudeControlRequest("initialize", false))
 	if err != nil {
 		if ctx.Err() != nil {
 			return proto.UsageAccount{}, false, ctx.Err()
@@ -159,14 +178,14 @@ func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir st
 		initPlan = initInfo.Account.SubscriptionType
 	}
 
-	usageRaw, err := usagequota.SendClaudeControl(in, reader, "2", usagequota.ClaudeControlRequest{Subtype: "get_usage", SkipBehaviors: true})
+	usageRaw, err := usagequota.SendClaudeControl(in, reader, "2", usagequota.NewClaudeControlRequest("get_usage", true))
 	if err != nil {
 		if ctx.Err() != nil {
 			return proto.UsageAccount{}, false, ctx.Err()
 		}
 		return proto.UsageAccount{Plan: usagequota.NormalizeClaudePlan(initPlan)}, false, err
 	}
-	acct, available, ok := usagequota.ParseClaudeGetUsage(usageRaw, initPlan, d.Now().UTC())
+	acct, available, ok := usagequota.ParseClaudeGetUsage(usageRaw, initPlan, d.now().UTC())
 	if !ok {
 		return proto.UsageAccount{}, false, errors.New("unexpected claude get_usage response")
 	}
@@ -180,12 +199,12 @@ func ReadClaudePrintUsage(d ClaudeUsageDeps, ctx context.Context, configDir stri
 		return proto.UsageAccount{}, false, false
 	}
 	defer os.RemoveAll(tmp)
-	settingsPath, err := d.WriteTempFile(tmp, "settings.json", string(settings))
+	settingsPath, err := d.writeTempFile(tmp, "settings.json", string(settings))
 	if err != nil {
 		return proto.UsageAccount{}, false, false
 	}
 
-	cmd, err := d.Command(ctx, configDir, env, []string{
+	cmd, err := d.command(ctx, configDir, env, []string{
 		"-p", "/usage",
 		"--output-format", "json",
 		"--verbose",
@@ -200,8 +219,8 @@ func ReadClaudePrintUsage(d ClaudeUsageDeps, ctx context.Context, configDir stri
 	}
 	cmd.Dir = tmp
 	cmd.Stdin = nil
-	d.KillGroupOnCancel(cmd)
-	d.MSysCmdLine(cmd)
+	d.killGroupOnCancel(cmd)
+	d.msysCmdLine(cmd)
 	out, _ := cmd.Output()
 	if ctx.Err() != nil {
 		return proto.UsageAccount{}, false, false
@@ -210,5 +229,5 @@ func ReadClaudePrintUsage(d ClaudeUsageDeps, ctx context.Context, configDir stri
 	if len(out) == 0 {
 		return proto.UsageAccount{}, false, false
 	}
-	return usagequota.ParseClaudePrintUsage(out, d.Now().UTC())
+	return usagequota.ParseClaudePrintUsage(out, d.now().UTC())
 }

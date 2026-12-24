@@ -307,15 +307,15 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 // seams. The closures dereference the package vars on every call so tests that
 // swap claudeUsageCommand/claudeUsageNow keep working.
 func claudeUsageDeps() orchestrator.ClaudeUsageDeps {
-	return orchestrator.ClaudeUsageDeps{
-		Now: func() time.Time { return claudeUsageNow() },
-		Command: func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
+	return orchestrator.NewClaudeUsageDeps(
+		func() time.Time { return claudeUsageNow() },
+		func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
 			return claudeUsageCommand(ctx, configDir, env, args, withEndMarker)
 		},
-		WriteTempFile:     writeTempFile,
-		KillGroupOnCancel: killGroupOnCancel,
-		MSysCmdLine:       msysCmdLine,
-	}
+		writeTempFile,
+		killGroupOnCancel,
+		msysCmdLine,
+	)
 }
 
 // readClaudeCLIUsage reads Claude Code's subscription windows from the structured stream-json `get_usage` control
@@ -336,18 +336,14 @@ func readClaudeControlUsage(ctx context.Context, configDir string, env []string,
 // sendClaudeControl is the retained root signature over the typed pure protocol
 // core. It keeps the historical root sentinel wrapping for any root caller.
 func sendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req map[string]any) (json.RawMessage, error) {
-	typed := usagequota.ClaudeControlRequest{}
-	if v, ok := req["subtype"].(string); ok {
-		typed.Subtype = v
-	}
-	if v, ok := req["skip_behaviors"].(bool); ok {
-		typed.SkipBehaviors = v
-	}
+	subtype, _ := req["subtype"].(string)
+	skipBehaviors, _ := req["skip_behaviors"].(bool)
+	typed := usagequota.NewClaudeControlRequest(subtype, skipBehaviors)
 	raw, err := usagequota.SendClaudeControl(in, reader, reqID, typed)
 	if err != nil {
 		var unsupported *usagequota.ClaudeControlUnsupportedError
 		if errors.As(err, &unsupported) {
-			return nil, fmt.Errorf("%w: %s", errClaudeControlUnsupported, unsupported.Message)
+			return nil, fmt.Errorf("%w: %s", errClaudeControlUnsupported, unsupported.Message())
 		}
 		return nil, err
 	}

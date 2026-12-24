@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -116,23 +117,26 @@ func TestC1SessionFileCacheable(t *testing.T) {
 }
 
 func TestC1SettingMapValue(t *testing.T) {
-	raw := map[string]any{"model": "m", "env": map[string]any{"ANTHROPIC_MODEL": "claude-x"}}
-	if SettingMapValue(raw, "model") != "m" {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(`{"model":"m","env":{"ANTHROPIC_MODEL":"claude-x"}}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if RawSettingValue(raw, "model") != "m" {
 		t.Fatal("flat key")
 	}
-	if SettingMapValue(raw, "env.ANTHROPIC_MODEL") != "claude-x" {
+	if RawSettingValue(raw, "env.ANTHROPIC_MODEL") != "claude-x" {
 		t.Fatal("dotted key")
 	}
-	if SettingMapValue(raw, "env.MISSING") != nil {
+	if RawSettingValue(raw, "env.MISSING") != nil {
 		t.Fatal("missing nested key is nil")
 	}
-	if SettingMapValue(raw, "missing") != nil {
+	if RawSettingValue(raw, "missing") != nil {
 		t.Fatal("missing flat key is nil")
 	}
 }
 
-func TestC1ReadSettingsMapMissingAndNull(t *testing.T) {
-	m, err := ReadSettingsMap(filepath.Join(t.TempDir(), "absent.json"))
+func TestC1ReadSettingsRawMissingAndNull(t *testing.T) {
+	m, err := ReadSettingsRaw(filepath.Join(t.TempDir(), "absent.json"))
 	if err != nil || m == nil || len(m) != 0 {
 		t.Fatalf("missing file = %v, %v; want empty non-nil map", m, err)
 	}
@@ -140,7 +144,7 @@ func TestC1ReadSettingsMapMissingAndNull(t *testing.T) {
 	if err := os.WriteFile(p, []byte("null"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m, err = ReadSettingsMap(p)
+	m, err = ReadSettingsRaw(p)
 	if err != nil || m != nil {
 		t.Fatalf("null document = %v, %v; want nil map", m, err)
 	}
@@ -148,7 +152,7 @@ func TestC1ReadSettingsMapMissingAndNull(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSettingsMap(bad); err == nil {
+	if _, err := ReadSettingsRaw(bad); err == nil {
 		t.Fatal("invalid JSON must error")
 	}
 }

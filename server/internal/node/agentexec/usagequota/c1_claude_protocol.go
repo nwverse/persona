@@ -28,11 +28,14 @@ var ErrClaudeControlUnsupported = errors.New("claude control get_usage unsupport
 // ClaudeControlUnsupportedError carries the CLI's own rejection message while
 // remaining detectable through ErrClaudeControlUnsupported.
 type ClaudeControlUnsupportedError struct {
-	Message string
+	message string
 }
 
+// Message returns the CLI's own rejection text.
+func (e *ClaudeControlUnsupportedError) Message() string { return e.message }
+
 func (e *ClaudeControlUnsupportedError) Error() string {
-	return ErrClaudeControlUnsupported.Error() + ": " + e.Message
+	return ErrClaudeControlUnsupported.Error() + ": " + e.message
 }
 
 // Unwrap exposes ErrClaudeControlUnsupported for errors.Is.
@@ -41,8 +44,32 @@ func (e *ClaudeControlUnsupportedError) Unwrap() error { return ErrClaudeControl
 // ClaudeControlRequest is one stream-json control request body. SkipBehaviors
 // is only sent for get_usage, matching the wire payload of the control probe.
 type ClaudeControlRequest struct {
-	Subtype       string
-	SkipBehaviors bool
+	subtype       string
+	skipBehaviors bool
+}
+
+// NewClaudeControlRequest builds a typed control request.
+func NewClaudeControlRequest(subtype string, skipBehaviors bool) ClaudeControlRequest {
+	return ClaudeControlRequest{subtype: subtype, skipBehaviors: skipBehaviors}
+}
+
+// Subtype is the control_request subtype.
+func (r ClaudeControlRequest) Subtype() string { return r.subtype }
+
+// SkipBehaviors reports whether the skip_behaviors flag is sent.
+func (r ClaudeControlRequest) SkipBehaviors() bool { return r.skipBehaviors }
+
+// claudeControlRequestPayload is the typed request object on the wire.
+type claudeControlRequestPayload struct {
+	Subtype       string `json:"subtype"`
+	SkipBehaviors bool   `json:"skip_behaviors,omitempty"`
+}
+
+// claudeControlEnvelope is the typed control_request envelope.
+type claudeControlEnvelope struct {
+	Type      string                      `json:"type"`
+	RequestID string                      `json:"request_id"`
+	Request   claudeControlRequestPayload `json:"request"`
 }
 
 // SendClaudeControl writes one control_request and reads control_response lines
@@ -50,14 +77,14 @@ type ClaudeControlRequest struct {
 // unsupported/unknown/not supported is returned as a
 // *ClaudeControlUnsupportedError wrapping ErrClaudeControlUnsupported.
 func SendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req ClaudeControlRequest) (json.RawMessage, error) {
-	request := map[string]any{"subtype": req.Subtype}
-	if req.SkipBehaviors {
-		request["skip_behaviors"] = true
+	request := claudeControlRequestPayload{Subtype: req.Subtype()}
+	if req.SkipBehaviors() {
+		request.SkipBehaviors = true
 	}
-	payload, err := json.Marshal(map[string]any{
-		"type":       "control_request",
-		"request_id": reqID,
-		"request":    request,
+	payload, err := json.Marshal(claudeControlEnvelope{
+		Type:      "control_request",
+		RequestID: reqID,
+		Request:   request,
 	})
 	if err != nil {
 		return nil, err
@@ -82,7 +109,7 @@ func SendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req Cla
 				if env.Response.Subtype != "success" {
 					msg := strings.ToLower(env.Response.Error)
 					if strings.Contains(msg, "unsupported") || strings.Contains(msg, "unknown") || strings.Contains(msg, "not supported") {
-						return nil, &ClaudeControlUnsupportedError{Message: env.Response.Error}
+						return nil, &ClaudeControlUnsupportedError{message: env.Response.Error}
 					}
 					return nil, errors.New(env.Response.Error)
 				}
