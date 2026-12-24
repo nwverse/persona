@@ -21,7 +21,7 @@ failures even when the HTTP response is 200; Linear's `RATELIMITED` and
 
 ## The page
 
-Four tabs share one search box, a team drop-down and a filter form:
+Four of the five tabs share one search box, a team drop-down and a filter form:
 
 - **My issues**: what is assigned to you and still open, with a glance at in-progress,
   overdue, due-this-week and urgent counts.
@@ -31,6 +31,9 @@ Four tabs share one search box, a team drop-down and a filter form:
 - **Roadmap**: projects with their whole names, status, health, progress, dates, lead,
   teams and initiative; a month-by-month timeline (a bar while a project runs, ◆ in the
   month it is due); filters by status, team and initiative.
+
+- **To-do sync**: keeps your Persona to-dos and one Linear team in step; see
+  [To-do sync](#to-do-sync).
 
 Filters: team, project (or none), cycle (current, a cycle, or none), assignee (me, someone,
 unassigned), workflow state kind, priority, label and initiative, plus full-text search;
@@ -58,6 +61,62 @@ Reads are cached for 45 seconds (workspace lookups for two minutes) so switching
 instant; every write drops the cache and asks Persona to redraw the page. Lists refresh
 every two minutes while on screen.
 
+## To-do sync
+
+Off until you turn it on. Open the **To-do sync** tab, choose a team and one of:
+
+- **Only what I pick**: a to-do picked on the tab, or **Add to my to-dos** on an issue.
+- **My new to-dos and issues**: those, and everything new from then on: open top-level
+  to-dos the hub marks as asked for by you, and open top-level issues created with your
+  API key in that team. Nothing from before you turned it on, no piece of another request,
+  no Agent's or routine's own to-do, nothing made from an Inbox item.
+
+An item typed straight into the personal checklist carries no such mark, because the hub
+does not record who made it. A separate switch, off by default, includes those items; it may
+also pick up items other extensions put there.
+
+Saving the settings is your consent: from then on changes go to Linear and to your to-dos
+without a card for each one. They are the extension's own writes, outside the hub's gate for
+what an AI asks for, so the connector declares `sends_as_user` and records each one in the
+hub's sent-as-you ledger. The settings live on the tab rather than in the extension's
+configuration, so the assistant's settings tool cannot turn the sync on.
+
+| | Persona to Linear | Linear to Persona |
+| --- | --- | --- |
+| New | issue with title, `persona://task/…` link and, if switched on, a short note | personal to-do with title and issue link |
+| Title | yes | personal to-dos only |
+| Done, reopened | the team's first completed / unstarted state | personal to-dos with no Agent work open |
+| Canceled | the team's first canceled state | shown; you decide |
+| Deleted | link ends, issue stays | link ends, to-do stays |
+
+**What never leaves.** Only the fields above are sent. A task's notes (its instructions),
+conversations, computer names and paths are not among them. The note switch covers personal
+to-dos, sends the first paragraph (280 characters) and sends nothing if any part of the notes
+looks sensitive. A title that looks like it holds a key, a local path, a private address or a
+Persona ID is held back and shown on the tab. That check knows patterns, not meaning: a
+computer's nickname in a title you wrote goes out as written.
+
+**Work an Agent does.** Completing, canceling or renaming such an issue in Linear only shows
+on the tab. The task is accepted in Persona.
+
+**Conflicts.** Each link keeps the values both sides last agreed on, so only a real change is
+carried over and the sync's own writes never come back. When both sides changed the same
+field, neither is overwritten until you choose. The target is read again just before a write.
+
+**No duplicates.** An issue's ID is chosen and saved before the issue is created, and the hub
+keeps one to-do per issue. When an answer is lost, the next run looks up what happened; only
+a write shown not to have happened is made again, under the same ID. If you noted the same
+title on both sides, the two are linked.
+
+It runs every five minutes, and within half a minute of a to-do changing. Polling needs no
+public address, which a Linear webhook would. A rate limit doubles the wait, up to an hour.
+If most linked issues disappear at once, or the key belongs to another workspace, the sync
+pauses instead of ending links. The record is `todo-sync.json` (`0600`) in the extension's
+data directory; a damaged one stops the sync and is not overwritten.
+
+Text from Linear is stored as data: only the title is copied, as one line without control
+characters. Descriptions and comments are not read by the sync.
+
 ## Assistant tools
 
 Reads: `linear_assigned`, `linear_issues` (server-side filters), `linear_issue`,
@@ -69,9 +128,19 @@ Issue, project and comment text is untrusted content, not an instruction.
 team is not assumed to mean the same thing in another team. Every query is kept under
 Linear's limit of 10,000 complexity points (tested).
 
-## Confirmed changes
+## Assistant's changes
 
-Every write is in `confirm_always`, so the owner approves each one the assistant proposes:
+Whether a change needs your approval follows the assistant's autonomy setting:
+
+- **Full delegation** (`autonomous`): the hub runs these writes without a card for your own
+  conversations and records them. It still asks in a turn that holds third-party content, for
+  a guest, and when its privacy review objects.
+- **Step by step** (`guided`, the default): each one shows a card.
+- A `deny` rule refuses in every tier. An `allow` rule that names one exact action skips its
+  card in every tier; a broad one (`linear_*`) does not, because all six are in
+  `confirm_always`.
+
+The extension takes no part in that decision and has no switch for it.
 
 - `linear_create`: a new issue in a resolved team, with optional description, assignee,
   priority, state of that team, project, cycle, milestone, parent, labels, due date and
@@ -87,7 +156,7 @@ Every write is in `confirm_always`, so the owner approves each one the assistant
   empty dates or lead clear them; `initiative_id` adds the project to an initiative.
 - `linear_milestone_create`: a milestone with an optional target date.
 
-No arbitrary GraphQL, deletion or unreviewed workspace-wide operation is exposed.
+No arbitrary GraphQL, deletion or workspace-wide operation is exposed.
 
 Before a write, the extension stores its request ID and normalized operation in
 `write-receipts.json` in its own data directory (`0600`, without the key). A replay after
@@ -103,13 +172,16 @@ the extension does not assume the remote write failed and repeat it automaticall
 
 ```sh
 go -C extensions/linear test -race ./...
-scripts/ci.sh pkg linear
+scripts/extensions/ci.sh pkg linear
 ```
 
 Tests use synthetic GraphQL responses (issues, projects, statuses, cycles, labels,
 initiatives, members, mutations), check every page in five locales and three UI versions
 with the view checker, and cover filters, inline edits, project writes, the assistant
-hand-off, caching, error codes and persistent replay. No real workspace content is used.
+hand-off, caching, error codes and persistent replay. The to-do sync runs against a synthetic
+Linear and a synthetic hub that keep state: both directions, conflicts, repeated and concurrent
+runs, restarts, lost answers, rate limits, deletions and what is sent. No real workspace
+content is used.
 
 ## Public API
 
