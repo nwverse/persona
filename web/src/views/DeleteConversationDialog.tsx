@@ -2,6 +2,7 @@ import { deleteConversation, readDashboardCount } from "../lib/conversation-dele
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { errorText } from "../lib/api";
+import { isConversationPinned } from "../lib/assistant-conversation-pins";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { conversationDeleteAllowed, CONVERSATION_DELETE_FEATURE, CONVERSATION_DELETE_PREVIEW_FEATURE } from "../lib/conversation-delete";
 import { getSession, getState, useStore } from "../lib/store";
@@ -47,6 +48,8 @@ function defaultCanDelete(current: Session, target: Session): boolean {
     main: state.assistant?.main === target.session_id,
     builtIn: isBackgroundSupervisor(state.assistant, target.session_id),
     pending: state.interactions.some((ix) => ix.machine_id === target.machine_id && ix.session_id === target.session_id),
+    pinned: isConversationPinned(state.assistant, target.session_id),
+    leader: Boolean(state.assistant?.leaders?.includes(target.session_id)),
   });
 }
 

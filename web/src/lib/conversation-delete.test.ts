@@ -8,9 +8,13 @@ const row = (patch: Partial<Session> = {}): Session => ({ machine_id: "hub", ses
 afterEach(() => { reset(); vi.unstubAllGlobals(); });
 
 it("only offers deletion for ordinary inactive assistant conversations on a capable hub", () => {
-  const opts = { supported: true, main: false, builtIn: false, pending: false };
+  const opts = { supported: true, main: false, builtIn: false, pending: false, pinned: false, leader: false };
   expect(conversationDeleteAllowed(row(), opts)).toBe(true);
-  for (const patch of [{ supported: false }, { main: true }, { builtIn: true }, { pending: true }]) expect(conversationDeleteAllowed(row(), { ...opts, ...patch })).toBe(false);
+  for (const patch of [{ supported: false }, { main: true }, { builtIn: true }, { pending: true }, { pinned: true }, { leader: true }]) {
+    expect(conversationDeleteAllowed(row(), { ...opts, ...patch })).toBe(false);
+  }
+  // Unpinning restores delete eligibility immediately.
+  expect(conversationDeleteAllowed(row(), { ...opts, pinned: false })).toBe(true);
   for (const patch of [{ status: "working" }, { status: "blocked" }, { starting: true }, { waiting: true }, { background_working: true }, { deleted: true }, { assistant: false }]) expect(conversationDeleteAllowed(row(patch), opts)).toBe(false);
 });
 
