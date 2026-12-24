@@ -223,7 +223,7 @@ func TestRestartStatusDoesNotAuthorizeUnknownStopCause(t *testing.T) {
 			provenanceHerdr(n)
 			cwd := mkdir(t, filepath.Join(home, "project"))
 			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1", AppMode: "plan",
-				StartedAt: n.bootAt.Add(-time.Hour), StopCause: tc.cause})
+				StartedAt: n.boot.node.Add(-time.Hour), StopCause: tc.cause})
 			writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), `{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 				`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
 			r := byID(listSessions(t, n))[sidA] // herdr answers this list: the pane is gone (#25955)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"slices"
 	"strings"
@@ -286,7 +287,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	if a.AcceptedAt.IsZero() {
 		if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(&a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+		} else if neverTaken(&a) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -782,7 +783,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID}
 	if a.ByDefault {
 		// The hub's call at the deadline, not the owner's: an agent's source, with the reason saying so.
-		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
+		row.Reason, row.Source = askround.DefaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {

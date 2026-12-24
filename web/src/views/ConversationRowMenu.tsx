@@ -651,6 +651,7 @@ function ConversationRowMenuBody({
     closedDetachedAnchorRef.current = anchor;
     onCloseRef.current();
   });
+  const hasDirections = useStore((st) => Boolean(st.assistant?.leaders?.length));
   const baseItems: MenuItem[] = hasCustomItems
     ? [...(controlledItems ?? [])]
     : (deps?.buildItems ?? conversationMenuItems)(
@@ -662,6 +663,7 @@ function ConversationRowMenuBody({
           canPin,
           canConvertToPin,
           orthogonalPins,
+          hasDirections,
           builtIn,
           canDelete,
           onDelete: openDelete,
@@ -684,7 +686,7 @@ function ConversationRowMenuBody({
       for (const action of overflow) context.push({ ...action, keepOpen: true });
     }
     baseItems.unshift(...context);
-    const project = leader && menuPlacements.showProject && assistantMenu.items.find((item) => item.key === "conversation-project");
+    const project = menuPlacements.showProject && assistantMenu.items.find((item) => item.key === "conversation-project");
     if (project) baseItems.unshift({ ...project, keepOpen: true });
   }
   if (leader && !main && !builtIn && !orthogonalPins) {

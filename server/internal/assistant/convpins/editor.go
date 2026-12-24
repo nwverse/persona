@@ -242,17 +242,38 @@ func Target(id, primary, owner string, machines []string, logical []db.LogicalCo
 }
 
 type Command struct {
-	id                     string
-	pin, convert, internal bool
+	id                                string
+	pin, convert, internal, endDelete bool
 }
 
 func Cleanup(id string) Command { return Command{id: id, internal: true} }
+
+// EndDirectionForDelete builds an internal command that atomically ends an active conversation-backed direction
+// and drops its pin during conversation deletion (outside directions are refused with ErrRole).
+func EndDirectionForDelete(id string) Command {
+	return Command{id: id, internal: true, endDelete: true}
+}
 
 func (cmd Command) IsInternal() bool { return cmd.internal }
 
 func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
 	main, background string, sameMachine func(string, string) bool, resolve func(string) (string, error)) (assistantwire.ConversationPinReceipt, error) {
 	receipt := assistantwire.ConversationPinReceipt{ConversationID: wireids.ConversationID(cmd.id), Pinned: cmd.pin}
+	if cmd.endDelete {
+		outside := false
+		if store, ok := write.Store().(interface {
+			OutsideDirections(context.Context) (map[string]db.OutsideDirection, error)
+		}); ok {
+			rows, err := store.OutsideDirections(ctx)
+			if err != nil {
+				return receipt, ErrUnavailable
+			}
+			_, outside = rows[cmd.id]
+		}
+		ended, changed, err := DeleteEndDirection(leaders, pins, cmd.id, outside, ErrRole)
+		receipt.Ended, receipt.Changed = ended, changed
+		return receipt, err
+	}
 	if cmd.internal {
 		receipt.Changed = DropPin(pins, cmd.id)
 		return receipt, nil

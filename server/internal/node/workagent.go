@@ -193,14 +193,14 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 			continue
 		}
 		want := cmp.Or(effort, m.DefaultEffort)
-		if concrete := cursorEffortModel(m, want); concrete != "" {
+		if concrete := agentexec.CursorEffortModel(m, want); concrete != "" {
 			return concrete, nil
 		}
 		if effort != "" {
 			return "", fmt.Errorf("Cursor model %q does not offer effort %q", model, effort)
 		}
 		for _, level := range []string{"high", "medium", "xhigh", "max", "low", "minimal", "none"} {
-			if concrete := cursorEffortModel(m, level); concrete != "" {
+			if concrete := agentexec.CursorEffortModel(m, level); concrete != "" {
 				return concrete, nil
 			}
 		}
@@ -208,32 +208,9 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 	return model, nil
 }
 
-func cursorEffortModel(m proto.AgentModel, level string) string {
-	if level == "" {
-		return ""
-	}
-	for _, opt := range m.EffortOptions {
-		if string(opt.ID) == level && opt.Model != "" {
-			return opt.Model
-		}
-	}
-	return m.EffortModels[level]
-}
-
-// cursorProgram is the Cursor CLI's program, as a start types it. The literal's
-// single source is the shared interactive rule in agentexec.
-const cursorProgram = agentexec.CursorProgram
-
 // cursorStartMode is the permission mode a Cursor start runs in: the one it names, else Allow all, as Persona starts
 // Claude Code and agy.
 func cursorStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
-
-// cursorModeFlags are cursor-agent's own flags for a permission mode (cursor-agent --help): Allow all is --force (Run
-// Everything), read-only is --mode plan (it writes nothing in the workspace and ends at its own "Ready to build?"
-// question, as Claude Code's plan mode does). Any other mode keeps Cursor's own approvals and allowlist, whose
-// questions reach the phone as cards (cursorask.go). Every start also gets --trust (workAgentCommandWithSettings):
-// nobody at the pane answers the workspace trust question, as pi's --approve.
-func cursorModeFlags(mode string) string { return agentexec.CursorModeFlags(mode) }
 
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
 // Code. A new terminal start with plan runs --mode plan unless EnforceReadonly is requested or the launcher conflicts.
@@ -259,10 +236,6 @@ func (n *Node) agyAutoModeUnavailable(launcher string) bool {
 	}
 	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
 }
-
-// agyModeFlags are agy's own flags for a permission mode (agy --help: --dangerously-skip-permissions, --mode
-// accept-edits|auto|plan). default is agy's own approval, and "" (a record from before modes were kept) is no flag.
-func agyModeFlags(mode string) string { return agentexec.AgyModeFlags(mode) }
 
 // workAgentResume is how herdr resumes one Persona started: the same command with the session it was, when the agent
 // has a session id Persona can hand back. Pi uses the session file reported by herdr's pi integration. Agy uses a
@@ -388,6 +361,9 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		command = n.agyPaneLauncherQ(launcher, localShellQuote)
 	}
 	rawCmd := workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON)
+	if kind == piAgent && nodekit.VisitorFrom(ctx) {
+		rawCmd = nodekit.VisitorTyped(n.bin, nodekit.VisitorTerminal, rawCmd, program, localShellQuote)
+	}
 	if kind == agyAgent && uuidRe.MatchString(resumeConv) {
 		n.mu.Lock()
 		n.removeAgyClearedLocked(pane, resumeConv)

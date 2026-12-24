@@ -274,7 +274,8 @@ func (n *Node) cacheWarmResources(id, launcher, cwd, settings, configPath string
 	}
 	// A disconnected managed runtime can fall back to an unknown shell probe in
 	// assistantAgent. Its catalog identity still rules it out for Claude replay.
-	if managed, ok := n.managedCatalog(launcher); ok && managed.AgentType() != "claude" {
+	// A local launcher's program keeps its own cache: Persona puts nothing between it and its gateway.
+	if managed, ok := n.managedCatalog(launcher); ok && (managed.AgentType() != "claude" || managed.Local) {
 		return runnerproto.Resources{}, cacheWarmRoute{}, "", false
 	}
 	route := cacheWarmRoute{launcher, cmp.Or(c.endpoint, "https://"+proto.AnthropicAPIHost)}

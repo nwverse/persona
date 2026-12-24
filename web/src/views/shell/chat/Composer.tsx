@@ -1959,7 +1959,7 @@ function ComposerBody({
             ))}
           </div>
         )}
-        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", composerPlacements.inComposer.some(({ id }) => isStatusControl(id)) && "flex-wrap", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"
@@ -2053,7 +2053,7 @@ function ComposerBody({
                 {!toolbar.some((e) => e.id === "core/composer.open-attachments") && plusButton}
                 {inComposerLeft.map(({ id }) => slotNode(id))}
                 {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-                <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
+                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", Boolean(footer) && "px-1")}>{footer}</div>
                 {inComposerRight.map(({ id }) => slotNode(id))}
                 {!toolbar.some((e) => e.id === "module/voice/dictation") && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
                 {bottomActionEl && actionNode && bottomBar.some((e) => e.id === COMPOSER_VOICE_CALL) ? createPortal(actionNode, bottomActionEl) : null}

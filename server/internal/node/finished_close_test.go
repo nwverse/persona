@@ -313,21 +313,21 @@ func TestResumeAfterFinishedTerminalClosedOpensNewTab(t *testing.T) {
 			now := time.Now().UTC()
 			if tc.hotReload {
 				hostBoot := now.Add(-6 * time.Hour)
-				n.hostBootAt = hostBoot
-				n.bootAt = now.Add(-5 * time.Minute)
+				n.boot.host = hostBoot
+				n.boot.node = now.Add(-5 * time.Minute)
 				if err := os.Chtimes(f.sock, hostBoot, hostBoot); err != nil {
 					t.Fatal(err)
 				}
 				st := sessionState{Pane: "w1:p1", Launcher: "claude", Cwd: cwd, StartedAt: hostBoot.Add(time.Hour)}
 				if tc.cause != proto.StopUnknown {
 					st.StopCause = tc.cause
-					st.StopCauseAt = n.bootAt.Add(-time.Minute).UnixNano()
+					st.StopCauseAt = n.boot.node.Add(-time.Minute).UnixNano()
 				}
 				n.state.put(sidA, st)
 			} else {
-				n.bootAt = now.Add(-time.Hour)
-				n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "claude", Cwd: cwd, StartedAt: n.bootAt.Add(-time.Hour)})
-				n.state.confirmPaneRun(sidA, "w1:p1", n.bootAt)
+				n.boot.node = now.Add(-time.Hour)
+				n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "claude", Cwd: cwd, StartedAt: n.boot.node.Add(-time.Hour)})
+				n.state.confirmPaneRun(sidA, "w1:p1", n.boot.node)
 				n.state.stopped(sidA, tc.cause)
 			}
 			before, _ := n.state.get(sidA)

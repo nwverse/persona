@@ -1066,15 +1066,16 @@ func (h *Hub) setPushGrading(ctx context.Context, on bool) error {
 }
 
 // pushGradingRoutes mounts the complete grading API for the root's white-box tests. Production registration uses
-// pushGradingLegacyRoutes plus push.RegisterGradingRoutes at the same point in registerAPIRoutes. The two ln-mode
-// patterns stay here because upgrade-retirements.json anchors them to this file.
+// pushGradingLegacyRoutes plus push.RegisterGradingRoutes at the same point in registerAPIRoutes.
 func (h *Hub) pushGradingRoutes(api *http.ServeMux) {
 	h.pushGradingLegacyRoutes(api)
 	push.RegisterGradingRoutes(api, h.pushGradingDeps())
 }
 
-// pushGradingLegacyRoutes serves the retired ln-mode aliases. Their neutral /grading counterparts and the rest of
-// the grading API live in hub/push.
+// pushGradingLegacyRoutes serves the retired ln-mode aliases. Their live registrations stay in this file because
+// upgrade/testdata/retirements.json (hub.push-ln-mode-get/put) pins the provider spans to it; moving the literals
+// would leave the ledger tracking marker-only anchors. The handlers reuse the migrated GET/PUT implementation in
+// hub/push.
 func (h *Hub) pushGradingLegacyRoutes(api *http.ServeMux) {
 	deps := h.pushGradingDeps()
 	api.HandleFunc("GET /api/v1/push/ln-mode", func(w http.ResponseWriter, r *http.Request) {
