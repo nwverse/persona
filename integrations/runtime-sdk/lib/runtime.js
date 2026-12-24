@@ -216,13 +216,11 @@ async function push(destination) {
       }
       list.push((pending.get(row.session_id) ?? 0) > 0 ? { ...session, status: 'blocked' } : session)
     }
-    const payload = unlisted ? { sessions: list, unlisted_transcripts: unlisted } : { sessions: list }
-    const line = JSON.stringify({ event: 'runtime.sessions', params: payload }) + '\n'
+    const line = JSON.stringify({ event: 'runtime.sessions', params: { sessions: list, unlisted_transcripts: unlisted } }) + '\n'
     listed.clear()
     for (const session of list) listed.add(session.session_id)
-    const same = line === lastSessionsLine
-    if (!destination.closed && (same || destination.writeLine(line))) {
-      if (!same) lastSessionsLine = line
+    if (!destination.closed && (line === lastSessionsLine || destination.writeLine(line))) {
+      lastSessionsLine = line
       if (dataDirGen === publishedDataDirGen && !driver.isProfileUnpublished?.()) dataDirUnpublished = false
       advertisedInputs = reported
       // Some drivers retire sessions by omission alone. Allow temporary gaps in their inventory.
