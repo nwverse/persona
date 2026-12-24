@@ -104,14 +104,14 @@ func TestCatalogHandleStanceExpansion(t *testing.T) {
 }
 
 func TestTruncateBytesShortLimitValidUTF8(t *testing.T) {
-	got := truncateBytes("日本語", 3)
-	if got != "日" {
+	got := truncateBytes("\u65e5\u672c\u8a9e", 3)
+	if got != "\u65e5" {
 		t.Fatalf("max=3 CJK should keep one 3-byte rune, got %q", got)
 	}
-	if got := truncateBytes("日本語", 2); got != "" {
+	if got := truncateBytes("\u65e5\u672c\u8a9e", 2); got != "" {
 		t.Fatalf("max=2 cannot hold a 3-byte rune, want empty valid prefix, got %q", got)
 	}
-	for _, r := range []string{"日本語", "aéb", "x"} {
+	for _, r := range []string{"\u65e5\u672c\u8a9e", "a\u00e9b", "x"} {
 		out := truncateBytes(r, 2)
 		if !validUTF8(out) {
 			t.Fatalf("truncateBytes produced invalid UTF-8: %q", out)
