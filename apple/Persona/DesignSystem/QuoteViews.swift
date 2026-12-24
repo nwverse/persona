@@ -633,9 +633,12 @@ struct PathText: View {
     var link: Color
     /// Its web addresses as links (your bubble in a chat).
     var webLinks = false
+    /// A path stays as it was written, without an icon: where the system selects the words (`textSelection`), which copies all
+    /// that is drawn, an icon's room too.
+    var asWritten = false
 
     var body: some View {
-        if let linked = Self.linked(text, refs, web: webLinks, link: link, model: model, scope: scope, pin: pin) {
+        if let linked = Self.linked(text, refs, web: webLinks, link: link, model: model, scope: scope, pin: pin, asWritten: asWritten) {
             Group {
                 if linked.icons.isEmpty {
                     Text(linked.words).tint(link)
@@ -653,7 +656,7 @@ struct PathText: View {
     /// The words with their links, the icons of the files among them and whether there are any; nil with nothing to link. Also how your own message
     /// is laid out to select its words (`SelectableInLift`).
     static func linked(_ text: String, _ refs: [PathRef], web webLinks: Bool, link: Color, model: AppModel?,
-                       scope: FileScope?, pin: ChatPin?) -> (words: AttributedString, icons: [Int: InlineFileIcon], files: Bool)? {
+                       scope: FileScope?, pin: ChatPin?, asWritten: Bool = false) -> (words: AttributedString, icons: [Int: InlineFileIcon], files: Bool)? {
         let web = webLinks ? WebLinks.spans(in: text) : []
         // Only a message with paths reads the presence (and is drawn again when an answer comes).
         var picked: [PathRef] = []
@@ -661,11 +664,11 @@ struct PathText: View {
         guard !picked.isEmpty || !web.isEmpty else { return nil }
         // As a reply's (`LinkedMarkdown`): a file is its name with its icon, a folder its path with a folder's.
         let kinds = Dictionary(picked.map { ref in (ref.path, scope.flatMap { model?.filePresence.kind(ref.path, in: $0) }) }) { a, _ in a }
-        let drawn = LinkedMarkdown.settled(Array(kinds.keys), model: model, scope: scope, pin: pin)
+        let drawn = asWritten ? [] : LinkedMarkdown.settled(Array(kinds.keys), model: model, scope: scope, pin: pin)
         let nameable = refs.filter { !PathMarkdown.isOptionValue(text as NSString, before: $0.range.location) }.map(\.path)
         let names = PathMarkdown.names(of: PathRefs.unique(nameable, limit: 40)).filter { drawn.contains($0.key) && kinds[$0.key] == .file }
         let words = attributed(text, picked, web: web, link: link, names: names, marks: drawn)
-        return (words, InlineFileIcons.icons(in: DrawnWords(words), folders: Set(kinds.filter { $0.value == .dir }.keys), link: link), !picked.isEmpty)
+        return (words, InlineFileIcons.icons(in: DrawnWords(words), folders: Set(kinds.filter { $0.value == .dir }.keys), link: link), !picked.isEmpty && !asWritten)
     }
 
     /// `text` with `refs` (in order, none overlapping) and its web links as links; a path inside a web address is

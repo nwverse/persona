@@ -72,6 +72,27 @@ struct InlineFileIconsTests {
         #expect(ReplyText.copyText(own) == "看 a.md")
     }
 
+    /// Selected, no way out of the words takes the icons' room along: the system's own actions, a drag, a whole table, which
+    /// copies as it was written.
+    @Test func whatIsTakenOfASelectionHasNoRoomForIcons() throws {
+        let written = "看 `/work/a.md` 里\n\n| 文件 | 说明 |\n| --- | --- |\n| `/work/a.md` | 好 |"
+        let linked = PathMarkdown(written).linked(plainCode: true, names: ["/work/a.md": "a.md"], marks: { _ in true }) { _ in true }.markdown
+        let v = LiftUITextView()
+        v.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+        v.show(linked, .reply(quiet: false), written: written)
+        v.layoutIfNeeded()
+        let line = "看 \(PathMarkdown.mark)a.md 里", length = line.utf16.count
+        #expect(v.text.hasPrefix(line))
+        func range(_ to: Int) throws -> UITextRange {
+            let end = try #require(v.position(from: v.beginningOfDocument, offset: to))
+            return try #require(v.textRange(from: v.beginningOfDocument, to: end))
+        }
+        v.selectedRange = NSRange(location: 0, length: length)
+        #expect(try v.text(in: range(length)) == "看 a.md 里")
+        #expect(try v.text(in: range(length - 1)) == String(line.dropLast()), "the view finds its words by what is laid out")
+        #expect(try v.copied(range((v.text as NSString).length)) == written.replacing("看 `/work/a.md`", with: "看 a.md"))
+    }
+
     /// A block, and where the places of its icons are in its words as drawn.
     private nonisolated static let blocks: [(String, [Int])] = [
         ("### 1. `/work/a.md`", [3]),

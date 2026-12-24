@@ -197,6 +197,20 @@ struct FileViewerTests {
         #expect(presence.settled("a.go", in: Self.mac, on: pin))
     }
 
+    /// The words of a card's reply are selected by the system, which copies all that is drawn: the path as it was written.
+    @Test func whereTheSystemSelectsAPathStaysAsWritten() async throws {
+        let hub = Self.hub { _ in "file" }
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.filePresence.ask(["/work/a.md"], in: Self.mac, api: hub.client)
+        try await Task.sleep(for: .milliseconds(400))
+        let text = "看 /work/a.md", refs = PathRefs.find(in: text)
+        let bubble = try #require(PathText.linked(text, refs, web: false, link: .blue, model: model, scope: Self.mac, pin: nil))
+        #expect(String(bubble.words.characters) == "看 \(PathMarkdown.mark)a.md" && bubble.icons.count == 1)
+        let card = try #require(PathText.linked(text, refs, web: false, link: .blue, model: model, scope: Self.mac, pin: nil, asWritten: true))
+        #expect(String(card.words.characters) == text && card.icons.isEmpty && !card.files)
+        #expect(card.words.runs.contains { $0.link != nil })
+    }
+
     @Test func atTheNewestEndANameIsDrawnAtOnce() async throws {
         let hub = Self.hub { _ in "file" }
         let presence = FilePresence()

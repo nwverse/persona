@@ -116,7 +116,7 @@ private struct SelectableInLift: ViewModifier {
                         // knob over the first line or under the last is in it, to be dragged.
                         let reach = Theme.Lift.handleReach
                         let drawn = drawn
-                        LiftTextView(text: source(drawn.text, parts: drawn.parts), words: words, parts: drawn.parts, select: select, menu: menu,
+                        LiftTextView(text: source(drawn.text, parts: drawn.parts), written: drawn.text, words: words, parts: drawn.parts, select: select, menu: menu,
                                      place: place, segments: shown.segments)
                             .frame(width: geo.size.width + 2 * reach, height: geo.size.height + 2 * reach)
                             .offset(x: -reach, y: -reach)
@@ -234,6 +234,8 @@ private final class FingerFollower: UIGestureRecognizer {
 
 private struct LiftTextView: UIViewRepresentable {
     var text: String
+    /// The same before its files were linked, line for line (`LiftUITextView.show`).
+    var written: String
     var words: LiftWords
     /// The lines an answer's parts start on; empty: drawn whole.
     var parts: [Int]
@@ -256,7 +258,7 @@ private struct LiftTextView: UIViewRepresentable {
         let menu = menu
         v.place = place
         v.show(text, words, design: UIFontDescriptor.SystemDesign(StyleSpec.current.fontDesign), // the app's, as RootView sets it
-               parts: parts)
+               parts: parts, written: written)
         v.snap(to: segments)
         if let bar = menu.lift?.bar,
            let quote = menu.selectionQuote(of: SelectableText(text: bar.text, plain: bar.isUser, msg: bar.id, quotable: !bar.pending)) {
@@ -300,7 +302,7 @@ extension UIFontDescriptor.SystemDesign {
 /// The words in a read-only text view laid out by `ReplyLayout` (TextKit 1) over the chat's own, as wide as they are
 /// (`place`: the width they were offered), each line breaking where theirs does (`LiftLayout.follow`) and on theirs
 /// (`LiftLayout.snap`). Clear: only the highlight and handles show.
-final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractionDelegate {
+final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractionDelegate, UITextDragDelegate {
     private let storage = NSTextStorage()
     private let layout = ReplyLayout()
     /// What the words under it were offered (`RecordsOffer`).
@@ -318,6 +320,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     /// its interaction is not among `interactions`; this one shows the same items.
     private lazy var menuInteraction = UIEditMenuInteraction(delegate: self)
     private var source: (text: String, words: LiftWords)?
+    private var written: String?
     /// The tables' sizes as the copy draws them, by part (`LiftTables`): kept for a part no longer laid out.
     private var tables: [Int: [CGSize]] = [:]
     /// The width the words were laid out for (a table's picture and columns depend on it).
@@ -363,6 +366,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         clipsToBounds = false
         linkTextAttributes = [.foregroundColor: UIColor.clear]
         delegate = self
+        textDragDelegate = self
         accessibilityIdentifier = "lift-text"
         addInteraction(menuInteraction)
         addGestureRecognizer(FingerFollower { [weak self] in self?.follow($0) })
@@ -379,9 +383,11 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     /// not held lays them out as they come.
     func holdWords() { wordsHeld = true }
 
-    func show(_ text: String, _ words: LiftWords, design: UIFontDescriptor.SystemDesign = .default, parts: [Int] = []) {
+    /// written: the words before their files were linked, line for line: what a table copies.
+    func show(_ text: String, _ words: LiftWords, design: UIFontDescriptor.SystemDesign = .default, parts: [Int] = [], written: String? = nil) {
         guard source?.text != text || source?.words != words || self.design != design || self.parts != parts else { return }
         source = (text, words)
+        self.written = written
         self.design = design
         self.parts = parts
         if !wordsHeld { render(width: laidOut > 0 ? laidOut : wrapWidth) }
@@ -395,7 +401,7 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         let look = ReplyText.Look(source.words, design: design, traits: traitCollection)
         let words: NSAttributedString = switch source.words {
         case .plain: ReplyText.plain(source.text, look: look)
-        case .reply: ReplyText.attributed(source.text, look: look, width: width, tables: tables, parts: parts)
+        case .reply: ReplyText.attributed(source.text, look: look, width: width, tables: tables, parts: parts, written: written)
         }
         let shown = ReplyText.clear(words)
         partRanges = [:]
@@ -945,6 +951,25 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         return UIMenu(children: [UIMenu(options: .displayInline, children: items)] + suggestedActions)
     }
 
+    /// What the system's own actions take of the selection (Share, Translate, Look Up): without the room kept beside code and
+    /// for a file's icon. Any other range is as laid out: the view finds words and lines by it.
+    override func text(in range: UITextRange) -> String? {
+        guard !range.isEmpty, let picked = selectedTextRange, compare(range.start, to: picked.start) == .orderedSame,
+              compare(range.end, to: picked.end) == .orderedSame else { return super.text(in: range) }
+        return ReplyText.withoutRoom(attributedText.attributedSubstring(from: selectedRange))
+    }
+
+    /// Dragged out: what Copy copies.
+    func textDraggableView(_ textDraggableView: any UIView & UITextDraggable, itemsForDrag dragRequest: any UITextDragRequest) -> [UIDragItem] {
+        let words = copied(dragRequest.dragRange)
+        return words.isEmpty ? [] : [UIDragItem(itemProvider: NSItemProvider(object: words as NSString))]
+    }
+
+    func copied(_ range: UITextRange) -> String {
+        let part = NSRange(location: offset(from: beginningOfDocument, to: range.start), length: offset(from: range.start, to: range.end))
+        return ReplyText.copyText(attributedText.attributedSubstring(from: part))
+    }
+
     /// The words as the chat shows them; a table in it as its Markdown.
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0, let copyWords else { return super.copy(sender) }
@@ -1236,10 +1261,11 @@ enum ReplyText {
     /// tables: its tables' sizes as the lifted copy draws them (`LiftTables`), by part, in order: each is left that much
     /// room, not drawn again; one whose part is not laid out gets about the room it takes (`tableRoom`). nil: each
     /// table is drawn as a picture.
+    /// written: `markdown` before its files were linked, line for line: what a table copies as.
     static func attributed(_ markdown: String, look: Look, width: CGFloat, tables: [Int: [CGSize]]? = nil,
-                           parts: [Int] = []) -> NSAttributedString {
+                           parts: [Int] = [], written: String? = nil) -> NSAttributedString {
         let b = Builder(look: look, width: width, tables: tables, parts: parts)
-        b.read(markdown)
+        b.read(markdown, copied: written)
         return b.finish()
     }
 
@@ -1293,6 +1319,15 @@ enum ReplyText {
         var out = ""
         part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
             out += (value as? String) ?? (part.string as NSString).substring(with: range)
+        }
+        return out
+    }
+
+    /// Without the characters that copy as nothing: the room beside code and for a file's icon.
+    static func withoutRoom(_ part: NSAttributedString) -> String {
+        var out = ""
+        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
+            if value as? String != "" { out += (part.string as NSString).substring(with: range) }
         }
         return out
     }
@@ -1379,7 +1414,7 @@ enum ReplyText {
         private var markerWidth: CGFloat { ReplyMetrics.markerRoom(of: look.size) }
         private var markerGap: CGFloat { ReplyMetrics.markerGap } // the words where the chat's lists put them (#6552)
 
-        func read(_ markdown: String) {
+        func read(_ markdown: String, copied: String? = nil) {
             // Bold next to CJK punctuation is read as the chat reads it (`CJKEmphasis`, line for line); a table still
             // copies as it was written.
             let written = markdown.components(separatedBy: "\n")
@@ -1389,6 +1424,8 @@ enum ReplyText {
             if source.count == written.count {
                 for (n, line) in written.enumerated() where Self.translationLine(line) != nil { source[n] = line }
             }
+            // What a table copies: its lines as they were written.
+            let copied = [copied?.components(separatedBy: "\n"), written].compactMap { $0 }.first { $0.count == source.count }
             var i = 0
             while i < source.count {
                 while nextPart < parts.count, i >= parts[nextPart] {
@@ -1459,7 +1496,7 @@ enum ReplyText {
                     }
                     let mark = String(ReplyText.gapMark), drawn = rows.joined(separator: "\n")
                     table(drawn.replacingOccurrences(of: mark, with: String(InlineCodeGap.thin)),
-                          copied: written.count == source.count ? written[first..<i].joined(separator: "\n") : drawn.replacingOccurrences(of: mark, with: ""))
+                          copied: copied?[first..<i].joined(separator: "\n") ?? drawn.replacingOccurrences(of: mark, with: ""))
                     continue
                 }
                 if !deep, Self.isRule(trimmed) {
