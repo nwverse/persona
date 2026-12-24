@@ -923,6 +923,8 @@ var rpcFailureKeys = map[string]string{
 	"omp_options":        "rpc-errors.omp_options",
 	// a call that would drive an agy conversation an agy in a terminal has open (node/agypresence.go, #13603)
 	"agy_in_terminal": "rpc-errors.agy_in_terminal",
+	// session.modes for an Antigravity conversation in a wrapped external-terminal agy (node/agyoutside.go)
+	proto.CodeAgyModelInTerminal: "rpc-errors.agy_model_in_terminal",
 	// a message to an omp session the node cannot resume: no usable session file (node/ompresume.go)
 	"omp_resume_unknown": "rpc-errors.omp_resume_unknown",
 	// a resume Orca does not carry out from the phone: an omp session's (node/ompresume.go), and an older node's refusal of
