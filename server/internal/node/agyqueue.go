@@ -204,12 +204,18 @@ func (n *Node) agyQueueCheckWatch(item agy.QueueBookItem, id, pane string) bool 
 
 // recordAgyQueued records a prompt accepted into agy's TUI queue while busy.
 func (n *Node) recordAgyQueued(id, pane, text string, watch *agySendWatch, screenLines []string) {
+	if pane == "" {
+		return
+	}
 	agy.QueueBookRecord(n.agyQueueBookDeps(), &n.agyQueues, pane, id, n.agyConversation(id, pane), text, watch, screenLines)
 }
 
 // agyQueuedFor returns the currently queued messages for a busy agy pane, pruning any tracked prompts already consumed
 // in transcript.jsonl and polling the pane screen in the background without blocking sessionListIn.
 func (n *Node) agyQueuedFor(id, pane string) []string {
+	if pane == "" {
+		return nil
+	}
 	return agy.QueueBookItemsFor(n.agyQueueBookDeps(), &n.agyQueues, pane, id, n.agyConversation(id, pane))
 }
 

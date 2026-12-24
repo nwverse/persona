@@ -45,7 +45,10 @@ type companionStopDeps struct {
 	RuntimeBelongs     func(id string) bool
 	RuntimeRow         func(id string) (proto.Session, bool)
 	Restarting         func(id string) bool
-	StartActive        func(id string) bool
+	// StartEnded reports the end timestamp of the background start record for
+	// id and whether a record exists. A zero timestamp means the start is still
+	// in flight; the root owns the record and its mutex.
+	StartEnded func(id string) (ended time.Time, present bool)
 
 	CodeAgyInTerminal string
 	CodeNotFound      string
@@ -255,6 +258,13 @@ func CompanionRuntimeRowActive(row proto.Session) bool {
 	}
 }
 
+// CompanionStartActive reports whether a background start is still in flight:
+// a record exists and it has not ended. The root reads the record under its own
+// lock; the zero end timestamp is the active state.
+func CompanionStartActive(ended time.Time, present bool) bool {
+	return present && ended.IsZero()
+}
+
 // CompanionPresenceVeto refuses a gone/success verdict when the conversation's
 // presence lock is held or its state cannot be read. Missing/free are the only
 // clear states.
@@ -327,7 +337,8 @@ func CompanionStopResolve(d CompanionStopDeps, id string, retire bool) Companion
 	if d.Restarting(id) {
 		return no(d.NotRetirable, "still starting")
 	}
-	if d.StartActive(id) {
+	ended, present := d.StartEnded(id)
+	if CompanionStartActive(ended, present) {
 		return no(d.NotRetirable, "still starting")
 	}
 	// Probe the presence lock state directly rather than a send-path fallback: for an authoritative

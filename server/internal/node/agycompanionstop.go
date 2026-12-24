@@ -202,9 +202,12 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 			return row, ok
 		},
 		Restarting: n.restarting,
-		StartActive: func(id string) bool {
+		StartEnded: func(id string) (time.Time, bool) {
 			r := n.starts.get(id)
-			return r != nil && !r.ended.IsZero()
+			if r == nil {
+				return time.Time{}, false
+			}
+			return r.ended, true
 		},
 
 		CodeAgyInTerminal: codeAgyInTerminal,
