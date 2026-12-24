@@ -1,17 +1,25 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StylesMissingError } from "./chunk-recovery";
+import { PART, stylesServer } from "./rest-styles.test-fixture";
 
-const PART = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
+let server: ReturnType<typeof stylesServer>;
 const links = () => [...document.head.querySelectorAll("link")].map((l) => l.getAttribute("href"));
-const whole = () => document.head.querySelector<HTMLLinkElement>('link[href^="./all.css"]');
 const load = () => import("./rest-styles");
-const comes = () => whole()!.onload!(new Event("load"));
-const fails = () => void whole()!.dispatchEvent(new Event("error"));
 const later = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const comes = async () => {
+  server.out()!.answers().end();
+  await later(0);
+  server.applies();
+  await later(0);
+};
+const fails = async () => {
+  server.out()!.fails();
+  await later(0);
+};
 const settled = (p: Promise<void> | undefined) => {
   const seen = { as: "waiting" as unknown };
-  p?.then(() => { seen.as = "drawn"; }, (error: unknown) => { seen.as = error; });
+  p?.then(() => { seen.as = "drawn"; }, (error: unknown) => { seen.as = String(error); });
   return seen;
 };
 const show = (state: DocumentVisibilityState) => {
@@ -22,11 +30,14 @@ const show = (state: DocumentVisibilityState) => {
 beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
+  server = stylesServer();
+  document.head.innerHTML = PART;
 });
-afterEach(() => {
-  if (whole()) comes(); // the module's listeners go with its part
+afterEach(async () => {
+  if (server.out()) await comes(); // the module's listeners go with its part
   document.head.innerHTML = "";
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -35,7 +46,7 @@ describe("the whole stylesheet", () => {
     document.head.innerHTML = '<link rel="stylesheet" href="./assets/all.css">';
     const { pageStyles, pieceStyles, wholeStyles } = await load();
     expect([wholeStyles(), pieceStyles(), pageStyles()]).toEqual([undefined, undefined, undefined]);
-    expect(links()).toEqual(["./assets/all.css"]);
+    expect(server.asked).toEqual([]);
   });
 
   it("takes the place of the first screen's part, before the stylesheets added since, once it is in", async () => {
@@ -43,92 +54,109 @@ describe("the whole stylesheet", () => {
     const { pageStyles, wholeStyles } = await load();
     const ready = wholeStyles();
     expect(wholeStyles()).toBe(ready);
+    expect(server.asked.map((r) => r.url)).toEqual(["./all.css"]);
+    server.out()!.answers().end();
+    await later(0);
     expect(links()).toEqual(["./part.css", "./all.css", "./page.css"]); // the part stays until the whole one applies
-    comes();
+    server.applies();
     await ready;
     expect(links()).toEqual(["./all.css", "./page.css"]);
     expect([wholeStyles(), pageStyles()]).toEqual([undefined, undefined]);
   });
 
   it("goes behind what is still on its way, but not once a press asked for it", async () => {
-    document.head.innerHTML = PART;
     void (await load()).wholeStyles();
-    expect(whole()!.fetchPriority).toBe("low");
-    comes();
+    expect(server.out()!.priority).toBe("low");
+    await comes();
     vi.resetModules();
     document.head.innerHTML = PART;
     void (await import("./first-screen-gate")).deferMainRestCatalog();
     window.dispatchEvent(new Event("pointerdown")); // a finger, too: a touch counts as an activation only when it lifts
     void (await load()).wholeStyles();
-    expect(whole()!.fetchPriority).not.toBe("low");
+    expect(server.out()!.priority).toBe("auto");
   });
 });
 
 describe("a whole stylesheet that does not come", () => {
   it("is asked for again by itself, less and less often, and says so from the second failure on", async () => {
-    document.head.innerHTML = PART;
     const { STYLES_MISSING, wholeStyles } = await load();
     const told = vi.fn();
     addEventListener(STYLES_MISSING, told);
     const ready = settled(wholeStyles());
     for (const [n, wait] of [1_000, 4_000, 15_000, 30_000, 30_000].entries()) {
-      fails();
+      if (n % 2) server.out()!.answers(404); // a deploy took it away
+      else server.out()!.fails();
+      await later(0);
       expect(told).toHaveBeenCalledTimes(n);
       expect(links()).toEqual(["./part.css"]);
       await later(wait - 1);
-      expect(whole()).toBeNull();
+      expect(server.asked).toHaveLength(n + 1);
       await later(1);
-      expect(whole()).not.toBeNull();
-      expect(whole()!.fetchPriority).not.toBe("low");
+      expect(server.asked).toHaveLength(n + 2);
+      expect(server.out()!.priority).toBe("auto");
     }
     expect(ready.as).toBe("waiting");
-    comes();
-    await later(0);
+    await comes();
     expect(ready.as).toBe("drawn");
     expect(links()).toEqual(["./all.css"]);
     removeEventListener(STYLES_MISSING, told);
   });
 
-  it("is given up on when nothing answers, each time later, and an answer after that changes nothing", async () => {
-    document.head.innerHTML = PART;
+  it("ends a request that brought nothing for a while before it asks again", async () => {
     void (await load()).wholeStyles();
-    const first = whole()!;
+    const [first] = server.asked;
     await later(19_999);
-    expect(whole()).toBe(first);
+    expect(first.dropped()).toBe(false);
     await later(1);
-    expect(whole()).toBeNull();
+    expect(first.dropped()).toBe(true); // open ones would add up, and hold the connections the chat needs
     await later(1_000);
-    const second = whole()!;
-    expect(second.getAttribute("href")).toBe("./all.css?1"); // the browser would join the same address to the first request
-    const { onload } = first;
-    first.dispatchEvent(new Event("error"));
-    onload!.call(first, new Event("load")); // it came in the moment it was given up on: the part has to stay
-    expect(links()).toEqual(["./part.css", "./all.css?1"]);
-    expect(whole()).toBe(second);
-    await later(39_999);
-    expect(whole()).toBe(second);
-    await later(1);
-    expect(whole()).toBeNull();
+    expect(server.asked.map((r) => r.url)).toEqual(["./all.css", "./all.css"]);
+  });
+
+  it("goes on with a download that is only slow", async () => {
+    const ready = settled((await load()).wholeStyles());
+    const body = server.out()!.answers();
+    for (let s = 0; s < 90; s += 15) {
+      await later(15_000);
+      body.more();
+    }
+    expect(server.asked).toHaveLength(1);
+    body.end();
+    await later(0);
+    server.applies();
+    await later(0);
+    expect(ready.as).toBe("drawn");
+  });
+
+  it("leaves the part alone when it applies the moment it is given up on", async () => {
+    void (await load()).wholeStyles();
+    server.out()!.answers().end();
+    await later(0);
+    const { onload } = server.link()!;
+    await later(20_000);
+    expect(links()).toEqual(["./part.css"]);
+    onload!.call(document.createElement("link"), new Event("load"));
+    expect(links()).toEqual(["./part.css"]);
+    await later(1_000);
+    expect(server.asked).toHaveLength(2);
   });
 
   it("is asked for when the network is back or the page is shown again, and not while hidden", async () => {
-    document.head.innerHTML = PART;
     void (await load()).wholeStyles();
-    fails();
+    await fails();
     dispatchEvent(new Event("online"));
-    expect(whole()).not.toBeNull();
-    fails();
+    expect(server.asked).toHaveLength(2);
+    await fails();
     show("hidden");
     await later(120_000);
-    expect(whole()).toBeNull();
+    expect(server.asked).toHaveLength(2);
     show("visible");
-    expect(whole()).not.toBeNull();
+    expect(server.asked).toHaveLength(3);
   });
 });
 
 describe("what waits for the whole stylesheet", () => {
   it("a piece of a drawn page goes on with the part after a moment", async () => {
-    document.head.innerHTML = PART;
     const piece = settled((await load()).pieceStyles());
     await later(2_999);
     expect(piece.as).toBe("waiting");
@@ -137,36 +165,31 @@ describe("what waits for the whole stylesheet", () => {
   });
 
   it("a page asks at once and fails when another try fails too; opened again, it tries again", async () => {
-    document.head.innerHTML = PART;
     const { pageStyles, wholeStyles } = await load();
     void wholeStyles();
     for (const wait of [1_000, 4_000, 15_000]) {
-      fails();
+      await fails();
       await later(wait);
     }
-    fails(); // half a minute until the next
+    await fails(); // half a minute until the next
     const page = settled(pageStyles());
-    expect(whole()).not.toBeNull();
-    fails();
+    expect(server.asked).toHaveLength(5);
+    await fails();
     await later(1_000);
     expect(page.as).toBe("waiting");
-    fails();
-    await later(0);
-    expect(String(page.as)).toBe(String(new StylesMissingError()));
+    await fails();
+    expect(page.as).toBe(String(new StylesMissingError()));
     const again = settled(pageStyles());
-    expect(whole()).not.toBeNull();
-    comes();
-    await later(0);
+    expect(server.asked).toHaveLength(7);
+    await comes();
     expect(again.as).toBe("drawn");
   });
 
   it("a page fails when nothing answers", async () => {
-    document.head.innerHTML = PART;
-    const { pageStyles } = await load();
-    const page = settled(pageStyles());
+    const page = settled((await load()).pageStyles());
     await later(19_999);
     expect(page.as).toBe("waiting");
     await later(1);
-    expect(String(page.as)).toBe(String(new StylesMissingError()));
+    expect(page.as).toBe(String(new StylesMissingError()));
   });
 });

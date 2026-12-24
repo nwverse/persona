@@ -5,6 +5,7 @@
 import { act, Suspense, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PART, stylesServer } from "../lib/rest-styles.test-fixture";
 import type { Route } from "../lib/router";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,23 +18,33 @@ let host: HTMLElement;
 let root: Root;
 let show: (route: Route, dialog?: boolean) => Promise<void>;
 
-const whole = () => document.head.querySelector<HTMLLinkElement>('link[href^="./all.css"]');
+let server: ReturnType<typeof stylesServer>;
+
 const text = () => host.textContent;
 const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-const comes = () => act(async () => whole()!.onload!(new Event("load")));
 
 /** Until the file is asked for again. */
 async function asked() {
-  for (let s = 0; !whole() && s <= 60; s++) await later(1_000);
-  expect(whole()).not.toBeNull();
+  for (let s = 0; !server.out() && s <= 60; s++) await later(1_000);
+  expect(server.out()).toBeDefined();
 }
 
-/** The request that is out, or the next one, ends the way `how` says; a 404 and a lost network are an error of the link. */
+/** The request that is out, or the next one, brings the file. */
+async function comes() {
+  await asked();
+  server.out()!.answers().end();
+  await later(0);
+  await act(async () => server.applies());
+}
+
+/** The request that is out, or the next one, ends the way `how` says. */
 async function fails(how: How) {
   await asked();
-  if (how === "no answer") for (let s = 0; whole() && s <= 60; s += 20) await later(20_000);
-  else await act(async () => void whole()!.dispatchEvent(new Event("error")));
-  expect(whole()).toBeNull();
+  const request = server.out()!;
+  if (how === "404") request.answers(404);
+  else if (how === "offline") request.fails();
+  await later(how === "no answer" ? 20_000 : 0);
+  expect(server.link()).toBeNull();
 }
 
 /** Every request fails until the page that waits says that it did not load. */
@@ -46,7 +57,7 @@ async function saysSo(how: How) {
 /** The main conversation as App.tsx draws it, its first messages in, with a `piece` of its own from another chunk. */
 async function start(piece: boolean) {
   history.replaceState(null, "", "/");
-  document.head.innerHTML = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
+  document.head.innerHTML = PART;
   const { startI18n, i18nRest } = await import("../i18n");
   const { deferMainRestCatalog, openFirstScreenGate } = await import("../lib/first-screen-gate");
   const { lazyPage } = await import("../lib/lazy-page");
@@ -69,9 +80,9 @@ async function start(piece: boolean) {
     </>,
   ));
   await show(CHAT);
-  expect(whole()).toBeNull(); // not before the first messages
+  expect(server.asked).toEqual([]); // not before the first messages
   await act(async () => openFirstScreenGate());
-  await vi.waitFor(() => expect(whole()).not.toBeNull());
+  await vi.waitFor(() => expect(server.asked).toHaveLength(1));
   await act(async () => void (await import("../i18n/locales/en/_meta.json?catalog=client-rest" as string))); // the words are in
 }
 
@@ -80,6 +91,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.spyOn(console, "error").mockImplementation(() => {}); // React names the error a boundary caught
   vi.stubGlobal("caches", undefined);
+  server = stylesServer();
   sessionStorage.clear();
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -87,7 +99,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   act(() => root.unmount());
-  if (whole()) await comes(); // the module's listeners go with its part
+  if (server.out()) await comes(); // the module's listeners go with its part
   host.remove();
   document.head.innerHTML = "";
   vi.useRealTimers();
@@ -107,7 +119,6 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
       await fails(how);
       expect(text()).toBe(chat);
       expect(sessionStorage.length).toBe(0); // no reload by itself (lib/chunk-recovery.ts)
-      await asked();
       await comes();
       expect(document.head.querySelectorAll("link")).toHaveLength(1);
       expect(text()).toBe(chat);
@@ -123,7 +134,6 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
       expect(text()).toBe(chat);
       await show(SETTINGS);
       expect(text()).toBe("loading"); // opened again, it tries again
-      await asked();
       await comes();
       expect(text()).toBe("settings");
       expect(sessionStorage.length).toBe(0);
@@ -133,7 +143,6 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
       await start(piece);
       await show(SETTINGS);
       await saysSo(how);
-      await asked();
       await comes();
       expect(text()).toBe("settings");
     });
@@ -152,12 +161,15 @@ it("a page whose file comes in the moment it gives up is drawn", async () => {
   await start(false);
   await later(3_000);
   await show(SETTINGS);
-  await fails("404");
-  await asked();
+  const body = server.out()!.answers();
+  await later(10_000);
+  body.more(); // slow, so the request goes on for longer than the page waits
+  body.end();
+  await later(9_999);
+  expect(text()).toBe("loading");
   await act(async () => {
-    whole()!.dispatchEvent(new Event("error")); // the page gives up
-    window.dispatchEvent(new Event("online")); // asks at once
-    whole()!.onload!(new Event("load"));
+    vi.advanceTimersByTime(1); // the page gives up
+    server.applies();
   });
   expect(document.head.querySelectorAll("link")).toHaveLength(1);
   expect(text()).toBe("settings");

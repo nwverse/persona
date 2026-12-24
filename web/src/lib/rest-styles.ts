@@ -8,8 +8,7 @@
 import { StylesMissingError } from "./chunk-recovery";
 import { restCatalogAskedByInput } from "./first-screen-gate";
 
-/** A request without an answer for this long has failed. The next ones get twice and three times as long: a line too slow
- *  for the first would otherwise never finish one. */
+/** A request that brought nothing for this long has failed. One that still brings something goes on. */
 const ANSWER_MS = 20_000;
 /** The waits between requests; the last one repeats. */
 const AGAIN_MS = [1_000, 4_000, 15_000, 30_000];
@@ -40,46 +39,35 @@ function missing(): Sheet | null {
 function follow(part: HTMLLinkElement): Sheet {
   const failures = new Set<() => void>();
   const events = new AbortController();
-  let out: HTMLLinkElement | undefined;
+  let out = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let failed = 0;
-  let unanswered = 0;
   let done!: () => void;
   const arrived = new Promise<void>((resolve) => { done = resolve; });
   const ask = () => {
     if (out) return;
-    clearTimeout(timer);
-    const link = (out = document.createElement("link"));
-    link.rel = "stylesheet";
-    link.crossOrigin = "";
+    out = true;
+    const request = new AbortController();
+    const heard = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => request.abort(), ANSWER_MS);
+    };
+    heard();
     // Nothing drawn yet needs it, so what is still on its way goes first, unless a press asked for it: the page that opens
     // then waits for it.
-    if (!failed && !restCatalogAskedByInput()) link.fetchPriority = "low";
-    // A new address after a request that nothing answered: with the same one the browser waits on for that request.
-    link.href = part.dataset.wholeHref! + (unanswered ? `?${unanswered}` : "");
-    const fail = () => {
-      if (out !== link) return; // given up on already
+    bring(part, failed || restCatalogAskedByInput() ? "auto" : "low", request.signal, heard).then(() => {
       clearTimeout(timer);
-      link.remove();
-      out = undefined;
+      events.abort();
+      sheet = null;
+      done();
+    }, () => {
+      clearTimeout(timer);
+      request.abort(); // an answer it did not read to the end
+      out = false;
       timer = setTimeout(again, AGAIN_MS[Math.min(failed, AGAIN_MS.length - 1)]);
       if (++failed > 1) dispatchEvent(new Event(STYLES_MISSING));
       [...failures].forEach((l) => l());
-    };
-    link.onload = () => {
-      if (out !== link) return; // it came at the very end of its time, and is no longer in the page
-      clearTimeout(timer);
-      events.abort();
-      part.remove();
-      sheet = null;
-      done();
-    };
-    link.onerror = fail;
-    timer = setTimeout(() => {
-      unanswered++;
-      fail();
-    }, ANSWER_MS * Math.min(failed + 1, 3));
-    part.after(link);
+    });
   };
   // Nobody looks at a hidden page: it asks when it is shown.
   const again = () => {
@@ -89,6 +77,34 @@ function follow(part: HTMLLinkElement): Sheet {
   document.addEventListener("visibilitychange", again, { signal: events.signal });
   ask();
   return { arrived, ask, failures };
+}
+
+/** Downloads the whole file, then links it in place of `part`, from the browser's cache. A link alone cannot be given up
+ *  on: its request goes on without it, holds a connection, and another link to the same address waits for it too. */
+async function bring(part: HTMLLinkElement, priority: RequestPriority, signal: AbortSignal, heard: () => void): Promise<void> {
+  const href = part.dataset.wholeHref!;
+  const response = await fetch(href, { priority, signal });
+  if (!response.ok) throw new Error(`${href}: ${response.status}`);
+  const reader = response.body!.getReader();
+  do heard(); while (!(await reader.read()).done);
+  await new Promise<void>((resolve, reject) => {
+    const link = document.createElement("link");
+    const fail = () => {
+      link.remove();
+      reject(new Error(`${href} did not load`));
+    };
+    link.rel = "stylesheet";
+    link.crossOrigin = "";
+    link.href = href;
+    link.onload = () => {
+      if (signal.aborted) return; // it came at the very end of its time, and is no longer in the page
+      part.remove();
+      resolve();
+    };
+    link.onerror = fail;
+    signal.addEventListener("abort", fail);
+    part.after(link);
+  });
 }
 
 /** Asks for the whole file. Resolves once it applies, however long that takes; undefined when it does. Never rejects. */
