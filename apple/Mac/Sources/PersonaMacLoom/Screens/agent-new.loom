@@ -79,6 +79,11 @@ on start() {
     }
 }
 
+// Control or Command with Return, from the window, whichever field has the keyboard (the web's shortcut).
+on submitKey() {
+    if canStart() { emit("start") } else { app.passKey() }
+}
+
 component ComputerChip(m, picked) {
     HStack(spacing: 6) {
         Circle().fill(m.online == true ? (picked ? "#34c759" : cGreen) : cInk3).frame(width: 6, height: 6)
