@@ -58,7 +58,7 @@ func TestCreateFormDefaultPriorityIsTodoistDefault(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.bodies) != 1 || f.bodies[0]["priority"] != float64(1) {
-		t.Fatalf("the form default was sent as %v, want API priority 1 (normal): %v", f.bodies[0]["priority"], f.bodies)
+		t.Fatalf("the form default was sent as %v, want one create with API priority 1 (normal)", f.bodies)
 	}
 }
 
@@ -76,7 +76,7 @@ func TestCreateAndUpdateSendPriorityOnTheAPIScale(t *testing.T) {
 		}
 		f.mu.Lock()
 		if len(f.bodies) != 2 || f.bodies[0]["priority"] != api || f.bodies[1]["priority"] != api {
-			t.Errorf("P%d was sent as create %v, update %v; want API %v", shown, f.bodies[0]["priority"], f.bodies[1]["priority"], api)
+			t.Errorf("P%d was sent as %v; want a create and an update with API priority %v", shown, f.bodies, api)
 		}
 		f.mu.Unlock()
 	}
