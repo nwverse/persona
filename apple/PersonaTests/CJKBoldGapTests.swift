@@ -1,5 +1,6 @@
 import Foundation
 import PersonaKit
+import PersonaWire
 import Testing
 import UIKit
 @testable import Persona
