@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestManualCalendarStartKeepsOutstandingOccurrence(t *testing.T) {
@@ -196,5 +197,54 @@ func TestManualWaitIdentityIsIndependentExceptForBriefings(t *testing.T) {
 		if first.ID != again.ID || !first.Dispatch.RunManual || (first.ID == auto.ID) != briefing {
 			t.Fatalf("bad delivery identity for briefing=%v", briefing)
 		}
+	}
+}
+
+// A manual launch is a separate attempt: it must not clear the automatic
+// schedule's deterministic failure backoff before the run settles (#40514).
+func TestManualRunPreservesScheduledFailureBackoff(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	until := now.Add(time.Hour)
+	task := Task{
+		ID: "manual-backoff", Title: "Manual retry", Prompt: "ping", Repeat: RepeatInterval, EveryMinutes: 10,
+		Enabled: true, At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1",
+		DeterministicFails: 3, FailureBackoffUntil: until,
+	}
+	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, idle)
+	c.sched.Tasks = []Task{task}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.sendFn = func(busyCallRecord) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.RunTaskNow(t.Context(), task.ID, now)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual run did not reach the send")
+	}
+	c.sched.Mu.Lock()
+	got := c.sched.Tasks[0]
+	c.sched.Mu.Unlock()
+	if got.DeterministicFails != 3 || !got.FailureBackoffUntil.Equal(until) {
+		t.Fatalf("manual launch cleared the scheduled backoff: fails=%d until=%v",
+			got.DeterministicFails, got.FailureBackoffUntil)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunTaskNow: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual run did not return after release")
 	}
 }

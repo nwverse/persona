@@ -5207,8 +5207,9 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 			slot = now.UTC()
 		}
 		tasks := slices.Clone(sc.Tasks)
-		schedulebackoff.Reset(&tasks[i].DeterministicFails, &tasks[i].FailureBackoffUntil) // Run-now clears the backoff
-		// and the empty-answer streak: Run now is the owner's explicit retry (#26235).
+		// A manual launch is a separate attempt, not a re-arm of the schedule: it keeps the automatic failure
+		// backoff so the outstanding cadence is not released early (#40514). Only the empty-answer streak is an
+		// explicit owner retry and is cleared here (#26235); the manual outcome settles the deterministic backoff.
 		tasks[i].resetEmpty()
 		// A manual run is admitted durably too, including repeating tasks: its result must own the latest
 		// status, and a storage outage must not dispatch work from an unpersisted run marker.
