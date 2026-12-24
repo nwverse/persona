@@ -522,7 +522,11 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await setQuery("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
     // Enter and Escape that belong to an input method neither pick the result nor clear the words
+    const outside = vi.fn();
+    window.addEventListener("keydown", outside);
     for (const key of ["Enter", "Escape"]) await acceptCandidate(searchInput, key);
+    window.removeEventListener("keydown", outside);
+    expect(outside).not.toHaveBeenCalled();
     expect(searchInput.value).toBe("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
 

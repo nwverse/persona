@@ -159,7 +159,7 @@ describe("an expired ask_user question on the task page", () => {
     });
     await acceptCandidate(input);
     expect(posts).toEqual([]);
-    // a question replaced mid-word takes its field away without a compositionend; the next field starts clean
+    // a composition that never got its compositionend holds Enter back only until the field is focused again
     await act(async () => { input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
     await enter();
     expect(posts).toEqual([]);

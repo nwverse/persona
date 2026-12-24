@@ -446,7 +446,10 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
 
   const ime = useComposition();
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (ime.busy(e.nativeEvent)) return;
+    if (ime.busy(e.nativeEvent)) {
+      e.stopPropagation(); // fullscreen listens for Escape on the window
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setOpen(true);
