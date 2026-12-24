@@ -18,6 +18,9 @@ import (
 func LastTurnEnd(items []proto.Item) (key string, at time.Time) {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
+		if NeutralServerRestartNotice(items, i) {
+			continue
+		}
 		switch {
 		case it.Kind == "turn_duration":
 			key = it.ID
@@ -38,7 +41,7 @@ func LastTurnEnd(items []proto.Item) (key string, at time.Time) {
 // LastTurnEndForSession excludes standalone compaction from task turn recovery. Older runtimes without turn_duration
 // may confirm a completed assistant reply with StatusDone. Claude Code and Codex require a native end.
 func LastTurnEndForSession(row proto.Session, items []proto.Item) (key string, at time.Time) {
-	if row.Compaction.Running() {
+	if row.Compaction.Running() || RowKilledByServerRestart(row, items) {
 		return "", time.Time{}
 	}
 	key, at = LastTurnEnd(items)
@@ -86,7 +89,7 @@ func replyTurnEnd(row proto.Session, items []proto.Item) (key string, at time.Ti
 			return "reply:" + it.ID, it.TS
 		case it.Kind == proto.KindNotice && !it.IsError && it.ModelRefusal == nil &&
 			it.Text != InterruptedNotice && !strings.HasPrefix(it.Text, APIErrorPrefix) && !assistantwire.CutOff(it.Text) &&
-			!it.Wake && it.Task == nil && it.Injected == nil:
+			!it.Wake && (it.Task == nil || NeutralServerRestartNotice(items, i)) && it.Injected == nil:
 			continue
 		default:
 			return "", time.Time{}

@@ -932,7 +932,10 @@ func hasNonCompactionItemAtOrAfter(items []proto.Item, bound time.Time) bool {
 	if bound.IsZero() {
 		return false
 	}
-	for _, it := range items {
+	for i, it := range items {
+		if transcript.NeutralServerRestartNotice(items, i) {
+			continue
+		}
 		if meta, _ := transcript.IsCompactionMetaItem(it); !meta && !it.TS.IsZero() && !it.TS.Before(bound) {
 			return true
 		}
@@ -980,7 +983,7 @@ func RecoveredPeersBlockClear(
 			continue
 		}
 		pItems, pRead, pKey, pAt, pClosed, pAwaiting, pInterrupted := readPeer(peer)
-		if !pRead || pAwaiting || transcript.HasOpenTurn(pItems) {
+		if !pRead || pAwaiting || transcript.HasOpenTurnForSession(peer, pItems) {
 			return true
 		}
 		if roundLink != nil {
@@ -1063,7 +1066,7 @@ func ReviewNoNewWork(
 		for _, alias := range c.Aliases() {
 			cachedItems[[2]string{c.MachineID, alias}] = items
 		}
-		if awaiting || transcript.HasOpenTurn(items) {
+		if awaiting || transcript.HasOpenTurnForSession(c, items) {
 			return false
 		}
 		nativeKey, _ := transcript.LastTurnEnd(items)

@@ -21,9 +21,6 @@ func IsCompactionMetaItem(it proto.Item) (meta bool, compactNotice bool) {
 		case CompactNotice, CompactedNotice, CompactSummaryNotice:
 			return true, true
 		}
-		if isServerRestartNotice(it) {
-			return true, false
-		}
 		// A notice with no text is meta (e.g. a bridge's compact marker that
 		// carries its wording in a structured field). A text-bearing notice
 		// that is not one of the three stable compaction strings is treated as
@@ -43,8 +40,11 @@ func IsCompactionMetaItem(it proto.Item) (meta bool, compactNotice bool) {
 // returns false.
 func CompactionSuffixOnly(items []proto.Item, closeIndex int) bool {
 	sawNotice := false
-	for _, it := range items[closeIndex+1:] {
-		meta, compact := IsCompactionMetaItem(it)
+	for i := closeIndex + 1; i < len(items); i++ {
+		if NeutralServerRestartNotice(items, i) {
+			continue
+		}
+		meta, compact := IsCompactionMetaItem(items[i])
 		if !meta {
 			return false
 		}
@@ -78,6 +78,9 @@ func CompactionTailNoticeAt(items []proto.Item) (turnKey string, noticeAt time.T
 			closeIndex = i
 			break
 		}
+		if NeutralServerRestartNotice(items, i) {
+			continue
+		}
 		meta, compact := IsCompactionMetaItem(it)
 		if !meta {
 			return "", time.Time{}, false
@@ -95,10 +98,14 @@ func CompactionTailNoticeAt(items []proto.Item) (turnKey string, noticeAt time.T
 // HasOpenTurn reports whether items contains an unclosed turn (a user prompt, assistant output,
 // tool call/result, thinking, image, wake, task notice, or injected item) after the latest native
 // turn end (turn_duration or InterruptedNotice). Empty transcripts or transcripts containing only
-// notices/compaction meta after a closed turn return false.
+// notices/compaction meta (or a neutral server-restart notice with no running work) after a closed
+// turn return false.
 func HasOpenTurn(items []proto.Item) bool {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
+		if NeutralServerRestartNotice(items, i) {
+			continue
+		}
 		switch {
 		case it.Kind == "turn_duration", it.Kind == proto.KindNotice && it.Text == InterruptedNotice:
 			return false
@@ -111,29 +118,8 @@ func HasOpenTurn(items []proto.Item) bool {
 	return false
 }
 
-func isWordByte(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
-}
-
-// isServerRestartNotice reports whether it is a plain system notice recording that
-// background tasks or sub-agents were stopped by a runtime server restart. Allowed as
-// compaction-tail metadata (meta=true, compactNotice=false) so an idle /compact after
-// a restart does not look like new work, while a lone restart notice still refuses.
-func isServerRestartNotice(it proto.Item) bool {
-	if it.Role != "system" || it.Kind != proto.KindNotice || it.Wake || it.Task != nil || it.Injected != nil || it.ToolUseID != "" || it.ToolName != "" {
-		return false
-	}
-	lower := strings.ToLower(strings.TrimSpace(it.Text))
-	if rest, ok := strings.CutPrefix(lower, "[notice]"); ok {
-		lower = strings.TrimSpace(rest)
-	}
-	for _, prefix := range []string{
-		"all your subagents and background tasks have been stopped due to server restart",
-		"all your background tasks have been stopped due to server restart",
-	} {
-		if rest, ok := strings.CutPrefix(lower, prefix); ok && (rest == "" || !isWordByte(rest[0])) {
-			return true
-		}
-	}
-	return false
+// HasOpenTurnForSession is HasOpenTurn combined with row-level killed-task verification for
+// trailing server-restart notices.
+func HasOpenTurnForSession(row proto.Session, items []proto.Item) bool {
+	return HasOpenTurn(items) || RowKilledByServerRestart(row, items)
 }

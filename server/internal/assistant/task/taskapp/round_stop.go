@@ -203,6 +203,9 @@ func TurnSince(items []proto.Item, since time.Time) (written, ended, interrupted
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
+		if transcript.NeutralServerRestartNotice(items, i) {
+			continue
+		}
 		switch {
 		case it.Kind == "turn_duration", it.Kind == proto.KindNotice && it.Text == transcript.InterruptedNotice:
 			ended = !it.TS.Before(from)
