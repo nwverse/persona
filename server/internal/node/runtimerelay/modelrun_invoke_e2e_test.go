@@ -3,8 +3,10 @@ package runtimerelay_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 )
 
 type recordedModelInvoke struct {
+	Launcher  string `json:"launcher"`
 	Model     string `json:"model"`
 	Prompt    string `json:"prompt"`
 	System    string `json:"system"`
@@ -69,6 +72,7 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	}()
 
 	hub := rpc.New("hub", hubConn)
+	hub.Cancels = map[string]bool{"model.run": true}
 	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
 		return map[string]any{}, nil
 	}
@@ -104,16 +108,28 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	defer runtimeConn.Close()
 	runtimePeer := rpc.New("model-driver", runtimeConn)
 	invokes := make(chan recordedModelInvoke, 4)
-	runtimePeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-		if method != "driver.invoke" {
+	invokeStarted := make(chan struct{}, 1)
+	invokeCanceled := make(chan struct{}, 1)
+	runtimePeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "driver.invoke":
+			var req recordedModelInvoke
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, err
+			}
+			invokes <- req
+			if req.Prompt == "block-until-cancel" {
+				invokeStarted <- struct{}{}
+				<-ctx.Done()
+				invokeCanceled <- struct{}{}
+				return nil, ctx.Err()
+			}
+			return map[string]any{"ok": true, "text": "dynamic answer", "model": "ext.acme.myagent"}, nil
+		case "session.start":
+			return nil, errors.New("start reached selected runtime")
+		default:
 			return map[string]any{"ok": true}, nil
 		}
-		var req recordedModelInvoke
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, err
-		}
-		invokes <- req
-		return map[string]any{"ok": true, "text": "dynamic answer", "model": "ext.acme.myagent"}, nil
 	}
 	go func() { _ = runtimePeer.Serve(ctx, runtimeConn) }()
 
@@ -159,6 +175,7 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 		"prompt":   "hello driver",
 		"system":   "be concise",
 		"effort":   "high",
+		"timeout_ms": 900000,
 	}, &answer)
 	callCancel()
 	if err != nil {
@@ -169,8 +186,11 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	}
 	select {
 	case req := <-invokes:
-		if req.Model != "ext.acme.myagent" || req.Prompt != "hello driver" || req.System != "be concise" || req.Effort != "high" {
+		if req.Launcher != "ext.acme.myagent" || req.Model != "ext.acme.myagent" || req.Prompt != "hello driver" || req.System != "be concise" || req.Effort != "high" {
 			t.Fatalf("driver.invoke request = %+v", req)
+		}
+		if req.TimeoutMS <= 0 || req.TimeoutMS > 600000 {
+			t.Fatalf("driver.invoke timeout_ms = %d, want remaining node deadline capped at 600000", req.TimeoutMS)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("model.run did not reach driver.invoke")
@@ -190,6 +210,53 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	case req := <-invokes:
 		t.Fatalf("invalid effort reached driver.invoke: %+v", req)
 	default:
+	}
+
+	callCtx, callCancel = context.WithTimeout(ctx, 10*time.Second)
+	var options map[string]any
+	if err := hub.Call(callCtx, "session.start.options", map[string]any{"name": "ext.acme.myagent"}, &options); err != nil {
+		callCancel()
+		t.Fatalf("runtime-owned namespaced launcher was rejected by start options: %v", err)
+	}
+	callCancel()
+
+	callCtx, callCancel = context.WithTimeout(ctx, 10*time.Second)
+	var started map[string]any
+	err = hub.Call(callCtx, "session.start.work", map[string]any{
+		"cwd": home, "workspace_id": "w1", "launcher": "ext.acme.myagent", "agent_type": "acme", "prompt": "start", "async": true,
+	}, &started)
+	callCancel()
+	if err == nil || !strings.Contains(err.Error(), "start reached selected runtime") {
+		t.Fatalf("work start did not pass launcher validation and reach runtime: %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		var answer proto.ModelRunAnswer
+		runErr <- hub.Call(runCtx, "model.run", map[string]any{
+			"launcher": "ext.acme.myagent", "prompt": "block-until-cancel",
+		}, &answer)
+	}()
+	select {
+	case <-invokeStarted:
+	case <-time.After(5 * time.Second):
+		runCancel()
+		t.Fatal("blocking driver.invoke did not start")
+	}
+	runCancel()
+	select {
+	case <-invokeCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling model.run did not cancel the runtime driver.invoke")
+	}
+	select {
+	case err := <-runErr:
+		if err == nil {
+			t.Fatal("cancelled model.run returned success")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled model.run did not return")
 	}
 
 	_ = runtimeConn.Close()

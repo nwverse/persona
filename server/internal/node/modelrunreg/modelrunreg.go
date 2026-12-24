@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -113,6 +114,9 @@ func CallDynamic(ctx context.Context, registry *agentexec.Registry, runtimeID, f
 	}
 	if err := agentexec.ValidateDynamicModelEffort(desc, params.Effort); err != nil {
 		return proto.ModelRunAnswer{}, true, fmt.Errorf("model.run: %s: %w", params.Launcher, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		params.TimeoutMS = max(1, time.Until(deadline).Milliseconds())
 	}
 	answer, err := Call(ctx, invoker, key, host, params, timeout, false)
 	return answer, true, err

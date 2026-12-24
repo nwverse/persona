@@ -7962,7 +7962,7 @@ An out-of-process agent driver can plug into `runtime.sock` using an additive, d
 | runtime → node | event `driver.descriptor.changed {descriptor}` | Pushes an updated `DriverDescriptor` when capabilities or metadata change dynamically. Sent only when the node advertised `"driver_spi"` in `runtime.hello` `features`. |
 | node → runtime | request `driver.health {launcher?, cwd?}` → `{ok, version?, detail?, error?, code?}` | Optional driver-level health probe when `descriptor.uses.health_probe` is true. |
 | node → runtime | request `driver.models {launcher?, refresh?}` → `{models: [{id, name?, efforts?, default_effort?, context_window?}], default_model?, locked?}` | Optional driver-level model discovery when `descriptor.uses.model_discovery` is true. |
-| node → runtime | request `driver.invoke {model?, prompt, system?, effort?, max_tokens?, timeout_ms?}` → `{ok, model?, text?, error?, code?}` | Optional one-shot model invocation when `descriptor.uses.model_invocation` is true. |
+| node → runtime | request `driver.invoke {launcher?, model?, prompt, system?, effort?, max_tokens?, timeout_ms?}` → `{ok, model?, text?, error?, code?}` | Optional one-shot model invocation when `descriptor.uses.model_invocation` is true. `launcher` preserves the selected runtime launcher; `timeout_ms` is the remaining node-side deadline, and `rpc.cancel` ends the invocation when the caller cancels. |
 | node → runtime | request `driver.takeover {action, session_id, cwd?, token?}` → `{ok, session_id?, token?, error?, code?}` | Optional unified driver takeover (`action`: `"prepare"` or `"commit"`) when `descriptor.takeover.supported` is true and `descriptor.takeover.kind` is `"driver"`. |
 
 ### Session history

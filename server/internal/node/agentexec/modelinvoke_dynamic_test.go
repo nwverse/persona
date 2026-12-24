@@ -94,12 +94,35 @@ func TestLookupDynamicModelInvokerMatchesSameKeyAndFamilyFallback(t *testing.T) 
 	}
 
 	got, _, gotKey, ok = agentexec.LookupDynamicModelInvoker(&r, "not-connected", runtime)
+	if ok || got != nil {
+		t.Fatalf("missing selected runtime fell back to another family at %v", gotKey)
+	}
+	got, _, gotKey, ok = agentexec.LookupDynamicModelInvoker(&r, "", runtime)
 	if !ok || got == nil || gotKey != key {
-		t.Fatalf("family fallback = invoker %v, key %v, ok %v", got, gotKey, ok)
+		t.Fatalf("family-only fallback = invoker %v, key %v, ok %v", got, gotKey, ok)
 	}
 
 	if got, _, _, ok := agentexec.LookupDynamicModelInvoker(nil, runtime, runtime); ok || got != nil {
 		t.Fatal("nil registry admitted a dynamic invoker")
+	}
+}
+
+func TestLookupDynamicModelInvokerDoesNotCrossRuntimeFamily(t *testing.T) {
+	var r agentexec.Registry
+	const selected = "ext.acme.selected"
+	const other = "ext.acme.other"
+	selectedDesc := dynamicModelDescriptor(selected, false, true)
+	selectedDesc.Presentation.Aliases = []string{"shared-agent"}
+	otherDesc := dynamicModelDescriptor(other, true, true)
+	otherDesc.Presentation.Aliases = []string{"shared-agent"}
+	registerDynamicModelDriver(t, &r, selected, selectedDesc)
+	otherKey, _, _ := registerDynamicModelDriver(t, &r, other, otherDesc)
+
+	if invoker, _, key, ok := agentexec.LookupDynamicModelInvoker(&r, selected, "shared-agent"); ok {
+		t.Fatalf("selected invalid runtime received other runtime invoker at %v: %v", key, invoker)
+	}
+	if _, _, key, ok := agentexec.LookupDynamicModelInvoker(&r, "", "shared-agent"); !ok || key != otherKey {
+		t.Fatalf("family-only lookup did not select the sole valid shared driver: key %v, ok %v", key, ok)
 	}
 }
 

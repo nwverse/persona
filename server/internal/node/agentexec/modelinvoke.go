@@ -43,10 +43,9 @@ func LookupModelInvoker(r *Registry, key AdapterKey) (ModelInvoker, error) {
 // LookupDynamicModelInvoker resolves a connected driver's live model.run
 // capability. The descriptor and invoker must both be dynamic registrations at
 // the same adapter key, and the descriptor must declare both model invocation
-// and the model-run behavior. A runtime-id match is tried first; family is the
-// fallback for launchers whose runtime identity is not the descriptor key.
-// Once a runtime-id descriptor matches but fails any condition, lookup stops
-// closed instead of selecting a different runtime through the family fallback.
+// and the model-run behavior. A selected runtime id is authoritative: it never
+// falls back to a different runtime that merely shares the family. Family-only
+// lookup is used when no runtime id is supplied.
 func LookupDynamicModelInvoker(r *Registry, runtimeID, family string) (ModelInvoker, DriverDescriptor, AdapterKey, bool) {
 	var zeroInvoker ModelInvoker
 	var zeroDescriptor DriverDescriptor
@@ -56,43 +55,33 @@ func LookupDynamicModelInvoker(r *Registry, runtimeID, family string) (ModelInvo
 	}
 	runtimeID = strings.TrimSpace(runtimeID)
 	family = strings.TrimSpace(family)
-	for pass := 0; pass < 2; pass++ {
-		id := family
-		runtimePass := false
-		if pass == 0 {
-			id, runtimePass = runtimeID, true
-		} else if family == runtimeID {
+	id, runtimeMatch := runtimeID, true
+	if runtimeID == "" {
+		id, runtimeMatch = family, false
+	}
+	if id == "" {
+		return zeroInvoker, zeroDescriptor, zeroKey, false
+	}
+	for _, key := range r.Descriptors.Keys() {
+		desc, ok := r.Descriptors.LookupDynamic(key)
+		if !ok {
 			continue
 		}
-		if id == "" {
+		if runtimeMatch {
+			if !matchesDynamicRuntimeID(key, desc, id) {
+				continue
+			}
+		} else if !matchesDynamicFamily(key, desc, id) {
 			continue
 		}
-		matchedRuntime := false
-		for _, key := range r.Descriptors.Keys() {
-			desc, ok := r.Descriptors.LookupDynamic(key)
-			if !ok {
-				continue
-			}
-			if runtimePass {
-				if !matchesDynamicRuntimeID(key, desc, id) {
-					continue
-				}
-				matchedRuntime = true
-			} else if !matchesDynamicFamily(key, desc, id) {
-				continue
-			}
-			if !desc.Uses.ModelInvocation || !desc.Behaviors.ModelRun {
-				continue
-			}
-			invoker, ok := r.ModelInvokers.LookupDynamic(key)
-			if !ok || invoker == nil {
-				continue
-			}
-			return invoker, desc, key, true
+		if !desc.Uses.ModelInvocation || !desc.Behaviors.ModelRun {
+			continue
 		}
-		if runtimePass && matchedRuntime {
-			break
+		invoker, ok := r.ModelInvokers.LookupDynamic(key)
+		if !ok || invoker == nil {
+			continue
 		}
+		return invoker, desc, key, true
 	}
 	return zeroInvoker, zeroDescriptor, zeroKey, false
 }
