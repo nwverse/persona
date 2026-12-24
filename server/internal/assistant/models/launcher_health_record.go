@@ -640,14 +640,20 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		b.wakeForRecovery()
 	}
 	b.Mu.Unlock()
-	if r.Ok && out.State == HealthOK {
+	if r.Ok {
 		successAt := at
 		if !r.At.IsZero() {
 			successAt = r.At.UTC()
 		}
-		c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+		if out.State == HealthOK {
+			c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+		}
 		if r.Model != "" {
-			c.ClearModelCapacityCooldown(ctx, machine, launcher, cmp.Or(r.Scope, out.QuotaScope), r.Model, successAt)
+			clearScope := cmp.Or(r.Scope, out.QuotaScope)
+			if target.multiProto && target.protocol != "" {
+				clearScope = r.Scope
+			}
+			c.ClearModelCapacityCooldown(ctx, machine, launcher, clearScope, r.Model, successAt)
 		}
 	}
 	if healthChangeDue(before, old, out) {
