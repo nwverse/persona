@@ -73,10 +73,7 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 				return
 			}
 			// Scoped CLI transcripts can lack prompt timestamps; the explicit current closeout still binds the wait.
-			items := turnPage("current-deployment-wait", reply, true)
-			for i := range items {
-				items[i].TS = time.Time{}
-			}
+			items := withoutPromptTime(turnPage("current-deployment-wait", reply, true))
 			if !s.taskStartMissed(t.Context(), task.ID, false, items, c) {
 				t.Fatal("failed same-stop start repair")
 			}
@@ -129,6 +126,17 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 	}
 }
 
+// withoutPromptTime is a turn whose messages carry no time. Its end always does: every transcript records when a turn
+// ended, and an end without a time counts as an earlier round's.
+func withoutPromptTime(items []proto.Item) []proto.Item {
+	for i := range items {
+		if items[i].Kind != "turn_duration" {
+			items[i].TS = time.Time{}
+		}
+	}
+	return items
+}
+
 func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 	s, f, task, c, now := runtimeWaitFixture(t)
 	stopped := now.Add(-2 * time.Hour)
@@ -152,10 +160,7 @@ func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 	if cur.Supervision.parking() != nil {
 		t.Fatal("unresolved text invented a deployment subscription")
 	}
-	items := turnPage("current-blocked-closeout", reply, true)
-	for i := range items {
-		items[i].TS = time.Time{}
-	}
+	items := withoutPromptTime(turnPage("current-blocked-closeout", reply, true))
 	if !s.taskStartMissed(t.Context(), task.ID, false, items, c) {
 		t.Fatal("failed to exercise the retrospective start repair")
 	}
