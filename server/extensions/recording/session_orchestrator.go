@@ -328,6 +328,11 @@ func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.
 	})
 }
 
+// minutesFailedKey names one failure: the host tells each key once.
+func minutesFailedKey(ev summarywriter.MinutesFailedEvent) string {
+	return fmt.Sprintf("minutes_failed_%s_%d_%d_%s", ev.ID, ev.Revision, ev.Asks, ev.Reason)
+}
+
 func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.MinutesFailedEvent) {
 	if n.app == nil {
 		return
@@ -335,7 +340,7 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 	id := string(ev.ID)
 	title := "Minutes could not be written"
 	body := fmt.Sprintf("Minutes for recording %s failed: %s", id, ev.Reason)
-	occurrence := fmt.Sprintf("minutes_failed_%s_%d_%s", id, ev.Revision, ev.Reason)
+	occurrence := minutesFailedKey(ev)
 	_, _ = n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverMinutesFailed,
 		OccurrenceKey: occurrence,

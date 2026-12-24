@@ -73,12 +73,12 @@ Stored on the recording, and returned by `GET /api/v1/kb/recordings/{id}` inside
 
 `GET /api/v1/recordings` (reconciliation) carries the same `minutes_state` on each recording when it is set, so the phone knows when to fetch a detail, and `trimmed_at` on a trimmed one. Since #8873 each row and the upload's `200` also carry the recording's `name` and `name_source` ("Titles (#8873)" below).
 
-The minutes themselves are `detail.minutes`, present once minutes have been written. While newer ones are `pending` or `failed` (a re-transcription, a regenerate), the previous minutes stay; their `revision` is then below `meta.revision`:
+The minutes themselves are `detail.minutes`, present once minutes have been written. While newer ones are `pending` or `failed` (a re-transcription, a regenerate), the previous minutes stay, and `meta.minutes_state` says so. The document's own `revision` is not read by any app: the recording extension stores 0 there, because installed Android apps read it as 32 bits and could not open a recording numbered by a phone's clock:
 
 ```jsonc
 {
   "version": 2,                      // increases each time the minutes are rewritten; sent back when confirming to-dos
-  "revision": 7,                     // the recording revision they were made from
+  "revision": 0,                     // the recording revision they were made from, or 0 (above)
   "generated_at": "2026-11-10T07:12:03Z",
   "title": "Design review",
   "when": "2026-11-10 14:00–15:10",  // in the user's time zone, one fixed format: for older clients and the Markdown
@@ -1244,6 +1244,10 @@ A meeting Persona is not in still gets its live view. Since #8731 a meeting star
 #### Default candidate writer and legacy rollback
 
 When `assistant.recording_writer` is absent or its `mode` is empty, the Manager selects the standalone recording standard extension (`candidate`), and the bundled recording extension is enabled by default. An explicit `legacy` selection keeps the previous recording module as the single writer. One Manager's knowledge-base directory has exactly one writable owner at a time. Do not start both writers against the same directory or change the saved setting by hand.
+
+**Two numbers.** A recording's `revision` numbers its content. The phones and the web number their uploads by the clock in milliseconds and send a recording again while the server says less than that, and the minutes, the summary and the calendar match remember the revision they were made from. `doc_commits` counts the saves that left the content alone: a name, the minutes themselves, a live title. A writer that saves through `kbdoc` compares and swaps by the sum of the two (`kbdocToken`, `server/internal/kb/kbdoc_revision.go`), so every save still shows. A save never raises `revision` by itself. Its writer says the revision in the record it sends, and only text sent without a record gets the next one. A recording saved before the two were apart needs no change: it has no `doc_commits`, and minutes behind their recording are made once more. An older server put back later ignores `doc_commits` and raises `revision` again; it does not touch finished minutes until it saves something else into the recording.
+
+**What has minutes made again.** New text, a request (`POST /api/v1/recordings/{id}/minutes`), a photo added or deleted, and a document shared with the meeting. One that comes while the model writes is not settled by the minutes of the one before: the next round makes them again, and only those are announced. Finished minutes made again for a photo or a document are not announced.
 
 Before changing the writer, update the Hub and the Manager to versions that understand the same recording routes and private host ports. In a rolling-upgrade window, a newer Hub keeps using the native recording route for an older Manager that publishes no candidate API report, and an older Hub does not relay a route absent from its own route table. Writer-switch operations require the current Manager; mixed-version read compatibility is not permission to run both writers.
 

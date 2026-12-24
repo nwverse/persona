@@ -75,6 +75,7 @@ type minutesWrittenEvent struct {
 type minutesFailedEvent struct {
 	ID       kbdoc.DomainID
 	Revision int64
+	Asks     int // the requests so far: the same revision may fail again after another one
 	Reason   string
 }
 
