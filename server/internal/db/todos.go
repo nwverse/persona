@@ -758,6 +758,13 @@ func (d *DB) EditTodo(ctx context.Context, id string, e TodoEdit, updatedAt time
 
 // EditTodoTx makes the ordinary to-do edit in a caller's transaction.
 func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt time.Time, machine TodoStateMachine) (*TodoRow, error) {
+	return editTodoTx(ctx, tx, id, e, updatedAt, machine, nil)
+}
+
+// editTodoTx is EditTodoTx with the integration's hooks (EditTodoWith, project_todos.go): hooks.Before runs after the
+// appointment lock and the parent row FOR UPDATE, before any business write; hooks.After runs once, after the last
+// business write of whichever exit is taken. nil hooks is EditTodoTx exactly.
+func editTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt time.Time, machine TodoStateMachine, hooks *TodoEditHooks) (*TodoRow, error) {
 	if e.Audience != nil {
 		if err := ValidateTodoAudience(*e.Audience); err != nil {
 			return nil, err
@@ -796,6 +803,11 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return nil, ErrConcernUnreported // only ReportConcern closes it
 	}
+	if hooks != nil && hooks.Before != nil {
+		if err := hooks.Before(ctx, tx, cur); err != nil {
+			return nil, err
+		}
+	}
 	reopening := e.Done != nil && !*e.Done && (cur.DoneAt != nil || e.RestartWorkAt != nil)
 	e.Apply(cur, updatedAt)
 	if err := ValidateTodoWaiting(cur.WaitingKind, cur.WaitingOn); err != nil {
@@ -829,6 +841,9 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if err != nil {
 		return nil, err
 	}
+	if err := trackTodoWriteTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	if e.PartOf != nil || e.ItemType != nil || e.Origin != nil || e.Done != nil || e.After != nil || e.WaitingKind != nil {
 		if err := projectMatterTx(ctx, tx, *cur, false); err != nil {
 			return nil, err
@@ -844,11 +859,20 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 			return nil, err
 		}
 	}
-	if linked && (cur.ItemType != ItemTypePersonal || cur.Origin != "") {
-		return cur, cancelTodoAppointmentTx(ctx, tx, id)
+	var exit error
+	switch {
+	case linked && (cur.ItemType != ItemTypePersonal || cur.Origin != ""):
+		exit = cancelTodoAppointmentTx(ctx, tx, id)
+	case linked:
+		exit = syncTodoAppointmentTx(ctx, tx, cur)
 	}
-	if linked {
-		return cur, syncTodoAppointmentTx(ctx, tx, cur)
+	if exit != nil {
+		return cur, exit
+	}
+	if hooks != nil && hooks.After != nil { // the three exits' last business write is behind
+		if err := hooks.After(ctx, tx, cur); err != nil {
+			return cur, err
+		}
 	}
 	return cur, nil
 }
@@ -1020,6 +1044,9 @@ func (d *DB) RetitleTodo(ctx context.Context, id, from, to string, at time.Time)
 		}
 		err = tx.QueryRow(ctx, `UPDATE todos SET title = $3, updated_at = $4 WHERE id = $1 AND title = $2
 			RETURNING `+todoColumns, id, from, to, at).Scan(todoDest(&r)...)
+		if err == nil {
+			err = trackTodoWriteTx(ctx, tx, id)
+		}
 		if err != nil || !linked {
 			return err
 		}
@@ -1318,10 +1345,16 @@ func writeTodoCompletion(ctx context.Context, tx pgx.Tx, cur *TodoRow, edit todo
 // CancelTodo transitions a to-do directly into the FSM cancelled lifecycle state with an optional reason and
 // expected_version optimistic concurrency guard (#39867). Concerns still close only via ReportConcern.
 func (d *DB) CancelTodo(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time) (*TodoRow, error) {
+	return d.CancelTodoGuarded(ctx, id, reason, expectedVersion, updatedAt, nil)
+}
+
+// CancelTodoGuarded cancels id inside a transaction and runs guard after locking the todo row and checking
+// expectedVersion and concern state, passing the locked row, its live supervision row, and its live decisions.
+func (d *DB) CancelTodoGuarded(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time, guard func(ctx context.Context, cur TodoRow, sup *TodoSupervisionRow, decisions []TodoDecisionRow) error) (*TodoRow, error) {
 	var row *TodoRow
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		var err error
-		row, err = CancelTodoTx(ctx, tx, id, reason, expectedVersion, updatedAt, d.todoState)
+		row, err = CancelTodoTxGuarded(ctx, tx, id, reason, expectedVersion, updatedAt, d.todoState, guard)
 		return err
 	})
 	if err != nil {
@@ -1332,6 +1365,11 @@ func (d *DB) CancelTodo(ctx context.Context, id, reason string, expectedVersion 
 
 // CancelTodoTx performs a guarded FSM cancellation inside the caller's transaction.
 func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVersion *int64, updatedAt time.Time, machine TodoStateMachine) (*TodoRow, error) {
+	return CancelTodoTxGuarded(ctx, tx, id, reason, expectedVersion, updatedAt, machine, nil)
+}
+
+// CancelTodoTxGuarded performs a guarded FSM cancellation inside tx, invoking guard after the row lock and CAS check.
+func CancelTodoTxGuarded(ctx context.Context, tx pgx.Tx, id, reason string, expectedVersion *int64, updatedAt time.Time, machine TodoStateMachine, guard func(ctx context.Context, cur TodoRow, sup *TodoSupervisionRow, decisions []TodoDecisionRow) error) (*TodoRow, error) {
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > MaxTodoWaitingOnLen {
 		return nil, assistantwire.ErrTodoCancelReasonTooLong
@@ -1356,6 +1394,26 @@ func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVer
 	edit, err := readTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, err
+	}
+	if guard != nil {
+		supRow, hasSup, supXmin, err := getTodoSupervisionLockedTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if supXmin != edit.row.supervisionVersion {
+			return nil, ErrTodoStateConflict
+		}
+		decisions, err := ListTodoDecisionsTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		var sup *TodoSupervisionRow
+		if hasSup {
+			sup = &supRow
+		}
+		if err := guard(ctx, *cur, sup, decisions); err != nil {
+			return nil, err
+		}
 	}
 	if err := writeTodoCompletion(ctx, tx, cur, edit, DoneByCancelled, reason, updatedAt, nil); err != nil {
 		return nil, err
@@ -1466,6 +1524,9 @@ func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 			}
 		}
 		if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+			return err
+		}
+		if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {
 			return err
 		}
 		var deleted bool

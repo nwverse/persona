@@ -65,7 +65,7 @@ it.each([
   ["device.sidebar_icons", "monochrome"],
   ["device.phone_nav", "switch"],
   ["device.nav_rail_side", "right"],
-  ["device.sidebar_conversation_tree", "off"],
+  ["device.sidebar_conversation_tree", "on"],
   ["device.sidebar_directions_order", "manual"],
   ["device.sidebar_time_sort", "off"],
   ["device.sidebar_usage_mode", "attention"],
@@ -181,6 +181,19 @@ it("round-trips representative local labs and settings with exact storage format
   expect(localStorage.getItem("persona.agent-engine-badge")).toBe("0");
   receive(command("device.agent_engine_badge", { before: "off", after: "on" }));
   expect(localStorage.getItem("persona.agent-engine-badge")).toBeNull();
+});
+
+it("preserves pre-upgrade sidebar conversation tree opt-out through device_pref_request", () => {
+  const { receive, send } = client();
+  localStorage.setItem("persona.theme", "dark");
+  receive(command("device.sidebar_conversation_tree"));
+  expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "off", default: "on" });
+  expect(localStorage.getItem("persona.sidebar-conversation-tree")).toBe("0");
+
+  receive(command("device.sidebar_conversation_tree", { before: "off", after: "on" }));
+  expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "on" });
+  expect(localStorage.getItem("persona.sidebar-conversation-tree")).toBeNull();
+  expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
 });
 
 it("preserves custom shortcut overrides when toggling device.shortcuts_enabled", () => {

@@ -33,6 +33,7 @@ import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
 import { activeFilterCount, agentFilterItem, agentFilterLit, AgentFilterMenuHost, chatListParts, filterChipsShown, type AgentFilterMenuControl, useAgentFilterMenu } from "../../agents/AgentFilterEntry";
 import { AGENT_GROUPINGS, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../../../lib/agent-groups";
+import { runningNow, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { isMuted } from "../../../lib/session-actions";
 import { engineName } from "../../../lib/engine-names";
 import { heldOrderFor, holdNotedSeen, noteShownUnseen, releaseAllSeen, releaseSeen, useSeenVisit } from "../../../lib/seen-rows";
@@ -147,6 +148,7 @@ import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../l
 import {
   DEFAULT_SIDEBAR_AGENTS,
   DEFAULT_SIDEBAR_CONVERSATION_INDENT,
+  NAV_CONVERSATION_CREATE_DIRECTION,
   NAV_CONVERSATION_DISPLAY,
   NAV_CONVERSATION_PINNED_SECTION,
   NAV_CONVERSATION_RECENT_SECTION,
@@ -211,6 +213,7 @@ const HubNoticeLine = memo(HubNoticeLineContent);
 const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
 const LinkTodoDialog = memo(lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 const MoveToDirectionDialog = memo(lazyDialog(() => import("../../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
+const CreateDirectionDialog = memo(lazyDialog(() => import("../../CreateDirectionDialog").then((m) => m.CreateDirectionDialog)));
 // All Persona chats as a panel beside the sidebar, from its own chunk on the first open
 const AllChatsPopover = lazyDialog(() => import("./AllChatsPopover").then((m) => m.AllChatsPopover));
 const PinnedQuickChip = lazy(() => import("../../agents/PinnedQuickChip"));
@@ -296,15 +299,24 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   );
   const unarchived = assistant?.sidebar?.unarchived_chat_count ?? allConversations.length;
   const { phase, online, total, main: mainConversation, sections, more, order } = useNavPages();
+  // On a hub with the work browser the sidebar lists only the Agents waiting on you; with Agents set to running now
+  // (#16898, lib/looks.ts) it lists those Agents, by computer, as the Agents page does.
+  const runningAgents = useActiveAgentsView();
+  // The Agents sidebar (#16898, lib/looks.ts `sidebar_view: "agents"`): the main chat and the Agents, no Pages and no
+  // Persona chats sections; Settings stays in the assistant menu above, ⌘, and the phone's tab bar.
+  const agentsSidebar = useAgentsSidebar();
   // every page is in the list again, the ones used now and then (Scheduled tasks, Knowledge, Machines, Settings) under
   // More with the others (the owner, 2026-12-01: as before, folded away)
-  const gridPages = useMemo(() => sections.find((g) => !g.id)?.pages ?? [], [sections]);
-  const gridMore = more;
+  const gridPages = useMemo(() => (agentsSidebar ? [] : sections.find((g) => !g.id)?.pages ?? []), [agentsSidebar, sections]);
+  const gridMore = useMemo(() => (agentsSidebar ? [] : more), [agentsSidebar, more]);
   // the built-in pages are a fixed few (icons); the extensions' pages grow with what is installed (rows)
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
+  const pageList = useMemo(() => {
+    const arranged = arrangePageList(sections, gridMore, order);
+    return agentsSidebar ? { ...arranged, top: [], more: [] } : arranged;
+  }, [agentsSidebar, sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -329,7 +341,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // a phone's drawer has the pages as two rows of icons, so its first screen reaches the Agents (#1996)
   const narrow = useMedia(NARROW);
   const activeKey = useActiveKey(route);
-  const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
+  const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions")) && !runningAgents;
   const shellEntry = useShellEntry();
   // Persona chats are the main conversation (its row above) and the leaders, "常驻" (#4331): making a chat one and ending
   // it is the menu's 设为常驻 / 取消常驻, on the hub for every device. Each says what it has open, Working and Waiting on
@@ -361,6 +373,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main && !isBackgroundSupervisor(assistant, c.session_id)), [allConversations, assistant]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const hubUnreachable = useHubUnreachable();
+  const [createDirectionOpen, setCreateDirectionOpen] = useState(false);
+  const openCreateDirection = useCallback(() => setCreateDirectionOpen(true), []);
+  const closeCreateDirection = useCallback(() => setCreateDirectionOpen(false), []);
   const publicPlacements = usePublicUIPlacements();
   const readOnly = Boolean(usePublicUIPlacementsReadOnly());
   const localRecentCount = useRecentCount();
@@ -377,10 +393,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     () => projectSidebarAgents(publicPlacements, placementFormFactor),
     [publicPlacements, placementFormFactor],
   );
-  const footerPlacement = useMemo(
-    () => projectSidebarFooter(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
-  );
+  const footerPlacement = useMemo(() => {
+    const projected = projectSidebarFooter(publicPlacements, placementFormFactor);
+    return agentsSidebar ? { ...projected, showSpaces: false } : projected;
+  }, [agentsSidebar, publicPlacements, placementFormFactor]);
   const recentCount = convPlacement.recentLimit;
   // a press and hold on a Recent row moves it (hold-arrange-trigger.ts), in the order the list is drawn from
   // the sidebar's groups (#25940): the hub's list (an older hub: the filter entries, drawn but not edited), with the
@@ -480,8 +496,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const holdsRecent = activeOffWindow ? activeKey : activeInRecent;
   // Directions, Pinned conversations, and tag groups set the section a level in. Waiting for you only adds its subheading
   // and Recent's (#28535): its rows and Recent's start where a flat list's do, so a narrow sidebar keeps the titles' room.
-  const showDirectionsSubsection = !orthogonal && convPlacement.showPinnedSection && directions.length > 0;
-  const showPinnedChatsSubsection = convPlacement.showPinnedSection && (pinnedChats.length > 0 || externalDirections.length > 0);
+  const canCreateDirection = convPlacement.showCreateDirection && !readOnlySession && !hubUnreachable;
+  const showDirectionsSubsection = !orthogonal && convPlacement.showPinnedSection && (directions.length > 0 || canCreateDirection);
+  const showPinnedChatsSubsection = convPlacement.showPinnedSection && (pinnedChats.length > 0 || externalDirections.length > 0 || (orthogonal && canCreateDirection));
   const showPinnedSection = showDirectionsSubsection || showPinnedChatsSubsection;
   const showTagGroupsSection = convPlacement.showTagGroups && hasPinnedTags;
   const showWaitingSection = convPlacement.showWaitingSection && waitingChats.length > 0;
@@ -537,7 +554,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     return mergeLeaderCountsWithSubtasks(pendingPlanCounts(treeCounts, plans, manager, owned), subtaskStatuses);
   }, [baseCounts, plans, knownConversationIds, assistant?.main, manager, conversationNodes, subtaskStatuses]);
   // the main row sits above the pages, so"Persona chats"waits for the assistant (a hub without it has none)
-  const chats = !!assistant;
+  const chats = !!assistant && !agentsSidebar;
   // a conversation row's ⋯ / right click (iOS: its long press)
   const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
@@ -572,7 +589,12 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const visibleDirectionIds = (showDirectionsSubsection ? directions : showPinnedChatsSubsection ? externalDirections : []).map((d) => d.id);
   const leaderTotal = visibleSectionCounts(counts, visibleDirectionIds, visibleChatIds);
   const homes = sidebarHomes(directionTree, conversationNodes, new Set([...visibleDirectionIds, ...visibleChatIds]), assistant?.background_supervisor);
-  const mainCounts = mainDirectionCounts(secretary, mainWaiting, homes);
+  const rawMainCounts = mainDirectionCounts(secretary, mainWaiting, homes);
+  const mainCounts = useMemo(
+    () => rawMainCounts,
+    // Keep reference identity across unrelated session pushes so memoized PersonaRow skips redundant renders.
+    [rawMainCounts.running, rawMainCounts.needs_you, rawMainCounts.user_check, rawMainCounts.starting],
+  );
   if (allChats && (personaFolded || (hasRecentGroup && recentFolded) || !convPlacement.showViewAll)) setAllChats(null);
   const { nav, track, reg, hover, hoverOver, highlight } = useSidebarGlide(activeKey, { request: locate.request, onSettled: locate.markRevealed, opening });
   const historyRef = useMemo(() => reg("history"), [reg]);
@@ -879,11 +901,28 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                           activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                           counts={counts}
                           maxVisible={0}
+                          onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                          createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                         />
                       ) : (
                         <>
                           {showDirectionsSubsection && (
-                            <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} onReorder={directionsOrder === "manual" ? onReorderDirections : undefined} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} activeId={activeDirection} counts={counts} />
+                            <SidebarDirectionsSection
+                              directions={directions}
+                              nameOf={directionName}
+                              renderRow={directionRow}
+                              reg={reg}
+                              hover={hover}
+                              go={go}
+                              onNavigate={onNavigate}
+                              onReorder={directionsOrder === "manual" ? onReorderDirections : undefined}
+                              directionTree={directionTree ?? null}
+                              isHiddenFiledSession={isHiddenFiledSession}
+                              activeId={activeDirection}
+                              counts={counts}
+                              onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                              createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
+                            />
                           )}
                           {showPinnedChatsSubsection && (
                             <div data-pinned-conversations>
@@ -1018,6 +1057,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
           <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={groupableChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
+      <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
       {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
@@ -1214,7 +1254,7 @@ export function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages
   const moreBadge = more.find((p) => p.badge !== undefined);
   const columns = navGridColumns(pages.length + (more.length ? 1 : 0));
   return (
-    <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+    <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5 empty:hidden" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {pages.map((p) => {
         const active = activeKey === p.k;
         return (
@@ -1336,7 +1376,10 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   const codeProjectsEnabled = useCodeProjectsEnabled();
   const storedCodeProjectsView = useCodeProjectsView();
   useEffect(() => onGrouping(() => void setCodeProjectsView(false)), []);
-  const { grouping, ordinary: fallbackGrouping } = useShownGrouping();
+  const { grouping: rawGrouping, ordinary: fallbackGrouping } = useShownGrouping();
+  // Running now (#16898, lib/looks.ts `agents_view: "active"`): the complete list, by computer, only what runs.
+  const activeOnly = useActiveAgentsView();
+  const grouping: AgentGrouping = activeOnly ? "machine" : rawGrouping;
   const display: AgentsDisplayProps = { dimFilters, chatList, displayValue };
   const chooseGrouping = useCallback<ChooseSidebarGrouping>((g) => {
     if (g === CODE_PROJECTS_GROUPING) {
@@ -1361,8 +1404,8 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   // undefined: a standalone Agent list with no Assistant row renderer. An empty array is still a valid sidebar scope.
   const canPlaceConversations = props.conversations !== undefined && Boolean(props.renderConversation);
   const availableGroupings = useGroupings(codeProjectsEnabled && canPlaceConversations, props.showPendingChoice);
-  const codeProjectsActive = codeProjectsEnabled && storedCodeProjectsView && canPlaceConversations;
-  const effectiveGrouping: SidebarGrouping = codeProjectsActive ? CODE_PROJECTS_GROUPING : grouping;
+  const codeProjectsActive = !activeOnly && codeProjectsEnabled && storedCodeProjectsView && canPlaceConversations;
+  const effectiveGrouping: SidebarGrouping = activeOnly ? "machine" : codeProjectsActive ? CODE_PROJECTS_GROUPING : grouping;
   // several assistants: the list is the current one's (docs/assistant/managers.md "Clients"), which the hub's paged list
   // cannot ask for, so the complete list is read and filtered here
   const several = useScope().several;
@@ -1378,7 +1421,7 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   const shown: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : ordinaryShown;
   // One set of groupings either way (#6662): the paged list draws them all but By repository, whose worktree level needs
   // every session, and By to-do only on a hub that lists sessions by to-do; pins need the complete list too.
-  const pageable = shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
+  const pageable = !activeOnly && shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
   // The paged list is a chunk of its own, asked for as the block shows, before the hub has answered; the last list
   // stays until it is in.
   const answered = useStore((s) => s.loaded);
@@ -1388,8 +1431,8 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   if (waiting) last.current = waiting;
   const snapshot = waiting ?? (paged && !hubUnreachable && chunk === "coming" ? last.current : null);
   if (snapshot) {
-    const kept: OrdinaryAgentGrouping = effectiveGrouping === CODE_PROJECTS_GROUPING ? "repo" : effectiveGrouping === "highlights" || effectiveGrouping === "todo" ? "machine" : effectiveGrouping;
-    return <LegacyAgentsBlock {...props} {...display} codeProjectsActive={effectiveGrouping === CODE_PROJECTS_GROUPING} grouping={kept} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} snapshot={snapshot} />;
+    const kept: OrdinaryAgentGrouping = activeOnly ? "machine" : effectiveGrouping === CODE_PROJECTS_GROUPING ? "repo" : effectiveGrouping === "highlights" || effectiveGrouping === "todo" ? "machine" : effectiveGrouping;
+    return <LegacyAgentsBlock {...props} {...display} codeProjectsActive={effectiveGrouping === CODE_PROJECTS_GROUPING} grouping={kept} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} snapshot={snapshot} activeOnly={activeOnly} />;
   }
   if (effectiveGrouping === "highlights") {
     return (
@@ -1402,10 +1445,10 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
       />
     );
   }
-  const legacyGrouping: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : grouping === "highlights" ? fallbackGrouping : grouping;
+  const legacyGrouping: OrdinaryAgentGrouping = activeOnly ? "machine" : codeProjectsActive ? "repo" : grouping === "highlights" ? fallbackGrouping : grouping;
   // `shown !== "repo"` only tells TypeScript what pagedAgentList already rules out
   return paged && shown !== "repo" && !hubUnreachable ? <BoundedAgentsBlock {...props} {...display} grouping={shown} todosUnread={todosUnread && grouping === "todo"} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} />
-    : <LegacyAgentsBlock {...props} {...display} codeProjectsActive={codeProjectsActive} grouping={legacyGrouping} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} />;
+    : <LegacyAgentsBlock {...props} {...display} codeProjectsActive={codeProjectsActive} grouping={legacyGrouping} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} activeOnly={activeOnly} />;
 }
 
 function HighlightsAgentsBlock({
@@ -2131,7 +2174,9 @@ function retainedActiveSpaces(): ReadonlySet<string> | undefined {
   }
 }
 
-function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, foldable = false, catalogNow, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue, snapshot, codeProjectsActive = false, conversations = NO_CONVERSATIONS, renderConversation, arrangeConversationDown, preloadConversationArrange, availableGroupings, agentsPlacement = DEFAULT_SIDEBAR_AGENTS }: AgentsBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; /** useHubUnreachable */ hubUnreachable: boolean; chooseGrouping: ChooseSidebarGrouping; /** The last list, drawn until the hub answers: read only. */ snapshot?: AgentsSnapshot }) {
+const NO_SESSIONS: Session[] = [];
+
+function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, foldable = false, catalogNow, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue, snapshot, codeProjectsActive = false, conversations = NO_CONVERSATIONS, renderConversation, arrangeConversationDown, preloadConversationArrange, availableGroupings, agentsPlacement = DEFAULT_SIDEBAR_AGENTS, activeOnly = false }: AgentsBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; /** useHubUnreachable */ hubUnreachable: boolean; chooseGrouping: ChooseSidebarGrouping; /** The last list, drawn until the hub answers: read only. */ snapshot?: AgentsSnapshot; /** Only the Agents running now, no grouping choice and no Recent (#16898, lib/looks.ts). */ activeOnly?: boolean }) {
   // the current assistant's computers, agents and to-dos (all of them with one assistant)
   const scope = useScope();
   const sidebarMachines = useStore(selectSidebarMachines);
@@ -2301,9 +2346,11 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const chatRowsPending = chatList && !parts;
   const { sessions, groupMachines: machines, held } = useSidebarTerminalGrace(dimFiltered, currentMachines, Boolean(snapshot));
   // Keep only observed terminals live on a disconnected machine. Host pins also keep older repository rows.
-  const { live, recent: offline } = useMemo(() => splitAgentSessions(sessions, currentMachines,
-    (s) => held.has(s) || (shownGrouping === "repo" && !chatList && !!agentRepos.mod?.hasWorkspacePin(s, catalog.workspaces, catalog.manager))),
-  [sessions, currentMachines, held, shownGrouping, chatList, catalog, agentRepos.mod]);
+  const { live, recent: offline } = useMemo(() => {
+    const split = splitAgentSessions(sessions, currentMachines,
+      (s) => held.has(s) || (shownGrouping === "repo" && !chatList && !!agentRepos.mod?.hasWorkspacePin(s, catalog.workspaces, catalog.manager)));
+    return activeOnly ? { live: runningNow(split.live, currentMachines), recent: NO_SESSIONS } : split;
+  }, [sessions, currentMachines, held, shownGrouping, chatList, catalog, agentRepos.mod, activeOnly]);
   const filter = savedFilter === "feishu" && !live.some((s) => matchesFilter(s, "feishu", mutes)) ? "all" : savedFilter;
   const visit = useSeenVisit();
   const heldOrder = useMemo(() => heldOrderFor(visit), [visit]);
@@ -2330,8 +2377,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const sidebarTerminals = useSidebarTerminals();
   // Shells with no Agent sit alongside Agents in their workspace only when Settings › Appearance › Show terminals in
   // sidebar is on (#14893 drew them whenever the hub had terminal panes, so a workspace of idle prompts filled the
-  // list). The quick filters describe Agents only.
-  const wantsShells = sidebarTerminals && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
+  // list). The quick filters describe Agents only, and so does Agents set to running now (#16898, lib/looks.ts): a
+  // terminal with no Agent in it is not listed there.
+  const wantsShells = sidebarTerminals && !activeOnly && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
   const { listing: panes, refresh: refreshPanes } = usePanes(currentMachines, wantsShells);
   const listedShellTrees = useMemo(() => {
     if (!wantsShells) return undefined;
@@ -2587,7 +2635,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       archives, hover, onNavigate,
       display: { value: displayValue, sort, rowStyle },
       emptyWorkspaces: shownGrouping === "repo" && !chatList ? { show: showEmptyWorkspaces, onToggle: toggleShowEmptyWorkspacesPref } : undefined,
-      grouping: { groupings: availableGroupings ?? ordinaryGroupings, selection: codeProjectsActive ? CODE_PROJECTS_GROUPING : shownGrouping, onChoose: chooseGroupingOutOfChatList },
+      grouping: activeOnly ? undefined : { groupings: availableGroupings ?? ordinaryGroupings, selection: codeProjectsActive ? CODE_PROJECTS_GROUPING : shownGrouping, onChoose: chooseGroupingOutOfChatList },
     }),
   ];
 
