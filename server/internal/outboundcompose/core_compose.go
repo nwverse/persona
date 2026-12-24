@@ -31,6 +31,7 @@ type RecipientProfile struct {
 	register         visiblewrite.AudienceRegister
 	privacy          visiblewrite.PrivacyScope
 	cue              string
+	voiceCalibration VoiceCalibration
 }
 
 func NewRecipientProfile(audience AudienceKind, externalHuman bool, recipientCount int, register visiblewrite.AudienceRegister, privacy visiblewrite.PrivacyScope, cue string) RecipientProfile {
@@ -44,7 +45,7 @@ func NewRecipientProfile(audience AudienceKind, externalHuman bool, recipientCou
 	if !privacy.Valid() {
 		privacy = visiblewrite.PrivacyExternalShared
 	}
-	return RecipientProfile{audience, externalHuman, explicitReg, max(0, recipientCount), register, privacy, strings.TrimSpace(cue)}
+	return RecipientProfile{audience: audience, externalHuman: externalHuman, registerExplicit: explicitReg, recipientCount: max(0, recipientCount), register: register, privacy: privacy, cue: strings.TrimSpace(cue)}
 }
 func (p RecipientProfile) Audience() AudienceKind                  { return p.audience }
 func (p RecipientProfile) ExternalHuman() bool                     { return p.externalHuman }
@@ -53,6 +54,21 @@ func (p RecipientProfile) Register() visiblewrite.AudienceRegister { return p.re
 func (p RecipientProfile) RegisterExplicit() bool                  { return p.registerExplicit }
 func (p RecipientProfile) Privacy() visiblewrite.PrivacyScope      { return p.privacy }
 func (p RecipientProfile) Cue() string                             { return p.cue }
+func (p RecipientProfile) VoiceCalibration() VoiceCalibration {
+	cp := p.voiceCalibration
+	cp.exemplars = slices.Clone(cp.exemplars)
+	return cp
+}
+func (p RecipientProfile) WithVoiceCalibration(cal VoiceCalibration) RecipientProfile {
+	if cal.Valid() {
+		cp := cal
+		cp.exemplars = slices.Clone(cal.exemplars)
+		p.voiceCalibration = cp
+	} else {
+		p.voiceCalibration = VoiceCalibration{}
+	}
+	return p
+}
 
 // DisclosableFact is one self-contained verified fact safe to share with the recipient.
 type DisclosableFact struct {
@@ -126,6 +142,9 @@ func WithIntentRefs(refs []IntentRef) OutboundIntentOption {
 		i.refs = append(i.refs, slices.DeleteFunc(slices.Clone(refs), func(r IntentRef) bool { return !r.Valid() })...)
 	}
 }
+func WithRecipientVoiceCalibration(cal VoiceCalibration) OutboundIntentOption {
+	return func(i *OutboundIntent) { i.recipient = i.recipient.WithVoiceCalibration(cal) }
+}
 
 func NewOutboundIntent(recipient RecipientProfile, purpose visiblewrite.IntentPurpose, opts ...OutboundIntentOption) OutboundIntent {
 	if !purpose.Valid() {
@@ -151,6 +170,12 @@ func (i OutboundIntent) HasExplicitFacts() bool              { return i.explicit
 func (i OutboundIntent) UsesExplicitIntent() bool            { return i.HasContent() && !i.synthesizedFromDraft }
 func (i OutboundIntent) HasContent() bool {
 	return len(i.facts) > 0 || i.requestedAction != "" || len(i.refs) > 0
+}
+func (i OutboundIntent) WithVoiceCalibration(cal VoiceCalibration) OutboundIntent {
+	i.recipient = i.recipient.WithVoiceCalibration(cal)
+	i.facts = slices.Clone(i.facts)
+	i.refs = slices.Clone(i.refs)
+	return i
 }
 
 // CompletionRequest, CompletionResponse, and Completer define the single-clock tool-less LLM port.
@@ -215,7 +240,7 @@ func (r CoreComposeResult) LatencyMS() int64          { return r.latencyMS }
 // CoreCompose runs the single-clock, tool-less domain-neutral communication primitive strictly from
 // OutboundIntent + bounded ContextPack snippets, screens every candidate through deterministic
 // airlock & ungrounded-URL checks, and degrades safely to plain disclosable_facts on any fault.
-func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent, env visiblewrite.Envelope, pack ContextPack, budget time.Duration, nowFn func() time.Time) CoreComposeResult {
+func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent, env visiblewrite.Envelope, pack ContextPack, budget time.Duration, nowFn func() time.Time, opts ...CoreComposeOption) CoreComposeResult {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -230,7 +255,11 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 	if !intent.HasContent() {
 		return CoreComposeResult{text: degradedText, degraded: true, outcome: OutcomeSkippedIneligible, fallback: FallbackEmptyOutput}
 	}
-	isDoc := intent.Recipient().Audience() == AudienceDoc || env.Channel() == visiblewrite.ChannelDoc
+	isDoc := IsDocSurface(intent, env)
+	systemPrompt := resolveCoreSystemPrompt(isDoc, opts)
+	if systemPrompt == "" {
+		return CoreComposeResult{text: degradedText, degraded: true, outcome: OutcomeSkippedUnconfigured, fallback: FallbackModelUnconfigured}
+	}
 	maxTokens, effBudget := coreDefaultMaxTokens, DefaultIMDeadline
 	if isDoc {
 		maxTokens = coreDocMaxTokens
@@ -248,7 +277,7 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 
 	register := resolveCoreAudienceRegister(intent.Recipient(), screenEnv, pack)
 	start := nowFn()
-	resp, err := completer.Complete(runCtx, CompletionRequest{coreSystemPrompt(isDoc), buildCoreUserPrompt(intent, register, prep.SlotTable(), pack), maxTokens, coreDefaultTemperature})
+	resp, err := completer.Complete(runCtx, CompletionRequest{systemPrompt, buildCoreUserPrompt(intent, isDoc, env.Scope(), register, prep.SlotTable(), pack), maxTokens, coreDefaultTemperature})
 	base := CoreComposeResult{
 		text: degradedText, degraded: true, modelCalled: true, modelName: resp.ModelName(),
 		inputTokens: resp.InputTokens(), outputTokens: resp.OutputTokens(), truncated: resp.Truncated(),
@@ -282,7 +311,17 @@ func resolveCoreAudienceRegister(rec RecipientProfile, env visiblewrite.Envelope
 	return effectiveAudienceRegister(env, pack)
 }
 
-func buildCoreUserPrompt(intent OutboundIntent, register visiblewrite.AudienceRegister, table visiblewrite.SlotTable, pack ContextPack) string {
+func buildCoreUserPrompt(intent OutboundIntent, isDoc bool, envScope visiblewrite.PrivacyScope, register visiblewrite.AudienceRegister, table visiblewrite.SlotTable, pack ContextPack) string {
+	type voiceCalibrationWire struct {
+		Bucket        string   `json:"bucket"`
+		SampleCount   int      `json:"sample_count"`
+		MedianRunes   int      `json:"median_runes"`
+		P90Runes      int      `json:"p90_runes"`
+		OmitsGreeting bool     `json:"omits_greeting"`
+		OmitsClosing  bool     `json:"omits_closing"`
+		Punctuation   string   `json:"punctuation"`
+		Exemplars     []string `json:"exemplars,omitempty"`
+	}
 	type factWire struct {
 		Text       string `json:"text"`
 		Epistemic  string `json:"epistemic,omitempty"`
@@ -302,12 +341,13 @@ func buildCoreUserPrompt(intent OutboundIntent, register visiblewrite.AudienceRe
 	rec := intent.Recipient()
 	p := struct {
 		Recipient struct {
-			Surface        string `json:"audience"`
-			ExternalHuman  bool   `json:"external_human"`
-			RecipientCount int    `json:"recipient_count,omitempty"`
-			Register       string `json:"register,omitempty"`
-			Privacy        string `json:"privacy_scope,omitempty"`
-			ToneCue        string `json:"tone_cue,omitempty"`
+			Surface          string                `json:"audience"`
+			ExternalHuman    bool                  `json:"external_human"`
+			RecipientCount   int                   `json:"recipient_count,omitempty"`
+			Register         string                `json:"register,omitempty"`
+			Privacy          string                `json:"privacy_scope,omitempty"`
+			ToneCue          string                `json:"tone_cue,omitempty"`
+			VoiceCalibration *voiceCalibrationWire `json:"voice_calibration,omitempty"`
 		} `json:"recipient"`
 		Purpose          string     `json:"purpose"`
 		Topic            string     `json:"topic,omitempty"`
@@ -324,6 +364,20 @@ func buildCoreUserPrompt(intent OutboundIntent, register visiblewrite.AudienceRe
 	}
 	p.Recipient.Surface, p.Recipient.ExternalHuman, p.Recipient.RecipientCount = rec.Audience().String(), rec.ExternalHuman(), rec.RecipientCount()
 	p.Recipient.Register, p.Recipient.Privacy, p.Recipient.ToneCue = register.String(), rec.Privacy().String(), rec.Cue()
+	if !isDoc && envScope.Valid() && envScope != visiblewrite.PrivacyOwnerPrivate && rec.Privacy().Valid() && rec.Privacy() != visiblewrite.PrivacyOwnerPrivate {
+		if cal := rec.VoiceCalibration(); cal.Valid() {
+			p.Recipient.VoiceCalibration = &voiceCalibrationWire{
+				Bucket:        cal.Bucket().String(),
+				SampleCount:   cal.SampleCount(),
+				MedianRunes:   cal.MedianRunes(),
+				P90Runes:      cal.P90Runes(),
+				OmitsGreeting: cal.OmitsGreeting(),
+				OmitsClosing:  cal.OmitsClosing(),
+				Punctuation:   cal.Punctuation().String(),
+				Exemplars:     cal.Exemplars(),
+			}
+		}
+	}
 	for _, f := range intent.DisclosableFacts() {
 		p.DisclosableFacts = append(p.DisclosableFacts, factWire{f.Text(), f.Epistemic().String(), f.Provenance()})
 	}

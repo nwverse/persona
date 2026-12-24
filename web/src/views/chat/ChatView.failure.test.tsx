@@ -1324,7 +1324,8 @@ describe("accepted messages waiting for their transcript copy (#2792)", () => {
       expect(localStorage.getItem(cmdKey)).toBeNull();
       expect(host.querySelector('[data-outbox="accepted"] [data-in-doubt="unknown"]')).not.toBeNull();
       expect(host.querySelector('[data-outbox="accepted"]')?.textContent).toContain(t("chat-outboxbubbles.check"));
-      expect(host.querySelector('[data-outbox="accepted"]')?.textContent).toContain(t("chat-outboxbubbles.resend"));
+      // the receipt read got no answer: Check only, since the message may have gone through
+      expect(host.querySelector('[data-outbox="accepted"] [data-testid="outbox-resend"]')).toBeNull();
       expect(localStorage.getItem(key)).not.toBeNull();
       expect(bodies).toEqual([]);
     } finally {
@@ -1721,7 +1722,9 @@ describe("sending in order, and with no row yet", () => {
       act(() => root.render(<ChatView mid="hub" sid="c1" />));
       await flush();
       expect(host.querySelector('[data-outbox="kept"] [data-user-bubble]')?.getAttribute("data-send-state")).toBe("failed");
-      expect(host.querySelector('[data-outbox="kept"]')?.textContent).toContain(t("chat-outboxbubbles.retry"));
+      // cut off by the reload: the receipt decides, so it is no failure to retry yet
+      expect(host.querySelector('[data-outbox="kept"]')?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+      expect(host.querySelector('[data-outbox="kept"]')?.textContent).not.toContain(t("chat-outboxbubbles.retry"));
       expect(bodies).toEqual([]);
     } finally {
       transcript.firstRead = true;
