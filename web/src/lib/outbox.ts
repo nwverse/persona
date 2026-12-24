@@ -22,6 +22,7 @@ import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settl
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
 import { registerSignInPreserver } from "./sign-in-preservation";
+import { credentialChangeTracker } from "./credential-change";
 
 export interface OutboxImage {
   mime: string;
@@ -115,7 +116,10 @@ export function arrived(e: Described, users: Seen[]): boolean {
  *  bare single-word command (`/compact`): a sentence that happens to begin with a slash is ordinary text and must
  *  stay recoverable. */
 export function isFastSettleCommand(e: Pick<OutboxEntry, "text" | "images">): boolean {
-  return e.images.length === 0 && /^\/\w+$/.test(parseUserText(e.text).text.trim());
+  if (e.images.length > 0) return false;
+  const parsed = parseUserText(e.text);
+  return parsed.files.length === 0 && parsed.contexts.length === 0 && parsed.photos.length === 0
+    && /^\/\w+$/.test(parsed.text.trim());
 }
 
 function isDeliveredWhileWorking(mid: string, sid: string, id: string): boolean {
@@ -162,7 +166,7 @@ export function settle(
       return now - e.at < FAILED_RETENTION_MS ? [e] : [];
     }
     if (e.state === "sent" && now - (e.acceptedAt ?? e.at) >= SENT_GRACE_MS) {
-      if (isFastSettleCommand(e) || now - e.at >= FAILED_RETENTION_MS) return [];
+      if ((!e.lostImages && isFastSettleCommand(e)) || now - e.at >= FAILED_RETENTION_MS) return [];
       return [degradeUnconfirmed(e, Boolean(isDeliveredWorking?.(e)))];
     }
     return [e];
@@ -347,7 +351,7 @@ export function degradePendingToUnconfirmed(
   const key = outboxKey(mid, sid);
   const existing = list(key);
   const stored = existing.find((e) => e.id === sent.id);
-  if (stored?.state === "failed") return;
+  if (stored?.state === "failed" || stored?.applied) return;
   // A restored record or another tab may already carry images, a dialog target, retry metadata or send-time model
   // choice. Degrade a merge rather than replacing that richer record with the pending bubble's smaller shape.
   const merged: OutboxEntry = {
@@ -495,15 +499,26 @@ export function keepOutgoing(key: string, e: Outgoing) {
   }
   if (!hasText) keptImageOnly.set(storageKey, { ...e, images: cloneImages(e.images) });
   else keptImageOnly.delete(storageKey);
+  let imageCount = e.images.length;
+  if (e.lostImages && imageCount === 0) {
+    // A restored record can be flushed before IndexedDB hydration (or after a failed read). Keep the original count:
+    // writing zero would make the next reload believe there were never pictures and enable text-only resend.
+    try {
+      const previous = JSON.parse(storedValue(storageKey) ?? "null") as { images?: unknown } | null;
+      if (typeof previous?.images === "number" && Number.isFinite(previous.images)) imageCount = previous.images;
+    } catch {
+      // If the previous metadata is unreadable there is no count to preserve.
+    }
+  }
   try {
     storeValue(storageKey, JSON.stringify({
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
-      checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho, applied: e.applied,
+      checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho, applied: e.applied, lostImages: e.lostImages,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
-      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: e.images.length,
+      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
     }));
-    if (!hasImages) keptImages.delete(storageKey);
+    if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
   } catch {
     // Storage can be full or refused; the current page's copy and its in-memory pictures stay usable.
   }
@@ -618,7 +633,9 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
     // Slash commands fast-settle past SENT_GRACE_MS because the transcript may never echo them verbatim.
     // Ordinary accepted user messages past SENT_GRACE_MS degrade to unconfirmed bubbles until echoed or FAILED_RETENTION_MS.
     if (k.state === "sent" && !k.applied && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS) {
-      if (isFastSettleCommand({ text: k.text, images: k.images }) || now - k.at >= FAILED_RETENTION_MS) {
+      // A lost-image marker means the asynchronous picture read has not settled. Never fast-delete it before that
+      // read can prove whether this was an image-bearing command.
+      if (!k.lostImages && (isFastSettleCommand({ text: k.text, images: k.images }) || now - k.at >= FAILED_RETENTION_MS)) {
         forgetOutgoing(key, k.id);
         return false;
       }
@@ -668,7 +685,7 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
   return back.map(({ lostImages, images, ...k }): OutboxEntry => {
     const expiredSent = k.state === "sent" && !k.applied && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS;
     if (k.state === "sent" && !expiredSent) {
-      return { ...k, images, restored: true, ...clearFailure, state: "sent" };
+      return { ...k, images, lostImages, restored: true, ...clearFailure, state: "sent" };
     }
     if (expiredSent) {
       return {
@@ -1124,16 +1141,10 @@ onConversationDeleted((mid, sid) => {
   restored.delete(key);
 });
 
-let observedCredentialToken: string | undefined;
-let credentialObserved = false;
+const credentialChanged = credentialChangeTracker();
 onCredentialChange(() => {
   // Keep durable words/op ids for recovery, but no private memory or in-page restore marks cross a credential boundary.
-  const token = getToken();
-  // The first owner publication also happens while restoring the saved credential at startup. Clearing there would
-  // erase the very pictures a reload is meant to recover, so only a later sign-out or a different token clears them.
-  const clearImages = credentialObserved ? token !== observedCredentialToken : !token;
-  credentialObserved = true;
-  observedCredentialToken = token;
+  const clearImages = credentialChanged();
   for (const key of Object.keys(getState().outbox)) setOutbox(key, []);
   for (const memory of [restored, claimedBy, written, sendTurns, keptImages, keptImageOnly, rechecks, homes, hydratingImages]) memory.clear();
   if (clearImages) void clearPayloadImages();

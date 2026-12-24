@@ -228,26 +228,38 @@ export function getQuotes(key: string): QuoteState {
 }
 
 const quoteImageNamespace = (key: string) => `quote:${key}`;
+const quoteImageRecord = (key: string, id: string) => JSON.stringify([quoteImageNamespace(key), id]);
 const hydratingQuoteImages = new Set<string>();
+const explicitlyClearedImages = new Set<string>();
+
+function saveQuoteImages(key: string, id: string, images: readonly CommentImage[]) {
+  explicitlyClearedImages.delete(quoteImageRecord(key, id));
+  void savePayloadImages(quoteImageNamespace(key), id, images);
+}
+
+function clearQuoteImages(key: string, id: string) {
+  // An older hydration read may still be in flight; it must not resurrect a picture the owner explicitly removed.
+  explicitlyClearedImages.add(quoteImageRecord(key, id));
+  void deletePayloadImages(quoteImageNamespace(key), id);
+}
 
 /** Quote text belongs in localStorage; its base64 pictures do not. Keep those pictures in the payload store under the
- *  quote id and drop them exactly when the quote itself disappears. */
+ *  quote id. Delete only a removed quote or an explicit empty image list: `undefined` means "not hydrated yet". */
 function syncQuoteImages(key: string, previous: readonly DraftQuote[], next: readonly DraftQuote[]) {
-  const live = new Set<string>();
+  const nextById = new Map(next.flatMap((quote) => quote.id ? [[quote.id, quote] as const] : []));
   for (const quote of next) {
-    if (!quote.id) continue;
-    if (quote.images?.length) {
-      live.add(quote.id);
-      void savePayloadImages(quoteImageNamespace(key), quote.id, quote.images);
-    }
+    if (quote.id && quote.images?.length) saveQuoteImages(key, quote.id, quote.images);
   }
   for (const quote of previous) {
-    if (quote.id && !live.has(quote.id)) void deletePayloadImages(quoteImageNamespace(key), quote.id);
+    if (!quote.id) continue;
+    const following = nextById.get(quote.id);
+    if (!following || (quote.images?.length && following.images && following.images.length === 0)) clearQuoteImages(key, quote.id);
   }
 }
 
 async function hydrateQuoteImages(key: string, list: readonly DraftQuote[]) {
-  const wanted = list.filter((quote) => quote.id && !quote.images?.length);
+  const wanted = list.filter((quote) => quote.id && !quote.images?.length
+    && !explicitlyClearedImages.has(quoteImageRecord(key, quote.id)));
   if (!wanted.length || hydratingQuoteImages.has(key)) return;
   hydratingQuoteImages.add(key);
   try {
@@ -255,7 +267,8 @@ async function hydrateQuoteImages(key: string, list: readonly DraftQuote[]) {
       quote.id!,
       await readPayloadImages<CommentImage>(quoteImageNamespace(key), quote.id!),
     ] as const));
-    const images = new Map(restored.filter(([, pics]) => pics?.length).map(([id, pics]) => [id, pics!]));
+    const images = new Map(restored.filter(([id]) => !explicitlyClearedImages.has(quoteImageRecord(key, id)))
+      .filter(([, pics]) => pics?.length).map(([id, pics]) => [id, pics!]));
     if (!images.size) return;
     const current = quoteStates.get(key);
     if (!current) return;
@@ -280,7 +293,7 @@ export function flushQuotePayloads(key: string) {
   if (!list.length) return; // an idle box must not issue a storage removal on every hide
   storeQuotes(key, list);
   for (const quote of list) {
-    if (quote.id && quote.images?.length) void savePayloadImages(quoteImageNamespace(key), quote.id, quote.images);
+    if (quote.id && quote.images?.length) saveQuoteImages(key, quote.id, quote.images);
   }
 }
 
@@ -288,6 +301,7 @@ export function flushQuotePayloads(key: string) {
 export function resetDraftStoresForTests() {
   quoteStates.clear();
   hydratingQuoteImages.clear();
+  explicitlyClearedImages.clear();
 }
 
 function putQuotes(key: string, st: QuoteState) {
@@ -715,7 +729,7 @@ registerSignInPreserver({
     for (const [key, state] of quoteStates) {
       storeQuotes(key, state.list);
       for (const quote of state.list) {
-        if (quote.id && quote.images?.length) void savePayloadImages(quoteImageNamespace(key), quote.id, quote.images);
+        if (quote.id && quote.images?.length) saveQuoteImages(key, quote.id, quote.images);
       }
     }
   },

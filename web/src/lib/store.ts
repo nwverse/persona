@@ -3,6 +3,7 @@ import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
 import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
+import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
@@ -1536,6 +1537,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
+      noteSignInRecovered();
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)

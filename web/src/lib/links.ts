@@ -31,6 +31,8 @@ import { getSession, getState, hubHas, larkOn, onHubEvent } from "./store";
 import { mediaMatches, NARROW } from "./viewport";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
 import { registerSignInPreserver } from "./sign-in-preservation";
+import { onCredentialChange } from "./api";
+import { credentialChangeTracker } from "./credential-change";
 
 /** An Agent's or a task's link opens in the side panel: Agents open there (lib/agent-open.ts) and there is room. */
 const beside = () => agentOpenMode() === "panel" && !mediaMatches(NARROW);
@@ -632,6 +634,24 @@ registerSignInPreserver({
     }
     return false;
   },
+});
+
+const credentialChanged = credentialChangeTracker();
+onCredentialChange(() => {
+  if (!credentialChanged()) return;
+  pending.clear();
+  loaded.clear();
+  emitContexts();
+  try {
+    const stored: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(CONTEXT_PREFIX)) stored.push(key);
+    }
+    for (const key of stored) removeStoredValue(key);
+  } catch {
+    // Storage may be unavailable; the in-memory refs are already cleared.
+  }
 });
 
 // For lib/link-more.ts only: the half of this module that clicks and the panel load.

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
-import { toast } from "../ui/atoms";
+import { dropToastsSaying, toast } from "../ui/atoms";
 import { reloadForSignIn } from "./edge-auth";
 import { resetEdgeAuthNoticeForTests, watchEdgeAuthPreservation } from "./edge-auth-notice";
 import {
@@ -20,6 +20,7 @@ beforeEach(() => {
   resetSignInPreservationForTests();
   resetEdgeAuthNoticeForTests();
   vi.mocked(toast).mockClear();
+  vi.mocked(dropToastsSaying).mockClear();
   vi.mocked(reloadForSignIn).mockClear();
 });
 
@@ -53,6 +54,43 @@ describe("deferred sign-in notice", () => {
     noteSignInRecovered();
     preserveForSignInReload();
     expect(toast).toHaveBeenCalledTimes(2);
+    stop();
+    unregister();
+  });
+
+  it("arms a new interception generation after the toast is closed", () => {
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    const stop = watchEdgeAuthPreservation();
+    preserveForSignInReload();
+    vi.mocked(toast).mock.calls[0][2]!.onClose?.();
+    preserveForSignInReload();
+    expect(toast).toHaveBeenCalledTimes(2);
+    stop();
+    unregister();
+  });
+
+  it("drops the notice and invalidates its close callback on cleanup", () => {
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    const stop = watchEdgeAuthPreservation();
+    preserveForSignInReload();
+    const action = vi.mocked(toast).mock.calls[0][2]!;
+    stop();
+    expect(dropToastsSaying).toHaveBeenCalledWith(t("app.edge_auth_required"));
+    action.onClose?.();
+    vi.mocked(toast).mockClear();
+    preserveForSignInReload();
+    expect(toast).not.toHaveBeenCalled();
+    unregister();
+  });
+
+  it("does not reload when durable image persistence fails", async () => {
+    const unregister = registerSignInPreserver({ hasWork: () => true, pending: async () => false });
+    const stop = watchEdgeAuthPreservation();
+    preserveForSignInReload();
+    vi.mocked(toast).mock.calls[0][2]!.run();
+
+    await expect.poll(() => vi.mocked(toast).mock.calls.some((call) => call[0] === t("app.edge_auth_save_failed"))).toBe(true);
+    expect(reloadForSignIn).not.toHaveBeenCalled();
     stop();
     unregister();
   });

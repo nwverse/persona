@@ -63,12 +63,16 @@ export function reloadForSignIn(
   force = false,
 ): boolean {
   if (!force && !preserveForSignInReload()) return false;
-  const last = Number(storage?.getItem(KEY) ?? 0);
-  if (!force && last && now - last < RELOAD_GUARD_MS) return false;
+  if (!force) {
+    let last = 0;
+    try { last = Number(storage?.getItem(KEY) ?? 0); } catch { /* unreadable guard: try the reload */ }
+    if (last && now - last < RELOAD_GUARD_MS) return false;
+  }
   try {
     storage?.setItem(KEY, String(now));
   } catch {
-    return false; // no way to guard it: never risk a loop
+    // The guard prevents loops, but an explicit owner action must still reload when sessionStorage is unavailable.
+    if (!force) return false;
   }
   // a provider import link not opened yet would be lost: the reloaded page opens it again (#5420)
   restoreImportLink();

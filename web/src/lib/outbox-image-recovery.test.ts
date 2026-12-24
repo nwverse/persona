@@ -27,6 +27,7 @@ vi.mock("./store", () => {
 vi.mock("../ui/atoms", async (actual) => ({ ...await actual<typeof import("../ui/atoms")>(), toast: vi.fn() }));
 
 import { getState } from "./store";
+import { credentialOwner } from "./api";
 import { flushPayloadImages } from "./payload-images";
 import { keepOutgoing, resetRestoredForTests, restoreOutbox } from "./outbox";
 
@@ -46,6 +47,8 @@ describe("in-flight outbox image recovery", () => {
       id: "synthetic-flight", text: "Synthetic screenshot message", images, at, state: "sending",
     });
     await flushPayloadImages();
+    // Cookie/proxy-only startup may have no bearer token; the first owner publication must not erase the payload.
+    credentialOwner();
 
     // A new document has no memory image map, but its IndexedDB payload and local metadata remain.
     resetRestoredForTests();

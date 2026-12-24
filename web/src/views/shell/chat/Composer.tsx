@@ -726,6 +726,12 @@ function ComposerBody({
   };
   const flushForHide = useCallback((hiddenOnly: boolean) => {
     if (canWriteDraft()) {
+      // A successful debounce may already have cleared unsaved.current while storage was full. The live editor is
+      // still authoritative for nonempty text, so put it back on the synchronous save path before a reload decision.
+      if (!editingPrompt && !recallRef.current) {
+        const liveText = skillDraft(getContexts(draftKey), writeInlineDraft(draftNow.current));
+        if (draftText(liveText).trim()) unsaved.current = { key: draftKey, text: liveText, current: canWriteDraft };
+      }
       // Text is only one part of an unsent message. Re-write the context refs, quote metadata/pictures and attachment
       // snapshots in the same hide/auth-reload pass; their stores are otherwise updated only on their own events.
       flushContexts(draftKey);
@@ -765,7 +771,10 @@ function ComposerBody({
       || getComposerPreparingImages(draftKey).length
       || getContexts(draftKey).length
       || getQuotes(draftKey).list.length
-      || getComposerFiles(draftKey).length,
+      || getComposerFiles(draftKey).length
+      || (!editingPrompt && !recallRef.current && Boolean(draftText(
+        skillDraft(getContexts(draftKey), writeInlineDraft(draftNow.current)),
+      ).trim())),
     ),
   }), [draftKey, canWriteDraft, flushForHide]);
   // The render that moves the box to another conversation still holds the old words: they are not that one's draft

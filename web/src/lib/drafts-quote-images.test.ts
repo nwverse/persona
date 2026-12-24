@@ -2,7 +2,7 @@
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { flushPayloadImages } from "./payload-images";
-import { addQuote, getQuotes, removeQuote, resetDraftStoresForTests } from "./drafts";
+import { addQuote, editNote, getQuotes, removeQuote, resetDraftStoresForTests } from "./drafts";
 
 const key = "synthetic-machine/synthetic-quote";
 const picture = { id: "comment-image-1", name: "synthetic.png", mime: "image/png", data: "QUJD" };
@@ -29,5 +29,15 @@ describe("quote image draft persistence", () => {
     await flushPayloadImages();
     resetDraftStoresForTests();
     expect(getQuotes(key).list).toEqual([]);
+  });
+
+  it("does not delete an unhydrated picture when an unrelated quote state update occurs", async () => {
+    const quoteId = addQuote(key, { text: "Synthetic comment", images: [picture] }, false);
+    await flushPayloadImages();
+    resetDraftStoresForTests();
+
+    expect(getQuotes(key).list[0].images).toBeUndefined();
+    editNote(key, quoteId); // images are still undefined: hydration has not finished
+    await expect.poll(() => getQuotes(key).list[0]?.images).toEqual([picture]);
   });
 });

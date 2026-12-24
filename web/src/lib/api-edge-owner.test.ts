@@ -5,6 +5,7 @@ vi.mock("./edge-auth", async (original) => ({ ...(await original<typeof import("
 import { api, apiBlob, ApiError, credentialOwner, errorText, getToken, handleUnauthorized, isEdgeAuthError, setPairedToken, setToken } from "./api";
 import { EDGE_AUTH_ERROR_CODE, reloadForSignIn } from "./edge-auth";
 import { t } from "../i18n";
+import { preserveForSignInReload, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
 
 let answer: (response: Response) => void;
 beforeEach(() => {
@@ -92,6 +93,17 @@ it.each([
   expect((err as ApiError).message).not.toBe(t("lib-api.hub_no_response"));
   expect(errorText(err)).toBe(t("lib-api.edge_auth_expired"));
   expect(reloadForSignIn).toHaveBeenCalledOnce();
+});
+
+it("clears a deferred sign-in notice after any response that reaches the hub", async () => {
+  const unregister = registerSignInPreserver({ hasWork: () => true });
+  preserveForSignInReload();
+  expect(signInPreservationState().required).toBe(true);
+  const pending = api("/machines", { token: getToken(), timeout: 0 });
+  answer(Response.json({ machines: [] }));
+  await pending;
+  expect(signInPreservationState().required).toBe(false);
+  unregister();
 });
 
 it("does not misclassify an interrupted 403 body stream as edge sign-in interception", async () => {

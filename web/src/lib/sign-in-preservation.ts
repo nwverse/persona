@@ -1,9 +1,3 @@
-// A sign-in layer can expire while the page holds words, attachments or an in-flight send. Reloading immediately is
-// safe only when none of that work exists. Owners register a synchronous flush and tell us whether they still hold
-// something that must survive; the API's sign-in reload asks here before touching the document. When work remains we
-// keep the page alive and show a persistent notice instead. The notice's explicit sign-in action awaits pending disk
-// writes and then reloads, so a slow image write cannot lose the payload either.
-
 export interface SignInPreserver {
   /** Persist what can be written synchronously. Called before the reload decision. */
   flush?: () => void;
@@ -16,16 +10,22 @@ export interface SignInPreserver {
 export interface SignInPreservationState {
   required: boolean;
   saving: boolean;
+  /** A durable image write failed; the explicit reload must not silently discard that payload. */
+  persistenceFailed: boolean;
+  /** Each new interception episode increments this so a closed notice can be shown again. */
+  generation: number;
 }
 
 const preservers = new Set<SignInPreserver>();
 const listeners = new Set<() => void>();
-let snapshot: SignInPreservationState = { required: false, saving: false };
 let generation = 0;
+let snapshot: SignInPreservationState = { required: false, saving: false, persistenceFailed: false, generation: 0 };
 
-function publish(next: SignInPreservationState) {
-  if (snapshot.required === next.required && snapshot.saving === next.saving) return;
-  snapshot = next;
+function publish(next: Partial<SignInPreservationState>) {
+  const merged = { ...snapshot, ...next };
+  if (snapshot.required === merged.required && snapshot.saving === merged.saving
+    && snapshot.persistenceFailed === merged.persistenceFailed && snapshot.generation === merged.generation) return;
+  snapshot = merged;
   listeners.forEach((listener) => listener());
 }
 
@@ -44,15 +44,17 @@ export function signInPreservationState(): SignInPreservationState {
 }
 
 export function dismissSignInRequired(): void {
-  publish({ required: false, saving: false });
+  if (!snapshot.required && !snapshot.persistenceFailed) return;
+  generation++;
+  publish({ required: false, saving: false, persistenceFailed: false, generation });
 }
 
-/** A successful hub request or a recovered socket can clear the notice without a reload. */
+/** A successful hub request, recovered socket or completed probe can clear the notice without a reload. */
 export function noteSignInRecovered(): void {
   dismissSignInRequired();
 }
 
-function flushAll(): { work: boolean; pending: Promise<unknown>[] } {
+function flushAll(): { work: boolean; pending: Promise<unknown>[]; writeFailed: boolean } {
   const all = [...preservers];
   let flushFailed = false;
   // Flush every owner first: one owner's synchronous write (for example the composer saving its debounced text) can
@@ -66,6 +68,7 @@ function flushAll(): { work: boolean; pending: Promise<unknown>[] } {
     }
   }
   let work = flushFailed;
+  let writeFailed = false;
   const pending: Promise<unknown>[] = [];
   for (const preserver of all) {
     try {
@@ -77,37 +80,50 @@ function flushAll(): { work: boolean; pending: Promise<unknown>[] } {
       const write = preserver.pending?.();
       if (write) pending.push(write);
     } catch {
-      work = true;
+      writeFailed = true;
     }
   }
-  return { work, pending };
+  return { work, pending, writeFailed };
+}
+
+function pendingWriteFailed(results: PromiseSettledResult<unknown>[], writeFailed: boolean): boolean {
+  if (writeFailed) return true;
+  return results.some((result) => {
+    if (result.status === "rejected") return true;
+    if (result.value === false) return true;
+    return Boolean(result.value && typeof result.value === "object" && "failed" in result.value
+      && (result.value as { failed?: unknown }).failed);
+  });
 }
 
 /** Flushes every owner and returns true only when an immediate document reload cannot lose local work. */
 export function preserveForSignInReload(): boolean {
-  const { work, pending } = flushAll();
+  const { work, pending, writeFailed } = flushAll();
   if (!work) return true;
   const epoch = ++generation;
-  publish({ required: true, saving: pending.length > 0 });
+  publish({ required: true, saving: pending.length > 0, persistenceFailed: writeFailed, generation: epoch });
   if (pending.length) {
-    void Promise.allSettled(pending).then(() => {
-      if (epoch === generation) publish({ required: true, saving: false });
+    void Promise.allSettled(pending).then((results) => {
+      if (epoch !== generation) return;
+      publish({ saving: false, persistenceFailed: pendingWriteFailed(results, writeFailed) });
     });
   }
   return false;
 }
 
-/** For the notice's explicit action: finish durable writes before the caller reloads. */
-export async function finishSignInPreservation(): Promise<void> {
-  const { pending } = flushAll();
-  if (pending.length) await Promise.allSettled(pending);
-  publish({ required: true, saving: false });
+/** For the notice's explicit action: finish durable writes. False means a write failed and reload must stay blocked. */
+export async function finishSignInPreservation(): Promise<boolean> {
+  const { pending, writeFailed } = flushAll();
+  const results = pending.length ? await Promise.allSettled(pending) : [];
+  const failed = pendingWriteFailed(results, writeFailed);
+  publish({ required: true, saving: false, persistenceFailed: failed });
+  return !failed;
 }
 
 /** Test isolation: remove registrations started by a module's previous test environment. */
 export function resetSignInPreservationForTests(): void {
   preservers.clear();
   generation++;
-  snapshot = { required: false, saving: false };
+  snapshot = { required: false, saving: false, persistenceFailed: false, generation: 0 };
   listeners.clear();
 }

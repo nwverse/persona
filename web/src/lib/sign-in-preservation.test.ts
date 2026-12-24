@@ -50,7 +50,14 @@ describe("sign-in reload preservation", () => {
     expect(done).toBe(false);
     finishWrite();
     await finishing;
-    expect(signInPreservationState()).toEqual({ required: true, saving: false });
+    expect(signInPreservationState()).toMatchObject({ required: true, saving: false, persistenceFailed: false });
+  });
+
+  it("blocks the explicit reload when a durable image write reports failure", async () => {
+    registerSignInPreserver({ hasWork: () => true, pending: async () => false });
+    expect(preserveForSignInReload()).toBe(false);
+    expect(await finishSignInPreservation()).toBe(false);
+    expect(signInPreservationState()).toMatchObject({ required: true, persistenceFailed: true });
   });
 
   it("publishes notice changes and can be dismissed", () => {
@@ -60,7 +67,7 @@ describe("sign-in reload preservation", () => {
     preserveForSignInReload();
     expect(listener).toHaveBeenCalled();
     dismissSignInRequired();
-    expect(signInPreservationState()).toEqual({ required: false, saving: false });
+    expect(signInPreservationState()).toMatchObject({ required: false, saving: false, persistenceFailed: false });
     unsubscribe();
   });
 });

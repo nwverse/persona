@@ -1,8 +1,8 @@
 // Durable image payloads for recovery records whose words live in localStorage: in-flight outbox pictures and
 // comment images attached to an unsent quote. localStorage deliberately keeps only the image count; this small
 // IndexedDB store keeps the base64 pictures across a real document reload. Every record is deleted with the message
-// or quote it belongs to. The browser may refuse storage, in which case callers retain their in-memory copy and mark
-// the image as unavailable after a reload rather than silently pretending it was sent.
+// or quote it belongs to. A failed write is remembered and reported to sign-in preservation so an explicit reload
+// cannot silently discard the only durable copy.
 
 import { BASE } from "./base";
 
@@ -22,6 +22,7 @@ const STORE = "images";
 const DATABASE = `persona.payloadImages:${encodeURIComponent(BASE)}`;
 let connection: Promise<IDBDatabase> | undefined;
 const tails = new Map<string, Promise<void>>();
+const failedRecords = new Map<string, unknown>();
 
 function database(): Promise<IDBDatabase> {
   if (connection) return connection;
@@ -38,7 +39,10 @@ function database(): Promise<IDBDatabase> {
     request.onblocked = () => reject(new Error("Image payload database is blocked"));
     request.onsuccess = () => {
       const db = request.result;
-      db.onversionchange = () => db.close();
+      const invalidate = () => { if (connection === opening) connection = undefined; };
+      // A later schema change or an unexpected close must not leave every later write aimed at a dead connection.
+      db.onversionchange = () => { invalidate(); db.close(); };
+      db.onclose = invalidate;
       resolve(db);
     };
   }).catch((error) => {
@@ -49,18 +53,31 @@ function database(): Promise<IDBDatabase> {
   return opening;
 }
 
+/** Resolves only after the transaction commits (including readwrite durability), never at request.onsuccess. */
 function transaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore, done: (value: T) => void) => void): Promise<T> {
   return database().then((db) => new Promise<T>((resolve, reject) => {
+    let value: T;
+    let settled = false;
     let failed: unknown;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
     const tx = db.transaction(STORE, mode);
-    tx.onabort = () => reject(failed ?? tx.error ?? new Error("Image payload transaction aborted"));
-    tx.onerror = () => reject(tx.error ?? new Error("Image payload transaction failed"));
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    tx.onabort = () => fail(failed ?? tx.error ?? new Error("Image payload transaction aborted"));
+    tx.onerror = () => fail(tx.error ?? new Error("Image payload transaction failed"));
     try {
-      work(tx.objectStore(STORE), resolve);
+      work(tx.objectStore(STORE), (result) => { value = result; });
     } catch (error) {
       failed = error;
       try { tx.abort(); } catch { /* already aborted */ }
-      reject(error);
+      fail(error);
     }
   }));
 }
@@ -72,7 +89,14 @@ function recordKey(namespace: string, id: string) {
 function enqueue(namespace: string, id: string, write: () => Promise<void>): Promise<void> {
   const key = recordKey(namespace, id);
   const previous = tails.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(write).catch(() => {});
+  const next = previous.catch(() => {}).then(async () => {
+    await write();
+    failedRecords.delete(key);
+  }).catch((error) => {
+    // Keep the failure observable. The returned tail still resolves so fire-and-forget callers cannot create an
+    // unhandled rejection; flushPayloadImages reports the accumulated failure to the reload coordinator.
+    failedRecords.set(key, error);
+  });
   tails.set(key, next);
   void next.then(() => { if (tails.get(key) === next) tails.delete(key); });
   return next;
@@ -124,7 +148,8 @@ export async function readPayloadImages<T extends PayloadImage = PayloadImage>(n
   }
 }
 
-export async function deletePayloadImageNamespace(prefix: string): Promise<void> {
+/** Deletes one exact namespace (a conversation's quote images), never a prefix shared by sibling conversations. */
+export async function deletePayloadImageNamespace(namespace: string): Promise<void> {
   await flushPayloadImages();
   try {
     await transaction("readwrite", (store, done) => {
@@ -133,7 +158,7 @@ export async function deletePayloadImageNamespace(prefix: string): Promise<void>
         const cursor = request.result;
         if (!cursor) { done(undefined); return; }
         const record = cursor.value as ImageRecord;
-        if (record.namespace.startsWith(prefix)) cursor.delete();
+        if (record.namespace === namespace) cursor.delete();
         cursor.continue();
       };
     });
@@ -142,8 +167,14 @@ export async function deletePayloadImageNamespace(prefix: string): Promise<void>
   }
 }
 
-export async function flushPayloadImages(): Promise<void> {
+/** Waits for every queued write and returns false when any record is still failed. */
+export async function flushPayloadImages(): Promise<boolean> {
   await Promise.allSettled([...tails.values()]);
+  return failedRecords.size === 0;
+}
+
+export function payloadImageWriteFailureCount(): number {
+  return failedRecords.size;
 }
 
 /** Credential changes drop every private image payload. Durable text/metadata may still recover as lost-image records. */
@@ -161,7 +192,14 @@ export async function clearPayloadImages(): Promise<void> {
 
 export async function resetPayloadImagesForTests(): Promise<void> {
   await flushPayloadImages();
-  try { connection && (await connection).close(); } catch { /* no open database */ }
+  try {
+    if (connection) {
+      const db = await connection;
+      connection = undefined;
+      db.close();
+    }
+  } catch { /* no open database */ }
   connection = undefined;
   tails.clear();
+  failedRecords.clear();
 }

@@ -122,6 +122,14 @@ describe("which bubbles stay", () => {
     expect(settle(kept, [{ id: "u4", text: "ordinary message", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "c"]);
   });
 
+  it("does not fast-settle a lost-image command before image hydration can finish", () => {
+    const at = 1000 - SENT_GRACE_MS;
+    const lost = entry({ id: "lost-command", text: "/compact", at, acceptedAt: at, lostImages: true });
+    const kept = settle([lost], [], 1000);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ id: "lost-command", state: "failed", lostImages: true, unconfirmedEcho: true });
+  });
+
   it("drops a failed one the hub tied a copy to (it went in after all), and only that one", () => {
     const list = [entry({ id: "a", state: "failed" }), entry({ id: "b", state: "failed" }), entry({ id: "w", state: "failed", wordsOnly: true })];
     expect(settle(list, [{ id: "u1", client_msg_id: "a", text: "改过的字", images: [] }], 1000).map((e) => e.id)).toEqual(["b", "w"]);
@@ -1188,6 +1196,8 @@ describe("messages kept across a reload", () => {
     expect(isFastSettleCommand({ text: "/compact", images: [] })).toBe(true);
     expect(isFastSettleCommand({ text: "/clear_history", images: [] })).toBe(true);
     expect(isFastSettleCommand({ text: "/compact now", images: [] })).toBe(false);
+    expect(isFastSettleCommand({ text: '<persona-file path="/tmp/a.pdf" name="a.pdf" />\n\n/compact', images: [] })).toBe(false);
+    expect(isFastSettleCommand({ text: '<persona-context kind="page" title="Synthetic">Body</persona-context>\n\n/compact', images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "/compact?full=1", images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "Check /compact docs", images: [] })).toBe(false);
     expect(isFastSettleCommand({ text: "/compact", images: [{ mime: "image/png", data: "AA==" }] })).toBe(false);
@@ -1373,6 +1383,29 @@ describe("messages kept across a reload", () => {
     expect(await result.sent).toBe(false);
     expect(fetcher).not.toHaveBeenCalled();
     expect(outbox()["m/s"].find((e) => e.id === id)).toMatchObject({ state: "failed", lostImages: true, images: [] });
+  });
+
+  it("keeps lostImages and the original image count across flushes and another reload", async () => {
+    const now = Date.now();
+    const id = "lost-count-across-reloads";
+    const at = now - SENT_GRACE_MS - 1_000;
+    keepOutgoing("m/s", {
+      id, text: "/compact", images: [{ mime: "image/png", data: "AAAA" }], at, acceptedAt: at, state: "sent",
+    });
+
+    reload();
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", lostImages: true, images: [] });
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!).images).toBe(1);
+
+    // A preservation flush before hydration must not rewrite the count to zero or drop the marker.
+    keepOutgoing("m/s", outbox()["m/s"][0]);
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!)).toMatchObject({ images: 1, lostImages: true });
+
+    reload();
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", lostImages: true, images: [] });
+    expect(await retryOutboxEntry("m", "s", id).sent).toBe(false);
   });
 
   it("refuses resendOutbox without sending when reload dropped attached images (lostImages=true)", async () => {

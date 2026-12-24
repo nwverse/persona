@@ -99,6 +99,12 @@ describe("reloading for the sign-in", () => {
     expect(reloadForSignIn(1_000, s, reload)).toBe(true);
     expect(reload).toHaveBeenCalledOnce();
   });
+  it("continues an explicit reload even when sessionStorage cannot keep the loop guard", () => {
+    const reload = vi.fn();
+    const broken = { getItem: () => null, setItem: () => { throw new Error("full"); } };
+    expect(reloadForSignIn(1, broken, reload, true)).toBe(true);
+    expect(reload).toHaveBeenCalledOnce();
+  });
 });
 
 describe("probing after the socket failed", () => {

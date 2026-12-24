@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, type Outgoing } from "../shell/chat/Composer";
 import { addContext, newContext } from "../../lib/links";
 import { addQuote } from "../../lib/drafts";
+import { dismissSignInRequired, preserveForSignInReload } from "../../lib/sign-in-preservation";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -85,6 +86,19 @@ describe("Composer draft flush on visibilitychange", () => {
     expect(setItem).toHaveBeenCalledWith("context:payloads", expect.stringContaining("Synthetic document"));
     expect(setItem).toHaveBeenCalledWith("quote:payloads", expect.stringContaining("Synthetic quoted words"));
     setItem.mockRestore();
+  });
+
+  it("keeps live editor text as work after a debounced write fails and clears unsaved state", async () => {
+    render("quota");
+    typeInto("words still in the editor");
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("synthetic quota failure", "QuotaExceededError");
+    });
+    await sleep(300);
+    expect(localStorage.getItem("draft:quota")).toBeNull();
+    expect(preserveForSignInReload()).toBe(false);
+    setItem.mockRestore();
+    dismissSignInRequired();
   });
 
   it("removes its visibility listener when the box unmounts", () => {

@@ -109,7 +109,8 @@ interface ImageMemoryLimits {
 let memoryLimits: ImageMemoryLimits = { maxDrafts: 30, maxBytes: 64 * 1024 * 1024 };
 const drafts = new Map<string, ImageDraft>();
 const preparingDrafts = new Map<string, PreparingDraft>();
-const diskWrites = new Set<Promise<void>>();
+const diskWrites = new Set<Promise<unknown>>();
+const dirty = new Set<string>();
 const preparingKeys = new Map<string, string>();
 const tileOrder = new Map<string, number>();
 let tileSeq = 0;
@@ -276,20 +277,23 @@ function putDraft(key: string, images: Attachment[]): ImageDraft {
 }
 
 // A later mutation supersedes both reads and writes, even if the draft is empty again by the time the read returns.
-function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>): Promise<void> {
+function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>): Promise<boolean> {
   const run = (async () => {
     const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
     draft.pending++;
+    let ok = true;
     try {
       const store = await loadDisk();
       if (current()) await work(store, current);
     } catch {
+      ok = false;
       // Storage is optional. The live draft is still usable.
     } finally {
       draft.pending--;
       if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
       trimComposerImageMemory();
     }
+    return ok;
   })();
   diskWrites.add(run);
   void run.finally(() => diskWrites.delete(run));
@@ -313,8 +317,8 @@ export function hydrateComposerImages(key: string) {
     draft.images = images;
     emit();
   });
-  draft.hydration = hydration;
-  return hydration;
+  draft.hydration = hydration.then(() => undefined);
+  return draft.hydration;
 }
 
 export function useComposerImages(key: string | null): Attachment[] {
@@ -332,7 +336,10 @@ function put(key: string, images: Attachment[]) {
   if (!images.length && !drafts.has(key) && !hasImageDraft(key)) return;
   if (!images.length) forgetImageDraftMarker(key);
   const draft = putDraft(key, images);
-  void withDisk(key, draft, (store, current) => store.writeImageDraft(key, images, current));
+  dirty.add(key);
+  void withDisk(key, draft, (store, current) => store.writeImageDraft(key, images, current)).then((ok) => {
+    if (ok && drafts.get(key)?.generation === draft.generation) dirty.delete(key);
+  });
   trimComposerImageMemory();
   emit();
 }
@@ -354,7 +361,8 @@ export function setComposerImages(key: string, images: Attachment[]) {
 /** Ensure the current attachment snapshot is on its way to disk before a page-hide or deferred reload. */
 export function flushComposerImages(key: string) {
   const images = getComposerImages(key);
-  if (images.length) put(key, images);
+  // A hide event is frequent; rewrite IndexedDB only when this draft has a mutation that has not been committed.
+  if (images.length && dirty.has(key)) put(key, images);
 }
 
 export function moveComposerImages(from: string, to: string) {
@@ -447,6 +455,7 @@ function clearOwner() {
   preparingKeys.clear();
   tileOrder.clear();
   sending.clear();
+  dirty.clear();
   if (disk || imageDraftMarkers().length) {
     const owner = imageDraftOwner();
     void loadDisk().then((store) => store.removeOtherImageOwners(owner)).catch(() => {});
@@ -456,7 +465,7 @@ function clearOwner() {
 
 registerSignInPreserver({
   flush() {
-    for (const [key, draft] of [...drafts]) if (draft.images.length) put(key, draft.images);
+    for (const key of [...drafts.keys()]) flushComposerImages(key);
   },
   hasWork() {
     return preparingDrafts.size > 0 || [...drafts.values()].some((draft) => draft.images.length > 0) || imageDraftMarkers().length > 0;
@@ -465,7 +474,8 @@ registerSignInPreserver({
 });
 
 if (typeof window === "undefined") onCredentialChange(clearOwner);
-else {  subscribeCredentialOwner(clearOwner);
+else {
+  subscribeCredentialOwner(clearOwner);
   window.addEventListener("storage", (e) => {
     if (e.key === null) {
       let changed = false;
@@ -505,6 +515,6 @@ else {  subscribeCredentialOwner(clearOwner);
       nextDraft.images = hydrated;
       emit();
     });
-    nextDraft.hydration = hydration;
+    nextDraft.hydration = hydration.then(() => undefined);
   });
 }

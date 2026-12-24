@@ -4,6 +4,7 @@ import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCr
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
 import { EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
+import { noteSignInRecovered } from "./sign-in-preservation";
 import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
 import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network-failure";
@@ -672,6 +673,9 @@ function throwIntercepted(method: string, path: string, res: Response, owner: st
 }
 
 function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {
+  // A response that reached the hub proves the edge sign-in layer is healthy again, even when the hub then refuses
+  // the request. Intercepted responses never reach this parser.
+  noteSignInRecovered();
   try {
     const nonEmpty = text.trim() !== "";
     const data = nonEmpty ? JSON.parse(text) : {};

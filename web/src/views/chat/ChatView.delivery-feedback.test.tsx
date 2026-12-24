@@ -372,6 +372,28 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     expect(host.querySelector("[data-user-bubble]")).toBeNull();
   });
 
+  it("does not let another flight's unconfirmed bubble suppress the current unknown status", async () => {
+    const at = Date.now();
+    const failedA = {
+      id: "flight-a", text: "Message A", images: [], at, state: "failed" as const,
+      inDoubt: true, checkFailed: true as const, unconfirmedEcho: true as const, error: "Unconfirmed",
+    };
+    const failedB = { ...failedA, id: "flight-b", text: "Message B" };
+    setOutbox(outboxKey("hub", "c1"), [failedA]);
+    const a = beginMessageSend("hub", "c1", "flight-a", "Message A");
+    const b = beginMessageSend("hub", "c1", "flight-b", "Message B");
+    a.finish("delivered");
+    b.finish("unknown");
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(host.querySelector('[data-message-feedback="unknown"]')).not.toBeNull();
+
+    act(() => setOutbox(outboxKey("hub", "c1"), [failedA, failedB]));
+    await flush();
+    expect(host.querySelector('[data-message-feedback="unknown"]')).toBeNull();
+  });
+
   it("shows accurate delivered-waiting copy and a real Refresh button that reloads items", async () => {
     vi.useFakeTimers();
     const onRefresh = vi.fn();

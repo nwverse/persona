@@ -7,6 +7,7 @@ import { FILE_RE } from "./compatibility";
 import type { AttachedFile } from "./turns";
 import { MountReferences } from "./mount-references";
 import { registerSignInPreserver } from "./sign-in-preservation";
+import { credentialChangeTracker } from "./credential-change";
 
 /** How many files one message takes. */
 export const MAX_FILES = 10;
@@ -201,7 +202,11 @@ onConversationDeleted((mid, sid) => {
   for (const [id, job] of jobs) if (job.key === key) { job.ctl?.abort(); jobs.delete(id); }
   set(key, []);
 });
+const noteCredentialPublication = credentialChangeTracker();
 onCredentialChange(() => {
+  const changed = noteCredentialPublication();
+  // Restoring the saved credential on a non-main route does not change the token/epoch; stored tiles must survive.
+  if (!changed) return;
   for (const job of jobs.values()) job.ctl?.abort();
   jobs.clear(); lists.clear(); owners.clear(); loaded.clear(); emit();
   try {
