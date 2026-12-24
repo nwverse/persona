@@ -738,3 +738,90 @@ test('same-process dead childPid owner record immediately unlocks stuck RUNNING 
   assert.notEqual(fx.row()?.status, 'working', 'same-process dead childPid must immediately clear working')
   await fx.node.peer.call('session.modes', { session_id: SESSION, model: 'test-model' })
 })
+
+const wakePromptPlan = [
+  { toolStart: true, export: true, reply: 'Answer.', stopReason: 'end_turn', wakeOnFile: 'trigger-wake' },
+]
+
+async function startAutonomousWake(fx) {
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go' })
+  await until('foreground finished before wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  await until('autonomous wake working', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  return fx.calls().filter((c) => c.worker).at(-1).worker
+}
+
+const ownerMark = (fx) => {
+  const path = join(fx.brainDir, STALE_WORKING)
+  return existsSync(path) ? readFileSync(path, 'utf8').trim() : ''
+}
+
+test('autonomous wake records a live owner and restart recovers immediately after the child exits', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: wakePromptPlan,
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  const childPid = await startAutonomousWake(fx)
+  assert.equal(ownerMark(fx), `p:${process.pid}:${childPid}`, 'wake turn must persist its acp owner')
+
+  fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 20)
+  await fx.restart()
+  assert.notEqual(fx.row()?.status, 'working', 'dead wake owner must clear working without the quiet wait')
+  assert.equal(ownerMark(fx), '20', 'dead owner upgrades to the native step mark')
+})
+
+test('autonomous wake owner stays protected while its agy child is still alive after restart', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: wakePromptPlan,
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  const childPid = await startAutonomousWake(fx)
+  fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 20)
+
+  await fx.restart({ isPidDead: (pid) => (pid === childPid ? false : isPidDead(pid)) })
+  assert.equal(fx.row()?.status, 'working', 'live wake child must keep the conversation working')
+  assert.equal(ownerMark(fx), `p:${process.pid}:${childPid}`, 'live owner marker must remain intact')
+})
+
+test('retiring an idle autonomous wake clears the owner marker without leaving residue', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: wakePromptPlan,
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 100 },
+  })
+  await startAutonomousWake(fx)
+  assert.match(ownerMark(fx), /^p:\d+:\d+$/, 'wake turn owns the marker while active')
+
+  await until('autonomous wake retired on inactivity', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  assert.equal(ownerMark(fx), '', 'retired idle wake must not leave an owner marker')
+})
+
+test('a user message taking over an autonomous wake replaces the owner marker instead of clearing it', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [
+      ...wakePromptPlan,
+      { holdForCancel: true, export: true, stopReason: 'cancelled' },
+    ],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  const wakeChildPid = await startAutonomousWake(fx)
+  assert.equal(ownerMark(fx), `p:${process.pid}:${wakeChildPid}`)
+
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Take over' })
+  await until('user prompt active after wake', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
+  const userChildPid = fx.calls().filter((c) => c.worker).at(-1).worker
+  assert.equal(userChildPid, wakeChildPid, 'the same acp worker serves the takeover turn')
+  assert.equal(ownerMark(fx), `p:${process.pid}:${userChildPid}`, 'takeover must keep a live owner marker')
+
+  fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 20)
+  await fx.restart()
+  assert.notEqual(fx.row()?.status, 'working', 'takeover owner must recover immediately after the child exits')
+  assert.equal(ownerMark(fx), '20')
+})
