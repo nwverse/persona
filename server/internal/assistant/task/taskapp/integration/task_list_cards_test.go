@@ -270,7 +270,8 @@ func TestLaterOnAnotherDeviceReachesTheList(t *testing.T) {
 	}
 }
 
-// BenchmarkTaskListCards reads a list of 200 tasks, 60 of them waiting on the owner, as built anew each time.
+// BenchmarkTaskListCards reads a list of 200 tasks, 60 of them waiting on the owner, as built anew each time. Both reads
+// build the cards; what they cost to build is in BenchmarkPhoneTaskList.
 func BenchmarkTaskListCards(b *testing.B) {
 	do := cardsHub(b, 60, 140)
 	for name, target := range map[string]string{"plain": cardsList, "cards": cardsList + "&cards=waiting"} {

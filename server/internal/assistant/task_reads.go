@@ -20,7 +20,7 @@ type taskReadProjection struct {
 	view         assistantwire.TodoSummary
 	wait         *assistantwire.TodoWait
 	nextChangeAt time.Time
-	listed, own  bool // in this list; a concern or a question of the owner's, which only a list with owner rows has
+	listed, own  bool // in this list; a concern or a question of the owner's, which a list without owner rows may leave out
 }
 
 func (s *Service) taskReadRoutes() {

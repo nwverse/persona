@@ -21,7 +21,7 @@ import (
 )
 
 // versionReads counts how often a list compares its version with the database: once when the kept one holds, and at the
-// start and at the end of building one.
+// start and at the end of building one that can be kept.
 type versionReads struct {
 	*repositorystore.Store
 	n atomic.Int32
