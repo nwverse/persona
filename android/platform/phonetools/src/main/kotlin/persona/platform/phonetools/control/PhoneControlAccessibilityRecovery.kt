@@ -424,7 +424,6 @@ object PhoneControlAccessibilityRecovery {
         // The caller refreshes after recovery, so loading an enabled switch does not flash a reminder first.
         if (masterEnabled != null) mirrorMasterSwitch(context, masterEnabled, owner = owner)
         if (PrivacySafePauseStore.isPaused(context)) return Outcome.Paused
-        if (isEnabled(context)) return Outcome.AlreadyEnabled
         if (intent(context) == Intent.DisabledByUser) return Outcome.DisabledByUser
 
         val master = masterEnabled ?: masterSwitch(context)
@@ -432,6 +431,14 @@ object PhoneControlAccessibilityRecovery {
         if (!master) {
             // The person turned the feature off in Persona: never restore or remind, even if the intent was Wanted.
             return Outcome.MasterDisabled
+        }
+
+        if (isEnabled(context)) {
+            // The system grant still exists (for example the service was never switched off across unpair and
+            // re-pair, so no new onServiceConnected fires). Record the wanted intent now: without it an update reset
+            // later would have no evidence to recover from. An explicit DisabledByUser choice is handled above.
+            if (intent(context) == Intent.Unknown) setIntent(context, Intent.Wanted)
+            return Outcome.AlreadyEnabled
         }
 
         if (intent(context) == Intent.Unknown) {

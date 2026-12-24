@@ -517,6 +517,43 @@ class PhoneControlAccessibilityRecoveryTest {
     }
 
     @Test
+    fun repairingWithServiceStillEnabledRebuildsIntentSoUpdateCanRecoverIt() {
+        grantWriteSecureSettings()
+        val old = HubScope("hub-a", "gen-1")
+        val fresh = HubScope("hub-a", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, old)
+        setMaster(true)
+        markWanted()
+        // Unpair while the system accessibility grant stays enabled.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            own,
+        )
+
+        // Re-pair, reopen the master switch; the system service was never switched off.
+        PhoneControlAccessibilityRecovery.bindPairing(context, fresh)
+        PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = true,
+            legacyMasterEnabled = true,
+            owner = fresh,
+        )
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+
+        // An update/OEM reset drops the component within the recovery window: it must be written back.
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+        assertTrue(enabledList().split(':').contains(own))
+    }
+
+    @Test
     fun rebindingAfterUnpairFollowsNewPairingSwitch() {
         val old = HubScope("hub-a", "gen-1")
         val fresh = HubScope("hub-a", "gen-2")
