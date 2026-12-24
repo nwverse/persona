@@ -1522,9 +1522,12 @@ freezes and the rolling-upgrade gates — is recorded in
   (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
   refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
   books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
-  (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The pages' routines, which are
-  the schedule's, are `assistant/pageroutine` (below). The root answers what the views ask of its settings, fleet, task
-  plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
+  (`bus.go` constructs it from `kernel/assembly/views.go`, whose Host adapter is the only one; `Service.views` is the
+  managed rulebooks' copies). The pages' routines, which are the schedule's, are `assistant/pageroutine` (below). The
+  root answers what the views ask of its settings, fleet, task plans and conversation history through typed function
+  ports in `kernel/assembly/views.go`, so the views name none of the root's types; the surviving root helpers live
+  beside their settings, fleet, plan and history work in `settings_tool.go`, `fleet_snapshot.go`, `plan_owner_step.go`
+  and `logical_calls.go`. Two neighbours in the
   `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
   an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
   categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
@@ -1537,7 +1540,17 @@ freezes and the rolling-upgrade gates — is recorded in
   under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
   errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
   later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
-  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
+  forwarders in `context.go`, and the test of their scrubbing is the component's too.
+- **The A2A hop engine** is `assistant/a2ahop` (#34788): the stateful task and send records, delivery and retry,
+  wake book, in-turn routing and hop provenance moved out of the root, while the HTTP, tool and launch-resolution
+  adapters stay there. The root constructs the engine in `service.go` through `kernel/assembly/a2ahop.go`, whose
+  `a2ahop.Deps` adapter embeds the platform base and session lookup and delegates every other question to typed
+  function ports. The launch-budget, stop-loss and content-taint capabilities remain optional assertions on that
+  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The relay book and its lock
+  stay in the root beside the conversation code; their queue and hop operations are among the ports, so no lock or
+  mutable relay state crosses into `kernel/assembly`. Historical type aliases, error identities, status constants,
+  message projections and one-line engine forwarders remain in `a2ahop_delegators.go` for the staying adapters,
+  white-box tests and the frozen task/to-do call sites.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
@@ -1683,15 +1696,16 @@ freezes and the rolling-upgrade gates — is recorded in
   topic summaries of the conversation list, six files moved with the codemod
   (`server/scripts/assistant_extract/topics.map` has the replay command). Its state (the change events waiting to be
   told, the organization's jobs and backoffs, and the model a test supplies) is the component's, so the `Service`
-  loses three fields for one atomic pointer; the root reaches it through `s.topics()` (`topics_wire.go`, with its
-  `Host` over `platform.Base` and `platform.Routes`), which makes it on first use, also for a `Service` a test builds
-  as a literal. What the topics read of the to-do clusters' and the direction's state stays in the root beside that
+  loses three fields for one atomic pointer; the root reaches it through `s.topics()` (`service.go`, with the typed
+  ports and `Host` adapter in `kernel/assembly/topics.go`, over `platform.Base` and `platform.Routes`), which makes it
+  on first use, also for a `Service` a test builds as a literal. What the topics read of the to-do clusters' and the
+  direction's state stays in the root beside that
   state (`conversation_topics_todo_routes.go`, `conversation_topics_todo_worker.go`,
   `conversation_topics_todo_context.go`), and the `Host` asks it for values (a request's machine, whether a board
   outlives its conversation, a linked to-do's view, journey and whether it is open, a recovery hook's track), not for
   the settings or the to-dos themselves. The `Host`'s history reads take the component's `LogicalStore`, the root's
   logical conversation store method for method, until that interface moves to a package both can name.
-  `profile.go` (Settings v2) compiles unchanged through five one-line forwarders in `topics_wire.go`. The root's
+  `profile.go` (Settings v2) now names the component directly for its summary, filter and error calls. The root's
   integration tests of the topics stay in the root while they build a `Service`. They set the worker book and the
   model, run the organization's steps and backoffs and read its limits through `hooks.go`; outside that file the
   component exports no function or constant only those tests use. The tests that need no root production code are
@@ -2679,11 +2693,13 @@ freezes and the rolling-upgrade gates — is recorded in
   codemod (`server/scripts/assistant_extract/machinehandoff.map` has the replay command, which runs after the commit
   that put the job's root reads behind methods of their own, and the hand edits). It holds no state, so the root makes
   it at each use through `s.machineHandoff()` and the `Service` gains no field; the loop's wake channel stays the
-  `Service`'s, reached through `Host.Wake`. The root's `machinehandoff_wire.go` has the accessor, the `Host` adapter,
-  the forwarders `machineHandoffRoutes` and `machineHandoffsLoop` (which keep `service.go` and `service_run.go`
-  unchanged), the alias `machineHandoffStore` for `profile.go`, and what stays in the root: the to-do an agent works on
-  (`machineHandoffOwnsAgent`, which `todo_continuation.go` calls too) and the main conversation's reservation under
-  the main book's lock (`handoffMain`, the name archguard's start paths opt out). Its `Host` embeds nothing: it names
+  `Service`'s, reached through `Host.Wake`. `kernel/assembly/machinehandoff.go` owns the typed function ports and
+  `Host` adapter; `service.go` supplies the root's closures and keeps the accessor, the forwarders
+  `machineHandoffRoutes` and `machineHandoffsLoop` (which keep `service.go` and `service_run.go` unchanged), and the
+  alias `machineHandoffStore` for `profile.go`. What stays in the root is the to-do an agent works on
+  (`machineHandoffOwnsAgent` in `agent_control.go`, which `todo_continuation.go` calls too) and the main conversation's
+  reservation under the main book's lock (`handoffMain` in `start.go`, the name archguard's start paths opt out). Its
+  `Host` embeds nothing: it names
   the `platform.Base` methods it uses rather than the whole base, the routes, a session row, the main conversation's
   feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
   `Service` and reach the component through `hooks.go`; the request's checks, the route, the job, the loop's passes
@@ -2952,11 +2968,12 @@ freezes and the rolling-upgrade gates — is recorded in
   has the replay command and the hand edits). A track's rules name their scenes and rules by wire names that stay in
   the root's `track_kinds.go`, which checks each rule against them when a kind or a track is saved: the library reads
   them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. An extension's grant
-  stays the root's `extensionGrant` (its `Hides` is the knowledge base's `DocGrant` and reads the root's categories),
-  which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`, stays too. The root's
-  side is `sceneuse_wire.go`: the library's types and constants under the root's names, as aliases, and the
-  forwarders `usage` and `baseUsage`, so the files that use them (among them `track_kinds.go`, `track_registry.go`
-  and `track_settings_test.go`) compile unchanged. The root's usage tests stay in the root (they read its categories,
+  stays the root's `extensionGrant` in `extension_trust.go` (its `Hides` is the knowledge base's `DocGrant` and reads
+  the root's categories), which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`,
+  stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
+  `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
+  them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root
+  (they read its categories,
   spaces and `TrackPolicy`); the base table, the track rules, the grants and the tables are the library's own tests.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root

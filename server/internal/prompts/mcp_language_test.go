@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Recorded from the unlocalized upstream tool inventory, including task_plan
@@ -40,7 +41,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
-	// Local read-only code aggregation tool (assistant.code_mode): synthesized by personad mcp, definition under mcp/code/.
+	// Local Code Mode orchestrator: synthesized by personad mcp, definition under mcp/code/.
 	newTools = append(newTools, "code_exec")
 	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
@@ -180,6 +181,23 @@ var workspaceOKRTools = []string{
 
 func TestMCPWorkspaceOKRGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_okr.json", workspaceOKRTools...)
+}
+
+func TestWorkspaceOKRArtifactIngestPromptIsEnglishOnly(t *testing.T) {
+	raw, err := os.ReadFile("mcp/task-workspace/workspace_okr_artifact_ingest.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := string(raw)
+	if strings.Contains(template, "if eq .Lang") || strings.Contains(template, "if .Language") {
+		t.Fatal("new MCP prompt must not carry language-specific instruction branches")
+	}
+	for _, r := range template {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			t.Fatal("new MCP prompt must contain English instructions only")
+		}
+	}
 }
 
 func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {

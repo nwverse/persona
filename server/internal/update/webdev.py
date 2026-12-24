@@ -83,7 +83,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 7
+BACKUP_POLICY_VERSION = 10
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -130,6 +130,15 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
     RuntimePathSpec("managers/*/manager.log*", "excluded", False, False, "manager_logs", "Local Manager service logs are operational diagnostics."),
+    RuntimePathSpec("managers/*/bin/", "excluded", False, False, "manager_programs", "Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own."),
+    RuntimePathSpec("managers/*/node-attach.*", "excluded", False, False, "manager_node_attach", "Attach socket, locks, and log files of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/*.sock", "excluded", False, False, "manager_node_sockets", "Local sockets of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/run/", "excluded", False, False, "manager_runtime_processes", "Live process coordination of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/node-spool.jsonl*", "excluded", False, False, "manager_node_spool", "Delivery queue of a local Manager's resident Node, replayed by that Node."),
+    RuntimePathSpec("managers/*/owner-lines.json*", "excluded", False, False, "manager_node_owner_lines", "Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node."),
+    RuntimePathSpec("managers/*/report-outbox/", "excluded", False, False, "manager_worker_report_outbox", "Worker reports a local Manager's Node has not delivered yet; never restored over newer reports."),
+    RuntimePathSpec("managers/*/start-requests/", "excluded", False, False, "manager_start_requests", "Agent start reservations and receipts of a local Manager's Node."),
+    RuntimePathSpec("managers/*/finished-terminal-tails/", "excluded", False, False, "manager_finished_terminal_tails", "Terminal tails a local Manager's Node saved before reclaiming finished Agent panes."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
     RuntimePathSpec("managers/*/.lock", "excluded", False, False, "manager_config_lock", "The Manager configuration lock file on Windows."),
     RuntimePathSpec("managers/*/.manager-update.lock", "excluded", False, False, "manager_update_lock", "Process lock used by the Manager updater."),
@@ -145,6 +154,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("uploads/terminal/", "excluded", False, False, "terminal_uploads", "Short-lived terminal paste files are removed by the Node's upload sweep."),
     RuntimePathSpec(".search/", "excluded", False, False, "knowledge_search_index", "Full-text index can be rebuilt from the knowledge files.", "knowledge"),
     RuntimePathSpec(".lock", "excluded", False, False, "knowledge_lock", "Process lock for the active knowledge-base writer.", "knowledge"),
+    RuntimePathSpec(".heavy-disk.lock", "excluded", False, False, "knowledge_heavy_disk_lock", "Cooperative lock heavy knowledge-base disk work shares with host tools.", "knowledge"),
     RuntimePathSpec("recordings/*/attachments/audio/", "excluded", False, False, "meeting_audio", "Intermediate Hub-transcribed audio is deleted after minutes are written.", "knowledge"),
     RuntimePathSpec("outbound_compose.jsonl*", "excluded", False, False, "outbound_compose_telemetry", "Anonymous rotating outbound composer telemetry log is transient operational diagnostics.", "knowledge"),
     RuntimePathSpec("outbound_doc_writes.jsonl*", "excluded", False, False, "outbound_doc_write_ledger", "Anonymous rotating local doc write ledger for zero-RPC freshness hints is transient operational diagnostics.", "knowledge"),
@@ -173,6 +183,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("*.sock", "excluded", False, False, "sockets", "Top-level Unix sockets and their filesystem placeholders."),
     RuntimePathSpec("runtime.pipe", "excluded", False, False, "runtime_pipe", "The Windows Node recreates its private runtime pipe discovery record on startup."),
     RuntimePathSpec("runtime.pipe.tmp-*", "excluded", False, False, "runtime_pipe_staging", "Temporary files used to publish the Windows runtime endpoint atomically."),
+    RuntimePathSpec(".heavy-disk-pressure.json*", "excluded", False, False, "host_pressure_snapshot", "The Manager's live host pressure snapshot and its temporary files, replaced every second while it runs."),
     RuntimePathSpec("*.lock", "excluded", False, False, "locks", "Top-level process locks belong to the running installation."),
     RuntimePathSpec("*.run", "excluded", False, False, "run_markers", "Top-level running-service markers are local process state."),
     RuntimePathSpec("node-attach.*", "excluded", False, False, "node_attach", "Resident Node's attach socket, locks, and log files."),
@@ -213,6 +224,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("claude-hooks/", "excluded", False, False, "agent_claude_hooks", "Node-generated Claude Code hooks for Agents."),
     RuntimePathSpec("claude-settings.json", "excluded", False, False, "agent_claude_settings", "Node-generated Claude Code fallback settings for Agents."),
     RuntimePathSpec("claude-live-replies/", "excluded", False, False, "claude_live_replies", "Generated integration for displaying live replies in Agent terminals."),
+    RuntimePathSpec("op-guard/", "excluded", False, False, "node_op_guard", "Node-generated 1Password CLI guard for Agent sessions and the owner's per-machine choice the hub sends again."),
     RuntimePathSpec("codex-app-history/", "excluded", False, False, "codex_app_history", "Node-local projection of Codex App transcripts."),
     RuntimePathSpec("codex-start-*/", "excluded", False, False, "codex_start", "Node-local launch handoff for a pending Codex start."),
     RuntimePathSpec("ccd-session-presets.json", "excluded", False, False, "claude_desktop_presets", "Optional Node-local Claude Desktop launch presets."),

@@ -30,12 +30,14 @@ func RegisterGuest(ctx context.Context, ledger GuestLedger, machine, id, key str
 	if len(tools) == 0 {
 		tools = []string{ReplyTool}
 	}
-	return ledger.PutGuest(ctx, id, meetingsessionwire.GuestRecord{
+	// A ledger failure says whose session could not be recorded and must reach the visitor as
+	// ownership_unavailable rather than a generic start failure.
+	return RecordsUnavailable(ledger.PutGuest(ctx, id, meetingsessionwire.GuestRecord{
 		MachineID: wireids.MachineID(machine),
 		Tools:     slices.Clone(tools),
 		Kind:      meetingsessionwire.GuestKindLarkXDM,
 		LarkxDM:   key,
-	})
+	}))
 }
 
 // GuestKey returns the visitor sender/chat key for a session recorded as a larkx DM guest.

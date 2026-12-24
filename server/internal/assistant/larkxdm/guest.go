@@ -151,7 +151,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	rec := b.records[k]
 	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
@@ -243,7 +243,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	session := rec.SessionID
 	rec.MachineID = machine
@@ -274,7 +274,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		ref, refErr := s.loadReference(ctx, turn)
 		if refErr != nil {
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
-			return refErr
+			return tellRefusal(ctx, h, turn, session, refErr)
 		}
 		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
 			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
@@ -333,12 +333,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			_ = b.save(ctx, h)
 		}
 		b.mu.Unlock()
-		var re *rpc.Error
-		if errors.As(err, &re) && re.Code == proto.CodeNodeOutdated {
-			h.Audit(ctx, "failed", proto.CodeNodeOutdated, turn, session)
-			h.Logf("larkx dm: visitor turn %s refused (%s): %v", requestID, re.Code, err)
-		}
-		return err
+		return tellRefusal(ctx, h, turn, session, err)
 	}
 	b.mu.Lock()
 	// A prepared session can already have switched its reply target before the first turn.
@@ -350,6 +345,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		current.SessionID = cmp.Or(actualSession, session)
 		current.Started = true
 		if err = b.save(ctx, h); err != nil && changed {
+			err = RecordsUnavailable(err)
 			current.SessionID, current.ToolSession, current.MachineID, current.Started = session, "", "", false
 			current.State = "failed"
 		}
@@ -361,7 +357,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
 			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
 		}
-		return err
+		return tellRefusal(ctx, h, turn, session, err)
 	}
 	session = cmp.Or(actualSession, session)
 	if fullSession {
