@@ -11,7 +11,7 @@ import { api, enc } from "../../../lib/api";
 import type { LiveExplanation, MeetingExplainerState, PrivateAsk, RecordingLive } from "../../../lib/kb";
 import { onHubEvent } from "../../../lib/store";
 import { documentPage, visiblePoll } from "../../../lib/visible-poll";
-import { Button, cx, toast } from "../../../ui/atoms";
+import { Button, Switch, cx, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { liveClock } from "./meeting-parts";
 import { syncDirectPrivateAsks, type JustMeRef } from "./just-me";
@@ -21,6 +21,7 @@ const LIVE_POLL_MS = 5000;
 const EXPLAINER_CONTEXT_MAX = 600;
 
 export interface MeetingCompanionLive {
+  explainerSupported: boolean;
   explainer: MeetingExplainerState;
   explanations: LiveExplanation[];
   privateAsks: PrivateAsk[];
@@ -36,8 +37,15 @@ export interface MeetingCompanionLive {
 export function useMeetingCompanionLive(
   recordingId: string,
   active: boolean,
-  initial?: { explainerEnabled?: boolean; explainerContext?: string; privateAskEnabled?: boolean; privateAskMode?: "direct" | "main_chat" },
+  initial?: {
+    explainerSupported?: boolean;
+    explainerEnabled?: boolean;
+    explainerContext?: string;
+    privateAskEnabled?: boolean;
+    privateAskMode?: "direct" | "main_chat";
+  },
 ): MeetingCompanionLive {
+  const [explainerSupported, setExplainerSupported] = useState<boolean>(initial?.explainerSupported === true);
   const [explainer, setExplainer] = useState<MeetingExplainerState>(() => ({
     enabled: initial?.explainerEnabled === true,
     context: initial?.explainerContext ?? "",
@@ -68,6 +76,7 @@ export function useMeetingCompanionLive(
     setLoaded(false);
     setExplanations([]);
     setPrivateAsks([]);
+    setExplainerSupported(initial?.explainerSupported === true);
     setExplainer({
       enabled: initial?.explainerEnabled === true,
       context: initial?.explainerContext ?? "",
@@ -78,6 +87,12 @@ export function useMeetingCompanionLive(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recordingId]);
 
+  useEffect(() => {
+    if (!loaded && initial?.explainerSupported === true) {
+      setExplainerSupported(true);
+    }
+  }, [loaded, initial?.explainerSupported]);
+
   const applyLive = useCallback((id: string, live: RecordingLive | null | undefined) => {
     if (!live || !aliveRef.current) return;
     if (live.revs) {
@@ -86,13 +101,16 @@ export function useMeetingCompanionLive(
         if (typeof rev === "number") revsRef.current[part] = Math.max(revsRef.current[part] ?? 0, rev);
       }
     }
-    if (live.explainer) {
+    if (live.explainer && typeof live.explainer.enabled === "boolean") {
+      setExplainerSupported(true);
       setExplainer({
         enabled: live.explainer.enabled === true,
         context: live.explainer.context ?? "",
         context_set: live.explainer.context_set,
         updated_at: live.explainer.updated_at,
       });
+    } else {
+      setExplainerSupported(false);
     }
     if (Array.isArray(live.explanations)) {
       setExplanations(live.explanations);
@@ -199,6 +217,7 @@ export function useMeetingCompanionLive(
   );
 
   return {
+    explainerSupported,
     explainer,
     explanations,
     privateAsks,
@@ -222,13 +241,15 @@ export function LiveExplainer({
   canFollowUp: boolean;
   onFollowUp: (ref: JustMeRef) => void;
 }) {
-  const { explainer, explanations, updating, updateExplainer } = companion;
+  const { explainerSupported, explainer, explanations, updating, updateExplainer } = companion;
   const [editingContext, setEditingContext] = useState(false);
   const [draft, setDraft] = useState(explainer.context ?? "");
 
   useEffect(() => {
     setDraft(explainer.context ?? "");
   }, [explainer.context]);
+
+  if (!explainerSupported && explanations.length === 0) return null;
 
   const saveContext = async () => {
     const trimmed = draft.trim();
@@ -251,39 +272,30 @@ export function LiveExplainer({
             {t("recording.meet_explainer_private_badge")}
           </span>
         </div>
-        <button
-          type="button"
-          data-testid="meeting-explainer-context-btn"
-          disabled={disabled || updating}
-          onClick={() => setEditingContext((v) => !v)}
-          className="inline-flex items-center gap-1 rounded-control px-2 py-1 text-label text-ink-2 hover:bg-hover disabled:opacity-40"
-        >
-          <Icon name="pencil" size={12} />
-          <span>{t("recording.meet_explainer_context_edit")}</span>
-        </button>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={explainer.enabled}
-          aria-label={t("recording.meet_explainer_toggle")}
-          data-testid="meeting-explainer-toggle"
-          disabled={disabled || updating}
-          onClick={() => void updateExplainer({ enabled: !explainer.enabled })}
-          className={cx(
-            "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-40",
-            explainer.enabled ? "bg-accent" : "bg-line-strong",
-          )}
-        >
-          <span
-            className={cx(
-              "size-[18px] rounded-full bg-surface shadow-sm transition-transform",
-              explainer.enabled ? "translate-x-4" : "translate-x-0",
-            )}
-          />
-        </button>
+        {explainerSupported && (
+          <>
+            <button
+              type="button"
+              data-testid="meeting-explainer-context-btn"
+              disabled={disabled || updating}
+              onClick={() => setEditingContext((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-control px-2 py-1 text-label text-ink-2 hover:bg-hover disabled:opacity-40"
+            >
+              <Icon name="pencil" size={12} />
+              <span>{t("recording.meet_explainer_context_edit")}</span>
+            </button>
+            <Switch
+              on={explainer.enabled}
+              onChange={(next) => void updateExplainer({ enabled: next })}
+              disabled={disabled || updating}
+              label={t("recording.meet_explainer_toggle")}
+              testId="meeting-explainer-toggle"
+            />
+          </>
+        )}
       </div>
 
-      {editingContext && (
+      {explainerSupported && editingContext && (
         <form
           onSubmit={(e) => {
             e.preventDefault();

@@ -24,6 +24,7 @@ import {
   parsePersonaTemplate,
   partitionShortSettingsCategories,
   planNativeTemplate,
+  resolveActiveAgentOrigin,
   resolveAgentConsoleTab,
   sectionForAgentConsoleTab,
   serializeNativeTemplateState,
@@ -326,6 +327,52 @@ test('active Agents filter keeps only live terminal Agents on online computers g
 
   // When activeOnly is false, all sessions pass through untouched.
   assert.equal(filterActiveTerminalAgents(sessions, machines, false).length, sessions.length);
+});
+
+test('active Agents filter consumes pane_source and excludes Feishu/Botmux and desktop sessions carrying panes (#40479)', () => {
+  const machines = [{ id: 'm1', group: 'hub1', manager: 'mgr1', online: true }];
+  const base = { machineId: 'm1', machineGroup: 'hub1', machineManager: 'mgr1', state: 'working', status: 'working' };
+  const sessions = [
+    // Real terminal panes (legacy herdr, orca terminal, explicit pane_source).
+    { ...base, sessionId: 'term-herdr', paneId: 'w1:p1', paneSource: 'terminal' },
+    { ...base, sessionId: 'term-orca', paneId: 'orca:tab:leaf', sourceKind: 'runtime', sourceInstanceId: 'pi' },
+    { ...base, sessionId: 'term-bare', paneId: 'p7' },
+    // Botmux / Feishu panes without `source` must NOT fall through hasPane into Running.
+    { ...base, sessionId: 'feishu-pane-source', paneId: 'botmux:topic-1', paneSource: 'feishu' },
+    { ...base, sessionId: 'feishu-pane-prefix', paneId: 'botmux:topic-2' },
+    // Desktop sessions carrying a pane must NOT enter Running (desktop precedence matches sessionorigin.Of).
+    { ...base, sessionId: 'desktop-pane-source', paneId: 'w1:p9', paneSource: 'desktop' },
+    { ...base, sessionId: 'desktop-codex-app', paneId: 'botmux:topic-3', spaceKind: 'codex_app', sourceKind: 'codex_app_server' },
+    { ...base, sessionId: 'desktop-paseo', paneId: 'orca:tab:leaf', host: 'paseo', sourceKind: 'runtime' },
+    { ...base, sessionId: 'desktop-cindy', paneId: 'w1:p10', host: 'cindy' },
+    { ...base, sessionId: 'desktop-t3code', paneId: 'w1:p11', host: 't3code' },
+    { ...base, sessionId: 'desktop-orca-native', paneId: 'w1:p12', sourceKind: 'runtime', sourceInstanceId: 'orca' },
+    // Unknown pane_source explicitly marked by server is excluded.
+    { ...base, sessionId: 'unknown-pane-source', paneId: 'w1:p13', paneSource: 'unknown' }
+  ];
+
+  const active = filterActiveTerminalAgents(sessions, machines, true);
+  assert.deepEqual(
+    active.map((s) => s.sessionId),
+    ['term-herdr', 'term-orca', 'term-bare']
+  );
+
+  // Shared server sessionorigin contract fixture parity.
+  const fixturePath = path.resolve(HARMONY_ROOT, '..', 'server', 'internal', 'sessionorigin', 'testdata', 'pane_sources.json');
+  const contractCases = JSON.parse(readFileSync(fixturePath, 'utf8'));
+  for (const c of contractCases) {
+    const s = c.session || {};
+    const got = resolveActiveAgentOrigin({
+      machineId: 'm1',
+      sessionId: c.name,
+      paneId: s.pane_id,
+      spaceKind: s.space_kind,
+      host: s.host,
+      sourceKind: s.source_kind,
+      sourceInstanceId: s.source_instance_id
+    });
+    assert.equal(got, c.want, `pane_sources.json contract mismatch for ${c.name}`);
+  }
 });
 
 test('short Settings partitions Common categories and More Settings while keeping full search coverage', () => {
