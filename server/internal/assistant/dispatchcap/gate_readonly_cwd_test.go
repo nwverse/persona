@@ -15,6 +15,7 @@ import (
 type cwdProofFixture struct {
 	root    string
 	sub     string
+	sibling string
 	linkOut string
 	out     string
 }
@@ -23,23 +24,29 @@ func newCwdProofFixture(t *testing.T) cwdProofFixture {
 	t.Helper()
 	root := t.TempDir()
 	sub := filepath.Join(root, "sub")
+	sibling := filepath.Join(root, "sibling")
 	out := t.TempDir()
-	if err := os.MkdirAll(sub, 0o755); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{sub, sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(sub, "a.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "c.go"), []byte("package sibling\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	linkOut := filepath.Join(root, "link-out")
 	if err := os.Symlink(out, linkOut); err != nil {
 		t.Fatal(err)
 	}
-	return cwdProofFixture{root: root, sub: sub, linkOut: linkOut, out: out}
+	return cwdProofFixture{root: root, sub: sub, sibling: sibling, linkOut: linkOut, out: out}
 }
 
 func cwdInteraction(command, execCwd, cardCwd string) proto.Interaction {
 	raw, _ := json.Marshal(map[string]string{"command": command})
-	return proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Cwd: cardCwd, ToolInput: raw}
+	return proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Cwd: cardCwd, ExecutionCwd: execCwd, ToolInput: raw}
 }
 
 // composedInspection mirrors capabilityDecide: the node proves the exact input
@@ -70,6 +77,37 @@ func TestCDChainInspectionIsAutoProven(t *testing.T) {
 		if !safe || ask {
 			t.Fatalf("cd chain %q: safe=%v ask=%v, want auto-proven inspection", command, safe, ask)
 		}
+	}
+}
+
+func TestDriftSubdirCDChainUsesExecutionCwd(t *testing.T) {
+	f := newCwdProofFixture(t)
+	// The shell cwd is <root>/sub while the card root stays <root>.
+	for _, command := range []string{
+		"cd .. && ls",
+		"cd ../sibling && git status",
+		"cd ../sibling && cat c.go",
+	} {
+		safe, ask := composedInspection(t, f, command, f.sub)
+		if !safe || ask {
+			t.Fatalf("drift cd chain %q: safe=%v ask=%v, want auto-proven", command, safe, ask)
+		}
+	}
+	// Two levels up escapes the root and stays unproven.
+	if safe, _ := composedInspection(t, f, "cd ../.. && ls", f.sub); safe {
+		t.Fatal("out-of-root cd ../.. auto-approved from a drifted cwd")
+	}
+	// Symlink escape stays unproven even with the execution cwd carried.
+	if safe, _ := composedInspection(t, f, "cd link-out && ls", f.root); safe {
+		t.Fatal("symlink escape auto-approved")
+	}
+	// Old node: no ExecutionCwd. The hub falls back to the strict card-root base,
+	// so a chain that only resolves from the drifted subdir is not auto-allowed.
+	raw, _ := json.Marshal(map[string]string{"command": "cd .. && ls"})
+	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Cwd: f.root, ToolInput: raw}
+	safe, ask, _ := BashInspectionWithNodeProof(ix, false, true, false)
+	if safe || ask {
+		t.Fatalf("missing execution cwd must stay fail-closed: safe=%v ask=%v", safe, ask)
 	}
 }
 
@@ -112,10 +150,33 @@ func TestRapidCwdChainCompositionNeverAutoAllowsEffects(t *testing.T) {
 
 func TestMCPClaimNeverRidesBashInspection(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"name": "mail_send", "arguments": map[string]any{}})
-	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__persona__mail_send", MCPServerName: "persona", ToolInput: raw, Cwd: "/code/app"}
-	loop, write, read, externalRead := NativeClaims(ix)
+	// Even with every node proof flag set, a non-native Bash tool must carry no
+	// native Bash claim; otherwise the exclusion would be vacuous.
+	mcp := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: "mcp__persona__mail_send", MCPServerName: "persona",
+		ToolInput: raw, Cwd: "/code/app",
+		LoopPathsVerified: true, WorkspaceWriteVerified: true, ReadPathsVerified: true, ExternalReadVerified: true,
+	}
+	loop, write, read, externalRead := NativeClaims(mcp)
 	if loop || write || read || externalRead {
-		t.Fatalf("MCP call produced native bash claims: %v %v %v %v", loop, write, read, externalRead)
+		t.Fatalf("MCP call produced native bash claims despite full proof flags: %v %v %v %v", loop, write, read, externalRead)
+	}
+
+	// Positive control: the same proof flags on a native Bash tool do produce
+	// the read claim and settle the inspection without a card.
+	bashRaw, _ := json.Marshal(map[string]string{"command": "ls"})
+	bash := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: "Bash", Cwd: "/code/app", ExecutionCwd: "/code/app",
+		ToolInput:         bashRaw,
+		LoopPathsVerified: true, WorkspaceWriteVerified: true, ReadPathsVerified: true, ExternalReadVerified: true,
+	}
+	loop, write, read, externalRead = NativeClaims(bash)
+	if !loop || !write || !read || !externalRead {
+		t.Fatalf("native Bash claims should be carried with full flags: %v %v %v %v", loop, write, read, externalRead)
+	}
+	inspection, ask, unconfirmed := BashInspectionWithNodeProof(bash, loop, read, externalRead)
+	if !inspection || ask || unconfirmed {
+		t.Fatalf("proven native Bash inspection: inspection=%v ask=%v unconfirmed=%v", inspection, ask, unconfirmed)
 	}
 }
 

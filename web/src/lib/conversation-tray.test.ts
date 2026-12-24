@@ -88,6 +88,17 @@ describe("a conversation's tray", () => {
     expect(got.entries.running).toEqual([]);
   });
 
+  it("takes slash-containing parked and review agents out of their lists by the tray key", () => {
+    const parked = agent("box/eu", "worker-1"), reviewed = agent("box", "eu/worker-2");
+    const got = withTrayRunning(entries({ parked: [parked], review: [reviewed] }), tray({
+      n: 2,
+      rows: [{ key: "agent:box/eu/worker-1" }, { key: "agent:box/eu/worker-2" }] as ConversationTrayEntry["rows"],
+    }));
+    expect(got.entries.running.map((item) => item.key)).toEqual([parked.key, reviewed.key]);
+    expect(got.entries.parked).toEqual([]);
+    expect(got.entries.review).toEqual([]);
+  });
+
   const done = (id: string, fresh: boolean): FinishedItem => {
     const todo: Todo = { id, title: id, origin: "main", created_at: at, updated_at: at, done_at: at };
     return { kind: "task", key: `task:${id}`, card: { id: `task:${id}`, todo_id: id, state: "accepted", at, updated_at: at }, todo, status: "done", fresh, at: Date.parse(at) };

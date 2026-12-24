@@ -335302,6 +335302,72 @@
           }
         }
       }
+    },
+    "Show dispatched Agents only under their conversations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show dispatched Agents only under their conversations"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在对话下显示派发的 Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話から派遣した Agent は会話配下のみに表示"
+          }
+        }
+      }
+    },
+    "Saving dispatched Agents display setting…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving dispatched Agents display setting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存派发 Agent 显示设置…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "派遣 Agent の表示設定を保存中…"
+          }
+        }
+      }
+    },
+    "When enabled, Agents dispatched from conversations stay attached under their owning conversations and tasks and are hidden from the Agents list. You can still view and open them from their conversation or task. Syncs across your devices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When enabled, Agents dispatched from conversations stay attached under their owning conversations and tasks and are hidden from the Agents list. You can still view and open them from their conversation or task. Syncs across your devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，由对话派发的 Agent 只附着在所属对话与任务下，不再出现在 Agent 列表中；你仍可在对应对话和任务中查看与打开。此设置会在你的设备间同步。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンにすると、会話から派遣された Agent は元の会話とタスクの下にのみ表示され、Agent 一覧には表示されなくなります。対象の会話やタスクからは引き続き確認・開くことができます。デバイス間で同期されます。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

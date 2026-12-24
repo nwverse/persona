@@ -467,34 +467,63 @@ func TestTodoJourneyHTTPCannotConclusionPendingDecision(t *testing.T) {
 		open: ask(askedAt), answered: answeredAsk, expired: expiredAsk, stale: ask(askedAt.Add(-time.Hour)),
 	}))
 	settings.FailKey("assistant.acceptance", nil)
-	journey := func(id string) (*httptest.ResponseRecorder, assistantwire.TodoJourney) {
-		res := do(http.MethodGet, "/api/v1/todos/"+id+"/journey", "")
+	journey := func(id, role string) (*httptest.ResponseRecorder, assistantwire.TodoJourney) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+id+"/journey", nil)
+		if role != "" {
+			req.Header.Set(assistant.RoleHeader, role)
+		}
+		res := httptest.NewRecorder()
+		service.ServeHTTP(res, req)
 		var out assistantwire.TodoJourney
 		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
 		return res, out
 	}
-	res, got := journey(open)
-	if res.Code != http.StatusOK || got.Story == nil || got.Story.Current.Status != "closed" || !got.Story.PendingDecisionKnown ||
-		got.Story.PendingDecision == nil || got.Story.PendingDecision.Ask.Outcome != "cannot" ||
-		got.Story.PendingDecision.AskID != assistantwire.TodoAskID("todo:decision@"+askedAt.Format(time.RFC3339Nano)) ||
-		!strings.Contains(res.Body.String(), `"outcome":"cannot"`) {
-		t.Fatalf("closed cannot conclusion journey = %d %s", res.Code, res.Body)
-	}
-	if got.Story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision || len(got.Story.PendingDecision.Evidence) == 0 ||
-		got.Story.LatestChange == nil || got.Story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
-		!slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
-			return evidence.Kind == assistantwire.TodoStoryEvidenceAsk && evidence.Ref == string(got.Story.PendingDecision.AskID)
-		}) {
-		t.Fatalf("closed cannot conclusion story next/pending/latest = %+v / %+v / %+v", got.Story.NextAction, got.Story.PendingDecision, got.Story.LatestChange)
+	for _, role := range []string{"", "scoped", "extension"} {
+		res, got := journey(open, role)
+		if res.Code != http.StatusOK || got.Story == nil || got.Story.Current.Status != "closed" ||
+			got.Story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
+			t.Fatalf("closed cannot conclusion journey role=%q = %d %s", role, res.Code, res.Body)
+		}
+		if role != "" {
+			if got.Story.PendingDecisionKnown || got.Story.PendingDecision != nil ||
+				slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+					return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+				}) {
+				t.Fatalf("withheld cannot conclusion role=%q leaked decision details: %s", role, res.Body)
+			}
+			for _, withheld := range []string{"Could not deliver", "The upstream service is unavailable", `"outcome":"cannot"`, `"pending_decision":{`} {
+				if strings.Contains(res.Body.String(), withheld) {
+					t.Fatalf("withheld cannot conclusion role=%q leaked %q: %s", role, withheld, res.Body)
+				}
+			}
+			continue
+		}
+		if !got.Story.PendingDecisionKnown || got.Story.PendingDecision == nil || got.Story.PendingDecision.Ask.Outcome != "cannot" ||
+			got.Story.PendingDecision.AskID != assistantwire.TodoAskID("todo:decision@"+askedAt.Format(time.RFC3339Nano)) ||
+			!strings.Contains(res.Body.String(), `"outcome":"cannot"`) {
+			t.Fatalf("closed cannot conclusion journey = %d %s", res.Code, res.Body)
+		}
+		if len(got.Story.PendingDecision.Evidence) == 0 || got.Story.LatestChange == nil ||
+			got.Story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
+			!slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+				return evidence.Kind == assistantwire.TodoStoryEvidenceAsk && evidence.Ref == string(got.Story.PendingDecision.AskID)
+			}) {
+			t.Fatalf("closed cannot conclusion story next/pending/latest = %+v / %+v / %+v", got.Story.NextAction, got.Story.PendingDecision, got.Story.LatestChange)
+		}
 	}
 	for name, id := range map[string]string{"answered": answered, "expired": expired, "stale": stale, "ordinary closed": ordinary} {
-		res, hidden := journey(id)
-		if res.Code != http.StatusOK || hidden.Story == nil || !hidden.Story.PendingDecisionKnown || hidden.Story.PendingDecision != nil ||
-			hidden.Story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
-			t.Fatalf("%s journey leaked a pending decision = %d %s", name, res.Code, res.Body)
-		}
-		if hidden.Story.LatestChange != nil && hidden.Story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
-			t.Fatalf("%s journey still reported decision_asked = %d %s", name, res.Code, res.Body)
+		for _, role := range []string{"", "scoped", "extension"} {
+			res, hidden := journey(id, role)
+			if res.Code != http.StatusOK || hidden.Story == nil || hidden.Story.PendingDecision != nil ||
+				hidden.Story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+				t.Fatalf("%s journey role=%q leaked a pending decision = %d %s", name, role, res.Code, res.Body)
+			}
+			if (role == "") != hidden.Story.PendingDecisionKnown {
+				t.Fatalf("%s journey role=%q pending_decision_known = %v", name, role, hidden.Story.PendingDecisionKnown)
+			}
+			if hidden.Story.LatestChange != nil && hidden.Story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+				t.Fatalf("%s journey role=%q still reported decision_asked = %d %s", name, role, res.Code, res.Body)
+			}
 		}
 	}
 }

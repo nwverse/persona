@@ -168,6 +168,9 @@ type SessionHierarchy struct {
 	// ListedInAgents marks an eligible Lark-originated assistant conversation moved from Persona chats into the Agents
 	// sidebar section (#37843); encoded as top-level "listed_in_agents" when true.
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while remaining reachable under
+	// its owning conversation and task (#40686); encoded as top-level "hidden_in_agents" when true.
+	HiddenInAgents bool `json:"hidden_in_agents,omitempty"`
 	// ScheduledRun is a runtime hint about a structured scheduler launch, never a session identity.
 	ScheduledRun bool `json:"scheduled_run,omitempty"`
 	// RuntimeDispatch is a one-turn worker template corroborated by its independent title.
@@ -352,7 +355,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
@@ -940,6 +943,21 @@ func (s *Session) SetListedInAgents(listed bool) {
 	}
 	h := s.hierarchy()
 	h.ListedInAgents = listed
+	s.setHierarchy(h)
+}
+
+// IsHiddenInAgents reports whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) IsHiddenInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.HiddenInAgents
+}
+
+// SetHiddenInAgents sets whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) SetHiddenInAgents(hidden bool) {
+	if s.IsHiddenInAgents() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.HiddenInAgents = hidden
 	s.setHierarchy(h)
 }
 

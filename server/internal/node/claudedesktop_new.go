@@ -51,7 +51,7 @@ var (
 		if err != nil {
 			return err
 		}
-		argv := append(prefix, "-p", "--session-id", id, "/rename "+title)
+		argv := desktop.SeedArgv(prefix, id, title)
 		cmd := exec.CommandContext(ctx, program, argv...)
 		cmd.Dir = dir
 		cmd.Env = desktopSeedEnv(os.Environ())
@@ -89,9 +89,10 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 	return desktop.DesktopNewWithLauncher(list, true, true, false)
 }
 
-// isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name.
+// isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name. The classification core
+// lives in the desktop package; the node supplies its live shell-launcher set.
 func isDesktopLauncher(name string) bool {
-	return name == claudeDesktopLauncher && !shellLauncherNames()[name]
+	return desktop.IsLauncher(name, shellLauncherNames())
 }
 
 // errDesktopLauncherInTerminal refuses the desktop app's launcher where a terminal would run it; errCodexAppLauncherInTerminal
@@ -106,11 +107,13 @@ var (
 // nothing says the launcher of) runs plain claude or codex; a new start with one is refused (session.start sends it to
 // its app before this; Run Agent Here and a work session would type it into a shell).
 func terminalLauncher(launcher, resume string) (string, error) {
+	if command, refuseNew, handled := desktop.TerminalLauncher(launcher, resume, shellLauncherNames()); handled {
+		if refuseNew {
+			return "", errDesktopLauncherInTerminal
+		}
+		return command, nil
+	}
 	switch {
-	case isDesktopLauncher(launcher) && resume == "":
-		return "", errDesktopLauncherInTerminal
-	case isDesktopLauncher(launcher):
-		return "claude", nil
 	case isCodexAppLauncher(launcher) && resume == "":
 		return "", errCodexAppLauncherInTerminal
 	case isCodexAppLauncher(launcher):
