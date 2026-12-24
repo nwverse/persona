@@ -513,3 +513,48 @@ func TestAgentAmbiguousStartNeverFailsOverAndFollowUpStaysOnFallback(t *testing.
 		})
 	}
 }
+
+func TestAgentQuotingDirectSessionSkipsPermissionModeChange(t *testing.T) {
+	for _, mode := range []string{"", "bypassPermissions"} {
+		t.Run("permission_mode="+mode, func(t *testing.T) {
+			raw := json.RawMessage(`{"agent":true,"agent_permission_mode":"` + mode + `","agent_prefix_routes":[{"prefix":"/code","target":"session","launcher":"codex"}]}`)
+			if err := ValidateConfigJSON(raw); err != nil {
+				t.Fatal(err)
+			}
+			conn, _, fh, _, now := setupAgentTest(t, ParseConfig(raw), t.TempDir())
+			deliverLive(conn, regOwnMsg("R1", regFriend, "/code 改一下登录页", *now), Chat{})
+			if fh.countPath(http.MethodPost, "/api/v1/sessions") == 0 {
+				t.Fatal("setup: no direct session")
+			}
+			if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"改好了","request":"R1"}`)); err != nil {
+				t.Fatal(err)
+			}
+			fh.mu.Lock()
+			fh.modesErrStatus = http.StatusForbidden
+			fh.modesErrBody = map[string]any{
+				"code":   "permission_mode_refused",
+				"reason": "not_opened",
+				"error":  "an extension may change only the permission mode of a conversation it opened",
+			}
+			fh.mu.Unlock()
+
+			// Second turn quoting the direct session's request must skip POST .../modes and stay in the same session.
+			m := regOwnMsg("R2", regFriend, "/agent 再把按钮改成蓝色", now.Add(time.Second))
+			m.ReplyToID = "R1"
+			deliverLive(conn, m, Chat{})
+			if regStarts(fh) != 0 || fh.countPath(http.MethodPost, "/messages") != 1 || fh.countPath(http.MethodPost, "/modes") != 0 {
+				t.Fatalf("quoting direct session opened a new conversation or called /modes (messages=%d starts=%d modes=%d)",
+					fh.countPath(http.MethodPost, "/messages"), regStarts(fh), fh.countPath(http.MethodPost, "/modes"))
+			}
+
+			// Third turn quoting R2 must ALSO remember direct session target and skip POST .../modes.
+			m3 := regOwnMsg("R3", regFriend, "/agent 再补个单测", now.Add(2*time.Second))
+			m3.ReplyToID = "R2"
+			deliverLive(conn, m3, Chat{})
+			if regStarts(fh) != 0 || fh.countPath(http.MethodPost, "/messages") != 2 || fh.countPath(http.MethodPost, "/modes") != 0 {
+				t.Fatalf("third turn quoting direct session follow-up lost target (messages=%d starts=%d modes=%d)",
+					fh.countPath(http.MethodPost, "/messages"), regStarts(fh), fh.countPath(http.MethodPost, "/modes"))
+			}
+		})
+	}
+}

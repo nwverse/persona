@@ -803,7 +803,7 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 		s, err = a.startRouteWithResilience(cctx, resumeMachine, resume, resumedRouteTarget, resumedCandidateKey, promptWithMode, cfg.AgentLauncher, route)
 	} else {
 		direct := resumedRouteTarget == agentRouteTargetSession
-		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick)
+		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick, resumedRouteTarget)
 	}
 	if (s.replaced && resume != "") || (err == nil && (s.actualTarget != "" || s.actualCandidateKey != "")) {
 		a.mu.Lock()

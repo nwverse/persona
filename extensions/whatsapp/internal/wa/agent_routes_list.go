@@ -90,14 +90,6 @@ func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepte
 	}
 }
 
-func (a *agentRunner) routesListEvent(chatJID string, m Message) bool {
-	accepted, launch := a.prepareRoutesListEvent(chatJID, m)
-	if launch != nil {
-		launch()
-	}
-	return accepted
-}
-
 func formatAgentRouteSummaryLine(r agentPrefixRoute, defaultLauncher string) string {
 	prefix := strings.TrimSpace(r.Prefix)
 	if r.Target == agentRouteTargetMain {

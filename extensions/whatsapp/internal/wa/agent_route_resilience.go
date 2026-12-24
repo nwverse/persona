@@ -76,6 +76,67 @@ type sessionStartOriginState struct {
 	compatOpID            string
 }
 
+// hubReadOnlyError marks an error returned by a pure read-only Hub GET (such as GET /api/v1/assistant)
+// before any mutating POST has occurred, so failover knows no write was delivered.
+type hubReadOnlyError struct {
+	err error
+}
+
+func (e *hubReadOnlyError) Error() string { return e.err.Error() }
+func (e *hubReadOnlyError) Unwrap() error { return e.err }
+
+func isReadOnlyHubError(err error) bool {
+	var re *hubReadOnlyError
+	return errors.As(err, &re)
+}
+
+// isAmbiguousDeliveryError reports whether err leaves request delivery uncertain (everything in
+// isAmbiguousContinuationTransportError plus unmarked HTTP 500). Callers may retry the SAME
+// candidate with identical idempotency keys, but must NOT open a replacement session or fail over
+// to a different candidate with fresh IDs.
+func isAmbiguousDeliveryError(err error) bool {
+	if err == nil || isReadOnlyHubError(err) {
+		return false
+	}
+	if isAmbiguousContinuationTransportError(err) {
+		return true
+	}
+	var he *hubError
+	if errors.As(err, &he) {
+		if strings.EqualFold(strings.TrimSpace(he.delivered), "none") {
+			return false
+		}
+		return he.status == http.StatusInternalServerError
+	}
+	return false
+}
+
+// isConfirmedUndeliveredForFailover reports whether a retryable error affirmatively proves the Hub
+// did not accept/deliver the candidate's request (connection refused, explicit delivered:"none", or
+// pre-processing 425/429 rejection), making failover to a different candidate safe once retries finish.
+func isConfirmedUndeliveredForFailover(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if isReadOnlyHubError(err) {
+		return true
+	}
+	if isAmbiguousDeliveryError(err) {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var he *hubError
+	if errors.As(err, &he) {
+		if strings.EqualFold(strings.TrimSpace(he.delivered), "none") {
+			return true
+		}
+		return he.status == http.StatusTooEarly || he.status == http.StatusTooManyRequests
+	}
+	return false
+}
+
 var (
 	routeLabelTokenRe          = regexp.MustCompile(`^[\p{L}\p{N}._+:-]+(?:/[\p{L}\p{N}._+:-]+)?$`)
 	originFieldRejectPrefix    = regexp.MustCompile(`(?i)\b(?:unknown|unexpected|unsupported)\s+field(?:\s+name)?(?:\s*:\s*|\s+)`)
