@@ -932,13 +932,14 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	return sess, nil
 }
 
-// startRuns is the agent launcher runs on machine, the machine's engine, and whether a start there picks its own session
-// id (Claude's desktop app, an external or a runtime's launcher, a node before nodeproto.StartSessionID): larkxdm KeepStart.
+// startRuns reports the agent, engine and whether the session ID could escape visitor attribution.
 func (s *Service) startRuns(ctx context.Context, machine, launcher string) (string, string, bool) {
 	m, _ := s.device(ctx, machine)
 	nodes, announces := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
-	return s.models().LauncherAgent(ctx, machine, launcher), m.Engine, launcher == models.ClaudeDesktopLauncher || proto.IsExternalLauncher(launcher) ||
-		s.models().LauncherRuntimeSource(ctx, machine, launcher) != "" || announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
+	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1091,6 +1092,26 @@ func (s *Service) commitMain(ctx context.Context, sess proto.Session, op proto.S
 		return nil
 	})
 	return err
+}
+
+// handoffMain keeps its name in the root: archguard's start paths opt it out by that name.
+func (s *Service) handoffMain(ctx context.Context) (string, error) {
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	s.main.mu.Lock()
+	defer s.main.mu.Unlock()
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	// Reserve the main chat on a fresh installation without sending a turn to its model.
+	if _, err := s.startMainLocked(ctx, StartParams{}); err != nil {
+		return "", err
+	}
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	return "", errors.New("main conversation was not saved")
 }
 
 func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {
@@ -1427,7 +1448,7 @@ func (s *Service) findSession(ctx context.Context, id, preferred string) (string
 	}
 	for _, m := range machines {
 		if c, ok := s.session(ctx, m, id); ok {
-			return m, c, true
+			return s.rootMachine(m, id), c, true
 		}
 	}
 	return "", proto.Session{}, false
@@ -1577,9 +1598,7 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			return startops.UntilConnected(cctx, func() error { return s.call(cctx, m, proto.MethodStartStatus, params, out) })
 		}, validSessionID, s.session, func(cctx context.Context, sess proto.Session) proto.Session {
 			s.originSet(cctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
-			if spec, ok := sessionprofile.ValidateStart(app.Start.SessionProfile, app.Start.SystemPrompt, app.Start.Main, app.Guest, app.Start.Task, app.Start.Space); ok == nil && spec.IsRouter() {
-				profileErr = s.startingAssistants.Profiles().Commit(cctx, s.store(), s.canonical(sess.MachineID), sess.SessionID, app.Start.NewSessionID, opID.String(), spec)
-			}
+			profileErr = s.startingAssistants.Profiles().CommitReconciledStart(cctx, s.store(), s.canonical(sess.MachineID), sess.SessionID, app.Start.NewSessionID, opID.String(), app.Start.SessionProfile, app.Start.SystemPrompt, app.Start.Main, app.Guest, app.Start.Task, app.Start.Space)
 			s.noteConversationSpaces(cctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: app.Start.Space}})
 			s.setConversationOriginDevice(sess.SessionID, string(app.Device))
 			if app.Start.Task {

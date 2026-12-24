@@ -3462,8 +3462,10 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
   What makes that safe is stated in the code and pinned by tests: every row is overwritten whole before it is
   decorated, so no decoration carries over; rows a shorter list leaves behind are cleared; one goroutine owns the
   arrays; and nothing built from a round keeps a row (`TestLiveRoundsOverKeptListsAreFreshRounds` runs every round
-  both ways and marshals each round's results again after the arrays were rewritten). Give the arrays back on the
-  slow tick, or a fleet gone quiet holds a second copy of its lists for good.
+  both ways and marshals each round's results again after the arrays were rewritten). The slow tick keeps them too
+  (#39826): giving them back there made a quiet fleet copy every list into new arrays every 15 s, the loop's main
+  allocation while nothing changed. What bounds the copy a quiet fleet holds is `keepList`, which gives back an array
+  more than twice its list, so it never stays sized for a larger fleet than the one there is now.
 
 ## The manager read its own session lists through their JSON (2026-11-13, #3197)
 
@@ -3913,6 +3915,14 @@ proxy. Container images must carry bubblewrap and allow its nested user namespac
 and mounts; test the actual runtime stage as a non-root user with no outer
 capabilities. Merely finding `bwrap` on PATH or skipping an unavailable real test
 is not evidence of isolation.
+
+A probe killed by its own deadline is not a refusal: on a loaded machine it kept every sandboxed extension stopped
+until someone restarted it. Keep "cut short" apart from "no", retry it, and never keep it for the process's life
+(`sync.Once`). Nor keep a success of which one part was cut short: extensions then ran without their resource limits.
+Only the deadline, SIGKILL and SIGTERM are "cut short"; SIGSYS or a crash comes again on every try. A retry that waited
+must check that it is still current under the same lock it acts under. The manager serves no route before every
+extension was applied, so a slow check in one extension's start holds every extension endpoint, also those that never
+run the check.
 
 ## Shared runner mirrors
 
