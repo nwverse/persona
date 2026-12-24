@@ -173,7 +173,13 @@ type hubTurnItem struct {
 	Withdrawn         bool             `json:"withdrawn,omitempty"`
 	SourceFingerprint string           `json:"source_fingerprint,omitempty"`
 	Wake              bool             `json:"wake"`
+	Injected          json.RawMessage  `json:"injected,omitempty"`
 	Task              *hubNoticeTask   `json:"task,omitempty"`
+}
+
+func (it hubTurnItem) isInjected() bool {
+	trimmed := strings.TrimSpace(string(it.Injected))
+	return trimmed != "" && trimmed != "null"
 }
 
 type sweepTurnResult struct {
@@ -204,7 +210,7 @@ var (
 )
 
 func isSweepUserPrompt(it hubTurnItem) bool {
-	return it.Role == "user" && (it.Kind == "text" || it.Kind == "image")
+	return it.Role == "user" && (it.Kind == "text" || it.Kind == "image") && !it.isInjected()
 }
 
 func isSweepWakeNotice(it hubTurnItem) bool {
@@ -1004,9 +1010,6 @@ func (a *agentRunner) turnHadInterimReply(items []hubTurnItem, r *AgentRun) bool
 			continue
 		}
 		if it.ToolName != "whatsapp_agent_reply" && !strings.HasSuffix(it.ToolName, "__whatsapp_agent_reply") {
-			if it.ToolName == "" && strings.TrimSpace(it.Text) == "whatsapp_agent_reply" && r.State == "waiting" && r.Replies > 0 {
-				return true
-			}
 			continue
 		}
 		var in struct {
