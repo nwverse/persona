@@ -14,7 +14,7 @@ import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPerso
 import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
 export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskTodo } from "../../lib/dispatched-feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, isSupersededFailedStart, todoStatus, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { failedToStart, interruption, isSupersededFailedStart, todoStatus, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { stateOf, when } from "../../lib/format";
 import { stateName, waitName, type StateName } from "../../lib/state-labels";
 import { ensureTodo, taskSessionLookup, useStore, type State } from "../../lib/store";
@@ -127,6 +127,9 @@ export function lastActive(session: Pick<Session, "activity_at" | "updated_at"> 
 /** Presentation for a narrow Core Task summary row when its live Agent session is not in memory yet. */
 function narrowPhaseLook(todo: Todo): { mark: StatusMarkState; word: string; wordState: string; tone?: string; since?: string } | undefined {
   if (todo.phase === undefined) return undefined;
+  if (failedToStart(todo)) {
+    return { mark: "error", word: stateName("failed"), wordState: "failed", tone: "font-medium text-red", since: todo.idle?.since };
+  }
   switch (todo.phase) {
     case "working": {
       if (todo.working?.reason === "starting") return undefined;
@@ -291,6 +294,12 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     word = stateName("failed");
     wordTone = "font-medium text-red";
     sub = <span data-handoff-failure className="min-w-0 break-words text-red">{startFailureCardLine(failure, interactive)}</span>;
+  } else if (todoItem && failedToStart(todoItem)) {
+    mark = errorMark;
+    word = stateName("failed");
+    wordState = "failed";
+    wordTone = "font-medium text-red";
+    sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
   } else if (handoff.ended) {
     // Narrow Core task summaries omit `agents`; a closed summary row without an attached agent in memory must not claim
     // "Closed before an Agent started" when the task completed normally — show its closed outcome instead.

@@ -3,7 +3,7 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
 import { Fragment, memo, useContext, useEffect, useId, useMemo, useState } from "react";
 import { feedItemManager, field, hasDeferredPlanTasks, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
-import { interruption, isCancelled, isSupersededFailedStart, todoStatus, type Todo, type TodoAgent } from "../../lib/todos";
+import { failedToStart, interruption, isCancelled, isSupersededFailedStart, todoStatus, type Todo, type TodoAgent } from "../../lib/todos";
 import { supersededFailedStarts, supersededFailedStartTargets, workTitleKey, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
 import { stateCount } from "../../lib/state-labels";
@@ -135,8 +135,9 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
   // own read does (lib/todo-lookup.ts): it brings a closed row in, or answers 404 for a deleted one.
   const deleted = !todo && Boolean(planned?.deleted);
   const checking = !todo && !deleted && !failure && missing === "gone";
-  const ended = !failure && (todo ? Boolean(todo.done_at) : deleted);
-  const waitingPrerequisites = !ended && !failure && Boolean(planned?.waitingPrerequisites);
+  const failed = Boolean(failure) || Boolean(todo && failedToStart(todo));
+  const ended = !failed && (todo ? Boolean(todo.done_at) : deleted);
+  const waitingPrerequisites = !ended && !failed && Boolean(planned?.waitingPrerequisites);
   return [{
     key: todo ? `todo:${todo.id}` : (planned?.key ?? "task"),
     title: todo?.title ?? planned?.title ?? "",
@@ -378,7 +379,7 @@ export function handoffLiveBucket(h: Handoff, s: State, superseded?: ReadonlySet
   if (h.covered) return "covered";
   const todoItem = h.todo ? s.todos.find((x) => x.id === h.todo) : undefined;
   if (todoItem && isSupersededFailedStart(todoItem)) return "covered";
-  if (h.failure) {
+  if (h.failure || (todoItem && failedToStart(todoItem))) {
     if (h.todo && (superseded ?? supersededFailedStarts(s.todos, Date.now())).has(h.todo)) return "covered";
     return "failed";
   }
