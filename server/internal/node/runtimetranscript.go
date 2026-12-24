@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -211,31 +210,10 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 		return ""
 	}
 	st, ok := t3codeServerOf(t3codeHome())
-	if !ok || !t3codeClaudeParent(c.pid, st.PID, parent) {
+	if !ok || !st.LaunchedClaude(c.pid, parent, updateProcessArgv, processExecutable) {
 		return ""
 	}
 	return rows[0]
-}
-
-// T3 Code may run Claude through a single launcher. A grandparent match or argv alone
-// would let an unrelated child of the server stand in for that launcher.
-func t3codeClaudeParent(pid, server int, parent func(int) (int, error)) bool {
-	p, err := parent(pid)
-	if err != nil || p <= 1 {
-		return false
-	}
-	if p == server {
-		return true
-	}
-	if pp, err := parent(p); err != nil || pp != server {
-		return false
-	}
-	args, err := updateProcessArgv(p)
-	if err != nil || len(args) != 2 || args[1] != "__process-launcher" {
-		return false
-	}
-	exe := processExecutable(server)
-	return filepath.Base(exe) == "t3" && processExecutable(p) == exe
 }
 
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this

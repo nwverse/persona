@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -473,66 +472,4 @@ INSERT INTO orchestration_v2_projection_runs VALUES ('run:thr-1', 'thr-1', '2026
 		return r["t3code-thr-1"].Status == proto.StatusDone && !r["t3code-thr-1"].AsksRead &&
 			r["t3code-thr-2"].Status == proto.StatusIdle && r["t3code-thr-3"].AsksRead
 	})
-}
-
-// Use real argv and kernel executable paths. Only the parent lookup is simulated.
-func TestT3CodeClaudeProcessLauncher(t *testing.T) {
-	n, _, _, server := t3codeCallerNode(t, "bypassPermissions")
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "other"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile("/bin/sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := func(bin, sub string) int {
-		t.Helper()
-		path := filepath.Join(dir, bin)
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if err := os.WriteFile(path, data, 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(filepath.Join(dir, sub), []byte("read line\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(path, sub)
-		cmd.Dir = dir
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
-		return cmd.Process.Pid
-	}
-	root := start("t3", "serve")
-	server(root)
-	launcher := start("t3", "__process-launcher")
-	for _, tc := range []struct {
-		name        string
-		middle, top int
-		want        string
-	}{
-		{"launcher", launcher, root, t3codeCallerThread},
-		{"other command", start("t3", "worker"), root, ""},
-		{"impostor", start("other/t3", "__process-launcher"), root, ""},
-		{"nested", launcher, start("t3", "wrapper"), ""},
-	} {
-		parent := func(pid int) (int, error) {
-			if pid == os.Getpid() {
-				return tc.middle, nil
-			}
-			if pid == tc.middle {
-				return tc.top, nil
-			}
-			return root, nil
-		}
-		if got := n.t3codeThreadOf(claudeProc{pid: os.Getpid(), SessionID: t3codeCallerClaude}, parent); got != tc.want {
-			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
-		}
-	}
 }

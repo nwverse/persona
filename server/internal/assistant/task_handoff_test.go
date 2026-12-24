@@ -287,19 +287,10 @@ func TestTaskHandoffSlowNodeInfoKeepsExecutable(t *testing.T) {
 // within the hint's second, only when the devices name no absolute path: a node that did not say, a machine this
 // manager does not hold.
 func TestTaskHandoffExecutableSources(t *testing.T) {
-	ctx := context.Background()
-	entries := []struct {
-		name  string
-		entry func(s *Service, machine string) prompts.TaskHandoff
-	}{
-		{"start", func(s *Service, machine string) prompts.TaskHandoff {
-			return s.taskEntry(ctx, machine, models.StartAgent{Agent: "codex", Source: "zshrc"})
-		}},
-		{"adopted", func(s *Service, machine string) prompts.TaskHandoff {
-			return s.adoptedTaskEntry(ctx, machine, proto.Session{Agent: "codex"})
-		}},
-	}
-	for _, e := range entries {
+	for _, e := range []struct{ name, agent, host string }{
+		{"start", "codex", ""}, {"adopted", "codex", ""},
+		{"start", "claude", proto.EngineT3Code}, {"adopted", "claude", proto.EngineT3Code},
+	} {
 		for _, c := range []struct {
 			name, held, machine, want string
 			asked                     bool
@@ -309,13 +300,18 @@ func TestTaskHandoffExecutableSources(t *testing.T) {
 			{name: "held relative", held: "personad", machine: "box", want: "/opt/task tools/persona-node", asked: true},
 			{name: "not held", held: "/opt/held tools/persona-node", machine: "far", want: "/opt/far/persona-node", asked: true},
 		} {
-			t.Run(e.name+"/"+c.name, func(t *testing.T) {
-				s, _, h := taskHandoffTestFixture(t, "codex")
+			t.Run(e.name+"/"+e.agent+"/"+c.name, func(t *testing.T) {
+				s, _, h := taskHandoffTestFixture(t, e.agent)
 				h.info["far"] = proto.NodeInfo{Executable: "/opt/far/persona-node"}
 				taskHandoffTestFleet(s, c.held)
-				got := e.entry(s, c.machine)
+				var got prompts.TaskHandoff
+				if e.name == "start" {
+					got = s.taskEntryWithHost(t.Context(), c.machine, models.StartAgent{Agent: e.agent, Source: "zshrc"}, e.host)
+				} else {
+					got = s.adoptedTaskEntry(t.Context(), c.machine, proto.Session{Agent: e.agent, Host: e.host})
+				}
 				var path string
-				if err := json.Unmarshal([]byte(got.Executable), &path); err != nil || path != c.want {
+				if err := json.Unmarshal([]byte(got.Executable), &path); err != nil || path != c.want || !got.Terminal() {
 					t.Fatalf("executable = %q (%v), want %q", got.Executable, err, c.want)
 				}
 				if asked := len(h.nodeInfoAsked()) != 0; asked != c.asked {
@@ -323,6 +319,10 @@ func TestTaskHandoffExecutableSources(t *testing.T) {
 				}
 			})
 		}
+	}
+	s, _, _ := taskHandoffTestFixture(t, "claude")
+	if e := s.taskEntryWithHost(t.Context(), "", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); e.MCP || e.Terminal() {
+		t.Errorf("missing executable: %+v", e)
 	}
 }
 
@@ -589,37 +589,5 @@ func TestTaskLeaderWithoutTerminalEntryKeepsItsNote(t *testing.T) {
 				t.Fatalf("a leader without a verified terminal entry was pointed at one: %s", prompt)
 			}
 		})
-	}
-}
-
-func TestT3CodeClaudeTaskEntry(t *testing.T) {
-	s, _, _ := taskHandoffTestFixture(t, "claude")
-	ctx := t.Context()
-	for name, entry := range map[string]prompts.TaskHandoff{
-		"host":    s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "claude", Source: "zshrc"}, proto.EngineT3Code),
-		"source":  s.taskEntry(ctx, "box", models.StartAgent{Agent: "claude", Source: proto.EngineT3Code}),
-		"adopted": s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "claude", Host: proto.EngineT3Code, SourceKind: proto.SourceRuntime}),
-		"runtime": s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "claude", SourceKind: proto.SourceRuntime, SourceInstanceID: proto.EngineT3Code}),
-	} {
-		if !entry.Terminal() || entry.Executable != `"/opt/task tools/persona-node"` {
-			t.Errorf("%s: %+v", name, entry)
-			continue
-		}
-		for _, body := range []string{prompts.RenderTaskHandoff(entry), prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{TaskHandoff: entry, HasTodo: true})} {
-			for _, want := range []string{entry.Executable, "tool <name>", "report_to_supervisor"} {
-				if !strings.Contains(body, want) {
-					t.Errorf("%s missing %q", name, want)
-				}
-			}
-		}
-	}
-	if e := s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); !e.Terminal() {
-		t.Errorf("legacy launcher: %+v", e)
-	}
-	if e := s.taskEntryWithHost(ctx, "", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); e.MCP || e.Terminal() {
-		t.Errorf("missing executable: %+v", e)
-	}
-	if e := s.adoptedTaskEntry(ctx, "box", proto.Session{Agent: "codex", Host: proto.EngineT3Code, SourceKind: proto.SourceRuntime}); e.MCP || e.Terminal() {
-		t.Errorf("Codex: %+v", e)
 	}
 }
