@@ -36,7 +36,8 @@ const LauncherProbeShellEnv = `printf '\n%s' '` + LauncherProbeMarker + ` base '
 // reports it, and fails: the report carries the shell's environment, keys included, and would end up in the launcher's
 // variables. __jp_out tells by the device and inode of stdout. It opens descriptor 3 only while it looks: a descriptor
 // left open (`exec 3>&1`) is inherited by a process the launcher starts in the background, which then holds the probe's
-// pipe until the probe gives up.
+// pipe until the probe gives up. stat is looked up on PATH, since not every system has it in /usr/bin, with the usual
+// directories added for a launcher that narrowed PATH.
 //
 // The stubs are defined with `function name {`:
 // in the `name() {` form an alias of the same name (`alias claude="claude --…"`, common in ~/.zshrc) is expanded first
@@ -56,7 +57,8 @@ __jp_report() {
   printf '%%s' "%[1]s env "; __jp_env; printf '\n'
   exit 0
 }
-function __jp_out { __jp_id=; { __jp_id=$(/usr/bin/stat -c '%%d:%%i' - <&3 2>/dev/null || /usr/bin/stat -f '%%d:%%i' <&3 2>/dev/null); } 3>&1; }
+function __jp_out { __jp_id=; { __jp_id=$(__jp_stat -c '%%d:%%i' - <&3 2>/dev/null || __jp_stat -f '%%d:%%i' <&3 2>/dev/null); } 3>&1; }
+function __jp_stat { /usr/bin/env PATH="$PATH:/usr/bin:/bin" stat "$@"; }
 function __jp_own {
   local f
   if [ -n "${ZSH_VERSION-}" ]; then f=$(whence -p "$1"); else f=$(type -P "$1"); fi
@@ -179,8 +181,9 @@ func ParseLauncherProbe(out string) (agent, file string, args []string, env, she
 }
 
 // LauncherProbeOver is the environment of a file a launcher's function forwarded to: the file's own variables (script)
-// over what is left of the function's (passed) once what the files take out is gone. gone: the shell's variables (shell)
-// the agent does not get, the function's (unset) and the files', sorted. unsure: the text alone does not settle it.
+// over what is left of the function's (passed) once what the files take out or set over is gone. gone: the shell's
+// variables (shell) the agent does not get, the function's (unset) and the ones the files take out, sorted; a value the
+// text does not say is no removal. unsure: the text alone does not settle it.
 func LauncherProbeOver(passed, script, shell map[string]string, unset []string, readHead func(string) (string, error), files ...string) (over map[string]string, gone []string, unsure bool) {
 	given := maps.Clone(shell)
 	maps.Copy(given, passed)
@@ -197,7 +200,7 @@ func LauncherProbeOver(passed, script, shell map[string]string, unset []string, 
 			continue
 		}
 		delete(over, k) // taken out, or set over: only what the script spells out comes back
-		if _, inherited := shell[k]; inherited {
+		if _, inherited := shell[k]; inherited && !kept {
 			gone = append(gone, k)
 		}
 		if _, spelled := script[k]; !kept || !spelled {

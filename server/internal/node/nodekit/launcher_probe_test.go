@@ -32,9 +32,11 @@ func TestLauncherProbeOverWhatAFileDrops(t *testing.T) {
 		{name: "env -i", head: `exec env -i claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
 		{name: "exec -c", head: `exec -c claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
 		{name: "env -i, then set", head: `exec env -i A=new claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new"}, gone: []string{"C"}, unsure: true},
-		{name: "env -i, then set to what the text does not say", head: `exec env -i A="$X" claude "$@"`, want: map[string]string{}, gone: []string{"A", "C"}, unsure: true},
+		{name: "env -i, then set to what the text does not say", head: `exec env -i A="$X" claude "$@"`, want: map[string]string{}, gone: []string{"C"}, unsure: true},
 		{name: "unset, then set again", head: "unset A\nexport A=new\nexec claude \"$@\"", script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}, unsure: true},
 		{name: "set over by the file", head: `A=new exec claude "$@"`, script: map[string]string{"A": "new"}, want: map[string]string{"A": "new", "B": "fn"}},
+		{name: "set to what the text does not say", head: `C="$HOME/bin:$C" exec claude "$@"`, want: fn, unsure: true},
+		{name: "env -i, then passed on", head: `exec env -i A="$A" C="$C" claude "$@"`, want: map[string]string{}, unsure: true},
 		{name: "a comment and another command's env -i", head: "# unset B\nT=$(env -i helper)\nenv -u B helper\nexec claude \"$@\"", want: fn},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -175,6 +177,13 @@ func TestLauncherProbeDoesNotRunAFile(t *testing.T) {
 					`function mycc { unset -f mycc; ANTHROPIC_BASE_URL=$(command -v mycc) claude "$@"; }`)
 				if agent != "claude" || env["ANTHROPIC_BASE_URL"] != script {
 					t.Fatalf("agent %q, found %q", agent, env["ANTHROPIC_BASE_URL"])
+				}
+			})
+
+			t.Run("a launcher that narrowed PATH", func(t *testing.T) {
+				_, file, _, _, _, _, called, script := probe(t, `function mycc { local PATH="$HOME/bin"; command mycc "$@"; }`)
+				if file != script || !called {
+					t.Fatalf("file %q, called %v", file, called)
 				}
 			})
 
