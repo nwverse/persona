@@ -67,6 +67,7 @@ type AgentRun struct {
 	SenderName           string     `json:"sender_name,omitempty"`
 	RequestMine          bool       `json:"request_mine,omitempty"`
 	RequestText          string     `json:"request_text,omitempty"`
+	EphemeralExpiration  uint32     `json:"ephemeral_expiration,omitempty"`
 	ReplyID              string     `json:"reply_id,omitempty"`
 	ReplyIDs             []string   `json:"reply_ids,omitempty"`
 	Task                 string     `json:"task"`
@@ -121,12 +122,13 @@ func (r *AgentRun) isSettledForFollowUp() bool {
 
 func (r AgentRun) quoteMessage() Message {
 	return Message{
-		ChatJID:    r.ChatJID,
-		ID:         r.MessageID,
-		SenderJID:  r.SenderJID,
-		SenderName: r.SenderName,
-		Mine:       r.RequestMine,
-		Text:       r.RequestText,
+		ChatJID:             r.ChatJID,
+		ID:                  r.MessageID,
+		SenderJID:           r.SenderJID,
+		SenderName:          r.SenderName,
+		Mine:                r.RequestMine,
+		Text:                r.RequestText,
+		EphemeralExpiration: r.EphemeralExpiration,
 	}
 }
 
@@ -524,7 +526,7 @@ func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, match
 	if !cfg.Agent {
 		return "", "", false
 	}
-	if m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
+	if m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return "", "", false
 	}
 	if a.isSentID(m.ChatJID, m.ID) {
@@ -599,13 +601,14 @@ func (a *agentRunner) isAgentMessageID(chatJID, msgID string) bool {
 }
 
 // onMessage handles every incoming message observed by Conn.
-// History sync (isLive == false), edits, ephemeral/view-once messages, old/replayed messages,
+// History sync (isLive == false), edits, view-once messages, old/replayed messages,
 // assistant-authored replies, and already-handled IDs are strictly ignored.
+// Live disappearing (ephemeral) messages are handled normally and replies carry the chat's expiration timer.
 func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
 	if a == nil || !a.cfg().Agent || !isLive {
 		return
 	}
-	if m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
+	if m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return
 	}
 	if strings.TrimSpace(m.ID) == "" || !IsSupportedChatJID(m.ChatJID) {
@@ -657,15 +660,16 @@ func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time
 	}
 	a.markHandledLocked(chatJID, m.ID, now)
 	a.runs = append(a.runs, &AgentRun{
-		MessageID:   m.ID,
-		ChatJID:     chatJID,
-		ChatKind:    chatKind,
-		SenderJID:   m.SenderJID,
-		SenderName:  m.SenderName,
-		RequestMine: m.Mine,
-		RequestText: clipRunes(oneLine(m.Text), 200),
-		State:       "running",
-		StartedAt:   now.UTC(),
+		MessageID:           m.ID,
+		ChatJID:             chatJID,
+		ChatKind:            chatKind,
+		SenderJID:           m.SenderJID,
+		SenderName:          m.SenderName,
+		RequestMine:         m.Mine,
+		RequestText:         clipRunes(oneLine(m.Text), 200),
+		EphemeralExpiration: m.EphemeralExpiration,
+		State:               "running",
+		StartedAt:           now.UTC(),
 	})
 	return true
 }
@@ -1184,6 +1188,9 @@ func (a *agentRunner) sendRawQuotedChunks(ctx context.Context, run *AgentRun, ch
 	quote := run.quoteMessage()
 	if a.conn.store != nil {
 		if m, ok, err := a.conn.store.GetMessage(run.ChatJID, run.MessageID); err == nil && ok {
+			if m.EphemeralExpiration == 0 {
+				m.EphemeralExpiration = run.EphemeralExpiration
+			}
 			quote = m
 		}
 	}

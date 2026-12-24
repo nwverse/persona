@@ -70,10 +70,11 @@ type fakeBackend struct {
 }
 
 type fakeSent struct {
-	id      string
-	chat    string
-	text    string
-	replyTo string
+	id                  string
+	chat                string
+	text                string
+	replyTo             string
+	ephemeralExpiration uint32
 }
 
 type fakeEdit struct {
@@ -166,8 +167,10 @@ func (f *fakeBackend) SendText(_ context.Context, chatJID, text string, replyTo 
 	f.sendSeq++
 	id := fmt.Sprintf("SENT_%d", f.sendSeq)
 	rid := ""
+	var exp uint32
 	if replyTo != nil {
 		rid = replyTo.ID
+		exp = replyTo.EphemeralExpiration
 	}
 	if cb != nil {
 		f.mu.Unlock()
@@ -179,11 +182,11 @@ func (f *fakeBackend) SendText(_ context.Context, chatJID, text string, replyTo 
 			rec.ID = id
 		}
 		f.mu.Lock()
-		f.sentTexts = append(f.sentTexts, fakeSent{id: rec.ID, chat: chatJID, text: text, replyTo: rid})
+		f.sentTexts = append(f.sentTexts, fakeSent{id: rec.ID, chat: chatJID, text: text, replyTo: rid, ephemeralExpiration: exp})
 		f.mu.Unlock()
 		return rec, nil
 	}
-	f.sentTexts = append(f.sentTexts, fakeSent{id: id, chat: chatJID, text: text, replyTo: rid})
+	f.sentTexts = append(f.sentTexts, fakeSent{id: id, chat: chatJID, text: text, replyTo: rid, ephemeralExpiration: exp})
 	f.mu.Unlock()
 	return SendReceipt{ID: id, At: time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)}, nil
 }

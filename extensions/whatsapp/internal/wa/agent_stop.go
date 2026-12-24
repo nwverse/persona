@@ -18,7 +18,7 @@ import (
 var agentStopWords = []string{"/stop", "/停止", "/停"}
 
 func whatsappAgentStop(m Message, suffix string) bool {
-	if !m.Mine || m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
+	if !m.Mine || m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return false
 	}
 	if agentReplyText(m.Text, suffix) {
@@ -127,6 +127,11 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 	a.retireLiveProgress(ctx, run)
 	for _, r := range others {
 		a.retireLiveProgress(ctx, r)
+	}
+	if m.EphemeralExpiration == 0 && run != nil {
+		a.mu.Lock()
+		m.EphemeralExpiration = run.EphemeralExpiration
+		a.mu.Unlock()
 	}
 	a.answerStop(ctx, m, text)
 }
