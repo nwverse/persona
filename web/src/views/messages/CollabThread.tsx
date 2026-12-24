@@ -9,6 +9,7 @@ import { requestRoute } from "../../lib/card-focus";
 import {
   annotateCollabMessage,
   collabGroup,
+  linkCollabResolution,
   mentionableMembers,
   pauseCollabRun,
   relayCollabDraft,
@@ -37,6 +38,7 @@ import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
+import { CollabResolutionLinks } from "./CollabResolutionLinks";
 import { CollabRoundControls } from "./CollabRoundControls";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
@@ -330,6 +332,10 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             </Button>
           )}
         </div>}
+        {!run && lastRun?.resolution && (
+          <CollabResolutionLinks resolution={lastRun.resolution} busy={!!busy} readOnly={readOnly}
+            onSave={(links) => void control("links", () => linkCollabResolution(conversationId, lastRun.id, links))} />
+        )}
         {roundtable !== null && !run && (
           <form
             className="flex w-full items-center gap-2"

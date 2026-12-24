@@ -484,3 +484,44 @@ for (const [theme, language, width] of screens) {
     expect(posts).toEqual(["advice", "next-round"]);
   });
 }
+
+for (const [theme, language, width] of screens) {
+  test(`The owner links a roundtable result (${language}, ${theme})`, async ({ openApp, page }, info) => {
+    const saved: { todo_ids: string[]; decision_card_ref: string }[] = [];
+    const run = { id: "run-1", group_id: group.id, status: "converged", stop_reason: "converged", epoch: 1, current_round: 1, causal_hops: 0,
+      policy: { mode: "roundtable", chair_id: "chair" }, roundtable_phase: "closed", started_at: AT, updated_at: AT,
+      resolution: { kind: "recommendation", summary: "Two weeks.", created_at: AT, linked_todo_ids: [] as string[], decision_card_ref: "",
+        proposed_todo_ids: ["todo_release"] } };
+    await openApp({
+      path: roomPath, theme, viewport: { width, height: 844 }, storage: { "persona.language": language, "messages.home": "1" },
+      apiOverride(path, req) {
+        if (path === "/settings/collab") return { enabled: true, writable: true };
+        if (path === "/messaging") return { sources: [source] };
+        if (path === "/messaging/collab/status") return { configured: true, signed_in: true, connected: true };
+        if (path === "/messaging/collab/conversations") return { conversations: [group] };
+        if (path === "/collab/groups") return { groups: [group] };
+        if (path === "/collab/groups/room") {
+          return { group, runs: [run], members: [{ group_id: group.id, participant_id: "chair", display_name: "Host", kind: "persona_agent",
+            role: "chair", binding: { endpoint_kind: "persona_conversation", conversation_id: "c-chair" }, joined_at: AT }],
+            messages: [{ id: "m1", group_id: group.id, run_id: run.id, round: 1, epoch: 1, position: 1, revision: 1, sender_id: "chair",
+              sender_name: "Host", sender_kind: "persona_agent", kind: "chair_summary", text: "Two weeks.", created_at: AT }] };
+        }
+        if (path === "/collab/groups/room/runs/run-1/links" && req.method() === "PUT") {
+          saved.push(req.postDataJSON());
+          Object.assign(run.resolution, { linked_todo_ids: saved.at(-1)!.todo_ids, decision_card_ref: saved.at(-1)!.decision_card_ref });
+          return { run };
+        }
+      },
+    });
+    const links = page.getByTestId("collab-links");
+    const suggested = links.getByRole("button", { name: /todo_release/ });
+    await expect(suggested).toBeVisible();
+    await page.screenshot({ path: info.outputPath("links-suggested.png"), scale: "css" });
+    await suggested.click();
+    await expect(links.getByRole("link", { name: "todo_release" })).toHaveAttribute("href", /todos\?id=todo_release/);
+    await expect(suggested).toHaveCount(1); // only the remove button names it now
+    await expectNoHorizontalOverflow(page);
+    await page.screenshot({ path: info.outputPath("links-linked.png"), scale: "css" });
+    expect(saved).toEqual([{ todo_ids: ["todo_release"], decision_card_ref: "" }]);
+  });
+}

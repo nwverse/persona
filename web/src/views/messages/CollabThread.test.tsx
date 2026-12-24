@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { AgentSession } from "../../lib/agents";
 import type { CollabGroupDetail } from "../../lib/collab";
+import { getState } from "../../lib/store";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import type { Interaction, Session } from "../../lib/types";
 import { seatCandidates, seatMember } from "./CollabGroupModal";
@@ -267,6 +268,32 @@ describe("CollabThread", () => {
     expect(host.textContent).toContain(t("messages.collab_round_spent"));
     expect(button("messages.collab_summary")).toBeUndefined();
     expect(button("messages.collab_end")).toBeDefined();
+  });
+
+  it("links the result only on the owner's click, the chair's suggestions included", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    d.active_run = undefined;
+    run.status = "converged";
+    run.active_turn = undefined;
+    run.resolution = { summary: "Two weeks.", linked_todo_ids: ["todo_old"], proposed_todo_ids: ["todo_1"], proposed_card_ref: "ix_9" };
+    d.runs = [run];
+    stubCollabFetch(d);
+    const before = getState().todos;
+    Object.assign(getState(), { todos: [{ id: "todo_1", title: "Release cadence" }, { id: "todo_2", title: "Done one", done_at: "2026-12-01T00:00:00Z" }] });
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const links = host.querySelector('[data-testid="collab-links"]')!;
+    const saved = () => calls.filter((c) => c.method === "PUT").map((c) => [c.url.replace(/^.*\/collab/, ""), JSON.parse(c.body!)]);
+    expect(saved()).toEqual([]);
+    expect([...links.querySelectorAll("option")].map((o) => o.value)).toEqual(["", "t:todo_1"]);
+    const suggested = [...links.querySelectorAll("button")].find((b) => b.textContent === t("messages.collab_link_suggested", { name: "Release cadence" }))!;
+    await act(async () => suggested.click());
+    const path = "/groups/grp_1/runs/run_7/links";
+    expect(saved()).toEqual([[path, { todo_ids: ["todo_old", "todo_1"], decision_card_ref: "" }]]);
+    const remove = links.querySelector<HTMLButtonElement>(`button[aria-label="${t("messages.collab_link_remove", { name: "todo_old" })}"]`)!;
+    await act(async () => remove.click());
+    expect(saved()[1]).toEqual([path, { todo_ids: [], decision_card_ref: "" }]);
+    Object.assign(getState(), { todos: before });
   });
 
   it("shows no controls to a read-only viewer", async () => {
