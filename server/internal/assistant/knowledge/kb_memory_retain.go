@@ -184,6 +184,9 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	default:
 		return nil, kbwire.ErrSourceEventGap
 	}
+	if kb.AutomatedFeed(chat) {
+		return nil, nil // Notices stay in the archive. Summaries and remembered items have their own sources.
+	}
 	cats, valid := retainCategories(chat.SensitiveCategories)
 	if !valid {
 		return nil, nil

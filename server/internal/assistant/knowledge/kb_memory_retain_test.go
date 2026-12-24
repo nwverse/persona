@@ -132,6 +132,62 @@ func TestMemoryRetainClassificationConflictLetsNextEventThrough(t *testing.T) {
 	}
 }
 
+// Notices (a bot's or a system chat, a one-way P3 chat) stay in the archive and never reach the primary writer, and the
+// stream goes on past them. A chat the owner writes in, an untagged one, a chat's own summary and a remembered item do.
+func TestMemoryRetainSkipsAutomatedFeeds(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	ingest := func(thread, kind, importance string, mine bool) {
+		t.Helper()
+		msgs := []kb.SourceMessage{{ID: thread + "-1", Text: "text of " + thread, SenderName: "Example", At: now}}
+		if mine {
+			msgs = append(msgs, kb.SourceMessage{ID: thread + "-2", Text: "reply in " + thread, Mine: true, At: now.Add(time.Minute)})
+		}
+		if n, err := e.Ingest(t.Context(), kbSentSource{}, kb.SourceChat{ID: thread, Kind: kind}, msgs); err != nil || n != len(msgs) {
+			t.Fatalf("ingest %s: %d, %v", thread, n, err)
+		}
+		chat, ok := e.Store.Chat(kb.ChatID("example", thread))
+		if !ok || chat.Mine != mine {
+			t.Fatalf("chat %s: %+v", thread, chat)
+		}
+		chat.Importance = importance
+		if err := e.Store.PutChat(chat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ingest("bot", "bot", "P1", true)
+	ingest("system", "system", "", false)
+	ingest("status", "dm", "P3", false)
+	ingest("colleague", "dm", "P3", true)
+	ingest("new-person", "dm", "", false)
+	ingest("group", "group", "P3", false)
+	if _, err := e.ApplyUserWithRetain(kb.KindChat, kb.ChatID("example", "status"), kb.UserUpdate{Update: kb.Update{Summary: "Summary of status."}}); err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		sent = append(sent, material.Content)
+		return nil
+	}}
+	c.BindExtensions(p)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 7 || err != nil {
+		t.Fatalf("settled %d events: %v", n, err)
+	}
+	all := strings.Join(sent, "\n")
+	for text, want := range map[string]bool{"text of bot": false, "reply in bot": false, "text of system": false, "text of status": false,
+		"text of colleague": true, "reply in colleague": true, "text of new-person": true, "text of group": true, "Summary of status.": true} {
+		if strings.Contains(all, text) != want {
+			t.Errorf("%q sent %v, want %v:\n%s", text, !want, want, all)
+		}
+	}
+	for _, thread := range []string{"bot", "system", "status"} {
+		chat, ok := e.Store.Chat(kb.ChatID("example", thread))
+		if !ok || chat.Messages == 0 {
+			t.Errorf("%s left the archive: %+v", thread, chat)
+		}
+	}
+}
+
 func TestMemoryRetainRechecksClassificationAfterStaging(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
 	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)

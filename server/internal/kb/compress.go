@@ -555,6 +555,20 @@ func HasPeople(c *Chat) bool {
 	return true
 }
 
+// AutomatedFeed reports whether a chat only delivers notices to the owner, by what its source and the tagger already
+// recorded: a chat without people (HasPeople), a system or unanswered official account, a chat the selection decides as
+// a bot's (ChatFacts.Bot), or a one-to-one chat or mail the owner never wrote in that was tagged P3 (notifications,
+// receipts, promotions). A chat nobody tagged yet and one the owner takes part in are not.
+func AutomatedFeed(c *Chat) bool {
+	switch {
+	case !HasPeople(c), c.Kind == ChatKindSystem, slices.Contains(strings.Split(c.Rule, "+"), RuleBot):
+		return true
+	case c.Mine:
+		return false
+	}
+	return c.Kind == RuleOfficial || c.Importance == "P3" && (c.Kind == RuleDM || c.Kind == "mail")
+}
+
 // IgnoreNoiseProjects marks projects that only come from chats without people as ignored (the AI once made a
 // project of every app named in store emails). Hand-tagged ones stay. Returns how many changed.
 func (e *Engine) IgnoreNoiseProjects() int {
