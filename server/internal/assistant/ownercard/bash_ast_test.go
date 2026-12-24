@@ -602,6 +602,36 @@ EOF
 			wantOwner: true,
 			wantClass: proto.DecisionOutward,
 		},
+		{
+			name:      "redline_git_dynamic_git_dir_eq_branch_delete",
+			command:   `git --git-dir=$GIT_DIR branch -D old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_dynamic_work_tree_eq_push_force",
+			command:   `git --work-tree="$WORK" push -f origin main`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_dynamic_opts_reset_hard",
+			command:   `git $GIT_OPTS reset --hard HEAD~1`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_unknown_global_flag_branch_delete",
+			command:   `git --no-optional-locks branch -D old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_git_dynamic_git_dir_commit_with_comments_stays_owner_only",
+			command:   `git --git-dir=$GIT_DIR commit -m "Update comments"`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
 	}
 
 	for _, tc := range cases {
