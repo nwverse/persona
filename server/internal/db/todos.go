@@ -878,7 +878,11 @@ func writeTodoDoneEdit(ctx context.Context, tx pgx.Tx, row *TodoRow, done, reope
 			change.ExecutionState = "running"
 		}
 	}
-	return edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(row), resetUserCheck: resetUserCheck})
+	if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(row), resetUserCheck: resetUserCheck}); err != nil {
+		return err
+	}
+	row.StateRevision = edit.row.revision
+	return nil
 }
 
 // SeeTodo sets or undoes the owner's acknowledgement. Seen does not change updated_at.
@@ -1129,7 +1133,8 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 		if edit.record.Lifecycle == "someday" {
 			change.Lifecycle = "open"
 		}
-		if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
+		// The failure answers no question: name the one the to-do waits on, if any, so the write may leave it.
+		if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
 			return nil, err
 		}
 		cur.StateRevision = edit.row.revision
@@ -1140,6 +1145,30 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 	return cur, nil
 }
 
+// EndExternalWait drops a wait on something outside Persona that was recorded before the to-do was dispatched, and
+// reports whether there was one. Left in place, it would park the to-do again while its Agent starts.
+func (r *TodoRow) EndExternalWait() bool {
+	if r.WaitingKind != WaitingKindExternal {
+		return false
+	}
+	r.WaitingKind, r.WaitingOn = "", ""
+	return true
+}
+
+// endExternalWaitTx is EndExternalWait on the stored row, in the transaction that dispatches the to-do. It follows the
+// state write, whose guard holds the row's version. counted: that write already advanced the revision for this dispatch.
+func endExternalWaitTx(ctx context.Context, tx pgx.Tx, cur *TodoRow, counted bool) error {
+	if !cur.EndExternalWait() {
+		return nil
+	}
+	if err := tx.QueryRow(ctx, `UPDATE todos SET waiting_kind = '', waiting_on = '',
+		state_revision = state_revision + CASE WHEN $2 THEN 0 ELSE 1 END
+		WHERE id = $1 RETURNING state_revision`, cur.ID, counted).Scan(&cur.StateRevision); err != nil {
+		return err
+	}
+	return projectMatterTx(ctx, tx, *cur, false)
+}
+
 // ProjectStartFailure supplies the v1 timestamp for a failed launch.
 func (r *TodoRow) ProjectStartFailure(reason string, at time.Time) {
 	done := r.DoneAt
@@ -1148,13 +1177,15 @@ func (r *TodoRow) ProjectStartFailure(reason string, at time.Time) {
 	}
 	r.projectCompletion(done, "", "", reason)
 	r.UpdatedAt = at
+	r.StateRevision++
 }
 
 func (r *TodoRow) projectCompletion(at *time.Time, by, reason, startError string) {
 	r.DoneAt, r.DoneBy, r.DoneReason, r.StartError = at, by, reason, startError
 }
 
-// RetryTodo clears the v1 failure and returns the queued run. A nil row means the failure no longer matches.
+// RetryTodo clears the v1 failure, ends an older external wait and returns the queued run. A nil row means the failure
+// no longer matches.
 func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (row *TodoRow, run *TodoRun, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		cur, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
@@ -1178,6 +1209,9 @@ func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt .
 		queued := edit.run()
 		run = &queued
 		row = cur
+		if err := endExternalWaitTx(ctx, tx, cur, true); err != nil {
+			return err
+		}
 		return syncTodoAppointmentTx(ctx, tx, cur)
 	})
 	if err != nil {
@@ -1339,14 +1373,46 @@ func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVer
 // It only updates the relation column and timestamp; it never closes or topology-merges the source, unlike
 // ProjectMerged. The caller validates the target and the feature gate.
 func (d *DB) SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*TodoRow, error) {
+	return d.SetTodoCoveredByGuarded(ctx, id, target, at, "", false)
+}
+
+// SetTodoCoveredByGuarded is SetTodoCoveredBy with the same in-transaction scope fingerprint and active-agent
+// re-check used by ReviewTodo, so a target that drifted after the assistant precheck cannot absorb the edge.
+func (d *DB) SetTodoCoveredByGuarded(ctx context.Context, id, target string, at time.Time, fingerprint string, requireActiveAgent bool) (*TodoRow, error) {
 	at = at.UTC()
+	id = strings.TrimSpace(id)
+	target = strings.TrimSpace(target)
 	var row TodoRow
-	err := d.pool.QueryRow(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1 RETURNING `+todoColumns,
-		id, strings.TrimSpace(target), at).Scan(todoDest(&row)...)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrTodoNotFound
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		if target != "" {
+			if target == id {
+				return fmt.Errorf("%w: task %q cannot cover itself", ErrTodoCoveredByInvalid, target)
+			}
+			coveredTarget, err := lockReviewTodos(ctx, tx, id, target)
+			if err != nil {
+				return err
+			}
+			if err := reviewCoveredByTargetError(coveredTarget, target); err != nil {
+				return err
+			}
+			if err := checkCoveredByScopeTx(ctx, tx, coveredTarget, &CoveredByScopeGuard{
+				Fingerprint: fingerprint, RequireActiveAgent: requireActiveAgent,
+			}); err != nil {
+				return err
+			}
+		} else if _, err := LockTodoTx(ctx, tx, id); err != nil {
+			return err
 		}
+		if err := tx.QueryRow(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1 RETURNING `+todoColumns,
+			id, target, at).Scan(todoDest(&row)...); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTodoNotFound
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &row, nil
@@ -1404,8 +1470,9 @@ func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 		}
 		var deleted bool
 		err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
-			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)
-			SELECT EXISTS (SELECT 1 FROM removed)`, id).Scan(&deleted)
+			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after
+				UNION ALL SELECT $2 || id FROM removed ON CONFLICT DO NOTHING)
+			SELECT EXISTS (SELECT 1 FROM removed)`, id, UntoldTodo("")).Scan(&deleted)
 		if err != nil {
 			return err
 		}
@@ -1415,23 +1482,6 @@ func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 		_, err = reactivateSatisfiedTodoDoneDependentsTx(ctx, tx, id, nil, time.Now().UTC())
 		return err
 	})
-}
-
-func (d *DB) DeletedRequestGates(ctx context.Context) (map[string]bool, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id FROM deleted_request_gates`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	gates := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		gates[id] = true
-	}
-	return gates, rows.Err()
 }
 
 // KeptLinks are the links through a space that its unlink, move or void keeps rather than deletes (#10941: those whose

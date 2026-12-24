@@ -581,6 +581,26 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
     expect(startFailure(todo(), {})).toBeUndefined(); // may still be starting
   });
 
+  it("keeps retained follow-up diagnostics out of the initial-failure card (#39513)", () => {
+    const core = todo({ start_error: "readonly_unsupported", phase: "idle", idle: { reason: "finished" } });
+    expect(startFailure(core, plans)).toBeUndefined();
+    expect(startInFlight(core, plans)).toBe(false);
+    const legacy = todo({
+      start_error: "launcher_missing",
+      view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0 },
+    });
+    expect(startFailure(legacy, plans)).toBeUndefined();
+    expect(startInFlight(legacy, plans)).toBe(false);
+    const prior = [{ machine_id: "box", session_id: "round-1", linked_at: "2026-11-04T09:00:00Z" }];
+    for (const view of [
+      { phase: "working", section: "working", reason: "persona_working", rank: 0 },
+      { phase: "needs_you", section: "needs_you", reason: "interrupted", rank: 0 },
+    ] as const) {
+      expect(startFailure(todo({ start_error: "launcher_missing", done_at: "2026-11-04T10:00:00Z", agents: prior, view }), plans)).toBeUndefined();
+    }
+    expect(startFailure(todo({ start_error: "launcher_missing", phase: "idle", idle: { reason: "start_failed" } }), plans)).toBe("launcher_missing");
+  });
+
   it("is starting only while a dispatch is in flight, never for a to-do nobody dispatched (#7552)", () => {
     const own = todo({ origin: undefined, plan_id: undefined });
     expect(startInFlight(own, {})).toBe(false); // todo_create, made by hand: no plan, no start

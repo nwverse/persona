@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -144,7 +145,7 @@ func (ts *tasksState) firstClosedTurnLog(t *Todo, machine, session string, forma
 // already, agentSendNote.sent); any other turn leaves it closed, and its end makes nothing of it either (settleTurn
 // follows open tasks only). A turn that starts while such a send is still out waits for its answer (closedTurnHeld).
 func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow) {
-	ctx, leave, in := s.tasks.turns.judging.Track(ctx, "")
+	ctx, leave, in := s.tasks.turns.judging.Track(codereview.WithTurnStartSource(ctx, mid, sid), "")
 	if !in {
 		return // stopped for good: the next service follows the turn (no reopening, no sends of more written)
 	}
@@ -192,25 +193,29 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 	}
 	s.cancelTaskSettleTimer(mid, sid)
 	s.clearDoneProgress(ctx, t.ID)
-	s.taskWorks(ctx, t, row.NativeLoop || row.GoalTurn, false)
+	s.taskWorks(ctx, t, row.NativeLoop || row.GoalTurn, false, time.Time{})
 }
 
-// taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
-// waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
-func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, reserved ...time.Time) {
-	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
-	// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
-	// suppression so the next wait sync can probe the restored session instead of staying muted.
-	for _, a := range t.Agents {
-		if a.SessionID != "" {
-			s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
+// taskWorks begins the stretch on open task t, clearing prior judgment and wait state for new work. A nonzero
+// recoveredEndAt preserves the automatic review after that turn. s.tasks.completionMu is held (taskWorking,
+// or taskStartMissed for a start nobody heard).
+func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, recoveredEndAt time.Time, reserved ...time.Time) {
+	keepAuto := !recoveredEndAt.IsZero()
+	if !keepAuto {
+		_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
+		// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
+		// suppression so the next wait sync can probe the restored session instead of staying muted.
+		for _, a := range t.Agents {
+			if a.SessionID != "" {
+				s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
+			}
 		}
-	}
-	if st, ok := s.store().(interface {
-		StartTodoWork(context.Context, string) error
-	}); ok {
-		if err := st.StartTodoWork(ctx, t.ID); err != nil {
-			s.logf("task %s: record Agent work: %v", t.ID, err)
+		if st, ok := s.store().(interface {
+			StartTodoWork(context.Context, string) error
+		}); ok {
+			if err := st.StartTodoWork(ctx, t.ID); err != nil {
+				s.logf("task %s: record Agent work: %v", t.ID, err)
+			}
 		}
 	}
 	now := time.Now()
@@ -222,8 +227,14 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	s.tasks.mu.Unlock()
 	unconfirmedStart(ctx, s, t.ID, "", true, false)
 	s.discardTurnJudgment(ctx, t.ID, time.Time{}, true)
-	if err := s.recordTodoCloseDecline(ctx, t.ID, time.Time{}); err != nil {
+	if err := s.recordTodoCloseDecline(ctx, t.ID, time.Time{}, recoveredEndAt); err != nil {
 		s.logf("task %s: clearing close decline: %v", t.ID, err)
+	}
+	if keepAuto {
+		if !keepReportedWait && t.runtimeAt.Before(recoveredEndAt) {
+			s.taskRuntimeWorking(ctx, t, now, recoveredEndAt)
+		}
+		return
 	}
 	// A native loop can wake itself. Keep the park until its completed
 	// transcript establishes that its turn advanced the work. Recovering a missed start
@@ -841,7 +852,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if missedStart {
 		started, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last, reserved)
 		if !ok {
-			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
+			s.releaseReceiptOnly(t.ID, reserved)
 			return settleRefused
 		}
 		t, _ = s.todoNow(t.ID)
@@ -1110,6 +1121,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// One receipt, one judgment and one supervision signal for each turn the runtime closed, whatever tells of its end
 	// and however often. The ledger says whether this turn was taken up before; its receipt has one id, so the feed
 	// says it too where a manager stopped between the two (task_turns.go).
+	end.recovered = missedStart || t.automaticReviewFollowsTurn(end.At)
 	turn, again := s.takeTurn(cctx, t, last, items, end, named, since, turnDone)
 	if again && turn.State != turnDone {
 		return settleTaken // it had an interrupted receipt
@@ -1279,7 +1291,7 @@ func (s *Service) successorOpens(ctx context.Context, t Todo, started proto.Sess
 	}
 	s.logf("task %s: reopened: the owner's message started a new agent for it", t.ID)
 	if cur, ok := s.taskOf(ctx, started.MachineID, started.SessionID); ok && cur.ID == t.ID {
-		s.taskWorks(ctx, cur, false, false)
+		s.taskWorks(codereview.WithTurnStartSource(ctx, started.MachineID, started.SessionID), cur, false, false, time.Time{})
 	}
 }
 

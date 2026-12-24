@@ -135,7 +135,8 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	register(h.deviceRoutesRelayed, sharing.SharingRoutes, sharing.RegisterSiteRoutes)
 	reviewshares.RegisterOwnerRoutes(api, h.reviewOwnerDeps())
 	artifactapp.RegisterRoutes(api, h.artifactRoutesDeps())
-	register(h.artifactStateRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
+	artifactapp.RegisterStateRoutes(api, h.artifactStateRoutesDeps())
+	register(h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
 		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
@@ -161,7 +162,9 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	push.RegisterRoutes(api, h.pushDeviceDeps())
 	push.RegisterWebPushRoutes(api, h.webPushDeps())
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingLegacyRoutes)
+	push.RegisterGradingRoutes(api, h.pushGradingDeps())
+	register(h.accountLanguageRoutes, h.fleetAutonomyRoutes)
 	httpauth.RegisterDevicePrefRoutes(api, devicePrefsHubHost{h})
 	personas.RegisterRoutes(api, h.personaDeps())
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
@@ -472,7 +475,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		r = r.WithContext(i18n.With(rctx, lang))
 		sw := &statusWriter{ResponseWriter: w, status: 200, lang: lang}
 		next.ServeHTTP(sw, r)
-		snap := slot.Snapshot()
+		snap := hubhealth.RequestSnapshot(slot, r.Pattern, sw.status, start, func() bool { return h.sourceOf(r) != sourcePublic })
 		if !longLived(r) {
 			hubhealth.FinishHTTPRequestSpan(nil, snap, h.hubID(), loggedPath(r.URL.Path), sw.status, start)
 		}
