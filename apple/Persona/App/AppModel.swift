@@ -5548,12 +5548,20 @@ final class AppModel {
                 MeetingAttendanceDefaults.remember(hello: Set(hello.features), role: MeetingAttendees.hubDefault(self))
             }
             #endif
-            Task { await refreshInAppTunnel(group) }
+            let tunnelRead = Task { await refreshInAppTunnel(group) }
             let rosterRead = Task { await refreshManagerRoster(group) }
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
+                    let declared = ExtensionDeclarations.revision
                     await ExtensionOperations.shared.reload()
+                    // One that ended while the connection was down (no push for it) may have added or removed the
+                    // tunnel's extension, and the check above may have used the list from before (#41159): after it,
+                    // the tunnel is checked again on a fresh list.
+                    if ExtensionDeclarations.revision != declared {
+                        await tunnelRead.value
+                        await refreshInAppTunnel(group)
+                    }
                     await rosterRead.value
                     if managerRoster != nil, let manager = assistantManagerID {
                         await ExtensionOperations.shared.reload(manager: manager)

@@ -342,6 +342,9 @@ extension APIClient {
         op.endedAt = .now
         op.updatedAt = .now
         received(op)
+        // An older hub sends no `extension_operation` for it: what the extensions declare and list may have changed all
+        // the same (#41159). A failed one too, which may have got partway.
+        ExtensionDeclarations.changed()
         return op
     }
 

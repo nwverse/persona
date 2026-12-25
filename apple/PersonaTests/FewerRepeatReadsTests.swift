@@ -185,6 +185,103 @@ struct FewerRepeatReadsTests {
         #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
     }
 
+    /// The switch's event against the reads of one load, in each order that can come (#41175 review): whatever the
+    /// load was reading when the event came, the event's word is what stays, and the load queued behind it reads only
+    /// what that word needs.
+    @Test(arguments: [false, true])
+    func anEventDuringTheInterceptsReadIsNotUndoneByIt(named: Bool) async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
+        var mode = true
+        hub.on("GET", "/api/v1/push/ln-mode") { _ in Data(#"{"enabled":\#(mode)}"#.utf8) }
+        let held = Held()
+        var interceptReads = 0
+        hub.onAsync("GET", "/api/v1/push/intercepts") { _ in
+            interceptReads += 1
+            if interceptReads == 1 { await held.wait() }
+            return Data(Self.oneIntercept.utf8)
+        }
+        let store = Self.notifications(hub)
+        let first = Task { await store.load() }
+        try await waitForRefreshTest { held.started }
+        // Switched off on another device while the intercepts were being read: an event that names it, or one that
+        // does not (the next load asks).
+        mode = false
+        await store.handlePushGradingChangedAndWait(enabled: named ? false : nil)
+        held.release()
+        await first.value
+        try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 && !store.isRefreshing }
+        #expect(!store.lowDistractionEnabled, "the intercepts read did not put the switch back on")
+        #expect(store.entries.isEmpty, "no intercept shows with the switch off")
+        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == (named ? 1 : 2), "asked again only for an event without it")
+        #expect(interceptReads == 1)
+    }
+
+    /// Switched on while the switch was being read as off: the event's word stands, and the intercepts are read for it.
+    @Test func anEventSwitchingOnDuringTheSwitchReadReadsTheIntercepts() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/intercepts", json: Self.oneIntercept)
+        let held = Held()
+        hub.onAsync("GET", "/api/v1/push/ln-mode") { _ in
+            await held.wait()
+            return Data(#"{"enabled":false}"#.utf8)
+        }
+        let store = Self.notifications(hub)
+        let first = Task { await store.load() }
+        try await waitForRefreshTest { held.started }
+        await store.handlePushGradingChangedAndWait(enabled: true)
+        held.release()
+        await first.value
+        try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 && !store.isRefreshing }
+        #expect(store.lowDistractionEnabled)
+        #expect(store.entries.map(\.title) == ["Agent finished"])
+        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+    }
+
+    /// An event before any read is under way: nothing races, and the load after it does not ask for the switch.
+    @Test func anEventWithNoReadUnderWayIsTakenAsItIs() async {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/ln-mode", json: #"{"enabled":true}"#)
+        hub.on("GET", "/api/v1/push/intercepts", json: Self.oneIntercept)
+        let store = Self.notifications(hub)
+        await store.load()
+        #expect(store.entries.map(\.title) == ["Agent finished"])
+        await store.handlePushGradingChangedAndWait(enabled: false)
+        #expect(!store.lowDistractionEnabled)
+        #expect(store.entries.isEmpty)
+        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+    }
+
+    private static let oneIntercept = #"""
+    {"intercepts":[{"at":"2026-12-03T09:50:00Z","level":"P2","reason":"ln_p2_silent","title":"Agent finished","machine_id":"mac-1","session_id":"agent-9"}]}
+    """#
+
+    /// A notifications store whose day is the intercept's (2026-12-03, UTC), so the intercept counts as today's.
+    private static func notifications(_ hub: FakeHub) -> AssistantNotificationsStore {
+        let now = JSON.parseDate("2026-12-03T10:00:00Z")!
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let store = AssistantNotificationsStore(deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+                                                knownTodoIDs: { [] }, now: { now }, calendar: utc)
+        store.configure(group: "g1")
+        return store
+    }
+
+    /// On a hub without operation events an uninstall settles here, with no push: the copies of what the extensions
+    /// declare and list are read again all the same (#41175 review).
+    @Test func anUninstallOnAnOlderHubDropsTheCopies() async throws {
+        let hub = FakeHub()
+        hub.on("DELETE", "/api/v1/plugins/example-calendar/-/", json: #"{"ok":true}"#)
+        let operations = ExtensionOperations(deps: .init(api: { hub.client }, features: { [] }, hub: { "fake" },
+                                                         defaultID: { nil }, poll: .milliseconds(10), patience: 60))
+        let before = ExtensionDeclarations.revision
+        _ = try await operations.uninstall("example-calendar", name: nil, cascade: false, members: false)
+        #expect(hub.sent("DELETE", "/api/v1/plugins/example-calendar/-/").count == 1)
+        #expect(ExtensionDeclarations.revision > before)
+    }
+
     /// A list with an extension still starting (the hub just restarted) is not kept: the next asker reads again.
     @Test func aListWithAnExtensionStartingIsNotKept() async throws {
         let hub = FakeHub()

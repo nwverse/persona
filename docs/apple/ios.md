@@ -3926,7 +3926,7 @@ group's. With one installed manager, or a hub without a roster, nothing below sh
   default (on), starts over at it for another hub, keeps it through a read without an answer, and a `push_grading` event
   without `enabled` reads the switch again instead of turning it off. The store reads the switch only while it does not know it
   (#41159): a new hub or manager, a new connection of the hub-level socket, an event without `enabled`, a pull to refresh; an
-  event with `enabled` makes it known. Each notifications read used to ask again. Tests `LowDistractionSettingsTests`,
+  event with `enabled` makes it known, and its word stands over a load already under way, whatever that load was reading. Each notifications read used to ask again. Tests `LowDistractionSettingsTests`,
   `AssistantNotificationsTests`. `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
 - **Extension alerts** (#13402): the last section of Settings › Notifications, after push grading, is **Extension alerts**
   (`ExtensionAlertsModel` / `ExtensionAlertsSection.swift`): one switch per declared `notification_categories` item of every

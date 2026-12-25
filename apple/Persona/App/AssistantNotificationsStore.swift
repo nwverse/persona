@@ -287,6 +287,16 @@ import PersonaWire
             }
         }
 
+        // The switch changed while this load ran (an event or Settings, during any of its reads, the intercepts' too): its
+        // word stands over this load's, and the load queued behind it (`pendingReload`) reads what that word needs.
+        if modeAsk != modeAsks {
+            if !lowDistractionEnabled {
+                nextIntercepts = []
+            } else if !nextLnEnabled {
+                nextIntercepts = intercepts
+            }
+            nextLnEnabled = lowDistractionEnabled
+        }
         lowDistractionEnabled = nextLnEnabled
         intercepts = nextIntercepts
 
