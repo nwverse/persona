@@ -40,7 +40,7 @@ type dailyStage1Snapshot struct {
 	UnitsTotal      int                                  `json:"units_total"`
 	AdmittedTotal   int                                  `json:"admitted_total"`
 	RefusedSkipped  int                                  `json:"refused_skipped,omitempty"`
-	Units           []Unit                               `json:"units"`
+	Units           []dailyFrozenUnit                    `json:"units"`
 	Decisions       []triage.Decision                    `json:"decisions"`
 	Known           *dailyKnownSnapshot                  `json:"known,omitempty"`
 	RecordingByKind map[string]*store.RecordingKindStats `json:"recording_by_kind,omitempty"`
@@ -51,6 +51,31 @@ type dailyStage1Snapshot struct {
 }
 
 var memguardSample = memguard.Sample
+
+type dailyFrozenUnit struct {
+	Unit
+	Kind     string `json:"kind"`
+	Revision string `json:"revision,omitempty"`
+}
+
+func freezeDailyUnit(u Unit) dailyFrozenUnit {
+	kind := u.Meta.Kind
+	if kind == "" {
+		kind = u.Entity
+	}
+	return dailyFrozenUnit{Unit: u, Kind: kind, Revision: u.CurrRev}
+}
+
+func (u dailyFrozenUnit) unfreeze() Unit {
+	out := u.Unit
+	if out.Meta.Kind == "" {
+		out.Meta.Kind = u.Kind
+	}
+	if out.CurrRev == "" {
+		out.CurrRev = u.Revision
+	}
+	return out
+}
 
 type dailyRecordingResolutionSnapshot struct {
 	ID         string `json:"id"`
@@ -201,6 +226,17 @@ func (cp *dailyCheckpoint) readStage1Snapshot(promptVersion, ruleset string) (*d
 	return &s, nil
 }
 
+func (s *dailyStage1Snapshot) admittedUnits() []Unit {
+	if s == nil {
+		return nil
+	}
+	out := make([]Unit, len(s.Units))
+	for i := range s.Units {
+		out[i] = s.Units[i].unfreeze()
+	}
+	return out
+}
+
 func (cp *dailyCheckpoint) removeStage1Snapshot() {
 	if cp == nil {
 		return
@@ -328,10 +364,6 @@ type dailyResumeRecheck struct {
 	BlockedSenders int
 	PrivateLines   int
 	EmptyUnits     int
-}
-
-func (r dailyResumeRecheck) droppedUnits() int {
-	return r.ForgottenUnits + r.BlockedChats + r.EmptyUnits
 }
 
 // recheckFrozenDailyAdmission applies the user's current deletion, block and
@@ -465,9 +497,12 @@ func pruneUnitLineMaps(u *Unit) {
 }
 
 func frozenDecisionTokens(lines []norm.Line, shown map[int]bool) int {
+	if len(shown) == 0 {
+		return 0
+	}
 	total := 0
 	for _, l := range lines {
-		if len(shown) == 0 || shown[l.N] {
+		if shown[l.N] {
 			total += norm.Tokens(l.Speaker + ": " + l.Body)
 			total += 4
 		}

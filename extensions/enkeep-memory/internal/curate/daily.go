@@ -327,7 +327,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		recheck          dailyResumeRecheck
 	)
 	if frozen != nil {
-		units = frozen.Units
+		units = frozen.admittedUnits()
 		refusedSkipped = frozen.RefusedSkipped
 		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
 		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
@@ -702,7 +702,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 		for _, d := range admitted {
 			if u := byRef[d.Chat]; u != nil {
-				snap.Units = append(snap.Units, *u)
+				snap.Units = append(snap.Units, freezeDailyUnit(*u))
 			}
 		}
 		if len(snap.Units) == len(snap.Decisions) {
