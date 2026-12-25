@@ -95,7 +95,7 @@ func List(ctx context.Context, p Port, session, cwd string) ([]map[string]any, e
 	}
 	unlock := p.Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, p.Git, root, session)
+	refs, err := Refs(ctx, p.Git, root, session)
 	if err != nil {
 		return nil, unreadable(err)
 	}
@@ -147,7 +147,7 @@ func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd st
 	}
 	unlock := p.Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, p.Git, root, session)
+	refs, err := Refs(ctx, p.Git, root, session)
 	if err != nil {
 		return nil, unreadable(err)
 	}
@@ -217,33 +217,6 @@ func repository(ctx context.Context, p Port, cwd string) (root, gitDir, commonDi
 		commonDir = filepath.Join(root, commonDir)
 	}
 	return root, gitDir, filepath.Clean(commonDir), nil
-}
-
-func refsOf(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, session string) ([]ref, error) {
-	prefix := "refs/persona/checkpoints/" + sessionComponent(session) + "/"
-	out, err := git(ctx, root, nil, "for-each-ref", "--format=%(refname) %(objectname)", prefix)
-	if err != nil {
-		return nil, err
-	}
-	var refs []ref
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		turn, err := strconv.ParseInt(filepath.Base(f[0]), 10, 64)
-		if err != nil || turn <= 0 {
-			continue
-		}
-		refs = append(refs, ref{Ref: f[0], Hash: f[1], Turn: turn})
-	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].Turn == refs[j].Turn {
-			return refs[i].Ref < refs[j].Ref
-		}
-		return refs[i].Turn < refs[j].Turn
-	})
-	return refs, nil
 }
 
 func applyTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, gitDir, hash string) (restored, removed int, files []string, err error) {

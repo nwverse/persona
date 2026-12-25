@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -181,6 +182,23 @@ func TestListAndRestoreRefusalsAreTyped(t *testing.T) {
 	points, err := List(ctx, p, "session-1", dir)
 	if err != nil || len(points) != 1 {
 		t.Fatalf("List = %v, %v; want the one checkpoint", points, err)
+	}
+}
+
+func TestRefsOrderAndTurnFilter(t *testing.T) {
+	const prefix = "refs/persona/checkpoints/session-1/"
+	git := func(_ context.Context, dir string, env []string, args ...string) (string, error) {
+		want := []string{"for-each-ref", "--format=%(refname) %(objectname)", prefix}
+		if dir != "root" || env != nil || !slices.Equal(args, want) {
+			t.Fatalf("unexpected ref query in %q with env %v and args %q", dir, env, args)
+		}
+		return prefix + "10 a\n" + prefix + "2 b\n" + prefix + "pre-restore-7 c\n" +
+			prefix + "0 d\n" + prefix + "02 e\n" + prefix + "1 malformed row\n", nil
+	}
+	got, err := Refs(t.Context(), git, "root", "session-1")
+	want := []ref{{prefix + "02", "e", 2}, {prefix + "2", "b", 2}, {prefix + "10", "a", 10}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Refs = %v, %v, want %v", got, err, want)
 	}
 }
 
