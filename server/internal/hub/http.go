@@ -102,11 +102,11 @@ func (h *Hub) routes() http.Handler {
 	reviewshares.RegisterPageRoutes(mux, h.serveReviewSite)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	local := h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))
+	local := h.plaintextLoopbackOnly(h.peerComponent().LinkTunnelDispatcher(jsonRouteErrors(mux)))
 	shared := h.artifactsDispatcher(h.sharing().SharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
 	tunnelBase := hubedge.IdleBodies(root)
-	h.setTunnelBaseHandler(tunnelBase)
+	h.tunnel.Handler.Store(&tunnelBase)
 	return root
 }
 

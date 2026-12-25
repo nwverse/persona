@@ -97,17 +97,9 @@ func newRelayOwnerTestEnv(t *testing.T, storeOverride busStore, payload string) 
 		clients:       map[*client]struct{}{},
 	}
 	h.devices.kept = map[string]string{"m1": "mgr-old"}
-	h.mesh.view.Store(&meshView{
-		self: "hub-center",
-		hubs: map[string]*viewHub{
-			"hub-member": {
-				rec:       &hubRecord{Name: "Member"},
-				reachable: true,
-				hops:      1,
-				next:      "hub-member",
-			},
-		},
-	})
+	h.mesh.view.Store(newTopologyView("hub-center", map[string]*topologyViewHub{
+		"hub-member": {Rec: &hubRecord{Name: "Member"}, Reachable: true, Hops: 1, Next: "hub-member"},
+	}))
 	h.peerComponent().SetLink("hub-member", &peerLink{
 		H:         h,
 		HubID:     "hub-member",

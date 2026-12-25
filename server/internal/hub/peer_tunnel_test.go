@@ -230,7 +230,7 @@ func pairPrimaryToEntry(t *testing.T, primary, entry *realTunnelHub) {
 	eventually(t, 15*time.Second, "primary-dialed mesh link and mesh view established", func() bool {
 		pl := primary.h.peerLinkTo(entry.h.hubID())
 		el := entry.h.peerLinkTo(primary.h.hubID())
-		return pl != nil && el != nil && primary.h.meshView().reachable(entry.h.hubID())
+		return pl != nil && el != nil && primary.h.topologyView().Reachable(entry.h.hubID())
 	})
 	if _, err := primary.h.setCenter(ctx, primary.h.hubID(), false); err != nil {
 		t.Fatalf("primary setCenter: %v", err)
@@ -240,7 +240,7 @@ func pairPrimaryToEntry(t *testing.T, primary, entry *realTunnelHub) {
 			return false
 		}
 		rec := entry.h.recordOf(primary.h.hubID())
-		return rec != nil && rec.TLSPort > 0 && rec.FP != "" && entry.h.meshView().reachable(primary.h.hubID())
+		return rec != nil && rec.TLSPort > 0 && rec.FP != "" && entry.h.topologyView().Reachable(primary.h.hubID())
 	})
 	pl := primary.h.peerLinkTo(entry.h.hubID())
 	el := entry.h.peerLinkTo(primary.h.hubID())
@@ -1696,8 +1696,8 @@ func advertiseEntryName(t *testing.T, center, entry *realTunnelHub, name string)
 	setEntryEndpoints(entry, Endpoint{URL: entryURL, Kind: "name", Port: port, Scheme: "https"},
 		Endpoint{URL: "https://" + entry.tlsAddr, Kind: "lan", Port: port, Scheme: "https"})
 	eventually(t, 15*time.Second, "the center has the entry hub's "+name, func() bool {
-		vh := center.h.meshView().hubs[entry.h.hubID()]
-		return vh != nil && vh.reachable && vh.rec != nil && slices.Contains(vh.rec.Endpoints, entryURL)
+		vh := center.h.topologyView().Hub(entry.h.hubID())
+		return vh != nil && vh.Reachable && vh.Rec != nil && slices.Contains(vh.Rec.Endpoints, entryURL)
 	})
 	return entryURL
 }

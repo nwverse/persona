@@ -9,6 +9,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -111,7 +112,7 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 		Logf:              h.logf,
 		Revoked:           h.revoked,
 		DisconnectClients: h.disconnectReadOnlyClients,
-		SendRevocations:   func() { h.sendRevocations(newlyReachable(nil, h.meshView())) },
+		SendRevocations:   func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
 	}
 }
 

@@ -554,7 +554,7 @@ func peerAuthFromWire(w federation.VoicePeerAuth) principal {
 func (h *Hub) voiceFallbackDeps() federation.VoiceFallbackDeps {
 	return federation.VoiceFallbackDeps{
 		CenterID: h.centerID,
-		NextLink: h.nextLink,
+		NextLink: func(hubID string) *federation.Link { return h.peerComponent().NextLink(hubID) },
 		NewVoiceTransport: func(l *federation.Link, headerTimeout time.Duration) *http.Transport {
 			return newPeerVoiceTransport(l, headerTimeout)
 		},

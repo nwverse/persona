@@ -176,13 +176,13 @@ func (h *Hub) devicesMesh() *devicewire.Mesh {
 	if out.Member {
 		out.CenterName = h.hubNameOf(h.centerID())
 	}
-	v := h.meshView()
+	v := h.topologyView()
 	if v != nil {
-		for id, vh := range v.hubs {
+		for id, vh := range v.AllHubs {
 			if id == h.hubID() {
 				continue
 			}
-			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.reachable, RTTMS: v.rttTo(id)}
+			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.Reachable, RTTMS: v.RTTTo(id)}
 		}
 	}
 	if !out.Member {
