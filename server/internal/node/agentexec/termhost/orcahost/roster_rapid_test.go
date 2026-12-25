@@ -47,7 +47,7 @@ const (
 	botHasIt   = "the bot has it"
 	handedBack = "handed back"
 	notArrived = "did not arrive"
-	onItsWay   = "on its way"
+	stillSent  = "on its way"
 )
 
 type modelBot struct {
@@ -100,7 +100,7 @@ func (it modelItem) kept(bot string) []orcawire.BotQuestion {
 		q.Done = true
 	case notArrived:
 		q.Attempt, q.Failed = 1, "Why not."
-	case onItsWay:
+	case stillSent:
 		q.Answer = &orcawire.BotAnswer{Card: "card", Words: "Yes"}
 	default:
 		return nil
@@ -253,7 +253,7 @@ func (m *modelOrca) change(t *rapid.T, now int) {
 		if i := slices.IndexFunc(b.items, func(it modelItem) bool {
 			return it.status == "needs_you" && it.question != "" && it.answer != botHasIt && it.answer != handedBack
 		}); i >= 0 {
-			b.items[i].answer = rapid.SampledFrom([]string{botHasIt, botHasIt, botHasIt, handedBack, notArrived, onItsWay}).Draw(t, "the answer")
+			b.items[i].answer = rapid.SampledFrom([]string{botHasIt, botHasIt, botHasIt, handedBack, notArrived, stillSent}).Draw(t, "the answer")
 		}
 	case "gone":
 		m.bots = slices.Delete(m.bots, at, at+1)
