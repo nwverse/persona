@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -155,6 +156,32 @@ func TestReadinessLauncherLookupSeparatesReconnectingFromMissing(t *testing.T) {
 		}
 		if r.Mode != ReadinessSetup {
 			t.Fatalf("mode = %q, want %q", r.Mode, ReadinessSetup)
+		}
+	})
+
+	t.Run("expired short parent wait budget keeps healthy slow node unknown instead of reconnecting", func(t *testing.T) {
+		f, s, _ := readyMachineRD1(t)
+		f.devices = []assistantwire.Device{{
+			ID: "server", Name: "node-alpha", Online: true, Reachable: true, ClaudeVersion: "2.1.308",
+		}}
+		f.hello.Assistant.Launcher = "entry-alpha"
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		f.launcherGate = gate
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, found := s.readinessLauncher(shortCtx, "server", "entry-alpha"); found != launcherUnknownHere {
+			t.Fatalf("readinessLauncher with expired parent budget = %d, want launcherUnknownHere (%d)", found, launcherUnknownHere)
+		}
+
+		r := s.Assess(context.Background(), false, 20*time.Millisecond)
+		cl := readinessStepRD1(t, r, StepClaude)
+		if cl.Code == CodeNodeReconnecting || cl.Code == proto.CodeLauncherMissing {
+			t.Fatalf("short wait budget expiry must not report reconnecting or launcher_missing: %+v", cl)
+		}
+		if cl.Action != nil {
+			t.Fatalf("short wait budget expiry must not emit action: %+v", cl.Action)
 		}
 	})
 

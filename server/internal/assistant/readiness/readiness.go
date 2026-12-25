@@ -1033,6 +1033,11 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	defer cancel()
 	list, _, known, err := c.host.Models().MachineLaunchersOn(cctx, machine, "")
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// The caller's short readiness wait budget (e.g. Quick's WaitWarm) expired
+			// before a healthy node answered: keep unknown instead of falsely claiming reconnect.
+			return "", launcherUnknownHere
+		}
 		if models.IsLauncherQueryReconnecting(err) {
 			return "", launcherReconnecting
 		}

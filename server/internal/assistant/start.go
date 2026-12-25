@@ -1147,11 +1147,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			}
 		} else if err := s.models().ModelPickRefusal(ctx, s.settings(ctx).MachineID, carried.Launcher, s.models().RequestCtxLang(ctx), true); err != nil {
 			// Ordinary carried picks keep the existing one-refusal behavior. An external choice is retained for retry.
-			s.dropCarriedPick(ctx, handoff)
-			if !models.StoredPickRefused(err) {
-				err = models.RefusePick(http.StatusBadRequest, err) // it can't run assistant chats
-			}
-			return proto.Session{}, err
+			return proto.Session{}, models.HandleCarriedPickRefusal(err, func() { s.dropCarriedPick(ctx, handoff) }) // it can't run assistant chats
 		}
 		p.Launcher, p.Model, p.Effort = carried.Launcher, carried.Model, carried.Effort
 	}
@@ -2066,7 +2062,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if errors.As(err, &other) {
 			return nil, false, other.RpcError(s.appLang(ctx, p.Lang)) // 409 launcher_other_kind, with the kinds for the app
 		}
-		if models.StoredPickRefused(err) {
+		if models.PassThroughPickError(err) {
 			return nil, false, err // the conversation's pick is out of scope or gone: its code goes to the app (model_pick.go)
 		}
 		return nil, false, badRequest(err, s.appLang(ctx, p.Lang)) // a typed model that is no id is the app's user's to read

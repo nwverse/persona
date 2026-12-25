@@ -142,11 +142,13 @@ func (c *Component) LauncherRoutes() {
 			c.models.ZshrcMu.Lock()
 			syncState := c.models.ZshrcSync[machine]
 			c.models.ZshrcMu.Unlock()
-			if (hasDev && !d.Online) || syncState.State == "offline" ||
-				(syncState.Error != "" && IsLauncherQueryReconnecting(errors.New(syncState.Error))) {
-				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting))
+			if (hasDev && !d.Online) || isReconnectingLauncherSync(syncState) {
+				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, syncState.Name, machine), apierr.ErrReconnecting))
 				return
 			}
+		} else if reconnectingName, reconnecting := c.reconnectingLauncherMachine(ctx); reconnecting {
+			apierr.Call(w, ReconnectingLauncherErrorOn(reconnectingName, apierr.ErrReconnecting))
+			return
 		}
 		apierr.Write(w, http.StatusNotFound, errors.New("no such launcher"))
 	})
@@ -710,7 +712,7 @@ func (c *Component) MachineLauncherRoutes() {
 			})
 		}
 		if err != nil {
-			if (!d.Online || apierr.NodeCode(err) != "timeout") && IsLauncherQueryReconnecting(err) {
+			if (!d.Online || !IsLauncherQueryTimeout(err)) && IsLauncherQueryReconnecting(err) {
 				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, mid), err))
 				return
 			}

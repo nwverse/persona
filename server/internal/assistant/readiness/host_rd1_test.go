@@ -72,6 +72,7 @@ type hubRD1 struct {
 	launcherList []proto.Launcher
 	launcherErr  error
 	launcherRaw  json.RawMessage
+	launcherGate chan struct{}
 	zshrc        map[string][]proto.Launcher
 	calls        []assistantwire.DeviceCall
 	// checked are the launchers.check calls asked for, by "machine/launcher".
@@ -220,6 +221,16 @@ func (f *hubRD1) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (js
 		turn := a["assistant_turn"] == true && launcherAgentRD1(name) == "claude"
 		return json.Marshal(proto.LauncherCheck{OK: true, Agent: launcherAgentRD1(name), Model: "m", Answer: "ok", AssistantTurn: turn})
 	case assistantwire.DeviceLaunchersList:
+		if gate := f.launcherGate; gate != nil {
+			f.mu.Unlock()
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				f.mu.Lock()
+				return nil, ctx.Err()
+			}
+			f.mu.Lock()
+		}
 		if f.launcherErr != nil {
 			return nil, f.launcherErr
 		}

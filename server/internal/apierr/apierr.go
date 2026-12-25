@@ -649,9 +649,9 @@ func callUserMessage(l i18n.Lang, status int, code string, err error, body map[s
 		base = "apierr-apierr.computer_reconnecting"
 	case code == proto.CodeNodeUpdating:
 		base = "apierr-apierr.computer_updating"
-	case errors.Is(err, ErrOffline) || (code == "node_unreachable" && body["delivered"] == "none"):
+	case errors.Is(err, ErrOffline) || code == "machine_offline" || code == "no_device" || (code == "node_unreachable" && body["delivered"] == "none"):
 		base = "apierr-apierr.computer_offline"
-	case code == "node_unreachable":
+	case code == "node_unreachable" || code == "node_closed":
 		base = "apierr-apierr.computer_unreachable"
 	case code == "timeout" || code == "deadline":
 		base = "apierr-apierr.computer_timeout"

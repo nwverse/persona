@@ -580,7 +580,7 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 	if in.Launcher != "" || in.Runtime != "" || in.Channel != "" {
 		var err error
 		if in, err = c.ProjectPick(ctx, sid, machine, in); err != nil {
-			if StoredPickRefused(err) {
+			if PassThroughPickError(err) {
 				return ModelPick{}, err
 			}
 			return ModelPick{}, RefusePick(http.StatusBadRequest, err)
@@ -769,9 +769,6 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 		}
 	}
 	d, hasDev := c.host.Device(ctx, machine)
-	if r.DiscoveryErr != nil && IsLauncherQueryReconnecting(r.DiscoveryErr) {
-		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), r.DiscoveryErr)
-	}
 	if hasDev && !d.Online {
 		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
 	}
@@ -1604,8 +1601,8 @@ func (c *Component) ModelPickRoutes() {
 		switch {
 		case errors.As(err, &pe):
 			apierr.Write(w, pe.Status, pe.Err)
-		case StoredPickRefused(err):
-			apierr.Call(w, err) // 409 with its code; launcher_missing worded by apierr in the app's language
+		case PassThroughPickError(err):
+			apierr.Call(w, err) // 409/503 with its code; launcher_missing and node_reconnecting worded by apierr in the app's language
 		case errors.Is(err, ErrModelConflict):
 			apierr.Write(w, http.StatusConflict, err)
 		case err != nil:

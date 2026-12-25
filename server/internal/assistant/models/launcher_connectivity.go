@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // IsLauncherQueryReconnecting reports whether an error from querying a node's
@@ -41,6 +43,7 @@ func IsLauncherQueryReconnecting(err error) bool {
 		case devicewire.CodeNodeReconnecting,
 			devicewire.CodeNodeClosed,
 			devicewire.CodeMachineOffline,
+			devicewire.CodeNoDevice,
 			devicewire.CodeDeadline,
 			"node_unreachable",
 			"timeout",
@@ -55,6 +58,47 @@ func IsLauncherQueryReconnecting(err error) bool {
 		}
 	}
 	return launcherQueryReconnectMessage(err.Error())
+}
+
+// IsLauncherQueryTimeout reports whether err is a timeout or deadline error
+// (Go deadline/net timeout, or coded RPC timeout/deadline).
+func IsLauncherQueryTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apierr.NodeCode(err) == "timeout" {
+		return true
+	}
+	var re *rpc.Error
+	return errors.As(err, &re) && (re.Code == "timeout" || re.Code == devicewire.CodeDeadline)
+}
+
+// IsReconnectingRPCError reports whether err is a coded node_reconnecting RPC error.
+func IsReconnectingRPCError(err error) bool {
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == devicewire.CodeNodeReconnecting
+}
+
+// PassThroughPickError reports whether err should be passed through directly via
+// apierr.Call (either a coded stored-pick refusal or a transient 503 node_reconnecting).
+func PassThroughPickError(err error) bool {
+	return StoredPickRefused(err) || IsReconnectingRPCError(err)
+}
+
+// HandleCarriedPickRefusal resolves a ModelPickRefusal error on a carried main-chat
+// pick: transient node_reconnecting retains the carried pick for retry and passes
+// through as 503, while permanent refusals invoke drop and wrap uncoded errors as 400.
+func HandleCarriedPickRefusal(err error, drop func()) error {
+	if IsReconnectingRPCError(err) {
+		return err
+	}
+	if drop != nil {
+		drop()
+	}
+	if !StoredPickRefused(err) {
+		return RefusePick(http.StatusBadRequest, err)
+	}
+	return err
 }
 
 func launcherQueryReconnectMessage(raw string) bool {
@@ -83,10 +127,14 @@ func launcherQueryReconnectMessage(raw string) bool {
 	}
 	if strings.Contains(msg, "502") {
 		if msg == "502" ||
+			strings.HasPrefix(msg, "502:") ||
 			strings.Contains(msg, "http 502") ||
+			strings.Contains(msg, "http/1.1 502") ||
+			strings.Contains(msg, "http/2 502") ||
 			strings.Contains(msg, "status 502") ||
+			strings.Contains(msg, "status=502") ||
 			strings.Contains(msg, "upstream 502") ||
-			strings.Contains(msg, "502 ") ||
+			strings.Contains(msg, "gateway 502") ||
 			strings.Contains(msg, ": 502") {
 			return true
 		}
@@ -97,22 +145,59 @@ func launcherQueryReconnectMessage(raw string) bool {
 // ReconnectingLauncherError normalizes a transient launcher-lookup connectivity
 // failure into a retryable 503 node_reconnecting RPC error with delivered=none.
 func ReconnectingLauncherError(err error) error {
+	return ReconnectingLauncherErrorOn("", err)
+}
+
+// ReconnectingLauncherErrorOn attaches machineName (when non-empty) directly
+// into rpc.Error.Data so apierr emits the computer-specific localized
+// reconnecting user_message without adding node_reconnecting to hubWords.
+func ReconnectingLauncherErrorOn(machineName string, err error) error {
 	if err == nil {
 		return nil
 	}
+	payload := map[string]any{"delivered": "none", "retryable": true}
+	if name := strings.TrimSpace(machineName); name != "" {
+		payload["machine_name"] = name
+	}
+	data, _ := json.Marshal(payload)
 	return &rpc.Error{
 		Code:    devicewire.CodeNodeReconnecting,
 		Message: apierr.ErrReconnecting.Error(),
-		Data:    json.RawMessage(`{"delivered":"none","retryable":true}`),
+		Data:    data,
 	}
 }
 
-// ReconnectingLauncherErrorOn attaches machineName (when non-empty) so apierr
-// produces the computer-specific localized reconnecting message.
-func ReconnectingLauncherErrorOn(machineName string, err error) error {
-	base := ReconnectingLauncherError(err)
-	if base == nil || strings.TrimSpace(machineName) == "" {
-		return base
+func isReconnectingLauncherSync(s LauncherSync) bool {
+	return s.State == "offline" || (s.Error != "" && IsLauncherQueryReconnecting(errors.New(s.Error)))
+}
+
+// reconnectingLauncherMachine reports whether any machine is currently offline
+// or has an offline/reconnecting launcher sync state. When exactly one machine
+// matches, its display name is returned; otherwise an empty name is returned so
+// apierr uses the generic computer-reconnecting copy.
+func (c *Component) reconnectingLauncherMachine(ctx context.Context) (string, bool) {
+	seen := map[string]string{}
+	for _, d := range c.host.DeviceList(ctx) {
+		if !d.Online {
+			seen[d.ID] = textfmt.FirstNonEmpty(d.Name, d.ID)
+		}
 	}
-	return apierr.OnMachine(base, machineName)
+	c.models.ZshrcMu.Lock()
+	for id, st := range c.models.ZshrcSync {
+		if isReconnectingLauncherSync(st) {
+			if _, ok := seen[id]; !ok {
+				seen[id] = textfmt.FirstNonEmpty(st.Name, id)
+			}
+		}
+	}
+	c.models.ZshrcMu.Unlock()
+	if len(seen) == 0 {
+		return "", false
+	}
+	if len(seen) == 1 {
+		for _, label := range seen {
+			return label, true
+		}
+	}
+	return "", true
 }
