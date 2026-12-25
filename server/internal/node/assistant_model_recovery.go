@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -142,7 +143,7 @@ var assistantModelProbe = func(ctx context.Context, n *Node, launcher, model str
 
 // probeGateway parses custom headers and injects the bounded client; the HTTP core is assistantrecovery.ProbeGateway.
 func probeGateway(ctx context.Context, base, key, model, headers string) bool {
-	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, piHeaders(headers), modelProbeHTTPClient)
+	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, light.Headers(headers), modelProbeHTTPClient)
 }
 
 // probeStatusOK is the probe's rule: only a 2xx proves the configured model is served and has quota right now.
