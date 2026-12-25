@@ -6592,7 +6592,10 @@ final class AppModel {
             // answer. Anything else (failed, still unknown, no receipt) is the user's call, which they made: as a new
             // message (the old id would be answered from its first try).
             let state = try? await api(key.group)?.opState(msg.id)
-            guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else { return }
+            guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else {
+                settleSend(key, msg.id, .waiting) // its words came into the chat meanwhile: checked as any other (`settleEchoed`)
+                return
+            }
             if state == "done" {
                 chat(key).pending[j].mayHaveArrived = nil
                 agentSwitch.noteSendEchoed(key, id: msg.id)

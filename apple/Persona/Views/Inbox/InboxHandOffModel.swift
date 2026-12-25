@@ -685,7 +685,8 @@ extension AppModel {
         if outcome == .sent { return handOffSent(key, msg) }
         // Not delivered yet; the assistant sends it by itself (#10194): the sheet closes, the item stays where it is.
         if outcome == .kept { return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true) }
-        if outcome == .failed { return .failed(chat(key).pending.first { $0.id == msg.id }?.failure) }
+        // No bubble to say it on: the message is in the chat, or the hub is being asked. Reported as failed, it was sent again.
+        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id }) { return .failed(failed.failure) }
         return await waitForHandOffDelivery(key, msg)
     }
 

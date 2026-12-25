@@ -108,22 +108,32 @@ extension AppModel {
         }
     }
 
-    /// Asks the hub what became of it (`GET /api/v1/ops/{id}`): done means it went. Still running, or no answer: asked again
-    /// later. Anything else: it may have gone or not, which the bubble says; sending it again is the user's call (`retry`).
+    /// Asks the hub what became of it (`GET /api/v1/ops/{id}`): done means it went, and so does its own copy in the chat.
+    /// Still running, or the hub out of reach: asked again later. Anything else: it may have gone or not, which the bubble
+    /// says; sending it again is the user's call (`retry`). A hub that keeps no receipts cannot say: the words settle it there.
     private func checkEchoed(_ key: SessionKey, _ id: UUID) {
+        guard features(key.group).contains("client_ops") else {
+            if outboxLinkUp(key.group) { chat(key).forgetEchoed(id) }
+            return
+        }
         guard checkingEchoed.insert(id).inserted else { return }
         Task {
             defer { checkingEchoed.remove(id) }
-            guard let client = api(key.group), let state = try? await client.opRecord(id) else {
+            var state = "none"
+            do {
+                guard let client = api(key.group) else { return }
+                state = try await client.opRecord(id)
+            } catch where error.isGap {
                 if outboxLinkUp(key.group) { retryOutboxSoon(key.group) }
                 return
-            }
+            } catch {} // the hub answered, and does not say
             let store = chat(key)
             guard store.echoed.contains(where: { $0.id == id }) else { return }
-            switch state {
-            case "done": store.forgetEchoed(id)
-            case "pending": retryOutboxSoon(key.group)
-            default:
+            if state == "done" || store.items.contains(where: { PendingMessage.tied($0, to: id) == true }) {
+                store.forgetEchoed(id)
+            } else if state == "pending" {
+                retryOutboxSoon(key.group)
+            } else {
                 store.bringBackEchoed(id) {
                     $0.state = .failed
                     $0.mayHaveArrived = true

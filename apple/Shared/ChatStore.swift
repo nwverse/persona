@@ -3202,10 +3202,10 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// slack for the computer's clock), with its text — when the page cut a long one, its start. An older message with
     /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone. Nor is any item one that
     /// never left this device (`dispatched`): the same words typed on the computer while the phone was offline took it for
-    /// arrived, and it was never sent.
+    /// arrived, and it was never sent. Nor one the hub refused with nothing typed: its bubble is where Retry is.
     static func arrived(_ p: PendingMessage, as item: Item) -> Bool {
         if let tied = tied(item, to: p.id) { return tied }
-        if p.dispatched == false { return false }
+        if p.dispatched == false || p.refused == true { return false }
         guard item.role == "user", item.kind == .text, Injected.of(item) == nil, MessageSource.of(item) == nil else { return false }
         if let created = p.createdAt, let ts = item.ts, ts < created.addingTimeInterval(-120) { return false }
         guard item.fullSize != nil else { return same(item.text ?? "", p.text) }
