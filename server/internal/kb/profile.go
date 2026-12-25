@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,7 +181,15 @@ func (s *Store) putProfile(pid, writer string, p *PersonProfile, now time.Time, 
 		}
 		delete(all, writer)
 	} else {
-		all[writer], _ = json.Marshal(storedProfile{Profile: cleanProfile(*p), At: now.UTC()})
+		cleaned := cleanProfile(*p)
+		if before != nil && replayEdit.opID == "" {
+			beforeJSON, _ := json.Marshal(cleanProfile(*before))
+			afterJSON, _ := json.Marshal(cleaned)
+			if bytes.Equal(beforeJSON, afterJSON) {
+				return before, nil
+			}
+		}
+		all[writer], _ = json.Marshal(storedProfile{Profile: cleaned, At: now.UTC()})
 	}
 	if err := replayEdit.mark(all); err != nil {
 		return before, err

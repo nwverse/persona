@@ -415,15 +415,17 @@ func (e *Engine) archiveChat(ctx context.Context, src Source, sc SourceChat) (in
 // compression wrote meanwhile stays. c gets the chat as written.
 func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) error {
 	e.Store.chatMu.Lock()
-	defer e.Store.chatMu.Unlock()
 	if err := e.Store.recoverIngest(c.ID); err != nil {
+		e.Store.chatMu.Unlock()
 		return err
 	}
 	cur, ok := e.Store.Chat(c.ID)
+	prevName := ""
 	if !ok {
 		cur = c
 		cur.Messages, cur.Pending = 0, 0
 	} else {
+		prevName = cur.Name
 		cur.Name, cur.Kind = c.Name, c.Kind
 		cur.Mine = cur.Mine || c.Mine
 		for _, p := range c.People {
@@ -440,10 +442,21 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 		cur.LastAt = listed
 	}
 	if err := e.Store.PutChat(cur); err != nil {
+		e.Store.chatMu.Unlock()
 		return err
 	}
 	*c = *cur
+	people := slices.Clone(c.People)
+	renamedGroup := ok && c.Kind == "group" && prevName != "" && c.Name != prevName
+	e.Store.chatMu.Unlock()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	if renamedGroup {
+		for _, pid := range people {
+			if fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+				e.WritePersonSummary(pid)
+			}
+		}
+	}
 	return nil
 }
 
@@ -706,6 +719,10 @@ func extOf(media, typ string) string {
 	return ""
 }
 
+// personLastSeenRefreshInterval bounds how often a person's meta.json is rewritten solely to advance LastSeen
+// when no substantive field (name, chats, connector, handles) changed.
+const personLastSeenRefreshInterval = 24 * time.Hour
+
 // notePerson links the sender and the chat both ways. The person is read again and written under personMu
 // (updatePerson), so another writer's chats, projects or tags are kept.
 func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
@@ -724,6 +741,7 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 	}
 	pid := PersonID(source, m.SenderID)
 	linked := false
+	summaryInputChanged := false
 	create := func() *Person {
 		return &Person{ID: pid, Source: source, SourceID: m.SenderID, Name: m.SenderName, Connector: c.Connector}
 	}
@@ -761,14 +779,26 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 			p.LastSeen = m.At
 		}
 		e.addHandles(pid, m.SenderHandles)
+		derivedScored := false
+		if (!p.Persisted || len(p.Chats) != before) && !p.Locked && p.Status != "ignored" && p.Importance == "" &&
+			c.Kind != "dm" && c.Kind != "mail" && (c.Importance != "" || c.Relevance > 0) {
+			if imp, rel, fromDirect, ok := e.Store.derivePersonTagging(p); ok && !fromDirect {
+				p.Importance, p.Relevance, p.TaggedAt = imp, rel, e.now().UTC()
+				derivedScored = true
+			}
+		}
+		summaryInputChanged = nameChanged || len(p.Chats) != before || derivedScored
 		// Only write when something a reader cares about changed (not on every message of a busy group).
-		return !p.Persisted || attributed || nameChanged || len(p.Chats) != before || p.LastSeen.Sub(seen) > time.Hour
+		return !p.Persisted || attributed || nameChanged || len(p.Chats) != before || p.LastSeen.Sub(seen) >= personLastSeenRefreshInterval
 	})
 	if linked {
 		c.People = addUnique(c.People, pid)
 	}
 	if written && err == nil {
 		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		if summaryInputChanged && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			e.WritePersonSummary(pid)
+		}
 	}
 }
 
