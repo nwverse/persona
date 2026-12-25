@@ -1177,7 +1177,7 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if reread {
 				e.items = dropProjectedTail(e.items, floor, to)
 			}
-			e.items = mergeItems(e.items, items, intOf(p.span.toSeq))
+			e.items = mergeItems(e.items, itemsAfter(items, e.coveredFrom), intOf(p.span.toSeq))
 			if to >= e.coveredTo {
 				e.coveredTo = to
 				e.atEnd = atEnd
@@ -1233,7 +1233,7 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if reread {
 				e.items = dropProjectedTail(e.items, floor, to)
 			}
-			e.items = mergeItems(e.items, items, e.coveredTo)
+			e.items = mergeItems(e.items, itemsAfter(items, from), e.coveredTo)
 			e.coveredFrom = from
 			e.older = e.older || older
 			if to >= e.coveredTo {
@@ -1249,6 +1249,7 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			return
 		}
 	}
+	items = itemsAfter(items, from)
 	created := &entry{
 		key: key, history: p.span.history, rev: session.rev, clear: clear,
 		items: items, coveredFrom: from, coveredTo: to, older: older, atEnd: atEnd,
@@ -1458,6 +1459,13 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 		start--
 	}
 	return cloneItems(all[start:end]), start > 0
+}
+
+// itemsAfter are the items of an after_seq page an entry covering what follows from can hold. The page may also bring
+// lines from before that place, written again since (a call of an Orca chat that has ended, #41364); the entry has nothing
+// of what lies between, and would serve them as the lines right before its own.
+func itemsAfter(items []proto.Item, from int) []proto.Item {
+	return slices.DeleteFunc(items, func(it proto.Item) bool { return it.Seq <= from })
 }
 
 func filterBefore(items []proto.Item, before int) []proto.Item {
