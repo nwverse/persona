@@ -480,8 +480,8 @@ and `SideSessionsShotsTest` (the control, the ⋯ row and the sheet in Glass, Br
 ## Bots (#41195)
 
 Who it serves: people who talk to the bots on their computers every day (an Orca bot: a name, a chat that stays, work it
-does on its own), so that one is a tap away and says what it needs. The same section as the web sidebar's and the
-iPhone's Bots page draw, from the same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
+does on its own), so that one is a tap away and says what it needs. The web's sidebar and the iPhone's Bots page draw the
+same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
 
 - **Where**: on top of the Agents list, under Needs you and above Pinned and the computers, on the phone's page, in the
   separate list and in the merged sidebar. It ships hidden, as every new entry (`docs/architecture/core-ui-governance.md`):
@@ -513,7 +513,8 @@ iPhone's Bots page draw, from the same rows (docs/protocol/protocol.md "Personal
   group's suffix and the bot's own id, which its hue goes by, left as it is.
 - Tests: `AgentBotsContractTest`, `HttpAgentBotsTest`, `AgentBotsRepositoryTest`, `AgentBotsTest` (`core:domain`),
   `AgentsBotsTest`, `AgentsBotsUiTest`, `GroupAgentBotsTest`; screenshots `AgentsBotsShotsTest` (every style, light and dark,
-  phone and wide window, folded, one bot and twelve, zh-Hans and ja, large text, in `build/bots-shots/`).
+  phone and wide window, folded, one bot and twelve, one without an open chat, zh-Hans and ja, large text, in
+  `build/bots-shots/`).
 
 ## Orca worktrees: create, rename and delete (#17054)
 
