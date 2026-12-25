@@ -93,6 +93,9 @@ func (f *spaceNamesHub) start() {
 		f.t.Fatal(err)
 	}
 	app.SetReadLimit(4 << 20)
+	if _, _, err := app.Read(ctx); err != nil { // its hello: from here on it gets every event
+		f.t.Fatal(err)
+	}
 	go func() {
 		for {
 			_, raw, err := app.Read(ctx)
