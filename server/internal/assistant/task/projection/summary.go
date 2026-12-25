@@ -26,6 +26,8 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
 		EffectiveDirectionID:   wireids.ConversationID(facts.EffectiveDirectionID),
 		EffectiveDirectionName: facts.EffectiveDirectionName,
+		Origin:                 wireids.ConversationID(facts.Origin),
+		Supervisor:             supervisorOf(facts),
 		AskPending:             facts.Ask != nil,
 		Quiet:                  facts.Quiet,
 		Priority:               priorityOf(facts.Priority),
@@ -48,6 +50,14 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		task.Needs = needsOf(view)
 	}
 	return task
+}
+
+// supervisorOf reports the conversation supervising the task, or the empty id when none does.
+func supervisorOf(facts *todoview.Facts) wireids.ConversationID {
+	if facts.Supervision == nil {
+		return ""
+	}
+	return wireids.ConversationID(facts.Supervision.Supervisor)
 }
 
 // WithoutEffectiveDirections returns summary with the board-resolved direction pair removed. The Core list route

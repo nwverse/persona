@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -384,6 +385,25 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted bool) GateDecisio
 			}
 			if strings.EqualFold(key, settings.OutboundUserConfirmKey) {
 				return "", "outbound_user_confirm_owner_approval_required"
+			}
+		}
+		if strings.EqualFold(key, settings.PermissionTierKey) {
+			val := bytes.TrimSpace(it.Value)
+			after := strings.TrimSpace(it.After)
+			if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+				var next string
+				if err := json.Unmarshal(val, &next); err != nil {
+					return "", "unparseable_settings_payload"
+				}
+				if dispatchcap.RequiresOwnerConfirmation(dispatchcap.NormalizePermissionTier(next)) {
+					return "", "permission_tier_escalation_forbidden"
+				}
+			}
+			if after != "" && dispatchcap.RequiresOwnerConfirmation(dispatchcap.NormalizePermissionTier(after)) {
+				return "", "permission_tier_escalation_forbidden"
+			}
+			if action != "get" && action != "reset" && (len(val) == 0 || bytes.Equal(val, []byte("null"))) && after == "" {
+				return "", "permission_tier_target_missing"
 			}
 		}
 		if strings.EqualFold(key, settings.OrchestrationPolicyKey) {

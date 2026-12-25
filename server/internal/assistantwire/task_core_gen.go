@@ -365,6 +365,11 @@ type TaskSummary struct {
 	EffectiveDirectionID wireids.ConversationID `json:"effective_direction_id,omitempty"`
 	// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
 	EffectiveDirectionName string `json:"effective_direction_name,omitempty"`
+	// The conversation that started the task, when it has one. Absent for a task started outside a conversation and from
+	// an older manager.
+	Origin wireids.ConversationID `json:"origin,omitempty"`
+	// The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older manager.
+	Supervisor wireids.ConversationID `json:"supervisor,omitempty"`
 	// Whether the task currently has an open ask awaiting the owner.
 	AskPending bool `json:"ask_pending,omitempty"`
 	// Whether the task is muted from supervision and digest nudges, aligned with PUT /api/v1/tasks/{id}/quiet and the
