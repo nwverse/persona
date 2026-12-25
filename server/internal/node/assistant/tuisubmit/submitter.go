@@ -195,7 +195,9 @@ func (s *Submitter) typePrompt(ctx context.Context, text, marker string) error {
 	err := s.typeText(ctx, text)
 	// Bound silence (including a missing transcript) from confirmation,
 	// so an input arriving later does not start a fresh grace period.
-	s.deadline = time.Now().Add(12 * time.Second)
+	// Thinking can outlast submit confirmation without producing a reply.
+	// Allow a longer first step but never wait for a whole silent turn.
+	s.deadline = time.Now().Add(30 * time.Second)
 	if err != nil {
 		s.tr.pending.CompareAndSwap(pending, nil)
 	}

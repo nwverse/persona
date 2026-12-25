@@ -23,10 +23,11 @@ func outputSubmitter(j *tuisubmit.InputJournal, tr *tuisubmit.Translator, typeTe
 
 func TestTUIFirstOutput(t *testing.T) {
 	for name, row := range map[string]string{
-		"text":    firstTextRow,
-		"tool":    `{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}`,
-		"end":     `{"type":"system","subtype":"turn_duration"}`,
-		"timeout": "",
+		"text":          firstTextRow,
+		"tool":          `{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}`,
+		"end":           `{"type":"system","subtype":"turn_duration"}`,
+		"timeout":       "",
+		"long_thinking": firstTextRow,
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -55,8 +56,16 @@ func TestTUIFirstOutput(t *testing.T) {
 				if len(typed) != 1 {
 					t.Fatalf("Claude can combine both inputs before the first output, leaving input 1 without a reply: %v", typed)
 				}
+				if name == "long_thinking" {
+					tr.Row([]byte(`{"type":"assistant","message":{"content":[{"type":"thinking"}]}}`))
+					time.Sleep(24 * time.Second)
+					synctest.Wait()
+					if len(typed) != 1 {
+						t.Fatalf("thinking alone released the next paste: %v", typed)
+					}
+				}
 				if row == "" {
-					time.Sleep(12*time.Second - time.Millisecond)
+					time.Sleep(30*time.Second - time.Millisecond)
 					synctest.Wait()
 					if len(typed) != 1 {
 						t.Fatal("released early")
@@ -80,7 +89,7 @@ func TestTUIFirstOutput(t *testing.T) {
 }
 
 func TestTUIFirstOutputLifecycle(t *testing.T) {
-	for _, action := range []string{"stop", "restart", "delete", "output", "queued"} {
+	for _, action := range []string{"stop", "stop_exit", "restart", "delete", "output", "queued"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "inputs.json")
@@ -121,16 +130,19 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					t.Fatalf("staged before %s: %v", action, typed)
 				}
 				switch action {
-				case "stop":
+				case "stop", "stop_exit":
 					if err := tuisubmit.StopInputs(path, time.Now()); err != nil {
 						t.Fatal(err)
+					}
+					if action == "stop_exit" {
+						cancel()
 					}
 				case "restart":
 					cancel()
 				case "delete":
 					tuisubmit.ReleaseInput(path, second)
 				}
-				if action != "restart" {
+				if action != "restart" && action != "stop_exit" {
 					tr.Row([]byte(firstTextRow))
 				}
 				synctest.Wait()
@@ -140,7 +152,7 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					if action == "stop" {
 						want = tuisubmit.ErrInputStopped
 					}
-					if action == "restart" {
+					if action == "restart" || action == "stop_exit" {
 						want = context.Canceled
 					}
 					if err != want {
@@ -148,6 +160,12 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					}
 				default:
 					t.Fatal("still waiting")
+				}
+				if action == "stop_exit" {
+					replay, _, err := j.Recover(t.Context())
+					if err != nil || len(replay) != 0 {
+						t.Fatalf("replayed after stop: %d, error %v", len(replay), err)
+					}
 				}
 				if action == "restart" {
 					replay, _, err := j.Recover(t.Context())
@@ -217,6 +235,29 @@ func TestTUIBusyPairReplies(t *testing.T) {
 		}
 		if replies["1"] != 1 || replies["2"] != 1 {
 			t.Fatalf("combined requests left an empty response: reply counts %v", replies)
+		}
+	})
+}
+
+func TestTUIFirstOutputWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		s := outputSubmitter(nil, tuisubmit.NewTranslator(), func(context.Context, string) error {
+			calls++
+			if calls == 1 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		})
+		if err := s.Submit(t.Context(), tuisubmittest.Line("one"), 1, false); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := s.Submit(t.Context(), tuisubmittest.Line("two"), 2, false); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 || time.Since(start) != 0 {
+			t.Fatalf("after a failed write: %d calls, waited %v", calls, time.Since(start))
 		}
 	})
 }
