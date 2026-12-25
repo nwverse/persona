@@ -140,6 +140,22 @@ describe("Full view frame writer", () => {
     expect(h.onParsed).toHaveBeenCalledWith(1);
   });
 
+  it("allows a replacement stream to acknowledge after finish without a reset", () => {
+    const h = harness();
+    h.writer.push(bytes("old-1"));
+    h.writer.push(bytes("old-2"));
+    h.writer.finish();
+    h.finish(); // in-flight batch retired by the generation bump
+    h.finish(); // drained tail, never acknowledged
+    expect(h.onParsed).not.toHaveBeenCalled();
+
+    // A replacement view can reuse the writer without an explicit reset (hello/resize reopen).
+    h.writer.push(bytes("new"));
+    h.finish();
+    expect(h.onParsed).toHaveBeenCalledTimes(1);
+    expect(h.onParsed).toHaveBeenCalledWith(3);
+  });
+
   it("dispose after finish is safe and never acknowledges the flushed tail", () => {
     const h = harness();
     h.writer.push(bytes("a"));

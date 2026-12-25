@@ -1,12 +1,14 @@
-//go:build windows && (!node_shard || node_codex)
+//go:build windows
 
-package node
+package codexstart_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
 
 func TestWindowsBundledCodexCLIChoosesNewestBuild(t *testing.T) {
@@ -38,7 +40,7 @@ func TestWindowsBundledCodexCLIChoosesNewestBuild(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "5555555555555555", "codex.exe"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := bundledCodexAppCLI(); got != want {
+	if got := codexstart.BundledAppCLI(); got != want {
 		t.Fatalf("bundled CLI = %q, want %q", got, want)
 	}
 }
@@ -47,7 +49,7 @@ func TestWindowsBundledCodexCLIHasNoUnverifiedFallback(t *testing.T) {
 	for _, local := range []string{"", "relative", t.TempDir()} {
 		t.Run(local, func(t *testing.T) {
 			t.Setenv("LOCALAPPDATA", local)
-			if got := bundledCodexAppCLI(); got != "" {
+			if got := codexstart.BundledAppCLI(); got != "" {
 				t.Fatalf("unexpected CLI: %q", got)
 			}
 		})

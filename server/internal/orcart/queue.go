@@ -3,6 +3,7 @@ package orcart
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -27,41 +28,34 @@ const (
 	SteerQueue  = "queue"
 )
 
-// queuePage is what a history page says of the chat's queue.
+// queuePage is what a history page says of the chat's queue, read as the journal's rows are: a field of another shape than
+// the one known here (a newer Orca's) counts as empty, and never costs the chat its head.
 type queuePage struct {
-	QueuedMessages []struct {
-		MessageID string `json:"messageId"`
-		// Unattended: no person typed it here (another agent's mail, a scheduled run). Origin says so too, for a message
-		// Orca wrote for a person (a bot's first one, a card's answer).
-		Unattended bool `json:"unattended"`
-		Body       struct {
-			JournalBody
-			Origin string `json:"origin"`
-		} `json:"body"`
-	} `json:"queuedMessages"`
-	Submissions []struct {
-		ClientMessageID string  `json:"clientMessageId"`
-		QueuedMessageID string  `json:"queuedMessageId"` // the waiting message it was
-		DispatchState   string  `json:"dispatchState"`
-		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it up
-		// HandedOverAt is when the agent got it, on an Orca that keeps note of that (HandoverRecorded).
-		HandoverRecorded bool    `json:"handoverRecorded"`
-		HandedOverAt     float64 `json:"handedOverAt"`
-	} `json:"submissions"`
-	LatestTurn *struct {
-		Turn struct {
-			State     string  `json:"state"`
-			StartedAt float64 `json:"startedAt"`
-		} `json:"turn"`
-	} `json:"latestTurn"`
+	QueuedMessages json.RawMessage `json:"queuedMessages"`
+	Submissions    json.RawMessage `json:"submissions"`
+	LatestTurn     json.RawMessage `json:"latestTurn"`
+}
+
+func readLoosely(raw json.RawMessage, v any) {
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, v) // goes on after a value of another shape
+	}
 }
 
 // waiting are the messages people typed that wait, in the order Orca sends them.
 func (p queuePage) waiting() []JournalItem {
+	var cards []struct {
+		MessageID string `json:"messageId"`
+		// Unattended: no person typed it here (another agent's mail, a scheduled run). The body's origin says so too, for a
+		// message Orca wrote for a person (a bot's first one, a card's answer).
+		Unattended bool        `json:"unattended"`
+		Body       JournalBody `json:"body"`
+	}
+	readLoosely(p.QueuedMessages, &cards)
 	var out []JournalItem
-	for _, m := range p.QueuedMessages {
+	for _, m := range cards {
 		if m.MessageID != "" && !m.Unattended && m.Body.Origin == "" {
-			out = append(out, JournalItem{ItemID: m.MessageID, Body: m.Body.JournalBody})
+			out = append(out, JournalItem{ItemID: m.MessageID, Body: m.Body})
 		}
 	}
 	return out
@@ -72,11 +66,28 @@ func (p queuePage) waiting() []JournalItem {
 // holds the message (the turn ends first, or the agent starts) or gave it to the turn that runs, which reads it when it
 // gets there. False: the agent starts a turn with it.
 func (p queuePage) taken() map[string]bool {
+	var submissions []struct {
+		ClientMessageID string  `json:"clientMessageId"`
+		QueuedMessageID string  `json:"queuedMessageId"` // the waiting message it was
+		DispatchState   string  `json:"dispatchState"`
+		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it up
+		// HandedOverAt is when the agent got it, on an Orca that keeps note of that (HandoverRecorded).
+		HandoverRecorded bool    `json:"handoverRecorded"`
+		HandedOverAt     float64 `json:"handedOverAt"`
+	}
+	var latest struct {
+		Turn struct {
+			State     string  `json:"state"`
+			StartedAt float64 `json:"startedAt"`
+		} `json:"turn"`
+	}
+	readLoosely(p.Submissions, &submissions)
+	readLoosely(p.LatestTurn, &latest)
 	out := map[string]bool{}
-	for _, s := range p.Submissions {
+	for _, s := range submissions {
 		if s.DispatchState == "pending" {
 			held := s.HandoverRecorded && s.HandedOverAt == 0
-			joins := p.LatestTurn != nil && p.LatestTurn.Turn.State == "running" && p.LatestTurn.Turn.StartedAt < s.SubmittedAt
+			joins := latest.Turn.State == "running" && latest.Turn.StartedAt < s.SubmittedAt
 			out[cmp.Or(s.QueuedMessageID, s.ClientMessageID)] = held || joins
 		}
 	}

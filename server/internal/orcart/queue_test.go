@@ -136,6 +136,32 @@ func TestQueuedMessagesAreChanged(t *testing.T) {
 	}
 }
 
+// A field of another shape than the one known here costs neither the chat's head nor the other messages.
+func TestAQueueOfANewerOrcaIsRead(t *testing.T) {
+	c, f, _ := queueClient(t, orcart.SteerInject)
+	text := func(s string) map[string]any {
+		return map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": s}}}
+	}
+	odd := text("odd")
+	odd["from"], odd["command"] = "somebody", []any{1}
+	page := map[string]any{"epoch": "ep-1", "fence": 2, "working": true,
+		"queuedMessages": []any{map[string]any{"messageId": "a", "body": odd}, 7, map[string]any{"messageId": "b", "position": "first", "body": text("plain")}},
+		"submissions":    []any{map[string]any{"clientMessageId": "c", "dispatchState": "pending", "submittedAt": "now"}},
+		"latestTurn":     []any{}}
+	f.Handle("agentSession.history", func(map[string]any) any { return map[string]any{"ok": true, "page": page} })
+	hd, err := c.Head(context.Background(), chat)
+	if err != nil || !hd.Working || hd.Fence != 2 || len(hd.Taken) != 1 {
+		t.Fatalf("head %+v, %v", hd, err)
+	}
+	if ids, words := waiting(t, c); !slices.Equal(ids, []string{"a", "b"}) || !slices.Equal(words, []string{"odd", "plain"}) {
+		t.Fatalf("waiting %v %v", ids, words)
+	}
+	page["queuedMessages"], page["submissions"] = map[string]any{"count": 2}, "none"
+	if hd, err := c.Head(context.Background(), chat); err != nil || len(hd.Queue) != 0 || len(hd.Taken) != 0 {
+		t.Fatalf("head %+v, %v", hd, err)
+	}
+}
+
 // Where the agent takes a message into its turn, one it was given there is on its way until the agent has read it.
 func TestAMessageGivenToTheTurnIsOnItsWay(t *testing.T) {
 	c, _, q := queueClient(t, orcart.SteerInject)

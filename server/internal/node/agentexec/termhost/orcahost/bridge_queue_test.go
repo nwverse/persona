@@ -352,6 +352,39 @@ func TestOrcaChatQueueEditHandsOverWhatItTookOut(t *testing.T) {
 	}
 }
 
+// A message too long for a page stays one, and whole: in the list of those that wait, and when it is taken back to be
+// written again. A rewind finds it by all of its words and by those a page shows, and hands back all of them either way.
+func TestOrcaChatLongMessageStaysWhole(t *testing.T) {
+	long := strings.Repeat("Every word of this line counts.\n", 1000) + "So does the last one."
+	o := orcaisotest.NewChats(t)
+	q := o.Queue(codexChat, orcart.SteerInject)
+	q.Run()
+	q.Type("a", long)
+	r := runBridge(t, o, 20*time.Millisecond)
+	r.shows(t, codexChat, long)
+	var taken struct{ Queue []string }
+	answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{}, "expected_queue": []string{long}})
+	if _ = json.Unmarshal([]byte(answer), &taken); !slices.Equal(taken.Queue, []string{long}) {
+		t.Fatalf("taken back it is %d messages in %d bytes, %q", len(taken.Queue), len(answer), refused)
+	}
+
+	q.Type("b", long)
+	q.End()
+	o.Fake.Handle("agentSession.rewind", func(map[string]any) any { return map[string]any{"ok": true, "value": map[string]any{}} })
+	var page struct{ Items []proto.Item }
+	answer, _ = r.ask(t, "session.items", map[string]any{"session_id": codexChat})
+	if _ = json.Unmarshal([]byte(answer), &page); len(page.Items) != 1 || page.Items[0].FullSize != len(long) || len(page.Items[0].Text) >= len(long) {
+		t.Fatalf("the page has %d items in %d bytes", len(page.Items), len(answer))
+	}
+	for i, prompt := range []string{long, page.Items[0].Text} {
+		var back struct{ Prompt string }
+		answer, refused = r.ask(t, "session.rewind", map[string]any{"session_id": codexChat, "prompt": prompt, "occurrence": 1, "prompts_after": 0})
+		if _ = json.Unmarshal([]byte(answer), &back); back.Prompt != long || o.Fake.Count("agentSession.rewind") != i+1 {
+			t.Fatalf("a rewind by %d of %d bytes hands back %d, %q", len(prompt), len(long), len(back.Prompt), refused)
+		}
+	}
+}
+
 // stop is Stop pressed in the Codex chat.
 func stop(t *testing.T, o *orcaisotest.Chats) {
 	t.Helper()

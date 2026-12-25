@@ -109,7 +109,8 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 		}
 	}
 	for _, m := range hd.Queue {
-		r := orcaQueued{id: m.ItemID, text: orcaUserText(m.Body)}
+		text, _ := promptText(m, true)
+		r := orcaQueued{id: m.ItemID, text: text}
 		for _, block := range m.Body.Blocks {
 			if block.Path != "" {
 				r.images = append(r.images, block.Path)

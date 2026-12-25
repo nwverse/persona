@@ -30,7 +30,8 @@ type Chats struct {
 	Title, Preview string
 	Provider       string                       // the Claude chat's Claude session ("" before its first message)
 	Tabs           []any                        // chat tabs beyond the listed chats' (session.tabs.listAll)
-	Journal        []any                        // the Codex chat's journal rows
+	Journal        []any                        // the Codex chat's journal rows, raw: every page has them all
+	work           *orcarttest.Journal          // the Codex chat's journal as Orca writes one (CodexWorks); Journal then is not used
 	queues         map[string]*orcarttest.Queue // the chats whose messages Queue follows, by session
 }
 
@@ -136,6 +137,11 @@ func NewChats(t *testing.T) *Chats {
 			}
 			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: o.Provider}}
 		case CodexID:
+			if o.work != nil {
+				reply := o.work.History(p)
+				reply["providerSession"] = &fakeProviderSession{Key: "session_id", ID: CodexThread}
+				return reply
+			}
 			page.Items = o.Journal
 			page.LiveCursor = &fakeCursor{Epoch: "ep-1", Sequence: int64(len(o.Journal) * 2)}
 			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: CodexThread}}
@@ -210,6 +216,33 @@ func (o *Chats) Queue(session, steering string) *orcarttest.Queue {
 	})
 	o.trees()
 	return q
+}
+
+// CodexWorks gives the Codex chat an exchange as Orca writes it, tool calls and file changes in rows of their own: a
+// command, an edit, a command that failed, and one that printed output; and how full its context is.
+func (o *Chats) CodexWorks(output string) {
+	j := orcarttest.NewJournal("ep-1")
+	words := func(role, text string) orcarttest.Params {
+		return orcarttest.Params{"kind": "message", "role": role, "blocks": []any{orcarttest.Params{"type": "text", "text": text}}}
+	}
+	command := func(id, line, output string, code int) {
+		j.Write("item-"+id, orcarttest.Params{"kind": "tool-call", "callId": id, "name": "shell", "input": orcarttest.Params{"command": "/bin/bash -lc '" + line + "'", "cwd": "/w/app"},
+			"state": "completed", "exitCode": code, "durationMs": 1200, "output": output})
+	}
+	j.Write("u-1", words("user", "Move the port to 8080"))
+	command("c-1", "grep -rn 80 .", "main.go:3:const Port = 80", 0)
+	j.Write("item-d-1", orcarttest.Params{"kind": "diff", "path": "/w/app/main.go", "patch": "@@ -3 +3 @@\n-const Port = 80\n+const Port = 8080\n"})
+	command("c-2", "go vet ./...", "no such flag", 1)
+	command("c-3", "go test ./...", output, 0)
+	j.Write("a-1", words("assistant", "The port is 8080 now."))
+	o.mu.Lock()
+	o.work = j
+	o.mu.Unlock()
+	o.Fake.SetJournal(CodexID, j)
+	o.Fake.Handle("agentSession.options", func(orcarttest.Params) any {
+		return orcarttest.Params{"current": orcarttest.Params{"model": "gpt-6.2-sol"}, "contextUsage": orcarttest.Params{"current": orcarttest.Params{
+			"used": orcarttest.Params{"kind": "report", "usedTokens": 52000, "windowTokens": 258400}}}}
+	})
 }
 
 func (o *Chats) trees() {
