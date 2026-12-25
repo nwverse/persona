@@ -124,6 +124,8 @@ export function useMeetingCompanionLive(
     }
     if (live.private_ask_mode === "direct" || live.private_ask_mode === "main_chat") {
       setPrivateAskMode(live.private_ask_mode);
+    } else if (typeof live.private_ask_enabled !== "boolean") {
+      setPrivateAskMode("main_chat"); // a server that knows no direct answers sends the questions to the main chat
     }
     setLoaded(true);
   }, []);

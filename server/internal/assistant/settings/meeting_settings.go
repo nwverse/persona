@@ -155,6 +155,15 @@ func MeetingCompanionProjection(c MeetingCompanionSettings) MeetingCompanionView
 	}
 }
 
+// MeetingCompanionProjectionWhen is the projection when the recording writer in use has these features, else nil: a
+// client then shows no switch for them, as with an older hub.
+func MeetingCompanionProjectionWhen(has bool, c MeetingCompanionSettings) *MeetingCompanionView {
+	if !has {
+		return nil
+	}
+	return new(MeetingCompanionProjection(c))
+}
+
 // CleanMeetingExplainerContext trims whitespace, normalizes newlines, and enforces the rune limit.
 func CleanMeetingExplainerContext(raw string) (string, error) {
 	s := strings.ReplaceAll(raw, "\r\n", "\n")

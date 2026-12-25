@@ -1483,7 +1483,7 @@ type assistantView struct {
 	MeetingLimitMinutes int  `json:"meeting_limit_minutes"`
 	MeetingQuietAutoEnd bool `json:"meeting_quiet_auto_end"`
 	MeetingRoomWebRead  bool `json:"meeting_room_web_read"`
-	assistantwire.MeetingCompanionView
+	*assistantwire.MeetingCompanionView
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1649,7 +1649,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
-		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
+		MeetingCompanionView:       settings.MeetingCompanionProjectionWhen(s.RecordingRuntime().RoutesControlled(), v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
