@@ -863,4 +863,43 @@ extension EchoedSendFailureTests {
         #expect(!told.delivered && told.error == AppModel.mayHaveArrived, "\(told.error ?? "nothing")")
         #expect(hub.sent("POST", messages).count == (stop == "a proxy refuses it" ? 2 : 1))
     }
+
+    /// A hand-off whose first answer says nothing final, and how it ends afterwards by itself. Each time the sheet has to follow it:
+    /// said to have failed, it was sent again.
+    @Test(arguments: ["held for later", "sent after an effort change", "refused by a proxy after a gap", "deleted in the chat"])
+    func aHandOffIsFollowedToItsEnd(end: String) async throws {
+        let hub = FakeHub(), gate = Gate(), receipts = Receipts()
+        gate.answers = false
+        hub.on("POST", messages) { request in
+            receipts.posted.append((request.headers[OpRetry.header] ?? "").lowercased())
+            switch (end, receipts.posted.count) {
+            case ("held for later", 2...): return Data(#"{"ok":true,"delivered":"later"}"#.utf8)
+            case ("sent after an effort change", 1):
+                throw APIError(status: 409, message: "Effort is changing", fields: ["code": "effort_change_pending", "delivered": "none", "effort": "high"])
+            case ("sent after an effort change", _): return Data(#"{"ok":true}"#.utf8)
+            case ("refused by a proxy after a gap", 1): throw URLError(.timedOut) // the send tries again by itself
+            case ("refused by a proxy after a gap", _): throw APIError(status: 403, message: "Forbidden")
+            default: throw Self.noAnswer
+            }
+        }
+        let (model, _) = try await connected(hub, gate, row: ["effort": .string("high")])
+        defer { finish(model) }
+        var result: InboxHandOffModel.AgentSendResult?
+        let sending = Task { @MainActor in result = await model.sendForHandOff(key, text: "继续") }
+        defer { sending.cancel() }
+        try await until { !receipts.posted.isEmpty && model.chat(key).pending.first?.state != .sending }
+        if end == "deleted in the chat" { model.discard(key, try #require(model.chat(key).pending.first)) }
+        try await until {
+            model.flushOutbox()
+            return result != nil
+        }
+        let told = try #require(result)
+        switch end {
+        case "held for later": #expect(told.delivered && told.kept && !told.filed)
+        case "sent after an effort change":
+            #expect(told.delivered && !told.kept, "\(told.error ?? "nothing")")
+            #expect(receipts.posted.count == 2 && Set(receipts.posted).count == 2, "\(receipts.posted)")
+        default: #expect(!told.delivered && told.error == AppModel.mayHaveArrived, "\(told.error ?? "nothing")")
+        }
+    }
 }

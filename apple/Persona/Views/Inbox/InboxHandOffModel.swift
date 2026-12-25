@@ -702,10 +702,11 @@ extension AppModel {
         var lastFailed: PendingMessage?
         while !Task.isCancelled {
             var current = chat(key).pending.first { $0.id == tracked.id }
-            if current == nil, followRetries {
-                // An uncertain retry stays sending while its old receipt is checked, and can fail and change id between
-                // polls. Keep the original immutable identity as the fallback so recognition never depends on observing
-                // failed. Never pick between duplicates: an unrelated matching message is not evidence of this hand-off.
+            if current == nil {
+                // The outbox sends one refused for an effort change again under a new id. An uncertain retry stays sending while
+                // its old receipt is checked, and can fail and change id between polls. Keep the original immutable identity as
+                // the fallback so recognition never depends on observing failed. Never pick between duplicates: an unrelated
+                // matching message is not evidence of this hand-off.
                 let identity = tracked.state == .failed ? tracked : lastFailed ?? msg
                 let candidates = chat(key).pending.filter {
                     $0.id != identity.id && $0.createdAt == identity.createdAt && $0.text == identity.text && $0.images == identity.images
@@ -728,10 +729,13 @@ extension AppModel {
                 }
             } else if echoed[key]?.contains(where: { $0.id == tracked.id }) == true {
                 // the chat has its words and its request is still out: how that ends says whether it went
+            } else if !followRetries, keptSends.contains(tracked.id) {
+                return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true)
             } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)
             } else {
-                return .failed() // discarded by the user or reset with its hub
+                // Discarded by the user or reset with its hub; a try of it may have gone before.
+                return .failed(tracked.dispatched == true && tracked.refused != true ? Self.mayHaveArrived : nil)
             }
             try? await Task.sleep(for: .milliseconds(50))
         }

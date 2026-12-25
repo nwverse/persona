@@ -299,10 +299,10 @@ extension AppModel {
             return .failed
         } catch {
             // A dialog open, say. Without a word of delivery only on the first try: an earlier one without an answer may have gone.
-            if (error as? APIError)?.fields["delivered"] == "none" || tries == 1 && error.typedNothing {
-                markRefused(key, msg.id, code: (error as? APIError)?.code)
-            }
-            noteFailure(key, msg.id, InboxHandOffModel.mayHaveGone(error) ? Self.mayHaveArrived : error.shown ?? error.localizedDescription)
+            let refused = (error as? APIError)?.fields["delivered"] == "none"
+            if refused || tries == 1 && error.typedNothing { markRefused(key, msg.id, code: (error as? APIError)?.code) }
+            let mayHaveGone = InboxHandOffModel.mayHaveGone(error) || tries > 1 && !refused
+            noteFailure(key, msg.id, mayHaveGone ? Self.mayHaveArrived : error.shown ?? error.localizedDescription)
             show(error)
             return .failed
         }
@@ -313,6 +313,7 @@ extension AppModel {
         chat(key).settleSendFeedback(id, state: SendOutcome.kept.state) // no Processing left hanging (`settleSend` finds no bubble)
         chat(key).pending.removeAll { $0.id == id }
         forgetEchoed(key, id)
+        keptSends.insert(id)
         saveOutbox()
         guard let kept else { return }
         patchListedSession(key) { row in

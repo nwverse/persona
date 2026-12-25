@@ -1055,6 +1055,8 @@ final class AppModel {
     /// out. It may be their copy, or the same words from a little earlier that the app had not read yet: how the send ends
     /// says which (`settleEchoed`). Not drawn; in the outbox like the others.
     @ObservationIgnored var echoed: [SessionKey: [PendingMessage]] = [:]
+    /// Messages the hub took to send by itself later (`keptUndelivered`), for whoever still follows one by its id.
+    @ObservationIgnored var keptSends: Set<UUID> = []
     /// One selective shell-question resend per conversation; ordinary outbox flushing remains independent.
     @ObservationIgnored var resendingShellStarts = Set<SessionKey>()
     #if DEBUG
