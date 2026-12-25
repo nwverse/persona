@@ -183,6 +183,13 @@ func TestEvaluateNoGitPushMergeEnforced(t *testing.T) {
 		"ghx api -XPUT /repos/o/r/pulls/123/merge",
 		"gh api --method=PUT repos/o/r/pulls/123/merge",
 		"gh api repos/o/r/pulls/123/merge -f merge_method=squash",
+		"gh api -X PUT repos/o/r/pulls/123/update-branch",
+		"ghx api -XPUT /repos/o/r/pulls/123/update-branch",
+		"gh api repos/o/r/pulls/123/update-branch -f expected_head_sha=abc",
+		"gh api -X PUT repos/o/r/pulls/123/update-branch?foo=bar",
+		"gh api -X POST repos/o/r/pulls/123/update",
+		"gh pr update-branch 123",
+		"ghx pr update-branch --repo nwverse/persona",
 		"gh api repos/o/r/merges -f base=main -f head=feat",
 		"gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
 		"glab api -X PUT projects/1/merge_requests/5/merge",
@@ -210,6 +217,8 @@ func TestEvaluateNoGitPushMergeEnforced(t *testing.T) {
 		`git commit -m "clarify git push and merge guidance"`,
 		"gh api repos/o/r/pulls/123",
 		"gh api -X GET repos/o/r/pulls/123/merge",
+		"gh api -X GET repos/o/r/pulls/123/update-branch",
+		"gh api -X POST repos/o/r/pulls/123/comments -f body=hi",
 		"go test ./...",
 	}
 	for _, cmd := range allowed {
@@ -293,6 +302,20 @@ func TestEvaluateSortAndUniqOutputOperands(t *testing.T) {
 		"sort -o" + filepath.Join(outside, "out.txt") + " " + inFile,
 		"sort --output=" + filepath.Join(outside, "out.txt") + " " + inFile,
 		"sort --output " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --o " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --ou " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --out " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --outp " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --outpu " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --o=" + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --out=" + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --outpu=" + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --compress-program=sh " + inFile,
+		"sort --comp=sh " + inFile,
+		"sort --temporary-directory=" + outside + " " + inFile,
+		"sort --temp " + outside + " " + inFile,
+		"sort -T " + outside + " " + inFile,
+		"sort --unknown-flag " + inFile,
 		"sort -ruo " + filepath.Join(outside, "out.txt") + " " + inFile,
 		"uniq " + inFile + " " + filepath.Join(outside, "out.txt"),
 		"uniq -c " + inFile + " " + filepath.Join(outside, "out.txt"),
@@ -308,6 +331,10 @@ func TestEvaluateSortAndUniqOutputOperands(t *testing.T) {
 	allowedInside := []string{
 		"sort -o " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
 		"sort --output=" + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --out " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --out=" + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --o=" + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --reverse --unique --out " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
 		"uniq " + inFile + " " + filepath.Join(allowed, "uniq.txt"),
 		"sort -u " + inFile,
 		"uniq -c " + inFile,
@@ -322,6 +349,8 @@ func TestEvaluateSortAndUniqOutputOperands(t *testing.T) {
 	noWriteBC := &proto.BoundaryConstraints{NoFileWrites: true}
 	for _, cmd := range []string{
 		"sort -o " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --out " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --out=" + filepath.Join(allowed, "sorted.txt") + " " + inFile,
 		"uniq " + inFile + " " + filepath.Join(allowed, "uniq.txt"),
 	} {
 		dec := taskboundary.Evaluate(noWriteBC, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil)

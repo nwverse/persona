@@ -21,6 +21,7 @@ import {
   turnCompletionEvidence,
 } from "./turn-lifecycle.js";
 import { decideSendNowEscape, isReleased, markForegroundActivity, steerSent } from "./turn-machine.js";
+import { noteTurnEnd } from "./turn-end.js";
 import { assistantNativeWrite, buildAssistantWriteArgs, buildReadonlyAgyArgs, isReadonlyDeniedTool } from "./inbox-policy.js";
 import { BORROWED_MODEL_CONTEXT, conflictsWithNativeMode } from "./map.js";
 import { createOAuthAccount } from "./oauth-account.js";
@@ -6264,6 +6265,11 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     log(acpErrorLog("session/prompt", error, acp.loadedSessions.get(rawId)?.acpModel ?? rejectedOptions.nativeModel, false));
     throw error;
   }
+  const channel = personaSessions.get(rawId)?.channel?.id; // "native" is this launcher's own sign-in
+  noteTurnEnd(turn, {
+    id: rawId, brainDir: brainDirOf(rawId), launcher: channel && channel !== "native" ? channel : launcherName,
+    asked: acp.loadedSessions.get(rawId)?.acpModel, stop: result?.stopReason, startedAt: turn.startedAt, endedAt: Date.now(),
+  }, exportSettleTimeoutMs, log, () => stopped);
   return result?.stopReason==="cancelled"&&(!turn.cancelled&&!cancelling.has(rawId)&&turn.gateRuleDenials?.length?turn.gateStopped=!0:turn.cancelled=!0),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);const promptRejected = !!rejectedOptions;
     if (pin || !err?.sessionRetry || attempt > 0 || localMissing || retried || steered || continuation ||
         (rejectedOptions && (!rejectedOptions.model || acp.proc !== rejectedOptions.proc)) || recoveryBlocked()) {

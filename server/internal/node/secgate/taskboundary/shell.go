@@ -548,8 +548,8 @@ func checkForgeCallMerge(base string, args []resolvedArg) (string, bool) {
 		}
 		return "", false
 	}
-	if len(pos) >= 2 && (pos[0] == "pr" || pos[0] == "mr") && pos[1] == "merge" {
-		return base + " " + pos[0] + " merge", true
+	if len(pos) >= 2 && (pos[0] == "pr" || pos[0] == "mr") && (pos[1] == "merge" || pos[1] == "update-branch") {
+		return base + " " + pos[0] + " " + pos[1], true
 	}
 	return "", false
 }
@@ -622,8 +622,17 @@ func forgeAPIEndpointMayPushOrMerge(endpoint string) bool {
 	if ep == "graphql" || strings.HasSuffix(ep, "/graphql") {
 		return true
 	}
-	for _, marker := range []string{"/merge", "/merges", "/git/refs", "/git/commits", "/git/trees", "/git/blobs", "/contents/", "/merge_requests/"} {
-		if strings.Contains("/"+ep, marker) {
+	normEp := "/" + ep
+	if strings.HasSuffix(normEp, "/update-branch") || strings.Contains(normEp, "/update-branch/") ||
+		(strings.Contains(normEp, "/pulls/") && strings.HasSuffix(normEp, "/update")) {
+		return true
+	}
+	for _, marker := range []string{
+		"/merge", "/merges", "/git/refs", "/git/ref/", "/git/commits", "/git/trees", "/git/blobs",
+		"/contents/", "/merge_requests/", "/branches/",
+		"/repository/commits", "/repository/branches", "/repository/files", "/repository/tags",
+	} {
+		if strings.Contains(normEp, marker) {
 			return true
 		}
 	}
@@ -1123,8 +1132,91 @@ func mvAllTargets(args []string) ([]string, bool) {
 	return pos, true
 }
 
-// sortOutputTargets extracts output file operands specified via -o / --output (including attached
-// and clustered short-option forms like -o/path or -ruo /path). Returns ok=false on malformed flags.
+const (
+	longOptBool uint8 = iota
+	longOptOptVal
+	longOptValue
+	longOptOutput
+	longOptDeny
+)
+
+type longOptSpec struct {
+	name string
+	kind uint8
+}
+
+// gnuSortLongOpts mirrors GNU coreutils sort's long_options table so getopt_long unambiguous
+// prefix abbreviations (e.g. --o, --ou, --out, --outp, --outpu -> --output) resolve accurately
+// and unrecognized, ambiguous, or unsafe options (--compress-program, --temporary-directory) fail closed.
+var gnuSortLongOpts = []longOptSpec{
+	{"ignore-leading-blanks", longOptBool},
+	{"dictionary-order", longOptBool},
+	{"ignore-case", longOptBool},
+	{"general-numeric-sort", longOptBool},
+	{"ignore-nonprinting", longOptBool},
+	{"month-sort", longOptBool},
+	{"human-numeric-sort", longOptBool},
+	{"numeric-sort", longOptBool},
+	{"random-sort", longOptBool},
+	{"random-source", longOptValue},
+	{"reverse", longOptBool},
+	{"sort", longOptValue},
+	{"version-sort", longOptBool},
+	{"batch-size", longOptValue},
+	{"check", longOptOptVal},
+	{"compress-program", longOptDeny},
+	{"debug", longOptBool},
+	{"files0-from", longOptValue},
+	{"key", longOptValue},
+	{"merge", longOptBool},
+	{"output", longOptOutput},
+	{"stable", longOptBool},
+	{"buffer-size", longOptValue},
+	{"field-separator", longOptValue},
+	{"temporary-directory", longOptDeny},
+	{"parallel", longOptValue},
+	{"unique", longOptBool},
+	{"zero-terminated", longOptBool},
+	{"help", longOptBool},
+	{"version", longOptBool},
+}
+
+var gnuUniqLongOpts = []longOptSpec{
+	{"count", longOptBool},
+	{"repeated", longOptBool},
+	{"all-repeated", longOptOptVal},
+	{"group", longOptOptVal},
+	{"ignore-case", longOptBool},
+	{"unique", longOptBool},
+	{"zero-terminated", longOptBool},
+	{"skip-fields", longOptValue},
+	{"skip-chars", longOptValue},
+	{"check-chars", longOptValue},
+	{"help", longOptBool},
+	{"version", longOptBool},
+}
+
+func resolveLongOpt(table []longOptSpec, name string) (longOptSpec, bool) {
+	if name == "" {
+		return longOptSpec{}, false
+	}
+	var matched longOptSpec
+	count := 0
+	for _, spec := range table {
+		if spec.name == name {
+			return spec, true
+		}
+		if strings.HasPrefix(spec.name, name) {
+			matched = spec
+			count++
+		}
+	}
+	return matched, count == 1
+}
+
+// sortOutputTargets extracts output file operands specified via -o / --output (including GNU
+// getopt_long unambiguous prefixes like --o / --out and clustered short options like -ruo).
+// Unrecognized, ambiguous, or unsafe options (--compress-program, --temporary-directory, -T) fail closed.
 func sortOutputTargets(args []string) ([]string, bool) {
 	var targets []string
 	flagsDone := false
@@ -1138,25 +1230,44 @@ func sortOutputTargets(args []string) ([]string, bool) {
 			continue
 		}
 		switch {
-		case a == "--output":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return nil, false
-			}
-			targets = append(targets, args[i+1])
-			i++
-		case strings.HasPrefix(a, "--output="):
-			val := strings.TrimPrefix(a, "--output=")
-			if strings.TrimSpace(val) == "" {
-				return nil, false
-			}
-			targets = append(targets, val)
-		case a == "--files0-from" || a == "--key" || a == "--field-separator" || a == "--temporary-directory" || a == "--buffer-size" || a == "--parallel" || a == "--batch-size" || a == "--compress-program" || a == "--random-source" || a == "--sort":
-			if i+1 >= len(args) {
-				return nil, false
-			}
-			i++
 		case strings.HasPrefix(a, "--"):
-			continue
+			optName, eqVal, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+			spec, ok := resolveLongOpt(gnuSortLongOpts, optName)
+			if !ok {
+				return nil, false
+			}
+			switch spec.kind {
+			case longOptDeny:
+				return nil, false
+			case longOptBool:
+				if hasEq {
+					return nil, false
+				}
+			case longOptOptVal:
+				continue
+			case longOptValue:
+				if !hasEq {
+					if i+1 >= len(args) {
+						return nil, false
+					}
+					i++
+				}
+			case longOptOutput:
+				var val string
+				if hasEq {
+					val = eqVal
+				} else {
+					if i+1 >= len(args) {
+						return nil, false
+					}
+					val = args[i+1]
+					i++
+				}
+				if strings.TrimSpace(val) == "" {
+					return nil, false
+				}
+				targets = append(targets, val)
+			}
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			for j := 1; j < len(a); j++ {
 				ch := a[j]
@@ -1177,11 +1288,19 @@ func sortOutputTargets(args []string) ([]string, bool) {
 					}
 					targets = append(targets, val)
 					j = len(a)
-				case 'k', 't', 'T', 'S':
-					if j+1 == len(a) && i+1 < len(args) {
+				case 'k', 't', 'S':
+					if j+1 == len(a) {
+						if i+1 >= len(args) {
+							return nil, false
+						}
 						i++
 					}
 					j = len(a)
+				case 'b', 'd', 'f', 'g', 'i', 'M', 'h', 'n', 'R', 'r', 'V', 'c', 'C', 'm', 's', 'u', 'z':
+					continue
+				default:
+					// Reject -T (temporary directory outside writable_roots) and unknown short flags fail-closed.
+					return nil, false
 				}
 			}
 		}
@@ -1202,23 +1321,42 @@ func uniqOutputTarget(args []string) (string, bool) {
 			continue
 		}
 		if !flagsDone && strings.HasPrefix(a, "-") && a != "-" {
-			switch {
-			case a == "-f" || a == "-s" || a == "-w" || a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars":
-				if i+1 >= len(args) {
+			if strings.HasPrefix(a, "--") {
+				optName, _, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+				spec, ok := resolveLongOpt(gnuUniqLongOpts, optName)
+				if !ok {
 					return "", false
 				}
-				i++
-			case strings.HasPrefix(a, "--"):
-				continue
-			default:
-				for j := 1; j < len(a); j++ {
-					switch a[j] {
-					case 'f', 's', 'w':
-						if j+1 == len(a) && i+1 < len(args) {
-							i++
-						}
-						j = len(a)
+				switch spec.kind {
+				case longOptBool:
+					if hasEq {
+						return "", false
 					}
+				case longOptOptVal:
+				case longOptValue:
+					if !hasEq {
+						if i+1 >= len(args) {
+							return "", false
+						}
+						i++
+					}
+				}
+				continue
+			}
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'f', 's', 'w':
+					if j+1 == len(a) {
+						if i+1 >= len(args) {
+							return "", false
+						}
+						i++
+					}
+					j = len(a)
+				case 'c', 'd', 'D', 'i', 'u', 'z':
+					continue
+				default:
+					return "", false
 				}
 			}
 			continue

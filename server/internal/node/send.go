@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -507,7 +509,9 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
 			// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
-			err = n.codexType(ctx, pane, text, func(draft, pasted string) bool { return stillPrompted(draft, pasted) || codexPasted(draft, pasted) })
+			err = n.codexType(ctx, pane, text, func(draft, pasted string) bool {
+				return stillPrompted(draft, pasted) || codexask.Pasted(draft, pasted, codexstart.FirstPromptShown)
+			})
 		}
 	}
 	if errors.Is(err, errTerminalFinished) {

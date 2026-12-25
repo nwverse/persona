@@ -65,6 +65,8 @@ type Fake struct {
 	modes       map[string]string
 	phones      map[string]bool
 	autoRestore any
+	// visuals are the files in the chats' own folders, by chat and name (SetVisual, SetVisualImage).
+	visuals map[string]map[string]fakeVisual
 }
 
 // fakeFit is a fit on a terminal: the client that made it and the size the terminal had before the first one.
@@ -109,6 +111,9 @@ func Refuse(code, message string) any { return refusal{code: code, message: mess
 
 // refusal is Refuse's answer.
 type refusal struct{ code, message string }
+
+// Drop makes a handler answer nothing: the connection ends, as when Orca goes away with a call in its hands.
+type Drop struct{}
 
 // New starts a fake runtime in a fresh directory (TempDir).
 func New(t testing.TB) *Fake {
@@ -236,6 +241,9 @@ func (f *Fake) serve(c net.Conn) {
 		if h != nil {
 			result = h(req.Params)
 		}
+		if _, ok := result.(Drop); ok {
+			return
+		}
 		for range keepalive {
 			f.write(c, map[string]any{"_keepalive": true})
 		}
@@ -260,6 +268,8 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 		return f.status
 	case "agentSession.agents":
 		return Fail{"method_not_found"} // an Orca before 1.4.277 (Handle answers as a newer one)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return f.visualLocked(method, p)
 	case "terminal.getAutoRestoreFit":
 		return map[string]any{"ms": f.autoRestore}
 	case "terminal.resizeForClient", "terminal.restoreFit":
@@ -849,6 +859,8 @@ func validate(method string, p map[string]any) string {
 		return str("sessionId", true)
 	case "agentSession.cancel":
 		return envelopeOf(p)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return visualInvalid(method, p)
 	case "preflight.installedAgents":
 		return ""
 	case "agentSession.createSupport":

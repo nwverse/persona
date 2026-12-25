@@ -3151,11 +3151,23 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var waitsForSwitch: Bool? = nil
     /// Persisted once the handoff send has been dispatched to the Hub so reconnect/relaunch checks receipts before retry.
     var switchDispatched: Bool? = nil
+    /// Whether a request with it ever left for the hub. false: never, so nothing in the chat can be it (`arrived`). It turns
+    /// true, on disk too, before the first request leaves, and stays so for a message sent again after an unknown outcome:
+    /// the first try's copy may still come in. nil where it is not known (an outbox saved before this was kept).
+    var dispatched: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
-        case switchIntent, waitsForSwitch, switchDispatched
+        case switchIntent, waitsForSwitch, switchDispatched, dispatched
+    }
+
+    /// The hub refused it with nothing typed, and answers its id with that refusal from then on: it goes again as a message
+    /// that has not been out yet.
+    mutating func renewAfterRefusal() {
+        id = UUID()
+        refused = nil
+        dispatched = false
     }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's
@@ -3183,9 +3195,12 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// id, whatever its role, kind or words (a rewritten text, the notice `/compact` became), and no other: two "Continue"
     /// each take their own bubble. One it tied to none: a user message that arrived after it was written (two minutes'
     /// slack for the computer's clock), with its text — when the page cut a long one, its start. An older message with
-    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone.
+    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone. Nor is any item one that
+    /// never left this device (`dispatched`): the same words typed on the computer while the phone was offline took it for
+    /// arrived, and it was never sent.
     static func arrived(_ p: PendingMessage, as item: Item) -> Bool {
         if let tied = tied(item, to: p.id) { return tied }
+        if p.dispatched == false { return false }
         guard item.role == "user", item.kind == .text, Injected.of(item) == nil, MessageSource.of(item) == nil else { return false }
         if let created = p.createdAt, let ts = item.ts, ts < created.addingTimeInterval(-120) { return false }
         guard item.fullSize != nil else { return same(item.text ?? "", p.text) }

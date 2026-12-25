@@ -36,14 +36,14 @@ func (n *Node) setCursorHistory(on bool) {
 	n.notifySessionsSoon()
 }
 
-func (n *Node) cursorChats() []cursor.ECursorChat {
+func (n *Node) cursorChats() []cursor.Chat {
 	if !n.cursor.on.Load() {
 		return nil
 	}
 	return n.cursor.history.Chats(n.home)
 }
 
-func (n *Node) cursorSnapshot(id string) (*cursor.ECursorSnapshot, error) {
+func (n *Node) cursorSnapshot(id string) (*cursor.Snapshot, error) {
 	return n.cursor.history.SnapshotLookup(n.home, id, n.cursor.on.Load())
 }
 
@@ -63,7 +63,7 @@ func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map
 			continue
 		}
 		var r historywire.Row
-		r.Session = cursor.ECursorRow(ch)
+		r.Session = cursor.Row(ch)
 		r.Source = historySourceCursor
 		r.ActiveAt = ch.Modified
 		out = append(out, n.historyItem(r))
@@ -86,22 +86,22 @@ func (n *Node) cursorItems(id string, raw json.RawMessage) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
-	return cursor.ECursorItemsOf(s, raw), nil
+	return cursor.ItemsOf(s, raw), nil
 }
 
 func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params json.RawMessage) (any, error) {
-	snap := func() (*cursor.ECursorSnapshot, error) { return n.cursorSnapshot(id) }
+	snap := func() (*cursor.Snapshot, error) { return n.cursorSnapshot(id) }
 	info := func() (any, error) { return n.cursor.history.InfoLookup(n.home, id, n.cursor.on.Load()) }
 	if res, err, handled := n.cursorReadCalls(ctx, method, id, params, snap, info, true); handled {
 		return res, err
 	}
-	return nil, errRuntimeUnsupported(cursor.ECursorLabel, "这个操作（只读）")
+	return nil, errRuntimeUnsupported(cursor.Label, "这个操作（只读）")
 }
 
 func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params json.RawMessage,
-	snap func() (*cursor.ECursorSnapshot, error), info func() (any, error), stored bool) (any, error, bool) {
+	snap func() (*cursor.Snapshot, error), info func() (any, error), stored bool) (any, error, bool) {
 	read := func(q any) (json.RawMessage, error) { return cursor.ReadItems(snap, q) }
-	var p cursor.ECursorItemsParams
+	var p cursor.ItemsParams
 	_ = json.Unmarshal(params, &p)
 	switch method {
 	case "session.items":
@@ -117,7 +117,7 @@ func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params js
 		if err != nil {
 			return nil, err, true
 		}
-		return cursor.ECursorItemsOf(s, params), nil, true
+		return cursor.ItemsOf(s, params), nil, true
 	case proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
 		res, err := serveSessionNavigation(ctx, runtimeNavigation{node: n, read: read}, method, params)
 		return res, err, true
@@ -150,11 +150,7 @@ func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params js
 	return nil, nil, false
 }
 
-func (n *Node) cursorWatch(parent context.Context, id string) {
-	n.cursorWatchWith(parent, id, func() (*cursor.ECursorSnapshot, error) { return n.cursorSnapshot(id) }, true)
-}
-
-func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*cursor.ECursorSnapshot, error), stored bool) {
+func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*cursor.Snapshot, error), stored bool) {
 	c := &n.cursor
 	c.wmu.Lock()
 	if c.watches == nil {
@@ -211,7 +207,7 @@ func (n *Node) cursorUnwatch(id string) {
 	c.wmu.Unlock()
 }
 
-func (n *Node) pushCursorItems(id string, before, now *cursor.ECursorSnapshot) {
+func (n *Node) pushCursorItems(id string, before, now *cursor.Snapshot) {
 	if n.peer == nil || before != nil && now.ToSeq() == before.ToSeq() && now.History() == before.History() {
 		return
 	}

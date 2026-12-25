@@ -27,10 +27,6 @@ import (
 // (<file>.lock: the others wait for its write). The database is read while the App has it closed too (codexDBTarget).
 // Without sqlite3 or the history database there is none, as before.
 
-// codexAppHistoryVersion changes when already-written JSONL no longer matches what the converter produces. A mark
-// without it is a legacy cache and is rebuilt once, even when the App database has not changed.
-const codexAppHistoryVersion = 5
-
 // codexAppHistoryWait bounds one read of the history database; a long chat's turns stream in well under it.
 const codexAppHistoryWait = 30 * time.Second
 
@@ -54,10 +50,6 @@ type codexHistoryFailure struct {
 	history string // and the history database's files
 	at      time.Time
 }
-
-// codexHistoryMark is what <file>.mark says; the canonical type and IO live in
-// agentexec/codex/codexhistory.
-type codexHistoryMark = codexhistory.Mark
 
 // codexHistoryDBPath is the newest history database in home (thread_history_1.sqlite in 2026-11).
 func codexHistoryDBPath(home string) string {
@@ -132,7 +124,7 @@ func (n *Node) codexAppHistoryPath(src codexSource, pass *codexListPass) string 
 		return ""
 	}
 	if paginated && !codexContinuationPath(t.RolloutPath) && !rolloutless() {
-		if mark, _ := readCodexHistoryMark(p); !codexContinuationPath(mark.Lineage) {
+		if mark, _ := codexhistory.ReadMark(p); !codexContinuationPath(mark.Lineage) {
 			return ""
 		}
 	}
@@ -176,24 +168,12 @@ func lockCodexAppHistory(path string) (func(), error) {
 	return codexhistory.LockFileWithWait(path, codexAppHistoryLockWait)
 }
 
-// readCodexHistoryMark is p's mark and p's size now (-1 when there is no file).
-func readCodexHistoryMark(p string) (codexHistoryMark, int64) {
-	return codexhistory.ReadMark(p)
-}
-
-func writeCodexHistoryMark(p string, m codexHistoryMark) error {
-	return codexhistory.WriteMark(p, m)
-}
-
 func pruneCodexAppHistory(dir, tag string, live map[string]codexAppThread) {
 	codexdesktop.PruneHistory(dir, tag, func(thread string) bool {
 		_, ok := live[thread]
 		return live == nil || ok
 	})
 }
-
-// errCodexHistoryChanged: a turn the file has is not in the database as it was (the App rolled the chat back).
-var errCodexHistoryChanged = codexhistory.ErrChanged
 
 type codexHistoryWrite struct {
 	turn           int64  // the last turn written (rollout_ordinal); the mark's when none was
@@ -203,7 +183,7 @@ type codexHistoryWrite struct {
 // writeCodexAppHistory writes thread t's turns to path. The byte-exact streaming
 // writer and typed JSON envelope live in agentexec/codex/codexhistory; this is
 // the node adapter that resolves sqlite/zstd/project-item dependencies.
-func writeCodexAppHistory(ctx context.Context, db string, t codexAppThread, path string, mark codexHistoryMark, grow bool) (codexHistoryWrite, error) {
+func writeCodexAppHistory(ctx context.Context, db string, t codexAppThread, path string, mark codexhistory.Mark, grow bool) (codexHistoryWrite, error) {
 	res, err := codexhistory.Write(ctx, db, codexhistory.Thread{
 		ID: t.ID, Paginated: t.Paginated, RolloutPath: t.RolloutPath,
 		Cwd: t.Cwd, Source: t.Source, UpdatedAtMs: t.UpdatedAtMs, IncludeRunning: t.includeRunning,
