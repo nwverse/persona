@@ -23,6 +23,7 @@ type fakeHost struct {
 	record  sync.Mutex
 	claims  []bool // per ClaimSupervisorSettleLocked: whether the book's lock was held
 	drained []string
+	gone    error // what ConversationAvailable says
 
 	disabledMu      sync.Mutex
 	conversationOff bool
@@ -44,7 +45,7 @@ func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context
 
 func (h *fakeHost) Computers() ports.Devices { return nil }
 
-func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return nil }
+func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return h.gone }
 
 // ConversationDisabled models a health-disabled conversation; each call counts one due evaluation in a pass.
 func (h *fakeHost) ConversationDisabled(context.Context, string, string) bool {

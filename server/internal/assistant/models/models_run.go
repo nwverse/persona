@@ -15,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -483,11 +483,6 @@ func (s *Component) ModelRunErr(ctx context.Context, c ai.Config, err error) err
 	return err
 }
 
-var (
-	modelRunStatus429 = lazyre.New(`\b429\b`)
-	modelRunClient4xx = lazyre.New(`\b4(?:0[0-9]|1[0-9]|2[0-8]|[3-9][0-9])\b`)
-)
-
 func modelRunQuotaWords(words string) bool {
 	low := strings.ToLower(strings.TrimSpace(words))
 	for _, needle := range []string{
@@ -506,7 +501,7 @@ func modelRunQuotaWords(words string) bool {
 			return true
 		}
 	}
-	if modelRunClient4xx.MatchString(low) && !modelRunStatus429.MatchString(low) {
+	if httpstatus.ClientError(low) && !httpstatus.Has(low, "429") {
 		return false
 	}
 	return strings.Contains(low, "quota") && !strings.Contains(low, "disk quota")
@@ -514,10 +509,10 @@ func modelRunQuotaWords(words string) bool {
 
 func modelRunRateLimitWords(words string) bool {
 	low := strings.ToLower(strings.TrimSpace(words))
-	if modelRunClient4xx.MatchString(low) && !modelRunStatus429.MatchString(low) {
+	if httpstatus.ClientError(low) && !httpstatus.Has(low, "429") {
 		return false
 	}
-	if rateLimited.MatchString(words) {
+	if RateLimitTurnText(words) {
 		return true
 	}
 	return strings.Contains(low, "rate_limit") ||
