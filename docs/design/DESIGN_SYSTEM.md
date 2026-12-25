@@ -873,9 +873,9 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   their surface and with their colors (iOS `editorialCard`), and can ask the app for nothing. It is as tall as it draws
   itself, up to 640 pt, and keeps that height when it is scrolled back to; it is at most 736 pt wide
   (`Theme.Size.replyPage`), a wide one 1024 (`replyPageWide`). On the phones a tap on the title line shows it full screen.
-  While it loads, and when it can't be read, the title stays: the card never leaves a gap in the reply, and says what the
-  reader can do where there is something to do (Orca is not running on that computer, the computer can't be reached), with
-  Retry.
+  While it is read the card is its title with a small spinner in the line; when it can't be read the title stays and the
+  card says so under it with Retry, and what the reader can do where there is something to do (Orca is not running on that
+  computer, the computer can't be reached). The card never leaves a gap in the reply.
 - Pictures in replies (#9474; web #9475, Android #9476; iOS `ReplyPictureRun`, rules in PersonaKit `ReplyImages` and
   `ReplyImageLayout`, tokens `Theme.Size.replyPicture` / `replyPictures` / `replyPictureFailed`): a web picture on a
   line of its own, however it sits in its paragraph, is a block picture; block pictures with only line breaks or blank

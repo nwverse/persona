@@ -174259,29 +174259,6 @@
         }
       }
     },
-    "Loading the page…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loading the page…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ページを読み込んでいます…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在加载页面…"
-          }
-        }
-      }
-    },
     "Page [Reply Page]": {
       "extractionState": "manual",
       "localizations": {

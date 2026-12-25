@@ -108,21 +108,13 @@ struct ReplyPageCard: View, Equatable {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ReplyPageCard")
         #endif
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        VStack(alignment: .leading, spacing: Theme.Space.flush) {
             title
-            if !AssistantHTMLSafety.executionVerified {
-                words(String(localized: "This page can't run on this device."))
-            } else if let failure {
-                words(failure.remedy ?? String(localized: "This page couldn't be loaded."))
-                Button(action: retry) { Label("Retry [Components b8784c]", systemImage: Theme.Icon.retry).lineLimit(1) }
-                    .themedButton()
-                    .accessibilityIdentifier("reply-page-retry")
-            } else if !exporting {
-                drawing
-            }
+            if !exporting { underTitle.padding(.bottom, Theme.Space.m) }
         }
+        .padding(.horizontal, Theme.Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .editorialCard(padding: Theme.Space.m) // the surface its page is told of as its own (`--p-surface`), so no box shows in the box
+        .editorialCard(padding: Theme.Space.flush) // the surface its page is told of as its own (`--p-surface`), so no box shows in the box
         .frame(maxWidth: item.visualization?.wide == true ? Theme.Size.replyPageWide : Theme.Size.replyPage, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reply-page")
@@ -150,49 +142,67 @@ struct ReplyPageCard: View, Equatable {
         .fullScreenCover(isPresented: $expanded) { fullScreen }
     }
 
-    /// Its name, and a tap away the whole screen once there is a page.
+    /// Its name; a spinner until the page is first drawn, and while it waits for its place; and a tap away the whole screen
+    /// once there is a page.
     @ViewBuilder private var title: some View {
-        if page != nil, failure == nil, AssistantHTMLSafety.executionVerified, !exporting {
-            Button(action: expand) { titleRow(opens: true) }
+        let draws = failure == nil && AssistantHTMLSafety.executionVerified && !exporting
+        let going = draws && (page == nil || onScreen && shownHeight == nil || wanted && !running)
+        if draws, page != nil {
+            Button(action: expand) { titleRow(going: going, opens: true) }
                 .buttonStyle(.plain)
                 .accessibilityHint(Text("Full Screen"))
                 .accessibilityIdentifier("reply-page-title")
         } else {
-            titleRow(opens: false)
+            titleRow(going: going, opens: false)
         }
     }
 
-    private func titleRow(opens: Bool) -> some View {
+    private func titleRow(going: Bool, opens: Bool) -> some View {
         HStack(spacing: Theme.Space.s) {
             ThemedIcon(Theme.Icon.replyPage).accessibilityHidden(true)
             Text(name).lineLimit(1)
             Spacer(minLength: Theme.Space.s)
+            if going { ProgressView().controlSize(.mini) }
             if opens { ThemedIcon(Theme.Icon.expandMessage).accessibilityHidden(true) }
         }
         .font(Theme.Font.captionStrong)
         .foregroundStyle(.secondary)
-        .frame(minHeight: opens ? Theme.Size.tapTarget : nil)
+        .frame(minHeight: Theme.Size.tapTarget)
         .contentShape(.rect)
+    }
+
+    /// The page, or why there is none; nothing while it is read, so the card is its title.
+    @ViewBuilder private var underTitle: some View {
+        if !AssistantHTMLSafety.executionVerified {
+            words(String(localized: "This page can't run on this device."))
+        } else if let failure {
+            refusal(failure)
+        } else if running || shownHeight != nil {
+            drawing
+        }
     }
 
     private func words(_ text: String) -> some View {
         Text(text).font(Theme.Font.secondary).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
-    /// The page, in the box it drew itself last; until it first draws, a box of its own that says it is loading.
+    private func refusal(_ failure: Failure) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            words(failure.remedy ?? String(localized: "This page couldn't be loaded."))
+            Button(action: retry) { Label("Retry [Components b8784c]", systemImage: Theme.Icon.retry).lineLimit(1) }
+                .themedButton()
+                .accessibilityIdentifier("reply-page-retry")
+        }
+    }
+
+    /// The page in the room it took last, held while it is not running; one never drawn before is out of sight until it says
+    /// how tall it is.
     private var drawing: some View {
         ZStack {
-            if let page, running { sandbox(page, fills: false) }
-            if page == nil || shownHeight == nil || wanted && !running { // read, drawn for the first time, or waiting for a place
-                HStack(spacing: Theme.Space.s) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading the page…").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-            }
+            if let page, running { sandbox(page, fills: false).opacity(shownHeight == nil ? 0 : 1) }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: shownHeight ?? Theme.Size.box160)
+        .frame(height: shownHeight ?? CGFloat(AssistantHTMLCard.minDynamicHeight))
         .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
     }
 
