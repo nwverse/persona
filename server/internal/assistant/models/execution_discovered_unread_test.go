@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -183,6 +184,42 @@ func TestOptInIsMadeUpOnlyFromWhatWasRead(t *testing.T) {
 				t.Errorf("records = %+v once it is read", got)
 			}
 		})
+	}
+}
+
+// Switching a tool saves the list, and that ends the making up for good. So before there is one, a switch while the settings
+// are unread changes nothing and says so; tried again, the list is made up and the tool is off on it.
+func TestSwitchingAToolBeforeTheListIsMadeUp(t *testing.T) {
+	s, f := discoveredTestService(t)
+	h := &unreadService{serviceHost: f}
+	s.host = h
+	for id, launcher := range map[string]string{"agent.new": "provider-a", "assistant": "dsh"} { // both in use
+		if err := s.SaveModelRecord(t.Context(), id, 0, assistantwire.ModelBinding{Provider: LauncherProvider(launcher)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switchOff := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/execution/discovered", strings.NewReader(`{"machine":"box-a","source":"dsh","launcher":"dsh","enabled":false}`)))
+		return rec
+	}
+	h.unread = ModelProfilesKey
+	// The apps show the sentence of a 409 as it is, and one of their own for a 5xx.
+	if rec := switchOff(); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), i18n.T(i18n.Default, "assistant-execution.err_opt_in_unread")) {
+		t.Fatalf("PUT while the profiles are unread: %d %s", rec.Code, rec.Body.String())
+	}
+	var saved discoveredOptInStore
+	if found, err := f.Store().Setting(t.Context(), discoveredOptInKey, &saved); err != nil || found {
+		t.Fatalf("saved %+v, %v although nothing was to be changed", saved, err)
+	}
+	h.unread = ""
+	if rec := switchOff(); rec.Code != http.StatusOK {
+		t.Fatalf("PUT once everything is read: %d %s", rec.Code, rec.Body.String())
+	}
+	for launcher, on := range map[string]bool{"provider-a": true, "dsh": false} {
+		if got := s.IsDiscoveredAllowed(t.Context(), "box-a", proto.Launcher{Name: launcher, Source: "dsh", Agent: "dsh"}); got != on {
+			t.Errorf("%s is on: %v, want %v", launcher, got, on)
+		}
 	}
 }
 

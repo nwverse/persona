@@ -17,6 +17,7 @@
   "reason_model_unlisted": "チャネル「{channel}」の一覧に {model} はありません。そのまま渡すため、使えるかは実行時まで分かりません。",
   "reason_machine_offline": "{machine} は現在オフラインです。オンラインに戻ってから動きます。",
   "reason_readiness_unknown": "{machine} に何が入っているかはまだ分かりません。次の同期の後に確認できます。",
+  "err_opt_in_unread": "設定を読み取れなかったため、変更していません。もう一度お試しください。",
   "err_role": "チャネルの変更にはフルアクセスが必要です。",
   "err_alias_read_only": "「{launcher}」はチャネル「{channel}」のエイリアスです。チャネルで変更または削除してください。",
   "err_channel_revision": "チャネルが別の場所で変更されました。更新してからもう一度お試しください。",

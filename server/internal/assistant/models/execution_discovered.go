@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -558,9 +559,9 @@ func (c *Component) IsDiscoveredAllowed(ctx context.Context, machine string, l p
 }
 
 // pruneDisallowedHealthRecords removes legacy or stale health records whose launchers are discovered external tools
-// that are not currently opted in, or are hidden: the health checks skip those too (IsDiscoveredAllowed), so nothing would
-// renew their records. It reads settings before taking s.health.mu to avoid lock inversion. When one cannot be read nothing
-// is removed; every read of the records tries again.
+// that are not currently opted in, or are hidden: the scheduled checks skip those too (IsDiscoveredAllowed), so none
+// would clear a failure again. It reads settings before taking s.health.mu to avoid lock inversion. When one cannot be read
+// nothing is removed; every read of the records tries again.
 func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFilter string) int {
 	if c.discoveredAllowAll {
 		return 0
@@ -742,6 +743,9 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 
 var errInvalidDiscoveredRequest = errors.New("invalid discovered opt-in request")
 
+// errOptInUnread: a tool was switched while the settings could not be read. Nothing was changed.
+var errOptInUnread = i18n.Err("assistant-execution.err_opt_in_unread")
+
 // updateDiscoveredOptIn applies PUT /api/v1/execution/discovered idempotently, invalidates the launcher list cache,
 // and prunes health records for newly disabled external tools.
 func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscoveredRequest) (proto.DiscoveredToolsResponse, error) {
@@ -818,8 +822,11 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 				return proto.DiscoveredToolsResponse{}, fmt.Errorf("%w: each update needs machine and source or launcher", errInvalidDiscoveredRequest)
 			}
 		}
-		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact.
-		_ = c.discoveredOptIn(ctx)
+		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact. Saving
+		// this entry ends it for good, so a list that could not be made up yet is not begun with it.
+		if _, known := c.discoveredOptInKnown(ctx); !known {
+			return proto.DiscoveredToolsResponse{}, errOptInUnread
+		}
 
 		c.models.discoveredMu.Lock()
 		var cur discoveredOptInStore
@@ -866,8 +873,9 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 // launchers that are no longer opted in, so disabling a discovered launcher does not leave conversations stuck on
 // launcher_missing. Only launchers seen in the machine's inventory as disallowed discovered tools are pruned; managed
 // and core launchers are untouched, and so are hidden ones that are opted in: hiding only takes a launcher out of the
-// pickers, a conversation that runs it goes on (WithUnhidden). When a setting cannot be read nothing is cleared, and nothing makes up for it but the
-// next switch: until then a message on such a pick is refused as launcher_missing, and choosing another model ends that.
+// pickers, a conversation that runs it goes on (WithUnhidden). When a setting cannot be read nothing is cleared, and
+// nothing makes up for it but the next switch on the computer: until then such a conversation keeps its pick and is as a
+// rule refused as launcher_missing. Choosing another model ends that.
 func (c *Component) pruneDisallowedModelPicks(ctx context.Context, machineFilter string) int {
 	if c.discoveredAllowAll {
 		return 0

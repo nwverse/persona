@@ -17,6 +17,7 @@
   "reason_model_unlisted": "Channel \"{channel}\" doesn't list {model}; it is passed through as given, so whether it works is only known when it runs.",
   "reason_machine_offline": "{machine} is offline; it runs once the computer is back.",
   "reason_readiness_unknown": "What is installed on {machine} is not known yet; it is confirmed after its next sync.",
+  "err_opt_in_unread": "The settings could not be read, so nothing was changed. Try again.",
   "err_role": "Changing channels needs full access.",
   "err_alias_read_only": "\"{launcher}\" is an alias of channel \"{channel}\". Change or remove it in the channel.",
   "err_channel_revision": "The channels were just changed elsewhere. Refresh and try again.",
