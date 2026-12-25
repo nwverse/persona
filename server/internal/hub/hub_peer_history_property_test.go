@@ -41,7 +41,7 @@ func historyMember(primary *Hub) *Hub {
 		return w.Result(), nil
 	})
 	member.peerComponent().SetLink(id, l)
-	member.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{id: {reachable: true, next: id}}})
+	member.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{id: {Reachable: true, Next: id}}))
 	return member
 }
 

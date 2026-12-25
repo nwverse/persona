@@ -214,7 +214,7 @@ func (h *Hub) notifyArtifactDraftSettled(draft db.PublishedArtifactDraft, status
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = h.meshCall(ctx, memberHubID, meshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
+			_ = h.peerComponent().MeshCall(ctx, memberHubID, meshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
 				ManagerID: memberMgrID,
 				Event:     ev,
 			}, nil)

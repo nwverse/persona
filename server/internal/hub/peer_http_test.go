@@ -25,7 +25,7 @@ func BenchmarkPeerMemberForward(b *testing.B) {
 	l := &peerLink{H: h, HubID: "center", Ctx: context.Background()}
 	h.setupPeerHTTP(l)
 	h.peerComponent().SetLink("center", l)
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{"center": {next: "center", reachable: true}}})
+	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"center": {Next: "center", Reachable: true}}))
 	l.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ready"))}, nil
 	})
@@ -51,7 +51,7 @@ func TestPeerForwardHonorsIncomingNeighbor(t *testing.T) {
 		return nil, nil
 	})
 	h.peerComponent().SetLink("neighbor", out)
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{"primary": {next: "neighbor", reachable: true}}})
+	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"primary": {Next: "neighbor", Reachable: true}}))
 	h.peerComponent().SetGroupState(meshGroup{Center: "primary"})
 	old := historyLink(h, "neighbor", "neighbor", "current")
 	for _, upgrade := range []bool{false, true} {
@@ -152,7 +152,7 @@ func TestMeshWorkersStopWithTheirGeneration(t *testing.T) {
 		h := historyHub("a", s)
 		h.peerComponent().SetContext(t.Context())
 		h.peerComponent().SetGroupState(meshGroup{Center: "other"})
-		h.mesh.view.Store(&meshView{self: "a", hubs: map[string]*viewHub{"other": {reachable: true, next: "other"}}})
+		h.mesh.view.Store(newTopologyView("a", map[string]*topologyViewHub{"other": {Reachable: true, Next: "other"}}))
 		h.handOverCredentials()
 		synctest.Wait()
 		if s.attempts != 1 || h.mesh.handoverRetry == nil {

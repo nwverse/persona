@@ -42,8 +42,7 @@ const (
 	fleetOpenFresh  = 4 * time.Minute
 	fleetEndAfter   = time.Minute     // empty this long: end the activity
 	fleetDoneLinger = 5 * time.Minute // only finished agents left: keep showing them this long
-	fleetMaxItems   = 3
-	fleetMaxAge     = 8 * time.Hour // the system ends an activity after about this long; past it, start a new one
+	fleetMaxAge     = 8 * time.Hour   // the system ends an activity after about this long; past it, start a new one
 	// fleetRetireBefore: an activity this close to fleetMaxAge is ended by the hub, while its token still reaches it, so the
 	// one that replaces it never sits beside a card iOS ended but left on the Lock Screen (#12982).
 	fleetRetireBefore = 20 * time.Minute
@@ -363,7 +362,7 @@ func (la *liveActivities) tick() {
 	la.mu.Unlock()
 	switch {
 	case (over || doneLong) && !answering:
-		la.endAll()
+		la.end(nil)
 		return
 	case over || doneLong:
 		la.end(showsAssistant) // the others have nothing left to show
@@ -873,37 +872,34 @@ func (la *liveActivities) liftHold(ctx context.Context, device string, asOf time
 	la.holdStart(ctx, device, asOf, fleetRefresh)
 }
 
-func (la *liveActivities) endAll() { la.end(nil) }
-
 // endCredential withdraws only this credential's activities before signedOut forgets their push routes,
-// invalidating deferred holds/saves owned by this credential without touching a newer re-paired credential.
+// invalidating deferred holds/saves owned by this credential without touching active transferred devices.
 func (la *liveActivities) endCredential(credential string) {
 	if la == nil || la.h.push == nil || credential == "" {
 		return
 	}
-	byDevice := map[string]Device{}
-	for _, d := range la.h.push.list() {
-		if d.Credential == credential || d.CredentialID == credential {
-			byDevice[d.DeviceID] = d
-		}
-	}
+	byDevice, ownedSnaps, active := la.h.push.devicesForCredential(credential)
 	type endPush struct {
 		device Device
 		token  string
 	}
-	var ends []endPush
-	var devMus []*sync.Mutex
-	var invalidated []string
+	var (
+		ends        []endPush
+		devMus      []*sync.Mutex
+		invalidated []string
+	)
 	la.mu.Lock()
 	targets := slices.Collect(maps.Keys(byDevice))
 	for id, reg := range la.rowRegs {
-		if _, seen := byDevice[id]; !seen && reg.MatchesCredential(credential) {
+		if _, isActive := active[id]; !isActive && reg.MatchesCredential(credential) {
 			targets = append(targets, id)
 		}
 	}
 	for _, id := range targets {
 		if reg, ok := la.rowRegs[id]; ok && reg.Present() && !reg.MatchesCredential(credential) {
-			continue
+			if owned, isOwned := ownedSnaps[id]; !isOwned || !reg.OlderThan(owned) {
+				continue
+			}
 		}
 		r := la.rows[id]
 		delete(la.rows, id)
@@ -971,13 +967,7 @@ func (la *liveActivities) end(keep func(NotifyPrefs) bool) {
 		delete(la.sent, r.DeviceID)
 		delete(la.sentAt, r.DeviceID)
 		la.mu.Unlock()
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
+		la.clearToken(r.DeviceID, r.PushToken)
 	}
 }
 
@@ -1003,14 +993,18 @@ func (la *liveActivities) retire(now time.Time) {
 		delete(la.sentAt, r.DeviceID)
 		delete(la.started, r.DeviceID)
 		la.mu.Unlock()
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
+		la.clearToken(r.DeviceID, r.PushToken)
 	}
+}
+
+func (la *liveActivities) clearToken(device, token string) {
+	la.updateIfPresent(device, func(v *db.LiveActivity) bool {
+		if v.PushToken != token {
+			return false
+		}
+		v.PushToken, v.ActivityID = "", ""
+		return true
+	})
 }
 
 // endToken ends (and takes off the Lock Screen at once) the activity behind token on device: one being retired, or one
@@ -1036,15 +1030,7 @@ func (la *liveActivities) send(d Device, r db.LiveActivity, payload map[string]a
 	if urgent {
 		prio = "10"
 	}
-	la.h.push.sendLiveActivity(d, r.PushToken, payload, prio, func() {
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
-	})
+	la.h.push.sendLiveActivity(d, r.PushToken, payload, prio, func() { la.clearToken(r.DeviceID, r.PushToken) })
 }
 
 // sendStart sends the start claimed at claimed and handles its outcome.

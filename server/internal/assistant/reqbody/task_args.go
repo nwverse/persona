@@ -31,8 +31,9 @@ func FoldIDAlias(args json.RawMessage, canonical, alias string) (json.RawMessage
 	} else {
 		for k := range top {
 			if k != alias && strings.EqualFold(k, canonical) {
-				canonKey = k
-				break
+				if canonKey == "" || k < canonKey {
+					canonKey = k
+				}
 			}
 		}
 	}

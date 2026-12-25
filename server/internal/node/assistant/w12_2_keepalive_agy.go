@@ -64,7 +64,7 @@ func AgyCacheWarmEnvironment(d CacheWarmDeps, h WarmRuntime, id, launcher string
 	entry := b.Entry(id)
 	var p WarmProxy
 	fresh := false
-	if entry != nil && !entry.Proxy().Tripped() && entry.Launcher() == launcher && entry.Stamp() == d.ExecutionFingerprint(launcher, modelswitch.Execution{}) && entry.Execution().Model == e.Model && entry.Execution().Effort == e.Effort && entry.Execution().Fingerprint == e.Fingerprint && entry.Execution().IsMain == e.IsMain && entry.Execution().Interactive == e.Interactive && entry.Execution().SupervisionInstructions == e.SupervisionInstructions && entry.Execution().Origin == e.Origin && entry.Execution().SessionProfile == e.SessionProfile && (!e.StyleResolved || entry.Execution().StyleInstructions == e.StyleInstructions) && (!e.SystemPromptResolved || entry.Execution().SystemPrompt == e.SystemPrompt) {
+	if entry != nil && !entry.Proxy().Tripped() && entry.Launcher() == launcher && entry.Stamp() == d.ExecutionFingerprint(launcher, modelswitch.Execution{}) && modelswitch.SameCacheWarmExecution(e, entry.Execution()) {
 		p = entry.Proxy()
 	} else {
 		proxy, _, _ := d.StartCacheWarmWith(id, launcher, "", "", "", c, e, excluded)

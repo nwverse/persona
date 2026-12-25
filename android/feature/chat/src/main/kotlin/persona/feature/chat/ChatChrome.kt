@@ -428,9 +428,10 @@ internal fun ChatHeader(
         state.notice?.let { if (feedback?.notice(it) == true && state.pending == null) state.notice = null }
     }
     state.notice?.let { notice ->
-        JNotice(notice, actionLabel = stringResource(if (state.pending != null && session != null) R.string.chat_chrome_notice_verify else R.string.chat_chrome_notice_dismiss), onAction = {
-            if (state.pending != null && session != null) {
-                if (!state.busy && online) state.run(session, state.pending!!, verify = true)
+        val verifyTarget = state.pendingSession ?: session
+        JNotice(notice, actionLabel = stringResource(if (state.pending != null && verifyTarget != null) R.string.chat_chrome_notice_verify else R.string.chat_chrome_notice_dismiss), onAction = {
+            if (state.pending != null && verifyTarget != null) {
+                if (!state.busy && online) state.run(verifyTarget, state.pending!!, verify = true)
             } else state.notice = null
         })
     }

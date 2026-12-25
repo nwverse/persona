@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -97,6 +98,40 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 
 // Dynamic keeps a single per-turn budget across topic, entity and style lines.
 func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
+	return s.DynamicWithRecall(nil, entries, lang, limit, dedup, norm, tail, styles)
+}
+
+// ApplyTurnProvenance marks non-owner supervision, scheduled, or automated turn
+// envelopes on ownership and strips leading context blocks from query so
+// unified memory.recall runs only on substantive owner-authored turns.
+func ApplyTurnProvenance(own memrecall.SpaceOwnership, query string) (memrecall.SpaceOwnership, string) {
+	if src := prompts.DeliveredSource(query); src != nil {
+		switch src.Kind {
+		case proto.SourceSupervision:
+			own = own.WithSupervision(true)
+		case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask, proto.SourceWeeklyReview:
+			own = own.WithScheduled(true)
+		default:
+			own = own.WithAutomated(true)
+		}
+		return own, ""
+	}
+	userAuthored := prompts.UserAuthoredContext(query)
+	if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
+		return own.WithAutomated(true), ""
+	}
+	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
+		query = strings.TrimSpace(query[end:])
+		if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
+			return own.WithAutomated(true), ""
+		}
+	}
+	return own, query
+}
+
+// DynamicWithRecall merges compact unified memory.recall lines ahead of entity
+// and style lines inside one shared per-turn byte budget and deduplication set.
+func (s Scene) DynamicWithRecall(recallLines []string, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
 	add := func(raw string) bool {
@@ -109,6 +144,9 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 		limit -= len(line)
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		return true
+	}
+	for _, raw := range recallLines {
+		add(raw)
 	}
 	var delivered []proto.AssistantEntry
 	for _, e := range s.matches(entries, dedup, norm) {
