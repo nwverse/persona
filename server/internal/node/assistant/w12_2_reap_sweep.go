@@ -125,11 +125,12 @@ func ReapIdleHeld(d ReapDeps, id string, p Proc, skipped bool) {
 }
 
 // compactIdleInput is the /compact user message written to an idle process.
-// Field order matches the root map encoding (message before type).
+// Field order matches the legacy root map encoding: message before type, and
+// content before role inside the message (alphabetical map-key order).
 type compactIdleInput struct {
 	Message struct {
-		Role    string `json:"role"`
 		Content string `json:"content"`
+		Role    string `json:"role"`
 	} `json:"message"`
 	Type string `json:"type"`
 }
