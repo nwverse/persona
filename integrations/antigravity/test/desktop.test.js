@@ -8969,3 +8969,75 @@ test('side-question (/btw) sessions recover DEBUG_UI userConfig and bypass GetCo
   const vGone = await node.peer.call('session.verify', { session_id: 'desktop-agy-' + goneId })
   assert.deepEqual(vGone, { active: false })
 })
+
+test('verifySession preserves closed state for side-question (/btw) sessions and reopens only on new trajectory activity', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'persona-agy-sideq-closed-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sideId = 'dddd1111-2222-3333-4444-555566667777'
+  const sessionId = 'desktop-agy-' + sideId
+  let stepCount = 3
+  let lastModifiedTime = new Date(Date.now() - 5000).toISOString()
+
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 60000,
+    discover: async () => ({}),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListConversations') return { conversations: [] }
+      if (method === 'GetConversation') {
+        const cid = params?.conversationId
+        const e = new Error(`Antigravity GetConversation returned HTTP 404: not_found: conversation ${cid} not found: trajectory ${cid} has type CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION: trajectory is not a conversation`)
+        e.connectCode = 'not_found'
+        throw e
+      }
+      return {}
+    },
+    call: async (_hub, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [sideId]: {
+              summary: 'Closable side question',
+              trajectoryType: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime,
+              stepCount,
+              lastUserInputStepIndex: 1,
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        const off = Number(params?.stepOffset || 0)
+        const all = Array.from({ length: stepCount }, (_, i) => ({ stepIndex: i, step: { status: 'CORTEX_STEP_STATUS_DONE' } }))
+        return { steps: all.slice(off) }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await waitUntil('closed side-question runtime connected', () => node.peer, 2000)
+  await runtime.listNow()
+
+  // Active before close.
+  assert.deepEqual(await node.peer.call('session.verify', { session_id: sessionId }), { active: true, session_id: sessionId })
+
+  // Close (idle_retire) must succeed cleanly on trajectory-only side-question sessions.
+  const closeRes = await node.peer.call('session.close', { session_id: sessionId, idle_retire: true })
+  assert.equal(closeRes.ok, true)
+  await waitUntil('closed side-question omitted from list', () => !node.last('runtime.sessions')?.sessions?.some(s => s.session_id === sessionId), 2000)
+
+  // Both non-probe and probe_owner verifySession must preserve closure when no new activity occurred.
+  assert.deepEqual(await node.peer.call('session.verify', { session_id: sessionId }), { active: false })
+  assert.deepEqual(await node.peer.call('session.verify', { session_id: sessionId, probe_owner: true }), { active: false, exists: true, verified: true, session_id: sessionId })
+
+  // Advancing trajectory stepCount/lastModifiedTime represents new activity -> verifySession reopens cleanly.
+  stepCount = 5
+  lastModifiedTime = new Date(Date.now() + 5000).toISOString()
+  assert.deepEqual(await node.peer.call('session.verify', { session_id: sessionId }), { active: true, session_id: sessionId })
+})

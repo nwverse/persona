@@ -1623,7 +1623,7 @@ async close(params,ctx){
     return dirty;
   };
   const commit=e=>{const g=bumpGen(low),nonce=idleRetire?randomBytes(8).toString("hex"):"",tok=idleRetire?makeRetireToken(boundProfile,profileHash(),low,g,nonce):"";bumpCloseArchGen(low);setBounded(closedSessions,low,{...e,gen:g,...tok?{retireToken:tok,retireNonce:nonce}:{}},1024);clearSessionTracking(rawId,low);return tok};
-  const readConv=async(h,settle=!1)=>{if(!convFn)return{conv:null,ok:!1};try{const r=await convFn(h,"GetConversation",{conversationId:convIdFor(low)}),c=r?.conversation??r;return convMatchesId(c,low)?{conv:c,ok:!0}:{conv:null,ok:!1,bad:!0}}catch(err){if(isRetry(err))throw err;if(err?.connectCode==="not_found")return{conv:null,ok:!0,notFound:!0};if(isUnsupportedConvErr(err))return{conv:null,ok:!0,unsupported:!0};if(settle)return{conv:null,ok:!1};throw err}};
+  const readConv=async(h,settle=!1)=>{if(!convFn)return{conv:null,ok:!1};try{const r=await convFn(h,"GetConversation",{conversationId:convIdFor(low)}),c=r?.conversation??r;return convMatchesId(c,low)?{conv:c,ok:!0}:{conv:null,ok:!1,bad:!0}}catch(err){if(isRetry(err))throw err;if(isSideQuestionError(err)||isUnsupportedConvErr(err))return{conv:null,ok:!0,unsupported:!0};if(err?.connectCode==="not_found")return{conv:null,ok:!0,notFound:!0};if(settle)return{conv:null,ok:!1};throw err}};
   const mkSnap=(c,t,l,te)=>({cs:c?.state?.runState,ts:t?.status,cm:convMs(c),tm:trajMs(t),sc:parseStepCount(t),ls:l.stepCount||0,tid:t?trajKeyId(te):null,...txSnap(low)});
   const trajKeyId=te=>te?.[1]?.trajectoryId||te?.[0]||convIdFor(low);
   const trajStable=(te1,te2)=>{const t1=te1?.[1],t2=te2?.[1];return!t1||!t2?!t1&&!t2:trajKeyId(te1)===trajKeyId(te2)&&parseStepCount(t1)===parseStepCount(t2)&&t1.status===t2.status&&trajMs(t1)===trajMs(t2)&&canonicalJson(t1.waitingSteps??null)===canonicalJson(t2.waitingSteps??null)};
@@ -1824,7 +1824,7 @@ async verifySession(params){
     startProfile=profileGen;startGen=genOf(rawId);
     const profSwitched=()=>profileGen!==startProfile||!hubProfileMatches(hub,base);
     if(convFn){
-      let res;try{res=await convFn(hub,"GetConversation",{conversationId:convIdFor(rawId)})}catch(err){if(isRetry(err))throw err;if(profSwitched())return out(!1,!1,!1);if(isSideQuestionError(err)){if(po)return out(!closedSessions.has(rawId),!0,!0);if(stale())return out(!1,!0,!0);archivedIds.delete(rawId);dropExclude(rawId,rawId);await rt.listNow().catch(()=>{});return stale()?out(!1,!0,!0):out(!0,!0,!0)}return po||stale()||verifiedActive.delete(rawId),out(!1,!1,err?.connectCode==="not_found")}
+      let res;try{res=await convFn(hub,"GetConversation",{conversationId:convIdFor(rawId)})}catch(err){if(isRetry(err))throw err;if(profSwitched())return out(!1,!1,!1);if(isSideQuestionError(err)){if(po)return out(!archivedIds.has(rawId)&&!closedSessions.has(rawId),!0,!0);if(stale()||archivedIds.has(rawId))return out(!1,!0,!0);if(closedSessions.has(rawId)){const trajs=await loadTrajs(hub).catch(()=>({}));if(profSwitched())return out(!1,!1,!1);if(stale()||!checkClosed(null,findTraj(trajs,rawId,rawId)?.[1]))return out(!1,!0,!0);startGen=genOf(rawId)}dropExclude(rawId,rawId);await rt.listNow().catch(()=>{});return stale()?out(!1,!0,!0):out(!0,!0,!0)}return po||stale()||verifiedActive.delete(rawId),out(!1,!1,err?.connectCode==="not_found")}
       if(profSwitched())return out(!1,!1,!1);
       const conv=res?.conversation??res;
       if(!convMatchesId(conv,rawId))return po||stale()||verifiedActive.delete(rawId),out(!1,!1,!1);
