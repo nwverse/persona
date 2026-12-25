@@ -41,6 +41,8 @@ func runRelease(args []string) error {
 		plan := fs.String("plan", "", "release plan with the version, channel and bridge role")
 		notes := fs.String("notes", "", "what is new, for the app")
 		out := fs.String("out", "", "where to write latest.json")
+		var supersedes supersedesFlag
+		fs.Var(&supersedes, "supersedes", "off-main stable pin continued by this release, as version=commit; repeat for each skipped pin")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -98,6 +100,14 @@ func runRelease(args []string) error {
 		if err := m.ValidateChannel(*channel); err != nil {
 			return err
 		}
+		pins, err := update.ParseReleasePins([]string(supersedes))
+		if err != nil {
+			return usageError(err.Error() + "\n" + releaseUsage())
+		}
+		m.Supersedes = pins
+		if err := m.ValidateSupersedes(); err != nil {
+			return usageError(err.Error() + "\n" + releaseUsage())
+		}
 		// What it describes has to be the build it was told: binaries from an earlier run with another build number
 		// would make every hub refuse the release after downloading it (#4522).
 		if err := update.VerifyRelease(context.Background(), *dir, m); err != nil {
@@ -132,6 +142,9 @@ func runRelease(args []string) error {
 			return err
 		}
 		if err := m.ValidateEdition(update.ThisEdition); err != nil {
+			return err
+		}
+		if err := m.ValidateSupersedes(); err != nil {
 			return err
 		}
 		if m.Protocol != proto.Protocol || m.MinClientProtocol != proto.MinClientProtocol || m.MinAppBuild != proto.MinAppBuild {
@@ -260,9 +273,19 @@ func noReleaseArgs(cmd string, rest []string) error {
 
 // releaseUsage is what `release` without a known subcommand prints.
 func releaseUsage() string {
-	return "usage: " + commandName() + " release manifest --dir D [--version V] [--plan release-plan.json] --build N --commit C --out latest.json […]\n" +
+	return "usage: " + commandName() + " release manifest --dir D [--version V] [--plan release-plan.json] --build N --commit C --out latest.json [--supersedes V=C] […]\n" +
 		"       " + commandName() + " release verify --dir D [--manifest latest.json] [--plan release-plan.json]\n" +
 		"       " + commandName() + " release check-next <served latest.json> --build N --commit C\n" +
 		"       " + commandName() + " release policy-check [--json]\n" +
 		"(" + commandName() + " release manifest -h for its flags)"
+}
+
+// supersedesFlag collects repeatable --supersedes version=commit values.
+type supersedesFlag []string
+
+func (s *supersedesFlag) String() string { return strings.Join(*s, ",") }
+
+func (s *supersedesFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
 }

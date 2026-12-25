@@ -1802,6 +1802,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
+  /** Unified three-tier global permission level ("default" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  permission_tier?: string;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;

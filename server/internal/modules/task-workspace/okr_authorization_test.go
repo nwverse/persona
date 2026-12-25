@@ -71,6 +71,15 @@ func TestLeadAuthorityGateRejectsEveryUnauthorizedCall(t *testing.T) {
 		{"workspace_okr_controls_set", okrwire.ControlsPatch{DirectionID: "dir-1", TenureID: "tenure-1"}},
 		{"workspace_okr_guidance_propose", guidanceProposal("dir-1", "tenure-1", "fp-gate")},
 		{"workspace_okr_cycle_rollover", okrwire.RolloverRequest{DirectionID: "dir-1", TenureID: "tenure-1", CycleID: "cycle-1"}},
+		{"workspace_okr_presentation_publish", okrPresentationWriteArgs{
+			DirectionID: "dir-1", TenureID: "tenure-1",
+			Spec: okrwire.PresentationSpec{SchemaVersion: "v1", Kind: okrwire.PresentationTable, Columns: []okrwire.PresentationColumnRef{{ID: "target"}}},
+		}},
+		{"workspace_okr_presentation_update", okrPresentationWriteArgs{
+			DirectionID: "dir-1", TenureID: "tenure-1", ExpectedRevision: 1,
+			Spec: okrwire.PresentationSpec{SchemaVersion: "v1", Kind: okrwire.PresentationTable, Columns: []okrwire.PresentationColumnRef{{ID: "target"}}},
+		}},
+		{"workspace_okr_presentation_clear", okrPresentationClearArgs{DirectionID: "dir-1", TenureID: "tenure-1"}},
 	}
 
 	for _, tc := range tools {
