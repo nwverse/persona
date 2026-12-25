@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -167,5 +169,222 @@ func TestNodeHookEnforcesStructuredBoundaryConstraints(t *testing.T) {
 	}, &res)
 	if err == nil || !strings.Contains(err.Error(), "writable_roots cannot be combined with no_file_writes") {
 		t.Fatalf("session.start with contradictory boundary_constraints: err=%v, want fail-closed validation error", err)
+	}
+}
+
+func TestNodeOrdinaryForkAndStateReloadPreserveBoundaryConstraints(t *testing.T) {
+	const srcSID = "33333333-3333-4333-8333-333333333333"
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	secret := filepath.Join(base, "secret")
+	for _, d := range []string{allowed, secret} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantBC := proto.BoundaryConstraints{
+		NoGitPushMerge: true,
+		NoOutwardSend:  true,
+		WritableRoots:  []string{allowed},
+		DeniedTools:    []string{"WebFetch"},
+	}
+	srcJSON, err := json.Marshal(map[string]any{
+		"cwd":                  base,
+		"launcher":             "claude",
+		"started_at":           time.Now().UTC(),
+		"boundary_constraints": wantBC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture state.put notifications emitted by the node through db.NodeSession JSON projection.
+	var putMu sync.Mutex
+	persisted := map[string]db.NodeSession{}
+	putCh := make(chan string, 16)
+	h := newDocInterceptHarnessWithEvents(t, map[string]json.RawMessage{srcSID: srcJSON}, func(event string, params json.RawMessage) {
+		if event != "state.put" {
+			return
+		}
+		var p struct {
+			SessionID string         `json:"session_id"`
+			State     db.NodeSession `json:"state"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
+			putMu.Lock()
+			persisted[p.SessionID] = p.State
+			putMu.Unlock()
+			select {
+			case putCh <- p.SessionID:
+			default:
+			}
+		}
+	})
+
+	// Seed a Claude transcript so ordinary session.fork succeeds.
+	projDir := filepath.Join(h.home, ".claude", "projects", "-bc-fork")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	uLine, _ := json.Marshal(map[string]any{
+		"type": "user", "uuid": "u1", "sessionId": srcSID, "timestamp": now, "cwd": base,
+		"message": map[string]any{"role": "user", "content": "check"},
+	})
+	aLine, _ := json.Marshal(map[string]any{
+		"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": srcSID, "timestamp": now, "cwd": base,
+		"message": map[string]any{"role": "assistant", "stop_reason": "end_turn", "content": []any{map[string]any{"type": "text", "text": "ok"}}},
+	})
+	tPath := filepath.Join(projDir, srcSID+".jsonl")
+	if err := os.WriteFile(tPath, append(append(uLine, '\n'), append(aLine, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Minute)
+	_ = os.Chtimes(tPath, past, past)
+
+	callCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var listRes any
+	if err := h.peer.Call(callCtx, "sessions.list", map[string]any{}, &listRes); err != nil {
+		t.Fatalf("sessions.list: %v", err)
+	}
+
+	// Ordinary transcript fork must inherit boundary_constraints immediately on hooks and persist it via state.put.
+	var forkRes struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := h.peer.Call(callCtx, "session.fork", map[string]any{"session_id": srcSID, "at_item_id": "a1"}, &forkRes); err != nil {
+		t.Fatalf("ordinary session.fork: %v", err)
+	}
+	if forkRes.SessionID == "" || forkRes.SessionID == srcSID {
+		t.Fatalf("unexpected ordinary fork id: %+v", forkRes)
+	}
+	if dec, reason := h.preToolCall(forkRes.SessionID, base, "Write", map[string]any{"file_path": filepath.Join(secret, "pwn.txt")}); dec != "deny" || !strings.Contains(reason, "writable_roots") {
+		t.Fatalf("ordinary fork Write outside writable_roots: decision=%q reason=%q, want deny/writable_roots", dec, reason)
+	}
+	if dec, reason := h.preToolCall(forkRes.SessionID, base, "Write", map[string]any{"file_path": filepath.Join(allowed, "ok.txt")}); dec == "deny" {
+		t.Fatalf("ordinary fork Write inside writable_roots denied: %s", reason)
+	}
+
+	// Wait for state.put of the forked session to arrive at the hub store projection.
+	var storedFork db.NodeSession
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		putMu.Lock()
+		ns, ok := persisted[forkRes.SessionID]
+		putMu.Unlock()
+		if ok {
+			storedFork = ns
+			break
+		}
+		select {
+		case <-putCh:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for state.put of forked session %s", forkRes.SessionID)
+		}
+	}
+	if !storedFork.BoundaryConstraints.Active() {
+		t.Fatalf("db.NodeSession projection dropped boundary_constraints from state.put: %+v", storedFork)
+	}
+
+	// Simulate node restart/reload from persisted db.NodeSession JSON via state.load.
+	reloadedRaw, err := json.Marshal(storedFork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := newDocInterceptHarness(t, map[string]json.RawMessage{forkRes.SessionID: reloadedRaw})
+	if dec, reason := h2.preToolCall(forkRes.SessionID, base, "Write", map[string]any{"file_path": filepath.Join(secret, "after-reload.txt")}); dec != "deny" || !strings.Contains(reason, "writable_roots") {
+		t.Fatalf("reloaded node Write outside writable_roots: decision=%q reason=%q, want deny/writable_roots", dec, reason)
+	}
+	if dec, reason := h2.preToolBash(forkRes.SessionID, base, "bypassPermissions", "git push origin main"); dec != "deny" {
+		t.Fatalf("reloaded node git push not denied: decision=%q reason=%q", dec, reason)
+	}
+
+	// Aside (side: true) fork over a live session must also persist boundary_constraints.
+	var asideMu sync.Mutex
+	asidePuts := map[string]db.NodeSession{}
+	asideCh := make(chan string, 16)
+	ph := newPlanTestHarnessWithEvents(t, "2.1.332", "", nil, func(event string, raw json.RawMessage) {
+		if event != "state.put" {
+			return
+		}
+		var p struct {
+			SessionID string         `json:"session_id"`
+			State     db.NodeSession `json:"state"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.SessionID != "" {
+			asideMu.Lock()
+			asidePuts[p.SessionID] = p.State
+			asideMu.Unlock()
+			select {
+			case asideCh <- p.SessionID:
+			default:
+			}
+		}
+	})
+	liveSID := "44444444-4444-4444-8444-444444444444"
+	liveCwd := ph.herdr.cwd
+	ph.call(t, "session.start", map[string]any{
+		"session_id": liveSID, "cwd": liveCwd, "launcher": "claude",
+		"boundary_constraints": map[string]any{"no_git_push_merge": true, "writable_roots": []string{liveCwd}},
+	})
+	ph.herdr.waitResumeArgv(t)
+	liveProj := filepath.Join(ph.home, ".claude", "projects", "-bc-aside")
+	if err := os.MkdirAll(liveProj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lu, _ := json.Marshal(map[string]any{"type": "user", "uuid": "u1", "sessionId": liveSID, "timestamp": now, "cwd": liveCwd, "message": map[string]any{"role": "user", "content": "audit"}})
+	la, _ := json.Marshal(map[string]any{"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": liveSID, "timestamp": now, "cwd": liveCwd, "message": map[string]any{"role": "assistant", "stop_reason": "end_turn", "content": []any{map[string]any{"type": "text", "text": "ok"}}}})
+	lp := filepath.Join(liveProj, liveSID+".jsonl")
+	if err := os.WriteFile(lp, append(append(lu, '\n'), append(la, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(lp, past, past)
+	ph.herdr.mu.Lock()
+	ph.herdr.started = true
+	ph.herdr.sessionID = liveSID
+	ph.herdr.onPrompt = func(text string) {
+		entries, _ := os.ReadDir(liveProj)
+		for _, e := range entries {
+			id := strings.TrimSuffix(e.Name(), ".jsonl")
+			if id != liveSID {
+				line, _ := json.Marshal(map[string]any{
+					"type": "user", "uuid": "u-prompt", "sessionId": id, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "cwd": liveCwd,
+					"message": map[string]any{"role": "user", "content": strings.TrimSpace(text)},
+				})
+				if f, err := os.OpenFile(filepath.Join(liveProj, e.Name()), os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+					_, _ = f.Write(append(line, '\n'))
+					_ = f.Close()
+				}
+			}
+		}
+	}
+	ph.herdr.mu.Unlock()
+	ph.call(t, "sessions.list", map[string]any{})
+	aside := ph.call(t, "session.fork", map[string]any{"session_id": liveSID, "at_item_id": "a1", "side": true, "text": "quick question"})
+	asideID, _ := aside["session_id"].(string)
+	if asideID == "" {
+		t.Fatalf("aside session.fork returned no session_id: %v", aside)
+	}
+	asideTimer := time.NewTimer(5 * time.Second)
+	defer asideTimer.Stop()
+	var asideState db.NodeSession
+	for {
+		asideMu.Lock()
+		ns, ok := asidePuts[asideID]
+		asideMu.Unlock()
+		if ok && ns.BoundaryConstraints.Active() {
+			asideState = ns
+			break
+		}
+		select {
+		case <-asideCh:
+		case <-asideTimer.C:
+			t.Fatalf("aside fork %s did not persist boundary_constraints: %+v", asideID, ns)
+		}
+	}
+	if !asideState.BoundaryConstraints.NoGitPushMerge {
+		t.Fatalf("aside fork dropped no_git_push_merge: %+v", asideState.BoundaryConstraints)
 	}
 }

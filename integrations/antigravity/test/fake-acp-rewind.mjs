@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -17,6 +17,11 @@ if (process.argv.includes('models')) {
 }
 
 const directory = process.argv[2]
+// Two workers of one fixture read this file at any time, so it is swapped in whole.
+const saveTrajectory = (snapshot) => {
+  writeFileSync(`${directory}/trajectory.${process.pid}`, JSON.stringify(snapshot))
+  renameSync(`${directory}/trajectory.${process.pid}`, `${directory}/trajectory.json`)
+}
 const log = process.argv[process.argv.indexOf('--log-file') + 1]
 const calls = `${directory}/calls.jsonl`
 const loaded = new Set()
@@ -45,7 +50,7 @@ const server = createServer(async (req, res) => {
     const hold = snapshot.holdTrajectoryOnce
     if (hold) {
       delete snapshot.holdTrajectoryOnce
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       writeFileSync(`${directory}/trajectory-held`, '')
       while (!existsSync(`${directory}/release-trajectory`)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
@@ -55,7 +60,7 @@ const server = createServer(async (req, res) => {
     if (holdAfter) {
       delete snapshot.holdAfterRevertOnce
       delete snapshot.afterRevertArmed
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       writeFileSync(`${directory}/after-trajectory-held`, '')
       while (!existsSync(`${directory}/release-after-trajectory`)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
@@ -65,7 +70,7 @@ const server = createServer(async (req, res) => {
     if (snapshot.afterRevertBadLength) {
       delete snapshot.afterRevertBadLength
       const response = { ...snapshot, trajectory: { ...snapshot.trajectory, steps: [...(snapshot.trajectory.steps || []), { type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE' }] } }
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       res.end(JSON.stringify(response))
       return
     }
@@ -135,8 +140,8 @@ const server = createServer(async (req, res) => {
     snapshot.trajectory.steps = (snapshot.trajectory.steps || []).slice(0, params.stepIndex + 1)
     if (snapshot.holdAfterRevertOnce) snapshot.afterRevertArmed = true
     if (snapshot.badAfterRevertLength) snapshot.afterRevertBadLength = true
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
-    const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`)
+    saveTrajectory(snapshot)
+    const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`, { timeout: 5_000 })
     db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
       .run(params.stepIndex + 1, new Date().toISOString(), params.cascadeId)
     db.close()
@@ -198,18 +203,18 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/set_model' && snapshot.invalidSessionOnModelOnce) {
     delete snapshot.invalidSessionOnModelOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32602, message: 'Session not found. Load it with session/load' } })
     return
   }
   if (req.method === 'session/set_model' && snapshot.exitOnModelOnce) {
     delete snapshot.exitOnModelOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     process.exit(1)
   }
   if (req.method === 'session/set_model' && Array.isArray(snapshot.failModelsOnce) && snapshot.failModelsOnce[0] === req.params?.modelId) {
     snapshot.failModelsOnce.shift()
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32603, message: `Transient model switch failure: ${req.params.modelId}` } })
     return
   }
@@ -270,13 +275,13 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/set_config_option' && snapshot.invalidSessionOnConfigOnce) {
     delete snapshot.invalidSessionOnConfigOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32602, message: 'Session not found. Load it with session/load' } })
     return
   }
   if (req.method === 'session/set_config_option' && snapshot.exitOnConfigOnce) {
     delete snapshot.exitOnConfigOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     process.exit(1)
   }
   if (req.method === 'session/set_config_option' && Array.isArray(snapshot.rejectConfigOptions) && snapshot.rejectConfigOptions.includes(req.params?.configId)) {
@@ -285,7 +290,7 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/resume' && Array.isArray(snapshot.resumePlan) && snapshot.resumePlan.length) {
     const step = snapshot.resumePlan.shift()
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     if (step?.error) {
       send({ id: req.id, error: { code: -32603, message: step.error } })
       return
@@ -370,7 +375,7 @@ input.on('line', (line) => {
     let plan
     if (Array.isArray(snapshot.promptQueue)) {
       plan = snapshot.promptQueue.shift() || {}
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
     } else {
       plan = snapshot.promptPlan[prompts++] || {}
     }
@@ -464,8 +469,8 @@ input.on('line', (line) => {
       if (snapshot.trackNative) {
         const steps = readFileSync(transcript, 'utf8').trim().split('\n').map(JSON.parse)
         snapshot.trajectory.steps = steps
-        writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
-        const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`)
+        saveTrajectory(snapshot)
+        const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`, { timeout: 5_000 })
         db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
           .run(steps.length, now, sessionId)
         db.close()

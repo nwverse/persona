@@ -170,6 +170,65 @@ func TestBoundaryGitPushMergeWrapperProperty(t *testing.T) {
 	})
 }
 
+func TestBoundaryShellHardeningProperty(t *testing.T) {
+	home := t.TempDir()
+	cwd := filepath.Join(home, "repo")
+	allowed := filepath.Join(cwd, "allowed")
+	outside := filepath.Join(home, "outside")
+	for _, d := range []string{allowed, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inFile := filepath.Join(cwd, "in.txt")
+	if err := os.WriteFile(inFile, []byte("a\nb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rapid.Check(t, func(t *rapid.T) {
+		method := rapid.SampledFrom([]string{"POST", "PUT", "PATCH", "DELETE"}).Draw(t, "method")
+		prefix := rapid.SampledFrom([]string{"-X", "-sX", "-sSLX"}).Draw(t, "curl_prefix")
+		curlCmd := "curl " + prefix + method + " https://example.test/api"
+		rawCurl, _ := json.Marshal(map[string]any{"command": curlCmd})
+		if dec := taskboundary.Evaluate(&proto.BoundaryConstraints{NoOutwardSend: true}, home, cwd, cwd, "Bash", "", rawCurl, nil, nil); !dec.Denied() {
+			t.Fatalf("attached curl %q must be denied under no_outward_send", curlCmd)
+		}
+
+		prNum := rapid.IntRange(1, 99999).Draw(t, "pr_num")
+		forge := rapid.SampledFrom([]string{"gh", "ghx"}).Draw(t, "forge")
+		apiCmd := forge + " api -X" + method + " repos/o/r/pulls/" + filepath.Base(filepath.Join("p", string(rune('1'+prNum%9)))) + "/merge"
+		rawAPI, _ := json.Marshal(map[string]any{"command": apiCmd})
+		if dec := taskboundary.Evaluate(&proto.BoundaryConstraints{NoGitPushMerge: true}, home, cwd, cwd, "Bash", "", rawAPI, nil, nil); !dec.Denied() {
+			t.Fatalf("direct forge merge API %q must be denied under no_git_push_merge", apiCmd)
+		}
+
+		outName := rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}\.txt`).Draw(t, "out_name")
+		outOutside := filepath.Join(outside, outName)
+		outInside := filepath.Join(allowed, outName)
+		rootBC := &proto.BoundaryConstraints{WritableRoots: []string{allowed}}
+		for _, bad := range []string{
+			"sort -o " + outOutside + " " + inFile,
+			"sort -o" + outOutside + " " + inFile,
+			"sort --output=" + outOutside + " " + inFile,
+			"uniq " + inFile + " " + outOutside,
+		} {
+			rawBad, _ := json.Marshal(map[string]any{"command": bad})
+			if dec := taskboundary.Evaluate(rootBC, home, cwd, cwd, "Bash", "", rawBad, nil, nil); !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("out-of-root %q must be denied with writable_roots, got denied=%v code=%q", bad, dec.Denied(), dec.Code())
+			}
+		}
+		for _, good := range []string{
+			"sort -o " + outInside + " " + inFile,
+			"uniq " + inFile + " " + outInside,
+		} {
+			rawGood, _ := json.Marshal(map[string]any{"command": good})
+			if dec := taskboundary.Evaluate(rootBC, home, cwd, cwd, "Bash", "", rawGood, nil, nil); dec.Denied() {
+				t.Fatalf("in-root %q unexpectedly denied: %s", good, dec.Reason())
+			}
+		}
+	})
+}
+
 func TestBoundaryDeniedToolsNormalizationProperty(t *testing.T) {
 	home := t.TempDir()
 	cwd := filepath.Join(home, "repo")
