@@ -22,9 +22,19 @@ func in(id, space, name string) proto.Session {
 func with(s proto.Session, change func(*proto.Session)) proto.Session { change(&s); return s }
 
 // listed takes lists in turn and gives what each of them said was renamed, as "old→new" ("" for a list that said nothing).
-func listed(b *SpaceBook, lists ...[]proto.Session) []string {
-	out := make([]string, len(lists))
+// With restarts another hub process takes each of them.
+func listed(t *testing.T, restarts bool, lists ...[]proto.Session) []string {
+	b, out := new(SpaceBook), make([]string, len(lists))
 	for i, list := range lists {
+		if restarts {
+			raw, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b = new(SpaceBook); json.Unmarshal(raw, b) != nil {
+				t.Fatalf("does not read: %s", raw)
+			}
+		}
 		var said []string
 		for _, r := range b.Take("studio", list, bookedAt.Add(time.Duration(i)*time.Minute)) {
 			if r.MachineID != "studio" {
@@ -67,7 +77,8 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 		{"another workspace still has the old name", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}}, nil},
 		{"and it stays that way when that one goes", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}, {in("s1", "w1", "fix")}}, nil},
 		{"the home space has the old name", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "b"), with(in("s2", "w0", "a"), home)}}, nil},
-		// The next five TestRapidSpaceBookKeepsWhatPeopleChose and TestRapidSpaceBookKindsDoNotMatter found.
+		// The next six TestRapidSpaceBookKeepsWhatPeopleChose and TestRapidSpaceBookKindsDoNotMatter found.
+		{"a session of a silent host turns up in the renamed one", []list{{in("s1", "w1", "a"), with(in("s2", "w2", "b"), herdr)}, {in("s1", "w1", "b"), in("s2", "w1", "b")}}, []string{"", "a→b"}},
 		{"one closed while another host answered again", []list{{in("s1", "w1", "a"), with(in("s2", "w2", "b"), herdr), in("s3", "w3", "b")}, {in("s1", "w1", "a"), in("s3", "w3", "b")},
 			{in("s1", "w1", "a"), with(in("s2", "w2", "b"), herdr)}, {with(in("s2", "w2", "c"), herdr)}}, []string{"", "", "", "b→c"}},
 		{"a host that does not answer had closed the one with the new name", []list{{in("s1", "w1", "a"), with(in("s2", "w2", "b"), herdr), with(in("s3", "w3", "k"), herdr)},
@@ -97,8 +108,10 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			want := make([]string, len(c.lists))
 			copy(want, c.want)
-			if got := listed(new(SpaceBook), c.lists...); !slices.Equal(got, want) {
-				t.Fatalf("got %q, want %q", got, want)
+			for _, restarts := range []bool{false, true} {
+				if got := listed(t, restarts, c.lists...); !slices.Equal(got, want) {
+					t.Fatalf("restarts %v: got %q, want %q", restarts, got, want)
+				}
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package sessioncache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,22 +31,36 @@ type modelSpace struct {
 	host, id, name string
 	sessions       []string
 	called         map[string]bool // the names lists have shown it under
+	shown          int             // the last list that showed it
 }
 
-// asListed is what a list said of a workspace.
+// asListed is what a list said of a workspace: its name (while part of its rows were behind the old one, and also the
+// new) and the sessions that lists have had in it under that name.
 type asListed struct {
-	name     string
-	sessions []string
+	name, also string
+	sessions   []string
 }
 
 // modelComputer is a computer with its workspaces. known is what the lists say is there: each host's as the last list
-// with anything of that host showed them.
+// with anything of that host showed them, while a session listed in it has not turned up elsewhere.
 type modelComputer struct {
 	name   string
 	spaces []*modelSpace
 	known  map[*modelSpace]asListed
-	last   map[string]*modelSpace // the workspace each session was listed in last
-	ids    map[string]string      // and its id then
+	ended  []string // sessions that can be resumed
+	lists  int
+	last   map[string]lastListed
+}
+
+// lastListed is where a session was listed last, and when.
+type lastListed struct {
+	space *modelSpace
+	id    string
+	list  int
+}
+
+func newComputer(name string) *modelComputer {
+	return &modelComputer{name: name, known: map[*modelSpace]asListed{}, last: map[string]lastListed{}}
 }
 
 // A failing case prints what was drawn: computers and workspaces by name, not by address.
@@ -79,44 +94,74 @@ func (h *modelHub) session() string { h.sessions++; return fmt.Sprintf("s%d", h.
 func (c *modelComputer) open(t *rapid.T, h *modelHub) {
 	host := rapid.SampledFrom(modelHosts).Draw(t, "host")
 	id := host + ":" + rapid.SampledFrom(modelIDs).Draw(t, "id")
-	if slices.ContainsFunc(c.spaces, func(s *modelSpace) bool { return s.id == id }) {
-		t.Skip("the id is taken")
+	if !slices.ContainsFunc(c.spaces, func(s *modelSpace) bool { return s.id == id }) {
+		c.spaces = append(c.spaces, &modelSpace{host: host, id: id, name: rapid.SampledFrom(modelNames).Draw(t, "name"),
+			sessions: []string{h.session()}, called: map[string]bool{}})
 	}
-	c.spaces = append(c.spaces, &modelSpace{host: host, id: id, name: rapid.SampledFrom(modelNames).Draw(t, "name"),
-		sessions: []string{h.session()}, called: map[string]bool{}})
 }
 
-func (c *modelComputer) one(t *rapid.T) *modelSpace {
-	if len(c.spaces) == 0 {
-		t.Skip("no workspace")
+// with has do change one of the workspaces, if there is any.
+func (c *modelComputer) with(t *rapid.T, do func(*modelSpace)) {
+	if len(c.spaces) > 0 {
+		do(rapid.SampledFrom(c.spaces).Draw(t, "workspace"))
 	}
-	return rapid.SampledFrom(c.spaces).Draw(t, "workspace")
 }
 
-func (c *modelComputer) aSession(t *rapid.T) (*modelSpace, int) {
-	s := c.one(t)
-	if len(s.sessions) == 0 {
-		t.Skip("no session")
+// takeOut ends one of ids, if there is any, and gives it to its next place; false leaves it where it is.
+func takeOut(t *rapid.T, ids *[]string, next func(id string) bool) {
+	if len(*ids) == 0 {
+		return
 	}
-	return s, rapid.IntRange(0, len(s.sessions)-1).Draw(t, "session")
+	i := rapid.IntRange(0, len(*ids)-1).Draw(t, "session")
+	if next((*ids)[i]) {
+		*ids = slices.Delete(slices.Clone(*ids), i, i+1)
+	}
+}
+
+// goesInto puts a session into a workspace, unless that is another one under the very id the session was listed in and no
+// list has shown it since: that looks like a rename to anybody.
+func (c *modelComputer) goesInto(id string, to *modelSpace) bool {
+	if was, ok := c.last[id]; ok && was.space != to && was.id == to.id && to.shown <= was.list {
+		return false
+	}
+	to.sessions = append(to.sessions, id)
+	return true
 }
 
 // list has the computer send its list, of the hosts that answered, takes it as the hub does and checks what came of it.
-func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string) {
+// behind: the first session of a renamed workspace still has the old name, if it had it so far.
+func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string, behind bool) {
 	var rows []proto.Session
 	is := map[*modelSpace]asListed{}
+	c.lists++
 	for _, s := range rapid.Permutation(c.spaces).Draw(t, "order") {
-		for _, id := range s.sessions {
-			if slices.Contains(answered, s.host) {
-				rows = append(rows, proto.Session{SessionID: id, SpaceKind: s.host, SpaceID: s.id, SpaceName: s.name})
-				is[s], c.last[id], c.ids[id] = asListed{s.name, slices.Clone(s.sessions)}, s, s.id
+		if !slices.Contains(answered, s.host) || len(s.sessions) == 0 {
+			continue
+		}
+		l := asListed{name: s.name}
+		if o := c.known[s]; behind && o.name != s.name && slices.Contains(o.sessions, s.sessions[0]) {
+			if l.name = o.name; len(s.sessions) > 1 {
+				l.also = s.name
 			}
 		}
+		for i, id := range s.sessions {
+			name := s.name
+			if i == 0 {
+				name = l.name
+			}
+			if name == l.name || slices.Contains(c.known[s].sessions, id) {
+				l.sessions = append(l.sessions, id)
+			}
+			rows = append(rows, proto.Session{SessionID: id, SpaceKind: s.host, SpaceID: s.id, SpaceName: name})
+			c.last[id] = lastListed{s, s.id, c.lists}
+		}
+		is[s], s.shown = l, c.lists
 	}
 	listed := maps.Clone(is)
 	for s, l := range c.known {
-		if !slices.ContainsFunc(rows, func(row proto.Session) bool { return row.SpaceKind == s.host }) {
-			is[s] = l // nothing of its host, which may not have answered
+		silent := !slices.ContainsFunc(rows, func(row proto.Session) bool { return row.SpaceKind == s.host })
+		if silent && slices.ContainsFunc(l.sessions, func(id string) bool { return c.last[id].space == s }) {
+			is[s] = l // its host may not have answered
 		}
 	}
 	if rapid.Bool().Draw(t, "noise") { // rows that say nothing of where anybody is
@@ -134,15 +179,16 @@ func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string) {
 
 	goesBy := func(at map[*modelSpace]asListed, name string, but *modelSpace) (out []*modelSpace) {
 		for s, l := range at {
-			if l.name == name && s != but {
+			if (l.name == name || l.also == name) && s != but {
 				out = append(out, s)
 			}
 		}
 		return out
 	}
-	for _, r := range said {
-		if now := goesBy(is, r.New, nil); r.MachineID != c.name || len(now) != 1 || !now[0].called[r.Old] || len(goesBy(is, r.Old, nil)) != 0 {
-			t.Fatalf("%v is not what happened: %d workspaces have the new name, %d the old one", r, len(now), len(goesBy(is, r.Old, nil)))
+	for i, r := range said {
+		now, old := goesBy(is, r.New, nil), goesBy(is, r.Old, nil)
+		if r.MachineID != c.name || len(now) != 1 || !now[0].called[r.Old] || len(old) != 0 || slices.Contains(said[:i], r) {
+			t.Fatalf("%v is not what happened, once: %#v have the new name, %#v the old one", said, now, old)
 		}
 	}
 	for what, p := range map[string][2]httpauth.PreferencePins{"pins": {pins, h.pins}, "mutes": {mutes, h.mutes}} {
@@ -179,17 +225,18 @@ func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string) {
 		t.Fatalf("the same list again says %v", again)
 	}
 	c.known = is
-	for s := range listed {
-		s.called[s.name] = true
+	for s, l := range listed {
+		s.called[l.name], s.called[cmp.Or(l.also, l.name)] = true, true
 	}
 }
 
 // People's pins and mutes stay with the workspaces they were made for, whatever happens to the workspaces, the
 // computers and the hub. Random rounds on two computers with the same names, ids and hosts (workspaces opened, closed,
-// renamed, two swapping names, an id given out again, sessions started, ended and moved, a computer that sends nothing
-// for a while, a host that has not answered, a hub restarted) go through the code the hub runs. After every list:
+// renamed, two swapping names, an id given out again, sessions started, ended, resumed and moved, a computer that sends
+// nothing for a while, a host that has not answered, rows that are behind, a hub restarted) go through the code the hub
+// runs. After every list:
 //
-//   - what is said to be renamed was: one workspace has the new name, it is the one that had the old, and nobody has that;
+//   - what is said to be renamed was, once: one workspace has the new name, it is the one that had the old, which is free;
 //   - no workspace loses its pin or mute when a session of it is there before and after, unless it shares a name;
 //   - none gets one that was not its own or its name's already;
 //   - no other computer's changes, none is there twice, and no session's is touched;
@@ -200,14 +247,14 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 		h.pins.Sessions, h.mutes.Sessions, h.mutes.Allowed = []string{"studio/a"}, []string{"mini/a"}, []string{"studio/s1"}
 		var computers []*modelComputer
 		for _, name := range []string{"studio", "mini"} {
-			c := &modelComputer{name: name, known: map[*modelSpace]asListed{}, last: map[string]*modelSpace{}, ids: map[string]string{}}
+			c := newComputer(name)
 			for i := range 3 { // one of each host, and one more
 				host := modelHosts[i%len(modelHosts)]
 				c.spaces = append(c.spaces, &modelSpace{host: host, id: host + ":" + modelIDs[i], name: rapid.SampledFrom(modelNames).Draw(t, "name"),
 					sessions: []string{h.session()}, called: map[string]bool{}})
 			}
 			computers = append(computers, c)
-			c.list(t, h, modelHosts)
+			c.list(t, h, modelHosts, false)
 		}
 		computer := func(t *rapid.T) *modelComputer { return rapid.SampledFrom(computers).Draw(t, "computer") }
 		choose := func(p *httpauth.PreferencePins) func(*rapid.T) {
@@ -224,34 +271,49 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 			"open": func(t *rapid.T) { computer(t).open(t, h) },
 			"close": func(t *rapid.T) {
 				c := computer(t)
-				gone := c.one(t)
-				c.spaces = slices.DeleteFunc(c.spaces, func(s *modelSpace) bool { return s == gone })
+				c.with(t, func(gone *modelSpace) {
+					c.ended = append(c.ended, gone.sessions...)
+					c.spaces = slices.DeleteFunc(c.spaces, func(s *modelSpace) bool { return s == gone })
+				})
 			},
-			"rename": func(t *rapid.T) { computer(t).one(t).name = rapid.SampledFrom(modelNames).Draw(t, "name") },
+			"rename": func(t *rapid.T) {
+				computer(t).with(t, func(s *modelSpace) { s.name = rapid.SampledFrom(modelNames).Draw(t, "name") })
+			},
 			"swap": func(t *rapid.T) {
 				c := computer(t)
-				a, b := c.one(t), c.one(t)
-				a.name, b.name = b.name, a.name
+				c.with(t, func(a *modelSpace) { c.with(t, func(b *modelSpace) { a.name, b.name = b.name, a.name }) })
 			},
-			"start": func(t *rapid.T) { s := computer(t).one(t); s.sessions = append(s.sessions, h.session()) },
+			"start": func(t *rapid.T) {
+				computer(t).with(t, func(s *modelSpace) { s.sessions = append(s.sessions, h.session()) })
+			},
 			"end": func(t *rapid.T) {
-				s, i := computer(t).aSession(t)
-				s.sessions = slices.Delete(s.sessions, i, i+1)
+				c := computer(t)
+				c.with(t, func(s *modelSpace) {
+					takeOut(t, &s.sessions, func(id string) bool { c.ended = append(c.ended, id); return true })
+				})
+			},
+			"resume": func(t *rapid.T) {
+				c := computer(t)
+				c.with(t, func(to *modelSpace) { takeOut(t, &c.ended, func(id string) bool { return c.goesInto(id, to) }) })
 			},
 			"move": func(t *rapid.T) {
 				c := computer(t)
-				from, i := c.aSession(t)
-				to, id := c.one(t), from.sessions[i]
-				if to == from || to.host != from.host || c.last[id] != nil && c.last[id] != to && c.ids[id] == to.id {
-					t.Skip("into another workspace under the very id it was listed in, which no list can tell from a rename")
-				}
-				from.sessions, to.sessions = slices.Delete(from.sessions, i, i+1), append(to.sessions, id)
+				c.with(t, func(from *modelSpace) {
+					c.with(t, func(to *modelSpace) {
+						takeOut(t, &from.sessions, func(id string) bool { return to != from && to.host == from.host && c.goesInto(id, to) })
+					})
+				})
 			},
 			"pin":  choose(&h.pins),
 			"mute": choose(&h.mutes),
-			"list": func(t *rapid.T) { computer(t).list(t, h, modelHosts) },
-			"list again, or some of it": func(t *rapid.T) {
-				computer(t).list(t, h, rapid.SliceOfDistinct(rapid.SampledFrom(modelHosts), rapid.ID).Draw(t, "answered"))
+			"list": func(t *rapid.T) { computer(t).list(t, h, modelHosts, false) },
+			"list some of it": func(t *rapid.T) {
+				computer(t).list(t, h, rapid.SliceOfDistinct(rapid.SampledFrom(modelHosts), rapid.ID).Draw(t, "answered"), false)
+			},
+			"list with some rows behind, then without": func(t *rapid.T) {
+				c := computer(t)
+				c.list(t, h, modelHosts, true)
+				c.list(t, h, modelHosts, false)
 			},
 			"restart": func(t *rapid.T) {
 				raw, err := json.Marshal(h.book)
@@ -265,6 +327,9 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 			},
 			"time goes by": func(t *rapid.T) {
 				h.now = h.now.Add(time.Duration(rapid.IntRange(1, 600).Draw(t, "minutes")) * time.Minute)
+				if h.now.Sub(bookedAt) > placeMemory {
+					h.now = bookedAt.Add(placeMemory) // what is forgotten then is TestSpaceBookForgetsWhatIsGone's
+				}
 			},
 		})
 	})

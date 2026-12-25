@@ -71,13 +71,14 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 		if !ok {
 			continue
 		}
-		answered[p.Kind] = true
+		next.at[list[i].SessionID], answered[p.Kind] = p, true
 		if !slices.Contains(names[p.ID], p.Name) {
 			names[p.ID], spaces[p.Name] = append(names[p.ID], p.Name), append(spaces[p.Name], p.ID)
 		}
 	}
-	for _, was := range last.at {
-		if !was.Left && !answered[was.Kind] && names[was.ID] == nil && !slices.Contains(spaces[was.Name], was.ID) {
+	next.listed = len(next.at)
+	for id, was := range last.at {
+		if _, listed := next.at[id]; !listed && !was.Left && !answered[was.Kind] && names[was.ID] == nil && !slices.Contains(spaces[was.Name], was.ID) {
 			spaces[was.Name] = append(spaces[was.Name], was.ID)
 		}
 	}
@@ -98,11 +99,9 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 			} else if alone(p.ID, r.Old) && alone(p.ID, r.New) && !slices.Contains(renamed, r) {
 				renamed = append(renamed, r)
 			}
-			called[place{ID: was.ID, Name: was.Name}] = p.Name
+			next.at[id], called[place{ID: was.ID, Name: was.Name}] = p, p.Name
 		}
-		next.at[id] = p
 	}
-	next.listed = len(next.at)
 	for id, was := range last.at {
 		if _, listed := next.at[id]; listed || answered[was.Kind] && names[was.ID] != nil {
 			continue // the list says where it is, or that it is not where it was
