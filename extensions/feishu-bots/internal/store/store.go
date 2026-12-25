@@ -603,6 +603,7 @@ type stateFile struct {
 type Store struct {
 	mu                 sync.RWMutex
 	transcriptMu       sync.Mutex
+	transcriptStats    map[string]transcriptFileStats
 	path               string
 	keyring            *KeyRing
 	secretErrs         map[string]string
@@ -1087,7 +1088,8 @@ func (s *Store) MarkChatsSeen(botID string, chatIDs []string) ([]string, bool, e
 }
 
 // SaveMeeting appends or updates a meeting record (keeping the latest 100) and
-// removes persisted transcript JSONL files for any evicted meetings.
+// removes persisted transcript JSONL files for any evicted finished meetings.
+// Still-active/joining meetings are never evicted so live transcript files stay intact.
 func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	var evictedIDs []string
 
@@ -1106,13 +1108,19 @@ func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	if !replaced {
 		s.data.Meetings = append(s.data.Meetings, rec)
 		if len(s.data.Meetings) > 100 {
-			evicted := s.data.Meetings[:len(s.data.Meetings)-100]
-			for _, old := range evicted {
-				if old.ID != "" {
-					evictedIDs = append(evictedIDs, old.ID)
+			toEvict := len(s.data.Meetings) - 100
+			kept := make([]MeetingRecord, 0, len(s.data.Meetings))
+			for _, existing := range s.data.Meetings {
+				if toEvict > 0 && existing.Status != "active" && existing.Status != "joining" {
+					if existing.ID != "" {
+						evictedIDs = append(evictedIDs, existing.ID)
+					}
+					toEvict--
+					continue
 				}
+				kept = append(kept, existing)
 			}
-			s.data.Meetings = append([]MeetingRecord(nil), s.data.Meetings[len(s.data.Meetings)-100:]...)
+			s.data.Meetings = kept
 		}
 	}
 	err := s.saveLocked()

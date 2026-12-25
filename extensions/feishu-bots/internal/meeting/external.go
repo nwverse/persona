@@ -233,7 +233,7 @@ func (m *Manager) attemptExternalJoin(
 		if eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
 		}
-		cp := rec
+		cp := rec.Public()
 		return ExternalAutoJoinResult{
 			Joined:    true,
 			Status:    "joined",
@@ -300,7 +300,7 @@ func (m *Manager) meetingHolder(meetingNo string) (botID string, meetingID strin
 	holderBot, joining := m.joiningByMeeting[meetingNo]
 	m.mu.Unlock()
 	if holder != nil {
-		cp := holder.recordSnapshot()
+		cp := holder.recordSnapshot().Public()
 		return holder.bot.ID, cp.MeetingID, &cp, true, true
 	}
 	if joining {

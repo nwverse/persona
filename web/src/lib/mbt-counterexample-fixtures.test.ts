@@ -56,7 +56,8 @@ interface MutationObserved {
 // Canonical security fields compared by permconfirm.samePreviewSlice in
 // server/internal/assistant/task/permconfirm/policy.go. samePreviewSlice normalizes the server's derived
 // owner_confirmable and unverified_cause legacy notes away and treats empty allowed_modes as nil; every other
-// TaskPermissionPreview wire field is compared by value.
+// TaskPermissionPreview wire field is compared by value. The one conditional exception is source: when ownerConfirms
+// holds for the submitted and fresh row, samePreviewSlice copies the fresh source over the submitted one.
 interface CanonicalRow {
   requested: string;
   effective: string;
@@ -93,8 +94,30 @@ function canonicalRow(row: PreviewRow): CanonicalRow {
   };
 }
 
-function rowDiffers(a: PreviewRow, b: PreviewRow): boolean {
-  return JSON.stringify(canonicalRow(a)) !== JSON.stringify(canonicalRow(b));
+// windowsRoot mirrors server/internal/proto/nodepath.go: a drive path (C:\... or C:/...) needs a letter drive and
+// a root separator, and a share path (\\server\share\...) needs non-empty server and share segments, neither "."
+// nor "..".
+function windowsRoot(p: string): boolean {
+  if (p.length >= 3 && p[1] === ":" && (p[2] === "\\" || p[2] === "/")) {
+    const code = p.charCodeAt(0) | 0x20;
+    return code >= 0x61 && code <= 0x7a;
+  }
+  if (!p.startsWith("\\\\")) return false;
+  const tail = p.slice(2);
+  const sep = tail.search(/[\\/]/);
+  if (sep <= 0) return false;
+  const server = tail.slice(0, sep);
+  if (server === "." || server === "..") return false;
+  const afterServer = tail.slice(sep + 1);
+  const shareEnd = afterServer.search(/[\\/]/);
+  const share = shareEnd >= 0 ? afterServer.slice(0, shareEnd) : afterServer;
+  return share !== "" && share !== "." && share !== "..";
+}
+
+// nodeAbs mirrors proto.NodeAbs in server/internal/proto/nodepath.go: an absolute directory on the node that
+// reported it, in POSIX syntax (/...) or Windows syntax (a drive or a complete share).
+function nodeAbs(p: string): boolean {
+  return p.startsWith("/") || windowsRoot(p);
 }
 
 // OwnerConfirmable in server/internal/assistant/task/permconfirm/owner_confirm.go: a fresh row whose unverified
@@ -109,8 +132,28 @@ function isOwnerConfirmable(row: PreviewRow): boolean {
     Boolean(row.launcher) &&
     Boolean(row.agent) &&
     Boolean(row.host) &&
-    (row.workspace ?? "").startsWith("/")
+    nodeAbs(row.workspace ?? "")
   );
+}
+
+// ownerConfirms in server/internal/assistant/task/permconfirm/owner_confirm.go: the submitted row carries the
+// owner's kept confirmation of a fresh row that is still owner-confirmable at the same revision.
+function ownerConfirms(submitted: PreviewRow, fresh: PreviewRow): boolean {
+  const sub = canonicalRow(submitted);
+  return (
+    sub.source === "owner_confirmed" &&
+    isOwnerConfirmable(fresh) &&
+    sub.revision === canonicalRow(fresh).revision
+  );
+}
+
+function rowDiffers(submitted: PreviewRow, fresh: PreviewRow): boolean {
+  const left = canonicalRow(submitted);
+  const right = canonicalRow(fresh);
+  if (ownerConfirms(submitted, fresh)) {
+    left.source = right.source;
+  }
+  return JSON.stringify(left) !== JSON.stringify(right);
 }
 
 type U1FailureClass = "stale_revision" | "unconfirmable_row" | "missing_revision";
@@ -221,13 +264,20 @@ function buggyPlanPermissionModel(
         case "server_refresh":
           return { state: { ...state, fresh: action.rows }, observed: { kind: action.kind, outcome: "ok" } };
         case "start": {
+          // A fresh row with an empty revision is not startable either (permconfirm.CheckStartPreconditions rejects
+          // an empty revision), so keeping a confirmation across a missing revision is a violation just like a
+          // changed revision.
           const applied =
             state.displayed && state.fresh
               ? state.confirmed.some((index) => {
                   const before = state.displayed![index];
                   const after = state.fresh![index];
                   return Boolean(
-                    before && after && (rowDiffers(before, after) || !isOwnerConfirmable(after)),
+                    before &&
+                      after &&
+                      (rowDiffers(before, after) ||
+                        !isOwnerConfirmable(after) ||
+                        (after.revision ?? "") === ""),
                   );
                 })
               : false;
@@ -329,6 +379,9 @@ describe("spec/fixtures/counterexamples provenance", () => {
             for (const row of step.rows) mutate(row);
           }
         }
+        const provenanceMismatch = new RegExp(
+          `^${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: independent generator must match committed minimized_steps: expected `,
+        );
         expect(tampered.minimized_steps, `${file}: ${label} must change`).not.toStrictEqual(fixture.minimized_steps);
         expect(regenerated, `${file}: ${label} independent generator ignores the tampered payload`).not.toStrictEqual(
           tampered.minimized_steps,
@@ -336,7 +389,7 @@ describe("spec/fixtures/counterexamples provenance", () => {
         expect(
           () => assertFixtureProvenance(file, tampered),
           `${file}: ${label} mutating the committed payload must fail the provenance assertion`,
-        ).toThrow();
+        ).toThrowError(provenanceMismatch);
       }
     }
   });
@@ -362,7 +415,7 @@ describe("U1 preview drift comparison", () => {
   it.each<[string, PreviewRow]>([
     ["allowed_modes", { ...base, allowed_modes: ["default"] }],
     ["effective", { ...base, effective: "default" }],
-    ["source", { ...base, source: "owner_confirmed" }],
+    ["source", { ...base, source: "default" }],
     ["requested", { ...base, requested: "default" }],
     ["reason", { ...base, reason: "blocked_dependency" }],
     ["machine", { ...base, machine: "linux" }],
@@ -415,5 +468,109 @@ describe("U1 preview drift comparison", () => {
     expect(rowDiffers(base, notConfirmable)).toBe(false);
     expect(isOwnerConfirmable(base)).toBe(true);
     expect(isOwnerConfirmable(notConfirmable)).toBe(false);
+  });
+
+  it("normalizes owner_confirmed source only when ownerConfirms holds", () => {
+    const submitted: PreviewRow = { ...base, source: "owner_confirmed" };
+    const fresh: PreviewRow = { ...base, source: "launcher" };
+    expect(submitted.revision).toBe(fresh.revision);
+    expect(ownerConfirms(submitted, fresh)).toBe(true);
+    expect(rowDiffers(submitted, fresh)).toBe(false);
+  });
+
+  it.each<[string, PreviewRow, PreviewRow]>([
+    ["reverse direction", base, { ...base, source: "owner_confirmed" }],
+    [
+      "non-owner-confirmable fresh row with another reason",
+      { ...base, source: "owner_confirmed", reason: "blocked_dependency" },
+      { ...base, source: "launcher", reason: "blocked_dependency" },
+    ],
+    [
+      "non-owner-confirmable fresh row requesting plan",
+      { ...base, source: "owner_confirmed", requested: "plan" },
+      { ...base, source: "launcher", requested: "plan" },
+    ],
+    [
+      "non-owner-confirmable fresh row with a relative workspace",
+      { ...base, source: "owner_confirmed", workspace: "project/a" },
+      { ...base, source: "launcher", workspace: "project/a" },
+    ],
+    [
+      "mismatched revision",
+      { ...base, source: "owner_confirmed", revision: "rev-1" },
+      { ...base, source: "launcher", revision: "rev-2" },
+    ],
+    ["unrelated source change", { ...base, source: "launcher" }, { ...base, source: "default" }],
+  ])("detects source drift for %s", (_label, submitted, fresh) => {
+    expect(ownerConfirms(submitted, fresh)).toBe(false);
+    expect(rowDiffers(submitted, fresh)).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ["POSIX absolute", "/project/a"],
+    ["Windows drive with backslash", "C:\\project\\a"],
+    ["Windows drive with slash", "C:/project/a"],
+    ["UNC share", "\\\\server\\share"],
+    ["UNC share with trailing separator", "\\\\server\\share\\"],
+    ["UNC share directory", "\\\\server\\share\\dir"],
+    ["UNC share with repeated separator below root", "\\\\server\\share\\\\me"],
+    ["UNC share with forward slash", "\\\\server/share"],
+    ["UNC share directory with forward slash", "\\\\server/share/dir"],
+  ])("accepts %s workspace as absolute", (_label, workspace) => {
+    const row: PreviewRow = { ...base, workspace };
+    expect(nodeAbs(workspace)).toBe(true);
+    expect(isOwnerConfirmable(row)).toBe(true);
+    expect(ownerConfirms({ ...row, source: "owner_confirmed" }, row)).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ["relative workspace", "project/a"],
+    ["empty workspace", ""],
+    ["bare drive", "C:"],
+    ["drive-relative path", "C:project"],
+    ["non-letter drive", "1:\\project"],
+    ["UNC prefix only", "\\\\"],
+    ["UNC prefix with third separator", "\\\\\\"],
+    ["UNC leading extra separator", "\\\\\\share\\x"],
+    ["incomplete UNC server", "\\\\server"],
+    ["incomplete UNC share", "\\\\server\\"],
+    ["UNC share empty after repeated separator", "\\\\server\\\\"],
+    ["UNC repeated separator before share", "\\\\server\\\\share"],
+    ["UNC repeated forward separators before share", "\\\\server//share"],
+    ["UNC mixed separators before share", "\\\\server\\/share"],
+    ["UNC repeated separator before share directory", "\\\\server\\\\sub\\dir"],
+    ["UNC dot server", "\\\\.\\share"],
+    ["UNC dotdot server", "\\\\..\\share"],
+    ["UNC dot share", "\\\\server\\."],
+    ["UNC dotdot share", "\\\\server\\.."],
+    ["UNC dot share with rest", "\\\\server\\.\\x"],
+    ["UNC dotdot share with rest", "\\\\server\\..\\other"],
+  ])("rejects %s workspace as not absolute", (_label, workspace) => {
+    const row: PreviewRow = { ...base, workspace };
+    expect(nodeAbs(workspace)).toBe(false);
+    expect(isOwnerConfirmable(row)).toBe(false);
+    expect(ownerConfirms({ ...row, source: "owner_confirmed" }, row)).toBe(false);
+  });
+
+  it("flags an empty revision without any other drift in the buggy mutation model", () => {
+    const actionsFor = (row: PreviewRow): GeneratedU1Actions => ({
+      failureClass: "missing_revision",
+      preview: { kind: "preview", rows: [{ ...row }], ready_count: 0, blocked_count: 1 },
+      confirm: { kind: "confirm", index: 0 },
+      refresh: { kind: "server_refresh", rows: [{ ...row }], ready_count: 0, blocked_count: 1 },
+      start: { kind: "start" },
+    });
+    const sequenceFor = (actions: GeneratedU1Actions): PlanPermissionStep[] => [
+      actions.preview,
+      actions.confirm,
+      actions.refresh,
+      actions.start,
+    ];
+    const empty = actionsFor({ ...base, revision: "" });
+    const emptyRun = runSequence(buggyPlanPermissionModel(empty), sequenceFor(empty));
+    expect(emptyRun.ok).toBe(false);
+    expect(emptyRun.violation?.message).toContain("stale confirmation applied");
+    const kept = actionsFor(base);
+    expect(runSequence(buggyPlanPermissionModel(kept), sequenceFor(kept)).ok).toBe(true);
   });
 });

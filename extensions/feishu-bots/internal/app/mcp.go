@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/proactive"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -344,13 +345,21 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 	rawMeetings := s.store.ListMeetings(in.BotID)
 	meetings := make([]store.MeetingRecord, 0, len(rawMeetings))
 	for _, m := range rawMeetings {
-		meetings = append(meetings, m.Public())
+		meetings = append(meetings, publicMeetingRecord(m))
 	}
 	return mcpJSON(map[string]any{
 		"settings": s.store.GetSettings(),
 		"bots":     rows,
 		"meetings": meetings,
 	})
+}
+
+func publicMeetingRecord(m store.MeetingRecord) store.MeetingRecord {
+	pub := m.Public()
+	if pub.Error != "" {
+		pub.Error = proactive.SanitizeOutbound(pub.Error)
+	}
+	return pub
 }
 
 func (s *Service) toolUpsertBot(args json.RawMessage) (wire.MCPToolCallResult, error) {
@@ -566,7 +575,7 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 		rawMeetings := s.store.ListMeetings(cfg.ID)
 		meetings := make([]store.MeetingRecord, 0, len(rawMeetings))
 		for _, m := range rawMeetings {
-			meetings = append(meetings, m.Public())
+			meetings = append(meetings, publicMeetingRecord(m))
 		}
 		return mcpJSON(map[string]any{"meetings": meetings})
 	}
@@ -578,7 +587,7 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 	if err != nil {
 		return wire.MCPToolCallResult{}, err
 	}
-	return mcpJSON(map[string]any{"ok": true, "meeting": rec.Public()})
+	return mcpJSON(map[string]any{"ok": true, "meeting": publicMeetingRecord(rec)})
 }
 
 func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (wire.MCPToolCallResult, error) {
@@ -843,16 +852,17 @@ func (s *Service) toolMeetingTranscript(args json.RawMessage) (wire.MCPToolCallR
 		linesCount = page.Total
 	}
 
+	pub := publicMeetingRecord(rec)
 	out := map[string]any{
-		"id":             rec.ID,
-		"bot_id":         rec.BotID,
-		"meeting_id":     rec.MeetingID,
-		"meeting_no":     rec.MeetingNo,
-		"topic":          rec.Topic,
-		"status":         rec.Status,
+		"id":             pub.ID,
+		"bot_id":         pub.BotID,
+		"meeting_id":     pub.MeetingID,
+		"meeting_no":     pub.MeetingNo,
+		"topic":          pub.Topic,
+		"status":         pub.Status,
 		"lines_count":    linesCount,
-		"summary":        rec.Summary,
-		"error":          rec.Error,
+		"summary":        pub.Summary,
+		"error":          pub.Error,
 		"total_lines":    page.Total,
 		"returned_lines": len(entries),
 		"truncated":      page.Truncated,

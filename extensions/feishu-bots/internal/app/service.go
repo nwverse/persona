@@ -288,7 +288,7 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	s.mu.Unlock()
 
 	s.syncAllRunners()
-	mgr.RecoverActiveMeetings(ctx, st.ListBots(), s.clientFor)
+	go mgr.RecoverActiveMeetings(ctx, st.ListBots(), s.clientFor)
 	s.resumePendingRegistrations()
 	s.resumePendingCalendarAuths()
 	go s.dynamicJoinPollLoop(ctx)

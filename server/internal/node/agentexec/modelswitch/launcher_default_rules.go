@@ -44,6 +44,34 @@ type claudeDefaultSettings struct {
 	ModelSettingsMalformed bool
 }
 
+// ClaudeDefaultSettingsFromMap projects a parsed settings.json map into the
+// typed ClaudeDefaultSettings port. Non-string env values are ignored; a
+// present non-object modelSettings is flagged malformed.
+func ClaudeDefaultSettingsFromMap(raw map[string]any) ClaudeDefaultSettings {
+	var s ClaudeDefaultSettings
+	s.Model, _ = raw["model"].(string)
+	if env, ok := raw["env"].(map[string]any); ok {
+		s.Env = map[string]string{}
+		for k, v := range env {
+			if sv, ok := v.(string); ok {
+				s.Env[k] = sv
+			}
+		}
+	}
+	s.EffortLevel, _ = raw["effortLevel"].(string)
+	if value, present := raw["modelSettings"]; present {
+		if perModel, ok := value.(map[string]any); ok {
+			s.ModelSettings = make(map[string]struct{}, len(perModel))
+			for k := range perModel {
+				s.ModelSettings[k] = struct{}{}
+			}
+		} else {
+			s.ModelSettingsMalformed = true
+		}
+	}
+	return s
+}
+
 // ClaudeDefaultSettings is the exported alias for the typed settings port.
 type ClaudeDefaultSettings = claudeDefaultSettings
 
