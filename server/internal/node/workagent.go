@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -811,7 +812,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			return nil
 		}
 		var err error
-		if a.Agent == agyAgent && opts.ClientMsgID != "" && !isSyntheticSegmentMsgID(opts.ClientMsgID) {
+		if a.Agent == agyAgent && opts.ClientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID) {
 			after := n.agyEchoBase(id, a.PaneID)
 			err = n.sendWithEcho(cmp.Or(msg.EchoSession, id), opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
 		} else {
