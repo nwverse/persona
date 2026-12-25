@@ -2984,6 +2984,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   a message into its running turn and once as one that does not. Through the node's own Orca bridge, messages sent while
   it works wait and are listed; one is taken back with its picture, two change places, the next is sent now, one is sent
   for the running turn, and a queue held by a stop goes on. Each message reaches the agent once and shows once.
+- **Inline visuals** (#41194, `TestOrcaIsolatedVisual` in
+  `server/internal/node/agentexec/termhost/orcahost/visual_iso_test.go`): a chat made without an agent, a page and
+  pictures written into its folder. Orca gives the page and the pictures of that folder, for the chat closed too, and
+  refuses a picture elsewhere, a link to one, a page that is gone and a chat it does not have. Run it with the command
+  below and `./internal/node/agentexec/termhost/orcahost/` for the package.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
@@ -2998,7 +3003,7 @@ profile and loopback port, and drives Persona's own Orca host and client against
   suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked, the inline visuals on 1.4.284 and 1.4.322), from `server/`:
 
 ```sh
 PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m

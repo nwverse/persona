@@ -290,6 +290,34 @@ func TestOrcaBridgeKeepsClosedChatsAcrossRestarts(t *testing.T) {
 	}
 }
 
+// A page an agent shows in an Orca chat comes from Orca, for the chat behind the session: the one the bridge lists, and
+// with the bridge gone the one its book has. What Orca does not have is not looked for on the disk.
+func TestOrcaChatPageComesFromOrca(t *testing.T) {
+	book, saved := filepath.Join(t.TempDir(), "chats.json"), orcaBookPath
+	orcaBookPath = func() string { return book }
+	t.Cleanup(func() { orcaBookPath = saved })
+	n, _, o := orcaBridgeNode(t)
+	o.Fake.SetVisual(orcaisotest.ChatID, "latency.html", "<h1>Latency</h1>")
+	page := func(id string) (html string) {
+		raw, err := nodeCall(t, n, "session.visualization", map[string]any{"session_id": orcaisotest.ChatUUID, "item_id": id})
+		_ = json.Unmarshal(raw, &html)
+		return fmt.Sprint(html[strings.LastIndex(html, "</style>")+1:], err)
+	}
+	t.Cleanup(freshOffline)
+	writeTranscript(t, n.home, "/w/app", orcaisotest.ChatUUID, time.Now().Add(-time.Minute),
+		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"draw it"}}`,
+		`{"type":"assistant","uuid":"a1","entrypoint":"orca","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"::orca-visual{file=\"latency.html\"}\n::orca-visual{file=\"gone.html\"}"}]}}`)
+	o.With(func(o *orcaisotest.Chats) { o.Title = "Latency" }) // the bridge names the transcript again
+	waitFor(t, "the page", func() bool { freshOffline(); return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>") })
+	if got := page("a1#2"); !strings.Contains(got, "not_found") {
+		t.Errorf("a page that is gone: %s", got)
+	}
+	n.runtimeHost.setOrcaBridge(false) // the book is written when the bridge stops
+	if got := page("a1#1"); !strings.HasSuffix(got, "<h1>Latency</h1><nil>") {
+		t.Errorf("with the bridge gone: %s", got)
+	}
+}
+
 // The bridge's refusals keep the codes the node and the apps act on, and carry a reason the hub words in the user's
 // language; Orca's own words go with a refusal.
 func TestOrcaBridgeErrorsCarryReasons(t *testing.T) {

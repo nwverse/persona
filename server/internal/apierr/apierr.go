@@ -1102,6 +1102,7 @@ var notFoundKeys = map[string]string{
 // any more, the queue being another than the app showed or the message with the agent already (#41192).
 var bridgeReasonKeys = map[string]string{
 	"orca_away":                 "rpc-errors.orca_away",
+	"orca_away_page":            "rpc-errors.orca_away_page", // an inline visual asked for meanwhile (#41194)
 	"orca_refused":              "rpc-errors.orca_refused",
 	"orca_unknown":              "rpc-errors.orca_unknown",
 	"orca_session_gone":         "rpc-errors.orca_session_gone",
