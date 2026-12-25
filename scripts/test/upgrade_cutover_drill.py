@@ -507,6 +507,11 @@ def confirmation_history(records, build):
             for row in records if row["to_build"] == build]
 
 
+def declares_policy(preflight):
+    """Whether a release declares POLICY. The program adds its own client floor to what it was built with."""
+    return {key: value for key, value in (preflight or {}).items() if key != "client"} == POLICY
+
+
 def public_event(event, private):
     raw = json.dumps(event, ensure_ascii=False)
     return (event.get("redacted") is True and all(value not in raw for value in private)
@@ -771,7 +776,7 @@ class Lab:
         exported = self.run("export", [binary, "hub", "preflight", "--export"], capture=True)
         manifest["hub_preflight"] = json.loads(exported)["hub_preflight"]
         if self.controlled:
-            require(manifest["hub_preflight"] == POLICY, "controlled policy matches the compiled candidate")
+            require(declares_policy(manifest["hub_preflight"]), "controlled policy matches the compiled candidate")
         if self.companions:
             manifest["programs"] = {program: {name: add_artifact(program, self.root / f"{role}-{program}")}
                                     for program in self.companions}
@@ -1498,7 +1503,7 @@ esac
             wait("confirmed Hub package index", lambda: self.hub_ready(self.new))
             index = read_json(self.packages / "package-manifest.json")
             check(self.packages.is_dir() and not self.packages.is_symlink()
-                  and index.get("hub_preflight") == POLICY and index["build"] == self.new["build"],
+                  and declares_policy(index.get("hub_preflight")) and index["build"] == self.new["build"],
                   "PublishPackages preserved the preflight declaration in the rebuilt plain-directory index")
             wait("the candidate assigns the counted origin to the standalone Manager", lambda:
                  "drill assigned the standalone Manager its package origin" in (self.directory / "hub.log").read_text())

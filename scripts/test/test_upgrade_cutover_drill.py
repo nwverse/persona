@@ -54,6 +54,13 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
                     lab.watch()
                 self.assertIn(f"client_protocol={drill.CLIENT_PROTOCOL}&", spawned.call_args.args[1][1])
 
+    def test_a_release_may_add_its_client_floor_to_the_policy_and_nothing_else(self):
+        self.assertTrue(drill.declares_policy({**drill.POLICY, "client": {"min_client_protocol": 2}}))
+        self.assertTrue(drill.declares_policy(dict(drill.POLICY)))
+        for other in (None, {}, {"client": {}}, {**drill.POLICY, "format": 2}, {**drill.POLICY, "extensions": True}):
+            with self.subTest(other=other):
+                self.assertFalse(drill.declares_policy(other))
+
     def test_bridge_notes_give_both_languages_the_rehearsed_command(self):
         notes = drill.bridge_notes("v1.2.3")
         self.assertTrue(notes.startswith("Using a version older than v1.2.3?"))
