@@ -204,8 +204,17 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     /// Conversations kept; the oldest goes past it.
     static let kept = 16
 
+    /// Whose bar it is: the conversation, its hub group and its key's computer. Any of them changing in place (a switch
+    /// to the same conversation on another computer) is another bar.
+    static func scope(_ conversation: String, key: SessionKey?) -> Scope {
+        Scope(conversation: conversation, group: key?.group ?? AppModel.shared.hub?.group ?? "", machine: key?.machineID)
+    }
+
+    /// The model kept for `scope`, if any, without making one (the scope a bar moved away from).
+    static func existing(_ scope: Scope) -> ActionBarModel? { models[scope] }
+
     static func model(_ conversation: String, key: SessionKey?) -> ActionBarModel {
-        let scope = Scope(conversation: conversation, group: key?.group ?? AppModel.shared.hub?.group ?? "", machine: key?.machineID)
+        let scope = Self.scope(conversation, key: key)
         if let model = models[scope] {
             if order.last != scope { order.removeAll { $0 == scope }; order.append(scope) }
             return model

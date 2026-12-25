@@ -753,6 +753,7 @@ struct AssistantActionBar: View {
         // Closed, the bar draws what `ActionBarModel` worked out off the main thread (#40471); a tray that is open works it
         // out at each draw, so what the person opens and acts on is the latest.
         let bar = ActionBarModel.model(conversation, key: key)
+        let barScope = ActionBarModel.scope(conversation, key: key)
         let content = open == nil ? bar.current() : Self.content(conversation, key: key, includeVerificationBatch: open == .verify)
         let row = entryRow
         let model = AppModel.shared
@@ -868,9 +869,11 @@ struct AssistantActionBar: View {
         // The capsules and tray carry their own backgrounds when the chat scrolls behind them.
         .onAppear { bar.appeared() }
         .onDisappear { bar.disappeared() }
-        .onChange(of: conversation) { old, new in
-            ActionBarModel.model(old, key: key).disappeared()
-            ActionBarModel.model(new, key: key).appeared()
+        // The bar moved to another scope in place: another conversation, or the same one on another computer or hub group
+        // (#41247 review). The one it left stops counting it shown; the one it shows now starts.
+        .onChange(of: barScope) { old, _ in
+            ActionBarModel.existing(old)?.disappeared()
+            ActionBarModel.model(conversation, key: key).appeared()
         }
         .onChange(of: conversation) {
             open = nil; wrapUpOpen = false; pipelineOpen = false; pipelineSelectedID = nil
@@ -953,8 +956,9 @@ struct AssistantActionBar: View {
         } message: { _ in
             Text("Questions, decisions, and approvals still need individual attention.")
         }
-        .tabActiveTask(id: conversation) {
-            // In front again (the tab, the app): what turned with the clock meanwhile is worked out now, not a minute on.
+        .tabActiveTask(id: barScope) {
+            // In front again (the tab, the app), or another scope: what turned with the clock meanwhile is worked out now,
+            // not a minute on. Restarted for each scope, so it ticks only the bar shown.
             ActionBarModel.model(conversation, key: key).tick()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
