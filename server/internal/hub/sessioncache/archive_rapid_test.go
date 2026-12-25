@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -287,12 +286,7 @@ func TestRapidResolveInfoInvariants(t *testing.T) {
 }
 
 func TestResolveInfoSharedFixtureContract(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve test path")
-	}
-	fixturePath := filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "spec", "fixtures", "session-info", "cases.json")
-	data, err := os.ReadFile(fixturePath)
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "spec", "fixtures", "session-info", "cases.json"))
 	if err != nil {
 		t.Fatalf("read shared fixture: %v", err)
 	}
