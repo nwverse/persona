@@ -440,6 +440,9 @@ jobs:
           # The push relay the App registers with (app.push_relay): without it the build ships an empty
           # PersonaPushRelay and hubs without their own APNs key cannot push to it (#25892).
           PERSONA_PUSH_RELAY: ${{ secrets.PERSONA_PUSH_RELAY }}
+          # YES ships the Home tools (app.homekit); unset or NO leaves them out. Turn HomeKit on for the App ID first
+          # (docs/operations/release.md "HomeKit").
+          PERSONA_HOMEKIT: ${{ vars.PERSONA_HOMEKIT }}
         run: |
           set -euo pipefail
           python3 scripts/operations/ci_release_config.py apple --directory "$RUNNER_TEMP/persona-apple"

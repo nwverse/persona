@@ -8,7 +8,9 @@
   "Persona Notify App Store" profiles
   with the team's distribution certificate and installs them where Xcode looks,
 - with config.json app.siri_calls on (docs/operations/release.md "Siri calls"): also SIRIKIT on the iPhone App ID and the
-  SiriKit extension's bundle id and "Persona Call Intents App Store" profile; off, none of them is asked for.
+  SiriKit extension's bundle id and "Persona Call Intents App Store" profile; off, none of them is asked for,
+- with config.json app.homekit on (docs/operations/release.md "HomeKit"): first reads whether HOMEKIT is on the iPhone
+  App ID and stops before changing anything when it is not. Unlike the capabilities above it is never turned on here.
 
 The API key's role (App Manager) can't use cloud-managed signing, so release builds sign manually with
 the "Apple Distribution" identity in the login keychain (see docs/operations/release.md).
@@ -54,6 +56,9 @@ CALL_INTENTS = persona_config.call_intents_bundle_id(CONFIG)
 # Wearables SDK streams with, and Associated Domains when the Meta AI app calls back through an https Universal Link.
 META = (["HOT_SPOT", "ACCESS_WIFI_INFORMATION"] if persona_config.opted_in(CONFIG, "app.meta_wearables.enabled") else []) \
     + (["ASSOCIATED_DOMAINS"] if persona_config.meta_link_host(CONFIG) else [])
+# Home tools (app.homekit, docs/apple/phone-tools.md "Home"). Not in TARGETS, whose missing capabilities a run without
+# --check turns on: HomeKit is the account's decision, made on the developer website (require_homekit).
+HOMEKIT = persona_config.opted_in(CONFIG, "app.homekit")
 # bundle identifier -> (App ID name, profile name, capabilities)
 PROFILES = persona_config.provisioning_profiles(CONFIG)
 TARGETS = {
@@ -74,9 +79,13 @@ TARGET_GROUPS = {APP: GROUP, LIVE: GROUP, WATCH: WATCH_GROUP, WATCH_WIDGETS: WAT
 PROFILE_DIR = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles")
 
 
+def registered(identifier: str) -> list:
+    return [b for b in get_all("/v1/bundleIds", {"filter[identifier]": identifier})
+            if b["attributes"]["identifier"] == identifier]
+
+
 def bundle_id(identifier: str, name: str, check_only: bool) -> str:
-    found = [b for b in get_all("/v1/bundleIds", {"filter[identifier]": identifier})
-             if b["attributes"]["identifier"] == identifier]
+    found = registered(identifier)
     if found:
         print("have bundle id", identifier, found[0]["id"])
         return found[0]["id"]
@@ -86,9 +95,39 @@ def bundle_id(identifier: str, name: str, check_only: bool) -> str:
     return create("bundleIds", {"identifier": identifier, "name": name, "platform": "IOS"}, {}, "/v1/bundleIds")["id"]
 
 
-def ensure_capability(bid: str, capability: str, check_only: bool):
+def enabled_capabilities(bid: str) -> set:
     # This relationship doesn't page (no `limit`).
-    have = {c["attributes"]["capabilityType"] for c in request("GET", f"/v1/bundleIds/{bid}/bundleIdCapabilities")["data"]}
+    return {c["attributes"]["capabilityType"] for c in request("GET", f"/v1/bundleIds/{bid}/bundleIdCapabilities")["data"]}
+
+
+# In English and Chinese: whoever has to act on it may not be the person who runs the release.
+HOMEKIT_MISSING = """
+HomeKit is not enabled for the App ID {app}, but this build has app.homekit on (CI: PERSONA_HOMEKIT=YES).
+Nothing was changed. This script never turns HomeKit on; the Account Holder or an Admin has to:
+  1. On developer.apple.com > Certificates, Identifiers & Profiles > Identifiers, open {app}, tick HomeKit and save.
+  2. That invalidates the App ID's existing provisioning profiles: rebuild them with
+     python3 scripts/release/asc_signing.py (add --dev for development builds) and replace any stored copies.
+Or turn the switch off to release without the Home tools. See docs/operations/release.md "HomeKit".
+
+App ID {app} 尚未开通 HomeKit，但本次构建打开了 app.homekit（CI 中为 PERSONA_HOMEKIT=YES）。
+没有改动任何内容。本脚本不会自动开通 HomeKit，需要由账号持有人或管理员操作：
+  1. 打开 developer.apple.com > Certificates, Identifiers & Profiles > Identifiers，进入 {app}，勾选 HomeKit 并保存。
+  2. 保存后，该 App ID 现有的描述文件会失效：运行 python3 scripts/release/asc_signing.py 重建
+     （开发构建加 --dev），并替换另外保存的旧副本。
+也可以关闭该开关，发布不带智能家居的版本。详见 docs/operations/release.md 的 "HomeKit" 一节。"""
+
+
+def require_homekit():
+    """Stops unless the iPhone App ID already has HomeKit. Only reads the account, and runs before anything is
+    registered, enabled or rebuilt: otherwise a missing capability shows up at the archive or the export."""
+    found = registered(APP)
+    if not found or "HOMEKIT" not in enabled_capabilities(found[0]["id"]):
+        sys.exit(HOMEKIT_MISSING.format(app=APP))
+    print("have capability HOMEKIT on", APP)
+
+
+def ensure_capability(bid: str, capability: str, check_only: bool):
+    have = enabled_capabilities(bid)
     if capability in have:
         print("  have capability", capability)
         return
@@ -235,6 +274,8 @@ def main():
         # The prune is a standalone maintenance action; do not also rebuild profiles unless asked.
         if "--profiles" not in sys.argv:
             return
+    if HOMEKIT and only in (None, APP):
+        require_homekit()
     cert = certificate("dist")
     print("distribution certificate", cert)
     ids = {}

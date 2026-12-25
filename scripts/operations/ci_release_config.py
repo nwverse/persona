@@ -35,6 +35,15 @@ def required(name, env):
     return value
 
 
+def switch(name, env):
+    """An optional YES / NO release variable, off when unset. A typo stops the release instead of quietly shipping
+    without what was asked for."""
+    value = (env.get(name) or "").strip()
+    if value not in ("", "YES", "NO"):
+        raise ConfigurationError(name + " must be YES or NO (unset means NO)")
+    return value == "YES"
+
+
 def validate_repository(value):
     if not isinstance(value, str) or not REPOSITORY.fullmatch(value):
         raise ConfigurationError("release repository must be owner/name")
@@ -118,6 +127,7 @@ def prepare_apple(directory, env):
     why = check_push_relay.problem(relay)
     if why:
         raise ConfigurationError("protected release environment PERSONA_PUSH_RELAY " + why)
+    homekit = switch("PERSONA_HOMEKIT", env)
     external = json.loads(required("PERSONA_TESTFLIGHT_EXTERNAL_JSON", env))
     if not isinstance(external, dict):
         raise ConfigurationError("TestFlight external configuration must be a JSON object")
@@ -140,6 +150,9 @@ def prepare_apple(directory, env):
                           ("PERSONA_WATCH_APP_GROUP", "watch_app_group")):
         if env.get(field):
             config["app"][target] = env[field]
+    # Off, the key is left out: the configuration stays byte for byte what it was without the switch.
+    if homekit:
+        config["app"]["homekit"] = True
     path = directory / "config.json"
     write_private(path, (json.dumps(config, indent=2) + "\n").encode())
     return path
