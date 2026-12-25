@@ -63,6 +63,8 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const [tierBusy, setTierBusy] = useState(false);
   const rolesEnabled = useStore(({ features, assistant }) => Boolean(manager) && features.includes(MODEL_ROLES_FEATURE)
     && assistant?.collaboration_roles === true && sameManager(assistant.manager, manager));
+  const assistantPermissionTier = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tier : undefined));
+  const [assistantTierLoaded, setAssistantTierLoaded] = useState<string | undefined>(undefined);
   const loads = useRef(0);
   const current = () => credentialOwner() === owner && profileContext() === context;
   const load = async (fresh = false) => {
@@ -70,9 +72,21 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
     if (fresh) invalidateInFlightGets("/model-config");
     if (!current()) return false;
     try {
-      const next = await modelInheritanceConfiguration(manager);
+      const [next, profile] = await Promise.all([
+        modelInheritanceConfiguration(manager),
+        manager
+          ? api<{ manager?: string; permission_tier?: string }>("/assistant", {
+              headers: { [MANAGER_HEADER]: manager },
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (!current() || at !== loads.current) return false;
       setData(next);
+      if (profile && profile.manager === manager && typeof profile.permission_tier === "string" && profile.permission_tier !== "") {
+        setAssistantTierLoaded(profile.permission_tier);
+      } else {
+        setAssistantTierLoaded(undefined);
+      }
       setError("");
       return true;
     } catch (e) {
@@ -109,6 +123,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
           auto_approve_reversible_settings: r.auto_approve_reversible_settings,
         });
       }
+      setAssistantTierLoaded(r.permission_tier);
       setData((previous) => previous && {
         ...previous,
         permission_tier: r.permission_tier,
@@ -174,8 +189,11 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const codingProvider = providers.find((provider) => provider.id === coding?.effective?.provider);
   const selected = editable.find((p) => p.id === openId);
   const globalMode = data?.default_permission_mode ?? "";
-  const unifiedTierSupported = typeof data?.permission_tier === "string" && data.permission_tier !== "";
-  const unifiedTier = normalizePermissionTier(data?.permission_tier);
+  const rawPermissionTier = (typeof data?.permission_tier === "string" && data.permission_tier !== "")
+    ? data.permission_tier
+    : (assistantTierLoaded ?? (typeof assistantPermissionTier === "string" && assistantPermissionTier !== "" ? assistantPermissionTier : undefined));
+  const unifiedTierSupported = Boolean(rawPermissionTier);
+  const unifiedTier = normalizePermissionTier(rawPermissionTier);
   const saveCodingDefault = async (purpose: ModelPurpose, mode: string) => {
     if (codingBusy || !manager || !current()) return;
     setCodingBusy(true);

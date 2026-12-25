@@ -155,4 +155,37 @@ describe("Unified three-tier permission configuration (SafetyApprovalsSettings)"
     expect(writes.at(-1)).toEqual({ manager: "assistant", body: { permission_tier: "default" } });
     expect(radio("default").checked).toBe(true);
   });
+
+  it("renders unified control on fresh install when /model-config omits permission_tier but /assistant returns it", async () => {
+    Object.assign(getState(), {
+      features: ["model_roles"],
+      assistant: { manager: "assistant", collaboration_roles: true },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/model-config") {
+        return json({
+          default_permission_mode: "",
+          providers: [{ id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude" }],
+          purposes: [],
+        });
+      }
+      if (path === "/api/v1/assistant") {
+        return json({
+          manager: "assistant",
+          permission_tier: "default",
+          default_permission_mode: "",
+          orchestration_policy: "guided",
+          approval_plain_explain: false,
+        });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+
+    await act(async () => root.render(<SafetyApprovalsSettings manager="assistant" />));
+    await flush();
+
+    expect(host.querySelector('[data-testid="unified-permission-tier"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="safety-global-default-select"]')).toBeNull();
+  });
 });
