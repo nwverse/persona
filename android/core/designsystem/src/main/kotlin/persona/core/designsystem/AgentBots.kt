@@ -22,14 +22,18 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
+import kotlin.math.roundToInt
 
 // The bots at the top of the Agents list (docs/android/android-design.md 2.4): people-like rows among the sessions, told
 // apart by a letter on a color of their own, their words on the sessions' columns.
@@ -39,6 +43,20 @@ private val CornerOut = Tokens.Space.Standard.xxs
 private val CornerRim = Tokens.Size.lineMedium
 /** The agent's mark reaches further out, clear of a wide letter. */
 private val MarkOut = Tokens.Size.bar
+
+/** A line's height by its text's size, about what the sessions' Latin titles and messages take. */
+private const val LineShare = 1.3f
+
+/**
+ * A line of a bot's row in [size] text: as high in every script and while it is empty, its content in the middle. Text
+ * otherwise takes its font's own height, more for Chinese and Japanese, so the rows below would move as a bot goes from a
+ * state's word to a message in another language.
+ */
+private fun Modifier.evenLine(size: TextUnit): Modifier = layout { measurable, constraints ->
+    val line = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+    val height = (size.toPx() * LineShare).roundToInt()
+    layout(line.width, height) { line.place(0, (height - line.height) / 2) }
+}
 
 /**
  * One of the user's bots: its letter on the color its [id] gives it on every client ([managerHue]), its [name], and one
@@ -74,7 +92,7 @@ fun AgentBotRow(
     when (PersonaTheme.style) {
         AppStyle.Board -> Row(modifier.fillMaxWidth().boardStrip(tone.dot, position.last).then(click), verticalAlignment = Alignment.CenterVertically) {
             agentMark?.let { Spacer(Modifier.width(Tokens.Space.s)); JAgentMark(it) }
-            Box(Modifier.width(Holder), contentAlignment = Alignment.Center) { BotFace(id, name, status, Tokens.Size.iconS, Tokens.Size.dotS) }
+            Box(Modifier.width(Holder), contentAlignment = Alignment.CenterEnd) { BotFace(id, name, status, Tokens.Size.iconS, Tokens.Size.dotS) }
             words(Modifier.weight(1f).padding(horizontal = Tokens.Space.m - Tokens.Space.xxs, vertical = Tokens.Space.s - Tokens.Space.xxs))
         }
         AppStyle.Brief -> Row(modifier.fillMaxWidth().then(click).ruleAbove(position, Tokens.Size.markS + Tokens.Space.xs + markSize + Tokens.Space.s - Tokens.Space.xxs)
@@ -98,14 +116,14 @@ private fun BotWords(name: String, status: Status, statusText: String?, preview:
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     Column(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.evenLine(type.label.fontSize), verticalAlignment = Alignment.CenterVertically) {
             Text(name, Modifier.weight(1f), style = type.label.copy(fontWeight = if (waiting > 0 || status == Status.NeedsYou) FontWeight.SemiBold else FontWeight.Medium),
                 color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (waiting > 0) { Spacer(Modifier.width(Tokens.Space.s)); JToneCount(waiting, Status.NeedsYou) }
             else if (!time.isNullOrEmpty()) { Spacer(Modifier.width(Tokens.Space.s)); Text(time, style = type.micro, color = palette.ink3, maxLines = 1) }
         }
         // In the sessions' words: their state in its color, what they say quiet (Brief writes Working in ink).
-        Text((statusText ?: preview).orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text((statusText ?: preview).orEmpty(), Modifier.evenLine(type.caption.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = type.caption.copy(fontWeight = if (statusText != null) FontWeight.Medium else FontWeight.Normal),
             color = if (statusText == null) palette.ink2 else if (PersonaTheme.style == AppStyle.Brief && status == Status.Working) palette.ink
                 else palette.status(status).text)

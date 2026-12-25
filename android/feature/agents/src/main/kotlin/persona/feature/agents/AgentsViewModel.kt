@@ -1002,7 +1002,7 @@ internal class AgentsViewModel(
             catch (_: Exception) { if (succeeded) _notice.value = AgentText(R.string.agents_notice_saved_stale) }
         }
     }
-    fun opened(row: AgentSession) = keepQuickRows(listOf(row))
+    fun opened(row: AgentSession) { bots?.opened(null); keepQuickRows(listOf(row)) }
 
     fun markRead(rows: List<AgentSession>, clear: Boolean = false, release: List<AgentSession> = rows) = localChange {
         if (clear && page.value.preferences.seenRows == AgentSeenRows.Stay) {
@@ -1133,9 +1133,10 @@ internal class AgentsViewModel(
         bots?.fold(folded, query, epoch) ?: return
         if (query.isEmpty()) localChange { preferences.foldBots(folded) }
     }
-    /** A bot whose chat no list has: a tap says so, since there is nothing to open. */
-    fun sayBotHasNoChat(bot: persona.core.contracts.api.AgentBot, computer: String?) {
-        _notice.value = AgentText(R.string.agents_bot_no_chat, bot.name, computer ?: bot.machineName ?: bot.machineId)
+    /** The chat a tap on [bot]'s row opens; null when it has none open on its [computer], which the page then says. */
+    fun openBot(bot: persona.core.contracts.api.AgentBot, computer: String?): SessionKey? = bot.chat.also { chat ->
+        if (chat != null) bots?.opened(chat)
+        else _notice.value = AgentText(R.string.agents_bot_no_chat, bot.name, computer ?: bot.machineName ?: bot.machineId)
     }
     /** A section's rows past [AgentRowCap]: all of them ([open]), or the first ones again. */
     fun showAll(group: AgentListGroup, open: Boolean) {

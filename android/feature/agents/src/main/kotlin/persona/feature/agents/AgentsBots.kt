@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
+import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.AgentBots
@@ -38,17 +39,24 @@ import persona.core.designsystem.R as Ds
 // The Bots section at the top of the Agents list (docs/android/android.md "Bots").
 
 /** What the section draws: the user's bots in the hub's order, and whether it is folded. A page without one has no bot to show. */
-internal data class AgentBotsSection(val rows: List<AgentBot>, val folded: Boolean = false)
+internal data class AgentBotsSection(
+    val rows: List<AgentBot>, val folded: Boolean = false,
+    /** The chat last opened from its bot's row, not from its own row in the list. */
+    val opened: SessionKey? = null,
+) {
+    /** One row is lit beside an open chat, the one it was opened from: here its bot's. */
+    fun lights(detail: NavKey?): Boolean = opened != null && !folded && isSessionSelected(detail, opened) && rows.any { it.chat == opened }
+}
 
 /**
  * The page with the section on it: the paired hubs' [bots] under the page's own search, filters, assistant and hub group.
  * None in History, which lists what has ended.
  */
-internal fun AgentsPageState.withBots(bots: List<AgentBot>, folded: Boolean): AgentsPageState {
+internal fun AgentsPageState.withBots(bots: List<AgentBot>, folded: Boolean = false, opened: SessionKey? = null): AgentsPageState {
     val leftOut = botsLeftOut ?: return this
     if (bots.isEmpty()) return this
     val rows = agentBotRows(bots.filter { it.machineId !in leftOut }, settings) { id -> machines.firstOrNull { it.id == id }?.displayName }
-    return if (rows.isEmpty()) this else copy(bots = AgentBotsSection(rows, folded))
+    return if (rows.isEmpty()) this else copy(bots = AgentBotsSection(rows, folded, opened))
 }
 
 /** The section while the list holds still under a scroll: only what begins or stops needing the user lands, in its place. */
@@ -58,17 +66,14 @@ internal fun AgentBotsSection.landCritical(latest: AgentBotsSection?): AgentBots
     return if (landed == rows) this else copy(rows = landed)
 }
 
-/** One of the section's rows is the chat open in [detail]. */
-internal fun AgentBotsSection.lights(detail: NavKey?): Boolean = !folded && rows.any { bot -> bot.chat?.let { isSessionSelected(detail, it) } == true }
-
 /** The bots answer the search or the filter by themselves: the list says nothing of finding no session. */
 internal val AgentsPageState.botsAnswer: Boolean
     get() = bots != null && (settings.query.isNotBlank() || settings.quick != AgentQuickFilter.All)
 
 /** The paired hubs' bots for the Agents list, and the section's fold: kept on this phone, forgotten with a search that made it. */
 internal class AgentBotsState(private val service: AgentBots, private val preferences: AgentsPreferences) {
-    /** What a tap folded or opened, ahead of its save or for the search it was made in, and the page build it waits for. */
-    private data class Tap(val kept: Boolean? = null, val inSearch: String? = null, val epoch: Int = 0)
+    /** The section's last taps: its fold, ahead of its save or for the search it was made in, with the page build that shows it; the chat opened. */
+    private data class Tap(val kept: Boolean? = null, val inSearch: String? = null, val epoch: Int = 0, val opened: SessionKey? = null)
     private val tap = MutableStateFlow(Tap())
 
     /** Adds the section to each page as it is built, and to the last one when only the bots change. The list never waits for them. */
@@ -79,13 +84,16 @@ internal class AgentBotsState(private val service: AgentBots, private val prefer
             val query = page.settings.query
             // A search opens every section while it runs, as the list's own folds do.
             val folded = if (query.isEmpty()) tapped.kept ?: kept else tapped.inSearch == query
-            page.withBots(bots, folded).copy(tapEpoch = maxOf(page.tapEpoch, tapped.epoch))
+            page.withBots(bots, folded, tapped.opened).copy(tapEpoch = maxOf(page.tapEpoch, tapped.epoch))
         }
     }
 
     fun fold(folded: Boolean, query: String, epoch: Int) = tap.update {
         if (query.isEmpty()) it.copy(kept = folded, epoch = epoch) else it.copy(inSearch = query.takeIf { folded }, epoch = epoch)
     }
+
+    /** The chat opened from its bot's row; null once a row of the list is opened instead. */
+    fun opened(chat: SessionKey?) = tap.update { it.copy(opened = chat) }
 
     /** Keeps the bots current while a screen shows them; each [refresh] reads them again. */
     suspend fun follow(refresh: Flow<Int>) = refresh.collectLatest { service.follow() }
@@ -97,8 +105,10 @@ internal fun LazyListScope.agentsBotsItems(
 ) {
     if (section == null) return
     val rows = section.rows
+    // A step under the section, folded or open, before what the list goes on with.
+    fun below(end: Boolean) = if (end) Modifier.padding(bottom = Tokens.Space.s) else Modifier
     item("bots", contentType = "section") {
-        AgentTreeHeader(stringResource(R.string.agents_bots), section.folded, onFold, first = true, icon = PersonaIcons.personalAgents,
+        AgentTreeHeader(stringResource(R.string.agents_bots), section.folded, onFold, below(section.folded), first = true, icon = PersonaIcons.personalAgents,
             counts = listOf(Status.NeedsYou to rows.count(AgentBot::waitsForYou),
                 Status.Working to rows.count { it.status == AgentBotStatus.Working && !it.waitsForYou }),
             count = rows.size, countLabel = pluralStringResource(R.plurals.agents_bots_count, rows.size, rows.size))
@@ -106,7 +116,7 @@ internal fun LazyListScope.agentsBotsItems(
     if (!section.folded) itemsIndexed(rows, key = { _, bot -> bot.itemKey }, contentType = { _, _ -> "bot" }) { index, bot ->
         val last = index == rows.lastIndex
         BotRow(bot, now, GroupPosition(first = index == 0, last = last), selected = bot.chat?.let { isSessionSelected(detail, it) } == true,
-            onOpen = { onOpen(bot) }, modifier = if (last) Modifier.padding(bottom = Tokens.Space.s) else Modifier)
+            onOpen = { onOpen(bot) }, modifier = below(last))
     }
 }
 

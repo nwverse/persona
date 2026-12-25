@@ -482,7 +482,8 @@ internal fun AgentsScreen(
     val showHost = AgentsShowHost(page)
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
-    val selectedEntry = if (sidebar == null || detail == null || bots?.lights(detail) == true) null else remember(tree, detail) {
+    val litBot = bots?.lights(detail) == true
+    val selectedEntry = if (sidebar == null || detail == null || litBot) null else remember(tree, detail) {
         tree.firstOrNull { entry -> when (entry) {
             is TreeRowEntry -> isSessionSelected(detail, entry.row.session.key)
             is TreeTabEntry -> entry.folded && entry.tab.members.any { isSessionSelected(detail, it.session.key) }
@@ -688,9 +689,8 @@ internal fun AgentsScreen(
                     chevron = false, onClick = { confirmRead = markAll })
             }
             if (closeSpace?.pendingUndo != null) item("close-space-undo") { CloseSpaceUndoBanner(closeSpace, Modifier.padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.xs)) }
-            agentsBotsItems(bots, now, detail, model::foldBots) { bot ->
-                bot.chat?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
-                    ?: model.sayBotHasNoChat(bot, names[bot.machineId])
+            agentsBotsItems(bots, now, detail.takeIf { litBot || sidebar != null && selectedEntry == null }, model::foldBots) { bot ->
+                model.openBot(bot, names[bot.machineId])?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
             }
             if (firstPageIncomplete) item("initial-state") {
                 if (page.pagination.failed) JNotice(
@@ -881,7 +881,7 @@ internal fun AgentsScreen(
                         val sideUnread = unreadSideSummary(row.session, visibleSessionsByKey[row.session.key], visibleSessions)
                         // In a repository's card the rows sit under their line at its level, without rules between them (iOS).
                         Box(if (slot != null) Modifier.repoCard(slot.first, slot.last) else Modifier) {
-                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             SlotRow(row, names[row.session.machineId], infoWithDelivery, now, page.preferences.compact,
                                 row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row),
                                 depth = slot?.level ?: entry.depth, position = if (slot != null) GroupPosition(true, entry.last) else GroupPosition(entry.first, entry.last),
@@ -923,7 +923,7 @@ internal fun AgentsScreen(
                             depth = slot?.level ?: entry.depth, kind = stringResource(R.string.agents_child_tasks_kind))
                     }
                     is TreeTabEntry -> item(entry.key, contentType = "tab") {
-                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             AgentTabEntryRow(entry, now, page.preferences.compact, onOpen = { openRow(entry.tab.lead) }, onToggle = { model.foldTab(entry.tab) },
                                 card = requestCards[entry.tab.lead.session.key], muted = page.preferences.mutes.mutes(entry.tab.lead),
                                 preferHerdrTabName = page.preferences.prefersHerdrTabName(entry.tab.lead.session))
