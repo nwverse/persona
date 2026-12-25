@@ -571,6 +571,8 @@ extension Theme {
         /// A plugin's main-navigation entry by the `icon` it asks for (docs/extensions/extensions.md「UI slots」): one meaning each,
         /// anything else is `plugins`.
         static let pluginChart = "chart.bar"
+        /// An HTML page a reply shows (`ReplyPageCard`): a chart, a diagram, a table.
+        static let replyPage = pluginChart
         static let pluginGauge = "gauge.with.needle"
         static let pluginList = listView
         static let pluginBell = unmute

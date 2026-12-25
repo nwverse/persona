@@ -1708,10 +1708,12 @@ nonisolated struct APIClient: Sendable {
         return index
     }
 
-    /// Tells the hub's REST item endpoints that the iOS app renders out-of-band `tool_views` inline in chats.
+    /// Tells the hub's REST item endpoints what the iOS app draws in chats by itself: out-of-band `tool_views` and the HTML
+    /// pages a reply shows.
     private var toolViewsHeaders: [String: String] {
         let iOSApp = RequestClientMetadata.Platform.iOS.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue
-        return clientMetadata.platform == iOSApp ? ["X-Persona-Features": LiveConnection.toolViewsFeature] : [:]
+        guard clientMetadata.platform == iOSApp else { return [:] }
+        return ["X-Persona-Features": LiveConnection.toolViewsFeature + ", " + LiveConnection.replyPagesFeature]
     }
 
     /// A page of history going back `turns` whole exchanges (user prompt + answer) before beforeSeq (nil: the latest
@@ -1820,6 +1822,16 @@ nonisolated struct APIClient: Sendable {
                            requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id"))
         }
         return data
+    }
+
+    /// An HTML page a reply shows (docs/protocol/protocol.md, `…/items/{item id}/visualization`), at most 1 MiB; `ref` as
+    /// `image(ref:)` takes it.
+    func replyPage(ref: String) async throws -> String {
+        let parts = ref.split(separator: "/", maxSplits: 2).map(String.init)
+        guard parts.count == 3 else { throw APIError(status: 0, message: "bad page ref") }
+        let item = parts[2].addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? parts[2]
+        let data = try await request("GET", "/api/v1/sessions/\(parts[0])/\(parts[1])/items/\(item)/visualization", timeout: 60)
+        return await Task.detached(priority: .userInitiated) { String(decoding: data, as: UTF8.self) }.value
     }
 
     /// An item whole: the text a page cut (`Item.fullSize`).
