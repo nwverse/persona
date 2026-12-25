@@ -1,6 +1,7 @@
 package orcaisotest
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -42,14 +43,19 @@ type Bots struct {
 	OwnerOnly bool              // every answer is the owner-only invalid_argument (the local CLI cannot change items)
 	Raised    string            // the Orca session the item was raised in
 	NoHome    bool              // the bot has no open Home Chat
+	Gone      bool              // the bot was removed: the roster no longer has it
 	SendCodes []string          // the refusal codes of the next messages Orca turns down, before it takes one
 	LostSends int               // how many messages Orca takes without its answer getting back
 	Messages  []BotMessage      // the messages the chats took, each operation once
+	Comments  []BotComment      // the owner's comments Orca took, each request once
 	ops       map[string]string // the operations taken: id → payload fingerprint
 }
 
 // BotMessage is one message a chat took (agentSession.send).
 type BotMessage struct{ Chat, Text, OperationID string }
+
+// BotComment is one owner's comment Orca took (bots.items.owner.comment).
+type BotComment struct{ Question, Text, RequestID string }
 
 // botBlock is one history content block.
 type botBlock struct {
@@ -216,13 +222,18 @@ func NewBots(t *testing.T) *Bots {
 	o.Fake.Handle("agentSession.currentRequests", func(orcarttest.Params) any {
 		return fakeRequestsReply{Marker: fakeMarker{Version: "v1"}, JSON: "[]", NextCursor: nil}
 	})
-	o.Fake.Handle("agentSession.send", o.send)
+	o.Fake.Handle("agentSession.send", o.Send)
 	o.Fake.Handle("session.tabs.listAll", func(orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		return fakeTabsReply{Snapshots: []fakeTabsSnapshot{{Worktree: BotWorktree, Tabs: o.Tabs}}}
 	})
 	o.Fake.Handle("bots.roster", func(orcarttest.Params) any {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.Gone {
+			return botRosterReply{Bots: []botRosterEntry{}}
+		}
 		return botRosterReply{Bots: []botRosterEntry{{ID: BotID, Name: "Helper", Agent: "claude", Paused: false,
 			Linked: []any{}, Specialty: "Tidies the workspace."}}}
 	})
@@ -261,25 +272,35 @@ func NewBots(t *testing.T) *Bots {
 		}
 		return botItemsReply{BotID: BotID, BotName: "Helper", Items: items}
 	})
-	o.Fake.Handle("bots.items.owner.comment", func(orcarttest.Params) any {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		if o.OwnerOnly {
-			return orcarttest.Refuse("invalid_argument", "Only your owner changes items this way, in Orca.")
-		}
-		if o.Refuse > 0 {
-			o.Refuse--
-			return orcarttest.Fail{Code: "item_busy"}
-		}
-		return botCommentReply{EventID: "e5"}
-	})
+	o.Fake.Handle("bots.items.owner.comment", o.Comment)
 	return o
 }
 
-// send is agentSession.send by Orca's rules for a message's operation id (the same in every version that refuses an
+// Comment is bots.items.owner.comment: one request's comment is taken once.
+func (o *Bots) Comment(p orcarttest.Params) any {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.OwnerOnly {
+		return orcarttest.Refuse("invalid_argument", "Only your owner changes items this way, in Orca.")
+	}
+	if o.Refuse > 0 {
+		o.Refuse--
+		return orcarttest.Fail{Code: "item_busy"}
+	}
+	var c BotComment
+	c.Question, _ = p["questionId"].(string)
+	c.Text, _ = p["text"].(string)
+	c.RequestID, _ = p["requestId"].(string)
+	if !slices.ContainsFunc(o.Comments, func(had BotComment) bool { return had.RequestID == c.RequestID }) {
+		o.Comments = append(o.Comments, c)
+	}
+	return botCommentReply{EventID: "e5"}
+}
+
+// Send is agentSession.send by Orca's rules for a message's operation id (the same in every version that refuses an
 // owner's comment, 1.4.272 to 1.4.322): an id already taken replays for the same payload and conflicts for another one,
 // in any chat, however old the id's time is.
-func (o *Bots) send(p orcarttest.Params) any {
+func (o *Bots) Send(p orcarttest.Params) any {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	envelope, _ := p["envelope"].(orcarttest.Params)
@@ -318,6 +339,13 @@ func (o *Bots) Took() []BotMessage {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return append([]BotMessage(nil), o.Messages...)
+}
+
+// Commented are the owner's comments Orca took so far.
+func (o *Bots) Commented() []BotComment {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.Comments)
 }
 
 // trees lists the chats in the bot's folder in worktree.ps: its first Home Chat (until Orca closed it), its own run and

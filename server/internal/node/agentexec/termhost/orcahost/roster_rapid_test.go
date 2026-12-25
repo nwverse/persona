@@ -31,10 +31,9 @@ type modelChat struct {
 	hidesSilence     bool     // this Orca leaves a reply without words out of the row, instead of showing the marker
 }
 
-// modelItem is an item of a bot. asked is which of its questions this is; later: its owner put it off.
+// modelItem is an item of a bot. later: its owner put it off.
 type modelItem struct {
 	uid, status, question string
-	asked                 int
 	later                 bool
 }
 
@@ -71,9 +70,6 @@ func (b *modelBot) count(of func(it modelItem) bool) (n int) {
 
 func (it modelItem) open() bool  { return it.status != "done" && it.status != "canceled" }
 func (it modelItem) waits() bool { return it.status == "needs_you" && !it.later }
-
-// event is Orca's id of the item's question.
-func (it modelItem) event() string { return fmt.Sprintf("e-%s-%d", it.uid, it.asked) }
 
 // modelOrca has the fake Orca answer for m's bots.
 type modelOrca struct {
@@ -138,7 +134,7 @@ func newModelOrca(t testing.TB) *modelOrca {
 				r["snoozedUntil"] = time.Now().Add(24 * time.Hour).UnixMilli()
 			}
 			if it.question != "" {
-				r["question"] = orcarttest.Params{"eventId": it.event(), "gist": it.question, "text": it.question,
+				r["question"] = orcarttest.Params{"eventId": "e-" + it.uid, "gist": it.question, "text": it.question,
 					"decisions": []any{orcarttest.Params{"question": it.question, "replies": []any{}}}}
 			}
 			items = append(items, r)

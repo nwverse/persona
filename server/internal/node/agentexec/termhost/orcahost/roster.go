@@ -27,16 +27,15 @@ import (
 // always take a call per bot, so what they said is remembered. How many items it has open: its items are read again
 // while some wait on the owner, once one of its chats has done something or its Home Chat is another one, and after
 // botItemsKeep. What it said before a reply without words: its Home Chat's history is read once for each such change.
-// The questions answered here (Answered) wait on nobody, though Orca lists them. The zero value is ready.
+// The zero value is ready.
 type BotRoster struct {
-	mu       sync.Mutex
-	items    map[proto.OrcaRef]botItemsRead
-	words    map[proto.OrcaRef]botWordsRead
-	answered map[proto.OrcaRef]map[string]bool // by bot, the questions (orcaItemKey) whose answer reached it
+	mu    sync.Mutex
+	items map[proto.OrcaRef]botItemsRead
+	words map[proto.OrcaRef]botWordsRead
 }
 
-// botItemsRead is what a bot's items said when they were last read: how many waited on the owner, those answered here
-// among them, and were open. home and changed are its Home Chat then, and the newest change among its chats.
+// botItemsRead is what a bot's items said when they were last read: how many waited on the owner and were open. home and
+// changed are its Home Chat then, and the newest change among its chats.
 type botItemsRead struct {
 	at            time.Time
 	waiting, open int
@@ -108,7 +107,6 @@ func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[str
 func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.OrcaBot, counted bool, changed int64) {
 	r.mu.Lock()
 	last, known := r.items[b.BotID]
-	answered := maps.Clone(r.answered[b.BotID])
 	r.mu.Unlock()
 	if counted && b.NeedsYou == 0 && known && last.waiting == 0 && last.home == b.HomeSessionID && last.changed == changed && time.Since(last.at) < botItemsKeep {
 		b.Open = last.open
@@ -117,45 +115,23 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 	items, err := c.BotItems(ctx, b.BotID)
 	if err != nil {
 		b.Open = max(last.open, b.NeedsYou)
-		b.NeedsYou = max(0, b.NeedsYou-len(answered))
 		return
 	}
 	now := time.Now()
-	waiting, settled, ask := waitingItems(items.Items, answered, now)
+	waiting, ask := waitingItems(items.Items, now)
 	if !counted {
-		b.NeedsYou = waiting + settled
+		b.NeedsYou = waiting
 	}
-	read := botItemsRead{at: now, waiting: b.NeedsYou, open: items.Open, home: b.HomeSessionID, changed: changed}
-	b.NeedsYou, b.Open = max(0, b.NeedsYou-settled), items.Open
 	if b.NeedsYou > 0 {
 		b.Ask = textfmt.Cut(ask, botTextMax)
 	}
+	b.Open = items.Open
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.items == nil {
 		r.items = map[proto.OrcaRef]botItemsRead{}
 	}
-	r.items[b.BotID] = read
-	for key := range answered { // what Orca no longer asks need not be remembered
-		if !slices.ContainsFunc(items.Items, func(it proto.OrcaBotItem) bool { return asksOwner(it) && orcaItemKey(it) == key }) {
-			delete(r.answered[b.BotID], key)
-		}
-	}
-}
-
-// Answered notes that an answer the owner gave here to a question of bot's reached the bot: the question waits on them no
-// more, though Orca lists it until the bot has recorded the answer on its item. key names the question (orcaItemKey), so
-// another one on the same item waits as any does.
-func (r *BotRoster) Answered(bot proto.OrcaRef, key string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.answered == nil {
-		r.answered = map[proto.OrcaRef]map[string]bool{}
-	}
-	if r.answered[bot] == nil {
-		r.answered[bot] = map[string]bool{}
-	}
-	r.answered[bot][key] = true
+	r.items[b.BotID] = botItemsRead{at: now, waiting: b.NeedsYou, open: b.Open, home: b.HomeSessionID, changed: changed}
 }
 
 // lastWords are bot's newest words when the row of home, its Home Chat, has none: a reply that only says there is
@@ -208,24 +184,13 @@ func (r *BotRoster) forget(bots []proto.OrcaBot) {
 	defer r.mu.Unlock()
 	maps.DeleteFunc(r.items, func(id proto.OrcaRef, _ botItemsRead) bool { return gone(id) })
 	maps.DeleteFunc(r.words, func(id proto.OrcaRef, _ botWordsRead) bool { return gone(id) })
-	maps.DeleteFunc(r.answered, func(id proto.OrcaRef, _ map[string]bool) bool { return gone(id) })
-}
-
-// asksOwner: Orca has it as waiting on the owner's answer to a question.
-func asksOwner(it proto.OrcaBotItem) bool {
-	return it.Status == proto.OrcaItemNeedsYou && it.Question != nil
 }
 
 // waitingItems is how many of items wait on the owner now, and the newest question among them: what it asks to decide,
-// else its gist or its words. settled are those Orca counts too, whose question was answered here. Items come newest
-// activity first; one put off until later does not wait yet.
-func waitingItems(items []proto.OrcaBotItem, answered map[string]bool, now time.Time) (n, settled int, ask string) {
+// else its gist or its words. Items come newest activity first; one put off until later does not wait yet.
+func waitingItems(items []proto.OrcaBotItem, now time.Time) (n int, ask string) {
 	for _, it := range items {
 		if it.Status != proto.OrcaItemNeedsYou || it.SnoozedUntilMs > now.UnixMilli() {
-			continue
-		}
-		if asksOwner(it) && answered[orcaItemKey(it)] {
-			settled++
 			continue
 		}
 		n++
@@ -236,7 +201,7 @@ func waitingItems(items []proto.OrcaBotItem, answered map[string]bool, now time.
 			ask = firstOf(strings.TrimSpace(ask), strings.TrimSpace(q.Gist), strings.TrimSpace(q.Text))
 		}
 	}
-	return n, settled, ask
+	return n, ask
 }
 
 // botChats are Orca's chats on this computer, by their Orca session and by the workspace they run in. The bridge looks

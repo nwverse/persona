@@ -95,11 +95,12 @@ type BridgeLocal interface {
 	ChatAgent(string) string
 	Flush()
 	ForgetChat(string)
+	BotQuestions() []orcawire.BotQuestion // as KeepBotQuestions had them last, before a restart too
+	KeepBotQuestions([]orcawire.BotQuestion)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
-	// BotsChanged tells the manager that what BotRoster answers changed. Roster is this computer's.
+	// BotsChanged tells the manager that what BotRoster answers changed.
 	BotsChanged()
-	Roster() *BotRoster
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
 	ToolSummary(string, json.RawMessage) string
@@ -127,6 +128,7 @@ type Bridge struct {
 	logf               func(format string, args ...any)
 	local              BridgeLocal
 	tabsPoll, botsPoll time.Duration
+	now                func() time.Time // the clock of the bots' questions (bots.go)
 
 	mu              sync.Mutex
 	treesID         string
@@ -190,7 +192,7 @@ type orcaAsk struct {
 }
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
-	return &Bridge{c: c, conn: conn, logf: logf, local: local, orcaOf: map[string]string{}, closed: map[string]bool{},
+	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
 		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]time.Time{}, readChanged: make(chan struct{}, 1)}
 }
 

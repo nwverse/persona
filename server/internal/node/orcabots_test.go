@@ -55,8 +55,8 @@ func TestOrcaBotItemQuestionIsOneCardTakenDownWhenAnswered(t *testing.T) {
 	}
 	ix := asked[0]
 	if ix.Kind != proto.IxQuestion || ix.SessionID != orcaisotest.BotHomeUUID || !strings.HasPrefix(ix.ID, "orcaitem_") || ix.Format != "markdown" ||
-		len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect || ix.Questions[0].Recommend != "" ||
-		len(ix.Questions[0].Options) != 2 || ix.Questions[0].Options[0].Label != "Front end (Recommended)" || ix.Questions[0].Options[0].Description != "items 1, 2 and 4" {
+		len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect || ix.Questions[0].Recommend != "Front end" ||
+		len(ix.Questions[0].Options) != 2 || ix.Questions[0].Options[0].Description != "items 1, 2 and 4" {
 		t.Fatalf("card %+v", ix)
 	}
 	if q := ix.Questions[0].Question; !strings.HasPrefix(q, "**Find latency wins**\n\n**Conclusion:** room left.") ||
