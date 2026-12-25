@@ -57,7 +57,7 @@ func rapidPage(t *rapid.T, fake *orcarttest.Fake, chat string) (parts []rapidPag
 // Whatever page an agent wrote and whatever pictures lie beside it:
 //   - the page comes back as it was, with the theme in one place and nothing else changed but the sources of pictures of the
 //     chat's own folder, each the picture itself or a smaller one, or left as it was;
-//   - a source that is a path, the parent folder, a web address or a file that is not there is never filled in;
+//   - a source that leads elsewhere (another folder, the web) or to a file that is not there is never filled in;
 //   - it is at most 1 MiB with them, and reads the same a second time;
 //   - Orca is asked for this chat alone, for each picture once a page, only for what may be a picture's file (its own schema
 //     refuses the rest) and never for a web address.
