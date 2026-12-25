@@ -334,12 +334,18 @@ final class HealthOfflineCacheSync {
         }
     }
 
-    /// Builds the wire upload payload for one local snapshot.
-    nonisolated static func uploadRequest(for snapshot: HealthSnapshot) -> HealthOfflineCache.SummaryUploadRequest {
+    /// The wire's `as_of`, made once. `Date.ISO8601Format()` is not the same: it gives the second before in the last half
+    /// millisecond of one.
+    nonisolated(unsafe) private static let asOfFormat: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
-        return HealthOfflineCache.SummaryUploadRequest(
-            asOf: formatter.string(from: snapshot.asOf),
+        return formatter
+    }()
+
+    /// Builds the wire upload payload for one local snapshot.
+    nonisolated static func uploadRequest(for snapshot: HealthSnapshot) -> HealthOfflineCache.SummaryUploadRequest {
+        HealthOfflineCache.SummaryUploadRequest(
+            asOf: asOfFormat.string(from: snapshot.asOf),
             timeZone: snapshot.timeZone ?? TimeZone.current.identifier,
             windowDays: snapshot.windowDays,
             metrics: snapshot.metrics,
