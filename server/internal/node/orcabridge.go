@@ -113,7 +113,8 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 	}()
 	instance := newUUID()
 	local := orcaBridgeLocal{loadOrcaBook(orcaBookPath()), rh}
-	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
+	defer rh.tellOrcaBots()       // the bridge's connection ended: the bots' rows name no session until it lists them again
+	defer rh.setOrcaBotHomes(nil) // nothing folds until it reads the bots again
 	defer rh.setOrcaChats(nil)    // and no worker folds under a chat until it lists them again
 	rh.orca().mu.Lock()
 	rh.orca().instance = instance
@@ -163,6 +164,7 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runti
 func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 	local.runtime.setOrcaBotHomes(homes)
 }
+func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
@@ -189,10 +191,22 @@ const orcaImageKeep = orca.ImageKeep
 func orcaImages(images []proto.Image) ([]string, error) { return orca.Images(images) }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if method == "agentbot.roster" {
+		return n.orcaRoster.Read(ctx, orcaClient(), n.orcaChatSessions())
+	}
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
 }
 
+// tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.
+func (rh *RuntimeHost) tellOrcaBots() {
+	if n := rh.current(); n != nil {
+		_ = n.runtimePeer().Notify(proto.EventOrcaBotsChanged, map[string]any{})
+	}
+}
+
 type orcaBotHomes = orcahost.BotHomes
+
+type orcaBotRoster = orcahost.BotRoster
 
 func linkOrcaBotRuns(list []proto.Session, homes *orcaBotHomes) { orcahost.LinkBotRuns(list, homes) }
 

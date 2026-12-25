@@ -18,6 +18,7 @@ const orcaStartHubID = "0d000000-0000-4000-8000-00000000c0de"
 type startLocal struct{ BridgeLocal }
 
 func (startLocal) StartID(id string) string               { return id }
+func (startLocal) BotsChanged()                           {}
 func (startLocal) StartPrefix() string                    { return "persona-" }
 func (startLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
 func (startLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -16,12 +17,15 @@ import (
 )
 
 // Orca bots found on the computers (docs/integrations/orca.md "Bots found on a computer", #16891). Every
-// orcaBotsEvery the manager asks each connected computer whose node announces nodeproto.OrcaBots for its bots
-// (agentbot.roster: the node reads bots.roster and bots.chats on its local Orca socket; nothing goes through Orca Cloud)
-// and keeps one Agents → Bots source per bot, bound to the bot and not to a session, so a new Home Chat is followed. A
-// bot an endpoint in manager.json already registers (its bot, or its Home Chat's session) is left to that endpoint. A
-// computer that does not answer keeps its bots as they were; one whose Orca is not running has none. manager.json's
-// bots.discovery "off" finds none. The assistant's orca_bot_* tools read and send through the same node calls.
+// orcaBotsEvery, when a computer connects and when its node says its bots changed (proto.EventOrcaBotsChanged), the
+// manager asks each connected computer whose node announces nodeproto.OrcaBots for its bots (agentbot.roster: the node
+// reads its local Orca socket; nothing goes through Orca Cloud) and keeps one Agents → Bots source per bot, bound to the
+// bot and not to a session, so a new Home Chat is followed. A bot an endpoint in manager.json already registers (its bot,
+// or its Home Chat's session) is left to that endpoint. A computer that does not answer keeps its bots as they were; one
+// whose Orca is not running has none. manager.json's bots.discovery "off" finds none. The assistant's orca_bot_* tools
+// read and send through the same node calls.
+//
+// The sources make their rows from what was read last (orcabots_rows.go).
 
 // orcaBotsEvery is how often the computers are asked; orcaBotsFirst is the wait after the manager starts.
 var (
@@ -39,18 +43,14 @@ const (
 	orcaHistoryMethod = "agentbot.history"
 )
 
-// orcaBotDiscovery is what the manager found: the registry the sources share (one operation book) and the sources by
-// name.
+// orcaBotDiscovery is what the manager found: the registry the sources share (one operation book), the sources by name,
+// and every bot as it was last read.
 type orcaBotDiscovery struct {
 	mu       sync.Mutex
 	registry *agents.BotRegistry
-	found    map[string]foundOrcaBot
-}
-
-// foundOrcaBot is one bot found on a computer: its registration and the roster's row of it.
-type foundOrcaBot struct {
-	reg agents.BotRegistration
-	bot proto.OrcaBot
+	found    map[string]agents.BotRegistration // the sources made for the bots found
+	held     map[orcaBotRef]orcaBotHeld        // the sources' bots as last read (orcabots_rows.go)
+	reading  map[string]bool                   // the computers being read, each with whether to read it once more
 }
 
 func (d *orcaBotDiscovery) setRegistry(r *agents.BotRegistry) {
@@ -73,7 +73,7 @@ func (m *Machine) orcaBotsCapable() bool {
 
 // orcaBotsLoop finds the computers' bots until ctx ends.
 func (h *Manager) orcaBotsLoop(ctx context.Context) {
-	if !h.orcaBotsOn() {
+	if !h.orcaBotsOn() && len(h.boundOrcaBots()) == 0 {
 		return
 	}
 	t := time.NewTimer(orcaBotsFirst)
@@ -99,30 +99,25 @@ func (h *Manager) discoverOrcaBots(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, m := range machines {
 		listed[m.cfg.ID] = true
-		if !m.isOnline() || !m.orcaBotsCapable() {
-			continue
+		switch {
+		case !m.isOnline():
+			h.holdOrcaBots(m.cfg.ID, nil, true)
+		case h.readsOrcaBots(m):
+			wg.Go(func() { h.readOrcaBots(ctx, m) })
 		}
-		wg.Add(1)
-		go func(m *Machine) {
-			defer wg.Done()
-			roster, err := h.orcaRoster(ctx, m)
-			if err != nil {
-				return // not answering now: its bots stay as they were
-			}
-			h.keepOrcaBots(m.cfg.ID, roster)
-		}(m)
 	}
 	wg.Wait()
 	// A computer no longer in the fleet takes its bots along.
 	d := &h.orcaBots
 	d.mu.Lock()
 	var gone []string
-	for name, f := range d.found {
-		if !listed[f.reg.MachineID] {
+	for name, reg := range d.found {
+		if !listed[reg.MachineID] {
 			gone = append(gone, name)
 			delete(d.found, name)
 		}
 	}
+	maps.DeleteFunc(d.held, func(ref orcaBotRef, _ orcaBotHeld) bool { return !listed[ref.machine] })
 	d.mu.Unlock()
 	for _, name := range gone {
 		h.agents.Remove(name)
@@ -146,47 +141,47 @@ func (h *Manager) keepOrcaBots(machine string, roster *proto.OrcaBotRoster) {
 }
 
 // foundOrcaBots adds the roster's bots on machine as sources (one renamed is replaced) and, when complete (the roster
-// is all of the computer's bots), removes those it no longer has. Nothing while discovery is off.
+// is all of the computer's bots), removes those it no longer has; none is added while discovery is off. The rows of the
+// bots that have a source follow the roster (holdOrcaBots).
 func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, complete bool) {
-	if !h.orcaBotsOn() || h.agents == nil {
+	if h.agents == nil {
 		return
 	}
-	want := map[string]foundOrcaBot{}
-	for _, b := range roster.Bots {
-		if b.BotID == "" || h.registeredByHand(machine, b) {
-			continue
+	want := map[string]agents.BotRegistration{}
+	if h.orcaBotsOn() {
+		for _, b := range roster.Bots {
+			if b.BotID != "" && !h.registeredByHand(machine, b) {
+				reg := agents.DiscoveredBot(machine, string(b.BotID), b.Name)
+				want["bot_"+reg.ID] = reg
+			}
 		}
-		reg := agents.DiscoveredBot(machine, string(b.BotID), b.Name)
-		want["bot_"+reg.ID] = foundOrcaBot{reg: reg, bot: b}
 	}
 	d := &h.orcaBots
 	d.mu.Lock()
 	if d.found == nil {
-		d.found = map[string]foundOrcaBot{}
+		d.found = map[string]agents.BotRegistration{}
 	}
 	registry := d.registry
 	var remove []string
 	var add []agents.BotRegistration
-	for name, f := range d.found {
-		if f.reg.MachineID != machine {
+	for name, reg := range d.found {
+		if reg.MachineID != machine {
 			continue
 		}
 		w, ok := want[name]
-		if !ok && complete || ok && w.reg != f.reg {
+		if !ok && complete || ok && w != reg {
 			remove = append(remove, name)
 			delete(d.found, name)
 		}
 	}
 	for name, w := range want {
-		if f, ok := d.found[name]; ok {
-			f.bot = w.bot
-			d.found[name] = f
-			continue
+		if _, ok := d.found[name]; !ok {
+			d.found[name] = w
+			add = append(add, w)
 		}
-		d.found[name] = w
-		add = append(add, w.reg)
 	}
 	d.mu.Unlock()
+	h.holdOrcaBots(machine, roster.Bots, complete)
 	for _, name := range remove {
 		h.agents.Remove(name)
 	}
