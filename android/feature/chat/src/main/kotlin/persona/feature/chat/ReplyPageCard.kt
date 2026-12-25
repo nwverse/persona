@@ -78,6 +78,7 @@ internal fun ReplyPageCard(item: Item) {
     // The rows' actions change with the conversation, which is no reason to read the page again.
     val currentLoad by rememberUpdatedState(load)
     var attempt by remember(item.id) { mutableIntStateOf(0) }
+    val retry: () -> Unit = { attempt++ }
     val read by produceState<PageRead>(PageRead.Loading, item.id, attempt) {
         value = PageRead.Loading
         value = try {
@@ -93,7 +94,7 @@ internal fun ReplyPageCard(item: Item) {
     var room by rememberSaveable(item.id) { mutableIntStateOf(0) }
     JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = 0.dp) {
         val shown = read
-        PageTitle(name, loading = shown == PageRead.Loading, onOpen = if (shown is PageRead.Ready) ({ fullScreen = true }) else null)
+        PageTitle(name, loading = shown == PageRead.Loading, onExpand = if (shown is PageRead.Ready) ({ fullScreen = true }) else null)
         when (shown) {
             PageRead.Loading -> Spacer(Modifier.height(with(LocalDensity.current) { room.toDp() }))
             is PageRead.Ready -> Column(Modifier.fillMaxWidth().onSizeChanged { room = it.height }) {
@@ -104,7 +105,7 @@ internal fun ReplyPageCard(item: Item) {
                 verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             ) {
                 Text(shown.remedy ?: stringResource(R.string.chat_page_failed), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
-                JButton(stringResource(R.string.chat_page_retry), { attempt++ }, kind = JButtonKind.Secondary,
+                JButton(stringResource(R.string.chat_page_retry), retry, kind = JButtonKind.Secondary,
                     size = JButtonSize.Small, icon = PersonaIcons.retry)
             }
         }
@@ -112,12 +113,12 @@ internal fun ReplyPageCard(item: Item) {
 }
 
 @Composable
-private fun PageTitle(name: String, loading: Boolean = false, onOpen: (() -> Unit)? = null) {
+private fun PageTitle(name: String, loading: Boolean = false, onExpand: (() -> Unit)? = null) {
     val palette = PersonaTheme.palette
-    val open = stringResource(R.string.chat_page_full_screen)
+    val expand = stringResource(R.string.chat_page_full_screen)
     Row(
         Modifier.fillMaxWidth()
-            .then(if (onOpen != null) Modifier.clickable(onClickLabel = open, role = Role.Button, onClick = onOpen) else Modifier)
+            .then(if (onExpand != null) Modifier.clickable(onClickLabel = expand, role = Role.Button, onClick = onExpand) else Modifier)
             .heightIn(min = 44.dp.row)
             .padding(horizontal = rowPadding),
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
@@ -126,7 +127,7 @@ private fun PageTitle(name: String, loading: Boolean = false, onOpen: (() -> Uni
         JIcon(PhIcons.ChartBar, null, size = Tokens.Space.l, tint = palette.ink3)
         Text(name, Modifier.weight(1f), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (loading) JSpinner(Modifier.size(Tokens.Space.l))
-        if (onOpen != null) JIcon(PersonaIcons.expandMessage, null, size = Tokens.Space.l, tint = palette.ink3)
+        if (onExpand != null) JIcon(PersonaIcons.expandMessage, null, size = Tokens.Space.l, tint = palette.ink3)
     }
 }
 

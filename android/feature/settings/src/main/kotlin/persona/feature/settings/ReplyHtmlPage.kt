@@ -53,12 +53,13 @@ internal fun ReplyHtmlPage(title: String, html: String, fullScreen: Boolean, onF
         PageNote(stringResource(R.string.settings_page_cannot_run))
         return
     }
+    val onExpand = { onFullScreen(true) }
     // Kept with the row, so a page scrolled back to has its height before it has drawn again.
     var height by rememberSaveable(html) { mutableIntStateOf(FirstHeightDp) }
     // The page keeps its room whether it runs or not: the words around it stay where they are.
     Box(Modifier.fillMaxWidth().height(height.dp)) { RunningPage(html, paused = fullScreen) { height = it } }
     if (height >= AssistantHtmlSandbox.MaxHeightDp) {
-        JButton(stringResource(R.string.settings_page_whole), { onFullScreen(true) }, Modifier.padding(horizontal = Tokens.Space.s),
+        JButton(stringResource(R.string.settings_page_whole), onExpand, Modifier.padding(horizontal = Tokens.Space.s),
             kind = JButtonKind.Quiet, size = JButtonSize.Small, icon = PersonaIcons.expandMessage)
     }
     if (fullScreen) HtmlFullScreenModal(title, { onFullScreen(false) }) { RunningPage(html, fills = true) }
