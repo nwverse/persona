@@ -1,6 +1,4 @@
-//go:build !node_shard || node_session
-
-package node
+package transcripttail
 
 import (
 	"encoding/json"
@@ -9,9 +7,9 @@ import (
 	"testing"
 )
 
-// The node reads what a stopped turn asks off its whole last reply (#5096). A conversational agent that ends every
-// turn on a question and says in its closeout that the turn is done and needs nobody asks nothing (#4110); the same
-// reply without that closeout still asks.
+// The quick reader reads what a stopped turn asks off its whole last reply (#5096). A conversational agent that ends
+// every turn on a question and says in its closeout that the turn is done and needs nobody asks nothing (#4110); the
+// same reply without that closeout still asks.
 func TestQuickMetaAsksHonoursCloseout(t *testing.T) {
 	const q = "Which of these matters most to you?"
 	for _, c := range []struct{ name, reply, want string }{
@@ -34,7 +32,7 @@ func TestQuickMetaAsksHonoursCloseout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := readQuickMeta(path, st).asks; got != c.want {
+		if got := ReadQuickMeta(path, st).Asks; got != c.want {
 			t.Errorf("%s: asks = %q, want %q", c.name, got, c.want)
 		}
 	}
