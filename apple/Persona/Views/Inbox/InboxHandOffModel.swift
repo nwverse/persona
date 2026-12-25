@@ -702,7 +702,7 @@ extension AppModel {
         var lastFailed: PendingMessage?
         while !Task.isCancelled {
             var current = chat(key).pending.first { $0.id == tracked.id }
-            if current == nil {
+            if current == nil, followRetries || tracked.requiredEffort != nil {
                 // The outbox sends one refused for an effort change again under a new id. An uncertain retry stays sending while
                 // its old receipt is checked, and can fail and change id between polls. Keep the original immutable identity as
                 // the fallback so recognition never depends on observing failed. Never pick between duplicates: an unrelated
