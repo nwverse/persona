@@ -412,6 +412,13 @@ describe("a bot's row (#41197)", () => {
     expect(link(row({ sessionId: undefined }))).toContain('href="/a/bot_orca-1%3Aendpoint"');
   });
 
+  it("stands for its chat too, beside its own page, for the sidebar to bring into view", () => {
+    const keys: string[] = [];
+    const reg = (k: string) => { keys.push(k); return () => {}; };
+    for (const bot of [s.bot, { ...s.bot!, sessionId: undefined }, undefined]) renderToStaticMarkup(<AgentRow {...props} reg={reg} s={{ ...s, bot }} active={false} />);
+    expect(keys).toEqual(["a:bot_orca-1:endpoint", "bot:s:studio/6f1c", "a:bot_orca-1:endpoint", "a:bot_orca-1:endpoint"]);
+  });
+
   it("leaves every other row as it was: one line, no time, no color of its own", () => {
     const html = renderToStaticMarkup(<AgentRow {...props} s={{ ...s, bot: undefined }} active={false} />);
     expect(html).not.toMatch(/data-bot|<time|--hue-|data-agent-mark|nightly/);

@@ -3,7 +3,8 @@
 //   - a bot's row in the sidebar and on /a says what matters now (its question, Working, Paused, Offline, its last words
 //     or what it is for) and counts what waits for the user; every other row is as it was (#41197);
 //   - its row opens the bot's own Agent chat, also when the Agents list hides that chat, and stays lit; /a/<id> becomes the
-//     chat in place, so Back leads where the reader came from; the row follows the hub's `agents` event;
+//     chat in place, so Back leads where the reader came from; the sidebar stays with the bot's row, not its chat's other
+//     one in the Agents list; the row follows the hub's `agents` event;
 //   - a bot whose chat no list has keeps its conversation page: the work behind one closed line a turn, no JSON anywhere;
 //   - an endpoint from a hub without `bot` keeps the first assignment → reply → follow-up flow it had (#12610).
 //
@@ -162,10 +163,41 @@ async function bots(fixture) {
     await shot("bots-hidden-chat");
   }
 
+  // a chat has two rows, the bot's and its session's in the Agents list. Opened by a link the bot's is the one in view; the
+  // other only when it is the one pressed
+  const botInView = async (title) => {
+    const seen = () => page.waitForFunction((title) => {
+      const row = [...document.querySelectorAll("[data-sidebar-column] a[aria-current=page]:has([data-bot-line])")].find((a) => a.textContent.includes(title));
+      const box = row?.getBoundingClientRect();
+      return Boolean(box) && row.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+    }, title, { timeout: 15_000 });
+    await seen();
+    await page.waitForTimeout(900); // and no later list moves it away
+    await seen();
+  };
+  if (wide) {
+    await page.goto(`${base}/a`, { waitUntil: "domcontentloaded" });
+    await side.locator("a:has([data-bot-line])").nth(7).waitFor({ state: "attached", timeout: 30_000 });
+    await main.getByRole("link", { name: /Docs helper/ }).click();
+    await inChat("Docs helper");
+    await botInView("Docs helper");
+    const own = side.locator(`a[href*="${chat("Release bot")}"]:not(:has([data-bot-line]))`).first();
+    await own.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(400);
+    const place = await scroller.evaluate((el) => el.scrollTop);
+    assert.ok(place > 0, "the chat's own row is further down");
+    await own.click();
+    await inChat("Release bot");
+    await page.waitForTimeout(900);
+    assert.equal(await scroller.evaluate((el) => el.scrollTop), place, "the sidebar stays with the row that was pressed");
+  }
+
   // an older link to a bot is its chat now, with no step of its own in the history
   await page.goto(`${base}/inbox`, { waitUntil: "domcontentloaded" });
   await page.goto(`${base}/a/${encodeURIComponent(id("Research bot"))}`, { waitUntil: "domcontentloaded" });
   await inChat("Research bot");
+  if (wide) await botInView("Research bot");
+  await shot("bots-link");
   await page.goBack();
   await page.waitForFunction(() => location.pathname === "/inbox", null, { timeout: 15_000 });
 

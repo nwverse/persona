@@ -61,7 +61,7 @@ import { AgentAvatar } from "../../agents/AgentAvatar";
 import { BotRow } from "../../agents/BotRow";
 import { useFolded } from "../../../lib/use-folded";
 import { ariaKeyshortcuts, formatChord } from "../../../lib/shortcuts";
-import { holdSidebarScroll } from "../../../lib/sidebar-api";
+import { botRowKey, holdSidebarScroll } from "../../../lib/sidebar-api";
 import { PagedSessionList, usePagedListChunk } from "../../agents/paged-list";
 import { useAccountGroups } from "../../agents/account-groups";
 import { runtimeIdentity } from "../../../lib/runtime-list";
@@ -1518,17 +1518,18 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
 // memoized (props by identity: `s` is kept while the agent is unchanged, the functions are stable)
 export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinned, onMenu }: { s: AgentSession; reg: RegFn; hover: (k: string | null) => void; active: boolean; go: GoFn; pinned: boolean; onMenu: (s: AgentSession, el: HTMLElement) => void }) {
   const k = `a:${s.id}`;
-  // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
-  const regRow = useMemo(() => reg(k), [reg, k]);
-  // a bot whose chat the hub names opens that chat (#41197)
+  // a bot whose chat the hub names opens that chat (#41197), which may have a row of its own in the Agents list
   const to = agentRoute(s);
   const chat = to.name === "session" ? to : undefined;
+  const chatKey = chat && sessionRowKey(chat.mid, chat.sid);
+  // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
+  const regRow = useMemo(() => {
+    const row = reg(k), asChat = chatKey && reg(botRowKey(chatKey));
+    return asChat ? (el: HTMLElement | null) => { row(el); asChat(el); } : row;
+  }, [reg, k, chatKey]);
   const alongToChat = () => {
-    if (chat) {
-      takeDraftAlong(s.id, chat);
-      // the chat may have a row of its own in the Agents list: the sidebar stays at this one
-      holdSidebarScroll(sessionRowKey(chat.mid, chat.sid));
-    }
+    if (chat) takeDraftAlong(s.id, chat);
+    if (chatKey) holdSidebarScroll(chatKey); // the sidebar stays as it is under the pointer
     return false; // the row's route opens as any other's
   };
   const rowDisplay = useConversationRowDisplay();
