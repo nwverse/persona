@@ -8,7 +8,7 @@ In `write` or `primary`, use `await requestWrite(name, args, reason)` for one wr
 
 For a batch, call `plan.add(name, args, reason)` after reads, then `await plan.prepare(summary)` once. Use either a single write or one plan per script. Plans support `task_update` for `title`, `notes`, `quiet` and `waiting_on`. When offered, the older `todo_update` supports title, notes and priority. Plans also support managed settings, model-profile changes and supported connector writes. The card lists exact operations and risks. After approval, Persona runs the items sequentially and stops at the first failure. Earlier changes may already be saved. Read item outcomes in a later script with `await plan.status(planId)` using the returned `data.plan_id`.
 
-Writes are unavailable in `read`. In `write`/`primary`, call `tools.writeTargets()` for the names `requestWrite`/`plan.add` accept; for any other write, use the normal tool outside `code_exec` (or the session's offered dispatch tool). Keep writes out of `parallel` and `batch`. Check the effect of an uncertain result before taking further action. A denial or expiry ends the operation.
+Writes are unavailable in `read`. In `write`/`primary`, `tools.writeTargets()` returns `{request_write, plan_add}`, the names `requestWrite` and `plan.add` accept (`null` if unknown); for any other write, use the normal tool outside `code_exec` (or the session's offered dispatch tool). Keep writes out of `parallel` and `batch`. Check the effect of an uncertain result before taking further action. A denial or expiry ends the operation.
 
 Example:
 ```js

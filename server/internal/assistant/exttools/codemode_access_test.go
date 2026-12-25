@@ -196,6 +196,11 @@ func TestCodeWriteTargetNamesProjectsOnlyOfferableWrites(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("CodeWriteTargetNames = %v, want %v", got, want)
 	}
+	// A plan cannot prepare a message, so the plan list leaves it out.
+	want = []string{"connector_write", "persona_settings", "task_update", "todo_update"}
+	if got := CodePlanTargetNames(p, tools); !slices.Equal(got, want) {
+		t.Fatalf("CodePlanTargetNames = %v, want %v", got, want)
+	}
 
 	// A nil provider still projects the built-in offers and never panics.
 	if got := CodeWriteTargetNames(nil, []proto.Tool{{Name: "task_update", Access: proto.ToolAccessWrite}}); !slices.Equal(got, []string{"task_update"}) {
@@ -208,8 +213,8 @@ func TestCodeWriteTargetsForReplyOnlyOnWriteLevels(t *testing.T) {
 	for _, level := range []codemode.Level{codemode.LevelOff, codemode.LevelRead} {
 		out := map[string]any{CodeModeLevelWireKey: level}
 		CodeWriteTargetsForReply(out, nil, tools)
-		if _, ok := out[CodeModeWriteToolsWireKey]; ok {
-			t.Fatalf("level %q must omit write targets", level)
+		if len(out) != 1 {
+			t.Fatalf("level %q must omit write and plan targets: %v", level, out)
 		}
 	}
 
@@ -225,5 +230,8 @@ func TestCodeWriteTargetsForReplyOnlyOnWriteLevels(t *testing.T) {
 	CodeWriteTargetsForReply(out, nil, nil)
 	if _, ok := out[CodeModeWriteToolsWireKey].([]string); !ok {
 		t.Fatalf("empty targets must be a non-nil slice: %#v", out)
+	}
+	if got, ok := out[CodeModePlanToolsWireKey].([]string); !ok || got == nil {
+		t.Fatalf("empty plan targets must be a non-nil slice: %#v", out)
 	}
 }

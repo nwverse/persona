@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -78,18 +79,17 @@ var (
 // An Executor is safe for concurrent use by multiple goroutines; each Execute
 // call creates a fresh goja VM and isolated call budget.
 type Executor struct {
-	caller           Caller
-	catalog          map[string]ToolSpec
-	readTools        []ToolSpec
-	blocked          map[string]struct{}
-	writeTargets     map[string]struct{}
-	writeTargetNames []string
-	writeTargetsSet  bool
-	writeHook        WriteHook
-	planHook         PlanHook
-	maxWrites        int
-	maxInputBytes    int
-	defaultMaxCalls  int
+	caller          Caller
+	catalog         map[string]ToolSpec
+	readTools       []ToolSpec
+	blocked         map[string]struct{}
+	writeTargets    targetSet
+	planTargets     targetSet
+	writeHook       WriteHook
+	planHook        PlanHook
+	maxWrites       int
+	maxInputBytes   int
+	defaultMaxCalls int
 }
 
 // NewExecutor builds an Executor for one session's tool catalog.
@@ -103,18 +103,6 @@ func NewExecutor(caller Caller, catalog []ToolSpec, opts ...Option) *Executor {
 			opt(&cfg)
 		}
 	}
-
-	writeTargets := make(map[string]struct{}, len(cfg.writeTargets))
-	for _, name := range cfg.writeTargets {
-		if name = strings.TrimSpace(name); name != "" {
-			writeTargets[name] = struct{}{}
-		}
-	}
-	writeTargetNames := make([]string, 0, len(writeTargets))
-	for name := range writeTargets {
-		writeTargetNames = append(writeTargetNames, name)
-	}
-	sort.Strings(writeTargetNames)
 
 	blocked := make(map[string]struct{}, len(builtinMetaTools)+len(cfg.extraBlocked))
 	for k := range builtinMetaTools {
@@ -150,18 +138,17 @@ func NewExecutor(caller Caller, catalog []ToolSpec, opts ...Option) *Executor {
 	}
 
 	return &Executor{
-		caller:           caller,
-		catalog:          byName,
-		readTools:        readList,
-		blocked:          blocked,
-		writeTargets:     writeTargets,
-		writeTargetNames: writeTargetNames,
-		writeTargetsSet:  cfg.writeTargetsSet,
-		writeHook:        cfg.writeHook,
-		planHook:         cfg.planHook,
-		maxWrites:        maxWrites,
-		maxInputBytes:    cfg.maxInputBytes,
-		defaultMaxCalls:  cfg.defaultMaxCalls,
+		caller:          caller,
+		catalog:         byName,
+		readTools:       readList,
+		blocked:         blocked,
+		writeTargets:    cfg.writeTargets,
+		planTargets:     cfg.planTargets,
+		writeHook:       cfg.writeHook,
+		planHook:        cfg.planHook,
+		maxWrites:       maxWrites,
+		maxInputBytes:   cfg.maxInputBytes,
+		defaultMaxCalls: cfg.defaultMaxCalls,
 	}
 }
 
@@ -234,23 +221,20 @@ type batchItemResult struct {
 }
 
 type sandboxRun struct {
-	ctx              context.Context
-	exec             *Executor
-	writeTargets     map[string]struct{}
-	writeTargetNames []string
-	writeTargetsSet  bool
-	maxCalls         int
-	maxWrites        int
-	maxInputBytes    int
-	planMu           sync.Mutex
-	planItems        []WriteRequest
-	planBytes        int
-	planPrepared     bool
-	writeMu          sync.Mutex
-	writeIntents     map[string]struct{}
-	stopped          bool
-	stopResult       any
-	stopError        error
+	ctx           context.Context
+	exec          *Executor
+	maxCalls      int
+	maxWrites     int
+	maxInputBytes int
+	planMu        sync.Mutex
+	planItems     []WriteRequest
+	planBytes     int
+	planPrepared  bool
+	writeMu       sync.Mutex
+	writeIntents  map[string]struct{}
+	stopped       bool
+	stopResult    any
+	stopError     error
 
 	callsUsed   atomic.Int64
 	failedCalls atomic.Int64
@@ -366,7 +350,7 @@ func (r *sandboxRun) recordError(tool, code, msg string) {
 	r.errMu.Lock()
 	defer r.errMu.Unlock()
 	if len(r.errors) < 64 {
-		r.errors = append(r.errors, callError{Tool: tool, Code: code, Error: msg})
+		r.errors = append(r.errors, callError{Tool: truncateUTF8(tool, maxShownNameRunes), Code: code, Error: msg})
 	}
 }
 
@@ -535,7 +519,7 @@ func (r *sandboxRun) invokeWrite(name string, params map[string]any, reason stri
 		r.recordError(tool, code, msg)
 		return nil, code, msg
 	}
-	if reason := r.writeUnsupportedReason(tool); reason != "" {
+	if reason := r.exec.writeUnsupportedReason(tool); reason != "" {
 		code, msg := "write_not_allowed", reason
 		r.recordError(tool, code, msg)
 		return nil, code, msg
@@ -816,6 +800,18 @@ type exportBudget struct {
 	totalBytes int
 	visited    map[*goja.Object]bool
 	builtins   *pristineBuiltins
+	// truncate allows a recovery envelope in place of an oversized collection.
+	// Only a script's final result may set it: in call arguments the envelope
+	// would be data the script never wrote.
+	truncate bool
+}
+
+// checkLength refuses an oversized collection unless the budget may truncate it.
+func (b *exportBudget) checkLength(kind string, n int) error {
+	if b.truncate || n <= MaxExportElements {
+		return nil
+	}
+	return fmt.Errorf("%s has %d entries, over the limit of %d for call arguments; this call was not sent, split it into smaller ones", kind, n, MaxExportElements)
 }
 
 func newExportBudget(ctx context.Context, builtins *pristineBuiltins) *exportBudget {
@@ -863,6 +859,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 			n := lenVal.ToInteger()
 			if n < 0 {
 				return nil, errors.New("invalid array length in result")
+			}
+			if err := b.checkLength("array", int(n)); err != nil {
+				return nil, err
 			}
 			if n > MaxExportElements {
 				ownNames := x.GetOwnPropertyNames()
@@ -916,6 +915,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				if size < 0 {
 					return nil, errors.New("invalid Set size in result")
 				}
+				if err := b.checkLength("Set", int(size)); err != nil {
+					return nil, err
+				}
 				out := make([]any, 0, minInt(int(size), MaxExportElements))
 				var iterErr error
 				cb := vm.ToValue(func(call goja.FunctionCall) goja.Value {
@@ -955,6 +957,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				size := sizeVal.ToInteger()
 				if size < 0 {
 					return nil, errors.New("invalid Map size in result")
+				}
+				if err := b.checkLength("Map", int(size)); err != nil {
+					return nil, err
 				}
 				out := make([]any, 0, minInt(int(size), MaxExportElements))
 				var iterErr error
@@ -1002,6 +1007,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 		}
 
 		keys := x.Keys()
+		if err := b.checkLength("object", len(keys)); err != nil {
+			return nil, err
+		}
 		keyLimit := minInt(len(keys), MaxExportElements)
 		out := make(map[string]any, keyLimit)
 		for _, k := range keys[:keyLimit] {
@@ -1157,29 +1165,43 @@ func catalogNames(catalog map[string]ToolSpec) []string {
 }
 
 func unknownToolMessage(tool string, catalog map[string]ToolSpec) string {
-	names := catalogNames(catalog)
-	if suggestion := closestToolName(tool, names); suggestion != "" {
+	suggestion := closestToolName(tool, catalogNames(catalog))
+	tool = truncateUTF8(tool, maxShownNameRunes)
+	if suggestion != "" {
 		return fmt.Sprintf("tool %q is not in this session's catalog; did you mean %q? Call tools.list() for available names", tool, suggestion)
 	}
 	return fmt.Sprintf("tool %q is not in this session's catalog; call tools.list() for available names", tool)
 }
 
+const (
+	// maxNameTypos is how far a mistyped name may be from the one suggested for it.
+	maxNameTypos = 3
+	// maxSuggestNameBytes is well above any real tool name. The comparison runs in
+	// Go, where the script timeout cannot interrupt it, so its input is bounded.
+	maxSuggestNameBytes = 256
+	// maxShownNameRunes keeps a script-made name from filling the error message.
+	maxShownNameRunes = 64
+)
+
 func closestToolName(tool string, names []string) string {
-	if tool == "" {
+	if tool == "" || len(tool) > maxSuggestNameBytes {
 		return ""
 	}
 	needle := normalizeToolName(tool)
-	best, bestDistance := "", 1<<30
+	needleRunes := utf8.RuneCountInString(needle)
+	best, bestDistance := "", maxNameTypos+1
 	for _, candidate := range names {
-		distance := levenshtein(needle, normalizeToolName(candidate))
+		normalized := normalizeToolName(candidate)
+		// The distance is never below the difference in length.
+		if gap := utf8.RuneCountInString(normalized) - needleRunes; gap > maxNameTypos || gap < -maxNameTypos {
+			continue
+		}
+		distance := levenshtein(needle, normalized)
 		if distance < bestDistance {
 			best, bestDistance = candidate, distance
 		}
 	}
-	if bestDistance <= 3 {
-		return best
-	}
-	return ""
+	return best
 }
 
 func levenshtein(a, b string) int {
@@ -1458,15 +1480,21 @@ func checkWriteOperands(op token.Token, left, right ast.Expression, run *sandbox
 }
 
 func checkWriteCall(call *ast.CallExpression, run *sandboxRun) error {
-	if _, ok := writeCallName(call.Callee); !ok || len(call.ArgumentList) == 0 {
+	fn, ok := writeCallName(call.Callee)
+	if !ok || len(call.ArgumentList) == 0 {
 		return nil
 	}
 	literal, ok := call.ArgumentList[0].(*ast.StringLiteral)
 	if !ok {
 		return nil
 	}
-	tool := literal.Value.String()
-	if reason := run.writeUnsupportedReason(tool); reason != "" {
+	// requestWrite and plan.add trim the name too.
+	tool := strings.TrimSpace(literal.Value.String())
+	reason := run.exec.writeUnsupportedReason(tool)
+	if fn == "plan.add" {
+		reason = run.exec.planUnsupportedReason(tool)
+	}
+	if reason != "" {
 		run.recordError(tool, "write_not_allowed", reason)
 		return NewCodedError("write_not_allowed", reason)
 	}
@@ -1498,17 +1526,57 @@ func writeCallName(expr ast.Expression) (string, bool) {
 	return "", false
 }
 
-func (r *sandboxRun) writeUnsupportedReason(tool string) string {
-	if !r.writeTargetsSet {
+// writeUnsupportedReason says why requestWrite cannot take tool, or "" when it
+// can or when the host announced no list and decides at run time.
+func (e *Executor) writeUnsupportedReason(tool string) string {
+	if !e.writeTargets.known || e.writeTargets.has(tool) {
 		return ""
 	}
-	if _, ok := r.exec.catalog[tool]; !ok {
-		return unknownToolMessage(tool, r.exec.catalogToolMap())
+	if _, ok := e.catalog[tool]; !ok {
+		return unknownToolMessage(tool, e.catalog)
 	}
-	if _, ok := r.writeTargets[tool]; !ok {
-		return fmt.Sprintf("tool %q is not supported for code_exec writes; use the normal tool outside code_exec or the offered dispatch tool. Accepted code_exec write tools: %s", tool, strings.Join(r.writeTargetNames, ", "))
+	return fmt.Sprintf("tool %q is not supported for code_exec writes; use the normal tool outside code_exec or the offered dispatch tool. Accepted code_exec write tools: %s", tool, strings.Join(e.writeTargets.names, ", "))
+}
+
+// planUnsupportedReason is writeUnsupportedReason for plan.add. A plan item is
+// also a write, so a host that announced only its write list still gets that check.
+func (e *Executor) planUnsupportedReason(tool string) string {
+	if reason := e.writeUnsupportedReason(tool); reason != "" {
+		return reason
 	}
-	return ""
+	if !e.planTargets.known || e.planTargets.has(tool) {
+		return ""
+	}
+	if _, ok := e.catalog[tool]; !ok {
+		return unknownToolMessage(tool, e.catalog)
+	}
+	return fmt.Sprintf("tool %q cannot go in a plan; send it with requestWrite in its own script. plan.add accepts: %s", tool, strings.Join(e.planTargets.names, ", "))
+}
+
+// describeWriteTargets answers tools.writeTargets(). A nil list becomes null:
+// the host did not announce it, which is not the same as accepting nothing.
+func (e *Executor) describeWriteTargets() map[string]any {
+	out := map[string]any{}
+	describe := func(key string, enabled bool, targets targetSet) {
+		switch {
+		case !enabled:
+			out[key] = []string{}
+		case targets.known:
+			out[key] = targets.names
+		default:
+			out[key] = nil
+		}
+	}
+	canWrite, canPlan := e.writeHook != nil && e.maxWrites > 0, e.planHook != nil
+	describe("request_write", canWrite, e.writeTargets)
+	describe("plan_add", canPlan, e.planTargets)
+	switch {
+	case !canWrite && !canPlan:
+		out["note"] = "writes are not enabled in this session"
+	case out["request_write"] == nil || out["plan_add"] == nil:
+		out["note"] = "null means unknown: this Persona version does not announce that list, and the call itself reports an unsupported tool"
+	}
+	return out
 }
 
 func (b *pristineBuiltins) errorMessage(vm *goja.Runtime, obj *goja.Object) string {
@@ -1648,17 +1716,14 @@ func (e *Executor) Execute(ctx context.Context, req Request) (Outcome, error) {
 	defer cancel()
 
 	run := &sandboxRun{
-		ctx:              execCtx,
-		exec:             e,
-		writeTargets:     e.writeTargets,
-		writeTargetNames: e.writeTargetNames,
-		writeTargetsSet:  e.writeTargetsSet,
-		maxCalls:         maxCalls,
-		maxWrites:        e.maxWrites,
-		maxInputBytes:    e.maxInputBytes,
+		ctx:           execCtx,
+		exec:          e,
+		maxCalls:      maxCalls,
+		maxWrites:     e.maxWrites,
+		maxInputBytes: e.maxInputBytes,
 	}
 
-	if run.writeTargetsSet {
+	if e.writeTargets.known || e.planTargets.known {
 		if err := validateWriteIntents(req.code, run); err != nil {
 			resp := execResponse{
 				OK:    false,
@@ -1880,11 +1945,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	_ = toolsObj.Set("list", listFn)
 	_ = toolsObj.Set("requestWrite", requestWriteFn)
 	_ = toolsObj.Set("plan", planObj)
-	if run.writeTargetsSet {
-		_ = toolsObj.Set("writeTargets", vm.ToValue(func(goja.FunctionCall) goja.Value {
-			return toJSValue(run.writeTargetNames)
-		}))
-	}
+	_ = toolsObj.Set("writeTargets", func(goja.FunctionCall) goja.Value { return toJSValue(run.exec.describeWriteTargets()) })
 	_ = toolsObj.Set("batch", batchFn)
 	_ = toolsObj.Set("parallel", batchFn)
 
@@ -1945,6 +2006,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	}
 
 	budget := newExportBudget(execCtx, builtins)
+	budget.truncate = true
 	exported, err := exportBounded(vm, targetVal, 0, budget)
 	if err != nil {
 		return nil, formatErr(err)
