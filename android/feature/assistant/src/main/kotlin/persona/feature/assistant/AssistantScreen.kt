@@ -488,6 +488,7 @@ private class AssistantPageContext(
     val swarmBoardFilter: MutableState<persona.feature.chat.SwarmBoardFilter?>,
     val swarmTarget: persona.feature.chat.SwarmBoardTarget? = null,
     val swarmProbe: persona.feature.chat.SwarmProbeState = persona.feature.chat.SwarmProbeState.Hidden,
+    val healthEntry: persona.feature.assistant.health.HealthEntryWiring,
 ) {
     val hasChat: Boolean get() = inputs.chatContent != null || inputs.assistantChatContent != null
     val active: SessionKey? get() = view.activeSession.value?.let { SessionKey(view.activeMachine.value.orEmpty(), it) }
@@ -646,7 +647,25 @@ private class AssistantPageContext(
         return chats
     }
 
-    fun openHealth() = startHealthConversation()
+    fun openHealthExtensionHome() {
+        val title = healthEntry.extensionHomeTitle?.takeIf(String::isNotBlank)
+            ?: resources.getString(R.string.assistant_health)
+        inputs.navigator.navigate(
+            persona.core.navigation.ExtensionUiRoute(
+                extensionId = persona.feature.assistant.health.HEALTH_EXTENSION_ID,
+                uiId = persona.feature.assistant.health.HEALTH_EXTENSION_HOME_UI_ID,
+                title = title,
+                manager = null,
+            ),
+        )
+    }
+
+    fun openHealth() {
+        startHealthConversation()
+        if (healthEntry.mode == persona.feature.assistant.health.HealthEntryRouteMode.ExtensionHome) {
+            openHealthExtensionHome()
+        }
+    }
 
     fun startSpaceConversation(slug: String) {
         if (composerState.sendState.sending.value) return
@@ -676,7 +695,7 @@ private class AssistantPageContext(
         flags.spaceBusy.value = true
         scope.launch {
             try {
-                val latest = HealthEntry.history(loadSpace(slug)).firstOrNull()
+                val latest = SpaceHistory.conversations(loadSpace(slug)).firstOrNull()
                 if (latest != null) openConversation(latest.key) else startSpaceConversation(slug)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1038,6 +1057,14 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
             refreshKey = activeConversationRow?.agentState,
         )
     }
+    val healthConnected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)
+    val healthEntry = persona.feature.assistant.health.rememberHealthEntryWiring(
+        demo = inputs.demo,
+        connected = healthConnected,
+        features = hubFeatures,
+        defaultManager = managerRoster?.defaultId,
+        hubScope = managerChoice.hubId.orEmpty(),
+    )
     val ctx = AssistantPageContext(
         inputs = inputs, view = view, flags = flags, composerState = composerState,
         firstMessageFlight = firstMessageFlight, managerChoice = managerChoice, snapshot = snapshot,
@@ -1058,6 +1085,7 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
         latestConversationTreeEnabled = latestConversationTreeEnabled, latestMainMessages = latestMainMessages,
         onLatestItemChanged = onLatestItemChanged, hubFeatures = hubFeatures,
         swarmTarget = swarmTarget, swarmProbe = swarmProbe, swarmBoardFilter = swarmBoardFilter,
+        healthEntry = healthEntry,
     )
     latestPerformClearHolder.value = { onFailed -> ctx.performClearMain(onFailed) }
     SideEffect {
@@ -1212,14 +1240,12 @@ private fun AssistantNavigationEffects(ctx: AssistantPageContext) {
             ctx.openConversation(it)
         }
     }
-    val healthConnected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)
-    val healthModuleOn = persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = healthConnected)
-    LaunchedEffect(sharedSidebar?.action, healthModuleOn) {
+    LaunchedEffect(sharedSidebar?.action, ctx.healthEntry.mode) {
         val action = sharedSidebar?.action ?: return@LaunchedEffect
         when (action) {
             AssistantSidebarAction.NewConversation -> ctx.startNewConversation()
             AssistantSidebarAction.ComposeNewConversation -> ctx.startNewConversation(forCompose = true)
-            AssistantSidebarAction.Health -> if (healthModuleOn) ctx.openHealth()
+            AssistantSidebarAction.Health -> if (!inputs.demo) ctx.openHealth()
             AssistantSidebarAction.Space -> sharedSidebar.openSpace?.let { slug ->
                 sharedSidebar.openSpace = null
                 ctx.openSpacePlace(slug)
@@ -1329,8 +1355,7 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
             ctx.scope.launch { view.drawerOpen.value = false }
         },
         onNew = { ctx.startNewConversation() },
-        onHealth = if (ctx.conversationsOf != null && !inputs.demo &&
-            persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)))
+        onHealth = if (ctx.conversationsOf != null && !inputs.demo)
             ({ ctx.scope.launch { view.drawerOpen.value = false }; ctx.openHealth() }) else null,
         onSettings = { view.drawerOpen.value = false; inputs.navigator.navigate(SettingsRoute) },
         onInbox = { view.drawerOpen.value = false; inputs.onOpenInbox?.invoke() ?: inputs.navigator.navigate(InboxRoute) },
@@ -1761,7 +1786,7 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
             if (ctx.feedback?.notice(message) != true) ctx.toast.show(persona.core.designsystem.FeedbackNotice(message))
         },
         enabled = draftReady && !sending && !starterHeld && ctx.managers.offline == null && !(active == null && firstMessage != null) &&
-            !(ctx.healthPage && !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online))),
+            !(ctx.healthPage && !ctx.healthEntry.canCompose),
         placeholder = ctx.managers.offline ?: if (ctx.healthPage) stringResource(R.string.assistant_health_placeholder)
         else if (ctx.spacePage) stringResource(
             R.string.assistant_spaces_ask_placeholder,
@@ -1893,7 +1918,28 @@ private fun AssistantMainBodyContent(
     } else if (ctx.clearedPage) {
         Box(Modifier.fillMaxSize().padding(padding).testTag("main-cleared"))
     } else if (ctx.healthPage) {
-        HealthHome(view.healthChats.value, contentPadding = padding, onOpen = { ctx.openConversation(it) }, onCopy = { ctx.copyId(it) })
+        persona.feature.assistant.health.HealthSpaceBody(
+            chats = view.healthChats.value,
+            mode = ctx.healthEntry.mode,
+            demo = inputs.demo,
+            hubScope = ctx.healthEntry.hubScope,
+            defaultManager = ctx.healthEntry.defaultManager,
+            historyApi = ctx.healthEntry.historyApi,
+            contentPadding = padding,
+            onOpenExtensionHome = if (ctx.healthEntry.mode == persona.feature.assistant.health.HealthEntryRouteMode.ExtensionHome) ({
+                ctx.openHealthExtensionHome()
+            }) else null,
+            chatRow = { index, total, session ->
+                ConversationRow(
+                    session,
+                    selected = false,
+                    position = GroupPosition.of(index, total),
+                    onOpen = { ctx.openConversation(session.key) },
+                    onEnd = null,
+                    onCopy = { ctx.copyId(session.key) },
+                )
+            },
+        )
     } else if (homeSpace != null) {
         val track = ctx.spaces?.track(homeSpace)
         SpaceHome(
@@ -2431,33 +2477,6 @@ private fun NewChatPage(
         }
         item(span = { GridItemSpan(2) }) {
             UsageHomeSection(usageHistory, machines, phoneToolsAvailable, onOpenUsage)
-        }
-    }
-}
-
-/**
- * The health space's new-chat page (docs/assistant/health.md): what it is for, then its past chats, newest first (the
- * history: tap one to open it). The composer under it starts a health chat.
- */
-@Composable
-private fun HealthHome(
-    chats: List<Session>?, contentPadding: PaddingValues, onOpen: (SessionKey) -> Unit, onCopy: (SessionKey) -> Unit,
-) {
-    val history = remember(chats) { HealthEntry.history(chats.orEmpty()) }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = pagePadding, end = pagePadding,
-        top = contentPadding.calculateTopPadding() + Tokens.Space.l, bottom = contentPadding.calculateBottomPadding() + Tokens.Space.xl)) {
-        item(key = "health-lead") {
-            Column(Modifier.padding(vertical = Tokens.Space.l), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-                Text(stringResource(R.string.assistant_health_title), style = PersonaTheme.type.largeTitle, color = PersonaTheme.palette.ink)
-                Text(stringResource(R.string.assistant_health_lead), style = PersonaTheme.type.voice, color = PersonaTheme.palette.ink2)
-            }
-        }
-        if (history.isNotEmpty()) item(key = "health-history") {
-            JSectionHeader(stringResource(R.string.assistant_health_history), count = history.size)
-        }
-        itemsIndexed(history, key = { _, session -> "health/" + session.key.path }) { index, session ->
-            ConversationRow(session, selected = false, position = GroupPosition.of(index, history.size),
-                onOpen = { onOpen(session.key) }, onEnd = null, onCopy = { onCopy(session.key) })
         }
     }
 }
