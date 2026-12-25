@@ -4477,6 +4477,105 @@ test('incompatible queue heads are refused for background work and left to the h
   }
 })
 
+const MESSAGE = kind => `<persona-context kind="message-source" title="">\n${JSON.stringify(kind)}\n</persona-context>\n`
+const SUPERVISION = MESSAGE({ kind: 'supervision', relay_id: 'relay-sup' })
+const RELAY = MESSAGE({ kind: 'relay', relay_id: 'relay-chat' })
+const OWN_MODEL = { model: 'test-model', effort: 'medium' }
+const OTHER_MODEL = { model: 'other-model', temporary_model: true }
+
+// A turn whose foreground is done while a command it started runs on, so that its native request stays open.
+async function heldByWork(t, { opening = {}, options = {}, runtime = {}, whileBusy } = {}) {
+  const fx = await startFixture(t, {}, { promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 120, ...runtime })
+  const history = heldPromptExport(fx)
+  const send = (text, id, more) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id: id, ...options, ...more })
+  const answered = async (text, id, reply) => {
+    history.input(text, id)
+    history.reply(reply)
+    await until('the reply is seen', () => fx.row()?.status === 'done' && !fx.row().queued, SLOW)
+  }
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open', ...options })
+  await until('the first prompt is written', () => history.prompts().length === 1, SLOW)
+  history.respond(0)
+  await answered('Opening turn', 'open', 'Opened.')
+  await until('the first turn ends', () => fx.runtime.idle(), SLOW)
+  const started = send('Start the long check.', 'start', opening)
+  await until('the turn that leaves work behind is written', () => history.prompts().length === 2, SLOW)
+  await started
+  await whileBusy?.(send)
+  history.input('Start the long check.', 'start')
+  history.backgroundTask(1, 'Long check')
+  history.reply('It runs in the background.')
+  await until('the foreground is done and the work runs', () => fx.row()?.status === 'done' && fx.row().background?.length === 1, SLOW)
+  const written = n => until(`prompt ${n} is written`, () => history.prompts().length === n, 4_000)
+  const models = () => fx.calls().filter(call => call.method === 'session/set_model').map(call => call.params.modelId)
+  const workGoesOn = () => {
+    assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
+    assert.equal(fx.row().background?.length, 1)
+  }
+  return { fx, history, send, answered, written, models, workGoesOn }
+}
+
+for (const [held, opening] of [["the owner's turn", {}], ['a supervision turn', { temporary_model: true }]]) {
+  for (const [named, options] of [['no model named', {}], ['the same model named', OWN_MODEL]]) {
+    test(`background work of ${held} lets every message in, ${named}`, async t => {
+      const { send, answered, written, workGoesOn } = await heldByWork(t, { opening, options })
+      let n = 2
+      for (const [text, more] of [[SUPERVISION + 'The report is in.', { temporary_model: true }], [RELAY + 'The other conversation is done.', {}], ['How is it going?', {}]]) {
+        await Promise.all([send(text, `m${++n}`, more), written(n)])
+        await answered(text, `m${n}`, `Answer ${n}.`)
+      }
+      workGoesOn()
+    })
+  }
+}
+
+test('a supervision message with a model of its own goes in at once on the model in effect', async t => {
+  const { send, answered, written, models, fx, workGoesOn } = await heldByWork(t, { options: OWN_MODEL })
+  const before = models()
+  await Promise.all([send(SUPERVISION + 'The report is in.', 'sup', { ...OTHER_MODEL, effort: 'high' }), written(3)])
+  await answered(SUPERVISION + 'The report is in.', 'sup', 'Noted.')
+  await Promise.all([send('How is it going?', 'own'), written(4)])
+  await answered('How is it going?', 'own', 'Well.')
+  assert.deepEqual(models(), before, 'the model did not change')
+  assert.equal(fx.row().model, 'test-model')
+  workGoesOn()
+})
+
+test("work a supervision turn left on a borrowed model holds the owner's words back only so long", async t => {
+  const { history, send, answered, written, models, workGoesOn } = await heldByWork(t, {
+    options: OWN_MODEL, opening: { ...OTHER_MODEL, effort: undefined }, runtime: { modelYieldMs: 900 },
+  })
+  assert.equal(models().at(-1), 'other-model', 'the turn runs on the borrowed model')
+  const own = 'How is it going?'
+  const first = performance.now()
+  await assert.rejects(send(own, 'own'), BACKGROUND_BUSY)
+  await assert.rejects(send(RELAY + 'Another message.', 'relay'), BACKGROUND_BUSY)
+  assert.equal(history.prompts().length, 2)
+  await until('the first message has waited its time', () => performance.now() - first > 1_100, SLOW)
+  await Promise.all([send(own, 'own'), written(3)])
+  await answered(own, 'own', 'Well.')
+  // What never yields, however long it waits.
+  for (const change of [{ mode: 'plan' }, { guest_policy: { kind: 'guest_chat', tools: ['read_note'] }, guest_token: 'guest-example' }]) {
+    await assert.rejects(send('Under other rules.', 'rules', change), BACKGROUND_BUSY)
+    await new Promise(done => setTimeout(done, 1_000))
+    await assert.rejects(send('Under other rules.', 'rules', change), BACKGROUND_BUSY)
+  }
+  assert.equal(history.prompts().length, 3)
+  workGoesOn()
+})
+
+test('a message queued while the turn was busy goes in by itself once its model has waited long enough', async t => {
+  const { history, written, fx, workGoesOn } = await heldByWork(t, {
+    options: OWN_MODEL, runtime: { modelYieldMs: 900 },
+    whileBusy: async send => assert.equal((await send('Use the other model.', 'early', { model: 'other-model' })).queued, true),
+  })
+  await new Promise(done => setTimeout(done, 400))
+  assert.equal(history.prompts().length, 2, 'it waits first')
+  await written(3)
+  await until('it left the queue', () => !fx.row().queued, SLOW)
+  workGoesOn()
+})
+
 // #33670: when an incompatible assistant head expires and leaves the queue, PromptSession.next() must immediately
 // re-evaluate the newly promoted head so a compatible follow-up hands off instead of parking without a timer.
 test('compatible follow-up hands off immediately after an incompatible assistant head expires', async (t) => {

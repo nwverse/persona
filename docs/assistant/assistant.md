@@ -860,6 +860,11 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   node lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a
   queued one's Send now asks first, and `stop_background: true` ends the held request and sends the queue's head as a
   new turn.
+  A model alone does not keep a message out for good, because the work may never end. A supervision message goes in at
+  once on the model in effect: its own model is a preference, and it only counts as another model when it differs from
+  the conversation's. Any other message whose model differs is refused first, and goes in on the model in effect once the
+  same message has waited 5 minutes (`modelYieldMs`). Permission mode, guest scope, origin, account and rules never
+  yield.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
