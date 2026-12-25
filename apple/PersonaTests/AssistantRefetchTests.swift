@@ -71,6 +71,9 @@ private final class PushedHub {
     var holdNext = false
     /// The next read fails, as offline or with a 5xx.
     var failNext = false
+    /// A read sent the tag of the list as it is answers 304 (no rows), as the hub does.
+    var answers304 = false
+    private(set) var notModified = 0
     private var held: CheckedContinuation<Void, Never>?
 
     func release() {
@@ -79,7 +82,7 @@ private final class PushedHub {
     }
 
     /// The list as it was when the read began.
-    func read(_: APIClient, _: String?) async throws -> TodosPage {
+    func read(_: APIClient, _ sent: String?) async throws -> TodosPage {
         listReads += 1
         let v = version
         if failNext {
@@ -92,6 +95,10 @@ private final class PushedHub {
             await withCheckedContinuation { held = $0 }
         } else {
             await Task.yield() // a read takes a moment
+        }
+        if answers304, sent == "e\(v)" {
+            notModified += 1
+            return TodosPage(list: nil, etag: "e\(v)", revision: tagged ? "r\(v)" : nil)
         }
         return TodosPage(list: [TodoItem(id: "v\(v)", title: "Version \(v)")], etag: "e\(v)", revision: tagged ? "r\(v)" : nil)
     }
@@ -758,6 +765,22 @@ struct TaskListOpenReadTests {
         clock.tick(.seconds(6))
         try await open(tasks, todos, api: api)
         #expect(hub.listReads == 2, "31 s after the last read")
+    }
+
+    /// Switching conversations, most answers are 304: one counts as answered as much as a list does.
+    @Test func anOpeningWithinThirtySecondsOfA304DoesNotRead() async throws {
+        let hub = PushedHub(), clock = PushClock(), socket = Socket(), open = Opener()
+        hub.answers304 = true
+        let (todos, tasks) = rig(clock: clock, hub: hub, socket: socket)
+        defer { todos.forget() }
+        let api = FakeHub().client
+        try await open(tasks, todos, api: api)
+        clock.tick(.seconds(31))
+        try await open(tasks, todos, api: api)
+        #expect(hub.listReads == 2 && hub.notModified == 1, "31 s on: read again, and the hub answered 304")
+        clock.tick(.seconds(5))
+        try await open(tasks, todos, api: api)
+        #expect(hub.listReads == 2, "within 30 s of the 304")
     }
 
     @Test func anOpeningReadsWhileTheSocketIsDownAfterAReconnectAndAfterComingBack() async throws {
