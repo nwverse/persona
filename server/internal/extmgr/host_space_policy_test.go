@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -224,5 +225,95 @@ func TestInstallationScopeWithoutRegistryFailsClosed(t *testing.T) {
 	h := &Manager{}
 	if scope, ok := h.InstallationScope(healthhost.ProviderID); ok || scope != "" {
 		t.Fatalf("nil registry scope = %q ok=%v", scope, ok)
+	}
+}
+
+// TestHostManagedToolOffersExecutionWithoutManifestDeclaration covers the hub-owned name/definition model: the
+// composition supplies a host tool for the active runtime, so it participates in ToolOffers, access classification
+// and the write-approval pipeline, but AgentTools emits no duplicate definition (the assistant owns the prompt schema).
+func TestHostManagedToolOffersExecutionWithoutManifestDeclaration(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installMCPToolsExtension(t, h)
+
+	const (
+		readName  = "mcptest_hostread"
+		writeName = "mcptest_hostwrite"
+	)
+	admit := true
+	h.opts.HostTools = func(extensionID string) []HostToolDecl {
+		if extensionID != "mcptest" {
+			return nil
+		}
+		return []HostToolDecl{
+			{ID: readName, Access: wire.MCPToolAccessRead},
+			{ID: writeName, Access: wire.MCPToolAccessWrite},
+		}
+	}
+	h.opts.HostSpaceBound = func(extensionID, toolID string) bool {
+		return extensionID == "mcptest" && (toolID == readName || toolID == writeName)
+	}
+	h.opts.HostSpaceAdmit = func(_ context.Context, extensionID, toolID string, _ exttools.SpaceCall, _ exttools.SpaceBinding) bool {
+		if extensionID != "mcptest" || (toolID != readName && toolID != writeName) {
+			return false
+		}
+		return admit
+	}
+
+	waitLong(t, "host-managed offers resolve", func() bool {
+		return h.ExtensionAssistantTool(readName) && h.ExtensionAssistantTool(writeName)
+	})
+
+	var hostManaged []offeredTool
+	for _, tool := range h.offeredTools(t.Context()) {
+		if tool.hostManaged {
+			hostManaged = append(hostManaged, tool)
+		}
+	}
+	if len(hostManaged) != 2 {
+		t.Fatalf("host-managed offers = %d, want 2: %+v", len(hostManaged), hostManaged)
+	}
+	for _, tool := range hostManaged {
+		if string(tool.item.ID) == writeName && tool.item.Access != wire.MCPToolAccessWrite {
+			t.Fatalf("write access = %q", tool.item.Access)
+		}
+	}
+
+	_, assistantOnly := h.AgentTools(t.Context(), true)
+	if mcpTestHasTool(assistantOnly, readName) || mcpTestHasTool(assistantOnly, writeName) {
+		t.Fatalf("AgentTools must not emit definitions for host-owned tools: %v", assistantOnly)
+	}
+	if known, readOnly := h.ToolAccess(readName); !known || !readOnly {
+		t.Fatalf("ToolAccess(%s) = (%v,%v), want known read", readName, known, readOnly)
+	}
+	if known, readOnly := h.ToolAccess(writeName); !known || readOnly {
+		t.Fatalf("ToolAccess(%s) = (%v,%v), want known write", writeName, known, readOnly)
+	}
+
+	provider := h.extensions.reg.SnapshotExact("mcptest")
+	if provider == nil {
+		t.Fatal("mcptest snapshot missing")
+	}
+	scope := db.ExtensionInstallationScope(provider.Record.StorageKey(), provider.Record.InstalledAt)
+	binding := exttools.NewSpaceBinding(identity.SpaceHealth, identity.SpaceHealth, "mcptest", scope)
+	offers := h.ToolOffers()
+	_, ok := offers[readName]
+	if !ok {
+		t.Fatal("ToolOffers missing host read tool")
+	}
+	healthCall := exttools.NewSpaceCall(true, identity.SpaceHealth, true, "conv-1", false, false)
+	if !exttools.SpaceCallAllowed(t.Context(), h, healthCall, readName, binding) {
+		t.Fatal("claimed health conversation must admit the host tool")
+	}
+	mainCall := exttools.NewSpaceCall(true, "", false, "conv-1", false, false)
+	if exttools.SpaceCallAllowed(t.Context(), h, mainCall, readName, binding) {
+		t.Fatal("main chat must not admit a host space tool")
+	}
+	agentCall := exttools.NewSpaceCall(false, identity.SpaceHealth, true, "agent-1", false, false)
+	if exttools.SpaceCallAllowed(t.Context(), h, agentCall, readName, binding) {
+		t.Fatal("coding Agent must not receive a host space tool")
+	}
+	admit = false
+	if exttools.SpaceCallAllowed(t.Context(), h, healthCall, readName, binding) {
+		t.Fatal("a false domain admission must deny even with a valid binding")
 	}
 }

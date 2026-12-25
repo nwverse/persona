@@ -234,6 +234,8 @@ export interface SessionCapabilities {
   rewind_code?: boolean;
   /** In-place bubble editing and read-only history branches (#18238). */
   edit_in_place?: boolean;
+  /** session.rewind takes any item of the conversation, stops a running turn when asked, and previews (lib/rewind-points.ts). */
+  rewind_any_point?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;

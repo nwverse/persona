@@ -222,6 +222,14 @@ func (f *File) installColdScan(s *coldScan) error {
 		for _, rec := range f.hotRecs() {
 			tree.add(rec)
 		}
+		if tree.openTo != "" { // a cut whose end the scan and the File's lines both lack: read again without waiting for it
+			whole := s.kept.keptCopy()
+			whole.endCuts(tree.recs)
+			for _, rec := range tree.recs {
+				whole.add(rec)
+			}
+			tree = &whole
+		}
 		f.items = withoutLines(f.items, tree.hidden)
 		tree.syncWithdrawn(f.items)
 		tree.flips = nil

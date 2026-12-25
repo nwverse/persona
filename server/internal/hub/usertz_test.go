@@ -99,11 +99,29 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.ownersChanged()
-		if got := h.userLocation().String(); got != tc.zone {
-			t.Errorf("default %s: zone = %s, want %s", tc.id, got, tc.zone)
-		}
+		waitUntil(t, "the zone of "+tc.id, func() bool { return h.userLocation().String() == tc.zone })
 		if got := h.push.inQuiet(prefs); got != tc.quiet {
 			t.Errorf("default %s: quiet = %t, want %t", tc.id, got, tc.quiet)
 		}
+	}
+}
+
+// The zone is the last one read while the database hangs, and asking for it does not wait.
+func TestUserLocationDoesNotWaitForTheDatabase(t *testing.T) {
+	h, store := newProfileTestHub(t, "m-0a0b0c")
+	_, err := (assistantLink{h}).snapshotFrom(t.Context(), "m-0a0b0c", assistantwire.Snapshot{Epoch: "e", Seq: 1, Profile: &assistantwire.Profile{Timezone: "Asia/Tokyo"}})
+	requireNoError(t, err)
+	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "m-0a0b0c"))
+	store.settings.mu.Lock() // no setting is read while it is held
+	defer store.settings.mu.Unlock()
+	for i, want := range []string{time.Local.String(), "Asia/Tokyo", "Asia/Tokyo"} { // never read, just read, hanging again
+		h.ownersChanged() // as when the manager's connection goes with the database
+		if i == 1 {
+			store.settings.mu.Unlock()
+			h.defaultOwner(t.Context())
+			store.settings.mu.Lock()
+		}
+		got := h.userLocation().String()
+		requireThat(t, got == want, "%d: zone = %s, want %s", i, got, want)
 	}
 }

@@ -3,6 +3,7 @@ package nodekit
 import (
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -13,14 +14,36 @@ type SessionProcesses struct {
 	at    map[string]sessionProcess
 	heard map[string]bool // the processes whose lists were, as visitorProcess of several sessions
 	turn  int             // of the last list
+	own   map[int]ownProcess
+	stray map[string]strayStart // by the session that was asked for
+	now   func() time.Time
+}
+
+// ownProcess is one that a runtime runs a single session in: it is that session's until it exits, whatever its runtime
+// lists by then.
+type ownProcess struct {
+	session string
+	kept    string // as visitorProcess
+	runtime int
+}
+
+// unlistedFor is how long a session that was asked for counts as running before it is listed: longer than a start may take.
+const unlistedFor = 10 * time.Minute
+
+func (s *SessionProcesses) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 type sessionProcess struct {
 	kept    string // as visitorProcess
 	pid     int
 	parents []int
-	live    bool // it runs, not only listed as one that could
-	turn    int  // the list it was last in
+	live    bool      // it runs, not only listed as one that could
+	turn    int       // the list it was last in
+	until   time.Time // it was asked for, and is not listed yet: it counts no longer than that (zero: it was listed)
 }
 
 // RuntimeProcess is a connected runtime's process: line is its id, then its parents'. in is where a runtime of the same id
@@ -42,6 +65,64 @@ func (p RuntimeProcess) InPlaceOf(was RuntimeProcess, agent, runtime string) Run
 		}
 	}
 	return p
+}
+
+// Own records the processes that runtime (its process) says it runs one session each in, by process; line is a process and
+// its parents'. One that is not below runtime is not believed, nor another session for one that is recorded and runs.
+func (s *SessionProcesses) Own(runtime int, sessions map[int]string, line func(pid int) []int) {
+	for pid, own := range s.own {
+		if in, _ := VisitorProcessRunning(own.kept); in == 0 {
+			delete(s.own, pid)
+		}
+	}
+	for pid, session := range sessions {
+		kept := visitorProcess(pid, true)
+		if _, known := s.own[pid]; known || kept == "" || runtime <= 0 || !slices.Contains(line(pid), runtime) || pid == runtime {
+			continue
+		}
+		if s.own == nil {
+			s.own = map[int]ownProcess{}
+		}
+		s.own[pid] = ownProcess{session, kept, runtime}
+	}
+}
+
+// OwnerOf is the session that process pid alone runs (Own), and its runtime's process ("" none).
+func (s *SessionProcesses) OwnerOf(pid int) (session string, runtime int) {
+	own := s.own[pid]
+	if in, _ := VisitorProcessRunning(own.kept); in == 0 {
+		return "", 0
+	}
+	return own.session, own.runtime
+}
+
+// Start records that session is asked of p's runtime now, until it is listed, or NotStarted says that it did not start. It
+// is false when the process it would run in is not known.
+func (s *SessionProcesses) Start(p RuntimeProcess, session string) bool {
+	if len(p.line) == 0 {
+		return false
+	}
+	at := sessionProcess{kept: visitorProcess(p.line[0], false), pid: p.line[0], parents: p.line[1:], live: true, until: s.clock().Add(unlistedFor)}
+	if in, _ := VisitorProcessRunning(p.in); in > 0 {
+		at.kept, at.pid = p.in, in
+	}
+	if at.kept == "" {
+		return false
+	}
+	if s.at == nil {
+		s.at, s.heard = map[string]sessionProcess{}, map[string]bool{}
+	}
+	if was, known := s.at[session]; !known || !was.until.IsZero() {
+		s.at[session] = at
+	}
+	return true
+}
+
+// NotStarted takes back Start.
+func (s *SessionProcesses) NotStarted(session string) {
+	if !s.at[session].until.IsZero() {
+		delete(s.at, session)
+	}
 }
 
 // List records what the runtimes of p's process list now, all that lists adds; it copies none of it. own: it is one that
@@ -89,7 +170,7 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 			default:
 				was = here
 			}
-			was.live, was.turn = live, s.turn
+			was.live, was.turn, was.until = live, s.turn, time.Time{}
 			s.at[id] = was
 		}
 	})
@@ -98,11 +179,16 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 		s.sweep()
 		s.heard[shared] = true
 	}
+	maps.DeleteFunc(s.stray, func(_ string, stray strayStart) bool { // listed from now on as the visitor's it is
+		return stray.theirs && s.at[stray.answer].turn == s.turn
+	})
 	for id, was := range s.at {
 		if was.pid != pid {
 			continue
 		} else if was.turn != s.turn {
-			delete(s.at, id)
+			if !s.clock().Before(was.until) {
+				delete(s.at, id)
+			}
 		} else if several && was.kept == here.kept {
 			was.kept = shared
 			s.at[id] = was
@@ -122,6 +208,7 @@ func (s *SessionProcesses) sweep() {
 	}
 	maps.DeleteFunc(s.at, func(_ string, at sessionProcess) bool { return ended(at.kept) })
 	maps.DeleteFunc(s.heard, func(kept string, _ bool) bool { return ended(kept) })
+	maps.DeleteFunc(s.stray, func(_ string, stray strayStart) bool { return ended(stray.kept) })
 }
 
 // Where is the process session runs in, as visitorProcess says it ("" none known). kept is what its record says from
@@ -133,12 +220,18 @@ func (s *SessionProcesses) Where(session, kept string) string {
 		delete(s.at, session)
 		now, known = sessionProcess{}, false
 	}
+	now.live = now.live && (now.until.IsZero() || s.clock().Before(now.until))
 	if pid, _ := VisitorProcessRunning(kept); pid > 0 && pid != now.pid && (!now.live || slices.Contains(now.parents, pid)) && !s.heard[visitorProcess(pid, false)] {
 		now = sessionProcess{kept: kept, pid: pid, live: true}
 		if s.at == nil {
 			s.at, s.heard = map[string]sessionProcess{}, map[string]bool{}
 		}
 		s.at[session] = now
+	}
+	if stray := s.stray[session].kept; !now.live && stray != "" {
+		if pid, _ := VisitorProcessRunning(stray); pid > 0 {
+			return stray
+		}
 	}
 	if !now.live {
 		return ""

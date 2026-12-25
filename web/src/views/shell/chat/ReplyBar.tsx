@@ -253,6 +253,8 @@ export function rewindActions(
     checkpointKey?: string;
     checkpointFork?: (turn: number) => void;
     run: Rewind["run"];
+    /** The conversation goes back to any point: the row opens the confirmation itself, which has the one choice there is. */
+    open?: Rewind["open"];
   } | undefined,
 ): Action[] {
   if (!messageId || !rewind || (!text.trim() && !rewind.allowImageOnly)) return [];
@@ -308,8 +310,8 @@ export function rewindActions(
       icon: "undo",
       hint: blockText || undefined,
       disabled: Boolean(blockText),
-      onSelect: () => {},
-      children: [
+      onSelect: rewind.open ? go("conversation") : () => {},
+      children: rewind.open ? undefined : [
         // restores the conversation from the rewind submenu
         {
           key: "rewind-conversation",
@@ -323,6 +325,12 @@ export function rewindActions(
       ],
     },
   ];
+}
+
+/** The item "Rewind to here" names: the owner's message, or where the conversation goes back to any point any stored item. */
+export function rewindTarget(rewind: Pick<Rewind, "open"> | undefined, messageId: string | undefined, itemId: string | undefined): string | undefined {
+  if (messageId || !rewind?.open) return messageId;
+  return itemId?.includes("#") && !itemId.startsWith("line") ? itemId : undefined;
 }
 
 const NO_STORE = () => () => {};
@@ -549,10 +557,11 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     placements, chat, text, isUser, itemId, load: loadStar, pick,
     side: sideReadAction(pin, text, ts, loadStar, chat), surface: more ? "side" : "context",
   });
-  const rewind = isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const rewind = (isUser || chat?.rewind?.open) && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const rewindId = rewindTarget(rewind, messageId, itemId);
   useCheckpointsOnRequest(chat?.draftKey, Boolean(rewind && messageId));
   const liveBlock = useWhileOpen(rewind?.block, true, "");
-  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
+  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : rewind?.open ? "" : liveBlock;
   const liveBlockText = liveBlock ? rewindBlockReasonText(liveBlock) : "";
   const starActions = useStarAction(star, text, ts, Boolean(isUser), loadStar);
   const forkActions = moreActions(itemId, chat?.fork, chat?.assistant);
@@ -593,16 +602,16 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     const orderIds = more ? placements.more : placements.order.filter((id) => placements.visibility[id] !== "hidden");
     const orderIndex = new Map<MessageFooterEntryID, number>(orderIds.map((id, idx) => [id, idx]));
     const rewindBase = rewindActions(
-      messageId,
+      rewindId,
       rewindText,
       rewind && {
         block: rewindBlock,
         code: rewind.code,
         assistant: rewind.assistant ?? chat?.assistant,
-        allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
+        allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run,
+        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
@@ -618,7 +627,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       .sort((a, b) => (orderIndex.get(rewindChildPlacement(a.key)!) ?? 0) - (orderIndex.get(rewindChildPlacement(b.key)!) ?? 0));
     const rewindSubmenu: Action | undefined = rewindBase && rewindChildren.length > 0
       ? { ...rewindBase, children: rewindChildren }
-      : undefined;
+      : rewind?.open && orderIndex.has("core/message.rewind-conversation") ? rewindBase : undefined;
     const selectAdopted = placements.adopted.has("core/message.select-text");
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
@@ -655,10 +664,10 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...starActions,
       ...forkActions,
       ...replyActions,
-      ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
+      ...rewindActions(rewindId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run }),
+        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open }),
       ...saveActions,
       ...delActions,
     ];
@@ -735,7 +744,7 @@ export function SideBarExtraButton({
   const rawRewind = isRewind && isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
   const rewind = rawRewind ? { ...rawRewind, run: withUse(id, rawRewind.run) } : undefined;
   const liveBlock = useWhileOpen(rewind?.block, isRewind, "");
-  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
+  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : rewind?.open ? "" : liveBlock;
   const rewindBlockText = rewindBlock ? rewindBlockReasonText(rewindBlock) : "";
   const canRewindText = Boolean(messageId && rewind && (rewindText.trim() || (imageOnly && rewind.editInPlace)));
   const canRewindCode = Boolean(canRewindText && rewind && rewind.code !== false && !(rewind.assistant ?? chat?.assistant));

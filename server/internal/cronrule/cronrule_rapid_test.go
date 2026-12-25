@@ -6,7 +6,9 @@ package cronrule
 // checks that Next/NextRuns land on a wall clock allowed by the generated
 // fields (including Vixie day-of-month/day-of-week OR semantics) and that
 // consecutive runs are strictly increasing in both actual and wall time with
-// at least the rule's gap between them. The wall-clock contract is restated
+// at least the rule's gap between them; only a daily rule (Gap == 24h) may
+// cross a shortened spring-forward civil day closer than 24h, and it must
+// still advance to a later civil date. The wall-clock contract is restated
 // from the package comment; no internal matching helper is called.
 //
 // Pure and deterministic: no clock, network or goroutines.
@@ -224,6 +226,12 @@ func rapidOffsetStable(at time.Time, loc *time.Location) bool {
 	return before == atOff && atOff == after
 }
 
+// rapidCivilDate is the calendar date local time shows at t, written as UTC midnight.
+func rapidCivilDate(t time.Time, loc *time.Location) time.Time {
+	w := WallClock(t, loc)
+	return time.Date(w.Year(), w.Month(), w.Day(), 0, 0, 0, 0, time.UTC)
+}
+
 func rapidCronAfter(t *rapid.T, loc *time.Location) time.Time {
 	t.Helper()
 	year := rapid.IntRange(2026, 2029).Draw(t, "year")
@@ -302,25 +310,24 @@ func rapidCheckCronSpec(tb rapidCronTB, spec rapidCronSpec, zoneName string, loc
 			if wall, prev := WallClock(run, loc), WallClock(runs[i-1], loc); !wall.After(prev) {
 				tb.Fatalf("%q in %s: wall clock %v did not advance past %v", spec.expr, zoneName, wall, prev)
 			}
-			// Outside a clock change the documented gap holds exactly. A clock change can interleave a
-			// skipped wall time with a real one and compress the actual gap (see the reproducer test
-			// below); count those pairs so the branch is visible instead of silently skipping them.
 			actualGap := run.Sub(runs[i-1])
-			if rapidOffsetStable(run, loc) && rapidOffsetStable(runs[i-1], loc) {
-				if actualGap < time.Duration(gap)*time.Minute {
+			if actualGap <= 0 {
+				tb.Fatalf("%q in %s: non-positive gap %v between %v and %v",
+					spec.expr, zoneName, actualGap, runs[i-1], run)
+			}
+			if actualGap < time.Duration(gap)*time.Minute {
+				if gap != 24*60 {
 					tb.Fatalf("%q in %s: gap between %v and %v is %v, below %d minutes",
 						spec.expr, zoneName, runs[i-1], run, actualGap, gap)
 				}
-			} else {
-				if actualGap <= 0 {
-					tb.Fatalf("%q in %s: non-positive gap %v between %v and %v",
-						spec.expr, zoneName, actualGap, runs[i-1], run)
+				// A daily rule runs once per matched civil day; a spring-forward day is shorter than
+				// 24 hours, but the run must still advance to a later civil date (no same-day double fire).
+				if !rapidCivilDate(run, loc).After(rapidCivilDate(runs[i-1], loc)) {
+					tb.Fatalf("%q in %s: daily rule ran twice on civil day %v: %v then %v",
+						spec.expr, zoneName, rapidCivilDate(run, loc), runs[i-1], run)
 				}
 				if hits != nil {
-					if actualGap < time.Duration(gap)*time.Minute {
-						hits["dst_compressed"]++
-					}
-					hits["near_transition"]++
+					hits["dst_daily_shortened"]++
 				}
 			}
 		}
@@ -445,17 +452,20 @@ func rapidCheckClockCase(tb rapidCronTB, zoneName string, loc *time.Location, ex
 		if got <= 0 {
 			tb.Fatalf("%q in %s: non-positive gap %v", expr, zoneName, got)
 		}
-		if rapidOffsetStable(run, loc) && rapidOffsetStable(runs[i-1], loc) {
-			if got < time.Duration(gap)*time.Minute {
-				tb.Fatalf("%q in %s: gap %v below %d minutes", expr, zoneName, got, gap)
+		if got < time.Duration(gap)*time.Minute {
+			if gap != 24*60 {
+				tb.Fatalf("%q in %s: gap %v between %v and %v is below %d minutes",
+					expr, zoneName, got, runs[i-1], run, gap)
 			}
-		} else if got < time.Duration(gap)*time.Minute && gap <= 60 {
-			// Only sub-hour compression templates count as the DST gap defect; a 24h rule such as
-			// "30 1 * * *" on Australia/Lord_Howe runs 23h30m apart, which is not a sub-hour compression.
+			// A daily rule still runs once per civil day across a shortened spring-forward day.
+			if !rapidCivilDate(run, loc).After(rapidCivilDate(runs[i-1], loc)) {
+				tb.Fatalf("%q in %s: daily rule ran twice on civil day %v: %v then %v",
+					expr, zoneName, rapidCivilDate(run, loc), runs[i-1], run)
+			}
 			if hits != nil {
-				hits["dst_compressed"]++
+				hits["dst_daily_shortened"]++
 				if zoneName == "LordHowe" {
-					hits["lord_howe_compressing"]++
+					hits["lord_howe_daily_shortened"]++
 				}
 			}
 		}
@@ -535,11 +545,12 @@ func TestRapidCronClockChanges(t *testing.T) {
 	expressions := []string{
 		"*/30 * * * *", "30 1 * * *", "30 2 * * *", "0,30 2,3 * * *", "20,35 2 * * *", "0 2,3 * * *",
 		"*/5 2 * * *",
-		// Real sub-hour compression templates on Australia/Lord_Howe; "30 1 * * *" above is 23h30m
-		// apart and is not counted as compression.
+		// Spring-forward compression regression templates: 30m and 1h jumps, skipped-vs-real
+		// interleaving, real-vs-real compression, non-adjacent hours and midnight wraparound.
 		"0,20,40 2 * * *", "0,7,14,21,28,35,42,49,56 2 * * *", "0 1,2,3 * * *",
+		"0,50 1,3 * * *", "40 1,3 * * *", "0 1,4 * * *", "0 0,2 * * *", "0 */2 * * *",
 	}
-	// Deterministic witnesses cover every zone, every compression template and the transition window;
+	// Deterministic witnesses cover every zone, every regression template and the transition window;
 	// rapid.Check then explores random zone/expression/offset combinations without relying on hit counts.
 	for _, zone := range zones {
 		for _, expr := range expressions {
@@ -554,8 +565,8 @@ func TestRapidCronClockChanges(t *testing.T) {
 		after := zone.anchor.Add(time.Duration(rapid.IntRange(0, 180).Draw(t, "minutes")) * time.Minute)
 		rapidCheckClockCase(t, zone.name, zone.loc, expr, after, nil)
 	})
-	for _, key := range []string{"NewYork", "Berlin", "LordHowe", "Troll", "near_transition", "dst_compressed",
-		"lord_howe_compressing"} {
+	for _, key := range []string{"NewYork", "Berlin", "LordHowe", "Troll", "near_transition", "dst_daily_shortened",
+		"lord_howe_daily_shortened"} {
 		if hits[key] == 0 {
 			t.Fatalf("branch %q was never exercised by the deterministic witnesses", key)
 		}
@@ -646,38 +657,31 @@ func TestRapidCronParseRejectsInvalid(t *testing.T) {
 	}
 }
 
-// TestRapidCronDSTGapCompressionReproducer pins a discovered contract gap in the current implementation.
+// TestRapidCronDSTGapCompressionReproducer pins the fixed spring-forward gap contract (Refs #40625).
 //
-// The package comment (cronrule.go:15) promises "two runs are at least minGap minutes apart", and Parse
-// (cronrule.go:117) enforces it with Rule.Gap(). On a spring-forward day, skipped wall times shift forward by the
-// DST offset and can interleave with real wall times, producing runs closer than Gap:
+// The package comment promises that two runs are at least minGap minutes apart, and Parse enforces it with
+// Rule.Gap(). Before the fix, skipped wall times on a spring-forward day shifted into real wall times and
+// compressed consecutive runs below Gap:
 //
-//   - Australia/Lord_Howe (30-minute spring-forward at 02:00 on 2026-10-04): "0,20,40 2 * * *" has Gap 20, yet runs
-//     at 02:30, 02:40 and 02:50 local (+11) are only 10 minutes apart.
-//   - "0,7,14,21,28,35,42,49,56 2 * * *" has Gap 7 and passes Parse(expr, 5), yet runs at 02:35, 02:37 and 02:42
-//     are 2 and 5 minutes apart; the 2-minute gap is below the assistant's minEvery of 5.
-//   - "0 1,2,3 * * *" has Gap 60 and passes the page-routine hourly check (schedule.go:2611), yet runs at 02:30 and
-//     03:00 local are 30 minutes apart.
+//   - Australia/Lord_Howe (30-minute spring-forward at 02:00 on 2026-10-04): "0,20,40 2 * * *" had Gap 20, yet
+//     ran 10 minutes apart.
+//   - "0,7,14,21,28,35,42,49,56 2 * * *" had Gap 7 and passed Parse(expr, 5), yet ran 2 minutes apart.
+//   - "0 1,2,3 * * *" had Gap 60 and passed the page-routine hourly check, yet ran 30 minutes apart.
 //
-// This test records the current behavior so the defect is visible and the rest of the suite stays green; the
-// general properties above only require the gap at instants whose UTC offset is stable for 12 hours on either side.
-// When the implementation is fixed to keep the minimum gap across a clock change, this test must be updated to
-// assert the documented bound.
+// Rule.Next now keeps the minimum gap around spring-forward transitions; these witnesses assert the bound for
+// every consecutive pair, including when queried from inside the shifted window.
 func TestRapidCronDSTGapCompressionReproducer(t *testing.T) {
 	lordHowe := rapidLoadZone(t, "Australia/Lord_Howe")
 	start := time.Date(2026, 10, 4, 0, 0, 0, 0, lordHowe)
+	transition := time.Date(2026, 10, 3, 15, 30, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		expr       string
-		gap        int
-		minEvery   int
-		wantGap    time.Duration
-		at         time.Time
-		wantFirst  string
-		wantSecond string
+		expr     string
+		gap      int
+		minEvery int
 	}{
-		{"0,20,40 2 * * *", 20, 5, 10 * time.Minute, start, "02:30", "02:40"},
-		{"0,7,14,21,28,35,42,49,56 2 * * *", 7, 5, 2 * time.Minute, start, "02:35", "02:37"},
-		{"0 1,2,3 * * *", 60, 5, 30 * time.Minute, start, "02:30", "03:00"},
+		{"0,20,40 2 * * *", 20, 5},
+		{"0,7,14,21,28,35,42,49,56 2 * * *", 7, 5},
+		{"0 1,2,3 * * *", 60, 5},
 	} {
 		rule, err := Parse(tc.expr, tc.minEvery)
 		if err != nil {
@@ -686,62 +690,64 @@ func TestRapidCronDSTGapCompressionReproducer(t *testing.T) {
 		if rule.Gap() != tc.gap {
 			t.Fatalf("%q: Gap() = %d, want %d", tc.expr, rule.Gap(), tc.gap)
 		}
-		runs := rule.NextRuns(tc.at, lordHowe, 4)
-		if len(runs) != 4 {
-			t.Fatalf("%q: %d runs", tc.expr, len(runs))
+		if _, err := Parse(tc.expr, tc.gap); err != nil {
+			t.Fatalf("Parse(%q, %d): %v", tc.expr, tc.gap, err)
 		}
-		var pair int
-		for i := 1; i < len(runs); i++ {
-			if runs[i].Sub(runs[i-1]) == tc.wantGap {
-				pair = i
-				break
+		if _, err := Parse(tc.expr, tc.gap+1); err == nil || !strings.Contains(err.Error(), "runs") {
+			t.Fatalf("Parse(%q, %d) = %v, want the too-often refusal", tc.expr, tc.gap+1, err)
+		}
+		for _, after := range []time.Time{start, transition.Add(5 * time.Minute), transition.Add(25 * time.Minute)} {
+			runs := rule.NextRuns(after, lordHowe, 8)
+			if len(runs) != 8 {
+				t.Fatalf("%q: %d runs after %v", tc.expr, len(runs), after)
 			}
-		}
-		if pair == 0 {
-			t.Fatalf("%q: no consecutive pair %v apart in %v", tc.expr, tc.wantGap, runs)
-		}
-		if got := runs[pair-1].In(lordHowe).Format("15:04"); got != tc.wantFirst {
-			t.Fatalf("%q: first run = %s, want %s", tc.expr, got, tc.wantFirst)
-		}
-		if got := runs[pair].In(lordHowe).Format("15:04"); got != tc.wantSecond {
-			t.Fatalf("%q: second run = %s, want %s", tc.expr, got, tc.wantSecond)
-		}
-		if tc.wantGap >= time.Duration(tc.gap)*time.Minute {
-			t.Fatalf("%q: reproducer no longer compresses the gap; update this test to assert the documented bound", tc.expr)
+			for i := 1; i < len(runs); i++ {
+				if gap := runs[i].Sub(runs[i-1]); gap < time.Duration(tc.gap)*time.Minute {
+					t.Fatalf("%q after %v: gap between %v and %v is %v, below %d minutes",
+						tc.expr, after, runs[i-1], runs[i], gap, tc.gap)
+				}
+				if wall, prev := WallClock(runs[i], lordHowe), WallClock(runs[i-1], lordHowe); !wall.After(prev) {
+					t.Fatalf("%q after %v: wall clock %v did not advance past %v", tc.expr, after, wall, prev)
+				}
+			}
 		}
 	}
 }
 
-// TestRapidCronGapNonAdjacentHoursReproPin pins a discovered Rule.Gap contract gap (Refs #40625).
+// TestRapidCronGapNonAdjacentHoursReproPin pins the fixed Rule.Gap contract (Refs #40625).
 //
-// Rule.Gap (cronrule.go:156-175) documents "the fewest minutes between two runs" but only compares
-// minute steps within an hour and adjacent hours (including 23 and 0). For hours that are not adjacent
-// it returns 24h even when runs are much closer:
+// Rule.Gap documents "the fewest minutes between two runs" across one 24-hour cycle. Before the fix it
+// compared only minute steps within an hour and adjacent hours (including 23 and 0), so non-adjacent
+// hours returned 24h even when runs were much closer and Parse accepted an above-real minGap:
 //
-//   - "0 1,4 * * *": Gap() == 1440, while runs at 01:00 and 04:00 are 180 minutes apart.
-//   - "0 0,2 * * *": Gap() == 1440, while runs at 00:00 and 02:00 are 120 minutes apart.
+//   - "0 1,4 * * *": real minimum 180 minutes (01:00 then 04:00).
+//   - "0 0,2 * * *": real minimum 120 minutes (00:00 then 02:00).
 //
-// Parse(expr, minGap) therefore accepts a minGap above the real minimum spacing for such rules. This
-// pin records the current behavior so the defect stays visible; when a dedicated core-change PR fixes
-// Gap() to return the real minimum, this test will fail closed and must be flipped to assert
-// Gap() == actual minimum (180 and 120 minutes).
+// These witnesses assert Gap() equals the real minimum and Parse(expr, realGap+1) refuses with cron_often.
 func TestRapidCronGapNonAdjacentHoursReproPin(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		expr       string
-		wantGap    int
-		wantActual time.Duration
+		expr    string
+		wantGap int
 	}{
-		{"0 1,4 * * *", 1440, 180 * time.Minute},
-		{"0 0,2 * * *", 1440, 120 * time.Minute},
+		{"0 1,4 * * *", 180},
+		{"0 0,2 * * *", 120},
+		{"0 */2 * * *", 120},
 	} {
 		rule, err := Parse(tc.expr, 5)
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", tc.expr, err)
 		}
 		if got := rule.Gap(); got != tc.wantGap {
-			t.Fatalf("%q: Gap() = %d, want the pinned overestimate %d; if Gap() was fixed, flip this pin to assert the real minimum %v",
-				tc.expr, got, tc.wantGap, tc.wantActual)
+			t.Fatalf("%q: Gap() = %d, want %d", tc.expr, got, tc.wantGap)
+		}
+		if _, err := Parse(tc.expr, tc.wantGap); err != nil {
+			t.Fatalf("Parse(%q, %d): %v", tc.expr, tc.wantGap, err)
+		}
+		_, err = Parse(tc.expr, tc.wantGap+1)
+		var msg *i18n.Message
+		if !errors.As(err, &msg) || msg.Key != "assistant-schedule.cron_often" {
+			t.Fatalf("Parse(%q, %d) error = %v, want assistant-schedule.cron_often", tc.expr, tc.wantGap+1, err)
 		}
 		runs := rule.NextRuns(start, time.UTC, 6)
 		if len(runs) != 6 {
@@ -753,11 +759,8 @@ func TestRapidCronGapNonAdjacentHoursReproPin(t *testing.T) {
 				actual = gap
 			}
 		}
-		if actual != tc.wantActual {
-			t.Fatalf("%q: actual minimum spacing = %v, want %v", tc.expr, actual, tc.wantActual)
-		}
-		if rule.Gap() <= int(actual/time.Minute) {
-			t.Fatalf("%q: Gap() = %d no longer overestimates actual minimum %v; flip this pin", tc.expr, rule.Gap(), actual)
+		if actual != time.Duration(tc.wantGap)*time.Minute {
+			t.Fatalf("%q: actual minimum spacing = %v, want %d minutes", tc.expr, actual, tc.wantGap)
 		}
 	}
 }

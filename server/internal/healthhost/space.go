@@ -24,6 +24,15 @@ func DeviceToolNames() []string {
 	return []string{DeviceQueryTool, TellListTool, TellReceiveTool, WorkoutReceiptTool, WorkoutReportTool}
 }
 
+// AdvertisedToolNames is the tool set the assistant offers after the shared authority check: the two preserved
+// legacy tools in LEGACY mode, and the full host-owned plugin catalog in CLAIMED mode.
+func AdvertisedToolNames(legacy bool) []string {
+	if legacy {
+		return []string{Tool, StrengthTool}
+	}
+	return PluginToolNames()
+}
+
 // ToolEvidence is the trusted caller evidence for a Health tool listing or execution. Every field is derived by the
 // Manager from the live session, node attestation and the current installation runtime. Tool arguments can never set
 // any of it (no approved, space, conversation or installation value comes from the model call).

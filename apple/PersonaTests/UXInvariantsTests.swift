@@ -426,12 +426,11 @@ struct UXInvariantsTests {
         #expect(computations == 4)
     }
 
-    @Test func streamingMarkdownPassWorkIsBoundedInDebug() {
-        // docs/apple/performance.md P12 and "Budgets": the 16 ms frame and 100 ms hang budgets are measured in an
-        // optimized Release build through PerfTestCase/XCTHitchMetric, never asserted from an unoptimized Debug unit
-        // test. This test keeps the deterministic work bounds of one streaming pass (chunk count, output size, text
-        // preservation, determinism) plus a coarse Debug sanity ceiling (2 s, as ExtensionCodeHostingTests uses), so
-        // it stays meaningful and flake-free on loaded hosts.
+    @Test func streamingMarkdownPassFitsMainThreadFrameBudget() {
+        // docs/apple/performance.md "Budgets": one main-thread work item during scrolling or typing is at most 16 ms
+        // (one frame at 60 Hz), and any single main-thread block stays under 100 ms. PerfTestCase enforces the
+        // frame probe's zero main_thread_blocks budget in the UI lane; this unit check holds the same thresholds for
+        // the pure streaming chunk and tilde pass that a row redraws on the main actor.
         let paragraph = "The change touched ~14~16 ms latency and 3~5 files.\n\n| key | value |\n| --- | --- |\n| a | 1 |\n"
         let paragraphs = 120
         let reply = String(repeating: paragraph + "\n", count: paragraphs)
@@ -462,7 +461,9 @@ struct UXInvariantsTests {
         let sorted = samples.sorted()
         let median = sorted[sorted.count / 2]
         let worst = sorted[sorted.count - 1]
-        #expect(worst < .seconds(2),
-                "Debug sanity only: one pass stays far under 2 s (median \(median), max \(worst)); strict 16 ms / 100 ms budgets belong to Release PerfTestCase/XCTHitchMetric runs")
+        #expect(median < .milliseconds(16),
+                "one main-thread streaming pass fits a 60 Hz frame (median \(median))")
+        #expect(worst < .milliseconds(100),
+                "no single main-thread work block reaches the 100 ms hang threshold (max \(worst))")
     }
 }

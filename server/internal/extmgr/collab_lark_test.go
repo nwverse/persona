@@ -269,6 +269,45 @@ func TestCollabLarkOwnerOpensARoundtableInTheTopicsGroup(t *testing.T) {
 	}
 }
 
+// The topic hears that the speakers have finished once per round, also when the round was opened in Persona. The chair's
+// suggestion between rounds stays in Persona: it is no summary to share.
+func TestCollabLarkTellsTheTopicEachRoundEnded(t *testing.T) {
+	lw := newLarkWorld(t, true)
+	lw.send(t, roundtableEvent(larkTopicRoot, "ou_me", "@_user_1 /圆桌 下季度的发布节奏", atBot))
+	lw.approve(t)
+	lw.settle(t)
+	b := lw.bound(t)
+	run := "/api/v1/collab/groups/" + string(b.GroupID) + "/runs/" + string(b.RunID)
+	path := "/open-apis/im/v1/messages/" + larkTopicRoot + "/reply"
+	if got := lw.api.count("成员已发言"); got != 1 {
+		t.Fatalf("round 1 was announced %d times", got)
+	}
+	if code, out := call(t, lw.mux, http.MethodPost, run+"/advice", lw.tok, `{}`); code != http.StatusAccepted {
+		t.Fatalf("advice: %d %v", code, out)
+	}
+	lw.settle(t)
+	if c := lw.bound(t); c.Candidate != "" || lw.api.count(path) != 2 {
+		t.Fatalf("the suggestion reached the topic, or can be shared: %+v, %d replies", c, lw.api.count(path))
+	}
+	if code, out := call(t, lw.mux, http.MethodPost, run+"/next-round", lw.tok, `{}`); code != http.StatusOK {
+		t.Fatalf("next round: %d %v", code, out)
+	}
+	lw.settle(t)
+	if got := lw.api.count("成员已发言"); got != 2 || lw.bound(t).Round != 2 {
+		t.Fatalf("after round 2 the topic was told %d times, binding %+v", got, lw.bound(t))
+	}
+	// Reading the same state again, as a restart does, repeats nothing.
+	eng, _, _, err := lw.h.collabEngine(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lw.h.collabLarkReconcile(eng, []collabLarkBinding{lw.bound(t)})
+	lw.settle(t)
+	if got := lw.api.count("成员已发言"); got != 2 {
+		t.Fatalf("a restart repeated the notice: %d", got)
+	}
+}
+
 // Chatter never opens one: no @ of the bot, an @ without the command, the command without the @, someone else's
 // message, a forward-looking word that only starts like the command, and the liaison turned off.
 func TestCollabLarkChatterDoesNotTrigger(t *testing.T) {
