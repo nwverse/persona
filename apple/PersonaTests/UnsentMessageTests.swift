@@ -143,6 +143,32 @@ struct UnsentMessageTests {
         try await SyncRun(JSONDecoder().decode(JSONValue.self, from: Data(story.utf8))).play()
     }
 
+    /// Refused with nothing typed, then sent again with no connection: it goes with a new id, which was never out.
+    @Test func aRefusedMessageSentAgainOfflineIsNotTakenEither() async throws {
+        let chat = Transcript(), hub = hub(chat), model = try app(hub)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "继续"))
+        try await until { model.chat(key).pending.first?.state == .waiting }
+        hub.on("POST", messages) { _ in
+            throw APIError(status: 409, message: "Finish the draft on the computer first", fields: ["code": "input_draft", "delivered": "none"])
+        }
+        model.linksUpForTests = true
+        model.flushOutbox()
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let refused = try #require(model.chat(key).pending.first)
+        try #require(refused.state == .failed)
+
+        model.linksUpForTests = false
+        hub.on("POST", messages, json: #"{"ok":true}"#)
+        model.retry(key, refused)
+        try await until { model.chat(key).pending.first?.state == .waiting }
+        chat.say("继续")
+        try await reconnect(model)
+        let ids = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(ids.count == 2 && Set(ids).count == 2 && ids.first == refused.id.uuidString.lowercased(), "\(ids)")
+        #expect(model.chat(key).pending.map(\.state) == [.sent])
+    }
+
     // MARK: Sent, the answer lost
 
     /// It went out, the answer was lost, and it did arrive: the chat has it, with no id on it. Never sent again, nor after

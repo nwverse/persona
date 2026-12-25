@@ -147,7 +147,7 @@ extension AppModel {
     /// messages back nor is asked (#4704: only the hub-level group's link was looked at, so another group's messages
     /// stayed put while that one was down, and one group's dead requests held up the rest). A chat that is not open
     /// first fetches its latest messages: one that did arrive before the link broke is in the transcript and drops
-    /// out (ChatStore.apply).
+    /// out (ChatStore.apply). One that never went out stays and goes, whatever the chat says (`PendingMessage.dispatched`).
     func flushOutbox() {
         let waiting = chats.compactMap { key, store in
             outboxCanFlush(key, store) ? key : nil
@@ -188,8 +188,7 @@ extension AppModel {
                                 }
                                 continue
                             }
-                            store.pending[i].id = UUID()
-                            store.pending[i].refused = nil
+                            store.pending[i].renewAfterRefusal()
                             #if canImport(PersonaAgentSwitch)
                             rebindSwitchIntentForRotatedID(&store.pending[i])
                             #endif

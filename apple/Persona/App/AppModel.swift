@@ -6508,6 +6508,7 @@ final class AppModel {
             return false
         }
         var msg = PendingMessage(text: text, images: images)
+        msg.dispatched = false
         msg.via = via
         if via == nil { msg.steer = followUpSteer(key, text: text) }
         // A steer stays in the transcript. Preserve the old queue prediction when the hub omits the setting.
@@ -6561,8 +6562,7 @@ final class AppModel {
                 // Refused with nothing typed: under its old id the hub would answer that refusal again without asking
                 // the computer, and Clear and Send's clear_draft would be another op on a used id (op_id_reused).
                 // Saved before it goes: an app killed meanwhile sends it again under the id it went with.
-                store.pending[i].id = UUID()
-                store.pending[i].refused = nil
+                store.pending[i].renewAfterRefusal()
                 #if canImport(PersonaAgentSwitch)
                 rebindSwitchIntentForRotatedID(&store.pending[i])
                 #endif
@@ -7272,6 +7272,7 @@ final class AppModel {
     func sendInPlaceEditReplacement(_ key: SessionKey, text: String, editGroupID: String?,
                                     reuseImagesFromItemID: String?, clearDraft: String?) async -> (messageID: UUID, outcome: SendOutcome) {
         var msg = PendingMessage(text: text, images: [])
+        msg.dispatched = false
         msg.editGroupID = editGroupID
         msg.reuseImagesFromItemID = reuseImagesFromItemID
         msg.editClearDraft = clearDraft
