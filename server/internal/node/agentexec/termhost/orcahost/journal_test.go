@@ -298,6 +298,11 @@ func TestChatChangesShowOnce(t *testing.T) {
 		if len(failed) != 2 || failed[0].ID != "1#0" || !failed[1].IsError || failed[1].Text != "Patch does not apply" || failed[1].Outcome.Status != proto.OutcomeFailed {
 			t.Fatalf("refused %+v", failed)
 		}
+		// Of two files, each keeps the number of its result for when that comes.
+		two := chatOf(t, called("c2", "apply_patch", `{"changes":[{"path":"a.go","diff":"@@ -1 +1 @@\n-a\n+b"},{"path":"b.go","diff":"@@ -1 +1 @@\n-a\n+b"}]}`, "running"))
+		if len(two) != 2 || two[0].ID != "1#0" || two[1].ID != "1#2" || two[0].ToolUseID == two[1].ToolUseID {
+			t.Fatalf("two files under way %+v", two)
+		}
 	})
 }
 
