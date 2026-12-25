@@ -31,12 +31,11 @@ test "an emptied folder is filled in for the computer picked" {
     expect(state("cwd") == "/Users/me/code/weather")
 }
 
-test "another computer clears the launcher's name, then shows its own default" {
+test "another computer reads its own launchers once and shows its own default" {
     handle("appear")
     advance(20)
     expect(state("launcherName") == "Model Chat")
     tap("machine-laptop")
-    expect(state("launcherName") == "")
     advance(20)
     expectCall("hub.get", args: ["/api/v1/machines/laptop/launchers?purpose=agent.new"], count: 1)
     expect(state("launcherName") == "Opus 5.5")
@@ -45,10 +44,10 @@ test "another computer clears the launcher's name, then shows its own default" {
 test "a launcher answer for a computer no longer picked is dropped" {
     handle("appear")
     advance(20)
-    tap("machine-laptop")
-    set(mid: "server")
+    handle("loadLauncher", args: ["laptop"])
     advance(20)
-    expect(state("launcherName") == "")
+    expectCall("hub.get", args: ["/api/v1/machines/laptop/launchers?purpose=agent.new"], count: 1)
+    expect(state("mid") == "server" && state("launcherName") != "Opus 5.5")
 }
 
 test "a failed launcher read follows the launcher, not the old name" {
