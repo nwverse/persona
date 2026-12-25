@@ -110,10 +110,12 @@ type app struct {
 	fastCancel             context.CancelFunc // cancels the scheduled or running fast path
 	fastWG                 sync.WaitGroup     // tracks delayed and running async fast-path goroutines
 	firstTickDone          bool               // startup daily-priority yield applies to the first active tick only
-	checkpointWarnMu    sync.Mutex         // throttles recursive unfinished-checkpoint size scans
-	checkpointWarnAt    time.Time
-	fastStartupDelay       time.Duration      // test override; zero uses the production startup yield
-	fastRunTimeout         time.Duration      // test override; zero uses five minutes
+	checkpointWarnMu       sync.Mutex         // throttles recursive unfinished-checkpoint size scans
+	checkpointWarnAt       time.Time
+	checkpointWarnCount    int
+	checkpointWarnKnown    bool
+	fastStartupDelay       time.Duration // test override; zero uses the production startup yield
+	fastRunTimeout         time.Duration // test override; zero uses five minutes
 	fastRun                func(context.Context) error
 	startPassForTest       func(ctx context.Context, kind, period string) bool
 	deltaHooksOnce         sync.Once           // binds LiveDelta callbacks onto a.c once
@@ -1482,15 +1484,24 @@ func (a *app) unfinishedCheckpointReport() curate.UnfinishedCheckpointReport {
 		curate.DefaultUnfinishedCheckpointCountLimit, curate.DefaultUnfinishedCheckpointBytesLimit)
 }
 
-// maybeLogUnfinishedCheckpointWarning emits the threshold report at most once
-// an hour; UI and tool reads still compute a fresh report on demand.
+// maybeLogUnfinishedCheckpointWarning emits threshold reports when the pending
+// count changes immediately, and otherwise rechecks byte growth every five
+// minutes. UI and tool reads compute a fresh report on demand.
 func (a *app) maybeLogUnfinishedCheckpointWarning(now time.Time) {
+	if a.c == nil || a.c.St == nil {
+		return
+	}
+	pendingCount := len(a.pendingUnfinishedDailyDays(now))
 	a.checkpointWarnMu.Lock()
-	if !a.checkpointWarnAt.IsZero() && now.Sub(a.checkpointWarnAt) < time.Hour {
+	countChanged := !a.checkpointWarnKnown || pendingCount != a.checkpointWarnCount
+	due := a.checkpointWarnAt.IsZero() || now.Sub(a.checkpointWarnAt) >= 5*time.Minute
+	if !countChanged && !due {
 		a.checkpointWarnMu.Unlock()
 		return
 	}
 	a.checkpointWarnAt = now
+	a.checkpointWarnCount = pendingCount
+	a.checkpointWarnKnown = true
 	a.checkpointWarnMu.Unlock()
 	report := a.unfinishedCheckpointReport()
 	if report.Level == curate.UnfinishedCheckpointLevelOK {
@@ -1501,24 +1512,14 @@ func (a *app) maybeLogUnfinishedCheckpointWarning(now time.Time) {
 		strings.Join(report.Days, ","), strings.Join(report.Reasons, ","))
 }
 
-// historyYieldsForDailyResume reports whether a runnable unfinished daily pass
-// owns the next background slot. A day in failure backoff, or an older day that
-// already failed in this process, is not immediately runnable and must not
-// starve the history lane.
-func (a *app) historyYieldsForDailyResume(now time.Time, yesterday string) bool {
+// historyYieldsForDailyResume reports whether an unfinished daily checkpoint
+// exists. The history lane defers while it does, including a failure backoff:
+// the daily queue owns the background slot until the checkpoint is finished.
+func (a *app) historyYieldsForDailyResume(now time.Time) bool {
 	if a.runningNow() != "" {
 		return true
 	}
-	for _, day := range a.pendingUnfinishedDailyDays(now) {
-		if day != yesterday && a.attempted(day) {
-			continue
-		}
-		if a.dailyInBackoff(day, now) {
-			continue
-		}
-		return true
-	}
-	return false
+	return len(a.pendingUnfinishedDailyDays(now)) > 0
 }
 
 // DrainBackground is the graceful drain helper shared by tests and legacy callers: no new
@@ -1708,22 +1709,16 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
+		// The queue is strictly oldest first. If its head is not runnable yet,
+		// do not overtake it with a newer day; the next tick retries the head.
 		if day != yesterday && a.attempted(day) {
-			continue
+			return
 		}
 		if a.dailyInBackoff(day, nowFn()) {
-			// The scheduled day keeps its existing behavior: a backoff waits
-			// before weekly work instead of silently dropping the daily slot.
-			if day == yesterday {
-				return
-			}
-			continue
+			return
 		}
 		if a.pressureHeld(tickCtx, day, nowFn()) {
-			if day == yesterday {
-				return
-			}
-			continue
+			return
 		}
 		a.startPass(ctx, "daily", day)
 		return

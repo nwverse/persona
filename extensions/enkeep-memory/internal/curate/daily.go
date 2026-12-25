@@ -319,15 +319,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	_ = c.drainBodyStateSkipCounts()
 	var (
-		units            []Unit
-		refusedSkipped   int
-		recResolutions   []recordingDirtyResolution
-		err              error
+		units             []Unit
+		refusedSkipped    int
+		recResolutions    []recordingDirtyResolution
+		err               error
 		restoredDecisions []triage.Decision
-		recheck          dailyResumeRecheck
+		recheck           dailyResumeRecheck
 	)
 	if frozen != nil {
 		units = frozen.admittedUnits()
+		c.importCollectorCheckpoint(frozen.Collector)
 		refusedSkipped = frozen.RefusedSkipped
 		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
 		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
@@ -527,70 +528,70 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	if frozen == nil {
 		aiCalls := 0
-	for i := range decisions {
-		if decisions[i].Action == triage.AI {
-			aiCalls++
-		}
-	}
-	for i := range decisions {
-		if err := ctx.Err(); err != nil {
-			return nil, err // stopped: the triage asked so far is in the checkpoint
-		}
-		d := &decisions[i]
-		u := byRef[d.Chat]
-		if d.Action == triage.AI {
-			live.progress(func(p *Progress) { p.Done, p.Unit = i+1, u.Meta.Name })
-			c.aiTriage(ioCtx, lockFree(m), u, d, owner, run, &modelDown, &downErr, aiCalls >= 2)
-		}
-		funnel.Chats[d.Rule+"→"+d.Action]++
-		funnel.Tokens[d.Action] += d.Tokens
-		funnel.Sources[sourceOf(u)]++
-		admittedUnit := d.Action == triage.Include || d.Action == triage.Window
-		if isRecordingUnit(u) {
-			recSt, recKind := recordingKindStatsFor(run, u)
-			if recSt != nil {
-				recSt.Scanned++
-				if funnel.RecordingKinds == nil {
-					funnel.RecordingKinds = map[string]int{}
-				}
-				funnel.RecordingKinds[recKind]++
-				run.Counts["recording_scanned:"+recKind]++
-				if admittedUnit {
-					recSt.Admitted++
-					run.Counts["recording_admitted:"+recKind]++
-				}
-			}
-			if !admittedUnit && (d.Action == triage.Drop || (!modelDown && (d.Action != triage.DigestOnly || m != nil))) {
-				if recID := recordingIDOfUnit(u); recID != "" {
-					skipCur := formatRecordingNonContentCursor("triage", u.EntryUpdated)
-					recResolutions = append(recResolutions, recordingDirtyResolution{
-						id:         recID,
-						reason:     "triage_skipped",
-						cursor:     skipCur,
-						clearDirty: true,
-					})
-				}
+		for i := range decisions {
+			if decisions[i].Action == triage.AI {
+				aiCalls++
 			}
 		}
-		if admittedUnit {
-			admitted = append(admitted, *d)
-			if cfg.Tiers {
-				funnel.Tiers[d.Tier]++
-				funnel.TierTokens[d.Tier] += d.Tokens
+		for i := range decisions {
+			if err := ctx.Err(); err != nil {
+				return nil, err // stopped: the triage asked so far is in the checkpoint
 			}
-		} else if cfg.Tiers && d.Rule == triage.RNoise {
-			funnel.Tiers["noise"]++
-			funnel.TierTokens["noise"] += tokensOf(u)
+			d := &decisions[i]
+			u := byRef[d.Chat]
+			if d.Action == triage.AI {
+				live.progress(func(p *Progress) { p.Done, p.Unit = i+1, u.Meta.Name })
+				c.aiTriage(ioCtx, lockFree(m), u, d, owner, run, &modelDown, &downErr, aiCalls >= 2)
+			}
+			funnel.Chats[d.Rule+"→"+d.Action]++
+			funnel.Tokens[d.Action] += d.Tokens
+			funnel.Sources[sourceOf(u)]++
+			admittedUnit := d.Action == triage.Include || d.Action == triage.Window
+			if isRecordingUnit(u) {
+				recSt, recKind := recordingKindStatsFor(run, u)
+				if recSt != nil {
+					recSt.Scanned++
+					if funnel.RecordingKinds == nil {
+						funnel.RecordingKinds = map[string]int{}
+					}
+					funnel.RecordingKinds[recKind]++
+					run.Counts["recording_scanned:"+recKind]++
+					if admittedUnit {
+						recSt.Admitted++
+						run.Counts["recording_admitted:"+recKind]++
+					}
+				}
+				if !admittedUnit && (d.Action == triage.Drop || (!modelDown && (d.Action != triage.DigestOnly || m != nil))) {
+					if recID := recordingIDOfUnit(u); recID != "" {
+						skipCur := formatRecordingNonContentCursor("triage", u.EntryUpdated)
+						recResolutions = append(recResolutions, recordingDirtyResolution{
+							id:         recID,
+							reason:     "triage_skipped",
+							cursor:     skipCur,
+							clearDirty: true,
+						})
+					}
+				}
+			}
+			if admittedUnit {
+				admitted = append(admitted, *d)
+				if cfg.Tiers {
+					funnel.Tiers[d.Tier]++
+					funnel.TierTokens[d.Tier] += d.Tokens
+				}
+			} else if cfg.Tiers && d.Rule == triage.RNoise {
+				funnel.Tiers["noise"]++
+				funnel.TierTokens["noise"] += tokensOf(u)
+			}
+			run.Counts["triage_"+d.Action]++
 		}
-		run.Counts["triage_"+d.Action]++
-	}
-	funnel.Admitted = len(admitted)
-	c.St.S.Funnel[day] = funnel
-	c.recordAdmitted(day, admitted, dry)
-	triage.Order(admitted)
-	if n := c.focusFirst(ioCtx, admitted, byRef); n > 0 {
-		run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
-	}
+		funnel.Admitted = len(admitted)
+		c.St.S.Funnel[day] = funnel
+		c.recordAdmitted(day, admitted, dry)
+		triage.Order(admitted)
+		if n := c.focusFirst(ioCtx, admitted, byRef); n > 0 {
+			run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
+		}
 	}
 	live.progress(func(p *Progress) {
 		p.Stage, p.Done, p.Total, p.Unit, p.Refused = "摘要", 0, len(admitted), "", countRefusalsOnly(run.Refusals)
@@ -669,7 +670,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 	}
 	if m != nil && !modelDown && c.Workers > 1 {
-		pw = c.newPrefetchWindow(ctx, day, metered, admitted, byRef, b, owner, known, sharedRecordingLexicon, stageLedger, priorDone, c.prefetchOpts)
+		prefetchOpts := c.prefetchOpts
+		prefetchOpts.lang = stageLang
+		pw = c.newPrefetchWindow(ctx, day, metered, admitted, byRef, b, owner, known, sharedRecordingLexicon, stageLedger, priorDone, prefetchOpts)
 		m = pw
 		defer closePrefetch()
 	}
@@ -696,6 +699,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			Known:           snapshotKnownFrom(known),
 			Funnel:          funnel,
 			TriageCounts:    snapshotTriageCounts(run.Counts),
+			Collector:       c.exportCollectorCheckpoint(),
 			RecordingByKind: store.CloneRecordingByKind(run.RecordingByKind),
 			DroppedRefs:     droppedTriageRefs(decisions),
 			RecordingRes:    snapshotRecordingResolutions(recResolutions),

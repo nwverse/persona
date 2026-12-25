@@ -81,6 +81,37 @@ func TestTickRunsUnfinishedDaysOldestFirstSingleFlight(t *testing.T) {
 	}
 }
 
+func TestTickDoesNotOvertakeBlockedOldestDay(t *testing.T) {
+	a, st := toolApp(t)
+	a.c.Live = &curate.Live{}
+	now := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	a.c.Now = func() time.Time { return now }
+	a.c.Loc = time.UTC
+	a.c.Cfg.DailyAt = ""
+	a.c.Cfg.WeeklyAt = ""
+	a.c.Cfg.FastMinutes = 0
+	a.c.Cfg.BackfillDays = 0
+	a.c.Cfg.RerunRange = ""
+	a.hubLoc = time.UTC
+	writeAppCheckpointMeta(t, st.Dir, "2026-12-23", curate.DailyStageS2)
+	writeAppCheckpointMeta(t, st.Dir, "2026-12-24", curate.DailyStageS1)
+	var started []string
+	a.startPassForTest = func(_ context.Context, _ string, period string) bool {
+		started = append(started, period)
+		return true
+	}
+	a.dailyBackoff = map[string]dailyBackoffState{"2026-12-23": {nextTry: now.Add(time.Hour)}}
+	a.tick(context.Background())
+	if len(started) != 0 {
+		t.Fatalf("newer daily overtook a blocked oldest day: %v", started)
+	}
+	delete(a.dailyBackoff, "2026-12-23")
+	a.tick(context.Background())
+	if !slices.Equal(started, []string{"2026-12-23"}) {
+		t.Fatalf("after the block cleared, starts = %v, want only 2026-12-23", started)
+	}
+}
+
 func TestUnfinishedDailyPreemptsHistoryLane(t *testing.T) {
 	a, st := toolApp(t)
 	a.c.Live = &curate.Live{}
@@ -119,7 +150,7 @@ func TestUnfinishedDailyPreemptsHistoryLane(t *testing.T) {
 	if running {
 		t.Fatal("history lane started while an unfinished daily pass was runnable")
 	}
-	if !a.historyYieldsForDailyResume(now, "2026-12-24") {
+	if !a.historyYieldsForDailyResume(now) {
 		t.Fatal("history yield predicate = false, want true")
 	}
 }

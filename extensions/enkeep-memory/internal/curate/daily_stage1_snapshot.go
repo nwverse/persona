@@ -48,6 +48,44 @@ type dailyStage1Snapshot struct {
 	RecordingRes    []dailyRecordingResolutionSnapshot   `json:"recording_resolutions,omitempty"`
 	Funnel          store.Funnel                         `json:"funnel,omitempty"`
 	TriageCounts    map[string]int                       `json:"triage_counts,omitempty"`
+	Collector       json.RawMessage                      `json:"collector,omitempty"`
+}
+
+// collectorCheckpoint is implemented by source collectors whose pending cursors
+// and session metadata must survive a skipped Stage 1 scan.
+type collectorCheckpoint interface {
+	ExportDailyReadState() ([]byte, error)
+	ImportDailyReadState([]byte) error
+}
+
+func (c *Curator) exportCollectorCheckpoint() json.RawMessage {
+	if c == nil || c.Collect == nil {
+		return nil
+	}
+	cp, ok := c.Collect.(collectorCheckpoint)
+	if !ok {
+		return nil
+	}
+	raw, err := cp.ExportDailyReadState()
+	if err != nil {
+		return nil
+	}
+	return json.RawMessage(raw)
+}
+
+func (c *Curator) importCollectorCheckpoint(raw json.RawMessage) {
+	if c == nil || c.Collect == nil || len(raw) == 0 {
+		return
+	}
+	cp, ok := c.Collect.(collectorCheckpoint)
+	if !ok {
+		return
+	}
+	if err := cp.ImportDailyReadState(raw); err != nil {
+		// The digest can still resume; a source cursor that cannot be restored is
+		// safer to reread later than to advance incorrectly. Never log the payload.
+		c.logf("daily source-read checkpoint could not be restored")
+	}
 }
 
 var memguardSample = memguard.Sample
@@ -96,9 +134,9 @@ type dailyKnownSnapshot struct {
 }
 
 type dailyStage1SnapshotEnvelope struct {
-	Version    int             `json:"version"`
-	SHA256     string          `json:"sha256"`
-	Payload    json.RawMessage `json:"payload"`
+	Version int             `json:"version"`
+	SHA256  string          `json:"sha256"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 func snapshotPath(dir string) string {
@@ -128,7 +166,9 @@ func (cp *dailyCheckpoint) writeStage1Snapshot(s dailyStage1Snapshot) error {
 	if err := os.MkdirAll(cp.dir, 0o700); err != nil {
 		return err
 	}
-	_ = os.Chmod(cp.dir, 0o700)
+	if err := os.Chmod(cp.dir, 0o700); err != nil {
+		return fmt.Errorf("checkpoint directory permissions cannot be tightened")
+	}
 	tmp, err := os.CreateTemp(cp.dir, ".stage1-snapshot-*")
 	if err != nil {
 		return err
@@ -170,6 +210,15 @@ func (cp *dailyCheckpoint) readStage1Snapshot(promptVersion, ruleset string) (*d
 		return nil, os.ErrNotExist
 	}
 	path := snapshotPath(cp.dir)
+	if di, err := os.Stat(cp.dir); err != nil {
+		return nil, err
+	} else if !di.IsDir() {
+		return nil, fmt.Errorf("checkpoint directory is not a directory")
+	} else if di.Mode().Perm() != 0o700 {
+		if err := os.Chmod(cp.dir, 0o700); err != nil {
+			return nil, fmt.Errorf("checkpoint directory permissions cannot be tightened")
+		}
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -178,8 +227,9 @@ func (cp *dailyCheckpoint) readStage1Snapshot(promptVersion, ruleset string) (*d
 		return nil, fmt.Errorf("not a regular snapshot file")
 	}
 	if fi.Mode().Perm() != 0o600 {
-		// Older files created by a permissive umask are tightened on first use.
-		_ = os.Chmod(path, 0o600)
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("snapshot permissions cannot be tightened")
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {

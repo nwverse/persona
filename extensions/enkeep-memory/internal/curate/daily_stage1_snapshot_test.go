@@ -31,15 +31,15 @@ func TestFrozenSnapshotRoundTripPermissionsAndVersionCheck(t *testing.T) {
 		Lines: []norm.Line{{N: 1, Speaker: "Harbor Scout", Body: "Check the mooring line before dawn."}}}
 	decision := triage.Decision{Chat: unit.Ref, Action: triage.Include, Shown: map[int]bool{1: true}}
 	payload := dailyStage1Snapshot{
-		PromptVersion:  schema.DailyPrompt,
-		Ruleset:        schema.Ruleset,
-		Language:       "en",
+		PromptVersion: schema.DailyPrompt,
+		Ruleset:       schema.Ruleset,
+		Language:      "en",
 		UnitsTotal:    8,
 		AdmittedTotal: 1,
 		Units:         []dailyFrozenUnit{freezeDailyUnit(unit)},
 		Decisions:     []triage.Decision{decision},
-		DroppedRefs:    []string{"chats/dropped-01"},
-		TriageCounts:   map[string]int{"triage_include": 1},
+		DroppedRefs:   []string{"chats/dropped-01"},
+		TriageCounts:  map[string]int{"triage_include": 1},
 	}
 	if err := cp.writeStage1Snapshot(payload); err != nil {
 		t.Fatalf("write snapshot: %v", err)
@@ -158,7 +158,7 @@ func TestFrozenSnapshotRecheckAppliesCurrentPrivacyRules(t *testing.T) {
 	}}
 	c := &Curator{St: st}
 	cfg := triage.Config{
-		BlockChats:  []string{"blocked-chat-01"},
+		BlockChats:   []string{"blocked-chat-01"},
 		BlockSenders: []string{blockedSpeaker},
 		Private:      []string{"private-needle"},
 	}
@@ -431,8 +431,8 @@ func TestCheckpointConsolidateRepliesReplayByRequestHash(t *testing.T) {
 
 type countingDailySource struct {
 	kbsrc.Source
-	mu     sync.Mutex
-	calls  map[string]int
+	mu    sync.Mutex
+	calls map[string]int
 }
 
 func (s *countingDailySource) bump(kind string) {
@@ -583,8 +583,11 @@ func TestResumeProgressMonotonicAndMemoryLogsAfterCommit(t *testing.T) {
 	first := newCkptStepModel(clock)
 	first.cancelSteps = []string{"consolidate"}
 	first.cancelAt = 2
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	first.cancel = cancel1
 	c1 := openCkptCurator(t, dir, first, clock, true)
-	if _, err := c1.RunDaily(context.Background(), ckptDay, false); !errors.Is(err, context.Canceled) {
+	if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first run error = %v, want context.Canceled", err)
 	}
 	meta, err := readDailyMeta(DailyCheckpointDir(dir, ckptDay))

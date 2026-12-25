@@ -623,8 +623,7 @@ func (a *app) maybeRunHistory(ctx context.Context) {
 	if r := a.runningNow(); r != "" || a.stateSplitMigrating() {
 		return
 	}
-	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
-	if a.historyYieldsForDailyResume(now, yesterday) {
+	if a.historyYieldsForDailyResume(now) {
 		return
 	}
 	key := now.Format(historyNightKeyLayout)
