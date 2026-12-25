@@ -474,6 +474,28 @@ func (c *Cache) pruneFencesLocked() {
 	}
 }
 
+// ObserveIndexHistory records the transcript generation a user-input index read observed. The index
+// read bypasses the hot-tail cache and can see a projection epoch the cached newest page has not been
+// pushed for. A differing generation drops the cached tail; a cache miss still fences reads that are
+// already in flight under the previous ticket, so their late StoreRead cannot repopulate the tail and
+// later reads mint a new ticket and start a fresh singleflight instead of joining the stale one. Equal
+// histories leave the entry and its fence untouched. It returns the answer label the index telemetry
+// records, which is always not-cacheable.
+func (c *Cache) ObserveIndexHistory(key Key, session Session, history string) Answer {
+	if c != nil && history != "" && !session.assistant && !session.deleted {
+		c.mu.Lock()
+		e := c.entries[key]
+		if e == nil || e.history == "" || e.history != history {
+			c.bumpFenceLocked(key)
+			if e != nil {
+				c.deleteLocked(key)
+			}
+		}
+		c.mu.Unlock()
+	}
+	return AnswerNotCacheable
+}
+
 // Invalidate forgets one conversation immediately and invalidates every read ticket still in flight for it.
 func (c *Cache) Invalidate(machineID, sessionID string) {
 	if c == nil {

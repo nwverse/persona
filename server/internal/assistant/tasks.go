@@ -687,11 +687,11 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 	return planFromRow(*row), nil
 }
 
-// conversationPlans reads persisted plans, or snapshots the storeless plans, without relying on list order.
-func (s *Service) conversationPlans(ctx context.Context, conversation string) ([]*TaskPlan, error) {
+// conversationPlans reads persisted plans (with decidedSince, only those db.ConversationTaskPlans keeps), or snapshots the storeless plans, without relying on list order.
+func (s *Service) conversationPlans(ctx context.Context, conversation string, decidedSince ...time.Time) ([]*TaskPlan, error) {
 	var plans []*TaskPlan
 	if st := s.store(); st != nil {
-		rows, err := st.TaskPlans(ctx, conversation)
+		rows, err := db.ConversationTaskPlans(ctx, st, conversation, decidedSince...)
 		if err != nil {
 			return nil, err
 		}

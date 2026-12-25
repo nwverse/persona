@@ -133,6 +133,12 @@ type scheduledDispatchTracker struct {
 	busyErr      error
 	busyMachine  string
 	busySession  string
+	// manualRequestID is the module's durable admission identity for an
+	// on-demand owned run; it rides the occurrence to the slot consumer.
+	manualRequestID string
+	// runID overrides the random run id so a retried manual request keeps one
+	// stable occurrence identity and one artifact id.
+	runID string
 }
 
 // scheduledDispatchPlan is the outcome of validating an unclaimed pending dispatch against live schedule state.
