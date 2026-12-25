@@ -1593,13 +1593,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
   // Reconcile visible sending bubbles before paint so the reply moves to its saved turn with the echo.
-  const claimed = useRef(new Set<string>());
   useLayoutEffect(() => {
-    if (!pending.length && !outbox.length) return;
-    const users = deliveryEchoes();
-    if (outbox.length) settleOutbox(mid, sid, users);
+    if (outbox.length) settleOutbox(mid, sid, deliveryEchoes());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
+  const claimed = useRef(new Set<string>());
+  // Only a transcript update answers this page's own sends: at any other change (another message's outbox entry), an
+  // earlier message with the same words would take the new one's bubble and hide that its send failed.
+  useLayoutEffect(() => {
     if (!pending.length) return;
-    const shown = echoed(pending, users, pendingSent, claimed.current, (p, user) => {
+    const shown = echoed(pending, deliveryEchoes(), pendingSent, claimed.current, (p, user) => {
       if (!user.id) return;
       if (p.recovery) {
         p.recovery.inputId = user.id;
@@ -1618,7 +1621,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
+  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
