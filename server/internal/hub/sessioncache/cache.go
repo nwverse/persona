@@ -1480,8 +1480,10 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 
 // serveStaleAfterLocked serves contiguous cached items after q.afterSeq when the node is
 // unavailable and the cached tail's end is not proven (!e.atEnd). It preserves strict
-// contiguity (coveredFrom <= afterSeq <= coveredTo) and live-projection watermarks, and
-// sets moreAfter=true so clients know newer items may still exist on the node.
+// contiguity (coveredFrom <= afterSeq < coveredTo), requires forward progress (at least
+// one cached item after afterSeq so zero-progress incomplete tails still surface an error),
+// preserves live-projection watermarks, and sets moreAfter=true so clients know newer items
+// may still exist on the node.
 func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
 	n := q.afterSeq
 	if e.committedToSeq != nil {
@@ -1489,7 +1491,7 @@ func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
 			return Page{}, false
 		}
 	}
-	if n < e.coveredFrom || n > e.coveredTo {
+	if n < e.coveredFrom || n >= e.coveredTo {
 		return Page{}, false
 	}
 	all := make([]proto.Item, 0, len(e.items))
@@ -1497,6 +1499,9 @@ func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
 		if it.Seq > n {
 			all = append(all, it)
 		}
+	}
+	if len(all) == 0 {
+		return Page{}, false
 	}
 	truncated := false
 	if len(all) > maxAfterItems {

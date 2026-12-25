@@ -189,18 +189,19 @@ func TestBacklogReconcileSinceGtZeroStaleFallbackAndIncompleteTail(t *testing.T)
 	t.Run("fenced_invalidation_blocks_since_gt_zero_stale_fallback", func(t *testing.T) {
 		var c Cache
 		k := NewKey("node-alpha", "conv-stale-3")
-		sess := NewSession(true, false, false, 2)
-		c.ApplyPush(k, sess, NewSpan("hist-e", ptr(5), ptr(8), nil), false, []proto.Item{
+		oldSess := NewSession(true, false, false, 2)
+		newerSess := NewSession(true, false, false, 3)
+		c.ApplyPush(k, oldSess, NewSpan("hist-e", ptr(5), ptr(8), nil), false, []proto.Item{
 			assistantItem(6, "old history item"),
 		})
 
 		_, err := c.BacklogReconcile(
-			context.Background(), k, sess, "conv-stale-3",
+			context.Background(), k, newerSess, "conv-stale-3",
 			5, 5, 0, true, false, false,
 			BacklogRetryPolicy{},
 			func(_ map[string]any, _ *Page) error {
 				c.Invalidate("node-alpha", "conv-stale-3")
-				c.ApplyPush(k, sess, NewSpan("hist-f", ptr(5), ptr(8), nil), false, []proto.Item{
+				c.ApplyPush(k, newerSess, NewSpan("hist-f", ptr(5), ptr(8), nil), false, []proto.Item{
 					assistantItem(6, "post-clear item"),
 				})
 				return context.DeadlineExceeded
