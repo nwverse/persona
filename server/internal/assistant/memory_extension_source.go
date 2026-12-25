@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -202,6 +203,47 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
 	b.Names = memoryapp.MergeIDs(b.Names, pool.Names)
 	return b
+}
+
+func (s *Service) memoryRecallCaller() memrecall.RecallCaller {
+	if c, ok := s.memoryExtension.(memrecall.RecallCaller); ok {
+		return c
+	}
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok {
+		if c, ok := cache.r.(memrecall.RecallCaller); ok {
+			return c
+		}
+	}
+	return nil
+}
+
+func (s *Service) recallOwnership(ctx context.Context, machine, session string, f assembleFor) memrecall.SpaceOwnership {
+	return memrecall.SpaceOwnership{
+		OwnerPersonal: true, SpaceKnown: f.SpaceKnown, Visitor: s.visitor(ctx, machine, session) != "",
+		Background: s.isBackgroundSession(ctx, session), Outward: isOutwardReader(ctx) || s.outwardReader(ctx, machine, session),
+		Space: f.Space, Domain: f.Scene.Domain(),
+	}
+}
+
+func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) []string {
+	out := memrecall.ExecuteUnifiedRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, dedup, memrecall.UnifiedRecallInput{
+		Enabled: memrecall.MemoryRecallEnabled(os.Getenv), SessionID: wire.MemoryBriefSessionID(session),
+		Query: query, Projects: f.Scene.Projects(), Ownership: s.recallOwnership(ctx, machine, session, f),
+	}, func(err error) bool {
+		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown)
+	}, normalizeMemoryLine)
+	return out.Lines
+}
+
+func (s *Service) handleToolErrorRecall(ctx context.Context, machine string, q assistantwire.ToolErrorRecallQuery) assistantwire.ToolErrorRecallReply {
+	if !memrecall.MemoryRecallEnabled(os.Getenv) || q.SessionID == "" || !s.canReadPersonalMemory(ctx, machine, string(q.SessionID)) {
+		return assistantwire.ToolErrorRecallReply{}
+	}
+	f := s.assembleForConversation(ctx, string(q.SessionID), memoryapp.RoleRecall)
+	return memrecall.ExecuteToolErrorRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, memrecall.ToolErrorInput{
+		Enabled: true, SessionID: wire.MemoryBriefSessionID(q.SessionID), ToolScope: q.ToolScope, ErrorSig: q.ErrorSig,
+		Projects: f.Scene.Projects(), Ownership: s.recallOwnership(ctx, machine, string(q.SessionID), f),
+	})
 }
 
 // ownersPersonal says whether session on machine is the owner's own non-guest conversation.

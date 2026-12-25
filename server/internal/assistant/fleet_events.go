@@ -587,6 +587,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, err := s.pullInTurn(ctx, machine, q)
 		return out, true, err
+	case assistantwire.NodeToolErrorRecall:
+		var q assistantwire.ToolErrorRecallQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		return s.handleToolErrorRecall(ctx, machine, q), true, nil
 	case "mcp.call":
 		p, err := mcpdedup.DecodeRequest(params)
 		if err != nil {

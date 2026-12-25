@@ -97,6 +97,12 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 
 // Dynamic keeps a single per-turn budget across topic, entity and style lines.
 func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
+	return s.DynamicWithRecall(nil, entries, lang, limit, dedup, norm, tail, styles)
+}
+
+// DynamicWithRecall merges compact unified memory.recall lines ahead of entity
+// and style lines inside one shared per-turn byte budget and deduplication set.
+func (s Scene) DynamicWithRecall(recallLines []string, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
 	add := func(raw string) bool {
@@ -109,6 +115,9 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 		limit -= len(line)
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		return true
+	}
+	for _, raw := range recallLines {
+		add(raw)
 	}
 	var delivered []proto.AssistantEntry
 	for _, e := range s.matches(entries, dedup, norm) {
