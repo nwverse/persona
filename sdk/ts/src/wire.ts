@@ -3260,7 +3260,8 @@ export function parseLarkTokenType(raw: string): LarkTokenType | UnknownLarkToke
 /**
  * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
  * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
- * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ * calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the public endpoints, or a private
+ * deployment URL.
  */
 export interface LarkTenantTokenParams {
   contribution: string;
@@ -9423,7 +9424,9 @@ export interface KBEntryRef {
  * kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds: one feed for a
  * curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true, filtering and
  * descending ordering use modified_at (falling back to updated) so redone historical minutes or updated periodic
- * documents are discovered incrementally.
+ * documents are discovered incrementally. With by_observed true, they use max(updated, seen), the first-discovery
+ * time, so documents stored after their own date are found when they arrived; entries without a first-seen timestamp
+ * fall back to updated. by_observed and by_modified cannot both be true (invalid_params).
  */
 export interface KBRecentParams {
   /** An RFC 3339 time. */
@@ -9437,6 +9440,11 @@ export interface KBRecentParams {
   offset?: number;
   /** When true, filter and sort by modified_at (falling back to updated) instead of updated. */
   by_modified?: boolean;
+  /**
+   * When true, filter and sort by max(updated, seen) (first discovery in the KB) instead of updated; entries without
+   * seen fall back to updated. Cannot be combined with by_modified.
+   */
+  by_observed?: boolean;
 }
 
 export interface KBRecentResult {
