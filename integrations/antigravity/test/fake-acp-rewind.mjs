@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -386,20 +386,24 @@ input.on('line', (line) => {
     if (plan.tool && !plan.toolStart && !plan.toolStartOnly) update(tool)
     if (plan.lateTool) setTimeout(() => update(tool), plan.lateTool)
     if (plan.wakeOnFile) {
-      const appendWakeExport = (reply) => {
+      const appendWakeExport = (reply, from = 0, to) => {
         const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
         let index = readFileSync(transcript, 'utf8').trim().split('\n').length
         const now = new Date().toISOString()
         for (const step of [
+          ...plan.wakeNotice ? [{ type: 'SYSTEM_MESSAGE', content: plan.wakeNotice }] : [],
           { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
           { type: 'GENERIC', content: 'done', status: 'DONE' },
           { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
-        ]) {
+        ].slice(from, to)) {
           appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
         }
       }
       const waitWake = () => {
         if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
+          // Antigravity can write steps of a wake before the runtime hears of it.
+          const early = plan.wakeStepsFirst || 0
+          if (early) appendWakeExport(plan.wakeReply, 0, early)
           if (!plan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
           }
@@ -422,7 +426,9 @@ input.on('line', (line) => {
             return
           }
           if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
-          if (plan.wakeExport) appendWakeExport(plan.wakeReply)
+          if (plan.wakeExport) appendWakeExport(plan.wakeReply, early)
+          rmSync(`${directory}/${plan.wakeOnFile}`)
+          if (plan.wakeAgain) setTimeout(waitWake, 20)
           return
         }
         setTimeout(waitWake, 20)

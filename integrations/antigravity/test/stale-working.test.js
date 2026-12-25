@@ -739,6 +739,8 @@ test('same-process dead childPid owner record immediately unlocks stuck RUNNING 
   await fx.node.peer.call('session.modes', { session_id: SESSION, model: 'test-model' })
 })
 
+// What Antigravity writes when a command it left in the background ends.
+const NOTICE = 'Background command finished.'
 const wakePromptPlan = [
   { toolStart: true, export: true, reply: 'Answer.', stopReason: 'end_turn', wakeOnFile: 'trigger-wake' },
 ]
@@ -842,6 +844,43 @@ test('autonomous wake clears its owner after the complete export, before the idl
   // The fake exports the complete reply immediately; retirement must not wait for the idle window.
   await until('wake export retired without waiting for the idle window', () =>
     fx.runtime.idle() && fx.row()?.status !== 'working' && ownerMark(fx) === '', SLOW)
+})
+
+for (const [early, wakeNotice] of [[1], [2], [3], [1, NOTICE], [2, NOTICE], [4, NOTICE]]) {
+  test(`a wake ends with its reply when ${early} of its steps${wakeNotice ? ', the notice included,' : ''} were written before it was noticed`, async (t) => {
+    const fx = await setupSession(t, {
+      triggerStale: 'none',
+      summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+      promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: early, wakeNotice }],
+      runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+    })
+    await startAutonomousWake(fx)
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', wakeNotice ? 10 : 9)
+    await until('the wake ended without waiting for the idle window', () => fx.runtime.idle() && fx.row()?.status === 'done' && ownerMark(fx) === '', 5_000)
+    const { items } = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+    assert.equal(items.filter((item) => item.text === 'The build passed.').length, 1, 'the reply is there once')
+    assert.equal(items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length, 1, 'and so is its command')
+  })
+}
+
+test('a second wake ends with its reply too when its steps were written before it was noticed', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 4, wakeNotice: NOTICE, wakeAgain: true }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  for (const steps of [10, 14]) {
+    if (steps > 10) {
+      writeFileSync(join(fx.home, 'trigger-wake'), '')
+      await until('second wake working', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+    }
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', steps)
+    await until(`the wake ended at ${steps}`, () => fx.runtime.idle() && fx.row()?.status === 'done' && ownerMark(fx) === '', 5_000)
+  }
+  const { items } = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+  assert.equal(items.filter((item) => item.text === 'The build passed.').length, 2, 'each reply is there once')
 })
 
 test('stopping an autonomous wake clears the owner marker', async (t) => {
