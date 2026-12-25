@@ -473,7 +473,7 @@ func TestPostgresUnpinEndsDirectionAndHandsBackTasks(t *testing.T) {
 	// each publish a snapshot.
 	trace := new(g.Trace)
 	var receipt w.EndAndPinReceipt
-	if body := trace.Do(t, service, "DELETE", pin, "", 200).Body.Bytes(); json.Unmarshal(body, &receipt) != nil || !receipt.Changed || !receipt.Ended || receipt.Pinned {
+	if body := trace.Do(t, service, "DELETE", pin, "", 200).Body.Bytes(); json.Unmarshal(body, &receipt) != nil || string(receipt.ConversationID) != g.Other || !receipt.Changed || !receipt.Ended || receipt.Pinned {
 		t.Fatalf("DELETE %s = %s", pin, body)
 	}
 	supervision, err = store.ListTodoSupervision(ctx)
