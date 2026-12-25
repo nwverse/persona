@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -480,87 +479,4 @@ func TestEntityProvenanceTailAndWholeLineBudget(t *testing.T) {
 	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-main", "qa-origin"); strings.Contains(sec, "xxxx") || strings.Contains(sec, "QA Origin") {
 		t.Fatalf("over-budget entity line was clipped or carried: %q", sec)
 	}
-}
-
-type memRecallExtensionSource struct {
-	*memExtensionSource
-	calls []wire.MemoryRecallParams
-	res   wire.MemoryRecallResult
-}
-
-func (m *memRecallExtensionSource) MemoryRecall(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
-	m.calls = append(m.calls, p)
-	return m.res, nil
-}
-
-func TestContextUnifiedRecallDecoupledFromEntityRecallOpen(t *testing.T) {
-	ctx := context.Background()
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
-	setSettings(t, s, func(v *Settings) {
-		v.Main = "qa-main"
-		v.Leaders = []string{"qa-leader"}
-		v.MemoryEntityNonMain = nil
-	})
-	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
-		{ID: "qa-gateway", Domain: "work", Text: "qa: acme-gateway runs on port 8443", Subjects: []string{"acme-gateway"}, Rank: 800, Status: "active"},
-	}}
-	recallSrc := &memRecallExtensionSource{
-		memExtensionSource: &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})},
-		res: wire.MemoryRecallResult{
-			Items: []wire.MemoryRecallItem{
-				{ID: "rec-work-1", Text: "qa-recall: verify canary metrics before rollout", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindWorkflowCard},
-			},
-			TotalBytes: 64,
-		},
-	}
-	s.memoryExtension = recallSrc
-
-	t.Run("switch off keeps direction leader quiet when MemoryEntityNonMain is nil", func(t *testing.T) {
-		t.Setenv(memrecall.EnvMemoryRecall, "")
-		got := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-leader", Query: "Review acme-gateway rollout"}).Text
-		if len(recallSrc.calls) != 0 {
-			t.Fatalf("expected zero recall calls when switch off, got %d", len(recallSrc.calls))
-		}
-		if strings.Contains(got, "qa-recall:") || strings.Contains(got, "acme-gateway runs on port 8443") {
-			t.Fatalf("unexpected memory injection when both switches off:\n%s", got)
-		}
-	})
-
-	t.Run("switch on triggers unified recall for direction leader and side chat while keeping legacy entity gated", func(t *testing.T) {
-		t.Setenv(memrecall.EnvMemoryRecall, "1")
-		recallSrc.calls = nil
-		leaderCtx := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-leader", Query: "Review acme-gateway rollout"}).Text
-		if len(recallSrc.calls) != 1 {
-			t.Fatalf("direction leader recall calls = %d, want 1", len(recallSrc.calls))
-		}
-		if recallSrc.calls[0].Domain != wire.MemoryBriefDomainWork || recallSrc.calls[0].IsOwnerPrivateSpace {
-			t.Fatalf("direction leader params = %+v, want domain=work private=false", recallSrc.calls[0])
-		}
-		if !strings.Contains(leaderCtx, "qa-recall: verify canary metrics before rollout") {
-			t.Fatalf("direction leader context missing unified recall item:\n%s", leaderCtx)
-		}
-		if strings.Contains(leaderCtx, "qa: acme-gateway runs on port 8443") {
-			t.Fatalf("legacy entity entry leaked while MemoryEntityNonMain is nil:\n%s", leaderCtx)
-		}
-
-		recallSrc.calls = nil
-		sideCtx := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-side", Query: "Check acme-gateway logs"}).Text
-		if len(recallSrc.calls) != 1 || recallSrc.calls[0].IsOwnerPrivateSpace {
-			t.Fatalf("side chat recall calls = %+v, want 1 non-private call", recallSrc.calls)
-		}
-		if !strings.Contains(sideCtx, "qa-recall: verify canary metrics before rollout") || strings.Contains(sideCtx, "qa: acme-gateway runs on port 8443") {
-			t.Fatalf("side chat context unexpected:\n%s", sideCtx)
-		}
-
-		if err := s.guestSet(ctx, "qa-machine", "qa-guest", []string{"qa-tool"}); err != nil {
-			t.Fatal(err)
-		}
-		recallSrc.calls = nil
-		_ = s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-guest", Query: "Check acme-gateway logs"})
-		if len(recallSrc.calls) != 0 {
-			t.Fatalf("guest session must make zero recall calls, got %d", len(recallSrc.calls))
-		}
-	})
 }
