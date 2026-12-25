@@ -1535,6 +1535,13 @@ function discover(source, imports, line, offers, config, facts = {}) {
     // The command-waiting gate now keys off the direct-send capability instead of the old canCompose alias.
     if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "CommandWaitingNotice")
       visible = visible.replace(/\bcanCompose\b/g, "canDirectSend");
+    // #41029: PromptCacheNotice used to shadow ContextRestartNotice as the true branch of a ternary;
+    // retiring PromptCacheNotice drops that negated branch while ContextRestartNotice keeps its own gate.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "ContextRestartNotice")
+      visible = visible.replace(
+        " && !session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent && !session.read_only_reason && !compacting",
+        "",
+      );
     // startNew keeps its onClick handler; the disabled/busy gate belonged to the removed resume flow.
     const keptGuards = source.fileName.endsWith("views/shell/chat/ReadOnlyAgentLine.tsx") && name === "startNew"
       ? guards.filter(guard => !/^(disabled|busy)=/.test(guard))

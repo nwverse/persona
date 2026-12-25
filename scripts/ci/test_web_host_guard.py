@@ -603,6 +603,48 @@ export default function ReadOnlyAgentLine({ session, onResumed }) {
             "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
         self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
 
+    def test_context_restart_notice_survives_prompt_cache_notice_retirement(self):
+        # #41029: removing PromptCacheNotice promotes ContextRestartNotice out of the ternary else-branch
+        # without changing ContextRestartNotice's own session?.context_restart_recommended && !archivedHere gate.
+        chat = chat_path("ChatView.tsx")
+        old_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
+        !session.read_only_reason && !compacting ? (
+        <Suspense fallback={null}>
+          <PromptCacheNotice session={session} cache={promptCache} />
+        </Suspense>
+      ) : session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        # Dropping ContextRestartNotice's own gate is still rejected.
+        self.assertTrue(self.page_diff(
+            {chat: new_chat},
+            {chat: new_chat.replace("session?.context_restart_recommended && !archivedHere", "false")},
+        ))
+
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
             # The unified fold decision must stay derived from the hub policy plus the session full-log
