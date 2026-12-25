@@ -1,4 +1,5 @@
 """Read existing Feishu artifacts on one selected computer."""
+import fcntl
 import hashlib
 import json
 import os
@@ -91,13 +92,19 @@ class Collector:
         self.path.chmod(0o600)
         self.cfg, self.put = config, put
         self.read = Lark(config.get("profile", ""))
+        self.queue_key = digest(self.read.profile)
         with closing(self.connect()) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS meetings(
                     id TEXT, owner TEXT, title TEXT, started TEXT, ended TEXT,
                     status TEXT, notes TEXT, transcript TEXT, published TEXT DEFAULT '', PRIMARY KEY(owner,id));
+                CREATE TABLE IF NOT EXISTS manual_scans(
+                    profile TEXT PRIMARY KEY, ticket TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS scans(
                     scope TEXT PRIMARY KEY, completed INTEGER, report TEXT);
+                -- Repair partial states saved by builds that judged only the latest fetch.
+                UPDATE meetings SET status='ready'
+                    WHERE status NOT IN ('ready','expired') AND notes!='' AND transcript!='';
             """)
 
     def connect(self):
@@ -156,32 +163,66 @@ class Collector:
         age = now - datetime.fromisoformat(end)
         if age < timedelta():
             return "skipped"
-        notes = transcript = ""
+        parts = {"note_doc_token": "", "verbatim_doc_token": ""}
         status = "waiting" if age < timedelta(hours=1) else "no_notes"
         if meeting.get("note_id"):
-            status = "pending"
             try:
                 note = self.read("note", note_id=meeting["note_id"])["note"]
-                recent = age < timedelta(hours=1)
-                notes = self.document(note.get("note_doc_token"), recent)
-                transcript = self.document(note.get("verbatim_doc_token"), recent)
-                if notes and transcript:
-                    status = "ready"
             except ReadError:
                 status = "read_failed"
-        db.execute("""
-            INSERT INTO meetings(id,owner,title,started,ended,status,notes,transcript)
-            VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(owner,id) DO UPDATE SET status=excluded.status,title=excluded.title,
-            notes=coalesce(nullif(excluded.notes,''),meetings.notes),
-            transcript=coalesce(nullif(excluded.transcript,''),meetings.transcript)
-            WHERE meetings.owner=excluded.owner
-        """, (key, owner, title, start, end, status, notes, transcript))
-        return status
+            else:
+                status = "pending"
+                for field in parts:
+                    try:
+                        parts[field] = self.document(note.get(field), age < timedelta(hours=1))
+                    except ReadError:
+                        status = "read_failed"
+
+        # Merge under the SQLite write lock. A late result cannot replace a
+        # completed snapshot or restore an expired transcript.
+        notes = parts["note_doc_token"]
+        transcript = parts["verbatim_doc_token"]
+        if notes and transcript:
+            status = "ready"
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("""
+                INSERT INTO meetings(id,owner,title,started,ended,status,notes,transcript)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(owner,id) DO UPDATE SET
+                    status=CASE
+                        WHEN (excluded.notes!='' OR meetings.notes!='')
+                         AND (excluded.transcript!='' OR meetings.transcript!='') THEN 'ready'
+                        WHEN excluded.status IN ('waiting','no_notes')
+                         AND (meetings.notes!='' OR meetings.transcript!='') THEN 'pending'
+                        ELSE excluded.status END,
+                    title=excluded.title,
+                    notes=coalesce(nullif(excluded.notes,''),meetings.notes),
+                    transcript=coalesce(nullif(excluded.transcript,''),meetings.transcript)
+                WHERE meetings.status NOT IN ('ready','expired')
+            """, (key, owner, title, start, end, status, notes, transcript))
+            if not changed.rowcount:
+                return "cached"
+            return db.execute("SELECT status FROM meetings WHERE owner=? AND id=?",
+                              (owner, key)).fetchone()[0]
 
     def publish(self, db, owner, counts):
-        for row in db.execute("SELECT id,title,started,ended,notes,published FROM meetings "
-                              "WHERE owner=? AND notes!=''", (owner,)):
+        # Hold a separate process lock from receipt lookup through acknowledgement.
+        # Keep the database writable while the Hub handles the RPC.
+        lock_path = self.path.with_suffix(".publish.lock")
+        with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                counts["errors"] += 1
+                return
+            self.publish_locked(db, owner, counts)
+
+    def publish_locked(self, db, owner, counts):
+        keys = db.execute("SELECT id FROM meetings WHERE owner=? AND notes!=''", (owner,)).fetchall()
+        for key in keys:
+            row = db.execute("SELECT id,title,started,ended,notes,published FROM meetings "
+                             "WHERE owner=? AND id=?", (owner, key[0])).fetchone()
             if not selected(row["title"], self.cfg):
                 continue
             body = summary(row["notes"])
@@ -201,9 +242,20 @@ class Collector:
             db.execute("UPDATE meetings SET published=? WHERE id=? AND owner=?", (checksum, row["id"], owner))
             counts["published"] += 1
 
+    def queue_manual(self):
+        # Requests coalesce within a CLI profile. A new ticket cannot be
+        # acknowledged by a scan that was already running when it arrived.
+        with closing(self.connect()) as db:
+            db.execute("INSERT OR REPLACE INTO manual_scans VALUES(?,?)",
+                       (self.queue_key, uuid.uuid4().hex))
+
     def scan(self, manual=False):
+        if manual:
+            self.queue_manual()
         now = datetime.now().astimezone()
         with closing(self.connect()) as db:
+            ticket = db.execute("SELECT ticket FROM manual_scans WHERE profile=?",
+                                (self.queue_key,)).fetchone()
             db.execute("UPDATE meetings SET transcript='',status='expired' WHERE transcript!='' "
                        "AND julianday(ended)<julianday('now','-90 days')")
             user, owner = self.identity()
@@ -211,7 +263,7 @@ class Collector:
             last = db.execute("SELECT completed FROM scans WHERE scope=?", (scope,)).fetchone()
             days = self.cfg.get("days", 3)
             start = now - timedelta(days=days)
-            if last and not manual:
+            if last and not ticket:
                 # Overlap catches late indexing. Revisit older unfinished rows too.
                 boundary = datetime.fromtimestamp(last[0]).astimezone() - timedelta(days=1)
                 pending = db.execute("SELECT min(started) FROM meetings WHERE owner=? "
@@ -222,15 +274,25 @@ class Collector:
             counts = dict(errors=0, published=0, unsupported=0)
             for mid in self.discover(user, start, now):
                 try:
-                    state = self.collect(db, owner, mid, now, manual)
+                    state = self.collect(db, owner, mid, now, bool(ticket))
                 except (ReadError, IndexError, KeyError, ValueError):
                     state = "errors"
                 counts[state] = counts.get(state, 0) + 1
             if self.cfg.get("knowledge") is True:
                 self.publish(db, owner, counts)
             if not counts["errors"] and not counts.get("read_failed"):
-                db.execute("INSERT OR REPLACE INTO scans VALUES(?,?,?)",
-                           (scope, int(now.timestamp()), json.dumps(counts)))
+                # A failed manual scan keeps its full window and bypasses
+                # negative cache entries on the next poll, including on restart.
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("""INSERT INTO scans VALUES(?,?,?)
+                                  ON CONFLICT(scope) DO UPDATE SET
+                                      completed=excluded.completed,report=excluded.report
+                                  WHERE excluded.completed>=scans.completed""",
+                               (scope, int(now.timestamp()), json.dumps(counts)))
+                    if ticket:
+                        db.execute("DELETE FROM manual_scans WHERE profile=? AND ticket=?",
+                                   (self.queue_key, ticket[0]))
             return counts
 
     def query(self, op, args):

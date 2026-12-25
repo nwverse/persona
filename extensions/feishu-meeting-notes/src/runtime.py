@@ -24,16 +24,19 @@ class Worker:
 
     def request_scan(self):
         # Manual requests and future event hints share one coalescing wakeup.
+        self.collector.queue_manual()
         self.wake.set()
         return {"state": "queued"}
 
     def loop(self):
         delay = self.collector.cfg.get("interval", 10) * 60
-        manual = False
         while True:
+            # Clear the hint before sampling the durable request. A later enqueue
+            # either joins this scan or wakes the next one.
+            self.wake.clear()
             self.status = {"state": "scanning"}
             try:
-                report = self.collector.scan(manual)
+                report = self.collector.scan()
                 partial = report["errors"] or report.get("read_failed") or report["unsupported"]
                 self.status = dict(state="partial" if partial else "complete", counts=report)
             except ReadError as error:
@@ -41,8 +44,6 @@ class Worker:
             except Exception:
                 self.status = dict(state="failed", step="storage_or_format")
             self.wake.wait(delay)
-            manual = self.wake.is_set()
-            self.wake.clear()
 
     def handle(self, op, args):
         if op == "sync":

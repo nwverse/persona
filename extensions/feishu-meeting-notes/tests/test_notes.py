@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
@@ -172,3 +175,186 @@ class Tests(unittest.TestCase):
         self.assertTrue(node.worker.wake.is_set())
         output = hub.handle("mcp_tools.call", dict(contribution="feishumeetingnotes_list"))
         self.assertEqual(json.loads(output["text"])["items"], [])
+
+    def seed_window(self):
+        self.api = Window()
+        self.c = self.open()
+        self.c.scan()
+        self.api.visible = True
+
+    def run_cycles(self, worker, count):
+        class StopLoop(BaseException):
+            pass
+
+        worker.wake.wait = Mock(side_effect=[False] * (count - 1) + [StopLoop])
+        with self.assertRaises(StopLoop):
+            worker.loop()
+
+    def test_restart_queue(self):
+        self.seed_window()
+        self.assertEqual(Worker(self.c).handle("sync", {}), {"state": "queued"})
+        self.run_cycles(Worker(self.open()), 1)
+        self.assertEqual(self.rows()[0]["status"], "ready")
+        self.open().scan()
+        self.assertEqual(self.api.windows, [True, True, False])
+
+    def test_timer_clear(self):
+        self.seed_window()
+        worker = Worker(self.c)
+        clear = worker.wake.clear
+
+        def on_clear():
+            if worker.wake.wait.call_count == 1:
+                self.assertEqual(worker.request_scan(), {"state": "queued"})
+            clear()
+
+        worker.wake.clear = on_clear
+        self.run_cycles(worker, 2)
+        self.assertEqual(self.api.windows, [True, False, True])
+        self.assertEqual(self.rows()[0]["status"], "ready")
+
+    def test_inflight_coalescing(self):
+        self.seed_window()
+        worker = Worker(self.c)
+        discover = self.c.discover
+
+        def during_scan(*args):
+            if len(self.api.windows) == 1:
+                for _ in range(3):
+                    worker.request_scan()
+            return discover(*args)
+
+        self.c.discover = during_scan
+        worker.request_scan()
+        self.run_cycles(worker, 3)
+        self.assertEqual(self.api.windows, [True, True, True, False])
+
+    def test_old_manual_error(self):
+        self.seed_window()
+        with closing(self.c.connect()) as db:
+            db.execute("UPDATE scans SET completed=completed-60")
+            before = db.execute("SELECT completed FROM scans").fetchone()[0]
+            self.api.failed = True
+            self.assertEqual(self.c.scan(True)["errors"], 1)
+            self.assertEqual(db.execute("SELECT completed FROM scans").fetchone()[0], before)
+        self.api.failed = False
+        self.assertEqual(self.open().scan().get("ready"), 1)
+        self.open().scan()
+        self.assertEqual(self.api.windows, [True, True, True, False])
+
+    def test_cached_manual_error(self):
+        self.seed_window()
+        self.api.note = ""
+        self.assertEqual(self.c.scan(True)["no_notes"], 1)
+        self.api.note = "sample"
+        self.api.failed = True
+        self.assertEqual(self.c.scan(True)["errors"], 1)
+        self.api.failed = False
+        self.assertEqual(self.open().scan().get("ready"), 1)
+        self.assertEqual(self.rows()[0]["status"], "ready")
+
+    def test_split_retry(self):
+        def read(op, **args):
+            if op == "document" and args["doc"] == missing:
+                raise ReadError("document")
+            return self.api(op, **args)
+
+        self.c.read = Mock(profile="sample", side_effect=read)
+        missing = "words"
+        self.assertEqual(self.c.scan()["read_failed"], 1)
+        missing = "notes"
+        self.assertEqual(self.c.scan().get("ready"), 1)
+        key = self.rows()[0]["id"]
+        self.assertEqual(self.rows()[0]["status"], "ready")
+        for op in ("get", "transcript"):
+            self.assertTrue(self.c.query(op, dict(id=key))["content"])
+        self.assertEqual(self.open().scan()["cached"], 1)
+
+    def test_repair_complete_snapshot(self):
+        self.c.scan()
+        with closing(self.c.connect()) as db:
+            db.execute("UPDATE meetings SET status='read_failed'")
+        self.c = self.open()
+        self.assertEqual(self.rows()[0]["status"], "ready")
+        self.assertEqual(self.c.scan()["cached"], 1)
+
+    def test_interrupted_manual_scan(self):
+        self.seed_window()
+        worker = Worker(self.c)
+        worker.request_scan()
+        self.c.discover = Mock(side_effect=ReadError("search"))
+        self.run_cycles(worker, 1)
+        self.assertEqual(worker.status["state"], "failed")
+        self.assertEqual(self.open().scan()["ready"], 1)
+        self.assertEqual(self.api.windows, [True, True])
+
+    def test_stale_writer(self):
+        entered, release = threading.Event(), threading.Event()
+        slow = self.open()
+
+        def read(op, **args):
+            if op == "detail":
+                entered.set()
+                self.assertTrue(release.wait(5))
+                empty = Fixture()
+                empty.note = ""
+                return empty(op, **args)
+            return self.api(op, **args)
+
+        slow.read = Mock(profile="sample", side_effect=read)
+        with ThreadPoolExecutor(1) as pool:
+            late = pool.submit(slow.scan)
+            self.assertTrue(entered.wait(5))
+            try:
+                self.assertEqual(self.c.scan()["ready"], 1)
+            finally:
+                release.set()
+            result = late.result()
+        self.assertEqual(self.rows()[0]["status"], "ready")
+        self.assertFalse(result.get("no_notes"))
+        self.assertEqual(self.c.scan()["cached"], 1)
+
+    def test_overlap_put(self):
+        self.c.scan()
+        first, second = self.open(knowledge=True), self.open(knowledge=True)
+        entered, release = threading.Event(), threading.Event()
+
+        def publish(payload):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        self.put.side_effect = publish
+        with ThreadPoolExecutor(2) as pool:
+            one = pool.submit(first.scan)
+            self.assertTrue(entered.wait(5))
+            try:
+                two = pool.submit(second.scan)
+                self.assertEqual(two.result(timeout=3)["published"], 0)
+            finally:
+                release.set()
+            self.assertEqual(one.result()["published"], 1)
+        self.assertEqual(second.scan()["published"], 0)
+        self.put.assert_called_once()
+
+
+class Window(Fixture):
+    visible = False
+    failed = False
+
+    def __init__(self):
+        self.start = datetime.now().astimezone() - timedelta(hours=48)
+        self.windows = []
+
+    def __call__(self, op, **args):
+        if op == "search":
+            included = datetime.fromisoformat(args["start"]) <= self.start
+            self.windows.append(included)
+            items = [dict(id="example")] if self.visible and included else []
+            return dict(items=items, has_more=False)
+        if op == "detail":
+            if self.failed:
+                raise ReadError("detail")
+            return dict(meetings=[dict(meeting_id="example", topic="Demo", note_id=self.note,
+                                       start_time=self.start.isoformat(),
+                                       end_time=(self.start + timedelta(hours=1)).isoformat())])
+        return super().__call__(op, **args)
