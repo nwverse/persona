@@ -20,14 +20,14 @@ func (h *Host) Snapshot(ctx context.Context) (*host.Layout, error) {
 	if h.named == nil {
 		return LayoutOf(ctx, h.c, "")
 	}
-	others := FromNamedSessions(ctx, h.named, SnapshotNamedSession, (*Session).LastLayout)
+	others := fromNamedSessions(ctx, h.named, snapshotNamedSessionDefault, (*Session).LastLayout)
 	l, err := LayoutOf(ctx, h.c, "")
 	named := others()
 	if err != nil {
 		return nil, err
 	}
 	for _, o := range named {
-		MergeLayout(l, o)
+		mergeLayout(l, o)
 	}
 	return l, nil
 }
@@ -51,7 +51,7 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 		if err != nil {
 			return nil, err
 		}
-		MergeLayout(l, nl)
+		mergeLayout(l, nl)
 	}
 	again, err := h.named.switchSessions(ctx)
 	if err != nil {
@@ -79,7 +79,7 @@ func (s *Sessions) switchSessions(ctx context.Context) ([]*Session, error) {
 			continue
 		}
 		ns := s.Sessions[info.Name]
-		if ns == nil || !SameSocket(ns.c.Socket, info.Socket) || ns.Busy.Load() {
+		if ns == nil || !sameSocket(ns.c.Socket, info.Socket) || ns.Busy.Load() {
 			return nil, errors.New("herdr: running named session is unavailable")
 		}
 		count++
@@ -105,7 +105,7 @@ func (h *Host) SnapshotForPaneStrict(ctx context.Context, paneID string) (*host.
 	if ns == nil {
 		return nil, fmt.Errorf("%w: %q (%s)", ErrNoSuchSession, session, paneID)
 	}
-	targetLayout, err := SnapshotNamedSessionStrict(ctx, ns)
+	targetLayout, err := snapshotNamedSessionStrict(ctx, ns, false)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (h *Host) SnapshotForPaneStrict(ctx context.Context, paneID string) (*host.
 		go func() {
 			defer close(done)
 			until := time.Now().Add(NamedWait)
-			out = FromNamed(ctx, until, otherSessions, SnapshotNamedSession, (*Session).LastLayout)
+			out = fromNamed(ctx, until, otherSessions, snapshotNamedSessionDefault, (*Session).LastLayout)
 		}()
 		others = func() []*host.Layout {
 			<-done
@@ -137,15 +137,11 @@ func (h *Host) SnapshotForPaneStrict(ctx context.Context, paneID string) (*host.
 	if err != nil {
 		return nil, err
 	}
-	MergeLayout(l, targetLayout)
+	mergeLayout(l, targetLayout)
 	for _, o := range named {
-		MergeLayout(l, o)
+		mergeLayout(l, o)
 	}
 	return l, nil
-}
-
-func SnapshotNamedSessionStrict(ctx context.Context, ns *Session) (*host.Layout, error) {
-	return snapshotNamedSessionStrict(ctx, ns, false)
 }
 
 func snapshotNamedSessionStrict(ctx context.Context, ns *Session, all bool) (*host.Layout, error) {
@@ -162,7 +158,7 @@ func snapshotNamedSessionStrict(ctx context.Context, ns *Session, all bool) (*ho
 	return l, nil
 }
 
-func SnapshotNamedSession(ctx context.Context, ns *Session) (*host.Layout, error) {
+func snapshotNamedSessionDefault(ctx context.Context, ns *Session) (*host.Layout, error) {
 	return snapshotNamedSession(ctx, ns, false)
 }
 
@@ -183,15 +179,15 @@ func snapshotNamedSession(ctx context.Context, ns *Session, all bool) (*host.Lay
 	return l, nil
 }
 
-// FromNamedSessions asks s's running sessions alongside the own server: it starts at once (FromNamed) and the
+// fromNamedSessions asks s's running sessions alongside the own server: it starts at once (fromNamed) and the
 // function it returns waits for what they answered by NamedWait from now.
-func FromNamedSessions[T any](ctx context.Context, s *Sessions, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) func() []T {
+func fromNamedSessions[T any](ctx context.Context, s *Sessions, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) func() []T {
 	var out []T
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		until := time.Now().Add(NamedWait)
-		out = FromNamed(ctx, until, s.Running(ctx, until), get, last)
+		out = fromNamed(ctx, until, s.Running(ctx, until), get, last)
 	}()
 	return func() []T {
 		<-done
@@ -238,9 +234,9 @@ func layoutOf(ctx context.Context, c *herdr.Client, session string, strict bool)
 	return l, nil
 }
 
-// MergeLayout adds o's spaces, slots, agents and panes to l (their ids never collide: o's are qualified), leaving o as
+// mergeLayout adds o's spaces, slots, agents and panes to l (their ids never collide: o's are qualified), leaving o as
 // it is (a session's last layout is used again).
-func MergeLayout(l, o *host.Layout) {
+func mergeLayout(l, o *host.Layout) {
 	if o == nil {
 		return
 	}
@@ -260,7 +256,7 @@ func (h *Host) Agents(ctx context.Context) ([]host.Agent, error) {
 	if h.named == nil {
 		return agentsOfHerdr(ctx, h.c, "")
 	}
-	others := FromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]host.Agent, error) {
+	others := fromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]host.Agent, error) {
 		return agentsOfHerdr(ctx, ns.c, ns.name)
 	}, func(ns *Session) ([]host.Agent, bool) {
 		l, ok := ns.LastLayout()
@@ -332,7 +328,7 @@ func (h *Host) Spaces(ctx context.Context) ([]host.Space, error) {
 		wss, err := h.c.Workspaces(ctx)
 		return spacesOf("", wss), err
 	}
-	others := FromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]host.Space, error) {
+	others := fromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]host.Space, error) {
 		wss, err := ns.c.Workspaces(ctx)
 		if err != nil {
 			return nil, err
@@ -385,16 +381,16 @@ func FromHerdrAgent(session string, a herdr.Agent) host.Agent {
 	if a.RestoreError != "" {
 		return host.Agent{PaneID: q(a.PaneID), TabID: q(a.TabID), WorkspaceID: q(a.WorkspaceID), Cwd: a.Cwd, RestoreFailed: true}
 	}
-	out := host.Agent{Agent: NormalizeHerdrAgent(a.Agent), Name: a.Name, AgentStatus: a.AgentStatus, Cwd: a.Cwd, ForegroundCwd: a.ForegroundCwd,
+	out := host.Agent{Agent: normalizeHerdrAgent(a.Agent), Name: a.Name, AgentStatus: a.AgentStatus, Cwd: a.Cwd, ForegroundCwd: a.ForegroundCwd,
 		PaneID: q(a.PaneID), TabID: q(a.TabID), WorkspaceID: q(a.WorkspaceID), Title: a.Title, RawTitle: a.RawTitle, Tokens: a.Tokens}
 	if a.AgentSession != nil {
-		out.AgentSession = &host.AgentSession{Source: a.AgentSession.Source, Agent: NormalizeHerdrAgent(a.AgentSession.Agent),
+		out.AgentSession = &host.AgentSession{Source: a.AgentSession.Source, Agent: normalizeHerdrAgent(a.AgentSession.Agent),
 			Kind: a.AgentSession.Kind, Value: a.AgentSession.Value}
 	}
 	return out
 }
 
-func NormalizeHerdrAgent(name string) string {
+func normalizeHerdrAgent(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "traex", "traecli", "trae-cli", "trae_cli":
 		return traexAgent
@@ -474,7 +470,7 @@ func (h *Host) DirectorySpaces(ctx context.Context) ([]SpaceDirectory, error) {
 	if h.named == nil {
 		return read(ctx, h.c, "")
 	}
-	others := FromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]SpaceDirectory, error) {
+	others := fromNamedSessions(ctx, h.named, func(ctx context.Context, ns *Session) ([]SpaceDirectory, error) {
 		return read(ctx, ns.c, ns.name)
 	}, func(*Session) ([]SpaceDirectory, bool) { return nil, false })
 	out, err := read(ctx, h.c, "")

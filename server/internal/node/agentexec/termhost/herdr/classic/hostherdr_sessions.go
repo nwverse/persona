@@ -133,7 +133,7 @@ func (s *Sessions) Running(ctx context.Context, until time.Time) []*Session {
 	}
 	s.Mu.Unlock()
 	if first {
-		WaitUntil(ctx, done, until)
+		waitUntil(ctx, done, until)
 	}
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -160,7 +160,7 @@ func (s *Sessions) Lookup(ctx context.Context, name string) *Session {
 	if done == nil {
 		return ns
 	}
-	WaitUntil(ctx, done, time.Now().Add(lookupWait))
+	waitUntil(ctx, done, time.Now().Add(lookupWait))
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	return s.Sessions[name]
@@ -186,8 +186,8 @@ func (s *Sessions) listLocked(ctx context.Context) chan struct{} {
 	return done
 }
 
-// WaitUntil waits for done, at most until until (and while ctx lasts).
-func WaitUntil(ctx context.Context, done <-chan struct{}, until time.Time) {
+// waitUntil waits for done, at most until until (and while ctx lasts).
+func waitUntil(ctx context.Context, done <-chan struct{}, until time.Time) {
 	t := time.NewTimer(time.Until(until))
 	defer t.Stop()
 	select {
@@ -228,7 +228,7 @@ func (s *Sessions) Refresh(ctx context.Context) {
 			}
 			continue
 		}
-		if ns := s.Sessions[info.Name]; ns != nil && (info.Socket == "" || SameSocket(ns.c.Socket, info.Socket)) {
+		if ns := s.Sessions[info.Name]; ns != nil && (info.Socket == "" || sameSocket(ns.c.Socket, info.Socket)) {
 			next[info.Name] = ns
 			continue
 		}
@@ -260,7 +260,7 @@ func (s *Sessions) sortedLocked() []*Session {
 	return out
 }
 
-func SameSocket(a, b string) bool {
+func sameSocket(a, b string) bool {
 	return a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b)
 }
 
@@ -303,9 +303,9 @@ func (ns *Session) LastSpaces() ([]host.Space, bool) {
 	return ns.spaces, ns.spaces != nil
 }
 
-// FromNamed asks every named session at once (get) and gives each one's answer as it comes by until, else its last
+// fromNamed asks every named session at once (get) and gives each one's answer as it comes by until, else its last
 // one (last; nothing for a session that never answered). A session with a call still out is not asked again.
-func FromNamed[T any](ctx context.Context, until time.Time, sessions []*Session, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) []T {
+func fromNamed[T any](ctx context.Context, until time.Time, sessions []*Session, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) []T {
 	type answer struct {
 		i  int
 		v  T
@@ -428,5 +428,5 @@ const SessionLabelSep = " · "
 // servers this node may drive. The caller validates the name before use.
 func (s *Sessions) candidateLocked(info herdr.SessionInfo) bool {
 	return !info.Default && info.Running && info.Name != "" && !s.blocked[info.Name] &&
-		!herdr.IsOwnSession(info.Name) && (info.Socket == "" || !SameSocket(info.Socket, s.Own.Socket))
+		!herdr.IsOwnSession(info.Name) && (info.Socket == "" || !sameSocket(info.Socket, s.Own.Socket))
 }
