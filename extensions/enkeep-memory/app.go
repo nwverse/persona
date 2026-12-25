@@ -1456,6 +1456,46 @@ func (a *app) committedDailyCheckpointDays() []string {
 	return curate.CommittedDailyCheckpointDays(a.c.St.Dir)
 }
 
+// pendingUnfinishedDailyDays reads the durable unfinished set. Unlike the
+// committed-only view this includes a pass stopped before its commit, so a
+// restart or midnight does not forget it.
+func (a *app) pendingUnfinishedDailyDays(now time.Time) []string {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return nil
+	}
+	return curate.PendingUnfinishedDailyCheckpointDays(a.c.St.Dir, 14, now)
+}
+
+// unfinishedCheckpointReport is computed on demand for the status page and the
+// read-only rerun tool; it never takes the store lock.
+func (a *app) unfinishedCheckpointReport() curate.UnfinishedCheckpointReport {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return curate.UnfinishedCheckpointReport{Level: curate.UnfinishedCheckpointLevelOK}
+	}
+	return curate.AssessUnfinishedDailyCheckpoints(a.c.St.Dir,
+		curate.DefaultUnfinishedCheckpointCountLimit, curate.DefaultUnfinishedCheckpointBytesLimit)
+}
+
+// historyYieldsForDailyResume reports whether a runnable unfinished daily pass
+// owns the next background slot. A day in failure backoff, or an older day that
+// already failed in this process, is not immediately runnable and must not
+// starve the history lane.
+func (a *app) historyYieldsForDailyResume(now time.Time, yesterday string) bool {
+	if a.runningNow() != "" {
+		return true
+	}
+	for _, day := range a.pendingUnfinishedDailyDays(now) {
+		if day != yesterday && a.attempted(day) {
+			continue
+		}
+		if a.dailyInBackoff(day, now) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // DrainBackground is the graceful drain helper shared by tests and legacy callers: no new
 // background pass starts, active long-running passes are cancelled, and it waits until all
 // managed workers and in-flight disk critical sections settle, or until ctx ends first.
@@ -1620,27 +1660,50 @@ func (a *app) tick(ctx context.Context) {
 		return
 	}
 	dailyAtStr, weeklyAtStr := a.scheduleTimes()
-	// A day whose checkpoint is not complete is not done either: a pass stopped after its commit still owes its stance
-	// pass, which the next start runs alone (daily_checkpoint.go).
-	if dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc); dailyEnabled && !now.Before(dailyAt) &&
-		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday)) {
-		if !a.dailyInBackoff(yesterday, nowFn()) && !a.pressureHeld(tickCtx, yesterday, nowFn()) {
-			a.startPass(ctx, "daily", yesterday)
+	// One ordered daily queue: durable unfinished checkpoints, pressure-owed
+	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
+	// starts at most one pass and start()/runMu keep execution single-flight.
+	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
+	yesterdayDue := dailyEnabled && !now.Before(dailyAt) &&
+		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	dailySet := map[string]bool{}
+	for _, day := range a.pendingUnfinishedDailyDays(now) {
+		dailySet[day] = true
+	}
+	for _, day := range a.owedDays() {
+		dailySet[day] = true
+	}
+	if yesterdayDue {
+		dailySet[yesterday] = true
+	}
+	dailyDays := make([]string, 0, len(dailySet))
+	for day := range dailySet {
+		dailyDays = append(dailyDays, day)
+	}
+	slices.Sort(dailyDays)
+	for _, day := range dailyDays {
+		if day != yesterday && a.attempted(day) {
+			continue
 		}
+		if a.dailyInBackoff(day, nowFn()) {
+			// The scheduled day keeps its existing behavior: a backoff waits
+			// before weekly work instead of silently dropping the daily slot.
+			if day == yesterday {
+				return
+			}
+			continue
+		}
+		if a.pressureHeld(tickCtx, day, nowFn()) {
+			if day == yesterday {
+				return
+			}
+			continue
+		}
+		a.startPass(ctx, "daily", day)
 		return
 	}
-	for _, day := range a.committedDailyCheckpointDays() {
-		if day != yesterday && !a.attempted(day) && !a.pressureHeld(tickCtx, day, nowFn()) {
-			a.startPass(ctx, "daily", day)
-			return
-		}
-	}
-	// A scheduled daily pass suspended on host pressure is still owed after midnight.
-	for _, day := range a.owedDays() {
-		if day != yesterday && !a.attempted(day) && !a.pressureHeld(tickCtx, day, nowFn()) {
-			a.startPass(ctx, "daily", day)
-			return
-		}
+	if yesterdayDue {
+		return
 	}
 	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
 	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
@@ -2077,6 +2140,13 @@ func (a *app) ran(kind, period string) bool {
 // startupDailyShouldYield reports whether this process's first tick has a daily pass to catch up or resume. The
 // first fast-path run then waits briefly so it does not compete with Stage 1 for hub connections and memory.
 func (a *app) startupDailyShouldYield(now time.Time, yesterday string) bool {
+	if days := a.pendingUnfinishedDailyDays(now); len(days) > 0 {
+		for _, day := range days {
+			if !a.dailyInBackoff(day, now) {
+				return true
+			}
+		}
+	}
 	dailyAtStr, _ := a.scheduleTimes()
 	dailyAt, enabled := curate.ParseScheduleTime(dailyAtStr, now, a.c.Loc)
 	if !enabled || now.Before(dailyAt) {

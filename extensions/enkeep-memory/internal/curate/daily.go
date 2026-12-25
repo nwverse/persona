@@ -299,12 +299,57 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	run := &store.Run{ID: fmt.Sprintf("daily-%s-%d", day, c.now().Unix()), Kind: "daily", Period: day,
 		Started: c.now().UTC().Format(time.RFC3339), DryRun: dry, Counts: map[string]int{}}
 	run.ID = cp.setRunID(run.ID) // a resumed pass keeps the first id: the requests carrying it stay the same
-	owner := c.ownerNames(ioCtx)
+	var frozen *dailyStage1Snapshot
+	if cp != nil && cp.hasCompleted(DailyStageS1) {
+		if s, serr := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset); serr == nil {
+			frozen = s
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			// Never log the path or the error: both can contain installation details.
+			c.logf("daily %s frozen S1 snapshot unavailable; reading the day again", day)
+		}
+	}
+	var owner []string
+	if frozen != nil {
+		owner = append([]string(nil), frozen.Owner...)
+	} else {
+		owner = c.ownerNames(ioCtx)
+	}
 	if !dry {
 		c.collectBegin(day)
 	}
 	_ = c.drainBodyStateSkipCounts()
-	units, refusedSkipped, recResolutions, err := c.unitsWithStatsAndRecordingResolutions(ioCtx, day)
+	var (
+		units            []Unit
+		refusedSkipped   int
+		recResolutions   []recordingDirtyResolution
+		err              error
+		restoredDecisions []triage.Decision
+		recheck          dailyResumeRecheck
+	)
+	if frozen != nil {
+		units = frozen.Units
+		refusedSkipped = frozen.RefusedSkipped
+		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
+		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
+		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
+		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
+			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
+	} else {
+		var frameRefs map[string]int
+		if cp != nil {
+			if f := cp.stage1().UnitFrame; f != nil {
+				frameRefs = f.Lines
+			}
+		}
+		allowPastEnd := func(kind, id string) bool {
+			if frameRefs == nil {
+				return false
+			}
+			_, ok := frameRefs[kind+"/"+id]
+			return ok
+		}
+		units, refusedSkipped, recResolutions, err = c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ioCtx, day, allowPastEnd)
+	}
 	if errors.Is(err, convsrc.ErrAway) {
 		// The assistant's computer is not connected: the day cannot be read whole now. Not done; tried again after
 		// the same wait as when the model is unavailable, instead of only at the next start.
@@ -318,16 +363,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	// Proportional refusal guard: if too many units were refused compared to what was read, leave the day open
 	// and fail before acquiring Done/Items so a widespread refusal never silently drops a day.
-	if refusedSkipped >= 3 && refusedSkipped > len(units) {
+	if frozen == nil && refusedSkipped >= 3 && refusedSkipped > len(units) {
 		return nil, fmt.Errorf("daily %s: %d units refused by the platform, only %d read; day left open", day, refusedSkipped, len(units))
 	}
 	// Retry-before-skip guard: platform transient refusals share Code "bad_request" with permanent
 	// segment refusals; retry the first DailyReadRefusalRetries attempts under backoff before accepting skips.
-	if !dry && refusedSkipped > 0 && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
+	if frozen == nil && !dry && refusedSkipped > 0 && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
 		return nil, fmt.Errorf("%w: daily %s had %d refused unit(s) (retry %d/%d before accepting skips)",
 			ErrDailyReadRefusedRetry, day, refusedSkipped, priorRefusalRetries+1, DailyReadRefusalRetries)
 	}
-	if cp != nil {
+	if frozen == nil && cp != nil {
 		// A resumed pass keeps exactly the units (and lines) the first read had, so its requests are the first ones;
 		// the first read keeps that frame before any call to the model.
 		if f := cp.stage1().UnitFrame; f != nil {
@@ -388,7 +433,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	defer releaseLedgers()
 	var preclean PrecleanStats
-	units, preclean = PrecleanUnits(units, c.St.S)
+	if frozen == nil {
+		units, preclean = PrecleanUnits(units, c.St.S)
+	}
 	if preclean.BoilerplateLines > 0 {
 		run.Counts["preclean_boilerplate_lines"] = preclean.BoilerplateLines
 	}
@@ -413,45 +460,73 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// is the resume path's copy and prevents another full project fan-out.
 		c.adoptResumeKBProjects(cp.stage1().KBProjects)
 	}
-	known := c.knownEntities(ioCtx)
-	if err := ctx.Err(); err != nil {
-		return nil, err // stopped during the entity reads; the checkpoint keeps the first read's frame
+	var known *known
+	if frozen != nil {
+		known = frozen.Known.restore()
+	} else {
+		known = c.knownEntities(ioCtx)
+		if err := ctx.Err(); err != nil {
+			return nil, err // stopped during the entity reads; the checkpoint keeps the first read's frame
+		}
+		if cp != nil {
+			cp.writeStage1(false, func(s1 *dailyStage1) { s1.KBProjects = c.kbProjectsCacheSnapshot() })
+		}
+		if !dry {
+			c.observeContacts(ioCtx, day, units)
+			c.checkSpeakers(day, units)
+			c.weakOwnerNote(units)
+		}
 	}
-	if cp != nil {
-		cp.writeStage1(false, func(s1 *dailyStage1) { s1.KBProjects = c.kbProjectsCacheSnapshot() })
-	}
-	if !dry {
-		c.observeContacts(ioCtx, day, units)
-		c.checkSpeakers(day, units)
-		c.weakOwnerNote(units)
-	}
-	contacts, topics := c.contactSet(), c.topics(known)
-	// 1. Triage: one set of rules for every source.
+	// 1. Triage: one set of rules for every source. A frozen snapshot restores
+	// the exact decisions instead of asking the rules or the model again.
 	cfg := c.Config().triage()
-	decisions := make([]triage.Decision, len(units))
 	byRef := map[string]*Unit{}
 	for i := range units {
 		u := &units[i]
 		byRef[u.Ref] = u
-		decisions[i] = triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, OwnerRecently: u.OwnerRecently, OwnerLast: u.OwnerLast, OwnerNames: owner,
-			Who: u.Who, Contacts: contacts, Topics: topics}, cfg)
-		decisions[i].Chat = u.Ref
 	}
-	// Contacts and topic lists are only consumed by triage.Decide.
-	contacts = nil
-	topics = nil
-	if admitSmallDay(decisions, units, cfg) {
-		run.Notes = append(run.Notes, "当天数据量小，除屏蔽、群发邮件外全部读（其他邮件仍由模型分类）")
-	}
-	live.progress(func(p *Progress) { p.Stage, p.Total = "分拣", len(decisions) })
 	funnel := store.Funnel{Chats: map[string]int{}, Tokens: map[string]int{}, Sources: map[string]int{}}
 	if cfg.Tiers {
 		funnel.Tiers, funnel.TierTokens = map[string]int{}, map[string]int{}
 	}
 	var admitted []triage.Decision
+	var decisions []triage.Decision
 	modelDown := false
 	var downErr error // the hub's answer when the model was unavailable
-	aiCalls := 0
+	if frozen != nil {
+		decisions = restoredDecisions
+		admitted = append([]triage.Decision(nil), decisions...)
+		if frozen.Funnel.Chats != nil || frozen.Funnel.Sources != nil {
+			funnel = frozen.Funnel
+		}
+		funnel.Admitted = len(admitted)
+		for k, v := range frozen.TriageCounts {
+			run.Counts[k] += v
+		}
+		if frozen.RecordingByKind != nil {
+			run.RecordingByKind = store.CloneRecordingByKind(frozen.RecordingByKind)
+		}
+		c.St.S.Funnel[day] = funnel
+		c.recordAdmitted(day, admitted, dry)
+	} else {
+		contacts, topics := c.contactSet(), c.topics(known)
+		decisions = make([]triage.Decision, len(units))
+		for i := range units {
+			u := &units[i]
+			decisions[i] = triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, OwnerRecently: u.OwnerRecently, OwnerLast: u.OwnerLast, OwnerNames: owner,
+				Who: u.Who, Contacts: contacts, Topics: topics}, cfg)
+			decisions[i].Chat = u.Ref
+		}
+		// Contacts and topic lists are only consumed by triage.Decide.
+		contacts = nil
+		topics = nil
+		if admitSmallDay(decisions, units, cfg) {
+			run.Notes = append(run.Notes, "当天数据量小，除屏蔽、群发邮件外全部读（其他邮件仍由模型分类）")
+		}
+		live.progress(func(p *Progress) { p.Stage, p.Total = "分拣", len(decisions) })
+	}
+	if frozen == nil {
+		aiCalls := 0
 	for i := range decisions {
 		if decisions[i].Action == triage.AI {
 			aiCalls++
@@ -516,15 +591,18 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if n := c.focusFirst(ioCtx, admitted, byRef); n > 0 {
 		run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
 	}
+	}
 	live.progress(func(p *Progress) {
 		p.Stage, p.Done, p.Total, p.Unit, p.Refused = "摘要", 0, len(admitted), "", countRefusalsOnly(run.Refusals)
 	})
 
 	tTriage := time.Now()
-	if refusedSkipped > 0 {
-		c.logf("daily %s stage read+triage done: units=%d admitted=%d refused_skipped=%d elapsed=%.1fs", day, len(units), len(admitted), refusedSkipped, tTriage.Sub(t0).Seconds())
-	} else {
-		c.logf("daily %s stage read+triage done: units=%d admitted=%d elapsed=%.1fs", day, len(units), len(admitted), tTriage.Sub(t0).Seconds())
+	if frozen == nil {
+		if refusedSkipped > 0 {
+			c.logf("daily %s stage read+triage done: units=%d admitted=%d refused_skipped=%d elapsed=%.1fs", day, len(units), len(admitted), refusedSkipped, tTriage.Sub(t0).Seconds())
+		} else {
+			c.logf("daily %s stage read+triage done: units=%d admitted=%d elapsed=%.1fs", day, len(units), len(admitted), tTriage.Sub(t0).Seconds())
+		}
 	}
 	// 2. Digest every admitted unit, most valuable first. With Workers > 1 the calls are made concurrently first;
 	// the answers are then taken in this same order, so everything the answers change stays single-threaded.
@@ -564,10 +642,17 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.beginDailyClaimsReread(day, schema.DailyPrompt, schema.Ruleset, run.ID)
 		defer c.releaseClaimsReread()
 		if m != nil && !modelDown {
-			c.forgetDroppedUnitsClaimsReread(day, decisions)
+			if frozen != nil {
+				c.forgetDroppedUnitsClaimsReread(day, droppedDecisionRefs(frozen.DroppedRefs))
+			} else {
+				c.forgetDroppedUnitsClaimsReread(day, decisions)
+			}
 		}
 	}
 	stageLang := c.language()
+	if frozen != nil && frozen.Language != "" {
+		stageLang = frozen.Language
+	}
 	if m != nil && !modelDown && stageLedger == nil {
 		ld := c.ledgerDigest()
 		if saved := cp.stage1(); saved.Complete && saved.StageLedger != nil {
@@ -590,23 +675,60 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	partSeq := 0
 	// Stage 1 is done: what Stage 2's requests are built from is kept, so a resumed pass asks the same.
-	cp.writeStage1(true, func(s1 *dailyStage1) {
-		s1.Units, s1.Admitted, s1.Refused = len(units), len(admitted), refusedSkipped
-		s1.StageLedger, s1.RecordingLexicon = stageLedger, sharedRecordingLexicon
-	})
+	unitsTotal := len(units)
+	if frozen != nil {
+		unitsTotal = frozen.UnitsTotal
+	} else {
+		cp.writeStage1(true, func(s1 *dailyStage1) {
+			s1.Units, s1.Admitted, s1.Refused = len(units), len(admitted), refusedSkipped
+			s1.StageLedger, s1.RecordingLexicon = stageLedger, sharedRecordingLexicon
+		})
+		snap := dailyStage1Snapshot{
+			PromptVersion:   schema.DailyPrompt,
+			Ruleset:         schema.Ruleset,
+			Owner:           append([]string(nil), owner...),
+			Language:        stageLang,
+			UnitsTotal:      len(units),
+			AdmittedTotal:   len(admitted),
+			RefusedSkipped:  refusedSkipped,
+			Units:           make([]Unit, 0, len(admitted)),
+			Decisions:       append([]triage.Decision(nil), admitted...),
+			Known:           snapshotKnownFrom(known),
+			Funnel:          funnel,
+			TriageCounts:    snapshotTriageCounts(run.Counts),
+			RecordingByKind: store.CloneRecordingByKind(run.RecordingByKind),
+			DroppedRefs:     droppedTriageRefs(decisions),
+			RecordingRes:    snapshotRecordingResolutions(recResolutions),
+		}
+		for _, d := range admitted {
+			if u := byRef[d.Chat]; u != nil {
+				snap.Units = append(snap.Units, *u)
+			}
+		}
+		if len(snap.Units) == len(snap.Decisions) {
+			if serr := cp.writeStage1Snapshot(snap); serr != nil {
+				// No path, content or underlying error is logged.
+				c.logf("daily %s frozen S1 snapshot not written; a later resume will read the day again", day)
+			}
+		}
+	}
 	cp.setRecordingByKind(run.RecordingByKind)
 	cp.complete(DailyStageS1)
 	if c.DailyStageHook != nil && !dry {
 		c.DailyStageHook(DailyStageS1)
 	}
-	cp.begin(DailyStageS2)
+	if cp.hasCompleted(DailyStageS2) {
+		cp.beginS2Replay()
+	} else {
+		cp.begin(DailyStageS2)
+	}
+	s2HighDone, s2HighTotal := cp.s2HighWater()
 	if !dry {
 		c.St.StartDoneJournal()
 		defer c.St.StopDoneJournal()
 	}
 	// Stage 2 no longer writes state.json as it goes: each finished unit is a line of the checkpoint, its answer is
 	// in raw/, and the state is written once, at the commit.
-	unitsDone := 0
 	for ui, d := range admitted {
 		if err := ctx.Err(); err != nil {
 			closePrefetch()
@@ -723,12 +845,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 		live.progress(func(p *Progress) { p.Refused = countRefusalsOnly(run.Refusals) })
 		if !dry {
-			unitsDone++
+			displayDone := max(s2HighDone, ui+1)
+			displayTotal := max(s2HighTotal, len(admitted))
+			if ui+1 <= s2HighDone {
+				cp.noteReplayedUnits(ui + 1)
+			}
 			cp.setRecordingByKind(run.RecordingByKind)
 			cp.unitDone(u.Ref, c.St.TakeDoneJournal()) // the unit's raw/ keys, for the audit and a forget
-			cp.progress(unitsDone, len(admitted))
+			cp.progress(displayDone, displayTotal)
 			if c.DailyUnitHook != nil {
-				c.DailyUnitHook(unitsDone)
+				c.DailyUnitHook(displayDone)
 			}
 			if c.BackgroundPaused() {
 				// pause_background stops here and keeps what was read in the state, as before: the pause is the
@@ -771,6 +897,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// so excess bodies are never retained across Stage 3/4) BEFORE releasing
 	// Stage 2 slices. Blocked chats/senders, privacy keywords, bulk mail, noise,
 	// and non-intersect units are strictly excluded.
+	if !dry {
+		cp.progress(max(s2HighDone, len(admitted)), max(s2HighTotal, len(admitted)))
+	}
 	var stanceUnits []stance.Unit
 	stanceMode := c.Config().StanceLayerMode()
 	if !dry && c.Model != nil && !modelDown && (stanceMode == StanceLayerShadow || stanceMode == StanceLayerOn) {
@@ -792,7 +921,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	known = nil
 	owner = nil
 	cfg = triage.Config{}
-	nUnits := len(units)
+	nUnits := unitsTotal
 	units = nil
 	byRef = nil
 	admitted = nil
@@ -1073,6 +1202,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if err != nil {
 		return run, err
 	}
+	c.logPostStageMemory(day, "S5")
 	if c.DailyStageHook != nil {
 		c.DailyStageHook(DailyStageS5)
 	}
@@ -1146,6 +1276,7 @@ func (c *Curator) dailyStancePhase(ctx context.Context, day string, stanceUnits 
 		return
 	}
 	cp.complete(DailyStageS6)
+	c.logPostStageMemory(day, "S6")
 	cp.finish()
 }
 
