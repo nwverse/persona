@@ -37,8 +37,8 @@ func (f *fakeMemoryReader) MemorySourceReads(_ context.Context, b extmgr.MemoryR
 	if onRead != nil {
 		onRead(n)
 	}
-	if b.PageLimit != memoryExtensionPageLimit || b.MaxPages != memoryExtensionMaxPages || b.ReadTimeout != memoryExtensionReadTimeout || b.TotalMost != memoryExtensionTotalMost ||
-		b.CallTimeout != memoryExtensionCallTimeout || b.AnswerMost != memoryExtensionAnswerMost {
+	if b.PageLimit != 200 || b.MaxPages != 250 || b.ReadTimeout != 2*time.Minute || b.TotalMost != 128<<20 ||
+		b.CallTimeout != 10*time.Second || b.AnswerMost != 1<<20 {
 		return []extmgr.MemorySourceRead{{Err: errors.New("unexpected bounds")}}
 	}
 	return out
@@ -130,7 +130,7 @@ func TestMemoryExtensionCache(t *testing.T) {
 		t.Fatalf("an extension changed: read %d times, want 2", n)
 	}
 	// A minute later the kept batch is used at once and read again in the background.
-	advance(memoryExtensionFresh + time.Second)
+	advance(memrecall.CacheFresh + time.Second)
 	if b, err := c.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 1 {
 		t.Fatalf("a stale batch is used while read again: %+v %v", b, err)
 	}
@@ -147,7 +147,7 @@ func TestMemoryExtensionCache(t *testing.T) {
 	if n := r.readsNow(t, c); n != 4 {
 		t.Fatalf("a failed read: read %d times, want 4", n)
 	}
-	advance(memoryExtensionRetry + time.Second)
+	advance(memrecall.CacheRetryBase + time.Second)
 	_, _ = c.MemoryExtensionEntries(ctx, true)
 	if n := r.readsNow(t, c); n != 5 {
 		t.Fatalf("after a failure: read %d times, want 5", n)

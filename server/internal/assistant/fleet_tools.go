@@ -428,10 +428,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		tooltelemetry.RecognizeTool(ctx, name)
 		return s.outboundComposers().CallDocPrepareTool(ctx, machine, session, args)
 	}
-	if name == expandEventTool {
-		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
-	}
-	if knowledge.IsFolderTool(name) && !assistant {
+	if name == expandEventTool || knowledge.IsFolderTool(name) && !assistant {
 		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if slices.Contains(agentKnowledgeToolNames, name) {
@@ -440,8 +437,8 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
-		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
-		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
+		typed := (background || cfg.NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, s.agentMemorySearch(machine, session))
 	}
 	callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against

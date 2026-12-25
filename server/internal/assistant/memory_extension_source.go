@@ -29,24 +29,9 @@ type memorySourceReader interface {
 var _ memorySourceReader = (*extmgr.Manager)(nil)
 
 const (
-	memoryExtensionFresh = memrecall.CacheFresh
-	memoryExtensionRetry = memrecall.CacheRetryBase
 	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
-)
-
-// Bounds of reading one complete memory_sources contribution into the shared cache. Entry validation,
-// applicability and ordering live in memoryapp; these are this manager's read limits for extmgr.
-const (
-	memoryExtensionPageLimit = 200
-	memoryExtensionMaxPages  = 250
-	// Time and byte limits fail the read rather than caching a prefix that hides later targeted-recall entries.
-	memoryExtensionReadTimeout = 2 * time.Minute
-	memoryExtensionTotalMost   = 128 << 20
-	memoryExtensionCallTimeout = 10 * time.Second
-	// Answer bytes; limit only caps entries, and the extension ends a page early to stay within it.
-	memoryExtensionAnswerMost = 1 << 20
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
@@ -58,10 +43,7 @@ type memoryExtensionCache struct {
 	bc   *memrecall.BatchCache[memoryExtensionBatch]
 }
 
-// memoryExtensionWait is the longest an assembly waits for a read when it has no batch of the current generation.
-const memoryExtensionWait = 3 * time.Second
-
-// errMemorySourcesSlow: the memory sources did not answer within memoryExtensionWait; the read goes on for the next assembly.
+// A timed-out cold read continues for the next assembly.
 var errMemorySourcesSlow = errors.New("the memory sources did not answer in time")
 
 // setMemorySources makes the extensions' manager e the memory extension's source when it reads memory sources.
@@ -80,7 +62,7 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
 				generation := c.r.MemorySourcesGeneration()
-				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
+				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds()))
 				if generation != c.r.MemorySourcesGeneration() {
 					return memoryExtensionBatch{}, true
 				}
@@ -98,9 +80,9 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 	return c.bc
 }
 
-// MemoryExtensionEntries is the merged batch for the current generation, waiting at most memoryExtensionWait on cold start.
+// MemoryExtensionEntries is the merged batch for the current generation, waiting at most three seconds on cold start.
 func (c *memoryExtensionCache) MemoryExtensionEntries(ctx context.Context, _ bool) (memoryExtensionBatch, error) {
-	return c.cache().Get(ctx, memoryExtensionWait, errMemorySourcesSlow)
+	return c.cache().Get(ctx, 3*time.Second, errMemorySourcesSlow)
 }
 
 // CachedMemoryExtensionEntries returns the current generation's cached batch without waiting (principle 7).
@@ -109,15 +91,7 @@ func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context)
 }
 
 func (c *memoryExtensionCache) MemorySceneConfigured() bool {
-	reader, ok := c.r.(interface{ MemorySceneConfigured() bool })
-	return ok && reader.MemorySceneConfigured()
-}
-
-// memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
-func memoryReadBounds() extmgr.MemoryReadBounds {
-	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
-		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
-		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
+	return memoryapp.SceneConfigured(c.r)
 }
 
 // memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
@@ -198,7 +172,7 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 		pool = memoryExtensionBatch{}
 	}
 	configured := memoryapp.SceneConfigured(c)
-	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
+	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}

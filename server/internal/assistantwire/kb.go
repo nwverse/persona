@@ -171,6 +171,16 @@ const (
 	KBAgentRead   = "kb_agent_read"
 )
 
+// KBAgentMatch is one rule, shared fact or summary excerpt from kb_agent_search.
+type KBAgentMatch struct {
+	ID        proto.AssistantEntryID `json:"id,omitempty"`
+	Path      string                 `json:"path,omitempty"`
+	Kind      string                 `json:"kind"`
+	Text      string                 `json:"text,omitempty"`
+	UpdatedAt *time.Time             `json:"updated_at,omitempty"`
+	Note      string                 `json:"note,omitempty"`
+}
+
 // KBSemanticMatch is a result returned by the selected primary memory engine.
 // ID and Text are used by owner searches. Path is reserved for the agent-notes
 // search surface, where the caller reads the published note separately.

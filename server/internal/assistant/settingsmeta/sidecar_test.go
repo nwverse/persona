@@ -154,3 +154,23 @@ func unquoteKey(t *testing.T, lit *ast.BasicLit) string {
 	}
 	return text
 }
+
+func TestAgentMemorySearchMetadata(t *testing.T) {
+	view, ok := New(true).View()
+	if !ok || !slices.Contains(managerCatalogKeys(t), settings.AgentMemorySearchKey) {
+		t.Fatal("missing manager setting")
+	}
+	n := 0
+	for _, e := range view.Entries {
+		if e.Key != settings.AgentMemorySearchKey {
+			continue
+		}
+		n++
+		if e.Default != off || e.Exposure != advanced || e.Scope != account || e.Risk != high || e.Impact == "" {
+			t.Fatalf("metadata: %+v", e)
+		}
+	}
+	if n != 1 {
+		t.Fatalf("found %d settings", n)
+	}
+}
