@@ -473,6 +473,7 @@ var (
 	foldEnvelopeNameAliases      = []string{"Name", "ToolName", "tool_name", "tool"}
 	foldEnvelopeArgsAliases      = []string{"Arguments", "args"}
 	foldEnvelopeNamedArgsAliases = []string{"params", "parameters", "input"}
+	foldEnvelopeAllAliases       = slices.Concat(foldEnvelopeNameAliases, foldEnvelopeArgsAliases, foldEnvelopeNamedArgsAliases)
 )
 
 func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string) {
@@ -484,11 +485,7 @@ func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string
 	if err := json.Unmarshal(trimmed, &top); err != nil {
 		return rawArgs, ""
 	}
-	allAliases := make([]string, 0, len(foldEnvelopeNameAliases)+len(foldEnvelopeArgsAliases)+len(foldEnvelopeNamedArgsAliases))
-	allAliases = append(allAliases, foldEnvelopeNameAliases...)
-	allAliases = append(allAliases, foldEnvelopeArgsAliases...)
-	allAliases = append(allAliases, foldEnvelopeNamedArgsAliases...)
-	if !slices.ContainsFunc(allAliases, func(k string) bool {
+	if !slices.ContainsFunc(foldEnvelopeAllAliases, func(k string) bool {
 		_, ok := top[k]
 		return ok
 	}) {

@@ -127,6 +127,94 @@ func TestReportArtifactArgsLocalResolutionAndSymlinkBoundary(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit same-machine id never rewrites relative path locally", func(t *testing.T) {
+		got, err := reportArtifactArgs(makePayload("file", "reports/result.txt", "local-box"), workspace)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if p := extractPath(t, got); p != "reports/result.txt" {
+			t.Fatalf("explicit machine_id path = %q, want untouched so hub refuses", p)
+		}
+	})
+
+	t.Run("mixed-case JSON keys match EqualFold for resolution, symlink refusal, and Machine_ID protection", func(t *testing.T) {
+		// Mixed-case clean relative file resolves locally.
+		cleanMixed := json.RawMessage(`{"kind":"done","text":"ok","Criteria":[{"Number":1,"State":"met","Artifacts":[{"Kind":"FILE","Path":"reports/result.txt"}]}]}`)
+		got, err := reportArtifactArgs(cleanMixed, workspace)
+		if err != nil {
+			t.Fatalf("mixed-case clean relative failed: %v", err)
+		}
+		if !strings.Contains(string(got), realInFile) {
+			t.Fatalf("mixed-case clean relative not resolved: %s", got)
+		}
+
+		// Mixed-case symlink escape is still caught and refused without leaking path.
+		escapeMixed := json.RawMessage(`{"kind":"done","text":"ok","Criteria":[{"Artifacts":[{"Kind":"image","Path":"escape-file-7711.txt"}]}]}`)
+		_, err = reportArtifactArgs(escapeMixed, workspace)
+		if err == nil || !strings.Contains(err.Error(), "symlink outside the workspace") || strings.Contains(err.Error(), "7711") {
+			t.Fatalf("mixed-case symlink escape err = %v", err)
+		}
+
+		// Mixed-case Machine_ID prevents rewriting remote relative paths into local absolute paths.
+		remoteMixed := json.RawMessage(`{"kind":"done","text":"ok","criteria":[{"artifacts":[{"kind":"file","path":"reports/result.txt","Machine_ID":"remote-box"}]}]}`)
+		got, err = reportArtifactArgs(remoteMixed, workspace)
+		if err != nil {
+			t.Fatalf("mixed-case Machine_ID failed: %v", err)
+		}
+		if strings.Contains(string(got), workspace) {
+			t.Fatalf("mixed-case Machine_ID rewrote remote path to local workspace: %s", got)
+		}
+	})
+
+	t.Run("duplicate or case-conflicting JSON keys fail closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want string
+		}{
+			{"duplicate path case variants", `{"criteria":[{"artifacts":[{"kind":"file","path":"reports/result.txt","Path":"escape-file-7711.txt"}]}]}`, `conflicting duplicate keys for "path"`},
+			{"exact duplicate path keys", `{"criteria":[{"artifacts":[{"kind":"file","path":"reports/result.txt","path":"escape-file-7711.txt"}]}]}`, `conflicting duplicate keys for "path"`},
+			{"duplicate machine_id case variants", `{"criteria":[{"artifacts":[{"kind":"file","path":"reports/result.txt","machine_id":"","Machine_ID":"remote-box"}]}]}`, `conflicting duplicate keys for "machine_id"`},
+			{"duplicate criteria case variants", `{"criteria":[],"Criteria":[{"artifacts":[{"kind":"file","path":"escape-file-7711.txt"}]}]}`, `conflicting duplicate keys for "criteria"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := reportArtifactArgs(json.RawMessage(tc.raw), workspace)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want containing %q", err, tc.want)
+				}
+				if strings.Contains(err.Error(), "7711") {
+					t.Fatalf("error leaked path content: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("root, symlink-to-root, and unverifiable local cwd fail closed instead of falling through", func(t *testing.T) {
+		rootLink := filepath.Join(base, "root-link")
+		if err := os.Symlink(string(filepath.Separator), rootLink); err != nil {
+			t.Fatalf("create root symlink: %v", err)
+		}
+		missingCwd := filepath.Join(base, "does-not-exist-cwd")
+		for _, tc := range []struct {
+			name string
+			cwd  string
+		}{
+			{"root directory cwd", string(filepath.Separator)},
+			{"symlink to root cwd", rootLink},
+			{"missing cwd where EvalSymlinks fails", missingCwd},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := reportArtifactArgs(makePayload("file", "reports/secret-7711.txt", ""), tc.cwd)
+				if err == nil || !strings.Contains(err.Error(), "absolute file path required") {
+					t.Fatalf("cwd %q err = %v, want refusal", tc.cwd, err)
+				}
+				if strings.Contains(err.Error(), "7711") || strings.Contains(err.Error(), "does-not-exist-cwd") {
+					t.Fatalf("error leaked path content: %v", err)
+				}
+			})
+		}
+	})
+
 	for _, tc := range []struct {
 		name     string
 		path     string
@@ -136,6 +224,10 @@ func TestReportArtifactArgsLocalResolutionAndSymlinkBoundary(t *testing.T) {
 		{"tilde home", "~/secret-escape-7711.txt", "absolute file path required"},
 		{"dot only", ".", "absolute file path required"},
 		{"control character", "reports/secret-escape-7711\n.txt", "control characters"},
+		{"leading whitespace POSIX absolute", " /etc/secret-escape-7711", "absolute file path required"},
+		{"leading whitespace Windows absolute", ` C:\Windows\secret-escape-7711`, "absolute file path required"},
+		{"Windows single-backslash root-relative", `\reports\secret-escape-7711.png`, "absolute file path required"},
+		{"leading whitespace Windows root-relative", ` \reports\secret-escape-7711.png`, "absolute file path required"},
 		{"direct file symlink escape", "escape-file-7711.txt", "symlink outside the workspace"},
 		{"parent directory symlink escape with nonexistent child", "escape-dir-7711/new-file.txt", "symlink outside the workspace"},
 		{"dangling symlink escape", "dangling-7711.txt", "unresolvable symlink"},

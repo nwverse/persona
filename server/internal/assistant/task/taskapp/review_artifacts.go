@@ -84,6 +84,7 @@ func CleanCriterionArtifactsWithBase(input []assistantwire.CriterionArtifact, de
 				return nil, fmt.Errorf("%s (%s): %w", loc, a.Kind, err)
 			}
 		case assistantwire.CriterionArtifactKindFile, assistantwire.CriterionArtifactKindImage:
+			a.MachineID = wireids.MachineID(strings.TrimSpace(string(a.MachineID)))
 			if hasArtifactControlChar(a.Path) {
 				return nil, fmt.Errorf(`%s (%s): absolute file path required in "path" (control characters are not allowed; for example, "/tmp/report.png")`, loc, a.Kind)
 			}
@@ -93,7 +94,7 @@ func CleanCriterionArtifactsWithBase(input []assistantwire.CriterionArtifact, de
 					if unsafeRel {
 						return nil, fmt.Errorf(`%s (%s): absolute file path required in "path" (relative paths with "..", "~", or invalid segments are rejected; pass a full path such as "/tmp/report.png")`, loc, a.Kind)
 					}
-					return nil, fmt.Errorf(`%s (%s): absolute file path required in "path" (for example, "/tmp/report.png"; relative paths require an active workspace on the same machine)`, loc, a.Kind)
+					return nil, fmt.Errorf(`%s (%s): absolute file path required in "path" (for example, "/tmp/report.png"; relative paths are only allowed when "machine_id" is omitted and an active workspace exists on the same machine)`, loc, a.Kind)
 				}
 				if len(resolved) > 4096 {
 					return nil, fmt.Errorf("%s (%s): field too long", loc, a.Kind)
@@ -133,10 +134,12 @@ func resolveAnchoredArtifactPath(raw, baseDir string, targetMachine, defaultMach
 	if p == "" {
 		return "", false, false
 	}
-	if strings.HasPrefix(p, "~") || strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") || (len(p) >= 2 && p[1] == ':') {
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "~") || (len(p) >= 2 && p[1] == ':') {
 		return "", true, false
 	}
-	if defaultMachine == "" || (targetMachine != "" && targetMachine != defaultMachine) {
+	// Only implicit same-machine artifacts (machine_id omitted) may resolve workspace-relative paths.
+	// Explicit machine_id always requires an absolute path so callers cannot bypass local symlink checks.
+	if defaultMachine == "" || strings.TrimSpace(string(targetMachine)) != "" {
 		return "", false, false
 	}
 	baseDir = strings.TrimSpace(baseDir)

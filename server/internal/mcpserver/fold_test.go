@@ -1601,8 +1601,24 @@ func TestFoldCallSuggestionsAndMissingRequiredExample(t *testing.T) {
 	if !isError || !strings.Contains(text, "Closest permitted tools:") || !strings.Contains(text, "todo_create") {
 		t.Fatalf("unknown tool result = isError:%v text:%q", isError, text)
 	}
+	if strings.Contains(text, "mail_send") {
+		t.Fatalf("suggestions leaked unpermitted tool outside session fold set: %q", text)
+	}
 	if len(rec.callRequests()) != 0 {
 		t.Fatal("unknown folded tool must not reach the node")
+	}
+
+	// Non-Persona namespace prefixes must not be stripped into Persona tool names.
+	res, rerr = handle(context.Background(), "test", foldCallRequest(t, foldCallTool, map[string]any{"name": "other:todo_create", "arguments": map[string]any{}}))
+	if rerr != nil {
+		t.Fatalf("unexpected rpc error: %+v", rerr)
+	}
+	text, isError = foldResultText(t, res)
+	if !isError || !strings.Contains(text, "Unknown folded tool other:todo_create") {
+		t.Fatalf("non-Persona prefix result = isError:%v text:%q", isError, text)
+	}
+	if len(rec.callRequests()) != 0 {
+		t.Fatal("non-Persona prefixed tool must not reach the node")
 	}
 
 	// Unclassified folded error appends missing required parameters and a minimal example alongside params.

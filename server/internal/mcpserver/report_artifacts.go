@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,68 +16,99 @@ import (
 
 const reportToSupervisorTool = "report_to_supervisor"
 
+type jsonField struct {
+	key string
+	val json.RawMessage
+}
+
 // reportArtifactArgs inspects relative file/image paths in report_to_supervisor criteria[].artifacts[]
-// against the local agent working directory. Clean in-workspace files that exist locally are resolved
-// to canonical absolute paths after verifying no component traverses ".." or escapes the workspace
-// root through a symlink. Unsafe relative paths and symlink escapes are rejected immediately without
-// leaking path content.
+// against the local agent working directory. JSON keys are matched case-insensitively (matching Go's
+// encoding/json EqualFold decoding on the hub) and duplicate/conflicting keys fail closed. Clean
+// in-workspace files that exist locally are resolved to canonical absolute paths after verifying no
+// component traverses ".." or escapes the workspace root through a symlink. Unsafe relative paths,
+// root/unverifiable local workspaces, and symlink escapes are rejected immediately without leaking
+// path content.
 func reportArtifactArgs(args json.RawMessage, cwd string) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(args)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	top, ok, err := decodeJSONObjectFields(args)
+	if err != nil || !ok {
 		return args, nil
 	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &top); err != nil {
-		return args, nil
+	criteriaIdx, rawCriteria, conflict, hasCriteria := findFoldField(top, "criteria")
+	if conflict {
+		return nil, fmt.Errorf(`report_to_supervisor: conflicting duplicate keys for "criteria"; provide each key once in lowercase`)
 	}
-	rawCriteria, hasCriteria := top["criteria"]
 	if !hasCriteria {
 		return args, nil
 	}
-	var criteria []map[string]json.RawMessage
-	if err := json.Unmarshal(rawCriteria, &criteria); err != nil || len(criteria) == 0 {
+	var criteriaRaw []json.RawMessage
+	if err := json.Unmarshal(rawCriteria, &criteriaRaw); err != nil || len(criteriaRaw) == 0 {
 		return args, nil
 	}
 	changed := false
-	for ci, crit := range criteria {
-		rawArtifacts, ok := crit["artifacts"]
-		if !ok {
+	for ci, critBytes := range criteriaRaw {
+		crit, isObj, decErr := decodeJSONObjectFields(critBytes)
+		if decErr != nil || !isObj {
 			continue
 		}
-		var artifacts []map[string]json.RawMessage
-		if err := json.Unmarshal(rawArtifacts, &artifacts); err != nil || len(artifacts) == 0 {
+		artsIdx, rawArtifacts, artsConflict, hasArts := findFoldField(crit, "artifacts")
+		if artsConflict {
+			return nil, fmt.Errorf(`criteria[%d]: conflicting duplicate keys for "artifacts"; provide each key once in lowercase`, ci+1)
+		}
+		if !hasArts {
+			continue
+		}
+		var artifactsRaw []json.RawMessage
+		if err := json.Unmarshal(rawArtifacts, &artifactsRaw); err != nil || len(artifactsRaw) == 0 {
 			continue
 		}
 		critNum := ci + 1
-		if rawNum, hasNum := crit["number"]; hasNum {
+		if _, rawNum, numConflict, hasNum := findFoldField(crit, "number"); !numConflict && hasNum {
 			var n int
 			if json.Unmarshal(rawNum, &n) == nil && n > 0 {
 				critNum = n
 			}
 		}
 		artChanged := false
-		for aj, art := range artifacts {
-			var kind, pathStr, machineID string
-			if rawKind, ok := art["kind"]; ok {
+		for aj, artBytes := range artifactsRaw {
+			art, artIsObj, artErr := decodeJSONObjectFields(artBytes)
+			if artErr != nil || !artIsObj {
+				continue
+			}
+			_, rawKind, kindConflict, hasKind := findFoldField(art, "kind")
+			if kindConflict {
+				return nil, fmt.Errorf(`criteria[%d].artifacts[%d]: conflicting duplicate keys for "kind"; provide each key once in lowercase`, critNum, aj)
+			}
+			var kind string
+			if hasKind {
 				_ = json.Unmarshal(rawKind, &kind)
 			}
 			kind = strings.ToLower(strings.TrimSpace(kind))
 			if kind != "file" && kind != "image" {
 				continue
 			}
-			rawPath, hasPath := art["path"]
+			loc := fmt.Sprintf("criteria[%d].artifacts[%d] (%s)", critNum, aj, kind)
+			pathIdx, rawPath, pathConflict, hasPath := findFoldField(art, "path")
+			if pathConflict {
+				return nil, fmt.Errorf(`%s: conflicting duplicate keys for "path"; provide each key once in lowercase`, loc)
+			}
+			_, rawMachine, machineConflict, hasMachine := findFoldField(art, "machine_id")
+			if machineConflict {
+				return nil, fmt.Errorf(`%s: conflicting duplicate keys for "machine_id"; provide each key once in lowercase`, loc)
+			}
+			var pathStr, machineID string
 			if !hasPath || json.Unmarshal(rawPath, &pathStr) != nil {
 				continue
 			}
-			if rawMachine, ok := art["machine_id"]; ok {
-				_ = json.Unmarshal(rawMachine, &machineID)
+			if hasMachine && !isNull(rawMachine) {
+				if json.Unmarshal(rawMachine, &machineID) != nil {
+					continue
+				}
 			}
-			// Only inspect local-machine relative paths; absolute paths and explicit remote machine paths
-			// are validated by the hub.
+			// Only inspect implicit local-machine relative paths; explicit machine_id (remote or same)
+			// always requires an absolute path on the hub, and already-absolute paths stay untouched.
 			if strings.TrimSpace(machineID) != "" || proto.NodeAbs(pathStr) {
 				continue
 			}
-			loc := fmt.Sprintf("criteria[%d].artifacts[%d] (%s)", critNum, aj, kind)
 			resolved, err := resolveLocalArtifactPath(cwd, pathStr, loc)
 			if err != nil {
 				return nil, err
@@ -86,34 +118,117 @@ func reportArtifactArgs(args json.RawMessage, cwd string) (json.RawMessage, erro
 				if err != nil {
 					continue
 				}
-				art["path"] = encoded
-				artifacts[aj] = art
+				art[pathIdx].val = encoded
+				reEncodedArt, err := marshalJSONObjectFields(art)
+				if err != nil {
+					continue
+				}
+				artifactsRaw[aj] = reEncodedArt
 				artChanged = true
 			}
 		}
 		if artChanged {
-			encodedArts, err := json.Marshal(artifacts)
+			encodedArts, err := json.Marshal(artifactsRaw)
 			if err != nil {
 				continue
 			}
-			crit["artifacts"] = encodedArts
-			criteria[ci] = crit
+			crit[artsIdx].val = encodedArts
+			reEncodedCrit, err := marshalJSONObjectFields(crit)
+			if err != nil {
+				continue
+			}
+			criteriaRaw[ci] = reEncodedCrit
 			changed = true
 		}
 	}
 	if !changed {
 		return args, nil
 	}
-	encodedCriteria, err := json.Marshal(criteria)
+	encodedCriteria, err := json.Marshal(criteriaRaw)
 	if err != nil {
 		return args, nil
 	}
-	top["criteria"] = encodedCriteria
-	out, err := json.Marshal(top)
+	top[criteriaIdx].val = encodedCriteria
+	out, err := marshalJSONObjectFields(top)
 	if err != nil {
 		return args, nil
 	}
 	return out, nil
+}
+
+func decodeJSONObjectFields(raw json.RawMessage) ([]jsonField, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, false, nil
+	}
+	var fields []jsonField
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false, fmt.Errorf("expected string key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false, err
+		}
+		fields = append(fields, jsonField{key: key, val: val})
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, false, fmt.Errorf("expected closing brace")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false, fmt.Errorf("unexpected trailing token")
+	}
+	return fields, true, nil
+}
+
+func marshalJSONObjectFields(fields []jsonField) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, f := range fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		encodedKey, err := json.Marshal(f.key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(encodedKey)
+		buf.WriteByte(':')
+		buf.Write(f.val)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+func findFoldField(fields []jsonField, target string) (idx int, raw json.RawMessage, conflict bool, found bool) {
+	idx = -1
+	for i, f := range fields {
+		if strings.EqualFold(f.key, target) {
+			if idx >= 0 {
+				return -1, nil, true, true
+			}
+			idx = i
+			raw = f.val
+		}
+	}
+	return idx, raw, false, idx >= 0
 }
 
 func resolveLocalArtifactPath(cwd, rawPath, loc string) (string, error) {
@@ -124,7 +239,7 @@ func resolveLocalArtifactPath(cwd, rawPath, loc string) (string, error) {
 	if p == "" {
 		return "", nil
 	}
-	if strings.HasPrefix(p, "~") || strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") || (len(p) >= 2 && p[1] == ':') {
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "~") || (len(p) >= 2 && p[1] == ':') {
 		return "", fmt.Errorf(`%s: absolute file path required in "path" (relative paths with "..", "~", or invalid segments are rejected; pass a full path such as "/tmp/report.png")`, loc)
 	}
 	if !proto.WindowsPath(cwd) && strings.Contains(p, `\`) {
@@ -149,12 +264,15 @@ func resolveLocalArtifactPath(cwd, rawPath, loc string) (string, error) {
 		return "", fmt.Errorf(`%s: absolute file path required in "path" (relative paths with "..", "~", or invalid segments are rejected; pass a full path such as "/tmp/report.png")`, loc)
 	}
 	cwd = strings.TrimSpace(cwd)
-	if cwd == "" || !filepath.IsAbs(cwd) || isLocalRootDir(cwd) {
+	if cwd == "" {
 		return "", nil
+	}
+	if !filepath.IsAbs(cwd) || isLocalRootDir(cwd) {
+		return "", fmt.Errorf(`%s: absolute file path required in "path" (relative paths cannot be resolved against a root or non-absolute workspace; pass a full path such as "/tmp/report.png")`, loc)
 	}
 	realRoot, err := filepath.EvalSymlinks(cwd)
 	if err != nil || isLocalRootDir(realRoot) {
-		return "", nil
+		return "", fmt.Errorf(`%s: absolute file path required in "path" (workspace directory could not be verified as a non-root directory; pass a full path such as "/tmp/report.png")`, loc)
 	}
 	cur := realRoot
 	exists := true

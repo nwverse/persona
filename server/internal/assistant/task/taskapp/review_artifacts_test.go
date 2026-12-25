@@ -287,7 +287,12 @@ func TestCleanCriterionArtifactsWithBase(t *testing.T) {
 			{"root POSIX anchor rejected", "", "box-a", "/", "reports/" + secretToken + ".txt", "absolute file path required"},
 			{"root Windows anchor rejected", "", "win-box", `C:\`, "reports/" + secretToken + ".txt", "absolute file path required"},
 			{"empty base dir rejected", "", "box-a", "", "reports/" + secretToken + ".txt", "absolute file path required"},
-			{"cross-machine relative rejected", "box-b", "box-a", "/workspace/project", "reports/" + secretToken + ".txt", "same machine"},
+			{"cross-machine relative rejected", "box-b", "box-a", "/workspace/project", "reports/" + secretToken + ".txt", `"machine_id" is omitted`},
+			{"explicit same-machine relative rejected", "box-a", "box-a", "/workspace/project", "reports/" + secretToken + ".txt", `"machine_id" is omitted`},
+			{"leading whitespace POSIX absolute rejected", "", "box-a", "/workspace/project", " /etc/" + secretToken, "absolute file path required"},
+			{"leading whitespace Windows absolute rejected", "", "win-box", `C:\workspace\project`, ` C:\Windows\` + secretToken, "absolute file path required"},
+			{"Windows single-backslash root-relative rejected", "", "win-box", `C:\workspace\project`, `\reports\` + secretToken + `.png`, "absolute file path required"},
+			{"leading whitespace Windows root-relative rejected", "", "win-box", `C:\workspace\project`, ` \reports\` + secretToken + `.png`, "absolute file path required"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
