@@ -171,6 +171,8 @@ func TestOrcaChatLines(t *testing.T) {
 			[]said{{"", "Is it done?"}}},
 		"a colleague in one": {orcaChatOf("Slack · direct message", "<@U02|Alice Example>, who has access (not your owner)", "[Orca: their message]", orcaData("Is it done?")),
 			[]said{{"Alice Example", "Is it done?"}}},
+		"a worker's brief":       {orcaWorkerBrief, []said{{FromSession, orcaWorkerBrief}}},
+		"the owner in a room":    {orcaRoomOf("Green.", "Original human instruction", words), []said{{"", words}}},
 		"rules with no end mark": {kept, []said{{"", orcaKept(orcaRules) + words}}},
 		"rules alone":            {orcaRules + "\n\n" + words, []said{{notice, orcaRules + "\n\n" + words}}},
 	} {
@@ -305,6 +307,7 @@ func TestOrcaChatTitle(t *testing.T) {
 		"behind rules":    {[]string{orcaSoul + "\n\n" + orcaChats + "\n\nSort the notes."}, "Sort the notes."},
 		"a run":           {[]string{orcaRunSay + "\n\nWrite the morning brief."}, "Write the morning brief."},
 		"a mail":          {[]string{orcaMailOf(orcaPeerAddr, "status", "The notes", "Ready.")}, "The notes\n\nReady."},
+		"a worker":        {[]string{orcaWorkerBrief}, orcaWorkerBrief}, // as written: the node tells a worker by it (orcahost.DispatchOf)
 		"a new bot":       {[]string{orcaFirst + "\nOrca: you were just created. Start your first-run setup.", "Watch the notes."}, "Watch the notes."},
 		"context, no one": {[]string{orcaChats, "Watch the notes."}, "Watch the notes."},
 	} {

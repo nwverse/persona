@@ -17,8 +17,9 @@ import (
 
 // Orca (docs/integrations/orca.md "What Orca writes around a message") gives an agent it runs as a chat every message
 // in one text with its own words around it: context in front (a bot's other chats, its open items, a memory file that
-// changed, new rules), a line saying that no person sent it, another agent's mail, or a chat app's message between
-// markers. Pieces are set apart by a blank line, now and then by one line break.
+// changed, new rules, what an earlier agent said in the chat), a line saying that no person sent it, another agent's
+// mail, a worker's brief, a group room's history, or a chat app's message between markers. Pieces are set apart by a
+// blank line, now and then by one line break.
 //
 // Read as typed, all of it was the owner's bubble. Here the context is taken off, a run is a scheduled task's
 // (Item.Source), a mail its sender's (Item.From), Orca's own prompts and an update of a bot's items a notice, and a chat
@@ -35,7 +36,8 @@ import (
 //     starts with.
 //   - Context that has no end mark (new rules, SOUL.md: any text at all) is not cut off by a guess. It is kept as
 //     written, folded (orcaLine.kept), up to the next thing Orca marks. When nothing marked follows, or that does not
-//     read to its end, the message cannot be told from the context: the whole line stays with it, as Orca's.
+//     read to its end, the message cannot be told from the context: the whole line stays with it, as Orca's. So does one
+//     whose end mark is there twice, where anyone's words are in front of it (orcaCarried).
 
 // ---- who runs the chat ----
 
@@ -317,6 +319,11 @@ const (
 	orcaMailSubject = "Subject: "
 	orcaEventHead   = "[Orca event: "
 	orcaEventLine   = "Everything between the markers below came from someone else."
+	orcaCarriedHead = "[Conversation context carried over from an earlier agent in this chat."
+	orcaCarriedEnd  = "[End of prior conversation context."
+	orcaBriefHead   = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker." // orcahost.DispatchOf reads it on
+	orcaRoomHead    = "You are responding in the shared group "
+	orcaRoomOwner   = "Original human instruction"
 )
 
 // orcaOpenHeads start the context that has no end mark: new rules and the bot's SOUL.md, words of Orca's and the owner's.
@@ -325,7 +332,8 @@ var orcaOpenHeads = []string{"[Orca rules update: ", "[Your SOUL.md was updated;
 // orcaTags are the pieces Orca wraps in a tag.
 var orcaTags = [][2]string{{"<orca_context>", "</orca_context>"}, {"<orca-first-run>", "</orca-first-run>"}}
 
-// orcaPrompts are the prompts Orca writes itself: the runs it starts on its own, and a new bot's first message.
+// orcaPrompts are the prompts Orca writes itself: the runs it starts on its own, a new bot's first message, and what
+// makes an agent go on after a restart, a usage limit or a turn without an answer.
 var orcaPrompts = []struct {
 	head   string
 	source func() *proto.MessageSource
@@ -333,6 +341,11 @@ var orcaPrompts = []struct {
 	{"Look around: find what is waiting on your owner", orcaScheduled},
 	{"Tidy-up: tidy your memory", orcaScheduled},
 	{"Orca: you were just created.", orcaNotice},
+	{"Orca restarted, so your previous reply was cut off ", orcaNotice},
+	{"Orca restarted. Resume the original unfinished user task ", orcaNotice},
+	{"Continue where you left off. Retry with the same models ", orcaNotice}, // before 1.4.290 only the first sentence, which people type too
+	{"Your last turn ended without a written answer. Write the answer now ", orcaNotice},
+	{"Write one short acknowledgement for the person who messaged you in Slack. ", orcaNotice},
 }
 
 // orcaMailRule closes a mail.
@@ -374,6 +387,11 @@ var (
 	orcaEventRe     = lazyre.New(`^\[Orca event: (.+) · \d{4}-\d\d-\d\dT[\d:.]+Z\]$`)
 	orcaEventNoteRe = lazyre.New("^(?:\\[Orca: this came from [^\n]*\\]|Slack channel [^\n]*|(?:Run )?`orca [^\n]*|Google account [^\n]*|The whole call is in [^\n]*|This is (?:a sample call|the hook's first real call)[^\n]*)$")
 	orcaTimeRe      = lazyre.New(`^\[Orca: (?:it is|the deadline|nothing you were waiting for came) [^\n]*\d{4}-\d\d-\d\dT[\d:.]+Z\b[^\n]*(?:the time you were asked to act at|before the event you were waiting for|the wait's only run)\b[^\n]*\]$`)
+	// orcaRoomSaysRe is the line over a group room's message that says whose it is, orcaRoomAskRe the one in front of it
+	// when another bot asked this one to take a turn, and orcaRoomRunRe the last line of an automation that ran there.
+	orcaRoomSaysRe = lazyre.New(`^(.+) \(room message [^()\n]+\):$`)
+	orcaRoomAskRe  = lazyre.New(`^([^\n]+) mentioned you with @[^\n]+ in its reply, asking you to take a turn\.\n\n`)
+	orcaRoomRunRe  = lazyre.New(`^The instructions above are your owner's automation ".*", which ran here \(room message [^()\n]+\)\.$`)
 	// orcaMailActionRe is a line under a mail's words for the agent's command line.
 	orcaMailActionRe = lazyre.New(`^\[(?:Reply: |To give this worker more work: |To start more work on |To start a new worker: |To answer its sender: |Its follow-up |This worker was started for item |For your information: )[^\n]*\]$`)
 	// orcaMailNoteRe is a line on top of a mail's words that says what the agent may do with it.
@@ -438,7 +456,7 @@ const (
 	orcaRun                     // a schedule or an event sent what follows
 	orcaUpdate                  // Orca itself sent what follows
 	orcaOpen                    // context with no end mark
-	orcaForeign                 // the same, in words of others (what a project says of its skills): a mark in it may be theirs
+	orcaForeign                 // the same, in words of others (what a project says of its skills), who may have written any mark in it
 )
 
 // orcaPiece reads the piece at the start of s: what it is, and what comes after it.
@@ -494,6 +512,8 @@ func orcaPiece(s string) (rest string, kind orcaKind) {
 		return after, orcaContext
 	case bracket && strings.HasPrefix(head, orcaSkillsHead):
 		return after, orcaForeign
+	case bracket && strings.HasPrefix(head, orcaCarriedHead):
+		return orcaCarried(after)
 	case bracket && strings.HasPrefix(head, orcaMemoryHead):
 		rest, ok := orcaChanges(after)
 		if !ok {
@@ -579,40 +599,45 @@ func orcaHistory(s string) (rest string, ok bool) {
 	return "", false
 }
 
+// orcaCarried takes the conversation an earlier agent had in the chat off the start of s, up to the line that ends it.
+// Nothing sets its words apart, so that line can stand in them too: with more than one, or none, nobody can say where
+// the message begins.
+func orcaCarried(s string) (rest string, kind orcaKind) {
+	if strings.Count(s, "\n"+orcaCarriedEnd) != 1 {
+		return "", orcaForeign
+	}
+	_, s, _ = strings.Cut(s, "\n"+orcaCarriedEnd)
+	end, rest, _ := strings.Cut(s, "\n")
+	if !strings.HasSuffix(end, "]") {
+		return "", orcaForeign
+	}
+	return rest, orcaContext
+}
+
+// orcaHeads start everything Orca writes in front, its prompts aside (orcaPrompts).
+var orcaHeads = []string{"[Orca", "[Your ", "[The skills ", orcaNoSkills, orcaResultsHead, orcaCarriedHead, "<orca", "Idle ",
+	orcaHistoryHead, orcaMailHead, "You have ", orcaBriefHead, orcaRoomHead}
+
 // orcaMayStart: s can start a piece or a message of Orca's: the cheap test before anything is read.
 func orcaMayStart(s string) bool {
-	if s == "" {
-		return false
+	for _, head := range orcaHeads {
+		if strings.HasPrefix(s, head) {
+			return true
+		}
 	}
-	switch s[0] {
-	case '[':
-		return strings.HasPrefix(s, "[Orca") || strings.HasPrefix(s, "[Your ") || strings.HasPrefix(s, "[The skills ") ||
-			strings.HasPrefix(s, orcaNoSkills) || strings.HasPrefix(s, orcaResultsHead)
-	case '<':
-		return strings.HasPrefix(s, "<orca")
-	case 'I':
-		return strings.HasPrefix(s, "Idle ")
-	case 'T':
-		return strings.HasPrefix(s, orcaHistoryHead) || strings.HasPrefix(s, "Tidy-up: ")
-	case 'L':
-		return strings.HasPrefix(s, "Look around: ")
-	case 'O':
-		return strings.HasPrefix(s, "Orca: ")
-	case 'Y':
-		return strings.HasPrefix(s, "You have ")
+	for _, p := range orcaPrompts {
+		if strings.HasPrefix(s, p.head) {
+			return true
+		}
 	}
-	return strings.HasPrefix(s, orcaMailHead)
+	return false
 }
 
 // readOrcaLine takes a user line apart; false for one that holds nothing of Orca's.
 func readOrcaLine(text string) (orcaLine, bool) {
 	whole := strings.TrimSpace(text)
 	if !orcaMayStart(whole) {
-		// A run whose prompt comes first: what started it is under it, and before Orca 1.4.314 nothing in front said so.
-		if words, run := orcaRunWords(whole); run {
-			return orcaSays(OrcaInput{Text: words, Source: orcaScheduled()}), true
-		}
-		return orcaLine{}, false
+		return orcaPromptFirst(whole)
 	}
 	var (
 		kept       []string
@@ -658,7 +683,7 @@ func readOrcaLine(text string) (orcaLine, bool) {
 	case orcaMarks(s) || read && (strings.HasPrefix(s, "[Orca") || strings.HasPrefix(s, "Only [Orca") || strings.HasPrefix(s, "<<<")):
 		return orcaWhole(whole, from), true // a mark that does not read: whose words follow is not known
 	case !read:
-		return orcaLine{}, false
+		return orcaPromptFirst(whole)
 	default:
 		words, run := orcaRunWords(s)
 		if run && from.Source == nil {
@@ -675,6 +700,15 @@ func readOrcaLine(text string) (orcaLine, bool) {
 	}
 	line.kept = strings.Join(kept, "\n\n")
 	return line, true
+}
+
+// orcaPromptFirst is a line with nothing of Orca's in front: a run's when what started it is under its prompt, which
+// before Orca 1.4.314 was all that said so, else as typed.
+func orcaPromptFirst(s string) (orcaLine, bool) {
+	if words, run := orcaRunWords(s); run {
+		return orcaSays(OrcaInput{Text: words, Source: orcaScheduled()}), true
+	}
+	return orcaLine{}, false
 }
 
 // orcaSays is a line that says one thing, not typed in Orca.
@@ -711,7 +745,7 @@ func orcaOpenEnd(s string, at int) int {
 var orcaMarkRe = lazyre.New(`^(?:\[Orca: (?:your (?:MEMORY\.md|other chats|live work|items|topic files|owner just handed)|no other chats|you have no live work|you are in your first run|Items? \d|if you asked your owner|this (?:chat|message|conversation)|Worker status|\d+ messages, oldest first)` +
 	`|\[Orca rules update: |\[Your (?:SOUL\.md was updated; |MEMORY\.md changed outside|memory/ topic files changed outside)|\[The skills from your linked projects,|\[You have no skills from linked projects now;` +
 	`|\[Since your last message: \d|Idle (?:or stale )?items and their owning chats \(|<orca_context>|<orca-first-run>|The saved chat history below provides context for the new user message` +
-	`|──── From: .+\nSubject: |Look around: find what is waiting on your owner|Tidy-up: tidy your memory|Orca: you were just created\.)`)
+	`|──── From: .+\nSubject: |You are responding in the shared group "|Look around: find what is waiting on your owner|Tidy-up: tidy your memory|Orca: you were just created\.)`)
 
 // orcaMarks: s starts with something Orca marks.
 func orcaMarks(s string) bool {
@@ -740,6 +774,15 @@ func orcaMessages(s string) (orcaLine, bool) {
 		}
 		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
 	}
+	if strings.HasPrefix(head, orcaBriefHead) {
+		return orcaSays(OrcaInput{Text: s, From: FromSession}), true // its coordinator's task, with Orca's rules for workers
+	}
+	if strings.HasPrefix(head, orcaRoomHead) {
+		if line, ok := orcaRoom(after); ok {
+			return line, true
+		}
+		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
+	}
 	if orcaCheckRe.MatchString(s) {
 		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
 	}
@@ -751,11 +794,81 @@ func orcaMessages(s string) (orcaLine, bool) {
 	return orcaLine{}, false
 }
 
-// orcaRunWords is a run's prompt without what Orca wrote under it: the time a wait was for (left out) and the event that
-// started the run, in plain lines. run is false when nothing of the kind is there, and words is s.
-func orcaRunWords(s string) (words string, run bool) {
-	if !strings.HasSuffix(s, "]") && !strings.HasSuffix(s, ">>>") {
+// ---- a group room ----
+
+// orcaRoom reads what a bot is given in a group room, after its first line (how rooms work): what was said there since
+// its last turn, and the message under a line that says whose it is. Rooms hold the owner and bots. The owner's own
+// words are theirs, but not when another bot passes them on: they were said to that one, and answer nothing here. false
+// when it does not read to its end.
+func orcaRoom(after string) (orcaLine, bool) {
+	rest, ok := orcaRoomHistory(after)
+	if !ok {
+		return orcaLine{}, false
+	}
+	var in OrcaInput
+	if ask := orcaRoomAskRe.FindStringSubmatch(rest); ask != nil {
+		in.From, rest = oneLine(ask[1], noteTitleLen), rest[len(ask[0]):]
+	}
+	label, words, _ := strings.Cut(rest, "\n")
+	says := orcaRoomSaysRe.FindStringSubmatch(label)
+	if says == nil {
+		return orcaLine{}, false
+	}
+	in.Text = strings.TrimSpace(words)
+	switch whose := says[1]; {
+	case strings.HasPrefix(whose, "Your owner's automation "), strings.HasPrefix(whose, "Orca sent this automation run"):
+		in.Text, _ = orcaRunWords(in.Text)
+		if in.From == "" {
+			in.Source = orcaScheduled()
+		}
+	case in.From != "" || whose == orcaRoomOwner:
+	case strings.HasPrefix(whose, "An update to items "):
+		in.Source = orcaNotice()
+	case strings.HasPrefix(whose, "A worker's report "):
+		in.From = FromSession
+	default:
+		return orcaLine{}, false
+	}
+	return orcaSays(in), true
+}
+
+// orcaRoomHistory takes what was said in a room off the start of s: one line of JSON between two tags, so no words in it
+// can end it.
+func orcaRoomHistory(s string) (rest string, ok bool) {
+	s, ok = strings.CutPrefix(s, "\n<quoted_room_history>\n")
+	if !ok {
+		return "", false
+	}
+	_, s, _ = strings.Cut(s, "\n")
+	return strings.CutPrefix(s, "</quoted_room_history>\n\n")
+}
+
+// orcaRoomRun takes off the end of an automation's prompt what Orca puts under it when it runs in a room. ok is false
+// when there is none, and words is s.
+func orcaRoomRun(s string) (words string, ok bool) {
+	if !strings.HasSuffix(s, ").") {
 		return s, false
+	}
+	last := strings.LastIndexByte(s, '\n') + 1
+	at := strings.LastIndex(s[:last], "\n\n"+orcaRoomHead)
+	if at < 0 || !orcaRoomRunRe.MatchString(s[last:]) {
+		return s, false
+	}
+	_, after, _ := strings.Cut(s[at+2:], "\n")
+	if rest, read := orcaRoomHistory(after); !read || rest != s[last:] {
+		return s, false
+	}
+	return strings.TrimSpace(s[:at]), true
+}
+
+// ---- a run ----
+
+// orcaRunWords is a run's prompt without what Orca wrote under it: the room it ran in and the time a wait was for (left
+// out), and the event that started the run, in plain lines. run is false when nothing of the kind is there, and words
+// is s.
+func orcaRunWords(s string) (words string, run bool) {
+	if s, run = orcaRoomRun(s); !strings.HasSuffix(s, "]") && !strings.HasSuffix(s, ">>>") {
+		return s, run
 	}
 	if i := strings.LastIndexByte(s, '\n'); orcaTimeRe.MatchString(s[i+1:]) {
 		if s, run = strings.TrimSpace(s[:i+1]), true; s == "" {
