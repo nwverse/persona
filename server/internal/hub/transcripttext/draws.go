@@ -1,10 +1,9 @@
 package transcripttext
 
 import (
-	"strings"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The features a reading client declares, in client_hello or X-Persona-Features, for what it draws by itself
@@ -33,44 +32,7 @@ func ClientItems(l i18n.Lang, draws Draws, items []proto.Item) []proto.Item {
 	if draws.visualizations {
 		return items
 	}
-	return visualizationsInWords(l, items)
-}
-
-// visualizationsInWords names each page of a reply in the reply itself, at its end. Not in an item of its own: the apps
-// take a turn's last words for its answer and fold the ones before them away.
-func visualizationsInWords(l i18n.Lang, items []proto.Item) []proto.Item {
-	var out []proto.Item
-	for i, it := range items {
-		if it.Kind != proto.KindVisualization {
-			if out != nil {
-				out = append(out, it)
-			}
-			continue
-		}
-		if out == nil {
-			out = append(make([]proto.Item, 0, len(items)), items[:i]...)
-		}
-		words := visualizationWords(l, it.Visualization)
-		if n := len(out) - 1; n >= 0 && out[n].Seq == it.Seq && out[n].Kind == proto.KindText && out[n].Role == it.Role {
-			out[n].Text += "\n\n" + words
-			continue
-		}
-		it.Kind, it.Text, it.Visualization = proto.KindText, words, nil
-		out = append(out, it)
-	}
-	if out == nil {
-		return items
-	}
-	return out
-}
-
-// visualizationWords names a page by its title, else its file.
-func visualizationWords(l i18n.Lang, v *proto.Visualization) string {
-	title := ""
-	if v != nil {
-		if title = strings.Join(strings.Fields(v.Title), " "); title == "" {
-			title = v.Path[strings.LastIndexAny(v.Path, `/\`)+1:]
-		}
-	}
-	return T(l, "visualization_elsewhere", i18n.Args{"title": i18n.Verbatim(title)})
+	return textfmt.PagesInWords(items, func(title string) string {
+		return T(l, "visualization_elsewhere", i18n.Args{"title": i18n.Verbatim(title)})
+	})
 }

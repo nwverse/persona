@@ -131,6 +131,30 @@ func TestAgentBotHistoryMapsExactSessionAndRealReplies(t *testing.T) {
 	}
 }
 
+// The bots' log is words only: a page the bot shows is its title there, never the line that asks Orca to draw it.
+func TestAgentBotHistoryNamesPages(t *testing.T) {
+	b := newAgentBotFake(t)
+	const line = `::orca-visual{file="latency.html" title="Latency by region"}`
+	b.f.Handle("agentSession.history", func(p map[string]any) any {
+		message := func(id, role string, sequence int) any {
+			return map[string]any{"itemId": id, "revision": 1, "sequence": sequence, "observedAt": 1000,
+				"body": map[string]any{"kind": "message", "role": role, "blocks": []any{map[string]any{"type": "text", "text": "Europe is slow.\n\n" + line}}}}
+		}
+		return map[string]any{"ok": true, "page": map[string]any{"sessionId": botSessionA, "epoch": "epoch-1", "fence": 7, "working": false,
+			"direction": p["direction"], "items": []any{message("ask", "user", 1), message("reply", "assistant", 2)}, "hasOlder": false, "hasNewer": false}}
+	})
+	var page agents.BotPage
+	if err := agentBotCall(t, b.f, "agentbot.history", agents.BotHistoryRequest{SessionID: botSessionA}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 2 || page.Messages[1].Blocks[0].Text != "Europe is slow.\n\nLatency by region" {
+		t.Fatalf("reply %+v", page.Messages)
+	}
+	if got := page.Messages[0].Blocks[0].Text; !strings.HasSuffix(got, line) {
+		t.Errorf("the owner's own words were changed: %q", got)
+	}
+}
+
 func TestAgentBotSendExactRoutingReplayAndPayloadConflict(t *testing.T) {
 	b := newAgentBotFake(t)
 	req := agents.BotSendRequest{SessionID: botSessionB, OperationID: "1793850000000-0123456789abcdef0123456789abcdef", Text: "Use the second bot"}

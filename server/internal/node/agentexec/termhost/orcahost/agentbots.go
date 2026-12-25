@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // acceptedResult is agentbot.send's {"accepted":true} receipt (agents.BotSendReceipt).
@@ -224,7 +225,11 @@ func agentBotRead(ctx context.Context, c *orcart.Client, sessionID, cursor strin
 		m := agents.Message{ExternalID: item.ItemID, Role: item.Body.Role, CreateTimeMs: item.ObservedAt, Position: item.Sequence,
 			Blocks: make([]agents.Block, 0, len(item.Body.Blocks))}
 		for _, block := range item.Body.Blocks {
-			m.Blocks = append(m.Blocks, agents.Block{Type: block.Type, Text: block.Text, Name: block.Name, Status: block.State,
+			text := block.Text
+			if item.Body.Role == "assistant" && block.Type == "text" {
+				text = transcript.OrcaVisualsInWords(text) // the bots' log is words: it shows no pages
+			}
+			m.Blocks = append(m.Blocks, agents.Block{Type: block.Type, Text: text, Name: block.Name, Status: block.State,
 				Summary: block.Summary, Input: block.Input})
 			if block.Type == "tool-result" {
 				m.Blocks[len(m.Blocks)-1].Text = block.Output
