@@ -83,7 +83,7 @@ const (
 	// DailyStageS2Replay is a display stage, not a completed stage: a resumed
 	// pass is rebuilding the transaction from the raw answer cache.
 	DailyStageS2Replay = "S2_replay"
-	DailyStageS3 = "S3_consolidate"
+	DailyStageS3       = "S3_consolidate"
 	// DailyStageS3b marks settle_v2 done; it makes no model call.
 	DailyStageS3b = "S3b_settle_v2"
 	DailyStageS4a = "S4a_signals"
@@ -115,25 +115,25 @@ const (
 var dailyStageFiles = map[string]string{
 	DailyStageS2:       dailyStage2File,
 	DailyStageS2Replay: dailyStage2File,
-	DailyStageS3:  dailyStage3File,
-	DailyStageS3b: dailyStage3File,
-	DailyStageS4a: dailyStage4aFile,
-	DailyStageS4c: dailyStage4cFile,
-	DailyStageS6:  dailyStage6File,
+	DailyStageS3:       dailyStage3File,
+	DailyStageS3b:      dailyStage3File,
+	DailyStageS4a:      dailyStage4aFile,
+	DailyStageS4c:      dailyStage4cFile,
+	DailyStageS6:       dailyStage6File,
 }
 
 // DailyCheckpointMeta is meta.json.
 type DailyCheckpointMeta struct {
-	Version         int                                  `json:"version"`
-	Day             string                               `json:"day"`
-	RunID           string                               `json:"run_id,omitempty"`
-	PromptVer       string                               `json:"prompt_ver"`
-	Ruleset         string                               `json:"ruleset"`
-	Forced          bool                                 `json:"forced,omitempty"`
-	Stage           string                               `json:"stage,omitempty"`
-	CompletedStages []string                             `json:"completed_stages,omitempty"`
-	Done            int                                  `json:"done"`
-	Total           int                                  `json:"total"`
+	Version         int      `json:"version"`
+	Day             string   `json:"day"`
+	RunID           string   `json:"run_id,omitempty"`
+	PromptVer       string   `json:"prompt_ver"`
+	Ruleset         string   `json:"ruleset"`
+	Forced          bool     `json:"forced,omitempty"`
+	Stage           string   `json:"stage,omitempty"`
+	CompletedStages []string `json:"completed_stages,omitempty"`
+	Done            int      `json:"done"`
+	Total           int      `json:"total"`
 	// StageDone/StageTotal mirror the monotonic Stage 2 high-water mark for
 	// status readers that want the stage explicitly. ReplayedUnits is the number
 	// of already-finished units observed during the current raw-cache rebuild.
@@ -143,7 +143,7 @@ type DailyCheckpointMeta struct {
 	// Finished is set before a completed checkpoint directory is removed. A
 	// directory left behind by a failed removal is therefore distinguishable
 	// from an unfinished day and remains eligible for the normal age cleanup.
-	Finished bool `json:"finished,omitempty"`
+	Finished        bool                                 `json:"finished,omitempty"`
 	Counts          map[string]int                       `json:"counts,omitempty"`
 	RecordingByKind map[string]*store.RecordingKindStats `json:"recording_by_kind,omitempty"`
 	ActiveDayMarked bool                                 `json:"active_day_marked,omitempty"`
@@ -1133,14 +1133,14 @@ const (
 // checkpoint directory. Bytes are recursive so staged signal directories also
 // count toward the disk limit.
 type UnfinishedCheckpointReport struct {
-	Days        []string `json:"days"`
-	Count       int      `json:"count"`
-	CountLimit  int      `json:"count_limit"`
-	Bytes       int64    `json:"bytes"`
-	BytesLimit  int64    `json:"bytes_limit"`
-	Level       string   `json:"level"`
-	Reasons     []string `json:"reasons,omitempty"`
-	OldDays     []string `json:"older_than_keep_days,omitempty"`
+	Days       []string `json:"days"`
+	Count      int      `json:"count"`
+	CountLimit int      `json:"count_limit"`
+	Bytes      int64    `json:"bytes"`
+	BytesLimit int64    `json:"bytes_limit"`
+	Level      string   `json:"level"`
+	Reasons    []string `json:"reasons,omitempty"`
+	OldDays    []string `json:"older_than_keep_days,omitempty"`
 }
 
 // Summary is a content-free English status line. Dates, counts and byte totals
