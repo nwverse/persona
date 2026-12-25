@@ -375,7 +375,8 @@ extension APIClient {
 /// the voice extension's /info. Asked again after that and back in the foreground (the last answer stays until the new
 /// one comes, so the entry does not blink), and forgotten when a setting changed (the settings page calls `forget`).
 @MainActor @Observable final class VoiceSupport {
-    static let shared = VoiceSupport(watchesApp: true, defaultManager: { AppModel.shared.managerRosters[$0]?.defaultID })
+    static let shared = VoiceSupport(watchesApp: true, defaultManager: { AppModel.shared.managerRosters[$0]?.defaultID },
+                                     list: { try await ExtensionListCache.shared.plugins($0) })
 
     struct Probe: Equatable {
         var extensions: [HubExtension]
@@ -405,11 +406,16 @@ extension APIClient {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     /// Each group's default manager as its roster says (nil until it is read): whose voice extension names none.
     @ObservationIgnored private let defaultManager: @MainActor (String) -> String?
+    /// Where the extension list comes from: the shared one reads the short copy it shares with the hello's tunnel check
+    /// (`ExtensionListCache`, #41159).
+    @ObservationIgnored private let list: @MainActor (APIClient) async throws -> [HubExtension]
 
     /// `watchesApp`: ask again when the app comes back to the foreground (the shared one). `defaultManager`: the group's
     /// default manager (the app's rosters for the shared one).
-    init(watchesApp: Bool = false, defaultManager: @escaping @MainActor (String) -> String? = { _ in nil }) {
+    init(watchesApp: Bool = false, defaultManager: @escaping @MainActor (String) -> String? = { _ in nil },
+         list: @escaping @MainActor (APIClient) async throws -> [HubExtension] = { try await $0.plugins() }) {
         self.defaultManager = defaultManager
+        self.list = list
         guard watchesApp else { return }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
                                                                 queue: .main) { @Sendable [weak self] _ in
@@ -449,7 +455,7 @@ extension APIClient {
     private func ask(group: String, api: APIClient, now: Date) async {
         let extensions: [HubExtension]
         do {
-            extensions = try await api.plugins()
+            extensions = try await list(api)
         } catch let error as APIError where error.status == 404 {
             extensions = []
         } catch {

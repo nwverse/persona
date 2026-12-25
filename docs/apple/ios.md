@@ -149,7 +149,7 @@ conversation's id) last; with `?conversation_homes=1`, `conversations` carries o
 **Expand tasks & agents in sidebar** (`SidebarConversationTreePrefs`, key `sidebar.conversationTree` on iOS and `MacSettings.conversationTree` on standalone macOS)
 is **on by default** on both iOS and macOS and can be turned off anytime in Settings › Appearance › Icons & Navigation (persisted locally on this device only, restoring the compact classic sidebar immediately). The app neither groups to-dos by supervisor nor works out their state: it draws the tree.
 
-- **Reading it**: `AppModel.refreshDirectionTree` into `AppModel.directionTree`, read on every hello of the hub and on the `{"type":"directions"}` event (`ServerEvent.directions`); an answer older than the last
+- **Reading it**: `AppModel.refreshDirectionTree` into `AppModel.directionTree`, read on every hello of the hub and on the `{"type":"directions"}` event (`ServerEvent.directions`; those two through `directionTreeChanged`: asks within a second of the last such read go as one read at the end of it, #41159); an answer older than the last
   one taken is dropped (a newer read that fails does not count, so it never throws away a good answer); a 404 leaves it
   nil, another failure keeps what was read. `refreshAssistant` reads it only while none is held, in its own task after
   the settings land (it runs on every page's appear; Couldn't Load Settings does not wait for the tree). Only the default manager's page reads it (the tree is the default

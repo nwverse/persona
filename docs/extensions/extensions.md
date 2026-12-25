@@ -6334,6 +6334,7 @@ What extensions with only a manifest and a few files, no program, can do (model 
   then pass through each client's own checks such as `StyleSpecTests` (real backgrounds, every style); failing themes are likewise hidden. Disabling the extension or contribution resets users of that theme to the default.
 - **Quick prompts**: clients list them in input quick prompts / slash menus (single-line truncated titles); selection puts `text` in the input, without sending it.
 - **Triage templates**: when editing a source's **Triage Rules** in Settings, available templates add **Fill from Template**; selection fills `text` (confirm before replacing).
+- **When the iPhone reads them** (#41159): one copy per hub for every input field, read again when the app comes back to the front, when an install, upgrade or uninstall ends (`extension_operation`), when the phone itself switches an extension or a contribution, and otherwise once it is 10 minutes old (`ExtensionDeclarations`). The hub pushes no switch, so a switch made on another device reaches the phone at the latest 10 minutes later.
 
 ### Static theme Design Tokens
 

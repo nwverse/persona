@@ -1,0 +1,144 @@
+import Foundation
+import Testing
+@testable import Persona
+
+/// Lists that rarely change are read again only when stale (#41159): the extensions' declarations, the extension list,
+/// the top bar's launcher models, and the direction tree after a burst of pushes.
+@MainActor @Suite(.serialized)
+struct FewerRepeatReadsTests {
+    @MainActor private final class ManualTime {
+        var now = ContinuousClock.now
+        var sleepers: [(at: ContinuousClock.Instant, wake: CheckedContinuation<Void, Never>)] = []
+
+        func sleep(until at: ContinuousClock.Instant) async {
+            await withCheckedContinuation { sleepers.append((at, $0)) }
+        }
+
+        func advance(_ by: Duration) {
+            now += by
+            let due = sleepers.filter { $0.at <= now }
+            sleepers.removeAll { $0.at <= now }
+            for sleeper in due { sleeper.wake.resume() }
+        }
+    }
+
+    @MainActor private final class Log {
+        var ran: [Int] = []
+        var entered = 0
+    }
+
+    @Test func aBurstReadsAtOnceAndOnceMoreAtTheEndOfTheSecond() async throws {
+        let time = ManualTime(), log = Log()
+        let reads = ReadCoalescer(window: .seconds(1), now: { time.now }, sleep: { await time.sleep(until: $0) })
+        await reads.run { log.ran.append(1) }
+        #expect(log.ran == [1], "the first read goes at once")
+
+        var callers: [Task<Void, Never>] = []
+        for n in 2...5 {
+            time.now += .milliseconds(100)
+            callers.append(Task {
+                log.entered += 1
+                await reads.run { log.ran.append(n) }
+            })
+        }
+        try await waitForRefreshTest { log.entered == 4 && time.sleepers.count == 1 }
+        #expect(log.ran == [1], "the others wait for the end of the second")
+        time.advance(.seconds(1))
+        for caller in callers { await caller.value }
+        #expect(log.ran.count == 2 && (2...5).contains(log.ran[1]), "one more read, and every caller back after it")
+
+        time.now += .seconds(2)
+        await reads.run { log.ran.append(6) }
+        #expect(log.ran.last == 6 && log.ran.count == 3, "a read a second later goes at once again")
+    }
+
+    private func textsHub() -> (FakeHub, APIClient) {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/-/prompts", json: #"{"prompts":[]}"#)
+        hub.on("GET", "/api/v1/extensions/-/triage-templates", json: #"{"templates":[]}"#)
+        var api = hub.client
+        api.extensionsAPI = true
+        return (hub, api)
+    }
+
+    @Test func everyInputFieldSharesOneCopyUntilAnExtensionChanges() async {
+        let (hub, api) = textsHub()
+        var revision = 0
+        let shared = SharedExtensionTexts(revision: { revision })
+        let first = ExtensionTextContributions(shared: shared), second = ExtensionTextContributions(shared: shared)
+        await first.load(api: api)
+        await second.load(api: api)
+        await first.load(api: api)
+        #expect(hub.sent("GET", "/api/v1/extensions/-/prompts").count == 1)
+        #expect(hub.sent("GET", "/api/v1/extensions/-/triage-templates").count == 1)
+
+        revision += 1
+        await second.load(api: api)
+        #expect(hub.sent("GET", "/api/v1/extensions/-/prompts").count == 2, "an extension changed")
+
+        let aged = ExtensionTextContributions(shared: SharedExtensionTexts(maxAge: .zero, revision: { revision }))
+        await aged.load(api: api)
+        await aged.load(api: api)
+        #expect(hub.sent("GET", "/api/v1/extensions/-/prompts").count == 4, "an aged copy is read again")
+    }
+
+    @Test func aFailedHalfKeepsNoCopy() async {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/-/prompts", json: #"{"prompts":[]}"#)
+        hub.on("GET", "/api/v1/extensions/-/triage-templates") { _ in throw APIError(status: 502, message: "Temporarily unavailable") }
+        var api = hub.client
+        api.extensionsAPI = true
+        let field = ExtensionTextContributions(shared: SharedExtensionTexts(revision: { 0 }))
+        await field.load(api: api)
+        await field.load(api: api)
+        #expect(hub.sent("GET", "/api/v1/extensions/-/prompts").count == 2)
+    }
+
+    @Test func theExtensionListIsSharedForTwoMinutesOrUntilAnExtensionChanges() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions", json: #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#)
+        var api = hub.client
+        api.extensionsAPI = true
+        var revision = 0
+        let cache = ExtensionListCache(revision: { revision })
+        #expect(try await cache.plugins(api).map(\.id) == ["voice"])
+        _ = try await cache.plugins(api)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 1)
+        revision += 1
+        _ = try await cache.plugins(api)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 2)
+
+        let aged = ExtensionListCache(maxAge: .zero, revision: { revision })
+        _ = try await aged.plugins(api)
+        _ = try await aged.plugins(api)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 4)
+    }
+
+    @Test func theTopBarReadsALaunchersModelsOnceInTwoMinutesAndAfterSettingsChange() async throws {
+        let box = MachineRef(id: "box")
+        let path = "/api/v1/machines/box/launchers/team/models"
+        let hub = FakeHub()
+        hub.on("GET", path, json: #"{"models":[]}"#)
+        let app = AppModel()
+        app.apiForTests = hub.client
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        app.assistantLauncherClock = { now }
+
+        _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        #expect(hub.sent("GET", path).count == 1)
+        #expect(hub.sent("GET", path).first?.query["purpose"] == "assistant")
+
+        now += AppModel.assistantLauncherModelsFresh
+        _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        #expect(hub.sent("GET", path).count == 2, "aged")
+
+        app.launcherDefaultsChanged()
+        _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        #expect(hub.sent("GET", path).count == 3, "Model Settings changed")
+
+        app.forgetAssistantLauncherModels()
+        _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        #expect(hub.sent("GET", path).count == 4, "a typed model was forgotten")
+    }
+}

@@ -519,7 +519,9 @@ extension APIClient {
     func setExtension(_ id: String, enabled: Bool, cascade: Bool = false) async throws -> HubExtensionDetail {
         var body = ["enabled": enabled]
         if cascade { body["cascade"] = true }
-        return try await extensionDetail("PUT", extensionPath("/\(id)/-/enabled"), body: body)
+        let detail = try await extensionDetail("PUT", extensionPath("/\(id)/-/enabled"), body: body)
+        ExtensionDeclarations.changed() // the hub pushes no switch (#41159)
+        return detail
     }
 
     func setExtension(_ id: String, config: [String: JSONValue], preserveEntries: Bool = false) async throws -> HubExtensionDetail {
