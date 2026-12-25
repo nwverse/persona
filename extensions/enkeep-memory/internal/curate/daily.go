@@ -731,6 +731,18 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.St.StartDoneJournal()
 		defer c.St.StopDoneJournal()
 	}
+	// Stance inputs are capped copies of the same frozen units. Build them
+	// before Stage 2 releases the per-unit lines.
+	var stanceUnits []stance.Unit
+	stanceMode := c.Config().StanceLayerMode()
+	if !dry && c.Model != nil && !modelDown && (stanceMode == StanceLayerShadow || stanceMode == StanceLayerOn) {
+		stanceUnits = buildStanceUnitsFromAdmitted(day, admitted, byRef, c.dailyStanceMaxUnits(), cfg.Private)
+	}
+	var stanceV2Units []stancev2.Unit
+	stanceV2Mode := c.Config().EffectiveStanceV2Mode()
+	if !dry && c.Model != nil && !modelDown && (stanceV2Mode == StanceV2Shadow || stanceV2Mode == StanceV2On) {
+		stanceV2Units = buildStanceV2UnitsFromAdmitted(day, admitted, byRef, c.dailyStanceV2MaxUnits(), cfg.Private)
+	}
 	// Stage 2 no longer writes state.json as it goes: each finished unit is a line of the checkpoint, its answer is
 	// in raw/, and the state is written once, at the commit.
 	for ui, d := range admitted {
@@ -857,6 +869,10 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			cp.setRecordingByKind(run.RecordingByKind)
 			cp.unitDone(u.Ref, c.St.TakeDoneJournal()) // the unit's raw/ keys, for the audit and a forget
 			cp.progress(displayDone, displayTotal)
+			if pw == nil {
+				// No prefetch goroutine can still read this unit: release its body now.
+				u.Lines = nil
+			}
 			if c.DailyUnitHook != nil {
 				c.DailyUnitHook(displayDone)
 			}
@@ -904,16 +920,13 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if !dry {
 		cp.progress(max(s2HighDone, len(admitted)), max(s2HighTotal, len(admitted)))
 	}
-	var stanceUnits []stance.Unit
-	stanceMode := c.Config().StanceLayerMode()
-	if !dry && c.Model != nil && !modelDown && (stanceMode == StanceLayerShadow || stanceMode == StanceLayerOn) {
-		stanceUnits = buildStanceUnitsFromAdmitted(day, admitted, byRef, c.dailyStanceMaxUnits(), cfg.Private)
-	}
 	cp.writeStage1(true, func(s1 *dailyStage1) { s1.StanceUnits, s1.StanceUnitsSet = stanceUnits, true })
-	var stanceV2Units []stancev2.Unit
-	stanceV2Mode := c.Config().EffectiveStanceV2Mode()
-	if !dry && c.Model != nil && !modelDown && (stanceV2Mode == StanceV2Shadow || stanceV2Mode == StanceV2On) {
-		stanceV2Units = buildStanceV2UnitsFromAdmitted(day, admitted, byRef, c.dailyStanceV2MaxUnits(), cfg.Private)
+	// The prefetch window is closed, so no background reader can still use the
+	// units' bodies. They are not needed by Stages 3-6.
+	for _, d := range admitted {
+		if u := byRef[d.Chat]; u != nil {
+			u.Lines = nil
+		}
 	}
 	// Release digest-only sidecars (Items + Done), Stage 1/2 lookup tables, and the key-only forced-rerun index
 	// immediately after Stage 2 digestion so their heap never overlaps with Stage 3 streaming consolidation,
