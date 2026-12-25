@@ -310,17 +310,19 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
     and this page's own press. A failure stays on its step with the hub's or provider's reason, and the same button
     tries again. A recovery that ended before the computer was last online is not shown. A failed step and a waiting
     button never stand together:
-    - A refused start, or one whose answer was lost, is read back before it counts as failed, and is dropped once the
-      server moves all the same (another window or the lost request started it).
+    - A refused start, or one whose answer was lost, is read back before it counts as failed (a lost one up to six times, 3 seconds apart; the start is not sent again),
+      and is dropped once the server moves all the same (another window or the lost request started it). A failed
+      reconnect is dropped once the server is known not to run.
     - The hub waits 5 minutes for a server to run. One that still starts after that is slow, not failed.
-    - A start that was accepted but whose server is off again fails its step with the first of the provider's notes: at
-      once when it had begun to start, else after 30 seconds.
+    - A start that was accepted but whose server is off again fails its step: at once when it had begun to start, else after 30 seconds. The contract has no field for the reason,
+      so the step points to the provider's notes and takes none of them for it.
     - The hub reconnects only while it follows a start. When it stopped before the server ran, or never followed it, the
       page that was pressed connects once the server runs, if it is still open.
   - *Other computers*: those that can take work now, best first (`rankTargets`), each with **New Agent**, and
     **Reassign work…** (the hand-off, `docs/web/web.md` "Machines") when this computer holds work linked to to-dos.
     A hand-off from an offline computer waits for it to reconnect and fails after 24 hours without; the panel says so,
-    and offers none when the server was deleted. See
+    and offers none when the server was deleted or its provider can't find it (`not_found` from a provider that is
+    installed and on; the hub answers the same code when no extension offers the provider, which is not taken for it). See
     "Not in this version" for what the core would need to move it at once.
 - **The computers' list** (`Machines`): a bound computer shows a small vendor badge with the state the binding last
   had, and offline its card's **Reconnect** opens the offline sheet (asking a server that is off to connect does nothing); while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no

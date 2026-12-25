@@ -5,7 +5,7 @@
 // run, connect again. Unit-tested on its own (cloud-recovery.test.ts).
 import { t } from "../i18n";
 import { hasAction, recoveryRunning, transitional, type CloudFailure } from "./cloud-hosts";
-import type { CloudInstanceState, CloudMachine } from "./extension-wire";
+import type { CloudInstanceState, CloudMachine, CloudProvider } from "./extension-wire";
 
 /** How long a Reconnect pressed here is followed before it counts as failed (the hub's own wait is as long). */
 export const RECONNECT_WAIT_MS = 2 * 60_000;
@@ -40,18 +40,31 @@ export interface Watched {
   fell?: boolean;
   /** It has been on its way for longer than this page follows. */
   overdue?: boolean;
+  /** The provider answers that it has no such server (serverMissing). */
+  missing?: boolean;
+}
+
+/** Whether the provider itself can't find the server: deleted, or no longer the account's. The hub uses the same code
+ *  when no installed extension offers the provider, so only a provider that is installed and on (`providers`) counts. */
+export function serverMissing(cm: CloudMachine | null | undefined, providers: readonly CloudProvider[] | null): boolean {
+  const p = cm?.problem;
+  return p?.code === "not_found" && !!providers?.some((x) => x.id === p.provider && x.extension === p.extension);
 }
 
 /** `fell` only means something while the server is off: one that moved again since is on its way. */
 const fellBack = (cm: CloudMachine | null | undefined, watched: Watched) => !!watched.fell && (powerOf(cm) === "stopped" || powerOf(cm) === "preempted");
 
-/** `attempt` while it still says something. A refused start, or one whose answer was lost, is over once the server is on
+/** `attempt` while it still says something. A failed reconnect is over once the server is known not to run, or the hub
+ *  follows it again. A refused start, or one whose answer was lost, is over once the server is on
  *  its way or runs all the same: another window started it, or the lost request did. */
 export function liveAttempt(cm: CloudMachine | null | undefined, attempt: Attempt | null | undefined, watched: Watched = {}): Attempt | null {
   if (!attempt) return null;
-  if (attempt.kind !== "start" || attempt.state !== "refused") return attempt;
+  if (attempt.state !== "refused" && attempt.state !== "failed") return attempt;
   const power = powerOf(cm);
-  const moved = transitional(power) || power === "running" || power === "terminated" || (recoveryRunning(cm?.recovery) && !fellBack(cm, watched));
+  const followed = recoveryRunning(cm?.recovery) && !fellBack(cm, watched);
+  const moved = followed || (attempt.state === "failed"
+    ? power !== undefined && power !== "running" && power !== "unknown"
+    : transitional(power) || power === "running" || power === "terminated");
   return moved ? null : attempt;
 }
 
@@ -65,6 +78,7 @@ export function nextAction(cm: CloudMachine | null | undefined, online: boolean,
   if (online) return "none";
   const attempt = liveAttempt(cm, made, watched);
   if (attempt?.state === "asking" || attempt?.state === "waiting") return "wait";
+  if (watched.missing) return "check";
   const power = powerOf(cm);
   const following = recoveryRunning(cm?.recovery) && !fellBack(cm, watched);
   if (watched.overdue && (following || transitional(power))) return "check";
@@ -100,7 +114,8 @@ export function recoveryProgress(cm: CloudMachine | null | undefined, online: bo
   if (attempt?.state === "refused") return { step: 0, outcome: "failed", reason: attempt.failure.error, detail: attempt.failure.detail };
   if (attempt?.state === "asking") return { step: 0, outcome: "running" };
   if (fellBack(cm, watched) && recoveryRunning(rec)) {
-    return { step: 1, outcome: "failed", reason: t("machines-cloud.start_fell"), detail: cm?.host?.instance.state_detail?.split(" · ")[0] || undefined };
+    // no field says why: the provider's notes are shown as they are, and none of them is taken for the reason
+    return { step: 1, outcome: "failed", reason: t("machines-cloud.start_fell") };
   }
   switch (rec?.phase) {
     case "starting":
@@ -119,14 +134,14 @@ export function recoveryProgress(cm: CloudMachine | null | undefined, online: bo
 }
 
 /** The key of the sentence that says what to do next (machines-cloud.next_*). */
-export type NextKey = "online" | "start" | "reconnect" | "link" | "wait" | "slow" | "overdue" | "stopping" | "check" | "problem" | "gone";
+export type NextKey = "online" | "start" | "reconnect" | "link" | "wait" | "slow" | "overdue" | "stopping" | "check" | "problem" | "missing" | "gone";
 
 export function nextKey(cm: CloudMachine | null | undefined, online: boolean, attempt?: Attempt | null, watched: Watched = {}): NextKey {
   if (online) return "online";
   const next = nextAction(cm, online, attempt, watched);
   if (next === "wait") return powerOf(cm) === "stopping" ? "stopping" : cm?.recovery?.phase === "failed" && isStarting(powerOf(cm)) ? "slow" : "wait";
   if (next === "none") return "gone";
-  if (next === "check") return cm?.problem ? "problem" : watched.overdue ? "overdue" : "check";
+  if (next === "check") return watched.missing ? "missing" : cm?.problem ? "problem" : watched.overdue ? "overdue" : "check";
   // it runs and a try to connect already failed: pressing again alone may not help, so say what to look at
   if (next === "reconnect" && recoveryProgress(cm, online, attempt, watched).outcome === "failed") return "link";
   return next;

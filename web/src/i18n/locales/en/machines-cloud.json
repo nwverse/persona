@@ -120,6 +120,7 @@
   "reassign_none": "No work linked to a to-do on {machine} to reassign.",
   "next_slow": "The server is still starting, longer than usual. Once it runs, {machine} connects again, or you can reconnect it here.",
   "next_overdue": "This takes much longer than usual. Check again, or look in the provider's console.",
-  "start_fell": "The provider took the request, but the server didn't start.",
-  "reassign_gone": "Work on {machine} can't be reassigned: that needs it to reconnect. Create a new Agent on a computer above and give it the work again."
+  "start_fell": "The provider took the request, but the server didn't start. Look for a reason in the provider's notes above.",
+  "reassign_gone": "Work on {machine} can't be reassigned: that needs it to reconnect. Create a new Agent on a computer above and give it the work again.",
+  "next_missing": "The provider can't find this server: it was probably deleted, or the account changed. Start a new Agent on a computer that is available, or check again."
 }

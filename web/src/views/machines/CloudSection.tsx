@@ -42,7 +42,7 @@ import {
 } from "../../lib/cloud-hosts";
 import type { CloudBinding, CloudHost, CloudHostAction, CloudHosts, CloudMachine, CloudSnapshot } from "../../lib/extension-wire";
 import { isAbort } from "../../lib/api";
-import { currentCloud, powerOf } from "../../lib/cloud-recovery";
+import { currentCloud } from "../../lib/cloud-recovery";
 import { useScopedMachines, useScopedTodos } from "../../lib/current-assistant";
 import { offlineHandoffAgents } from "../../lib/machine-handoff";
 import { useMachineMetrics } from "../../lib/machine-metrics";
@@ -355,7 +355,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
               )}
             </div>
           )}
-          {away && <AwayWork source={machine} gone={powerOf(cm) === "terminated"} />}
+          {away && <AwayWork source={machine} gone={recovery.gone} />}
         </div>
       </div>
       {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={232} />}

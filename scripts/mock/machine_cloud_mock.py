@@ -7,9 +7,12 @@ takes `scenario` (which also starts over) and `speed` (seconds each phase lasts)
   ok              start, running, online (the default)
   no_capacity     the first start is refused with 503 capacity, the next one works
   lost            the server starts, but the answer is 504: nothing follows the start, and only Reconnect brings it back
+  lost_late       the same, and the provider still says "off" for a while
   slow            the hub stops waiting (a failed recovery) while the server still starts; Reconnect brings it back
   falls_back      the start is accepted, the server begins to start and is off again; the next start works
   gone            the server was deleted
+  missing         the provider can't find the server
+  not_installed   no installed extension offers the provider: the hub's code is the same as for missing
   never_connects  the instance runs but the computer stays offline; its next Reconnect brings it online
   unknown         the provider cannot tell the instance's state
   provider_off    the extension is switched off
@@ -28,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 ON = os.environ.get("MOCK_MACHINE_CLOUD") == "1"
 MID = "nas"
-SCENARIOS = ("ok", "no_capacity", "lost", "slow", "falls_back", "gone", "never_connects", "unknown", "provider_off")
+SCENARIOS = ("ok", "no_capacity", "lost", "lost_late", "slow", "falls_back", "gone", "missing", "not_installed", "never_connects", "unknown", "provider_off")
 PROVIDER = {"extension": "cloud-hosts", "id": "lightning", "name": "Lightning AI", "vendor": "lightning"}
 BINDING = {"machine_id": MID, "extension": "cloud-hosts", "provider": "lightning", "account": "default",
            "instance": "example-teamspace/example-studio", "bound_at": "2026-12-01T00:00:00Z",
@@ -107,6 +110,8 @@ def _phase(lang="en"):
     rec = {"phase": "starting", "started_at": s["started_at"]}
     if s["scenario"] == "falls_back" and s["starts"] == 1:
         return ("starting" if gone < s["speed"] else "stopped"), rec
+    if s["scenario"] == "lost_late":
+        return ("stopped" if gone < s["speed"] else "starting" if gone < 2 * s["speed"] else "running"), None
     if s["scenario"] == "lost":
         return ("starting" if gone < s["speed"] else "running"), None
     if s["scenario"] == "slow" and gone >= s["speed"]:
@@ -127,12 +132,16 @@ def _machine(lang="en"):
         return {"bound": True, "binding": dict(BINDING), "problem": {
             "extension": "cloud-hosts", "provider": "lightning", "provider_name": "Lightning AI", "code": "provider_off",
             "error": _hub(lang, "provider_off")}}
+    if _state["scenario"] in ("missing", "not_installed"):
+        return {"bound": True, "binding": dict(BINDING), "problem": {
+            "extension": "cloud-hosts", "provider": "lightning", "provider_name": "Lightning AI", "code": "not_found",
+            "error": _hub(lang, "not_found" if _state["scenario"] == "missing" else "no_provider")}}
     detail = _detail(state, lang)
     actions = {"stopped": ["start"], "running": ["stop"], "starting": ["stop"]}.get(state, [])
     out = {"bound": True, "binding": binding, "host": {
         **{k: BINDING[k] for k in ("extension", "provider", "provider_name", "vendor", "machine_id")},
         "instance": {"account": BINDING["account"], "id": BINDING["instance"], "display_name": BINDING["display_name"],
-                     "state": state, "state_detail": detail, "spec": {"size": "cpu-4"},
+                     "state": state, "state_detail": detail, **({} if state == "stopped" else {"spec": {"size": "cpu-4"}}),
                      "console_url": "https://lightning.ai/", "observed_at": _now()},
         "actions": [{"action": a, "safety": "confirm"} for a in actions]
         + [{"action": "sync_ip", "safety": "read"}, {"action": "console", "safety": "read"}]}}
@@ -173,7 +182,7 @@ def route(h, method, machines, push):
             h.send_json({"scenario": _state["scenario"], "requests": _state["requests"], "reconnects": _state["reconnects"]})
             return True
         if p == "/api/v1/extensions/-/cloud" and method == "GET":
-            h.send_json({"providers": [PROVIDER]})
+            h.send_json({"providers": [] if _state["scenario"] == "not_installed" else [PROVIDER]})
             return True
         if p == "/api/v1/extensions/-/cloud/bindings" and method == "GET":
             h.send_json({"bindings": [_machine()["binding"]]})
@@ -204,7 +213,7 @@ def route(h, method, machines, push):
                 h.send_json({"error": _hub(lang, "capacity"), "code": "capacity", "detail": "Lightning AI: " + ALERT}, 503)
                 return True
             _state.update(started=time.time(), started_at=_now())
-            if _state["scenario"] == "lost":
+            if _state["scenario"] in ("lost", "lost_late"):
                 h.send_json({"error": _hub(lang, "deadline"), "code": "deadline"}, 504)
                 return True
             out = _machine(lang)

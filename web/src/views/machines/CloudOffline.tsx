@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { cloudFailure, fetchMachineCloud, shouldPoll, type CloudFailure } from "../../lib/cloud-hosts";
-import { currentCloud, powerOf } from "../../lib/cloud-recovery";
+import { currentCloud } from "../../lib/cloud-recovery";
 import { isAbort } from "../../lib/api";
 import type { CloudMachine } from "../../lib/extension-wire";
 import type { Machine, MachineMetrics } from "../../lib/types";
@@ -76,7 +76,7 @@ export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHan
       <CloudNext machine={machine} cm={cm} recovery={recovery} more={more} />
       {cm?.problem && <FailureLine failure={{ code: cm.problem.code, error: t("machines-cloud.problem_line", { provider: cm.problem.provider_name, error: cm.problem.error }) }} />}
       <FailureLine failure={failure} />
-      {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} gone={powerOf(cm) === "terminated"} />}
+      {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} gone={recovery.gone} />}
     </div>
   );
 }

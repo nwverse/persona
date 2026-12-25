@@ -154,6 +154,21 @@ try {
           await context.close();
         }
         {
+          const { context, page } = await panel("?scenario=lost_late&speed=6");
+          await page.locator("[data-testid=cloud-recover]").click();
+          check(await reach(page, "done current todo"), `${tag}: a lost answer: looked at again until the server shows it`, await steps(page));
+          check(await reach(page, "done done done") && (await mock()).requests.length === 1, `${tag}: a lost answer: and no second start`, await steps(page));
+          await context.close();
+        }
+        for (const scenario of ["missing", "not_installed"]) {
+          const { context, page } = await panel(`?scenario=${scenario}`);
+          await page.waitForSelector("[data-testid=cloud-targets] [data-target]", { timeout: 20_000 });
+          const offered = await page.locator("[data-testid=cloud-section] [data-testid=handoff]").count();
+          check(offered === (scenario === "missing" ? 0 : 1), `${tag}: ${scenario}: ${scenario === "missing" ? "no hand-off that would fail" : "not taken for a deleted server"}`);
+          await show(page, `13-${scenario}`);
+          await context.close();
+        }
+        {
           const { context, page } = await panel("?scenario=slow&speed=4");
           await page.locator("[data-testid=cloud-recover]").click();
           await page.waitForFunction(() => /还在启动|still starting|まだ起動中/.test(document.querySelector("[data-testid=cloud-next-line]")?.textContent ?? ""), null, { timeout: 20_000 });
@@ -166,7 +181,7 @@ try {
           const { context, page } = await panel("?scenario=falls_back&speed=5");
           await page.locator("[data-testid=cloud-recover]").click();
           check(await reach(page, "done failed todo"), `${tag}: a start that fails after it was accepted fails its step`, await steps(page));
-          check(/No machines of this type/.test(await text(page, "cloud-why")), `${tag}: with the provider's reason`);
+          check(/No machines of this type/.test(await text(page, "cloud-quota")) && !/on_start/.test(await text(page, "cloud-why")), `${tag}: the reason is in the provider's notes, and no other note passes for it`);
           await show(page, "11-fell-back");
           await page.locator("[data-testid=cloud-recover]").click();
           check(await reach(page, "done done done"), `${tag}: and is started again on the same button`, await steps(page));

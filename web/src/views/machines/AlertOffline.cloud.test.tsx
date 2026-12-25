@@ -56,8 +56,8 @@ const until = async (ok: () => boolean) => {
 const $ = (sel: string) => document.body.querySelector<HTMLElement>(sel);
 const doButtons = () => [...document.querySelectorAll<HTMLButtonElement>('[data-part="do"] button')].map((b) => b.dataset.testid);
 
-function render(onReconnect = vi.fn(), machine = spot) {
-  act(() => root.render(<OfflineSection machine={machine} reason="timeout" onReconnect={onReconnect} onRedeploy={() => {}} />));
+function render(onReconnect = vi.fn(), machine = spot, onHandoff?: () => void) {
+  act(() => root.render(<OfflineSection machine={machine} reason="timeout" onReconnect={onReconnect} onRedeploy={() => {}} onHandoff={onHandoff} />));
   return onReconnect;
 }
 
@@ -200,6 +200,87 @@ describe("the offline sheet with a cloud host", () => {
     await tick(RECOVERY_POLL_MS * 2);
     expect(steps()).toEqual(["done", "done", "current"]);
     expect(calls.filter((c) => c.path === "/api/v1/machines/spot/reconnect").length).toBe(1);
+  });
+
+  it("offers no hand-off for a server its provider can't find, and does not take a missing extension for that", async () => {
+    const problem = { extension: "example-cloud", provider: "main", provider_name: "Example Cloud", code: "not_found", error: "Not here." };
+    for (const installed of [true, false]) {
+      resetCloudStore();
+      bind();
+      if (installed) routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [{ extension: "example-cloud", id: "main", name: "Example Cloud", vendor: "examplecloud" }] });
+      routes["GET /api/v1/machines/spot/cloud"] = () => json({ bound: true, binding, problem });
+      act(() => root.render(null));
+      render(vi.fn(), spot, () => {});
+      await until(() => !!$("[data-testid=cloud-next-line]"));
+      expect(!!$("[data-testid=handoff]"), `installed ${installed}`).toBe(!installed);
+      expect($("[data-testid=cloud-next-line]")?.textContent).toContain(t(installed ? "machines-cloud.next_missing" : "machines-cloud.next_problem", { machine: spot.name }));
+      expect(button()?.textContent).toBe(t("machines-cloud.check_again"));
+    }
+  });
+
+  it("keeps a failed reconnect's reason only while it holds, though the state was unknown when it was tried", async () => {
+    let state: CloudInstanceState = "unknown";
+    bind();
+    routes["GET /api/v1/machines/spot/cloud"] = () => json({ bound: true, binding, host: host([], state) });
+    routes["POST /api/v1/machines/spot/reconnect"] = () => json({ error: "No way in." }, 502);
+    render();
+    await until(() => !!button());
+    await act(async () => { $("[data-testid=cloud-connect]")!.click(); });
+    await tick(50);
+    expect($("[data-testid=cloud-why]")?.textContent).toContain("No way in.");
+    state = "starting";
+    await press();
+    expect(steps(), "no failure beside the waiting button").toEqual(["done", "current", "todo"]);
+    expect(button()?.disabled).toBe(true);
+    await tick(FOLLOW_LIMIT_MS + 60_000);
+    expect(button()?.textContent, "and the wait has its end").toBe(t("machines-cloud.check_again"));
+    const before = reads();
+    await tick(60_000);
+    expect(reads()).toBe(before);
+  });
+
+  it("still says why a start was refused when the state can't be read afterwards", async () => {
+    let asked = false;
+    bind();
+    routes["GET /api/v1/machines/spot/cloud"] = () => json({ bound: true, binding, host: host(asked ? [] : ["start"], asked ? "unknown" : "stopped") });
+    routes["POST /api/v1/machines/spot/cloud/actions"] = () => {
+      asked = true;
+      return json({ error: "No capacity now.", code: "capacity", detail: "try later" }, 503);
+    };
+    render();
+    await until(() => !!button());
+    await press();
+    expect($("[data-testid=cloud-next]")?.dataset.next).toBe("check");
+    expect($("[data-testid=cloud-why]")?.textContent).toBe("No capacity now.try later");
+  });
+
+  it("looks a few times after a lost answer, never asks for a second start, and gives up in the end", async () => {
+    for (const starts of [true, false]) {
+      let state: CloudInstanceState = "stopped";
+      let looks = -1;
+      calls = [];
+      bind();
+      routes["GET /api/v1/machines/spot/cloud"] = () => {
+        if (looks >= 0 && ++looks === 3 && starts) state = "starting";
+        return json({ bound: true, binding, host: host(state === "stopped" ? ["start"] : [], state) });
+      };
+      routes["POST /api/v1/machines/spot/cloud/actions"] = () => {
+        looks = 0;
+        return json({ error: "Too slow.", code: "deadline" }, 504);
+      };
+      act(() => root.render(null));
+      render();
+      await until(() => !!button());
+      await press();
+      expect(steps(), "not failed on the first look").toEqual(["current", "todo", "todo"]);
+      await tick(30_000);
+      expect(steps()).toEqual(starts ? ["done", "current", "todo"] : ["failed", "todo", "todo"]);
+      expect(calls.filter((c) => c.method === "POST").length).toBe(1);
+      if (starts) continue;
+      const before = reads();
+      await tick(60_000);
+      expect(reads(), "bounded").toBe(before);
+    }
   });
 
   it("gives an accepted start a moment to show, then says that the server did not start", async () => {

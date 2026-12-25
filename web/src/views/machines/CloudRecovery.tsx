@@ -5,8 +5,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { api, enc } from "../../lib/api";
-import { cloudFailure, lifecycleNotes, recoveryRunning, reloadCloud, runCloudAction, startAndReconnectRequest } from "../../lib/cloud-hosts";
-import { FOLLOW_LIMIT_MS, liveAttempt, nextAction, nextKey, powerOf, RECONNECT_WAIT_MS, RECOVERY_STEPS, recoveryProgress, START_HOLD_MS, type Attempt, type Watched } from "../../lib/cloud-recovery";
+import { cloudFailure, lifecycleNotes, lostAnswer, recoveryRunning, reloadCloud, runCloudAction, startAndReconnectRequest, useCloudStore } from "../../lib/cloud-hosts";
+import { FOLLOW_LIMIT_MS, liveAttempt, nextAction, nextKey, powerOf, RECONNECT_WAIT_MS, RECOVERY_STEPS, recoveryProgress, serverMissing, START_HOLD_MS, type Attempt, type Watched } from "../../lib/cloud-recovery";
 import type { CloudMachine } from "../../lib/extension-wire";
 import { rankTargets } from "../../lib/machine-capabilities";
 import { openNewAgent } from "../../lib/new-agent";
@@ -20,6 +20,9 @@ import { StateChip } from "./CloudParts";
 
 export const RECONNECT_LOOK_MS = 3_000;
 const SHOWN_TARGETS = 3;
+/** After a start whose answer was lost: how often its server is looked at again, and how many times. */
+export const LOST_LOOK_MS = 3_000;
+const LOST_LOOKS = 5;
 
 /** The press and what came of it. `read` reads the computer's host again, `onStarted` takes the start's answer. */
 export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
@@ -36,6 +39,10 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
   const [checking, setChecking] = useState(false);
   // whether this page saw it come back: an online computer shows its steps only then
   const [followed, setFollowed] = useState(false);
+  const { providers } = useCloudStore(false);
+  const missing = serverMissing(cm, providers);
+  const now = useRef(cm);
+  now.current = cm;
   const attempt = liveAttempt(cm, made, { fell });
   const power = powerOf(cm);
   const going = !!attempt || recoveryRunning(cm?.recovery);
@@ -64,7 +71,7 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
   }, [off, round]);
 
   // on its way, with nothing to press: not for ever
-  const onItsWay = !attempt && nextAction(cm, online, null, { fell }) === "wait";
+  const onItsWay = !attempt && nextAction(cm, online, null, { fell, missing }) === "wait";
   useEffect(() => {
     setOverdue(false);
     if (!onItsWay) return;
@@ -111,8 +118,9 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
     }
   };
 
+  const watched: Watched = { fell, overdue, missing };
   const press = async () => {
-    const next = nextAction(cm, online, attempt, { fell, overdue });
+    const next = nextAction(cm, online, attempt, watched);
     if (next === "check") {
       setRound((n) => n + 1);
       setChecking(true);
@@ -133,15 +141,22 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
         setRound((n) => n + 1);
         void reloadCloud();
       } catch (e) {
-        await read(); // it may have started all the same (another window, a lost answer): look before saying it failed
-        if (live.current) setAttempt({ kind: "start", state: "refused", failure: cloudFailure(e) });
+        // it may have started all the same (another window, a lost answer): look before saying it failed, and after a lost
+        // answer a few times more, since a provider may need a moment to show it. The start itself is not sent again.
+        const refused: Attempt = { kind: "start", state: "refused", failure: cloudFailure(e) };
+        await read();
+        for (let i = 0; i < LOST_LOOKS && lostAnswer(refused.failure) && live.current; i++) {
+          await new Promise((next) => setTimeout(next, LOST_LOOK_MS));
+          if (!live.current || !liveAttempt(now.current, refused)) break;
+          await read();
+        }
+        if (live.current) setAttempt(refused);
       }
       return;
     }
     if (next === "reconnect") await connect();
   };
-  const watched: Watched = { fell, overdue };
-  return { attempt, watched, checking, followed, press, connect };
+  return { attempt, watched, gone: missing || power === "terminated", checking, followed, press, connect };
 }
 
 export type Recovery = ReturnType<typeof useCloudRecovery>;
@@ -194,6 +209,7 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
   const failed = progress.outcome === "failed";
   // a Reconnect tried while nobody can say whether the server runs must not tick off a start nobody saw
   const blind = !online && attempt?.kind === "reconnect" && powerOf(cm) !== "running";
+  const showSteps = (progress.step >= 0 || next === "start") && next !== "check" && !blind;
   const why = (
     <span className="mt-0.5 block text-label" role="alert" data-testid="cloud-why">
       <span className="block break-words">{progress.reason || t("machines-cloud.failed_connect", { machine: machine.name })}</span>
@@ -221,8 +237,8 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
           {more}
         </div>
       )}
-      {blind && failed && <p className="mt-2 text-label text-red">{why}</p>}
-      {(progress.step >= 0 || next === "start") && next !== "check" && !blind && (
+      {!showSteps && failed && <p className="mt-2 text-label text-red">{why}</p>}
+      {showSteps && (
         <div className="mt-3" role="status" data-testid="cloud-recovery" data-outcome={progress.outcome} data-step={progress.step}>
           <Steps
             steps={RECOVERY_STEPS.map((key, i) => ({ key, label: t(`machines-cloud.step_${key}`), note: failed && i === progress.step ? why : undefined }))}
@@ -239,7 +255,7 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
 }
 
 /** The computers that can take work while this one is away, best first; each starts a new Agent there, and `onHandoff`
- *  moves the work already on this one once it reconnects. A computer whose server was deleted (`gone`) never will. */
+ *  moves the work already on this one once it reconnects. A computer whose server is `gone` (deleted, or nowhere to be found) never will. */
 export function CloudTargets({ source, machines, metrics, launcherIssues, onHandoff, gone }: {
   source: Machine;
   gone?: boolean;

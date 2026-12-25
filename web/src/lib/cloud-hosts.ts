@@ -73,6 +73,12 @@ export function cloudFailure(e: unknown): CloudFailure {
   return { code: "", error: errorText(e) };
 }
 
+/** Whether a failed write may have reached the provider all the same: the answer was late or lost, or the extension failed
+ *  without a reason of its own. A refusal in the provider's or the hub's vocabulary was decided. */
+export function lostAnswer(f: CloudFailure): boolean {
+  return ["", "deadline", "plugin_failed"].includes(f.code) && !(f.status && f.status >= 400 && f.status < 500);
+}
+
 const FALLBACK_CODES = new Set(["provider_off", "not_signed_in", "plugin_failed", "deadline", "capacity", "rate_limited", "already_bound", "not_bound", "unsupported", "invalid_state", "refused", "read_only"]);
 
 function fallbackError(code: string): string {
