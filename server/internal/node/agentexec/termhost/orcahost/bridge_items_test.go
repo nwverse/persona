@@ -133,7 +133,7 @@ func TestCatchUpBringsRowsWrittenAgain(t *testing.T) {
 	var app reader
 	first := c.page(`{"turns":2}`)
 	app.take(first)
-	if first.ToSeq != 93 || first.History != "orca:ep-1" || first.HasMore == nil || *first.HasMore || first.FromSeq != nil || first.MoreAfter ||
+	if first.ToSeq != 93 || first.History != "orca:ep-1.items2" || first.HasMore == nil || *first.HasMore || first.FromSeq != nil || first.MoreAfter ||
 		first.CommittedToSeq == nil || *first.CommittedToSeq != first.ToSeq {
 		t.Fatalf("newest page %+v", first)
 	}
@@ -518,7 +518,7 @@ func TestStretchOpensAFold(t *testing.T) {
 		}
 		folds++
 		got := c.page(`{"from_seq":%d,"through_seq":%d}`, it.Seq, it.Fold.ThroughSeq)
-		if got.More == nil || *got.More || got.History != "orca:ep-1" {
+		if got.More == nil || *got.More || got.History != "orca:ep-1.items2" {
 			t.Fatalf("stretch %+v", got)
 		}
 		same(t, "a fold", got.Items, slices.DeleteFunc(slices.Clone(whole), func(w proto.Item) bool { return w.Seq < it.Seq || w.Seq > it.Fold.ThroughSeq }))
@@ -643,12 +643,12 @@ func TestRewoundChatIsAnotherHistory(t *testing.T) {
 		return c.j.History(p)
 	})
 	page := c.page(`{"turns":30}`)
-	if !rewound || page.History != "orca:ep-2" || page.History == before.History {
+	if !rewound || page.History != "orca:ep-2.items2" || page.History == before.History {
 		t.Fatalf("history %q after %q", page.History, before.History)
 	}
 	want := c.all()
 	same(t, "the rewound chat", page.Items, want[len(want)-30*7:])
-	if gone := c.page(`{"after_seq":%d}`, before.ToSeq); len(gone.Items) != 0 || gone.ToSeq >= before.ToSeq || gone.History != "orca:ep-2" {
+	if gone := c.page(`{"after_seq":%d}`, before.ToSeq); len(gone.Items) != 0 || gone.ToSeq >= before.ToSeq || gone.History != "orca:ep-2.items2" {
 		t.Fatalf("a catch-up from the old history %+v", gone)
 	}
 }
@@ -744,6 +744,8 @@ func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 		return b
 	}())
 	c.j.Write("r1", said("reasoning", "Hm."))
+	c.j.Write("mail", said("user", mailFrom("Release lead", "The notes")))
+	c.j.Write("none", said("assistant", "NO_REPLY"))
 	c.j.Write("tool:c1", called("c1", "execute", `{"command":"npm test"}`, "completed", ended("ok", 0)))
 	c.j.Write("tool:c2", called("c2", "edit_file", `{"file_path":"/w/app/main.go","old_string":"80","new_string":"8080"}`, "failed"))
 	c.j.Write(changeID("c2", "/w/app/main.go"), changed("/w/app/main.go", acpDiff))
@@ -751,8 +753,8 @@ func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 	c.j.WriteAs("agent-1", "x", said("assistant", "A subagent's words"))
 	c.j.Write("s1", status("compaction", nil))
 	c.j.Write("b1", system(body{"type": "text", "text": "x"}, body{"type": "background-task", "taskId": "t", "kind": "command", "state": "done", "label": "make"}))
-	c.j.Write("pic", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "text", "text": "Like this"}, body{"type": "image-ref", "path": "/home/example/shot.png"}}})
-	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done."}, body{"type": "chart", "spec": body{}},
+	c.j.Write("pic", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "text", "text": "[Orca: you have no live work now.]\n\nLike this"}, body{"type": "image-ref", "path": "/home/example/shot.png"}}})
+	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done.\n\nNO_REPLY"}, body{"type": "chart", "spec": body{}},
 		body{"type": "tool-call", "name": "execute", "input": body{"command": "npm test"}}, body{"type": "tool-result", "output": "ok"}}})
 	c.j.Write("tool:c3", called("c3", "execute", `{"command":"npm run format"}`, "completed", ended("", 0)))
 	c.j.Write(changeID("c3", "/w/app/main.go"), changed("/w/app/main.go", acpDiff)) // a command's change is an edit beside it, as in the chat

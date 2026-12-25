@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // sessionsPush is the runtime.sessions notification envelope.
@@ -148,6 +149,7 @@ type Bridge struct {
 	activityHost    string
 	readChanged     chan struct{}
 	heads           map[string]*orcaHead  // by Orca session id
+	ends            map[string]restEnd    // how the chats at rest ended (journal_end.go), by Orca session id; owned by the poller
 	asks            map[string]*orcaAsk   // by orcaPromptKey
 	sends           map[string]orcaSend   // client_msg_id → how it was first sent (a retry replays that operation)
 	queues          map[string]*orcaQueue // by Orca session id (bridge_queue.go)
@@ -208,7 +210,7 @@ type orcaAsk struct {
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
 	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
-		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
+		heads: map[string]*orcaHead{}, ends: map[string]restEnd{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
 		wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
 }
 
@@ -327,6 +329,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 				targets[c.orca] = target
 			}
 		}
+		b.putEnd(ctx, c, row)
 		if launches && slices.Contains(agents, c.agent) && slices.Contains(orcaChatProviders, c.agent) {
 			row.Launcher = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
 		}
@@ -340,6 +343,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 			waiting[c.orca] = persona
 		}
 	}
+	maps.DeleteFunc(b.ends, func(orca string, _ restEnd) bool { return !open[orca] })
 	started, startedOrca := b.startedRows(orcaOf, now)
 	for i, row := range started {
 		rows = append(rows, row)
@@ -601,8 +605,14 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 	if parent := Parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); parent != "" {
 		row.ParentSpaceID = orcawire.SpaceID(parent) // folds under its parent worktree like the terminals' sessions (#2073)
 	}
-	if c.row != nil && c.row.LastAssistantMessage != "" {
-		row.LastText = b.local.Preview(c.row.LastAssistantMessage)
+	if c.row != nil {
+		words, pages := transcript.OrcaVisuals(c.row.LastAssistantMessage)
+		if words, _ = transcript.ReadOrcaReply(words); words == "" && len(pages) > 0 {
+			words = visualNames(pages)
+		}
+		if words != "" {
+			row.LastText = b.local.Preview(words)
+		}
 	}
 	if o := h.opts; o != nil {
 		if mode := orcaRowMode(o); mode != "" {

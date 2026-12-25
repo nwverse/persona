@@ -80,6 +80,7 @@ type oneNode struct {
 	t       *testing.T
 	home    string
 	hub     *rpc.Peer
+	rt      *rpc.Peer
 	mu      sync.Mutex
 	changed chan struct{} // closed at each push, then replaced
 	rows    map[string]proto.Session
@@ -186,10 +187,16 @@ func start(t *testing.T, home string, rows []map[string]any) *oneNode {
 	if err := rt.Call(ctx, "runtime.hello", map[string]any{"runtime": "chats", "name": "Chats", "version": "test", "caps": map[string]any{"send": true}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
-		t.Fatal(err)
-	}
+	o.rt = rt
+	o.push(rows)
 	return o
+}
+
+func (o *oneNode) push(rows []map[string]any) {
+	o.t.Helper()
+	if err := o.rt.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
+		o.t.Fatal(err)
+	}
 }
 
 // until waits for done, looked at again at each push and every few milliseconds.
@@ -351,5 +358,65 @@ func TestOwnerLinesOfAnOrcaChat(t *testing.T) {
 				t.Errorf("the owner's words: %+v", l)
 			}
 		})
+	}
+}
+
+// A runtime chat whose content is Orca's journal (no transcript on disk) carries quiet_end, said_at, asks and
+// asks_read straight from the bridge to the hub through node normalization, including when a long standing reply is
+// clipped and when a later turn ends with words again.
+func TestJournalRowQuietEndReachesHub(t *testing.T) {
+	home := newHome(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	said, end, readAt := now.Add(-5*time.Minute), now.Add(-time.Minute), now.Add(-3*time.Minute)
+	longAnswered := strings.Repeat("All checks passed. ", 15) + "Ship it on Friday?"
+
+	const (
+		agyID      = "aaaaaaaa-0000-4000-8000-0000000000d1"
+		answeredID = "aaaaaaaa-0000-4000-8000-0000000000d2"
+		codexID    = "aaaaaaaa-0000-4000-8000-0000000000d3"
+		idleID     = "aaaaaaaa-0000-4000-8000-0000000000d4"
+	)
+	rows := []map[string]any{
+		{"session_id": agyID, "agent": "antigravity", "agent_label": "Antigravity", "status": "done", "cwd": "/w/app",
+			"updated_at": end, "rev": end.UnixMilli(), "last_text": ask, "asks": "Ship it on Friday?", "asks_read": true,
+			"quiet_end": true, "said_at": said},
+		{"session_id": answeredID, "agent": "grok", "agent_label": "Grok", "status": "done", "cwd": "/w/app",
+			"updated_at": end, "rev": end.UnixMilli(), "last_text": longAnswered, "asks_read": true,
+			"quiet_end": true, "said_at": said},
+		{"session_id": codexID, "agent": "codex", "codex_thread": threadID, "status": "done", "cwd": "/w/app",
+			"updated_at": end, "rev": end.UnixMilli(), "last_text": ask, "asks": "Ship it on Friday?", "asks_read": true,
+			"quiet_end": true, "said_at": said},
+		{"session_id": idleID, "agent": "antigravity", "agent_label": "Antigravity", "status": "idle", "cwd": "/w/app",
+			"updated_at": end, "rev": end.UnixMilli(), "last_text": ask, "asks_read": true,
+			"quiet_end": true, "said_at": said, "runtime_read_at": readAt},
+	}
+	o := start(t, home, rows)
+
+	s := o.row(agyID, func(s proto.Session) bool { return s.QuietEnd() })
+	if s.LastText != ask || s.Asks != "Ship it on Friday?" || !s.AsksRead || !s.SaidAt().Equal(said) || !s.UpdatedAt.Equal(end) || s.Status != proto.StatusDone {
+		t.Fatalf("antigravity quiet end: %+v %+v", s, s.Hierarchy)
+	}
+	ans := o.row(answeredID, func(s proto.Session) bool { return s.QuietEnd() })
+	if ans.Asks != "" || !ans.AsksRead || !ans.SaidAt().Equal(said) || len(ans.LastText) >= len(longAnswered) {
+		t.Fatalf("answered long standing reply: asks %q read %v saidAt %v len %d", ans.Asks, ans.AsksRead, ans.SaidAt(), len(ans.LastText))
+	}
+	cx := o.row(codexID, func(s proto.Session) bool { return s.QuietEnd() })
+	if cx.LastText != ask || cx.Asks != "Ship it on Friday?" || !cx.AsksRead || !cx.SaidAt().Equal(said) {
+		t.Fatalf("codex without rollout: %+v %+v", cx, cx.Hierarchy)
+	}
+	idle := o.row(idleID, func(s proto.Session) bool { return s.QuietEnd() })
+	if idle.Status != proto.StatusIdle || !idle.SaidAt().Equal(said) || !idle.RuntimeReadAt().Equal(readAt) {
+		t.Fatalf("idle quiet end: %+v %+v", idle, idle.Hierarchy)
+	}
+
+	// A later turn with real words clears quiet_end and said_at, and reaches the hub.
+	after := now
+	o.push([]map[string]any{
+		{"session_id": agyID, "agent": "antigravity", "agent_label": "Antigravity", "status": "done", "cwd": "/w/app",
+			"updated_at": after, "rev": after.UnixMilli(), "last_text": "Written."},
+	})
+	cleared := o.row(agyID, func(s proto.Session) bool { return !s.QuietEnd() && s.LastText == "Written." })
+	if !cleared.SaidAt().IsZero() || cleared.Asks != "" || cleared.AsksRead {
+		t.Fatalf("after real answer: %+v %+v", cleared, cleared.Hierarchy)
 	}
 }
