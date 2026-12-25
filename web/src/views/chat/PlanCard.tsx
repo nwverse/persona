@@ -8,6 +8,9 @@ import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useMemo, 
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { spinStyle } from "../../lib/busy-motion";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { projectUIPlacements, webUIPlacementScope } from "../../lib/ui-placements-projection";
+import { PHONE, useMedia } from "../../lib/viewport";
 import type { Segment } from "../../lib/turns";
 import { isPlanOfTwo, planProgress, type PlanList, type PlanStepAnchor, type Todo, type WorkGroupNode } from "../../lib/work-groups";
 import { cx, EASE, EXIT_MS, useExit } from "../../ui/atoms";
@@ -15,7 +18,7 @@ import { Icon } from "../../ui/icons";
 import { MOVE_MS } from "../../ui/motion";
 import { useEscapeClose } from "../../ui/overlay";
 import { useChatContext } from "./chat-context";
-import { landOnStepDom, planStepAnchors } from "./plan-step-anchors";
+import { restorePlanFocus, landOnStepDom, planStepAnchors } from "./plan-step-anchors";
 import type { WorkProps } from "./WorkGroup";
 
 // ── the marks (cindy's Circle, CircleCheck and loader arc: the icon library's circle, circle-check, loader-circle) ──
@@ -88,6 +91,27 @@ const SCREEN_MARGIN = 16;
 /** Below a chip it opens downwards while this much of the window is left under it, else upwards: the list scrolls
  *  past 280 (max-h-70) plus its padding. */
 const ROOM_BELOW = 300;
+const PROCESS_BLOCKS_REGION = "core/message.process-blocks";
+const WORK_STEPS_BLOCK = "core/message.work-steps";
+const THINKING_BLOCK = "core/message.thinking-block";
+
+/** Which process blocks actually render in this host (the same governed projection SegmentView reads). The chip can be
+ *  drawn by the work block, or by the separate thinking block when work steps are hidden and the turn has nonempty
+ *  thinking; call targets need mounted work nodes, while planId targets need the chip surface itself. */
+function useProcessBlockVisibility(): { workStepsVisible: boolean; thinkingVisible: boolean } {
+  const placements = usePublicUIPlacements();
+  const compactViewport = useMedia(PHONE);
+  return useMemo(() => {
+    if (!placements) return { workStepsVisible: true, thinkingVisible: true };
+    const region = projectUIPlacements(
+      placements.layout,
+      placements.recommendation,
+      webUIPlacementScope(compactViewport ? "compact" : "regular"),
+    ).find((bucket) => bucket.region_id === PROCESS_BLOCKS_REGION);
+    const visible = (id: string) => region?.entries?.find((entry) => entry.id === id)?.visibility !== "hidden";
+    return { workStepsVisible: visible(WORK_STEPS_BLOCK), thinkingVisible: visible(THINKING_BLOCK) };
+  }, [placements, compactViewport]);
+}
 
 /** Where the flyout goes, on screen, and the band from it to what opened it (hover only). */
 interface Place {
@@ -172,10 +196,13 @@ interface Trigger {
  *  non-modal dialog on the overlay Escape stack (Esc closes only the topmost overlay, and the chat's Esc, which stops a
  *  running turn, leaves it be: ChatView looks for one). `onClose` adds the flyout's ✕ (Close Plan). `live`: the turn
  *  runs, so the step in progress turns. */
-function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, anchor, hover, children }: {
+function PlanReveal({ todos, anchors, resolveAnchors, canJumpPlan, canJumpCall, onSelectStep, live, onClose, anchor, hover, children }: {
   todos: Todo[];
   anchors?: ReadonlyArray<PlanStepAnchor | undefined>;
+  /** Resolves transcript anchors only while the flyout is open; closed triggers pay no history scan. */
+  resolveAnchors?: () => ReadonlyArray<PlanStepAnchor | undefined> | undefined;
   canJumpPlan?: boolean;
+  canJumpCall?: boolean;
   onSelectStep?: (anchor: PlanStepAnchor, origin: HTMLElement | null) => void;
   live?: boolean;
   onClose?: () => void;
@@ -193,6 +220,12 @@ function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, 
   const [mode, setMode] = useState<Reveal>("closed");
   const revealed = mode !== "closed";
   const pinned = mode === "pinned";
+  const [lazyAnchors, setLazyAnchors] = useState<ReadonlyArray<PlanStepAnchor | undefined> | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!revealed || !resolveAnchors) return;
+    setLazyAnchors(resolveAnchors());
+  }, [revealed, resolveAnchors]);
+  const shownAnchors = resolveAnchors ? lazyAnchors : anchors;
   const exit = useExit(revealed, EXIT_MS.card, () => [card.current?.animate([{ opacity: 1 }, { opacity: 0 }], { duration: EXIT_MS.card, easing: "ease-in", fill: "forwards" })]);
   const place = useFlyoutPlace(exit.mounted, trigger, anchor);
   useEscapeClose(pinned, () => setMode("closed"));
@@ -234,7 +267,12 @@ function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, 
   };
   const onExpand = (stepAnchor: PlanStepAnchor) => {
     setMode("closed");
-    onSelectStep?.(stepAnchor, trigger.current);
+    const origin = trigger.current;
+    // The selected button unmounts with the flyout. Keep focus on the still-mounted trigger while the jump lands, then
+    // move it to the target when that target is focusable.
+    origin?.focus();
+    onSelectStep?.(stepAnchor, origin);
+    restorePlanFocus(stepAnchor, origin);
   };
   const onStepKeyDown = (stepAnchor: PlanStepAnchor) => (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -290,8 +328,13 @@ function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, 
                 )}
                 <div className={cx("flex max-h-70 flex-col gap-0.5 overflow-y-auto overscroll-contain py-2.5 pl-2", onClose ? "pr-9" : "pr-2")} data-plan-list>
                   {todos.map((todo, i) => {
-                    const stepAnchor = anchors?.[i] ?? todo.anchor;
-                    const jumpable = Boolean(onSelectStep && stepAnchor && (stepAnchor.call || (stepAnchor.planId && canJumpPlan)));
+                    const stepAnchor = shownAnchors?.[i] ?? todo.anchor;
+                    const callReachable = canJumpCall !== false;
+                    const jumpable = Boolean(
+                      onSelectStep &&
+                        stepAnchor &&
+                        ((stepAnchor.call && callReachable) || (stepAnchor.planId && canJumpPlan)),
+                    );
                     if (jumpable && stepAnchor) {
                       const jumpLabel = t("chat-plancard.jump_step", { step: todo.content });
                       return (
@@ -302,7 +345,7 @@ function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, 
                           onKeyDown={onStepKeyDown(stepAnchor)}
                           aria-label={jumpLabel}
                           title={jumpLabel}
-                          className="flex h-7.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[8px] px-1.5 text-left transition-colors duration-150 hover:bg-tool-hover focus-visible:bg-tool-hover focus-visible:outline-offset-[-2px] active:bg-hover motion-reduce:transition-none"
+                          className="flex h-7.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-control px-1.5 text-left transition-colors duration-150 hover:bg-tool-hover focus-visible:bg-tool-hover focus-visible:outline-offset-[-2px] active:bg-hover motion-reduce:transition-none"
                           data-todo={todo.status}
                           data-plan-step-jump="true"
                           data-plan-anchor={stepAnchor.call ?? stepAnchor.planId}
@@ -339,12 +382,16 @@ function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, 
  *  watches (latest-plan.ts usePlanOutOfView). */
 export function PlanChip({ id, plan, live, segs }: { id: string; plan: PlanList; live: boolean; segs?: readonly Segment[] }) {
   const { scope, jumpToCall } = useChatContext();
+  const { workStepsVisible } = useProcessBlockVisibility();
   // the chip comes (with PlanHead, after the watch started) and goes in place of a header of the same size: say so
   useEffect(() => {
     chipMoved();
     return chipMoved;
   }, [id]);
-  const anchors = useMemo(() => (segs ? planStepAnchors(segs, { ...plan, id }) : undefined), [segs, plan, id]);
+  const resolveAnchors = useCallback(
+    () => (segs ? planStepAnchors(segs, { ...plan, id }) : undefined),
+    [segs, plan, id],
+  );
   const onSelectStep = useCallback(
     (stepAnchor: PlanStepAnchor, origin: HTMLElement | null) => {
       if (stepAnchor.call && jumpToCall) {
@@ -360,7 +407,7 @@ export function PlanChip({ id, plan, live, segs }: { id: string; plan: PlanList;
   const total = plan.total || own.total;
   const step = plan.step ?? own.step;
   return (
-    <PlanReveal todos={plan.todos} anchors={anchors} canJumpPlan onSelectStep={onSelectStep} live={live} anchor="trigger">
+    <PlanReveal todos={plan.todos} resolveAnchors={resolveAnchors} canJumpCall={workStepsVisible} canJumpPlan onSelectStep={onSelectStep} live={live} anchor="trigger">
       {(tr) => (
         <button
           ref={tr.ref}
@@ -531,7 +578,17 @@ export function PlanPill({ todos, total, step, live, onClose, planId, segs, scop
   onJumpPlan?: (planId: string) => void;
   hasPlanChip?: boolean;
 }) {
-  const anchors = useMemo(
+  const { workStepsVisible, thinkingVisible } = useProcessBlockVisibility();
+  // Without loaded segments (standalone callers), the host's `hasPlanChip` alone decides. In the chat the chip is drawn
+  // by the work block, or by the thinking block of the newest exchange when work steps are hidden (SegmentView
+  // thinkingProps); planId jumps target that real chip, so the thinking surface must be present too.
+  const lastSegHasThinking = useMemo(() => {
+    if (!segs) return true;
+    const last = segs[segs.length - 1];
+    return Boolean(last?.steps.some((step) => step.kind === "thinking" && step.item.text?.trim()));
+  }, [segs]);
+  const chipSurfaceVisible = workStepsVisible || (thinkingVisible && lastSegHasThinking);
+  const resolveAnchors = useCallback(
     () => (segs ? planStepAnchors(segs, { id: planId, todos, done: 0, total: total ?? todos.length }) : undefined),
     [segs, planId, todos, total],
   );
@@ -555,7 +612,17 @@ export function PlanPill({ todos, total, step, live, onClose, planId, segs, scop
   const p = { total: total ?? own.total, step: step ?? own.step };
   return (
     <div className="flex justify-center">
-      <PlanReveal todos={todos} anchors={anchors} canJumpPlan={Boolean(hasPlanChip)} onSelectStep={onSelectStep} live={live} onClose={onClose} anchor="column" hover>
+      <PlanReveal
+        todos={todos}
+        resolveAnchors={resolveAnchors}
+        canJumpCall={workStepsVisible}
+        canJumpPlan={Boolean(hasPlanChip) && chipSurfaceVisible}
+        onSelectStep={onSelectStep}
+        live={live}
+        onClose={onClose}
+        anchor="column"
+        hover
+      >
         {(tr) => (
           <button
             ref={tr.ref}

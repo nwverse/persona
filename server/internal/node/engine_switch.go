@@ -721,7 +721,7 @@ func (n *Node) engineSwitched(ctx context.Context, c *engineCarry, newID string)
 func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID string, old bool) {
 	p := c.plan
 	recorded := n.state.update(newID, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly
+		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly, v.BoundaryConstraints = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly, proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
 		if p.to == "codex" && c.ps.Model != "" && v.Model == "" {
 			v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
 		}

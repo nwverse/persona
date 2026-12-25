@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -330,5 +331,54 @@ func TestHostToolsHonorDisabledContributionSwitch(t *testing.T) {
 	}
 	if known, _ := h.ToolAccess(healthhost.TellListTool); !known {
 		t.Fatal("re-enabled host contribution must be offered again")
+	}
+}
+
+// TestHostContributionEnabledOnlyHonorsDeclaredItems covers the 0.1.0 -> 0.1.1 upgrade regression: a stored
+// mcp_tools/<name> disable key suppresses the host offer only while the installed full manifest still declares that
+// item. Once the upgraded manifest drops the item, the stale key has no effect (docs/extensions/extensions.md,
+// "Turning contributions on and off").
+func TestHostContributionEnabledOnlyHonorsDeclaredItems(t *testing.T) {
+	name := healthhost.DeviceToolNames()[0]
+	key := extension.ContributionKey(mcpToolsPoint, name)
+
+	declared, err := extension.Parse([]byte(healthManifestWithTools(runtime.GOOS + "-" + runtime.GOARCH)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(declared.Items(mcpToolsPoint), name) {
+		t.Fatalf("test manifest must declare %s", name)
+	}
+
+	disabled := &extension.Extension{
+		Record: extension.Record{DisabledContributions: []string{key}},
+		Full:   declared,
+	}
+	if hostContributionEnabled(disabled, name) {
+		t.Fatal("a declared mcp_tools item carrying a stored disable key must be suppressed")
+	}
+
+	enabled := &extension.Extension{Full: declared}
+	if !hostContributionEnabled(enabled, name) {
+		t.Fatal("a declared mcp_tools item without a disable key must stay offered")
+	}
+
+	raw, err := os.ReadFile("../../../extensions/health/persona-extension.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := extension.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(upgraded.Items(mcpToolsPoint), name) {
+		t.Fatalf("the published Health manifest must no longer declare %s", name)
+	}
+	staleKey := &extension.Extension{
+		Record: extension.Record{DisabledContributions: []string{key}},
+		Full:   upgraded,
+	}
+	if !hostContributionEnabled(staleKey, name) {
+		t.Fatal("a disable key for an mcp_tools item removed by the upgrade must have no effect")
 	}
 }

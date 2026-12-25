@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlanSnapshot } from "../../lib/plan-snapshot-wire";
 import type { Item, PlanInfo } from "../../lib/types";
-import type { Segment, UserMessage } from "../../lib/turns";
+import { segments, type Segment, type UserMessage } from "../../lib/turns";
 import type { Todo } from "../../lib/work-groups";
 import { emptyTaskIndex } from "../../lib/tasks";
 import { ChatContext, type ChatContextValue } from "./chat-context";
@@ -20,6 +20,28 @@ import { useEscapeClose } from "../../ui/overlay";
 import { hasPlanCallInSegments, latestPlan, usePlanClosed, withSessionPlan } from "./latest-plan";
 import { PlanChip, PlanPill } from "./PlanCard";
 import { planStepAnchors } from "./plan-step-anchors";
+
+const anchorResolveCalls = vi.hoisted(() => ({ count: 0 }));
+const placementState = vi.hoisted(() => ({ value: undefined as unknown }));
+
+vi.mock("./plan-step-anchors", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./plan-step-anchors")>();
+  return {
+    ...actual,
+    planStepAnchors: (...args: Parameters<typeof actual.planStepAnchors>) => {
+      anchorResolveCalls.count += 1;
+      return actual.planStepAnchors(...args);
+    },
+  };
+});
+
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/ui-placements-client")>();
+  return {
+    ...actual,
+    usePublicUIPlacements: () => placementState.value,
+  };
+});
 import { SegmentView } from "./SegmentView";
 import { initI18n, t } from "../../i18n";
 import startupNamespaces from "../../i18n/startup-namespaces.json";
@@ -44,6 +66,7 @@ let root: Root;
 const render = (ui: React.ReactNode) => act(() => root.render(ui));
 
 beforeEach(() => {
+  placementState.value = undefined;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -66,6 +89,34 @@ const enter = (el: Element) => act(() => el.dispatchEvent(new MouseEvent("mouseo
 const leave = (el: Element) => act(() => el.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
 const press = (el: Element) => act(() => el.dispatchEvent(new Event("pointerdown", { bubbles: true })));
 const key = (k: string, at: Element = document.body) => act(() => at.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })));
+
+const PROCESS_BLOCKS_REGION = "core/message.process-blocks";
+const WORK_STEPS_BLOCK = "core/message.work-steps";
+const PROCESS_BLOCK_IDS = [
+  "core/message.thinking-block",
+  WORK_STEPS_BLOCK,
+  "core/message.answer-body",
+  "core/message.turn-sources",
+  "core/message.turn-changes",
+];
+/** Governs `core/message.work-steps` hidden while the other blocks keep their default pinned visibility. */
+const setWorkStepsHiddenPlacements = () => {
+  const baselineEntries = PROCESS_BLOCK_IDS.map((id) => ({ id, visibility: "pinned" as const, binding: { hosts: ["web"] } }));
+  placementState.value = {
+    layout: {
+      owner: { kind: "hub_public", hub_scope: "test", manager_id: "assistant" },
+      revision: "rev-test",
+      baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }],
+      overrides: [{
+        scope: "web:regular",
+        region_id: PROCESS_BLOCKS_REGION,
+        entries: [{ id: WORK_STEPS_BLOCK, visibility: "hidden" as const, binding: { hosts: ["web"] } }],
+        order: PROCESS_BLOCK_IDS,
+      }],
+    },
+    recommendation: { digest: "digest-test", baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }] },
+  };
+};
 
 describe("the plan chip", () => {
   const plan = { todos, done: 2, total: 5 };
@@ -757,6 +808,73 @@ describe("planStepAnchors", () => {
     const plan = latestPlan(segs)!;
     expect(planStepAnchors(segs, plan)).toEqual([{ planId: "f-only#0" }, undefined]);
   });
+
+  it("does not scan loaded history for the synthetic session-plan fallback", () => {
+    const base = Array.from({ length: 20 }, (_, i) => seg(`s${i}`, [
+      tw(`t${i}#0`, `c-${i}`, [{ content: "别的计划", status: "completed" }]),
+    ]));
+    const accessed = new Set<PropertyKey>();
+    const history = new Proxy(base, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) accessed.add(property);
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const sessionPlan = {
+      id: "session-plan",
+      done: 1,
+      total: 3,
+      todos: [
+        { content: "已完成", status: "completed" as const },
+        { content: "进行中", status: "in_progress" as const },
+        { content: "未开始", status: "pending" as const },
+      ],
+    };
+
+    expect(planStepAnchors(history, sessionPlan)).toEqual([
+      { planId: "session-plan" },
+      { planId: "session-plan" },
+      undefined,
+    ]);
+    expect(accessed.size).toBe(0);
+  });
+});
+
+describe("lazy plan anchor resolution", () => {
+  const emptySeg: Segment = { id: "seg", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
+  const plan = { id: "p-lazy", todos, done: 2, total: todos.length };
+
+  beforeEach(() => {
+    anchorResolveCalls.count = 0;
+  });
+
+  it("resolves PlanChip anchors only after the flyout opens and does not rerun while closed", async () => {
+    await render(<PlanChip id="p-lazy" plan={plan} live segs={[emptySeg]} />);
+    expect(anchorResolveCalls.count).toBe(0);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await render(<PlanChip id="p-lazy" plan={plan} live segs={[{ ...emptySeg, id: "seg-2" }]} />);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(2);
+  });
+
+  it("resolves PlanPill anchors only after the flyout opens and keeps the last open result on close", async () => {
+    await render(<PlanPill planId="p-lazy" todos={todos} total={todos.length} segs={[emptySeg]} />);
+    expect(anchorResolveCalls.count).toBe(0);
+
+    await click(pill()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(pill()!);
+    expect(anchorResolveCalls.count).toBe(1);
+  });
 });
 
 describe("PlanReveal step jumping", () => {
@@ -806,14 +924,15 @@ describe("PlanReveal step jumping", () => {
     await key("Tab", stepButtons[1]);
     expect(document.activeElement).toBe(pill());
 
-    // Enter on an anchored step button triggers jump and closes flyout
+    // Enter on an anchored step button triggers jump and closes flyout; focus returns to the still-mounted trigger.
     stepButtons[0].focus();
     await key("Enter", stepButtons[0]);
     expect(onJumpCall).toHaveBeenCalledTimes(1);
     expect(onJumpCall).toHaveBeenLastCalledWith("c-1");
     expect(flyout()).toBeNull();
+    expect(document.activeElement).toBe(pill());
 
-    // Space on an anchored step button also triggers jump and closes flyout
+    // Space on an anchored step button also triggers jump and closes flyout without dropping focus to body.
     await click(pill()!);
     const afterEnter = [...flyout()!.querySelectorAll<HTMLButtonElement>("button[data-todo]")];
     afterEnter[1].focus();
@@ -821,6 +940,7 @@ describe("PlanReveal step jumping", () => {
     expect(onJumpCall).toHaveBeenCalledTimes(2);
     expect(onJumpCall).toHaveBeenLastCalledWith("c-3");
     expect(flyout()).toBeNull();
+    expect(document.activeElement).toBe(pill());
 
     // Reopen and verify Escape still closes cleanly even when focus is on a step button
     await click(pill()!);
@@ -828,6 +948,22 @@ describe("PlanReveal step jumping", () => {
     reopened[0].focus();
     await key("Escape", reopened[0]);
     expect(flyout()).toBeNull();
+  });
+
+  it("moves focus to a focusable landed target after a keyboard jump", async () => {
+    const onJumpCall = vi.fn(async () => {});
+    await render(
+      <div data-chat-scroll>
+        <div data-tool-use="c-1" tabIndex={0} />
+        <PlanPill todos={anchoredTodos} onJumpCall={onJumpCall} />
+      </div>,
+    );
+    await click(pill()!);
+    const firstStep = flyout()!.querySelector<HTMLButtonElement>("button[data-todo]")!;
+    firstStep.focus();
+    await key("Enter", firstStep);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    expect(document.activeElement).toBe(host.querySelector('[data-tool-use="c-1"]'));
   });
 
   it("respects prefers-reduced-motion when scrolling inside [data-chat-scroll]", async () => {
@@ -1003,6 +1139,114 @@ describe("PlanReveal step jumping", () => {
     expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV"]);
   });
 
+  it("keeps call steps static on PlanPill when work steps are hidden but the plan chip is still present", async () => {
+    setWorkStepsHiddenPlacements();
+    const onJumpCall = vi.fn();
+    const onJumpPlan = vi.fn();
+    const hiddenTodos: Todo[] = [
+      { content: "打开工具调用", status: "completed", anchor: { call: "c-hidden" } },
+      { content: "回到计划", status: "in_progress", anchor: { planId: "p-hidden" } },
+      { content: "还没开始", status: "pending" },
+    ];
+    await render(
+      <PlanPill
+        todos={hiddenTodos}
+        planId="p-hidden"
+        hasPlanChip
+        onJumpCall={onJumpCall}
+        onJumpPlan={onJumpPlan}
+      />,
+    );
+    await click(pill()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    // The call target is not rendered when work steps are hidden, but the chip itself exists in the thinking block.
+    expect(rows.map((r) => r.tagName)).toEqual(["DIV", "BUTTON", "DIV"]);
+    expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(1);
+
+    await click(rows[0]);
+    expect(onJumpCall).not.toHaveBeenCalled();
+    await click(rows[1]);
+    expect(onJumpPlan).toHaveBeenCalledWith("p-hidden");
+  });
+
+  it("disables both PlanPill jumps when no plan chip surface exists under hidden work steps", async () => {
+    setWorkStepsHiddenPlacements();
+    const onJumpCall = vi.fn();
+    const onJumpPlan = vi.fn();
+    const hiddenTodos: Todo[] = [
+      { content: "打开工具调用", status: "completed", anchor: { call: "c-hidden" } },
+      { content: "回到计划", status: "in_progress", anchor: { planId: "p-hidden" } },
+      { content: "还没开始", status: "pending" },
+    ];
+    await render(
+      <PlanPill
+        todos={hiddenTodos}
+        planId="p-hidden"
+        hasPlanChip={false}
+        onJumpCall={onJumpCall}
+        onJumpPlan={onJumpPlan}
+      />,
+    );
+    await click(pill()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV", "DIV"]);
+    expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(0);
+
+    await click(rows[0]);
+    await click(rows[1]);
+    expect(onJumpCall).not.toHaveBeenCalled();
+    expect(onJumpPlan).not.toHaveBeenCalled();
+  });
+
+  it("gates call jumps on PlanChip but keeps planId jumps reachable when work steps hide under a thinking block", async () => {
+    setWorkStepsHiddenPlacements();
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "按计划改", ts: "2026-12-25T00:00:00Z" },
+      { id: "th#0", seq: 2, role: "assistant", kind: "thinking", text: "先理清步骤", ts: "2026-12-25T00:00:01Z" },
+      {
+        id: "tw#0", seq: 3, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_use_id: "c-tw",
+        tool_input: { todos }, ts: "2026-12-25T00:00:02Z",
+      },
+      { id: "tw-r#0", seq: 4, role: "user", kind: "tool_result", tool_use_id: "c-tw", text: "ok", ts: "2026-12-25T00:00:03Z" },
+    ];
+    const seg = segments(items)[0]!;
+    const derived = latestPlan([seg])!;
+    const plan = {
+      ...derived,
+      todos: derived.todos.map((todo, i) => {
+        if (i === 0) return { ...todo, anchor: { call: "c-tw" } };
+        if (i === 1) return { ...todo, anchor: { planId: derived.id } };
+        return todo;
+      }),
+    };
+    const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: "plan-think-gate:", lineStyle: "agents" };
+    await render(
+      <div data-chat-scroll>
+        <ChatContext.Provider value={ctx}>
+          <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={plan} />
+        </ChatContext.Provider>
+      </div>,
+    );
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    // The chip is still rendered inside the visible thinking block (SegmentView thinkingProps).
+    expect(chip()).not.toBeNull();
+    await click(chip()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(rows).toHaveLength(derived.todos.length);
+    // call target absent (work nodes hidden) → static; planId target is the chip itself → jumpable.
+    expect(rows[0]!.tagName).toBe("DIV");
+    expect(rows[1]!.tagName).toBe("BUTTON");
+    expect(rows[2]!.tagName).toBe("DIV");
+    const jumpButtons = [...flyout()!.querySelectorAll<HTMLElement>("[data-plan-step-jump]")];
+    expect(jumpButtons).toHaveLength(1);
+    expect(jumpButtons[0]!.dataset.planAnchor).toBe(derived.id);
+
+    await click(rows[1]!);
+    // The planId jump is accepted by the chip surface; focus stays on the trigger as the target is the chip itself.
+    expect(flyout()).toBeNull();
+  });
+
   it("provides concise jump_step copy in en, zh-Hans, and ja without touching startup-namespaces.json", async () => {
     expect(startupNamespaces.some((k) => k === "chat-plancard" || k.startsWith("chat-plancard."))).toBe(false);
     try {
@@ -1015,5 +1259,15 @@ describe("PlanReveal step jumping", () => {
     } finally {
       await initI18n("zh-Hans");
     }
+  });
+
+  it("uses the control radius token instead of hardcoded 8px radii", () => {
+    const cardSource = readFileSync(resolve(import.meta.dirname, "PlanCard.tsx"), "utf8");
+    const anchorsSource = readFileSync(resolve(import.meta.dirname, "plan-step-anchors.ts"), "utf8");
+
+    expect(cardSource).toContain("rounded-control");
+    expect(cardSource).not.toContain("rounded-[8px]");
+    expect(anchorsSource).toContain('"var(--radius-control)"');
+    expect(anchorsSource).not.toContain('borderRadius: "8px"');
   });
 });

@@ -214,7 +214,6 @@ export interface IndexXiaoYiRouteHost {
   newConversation: () => void;
   routeOverview: (place: string, tab: string) => void;
   openLinkedResource: (row: ResourceRow) => void;
-  openSpeechSetup: () => void;
   openSettings: (page: string, fromPlace?: boolean) => void;
   openPhoneSettingsPage: (page: string) => void;
   openInboxHistory: (focus?: string) => void;
@@ -281,11 +280,7 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'knowledge') { host.openSpace(model.knowledgePageVisible() ? 'knowledge' : 'persona'); return; }
   if (dest === 'health') { host.openSpace('health'); return; }
   if (dest === 'voice' || dest === 'call') {
-    if (!deviceFeatures.canStartVoice() && !model.demo && deviceFeatures.voiceCallsOffer) {
-      host.openSpeechSetup();
-    } else {
-      host.openSettings('voice', true);
-    }
+    host.openSettings('voice', true);
     return;
   }
   if (dest === 'inbox_history' || dest === 'notifications') { host.openInboxHistory(Wire.text(parsed, 'focus')); return; }

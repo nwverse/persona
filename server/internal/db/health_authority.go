@@ -664,6 +664,71 @@ func (d *DB) ClaimHealthAuthority(ctx context.Context, claim HealthAuthorityClai
 	return out, err
 }
 
+// RefreshHealthAuthorityPackageEvidence atomically rotates claim_evidence's package version and digest for the
+// exact CLAIMED target after a verified official in-place upgrade. The row is locked and compared by state, epoch
+// and the immutable target columns; the claim's source and owner authorization digest are preserved. The rotation is
+// appended to plugin_audit with the upgrading actor. A mismatch or a lost writer lease fails closed and leaves the
+// row untouched.
+func (d *DB) RefreshHealthAuthorityPackageEvidence(ctx context.Context, epoch int64, target HealthAuthorityTarget,
+	packageVersion, packageDigest, actor string) error {
+	if epoch <= 0 || target.Extension == "" || target.StorageKey == "" || target.SpaceID == "" ||
+		target.InstallationGeneration <= 0 || packageVersion == "" || packageDigest == "" {
+		return ErrHealthAuthorityConflict
+	}
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := d.checkHealthLeaseTx(ctx, tx); err != nil {
+			return err
+		}
+		var evidence []byte
+		err := tx.QueryRow(ctx, `SELECT claim_evidence FROM health_authority
+			WHERE singleton = 1 AND state = $1 AND epoch = $2
+				AND target_extension = $3 AND target_storage_key = $4
+				AND target_space_id = $5 AND installation_generation = $6
+			FOR UPDATE`, HealthAuthorityClaimed, epoch, target.Extension, target.StorageKey,
+			target.SpaceID, target.InstallationGeneration).Scan(&evidence)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrHealthAuthorityConflict
+		}
+		if err != nil {
+			return err
+		}
+		var current HealthAuthorityEvidence
+		if err := json.Unmarshal(evidence, &current); err != nil {
+			return fmt.Errorf("%w: claim evidence: %v", ErrHealthAuthorityUnavailable, err)
+		}
+		next, err := json.Marshal(HealthAuthorityEvidence{
+			Source:              current.Source,
+			PackageVersion:      packageVersion,
+			PackageDigest:       packageDigest,
+			AuthorizationDigest: current.AuthorizationDigest,
+		})
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE health_authority SET claim_evidence = $1 WHERE singleton = 1`, next)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrHealthAuthorityConflict
+		}
+		detail, err := json.Marshal(map[string]any{
+			"from_version": current.PackageVersion,
+			"to_version":   packageVersion,
+			"from_digest":  current.PackageDigest,
+			"to_digest":    packageDigest,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO plugin_audit (plugin, action, actor, detail)
+			VALUES ($1, 'claim_evidence_refreshed', $2, $3)`, target.Extension, actor, detail); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
 // HealthAuthorityDataGeneration is the Manager data generation established by an explicit Health CLAIMED transition.
 // Generation 2 is already used by the separate Manager-database cutover.
 const HealthAuthorityDataGeneration int64 = 3

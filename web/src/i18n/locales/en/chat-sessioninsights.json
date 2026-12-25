@@ -134,5 +134,14 @@
   "inspector_inj_forward": "Forwarded history",
   "inspector_inj_extension_event": "Extension event",
   "inspector_tool_input": "Input",
-  "inspector_tool_output": "Output"
+  "inspector_tool_output": "Output",
+  "compact_window_label": "Context window",
+  "compact_window_global": "Global",
+  "compact_window_global_title": "Follow global setting ({value})",
+  "compact_window_launcher_default": "Launcher default",
+  "compact_window_custom": "Custom ({tokens})",
+  "compact_window_use_global": "Use for all chats",
+  "compact_window_hint": "Applies to this chat on the next idle message or restart.",
+  "compact_window_global_saved": "Updated context window for all chats.",
+  "compact_window_save_failed": "Could not update context window: {error}"
 }

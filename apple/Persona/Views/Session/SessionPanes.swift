@@ -371,9 +371,7 @@ struct TerminalPanel: View {
         Task {
             defer { resuming = false }
             do {
-                let started = try await api.start(.init(machineID: key.machineID, cwd: s.cwd, launcher: s.launcher ?? "", prompt: nil,
-                                                        resumeSessionID: key.sessionID, workspaceID: nil,
-                                                        permissionMode: s.permissionMode, effort: s.effort))
+                let started = try await api.start(AppModel.stoppedResumeStartRequest(for: s))
                 Haptics.success()
                 model.adopt(started)
                 feed.retryNow(model)
