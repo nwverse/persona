@@ -169,9 +169,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
   const cloudBound = !!bindingOf(useCloudStore(), mid);
-  // once seen away, its cloud panel stays while this page is open, so a computer that came back shows its steps done
-  const [seenAway, setSeenAway] = useState(false);
-  if (m && !online && !seenAway) setSeenAway(true);
+  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -253,7 +251,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   }, [mid, online, management]);
 
   // Asks the hub to reconnect, then watches the machine list (up to 15 s) for it to come online.
+  // A rented computer may be powered off, where that does nothing: its cloud panel has what brings it back.
   const reconnect = async () => {
+    if (cloudBound) {
+      if (!management) navigate({ name: "machine", mid, subview: "management" });
+      setCloudShown((n) => n + 1);
+      return;
+    }
     setReconnecting(true);
     try {
       await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
@@ -430,11 +434,6 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         <Button tone="quiet" className="min-h-11" onClick={() => openUsageMap(mid)}>{t("machines-usagemap.reclaim_open")}</Button>
       </div>}
 
-      {/* a rented computer that is away: how to bring it back comes before its (unreadable) work */}
-      {work && seenAway && cloudBound && <Suspense fallback={null}>
-        <CloudSection mid={mid} machineName={m.name} heading={(title, right) => <Heading title={title} right={right} />} />
-      </Suspense>}
-
       {work && <>
         <PersonaSessionFilterChip key={`persona-filter-chip-${mid}`} machineID={mid} manager={m.manager} />
         {waiting.length > 0 && <section>
@@ -603,7 +602,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </section>
 
         <Suspense fallback={null}>
-          <CloudSection mid={mid} machineName={m.name} heading={(title, right) => <Heading title={title} right={right} />} />
+          <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
         </Suspense>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}

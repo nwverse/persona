@@ -116,6 +116,5 @@
   "new_agent_on": "在 {machine} 上新建 Agent",
   "reassign": "改派工作…",
   "reassign_note": "改派的工作会等 {machine} 重连后才移交（最长 24 小时），避免同一件事跑两遍。想马上开工，可在上面的电脑新建 Agent。",
-  "reassign_none": "{machine} 上没有关联待办、可以改派的工作。",
-  "bring_back": "恢复…"
+  "reassign_none": "{machine} 上没有关联待办、可以改派的工作。"
 }

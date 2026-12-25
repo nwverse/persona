@@ -48,6 +48,7 @@ async function open(theme, width, path) {
   await page.goto(`${base}${path}`);
   return { context, page, errors };
 }
+const RECONNECT = /^(Reconnect|重新连接|再接続)$/;
 const steps = (page) => page.$$eval("[data-testid=cloud-steps] [data-step]", (l) => l.map((e) => e.dataset.state).join(" "));
 const reach = (page, want) => page.waitForFunction((w) => [...document.querySelectorAll("[data-testid=cloud-steps] [data-step]")].map((e) => e.dataset.state).join(" ") === w, want, { timeout: 25_000 }).then(() => true, () => false);
 const text = (page, id) => page.locator(`[data-testid=${id}]`).first().innerText();
@@ -65,10 +66,11 @@ try {
       const tag = `${width}-${theme}`;
       const shot = (page, name) => page.screenshot({ path: join(out, `${name}-${tag}.png`) });
       {
-        // from the list: the card opens the sheet, one press brings the computer back
+        // from the list: the card's Reconnect opens the sheet, one press brings the computer back
         await mock("?scenario=ok&speed=5");
         const { context, page, errors } = await open(theme, width, "/machines");
-        await page.locator("[data-testid=cloud-bring-back]").click({ timeout: 20_000 });
+        const card = page.locator("[data-machine-card]").filter({ has: page.locator("h2", { hasText: "Cloud Studio" }) });
+        await card.locator("button", { hasText: RECONNECT }).click({ timeout: 20_000 });
         await page.waitForSelector("[data-testid=cloud-recover]");
         const primaries = await page.$$eval("[data-testid=alert-sheet] button", (l) => l.filter((b) => /(^| )bg-ink( |$)/.test(b.className)).length);
         check(primaries === 1, `${tag}: the sheet has one primary button`, String(primaries));
@@ -92,9 +94,10 @@ try {
         await context.close();
       }
       {
-        // from the computer's page: refused, then tried again
+        // from the computer's page: Reconnect leads to the panel; refused, then tried again
         await mock("?scenario=no_capacity&speed=2");
         const { context, page, errors } = await open(theme, width, "/machines/nas");
+        await page.locator("main button, button", { hasText: RECONNECT }).first().click({ timeout: 20_000 });
         await page.locator("[data-testid=cloud-recover]").click({ timeout: 20_000 });
         check(await reach(page, "failed todo todo"), `${tag}: a refused start fails its own step`);
         check(/capacity|资源|リソース/i.test(await text(page, "cloud-why")), `${tag}: with the reason`);
@@ -109,7 +112,7 @@ try {
       {
         // it runs but never connects: only the connection is retried
         await mock("?scenario=never_connects&speed=1");
-        const { context, page } = await open(theme, width, "/machines/nas");
+        const { context, page } = await open(theme, width, "/machines/nas/management");
         await page.locator("[data-testid=cloud-recover]").click({ timeout: 20_000 });
         check(await reach(page, "done done failed"), `${tag}: a missing connection fails the last step`, await steps(page));
         await page.locator("[data-testid=cloud-section]").scrollIntoViewIfNeeded();
@@ -123,7 +126,7 @@ try {
       {
         // unknown, and the hand-off
         await mock("?scenario=unknown");
-        const { context, page } = await open(theme, width, "/machines/nas");
+        const { context, page } = await open(theme, width, "/machines/nas/management");
         await page.waitForSelector("[data-testid=cloud-next][data-next=check]", { timeout: 20_000 });
         check(await page.locator("[data-testid=cloud-power] [data-cloud-state=unknown]").count() === 1, `${tag}: an unknown state is written as unknown`);
         await shot(page, "7-unknown");

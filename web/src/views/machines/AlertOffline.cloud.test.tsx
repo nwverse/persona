@@ -199,5 +199,10 @@ describe("the offline sheet with a cloud host", () => {
     await press();
     expect(reads()).toBe(before + 1);
     expect(calls.some((c) => c.method === "POST")).toBe(false);
+    routes["POST /api/v1/machines/spot/reconnect"] = () => json({ error: "No such computer." }, 404);
+    await act(async () => { $("[data-testid=cloud-connect]")!.click(); });
+    await tick(50);
+    expect($("[data-testid=cloud-steps]"), "no start is ticked off that nobody saw").toBeNull();
+    expect($("[data-testid=cloud-why]")?.textContent).toContain("No such computer.");
   });
 });

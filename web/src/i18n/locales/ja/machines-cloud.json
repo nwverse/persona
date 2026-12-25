@@ -116,6 +116,5 @@
   "new_agent_on": "{machine} で新しいエージェント",
   "reassign": "作業を移す…",
   "reassign_note": "移した作業は、同じ作業が二重に動かないよう {machine} の再接続を待ちます（最長 24 時間）。すぐ始めるには、上のコンピューターで新しいエージェントを作成してください。",
-  "reassign_none": "{machine} には、移せる To-Do 関連の作業がありません。",
-  "bring_back": "復旧…"
+  "reassign_none": "{machine} には、移せる To-Do 関連の作業がありません。"
 }

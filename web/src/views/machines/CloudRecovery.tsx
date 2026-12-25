@@ -56,6 +56,15 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
     };
   }, [waiting]);
 
+  const connect = async () => {
+    setAttempt({ kind: "reconnect", state: "waiting" });
+    try {
+      await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
+    } catch (e) {
+      if (live.current) setAttempt({ kind: "reconnect", state: "failed", failure: cloudFailure(e) });
+    }
+  };
+
   const press = async () => {
     const next = nextAction(cm, online, attempt);
     if (next === "check") {
@@ -78,16 +87,9 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
       }
       return;
     }
-    if (next === "reconnect") {
-      setAttempt({ kind: "reconnect", state: "waiting" });
-      try {
-        await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
-      } catch (e) {
-        if (live.current) setAttempt({ kind: "reconnect", state: "failed", failure: cloudFailure(e) });
-      }
-    }
+    if (next === "reconnect") await connect();
   };
-  return { attempt, checking, followed, press };
+  return { attempt, checking, followed, press, connect };
 }
 
 export type Recovery = ReturnType<typeof useCloudRecovery>;
@@ -132,11 +134,13 @@ function Tile({ label, note, testId, className = "", children }: { label: string
 
 /** The next step in words, the one primary button, and the three steps. `more`: the surface's own secondary actions. */
 export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; cm: CloudMachine | null; recovery: Recovery; more?: ReactNode }) {
-  const { attempt, checking, press } = recovery;
+  const { attempt, checking, press, connect } = recovery;
   const online = machine.online;
   const next = nextAction(cm, online, attempt);
   const progress = recoveryProgress(cm, online, attempt);
   const failed = progress.outcome === "failed";
+  // a Reconnect tried while nobody can say whether the server runs must not tick off a start nobody saw
+  const blind = !online && attempt?.kind === "reconnect" && powerOf(cm) !== "running";
   const why = (
     <span className="mt-0.5 block text-label" role="alert" data-testid="cloud-why">
       <span className="block break-words">{progress.reason || t("machines-cloud.failed_connect", { machine: machine.name })}</span>
@@ -159,10 +163,13 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
               {label}
             </Button>
           )}
+          {/* nobody can say whether it runs: asking it to connect is still worth a try */}
+          {next === "check" && <Button icon="retry" onClick={() => void connect()} testId="cloud-connect">{t("machines.reconnect")}</Button>}
           {more}
         </div>
       )}
-      {(progress.step >= 0 || next === "start") && next !== "check" && (
+      {blind && failed && <p className="mt-2 text-label text-red">{why}</p>}
+      {(progress.step >= 0 || next === "start") && next !== "check" && !blind && (
         <div className="mt-3" role="status" data-testid="cloud-recovery" data-outcome={progress.outcome} data-step={progress.step}>
           <Steps
             steps={RECOVERY_STEPS.map((key, i) => ({ key, label: t(`machines-cloud.step_${key}`), note: failed && i === progress.step ? why : undefined }))}

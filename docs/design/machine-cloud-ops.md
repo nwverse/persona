@@ -291,8 +291,8 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
   computer; a `destructive` one a dialog in the danger tone that says what may be lost and sends the instance's id
   back. The row shows progress and the outcome. The section reads the host again after a write and every 4 seconds
   while the instance is on its way or a recovery runs, not while the page is hidden and for at most 8 minutes. With a
-  `problem` (the provider off or failing) it shows the provider's words. While the computer is offline the section also
-  stands first on its Work page, with the panel below in place of the row's Start.
+  `problem` (the provider off or failing) it shows the provider's words. While the computer is offline it shows
+  the panel below in place of the row's Start, and the page's **Reconnect** leads to it from every view.
 - **The offline sheet** (`AlertOffline`, `CloudOffline`): for a bound computer it reads the computer's host when the
   sheet opens, puts the panel before the checklist, and reads again every 3 seconds while the server is on its way
   (while the page is shown, for at most 8 minutes). Without a binding the sheet is as before.
@@ -303,7 +303,7 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
     the state the binding last had.
   - *Next step*: one sentence and one primary button. A server that offers `start`: **Start and reconnect** (the press
     is the confirmation). One that runs: **Reconnect** only, so the retry of a lost connection never starts anything.
-    One whose state is unknown: **Check again**. On its way: the button waits. Deleted: no button.
+    One whose state is unknown: **Check again**, with a plain **Reconnect** beside it. On its way: the button waits. Deleted: no button.
   - *Steps*: ask the provider to start, wait for the server to run, connect to Persona again, from the recovery's phase
     and this page's own press. A failure stays on its step with the hub's or provider's reason, and the same button
     tries again. A recovery that ended before the computer was last online is not shown.
@@ -312,8 +312,7 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
     A hand-off from an offline computer waits for it to reconnect, up to 24 hours, and the panel says so. See
     "Not in this version" for what the core would need to move it at once.
 - **The computers' list** (`Machines`): a bound computer shows a small vendor badge with the state the binding last
-  had, and offline its card's button is **Bring back…**, which opens the offline sheet (Reconnect alone does nothing for
-  a server that is off); while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
+  had, and offline its card's **Reconnect** opens the offline sheet (asking a server that is off to connect does nothing); while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
   computer is bound to, each with **Link…**, which asks which of the computers not linked yet runs on it.
 
 Loading the list asks `GET …/-/cloud` and `GET …/-/cloud/bindings` once (no program is asked; the list and the

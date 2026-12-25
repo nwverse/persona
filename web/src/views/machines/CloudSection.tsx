@@ -54,6 +54,7 @@ import { Button, cx, Dialog, IconButton, Loading, Menu, Spinner, useMenu } from 
 import type { MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { HandoffStep } from "./AlertHandoff";
+import { scrollBehavior } from "../../ui/stream/motion";
 import { ActionConfirm, FailureLine, HostList, InstanceFacts, StateChip, VendorBadge } from "./CloudParts";
 import { CloudNext, CloudStatus, CloudTargets, useCloudRecovery } from "./CloudRecovery";
 
@@ -63,13 +64,19 @@ export const CLOUD_POLL_LIMIT_MS = 8 * 60_000;
 
 type Heading = (title: string, right?: ReactNode) => ReactNode;
 
-export function CloudSection({ mid, machineName, heading }: { mid: string; machineName: string; heading: Heading }) {
+/** `reveal`: how often the page was asked to show this section; each time it scrolls into view. */
+export function CloudSection({ mid, machineName, heading, reveal = 0 }: { mid: string; machineName: string; heading: Heading; reveal?: number }) {
+  const section = useRef<HTMLElement>(null);
   const store = useCloudStore();
   const binding = bindingOf(store, mid);
+  const ready = store.providers !== null && store.bindings !== null;
+  useEffect(() => {
+    if (reveal && ready) section.current?.scrollIntoView({ block: "start", behavior: scrollBehavior() });
+  }, [reveal, ready]);
   if (store.providers === null || store.bindings === null) return null;
   if (!binding && store.providers.length === 0) return null;
   return (
-    <section data-testid="cloud-section" data-bound={binding ? "yes" : "no"}>
+    <section ref={section} className="scroll-mt-4" data-testid="cloud-section" data-bound={binding ? "yes" : "no"}>
       {binding ? <Bound key={binding.instance} mid={mid} machineName={machineName} binding={binding} heading={heading} /> : <Unbound mid={mid} machineName={machineName} heading={heading} />}
     </section>
   );

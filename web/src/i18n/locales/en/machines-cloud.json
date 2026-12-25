@@ -117,6 +117,5 @@
   "new_agent_on": "New Agent on {machine}",
   "reassign": "Reassign work…",
   "reassign_note": "Reassigned work waits until {machine} reconnects (up to 24 hours), so the same work never runs twice. To start right away, create a new Agent on a computer above.",
-  "reassign_none": "No work linked to a to-do on {machine} to reassign.",
-  "bring_back": "Bring back…"
+  "reassign_none": "No work linked to a to-do on {machine} to reassign."
 }
