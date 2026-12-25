@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import android.content.res.Resources
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import persona.core.contracts.Item
@@ -55,7 +56,12 @@ internal class ChatRowActions(
     val compactResend: CompactResendAction? = null,
     /** The HTML page of a `visualization` item; null where none can be read. */
     val page: (suspend (Item) -> String)? = null,
+    /** The conversation's items as they are when an action runs, for the pages its reply shows. */
+    val items: () -> List<Item> = { emptyList() },
 ) {
+    /** [words] of the message [target] for a copy, a share or a context. */
+    fun withPages(words: String, target: MessageTarget, resources: Resources) = withPageNames(words, target.starItem, items(), resources)
+
     /** Opens the viewer on the conversation's pictures at [item]; a picture not among them opens alone. */
     fun openPicture(item: Item) {
         val all = pictures()

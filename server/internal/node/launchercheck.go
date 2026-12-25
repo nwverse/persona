@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -98,7 +99,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Error: fmt.Sprintf("invalid launcher %q", name)}
 	}
 	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
-		return proto.LauncherCheck{Agent: "claude", Error: desktopCheckMsg}
+		return proto.LauncherCheck{Agent: "claude", Error: desktop.DesktopCheckMsg}
 	}
 	if isCodexAppLauncher(name) {
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}

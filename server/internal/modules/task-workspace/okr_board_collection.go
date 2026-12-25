@@ -184,10 +184,13 @@ func (s *okrStore) boardCollection(ctx context.Context, board okrwire.Board, ptr
 		return view
 	}
 	// A missing or stale source proof means the binding's review scope no
-	// longer matches the live cycle; the scheduler must not present it as live
-	// until the owner re-authorizes the fixed rules and population manifest.
+	// longer matches the live cycle. Keep the binding recoverable through the
+	// existing owner authorization action, but expose no run timing or manual
+	// capability until authorization stamps the current proof again. The
+	// scheduler and artifact gates still reject execution fail-closed.
 	if err := binding.Proof.verify(*board.Cycle); err != nil {
-		view.State = okrwire.BindingUnavailable
+		view.State = okrwire.BindingLive
+		view.ManualAllowed = false
 		return view
 	}
 

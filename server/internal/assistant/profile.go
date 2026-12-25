@@ -125,7 +125,7 @@ type Settings struct {
 	Launcher       string                `json:"launcher"`
 	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without an explicit mode.
 	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
-	// PermissionTier is Persona's unified three-tier global permission setting: default, auto, or bypassPermissions.
+	// PermissionTier is Persona's unified four-tier global permission setting: default, acceptEdits, auto, or bypassPermissions.
 	PermissionTier string `json:"permission_tier,omitempty"`
 	// Timezone is the phone's (IANA name): routines and the snapshot read times in it, and the hub its own.
 	Timezone string `json:"timezone,omitempty"`
@@ -1417,6 +1417,7 @@ type assistantView struct {
 	ReadonlyMode                    string `json:"readonly_mode"`
 	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
 	PermissionTier                  string `json:"permission_tier"`
+	PermissionTierExplicit          bool   `json:"permission_tier_explicit,omitempty"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
 	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
@@ -1668,6 +1669,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		PermissionTier:                  permissionTierOf(v),
+		PermissionTierExplicit:          v.PermissionTier != "",
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),

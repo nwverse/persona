@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import android.content.res.Resources
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -138,6 +139,12 @@ internal fun pageRemedy(error: Throwable): String? {
     val body = failure.rawBody?.let { runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull() } ?: return null
     fun words(field: String) = (body[field] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
     return words("error").takeIf { words("reason") == "orca_away_page" || failure.code == "node_unreachable" }
+}
+
+/** [words] of [reply] as they leave the chat (a copy, a forward, an export): the pages it shows are named after them. */
+internal fun withPageNames(words: String, reply: Item?, items: List<Item>, resources: Resources): String {
+    val pages = reply?.let { pageNames(it, items) { name -> resources.getString(R.string.chat_export_page, name) } }.orEmpty()
+    return if (pages.isEmpty()) words else (words.trimEnd() + "\n\n" + pages).trimStart()
 }
 
 /** The pages [reply] shows, each named on a line of its own, for a copy or an export of its words. */

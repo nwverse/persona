@@ -172,3 +172,44 @@ func TestCatalogProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestPreserveUnpersistedTraex(t *testing.T) {
+	t.Run("alive_unpersisted_traex_refreshes_digest_in_place", func(t *testing.T) {
+		var refreshed bool
+		var gotDigest string
+		ok := PreserveUnpersistedTraex("traex", true, false, func() string {
+			refreshed = true
+			return "digest-new"
+		}, func(d string) { gotDigest = d })
+		if !ok || !refreshed || gotDigest != "digest-new" {
+			t.Fatalf("got ok=%v refreshed=%v digest=%q", ok, refreshed, gotDigest)
+		}
+	})
+	t.Run("empty_refresh_digest_keeps_existing_value", func(t *testing.T) {
+		gotDigest := "digest-old"
+		ok := PreserveUnpersistedTraex("traex", true, false, func() string { return "" }, func(d string) { gotDigest = d })
+		if !ok || gotDigest != "digest-old" {
+			t.Fatalf("got ok=%v digest=%q", ok, gotDigest)
+		}
+	})
+	t.Run("dead_traex_not_kept", func(t *testing.T) {
+		var refreshed bool
+		if PreserveUnpersistedTraex("traex", false, false, func() string { refreshed = true; return "d" }, nil) || refreshed {
+			t.Fatalf("dead traex must not be kept or refreshed")
+		}
+	})
+	t.Run("non_traex_agent_not_kept", func(t *testing.T) {
+		for _, agent := range []string{"codex", "claude", ""} {
+			var refreshed bool
+			if PreserveUnpersistedTraex(agent, true, false, func() string { refreshed = true; return "d" }, nil) || refreshed {
+				t.Fatalf("agent %q must not trigger traex guard", agent)
+			}
+		}
+	})
+	t.Run("persisted_traex_allows_normal_recycle", func(t *testing.T) {
+		var refreshed bool
+		if PreserveUnpersistedTraex("traex", true, true, func() string { refreshed = true; return "d" }, nil) || refreshed {
+			t.Fatalf("persisted traex must allow normal catalog restart")
+		}
+	})
+}

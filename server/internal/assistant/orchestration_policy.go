@@ -57,15 +57,12 @@ type backlogHintBook struct {
 func permissionTierOf(v Settings) string {
 	return dispatchcap.ResolveGlobalTier(v.PermissionTier, v.DefaultPermissionMode, v.OrchestrationPolicy)
 }
-
 func orchestrationPolicyOf(v Settings) string {
 	return settings.NormalizeOrchestrationPolicy(dispatchcap.EffectiveOrchestrationPolicy(v.PermissionTier, v.OrchestrationPolicy))
 }
-
 func (v Settings) modelLedOn() bool {
 	return settings.UsesModelLedOrchestration(orchestrationPolicyOf(v))
 }
-
 func (v Settings) autonomousOn() bool {
 	return settings.IsAutonomousOrchestration(orchestrationPolicyOf(v))
 }
@@ -367,18 +364,22 @@ func (s *Service) autonomyCaptureHooks() autonomy.CaptureHooks {
 func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 	return autonomy.NewRollbackHooks(
 		func(ctx context.Context, edit autonomy.ProfileRollback) error {
+			var beforeTier, afterTier string
 			if _, err := s.updateSettingsSave(ctx, func(v *Settings) error {
+				beforeTier = v.PermissionTier
 				var next Settings
 				if err := autonomy.MutateJSONStruct(*v, edit.Mutate, &next); err != nil {
 					return err
 				}
-				next.attentionDigest = v.attentionDigest
-				*v = next
+				next.attentionDigest, afterTier, *v = v.attentionDigest, next.PermissionTier, next
 				return nil
 			}, autonomy.SaveProfileRollback[storedSettings](edit)); err != nil {
 				return err
 			}
 			s.settingsChanged(ctx)
+			if beforeTier != afterTier {
+				s.models().SyncCursorPermissionMode(ctx)
+			}
 			return nil
 		},
 		func(ctx context.Context, expectedAfter []string) error {
@@ -389,9 +390,7 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 			return autonomy.CheckTrustAfter(have, expectedAfter)
 		},
 		func(ctx context.Context, expectedAfter, restoreBefore []string) error {
-			return s.editTrustErr(ctx, func(have map[string]bool) error {
-				return autonomy.RestoreTrustSet(have, expectedAfter, restoreBefore)
-			})
+			return s.editTrustErr(ctx, func(have map[string]bool) error { return autonomy.RestoreTrustSet(have, expectedAfter, restoreBefore) })
 		},
 		func(ctx context.Context, repoID, expectedAfterDigest string) error {
 			return s.changeRepositories(ctx, func(doc *repositoryDocument) error {
@@ -410,11 +409,10 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 			return nil
 		},
 		func(ctx context.Context, action string, beforeRaw, afterRaw json.RawMessage, expectedAfterDigest string) error {
-			es, ok := s.store().(autonomy.ExternalSourceRollbackStore)
-			if !ok {
-				return autonomy.ErrRollbackUnavailable
+			if es, ok := s.store().(autonomy.ExternalSourceRollbackStore); ok {
+				return autonomy.RollbackExternalSources(ctx, es, action, beforeRaw, afterRaw, expectedAfterDigest)
 			}
-			return autonomy.RollbackExternalSources(ctx, es, action, beforeRaw, afterRaw, expectedAfterDigest)
+			return autonomy.ErrRollbackUnavailable
 		},
 		func(ctx context.Context, action, taskID string, beforeRaw json.RawMessage, expectedAfterDigest string) error {
 			return s.schedule().RollbackTask(ctx, action, taskID, beforeRaw, expectedAfterDigest)
