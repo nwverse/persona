@@ -46,12 +46,6 @@ func (n *Node) modelRecovery(id string) *proto.ModelRecovery {
 	return nodeassistant.W122ModelRecoveryRead(w122ModelDeps{n}, id)
 }
 
-// modelRecoverySwitched is assistantrecovery.Switched.
-var modelRecoverySwitched = assistantrecovery.Switched
-
-// modelRecoveryProbeFrom is assistantrecovery.ProbeFrom.
-var modelRecoveryProbeFrom = assistantrecovery.ProbeFrom
-
 // putModelRecovery stores the marker in memory and persists the session state so a node restart keeps it.
 func (n *Node) putModelRecovery(id string, r *proto.ModelRecovery) {
 	n.mu.Lock()
@@ -118,9 +112,6 @@ func (n *Node) releaseModelRecoveryLocked(id, configured string) (dropped bool) 
 	return nodeassistant.W122ReleaseLocked(w122ModelDeps{n}, id, configured)
 }
 
-// unavailableKey is the launcher/model map key; the pure key rule lives in assistantrecovery.UnavailableKey.
-var unavailableKey = assistantrecovery.UnavailableKey
-
 // configuredModelAvailable probes the configured model via W122ConfiguredAvailable.
 func (n *Node) configuredModelAvailable(ctx context.Context, id string) bool {
 	return nodeassistant.W122ConfiguredAvailable(w122ModelDeps{n}, ctx, id)
@@ -145,9 +136,6 @@ var assistantModelProbe = func(ctx context.Context, n *Node, launcher, model str
 func probeGateway(ctx context.Context, base, key, model, headers string) bool {
 	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, light.Headers(headers), modelProbeHTTPClient)
 }
-
-// probeStatusOK is the probe's rule: only a 2xx proves the configured model is served and has quota right now.
-var probeStatusOK = assistantrecovery.StatusOK
 
 // modelProbeHTTPClient sends availability probes; a gateway that hangs must not hold the probe loop.
 var modelProbeHTTPClient = &http.Client{Timeout: 15 * time.Second,

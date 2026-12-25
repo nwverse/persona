@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 const (
@@ -251,7 +253,7 @@ func TestInstructionDigestIncludesNativeRuleParts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := instructionsDigest(cwd)
+	before := nodeassistant.InstructionsDigest(cwd)
 	rules := filepath.Join(cwd, ".claude", "rules")
 	if err := os.MkdirAll(rules, 0o700); err != nil {
 		t.Fatal(err)
@@ -259,7 +261,7 @@ func TestInstructionDigestIncludesNativeRuleParts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(2)), []byte(testInstructionRuleMarker+"a changed later section\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if after := instructionsDigest(cwd); after == before {
+	if after := nodeassistant.InstructionsDigest(cwd); after == before {
 		t.Error("instruction digest did not change when a native rule part changed")
 	}
 }

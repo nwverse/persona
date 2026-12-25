@@ -212,7 +212,7 @@ type assistantProc struct {
 	compactionStartedAt time.Time
 
 	// release: the main conversation's release policy as the reaper last read it from its record (assistant_reap.go).
-	release           assistantRelease
+	release           nodeassistant.ReleaseWindow
 	releaseCompaction bool // the compaction before releasing the process reports its end
 	// tui: started as interactive Claude Code through `personad assistant-tui` (assistant_tui.go). tuiNote: why it
 	// runs claude -p although interactive was asked for (the bridge fell back, or a recent fallback holds new starts
@@ -2031,7 +2031,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if !hasInput && p.cx != nil {
 		// Codex has no startup settings controls; do not allocate a turn for an empty start.
 		err := n.syncAssistantModes(ctx, p)
-		awaitList(n.notifySessionsSoon())
+		nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 		if err != nil {
 			return "", err
 		}
@@ -2142,7 +2142,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.inputAccepted(ctx, id, previousStopAt, false)
 		n.commitModelChoice(id, execution)
 		commit()
-		awaitList(n.notifySessionsSoon())
+		nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 		return id, nil
 	}
 
@@ -2166,7 +2166,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		content = append(content, map[string]any{"type": "text", "text": prompts.RenderAssistantSelectedSkills(skills)})
 	}
 	if midTurn {
-		content = append(content, interjectNote(background))
+		content = append(content, nodeassistant.InterjectNote(background))
 	}
 	for _, img := range images {
 		content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": img.Mime, "data": img.Data}})
@@ -2206,7 +2206,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if err := finishExternalStartup(ctx); err != nil {
 				return "", err
 			}
-			awaitList(n.notifySessionsSoon())
+			nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 			return id, nil
 		}
 		if controlErr == nil {
@@ -2377,7 +2377,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	_ = os.Remove(rewindBackupPath) // "" when there is none
 	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
 	commit()
-	awaitList(n.notifySessionsSoon())
+	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 	return id, nil
 }
 
@@ -3017,7 +3017,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		turnErrorKind := p.turnErrorKind
 		var queued []string
 		if busy {
-			queued = queuedTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
+			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
 		liveTasks := p.backgroundTaskDetailsLocked()
 		procModel, procSupervision := p.model.Model, p.model.supervision
@@ -3188,11 +3188,6 @@ type listPush struct {
 // that list as it did when the list was built inside the send (the manager drains its queues and counts rounds by
 // the lists it is pushed). A list slower than this is not waited for: the answer goes first, and the list after it.
 var listPushWait = 3 * time.Second
-
-// awaitList waits for done at most listPushWait.
-func awaitList(done <-chan struct{}) {
-	nodeassistant.AwaitList(done, listPushWait)
-}
 
 // notifyList is notifySessions with the list built.
 func (n *Node) notifyList(list []proto.Session, incomplete bool) {
