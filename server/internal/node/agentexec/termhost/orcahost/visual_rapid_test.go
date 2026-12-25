@@ -66,7 +66,7 @@ func TestRapidReadVisualChangesOnlyItsPictures(t *testing.T) {
 	check := 0
 	rapid.Check(t, func(t *rapid.T) {
 		check++
-		chat := fmt.Sprintf("chat-%d", check)
+		chat := fmt.Sprintf("chat-%06d", check)
 		parts := rapidPage(t, fake, chat)
 		var page strings.Builder
 		for _, p := range parts {
