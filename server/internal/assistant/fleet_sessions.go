@@ -676,6 +676,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	cutoffMachine := s.canonical(machine)
 	s.fleet.mu.Lock()
 	counts := map[string]int{}
+	toRead := fleetinventory.CardsToRead{}
 	freshCounts := map[string]int{} // NeedsAnswer cards created after the supersession cutoff
 	waiting := map[string]bool{}
 	asking := map[string]proto.Interaction{} // a session's card: its own before the manager's
@@ -688,6 +689,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			continue
 		}
 		counts[p.ix.SessionID]++
+		toRead.Add(p.ix)
 		cutoff, superseded := cutoffs[[2]string{cutoffMachine, p.ix.SessionID}]
 		stale := superseded && fleetstate.StaleWait(cutoff, fleetstate.EffectiveWaitAt(p.ix.CreatedAt, p.receivedAt))
 		if superseded && !stale {
@@ -735,6 +737,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	for i := range list {
 		list[i].MachineID = machine
 		list[i].PendingInteractions = counts[list[i].SessionID]
+		toRead.Lock(&list[i])
 		cutoff, supersededWait := cutoffs[[2]string{cutoffMachine, list[i].SessionID}]
 		freshCards := freshCounts[list[i].SessionID]
 		if supersededWait {

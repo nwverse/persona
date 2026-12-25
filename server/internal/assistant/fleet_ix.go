@@ -1522,10 +1522,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	p := s.fleet.interactions[id]
 	if p != nil && (p.ix.TerminalOnly || p.nativeTerminalOnly) {
 		s.fleet.mu.Unlock()
-		if p.ix.Kind == proto.IxScreen {
-			return errCodexTerminalReview
-		}
-		return errCodexTerminalOnly
+		return cardanswer.ReadOnly(p.ix)
 	}
 
 	// A custody-chain denial can bypass routing. Reject it before claiming an owner-only observer request.

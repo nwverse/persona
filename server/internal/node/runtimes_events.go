@@ -356,10 +356,10 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		// The permission modes it lists for an agent that is not Claude Code (#8261) go with its modes too, and only where
 		// the apps' Claude Code chips do not stand (claudeModes) — except Antigravity (agy) and Cursor (cursor), which keep
 		// capabilities.modes true while advertising a narrower permission_modes subset when a native mode (such as auto) is
-		// unavailable.
+		// unavailable, and Orca, whose Claude chats list the ones it lets Persona switch between (#41220).
 		claudeModes := modes && runtimeModes(caps.Modes, rt, agent, s)
 		permissionModes := own.PermissionModes
-		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent && s.Agent != cursorAgent && agent != cursorAgent) {
+		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent && s.Agent != cursorAgent && agent != cursorAgent && rt != orcaRuntimeID) {
 			permissionModes = 0
 		}
 		model := caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)
@@ -697,12 +697,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
 		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
-	ix.CreatedAt = now
-	timeout := nodeclient.HookTimeout
-	if p.TimeoutSeconds > 0 && time.Duration(p.TimeoutSeconds)*time.Second < timeout {
-		timeout = time.Duration(p.TimeoutSeconds) * time.Second
-	}
-	ix.ExpiresAt = now.Add(timeout)
+	runtimeextras.StampCard(&ix, ownID, now, nodeclient.HookTimeout, p.TimeoutSeconds)
 	// Its id is the same when the runtime asks again through the next node: one the runtime chose, or one made from
 	// its tool call. The hub then keeps the card through a hub link drop, and the drop answers node_gone (askOnce), not
 	// a dismiss: a dismiss reached the runtime before it heard the hub was gone (detach), and the Paseo bridge took a
