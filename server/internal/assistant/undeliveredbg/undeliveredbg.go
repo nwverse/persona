@@ -88,6 +88,11 @@ func FilterParams(raw map[string]any, maxBytes int, badReqCode string) (map[stri
 			params[k] = v
 		}
 	}
+	if rawMode, ok := raw["migrate_auth_mode"].(string); ok {
+		if mode, valid := proto.CanonicalAgyNativeAuthMode(rawMode); valid {
+			params["migrate_auth_mode"] = mode
+		}
+	}
 	if b, err := json.Marshal(params); err != nil || len(b) > maxBytes {
 		return nil, &rpc.Error{Code: badReqCode, Message: "the message is too big to keep"}
 	}

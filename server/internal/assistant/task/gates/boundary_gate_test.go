@@ -94,3 +94,69 @@ func TestValidatePlanBoundaryInheritsParentConstraints(t *testing.T) {
 		t.Fatalf("unexpected effective boundary: %+v", got)
 	}
 }
+
+func TestEvaluateHubToolWritableRoots(t *testing.T) {
+	bc := &proto.BoundaryConstraints{
+		WritableRoots: []string{"/work/repo/docs"},
+	}
+
+	// file_transfer fetch outside writable_roots, prefix trap, traversal, empty dest, relative dest, or send must be denied.
+	deniedTransfers := []struct {
+		name string
+		args string
+	}{
+		{"outside dest", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"/etc/passwd"}`},
+		{"prefix trap", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"/work/repo/docs-other/a.txt"}`},
+		{"dotdot traversal", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"/work/repo/docs/../secret.txt"}`},
+		{"nested dotdot inside root", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"/work/repo/docs/sub/../../secret.txt"}`},
+		{"empty dest defaults outside root", `{"direction":"fetch","machine":"other","path":"/remote/a.txt"}`},
+		{"relative dest", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"docs/a.txt"}`},
+		{"tilde dest without known home", `{"direction":"fetch","machine":"other","path":"/remote/a.txt","dest":"~/docs/a.txt"}`},
+		{"remote send writes outside local roots", `{"direction":"send","machine":"other","path":"/work/repo/docs/a.txt","dest":"/tmp/out.txt"}`},
+		{"malformed json fails closed", `{not-json`},
+		{"unknown direction fails closed", `{"direction":"mirror","machine":"other","path":"/remote/a.txt","dest":"/work/repo/docs/a.txt"}`},
+	}
+	for _, tc := range deniedTransfers {
+		denied, reason := gates.EvaluateHubTool(bc, "file_transfer", json.RawMessage(tc.args), false, false, false)
+		if !denied {
+			t.Errorf("file_transfer (%s) unexpectedly allowed under writable_roots", tc.name)
+		}
+		if denied && reason == "" {
+			t.Errorf("file_transfer (%s) denied with empty reason", tc.name)
+		}
+	}
+
+	// file_transfer fetch inside writable_roots and read-only list are allowed.
+	for _, args := range []string{
+		`{"direction":"fetch","machine":"other","path":"/remote/report.md","dest":"/work/repo/docs/report.md"}`,
+		`{"direction":"fetch","machine":"other","path":"/remote/report.md","dest":"/work/repo/docs"}`,
+		`{"direction":"list"}`,
+	} {
+		if denied, reason := gates.EvaluateHubTool(bc, "file_transfer", json.RawMessage(args), false, false, false); denied {
+			t.Errorf("file_transfer (%s) unexpectedly denied: %s", args, reason)
+		}
+	}
+
+	// Tilde dest expands against caller home when known.
+	homeBC := &proto.BoundaryConstraints{WritableRoots: []string{"/home/alice/repo/docs"}}
+	if denied, reason := gates.EvaluateHubToolWithHome(homeBC, "/home/alice", "file_transfer", json.RawMessage(`{"direction":"fetch","machine":"other","path":"/remote/a.md","dest":"~/repo/docs/a.md"}`), false, false, false); denied {
+		t.Errorf("home-expanded in-root file_transfer denied: %s", reason)
+	}
+	if denied, _ := gates.EvaluateHubToolWithHome(homeBC, "/home/alice", "file_transfer", json.RawMessage(`{"direction":"fetch","machine":"other","path":"/remote/a.md","dest":"~/other/a.md"}`), false, false, false); !denied {
+		t.Error("home-expanded out-of-root file_transfer must be denied")
+	}
+
+	// Other hub write tools without a provable destination inside writable_roots fail closed.
+	for _, tool := range []string{"browser_fetch_download", "kb_write", "kb_create", "kb_edit", "kb_delete", "note_write", "artifact_write"} {
+		if denied, _ := gates.EvaluateHubTool(bc, tool, json.RawMessage(`{"filename":"out.bin"}`), false, false, false); !denied {
+			t.Errorf("hub write tool %q must be denied under writable_roots when target cannot be proven inside roots", tool)
+		}
+	}
+
+	// Read-only hub tools remain allowed under writable_roots.
+	for _, tool := range []string{"report_to_supervisor", "todo_decisions", "kb_get"} {
+		if denied, reason := gates.EvaluateHubTool(bc, tool, json.RawMessage(`{}`), false, false, false); denied {
+			t.Errorf("read/supervision tool %q unexpectedly denied under writable_roots: %s", tool, reason)
+		}
+	}
+}
