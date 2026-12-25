@@ -144,7 +144,8 @@ final class TodoStore {
     @ObservationIgnored private var revisionAsked: (tag: String, readsBefore: Int)?
     @ObservationIgnored private var mutationRevision = 0
     /// The last read whose answer was thrown away for a change made here while it was out, and the last read that landed
-    /// (their `readsBegun` numbers): `pushedRead` reads its push again only if nothing begun after the thrown one landed.
+    /// (their `readsBegun` numbers): `pushedRead` reads its push again only when a read begun for it or after it was
+    /// thrown away and no read begun after the push landed.
     @ObservationIgnored private var lastThrownByChange = 0
     @ObservationIgnored private var lastLanded = 0
     @ObservationIgnored private var activeReadRevision: Int?
