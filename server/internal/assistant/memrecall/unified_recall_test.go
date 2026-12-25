@@ -67,7 +67,7 @@ func TestMemoryRecallEnabledSwitch(t *testing.T) {
 }
 
 func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
-	ownerPrivate := memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(true)
+	ownerPrivate := memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
 	cases := []struct {
 		name string
 		in   memrecall.SpaceOwnership
@@ -75,24 +75,131 @@ func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
 	}{
 		{name: "zero value defaults false", in: memrecall.SpaceOwnership{}, want: false},
 		{name: "owner main personal space", in: ownerPrivate, want: true},
-		{name: "owner main empty domain", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
+		{name: "owner main empty domain", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"), want: true},
 		{name: "owner explicit life space", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
+		{name: "owner life space supervisor", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: true},
+		{name: "unclassified non-main space defaults false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "direction leader outside life is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: false},
+		{name: "task worker is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("worker"), want: false},
+		{name: "work-scoped main session is false", in: ownerPrivate.WithWorkScope(true), want: false},
 		{name: "named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "named workspace alias domain is false", in: memrecall.NewSpaceOwnership("team-alpha", "workspace").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 		{name: "named space unknown domain is false", in: memrecall.NewSpaceOwnership("shared-room", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
-		{name: "unknown space fails closed", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(false), want: false},
+		{name: "unknown space fails closed", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(false).WithRole("main"), want: false},
+		{name: "unknown named space fails closed", in: memrecall.NewSpaceOwnership("unregistered", "").WithOwnerPersonal(true).WithSpaceKnown(false), want: false},
 		{name: "guest session is false", in: ownerPrivate.WithGuest(true), want: false},
 		{name: "visitor session is false", in: ownerPrivate.WithVisitor(true), want: false},
 		{name: "background session is false", in: ownerPrivate.WithBackground(true), want: false},
 		{name: "outward session is false", in: ownerPrivate.WithOutward(true), want: false},
 		{name: "cross space is false", in: ownerPrivate.WithCrossSpace(true), want: false},
-		{name: "non-owner device is false", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(false).WithSpaceKnown(true), want: false},
+		{name: "non-owner device is false", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(false).WithSpaceKnown(true).WithRole("main"), want: false},
 		{name: "health space is false", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
-		{name: "work domain on empty space is false", in: memrecall.NewSpaceOwnership("", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "work domain on empty space is false", in: memrecall.NewSpaceOwnership("", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"), want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := memrecall.IsOwnerPrivateSpace(tc.in); got != tc.want {
 				t.Fatalf("IsOwnerPrivateSpace(%+v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
+	cases := []struct {
+		name        string
+		own         memrecall.SpaceOwnership
+		projects    []string
+		wantDomain  wire.MemoryBriefDomain
+		wantPrivate bool
+	}{
+		{
+			name:        "named workspace explicit work domain",
+			own:         memrecall.NewSpaceOwnership("workspace-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "named workspace empty domain still passes explicit work",
+			own:         memrecall.NewSpaceOwnership("workspace-beta", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "named workspace general domain normalized to explicit work",
+			own:         memrecall.NewSpaceOwnership("workspace-gamma", "general").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "project direction leader without space passes explicit work",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			projects:    []string{"platform-core"},
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "project direction leader without bound project passes explicit work",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "task worker passes explicit work",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("worker"),
+			projects:    []string{"release-pipeline"},
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "project-bound session passes explicit work",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"),
+			projects:    []string{"service-mesh"},
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "unknown space never guesses is_owner_private_space true",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(false).WithRole("main"),
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: false,
+		},
+		{
+			name:        "unclassified non-main session never guesses is_owner_private_space true",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: false,
+		},
+		{
+			name:        "verified owner main personal space passes general and private true",
+			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"),
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: true,
+		},
+		{
+			name:        "verified owner life space passes life and private true",
+			own:         memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainLife,
+			wantPrivate: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := &fakeRecallCaller{}
+			in := memrecall.NewUnifiedRecallInput(true, wire.MemoryBriefSessionID("sess-"+tc.name), "Review deployment checklist and trade-offs", tc.own).
+				WithProjects(tc.projects)
+			out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+			if !out.Called() {
+				t.Fatalf("expected memory.recall call")
+			}
+			calls := caller.snapshot()
+			if len(calls) != 1 {
+				t.Fatalf("calls = %d, want 1", len(calls))
+			}
+			if calls[0].Domain != tc.wantDomain || calls[0].IsOwnerPrivateSpace != tc.wantPrivate {
+				t.Fatalf("wire params = (domain=%q, is_owner_private_space=%v), want (%q, %v)",
+					calls[0].Domain, calls[0].IsOwnerPrivateSpace, tc.wantDomain, tc.wantPrivate)
 			}
 		})
 	}
@@ -140,7 +247,7 @@ func TestUnifiedRecallPassesThroughAllTaskTypesWithoutAllowlist(t *testing.T) {
 }
 
 func TestUnifiedRecallTurnOpenPhaseShiftAndLegacyFallback(t *testing.T) {
-	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true)
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
 
 	t.Run("disabled switch makes zero calls", func(t *testing.T) {
 		caller := &fakeRecallCaller{}

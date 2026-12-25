@@ -219,8 +219,9 @@ func (s *Service) memoryRecallCaller() memrecall.RecallCaller {
 
 func (s *Service) recallOwnership(ctx context.Context, machine, session string, f assembleFor) memrecall.SpaceOwnership {
 	return memrecall.NewSpaceOwnership(f.Space, f.Scene.Domain()).
-		WithOwnerPersonal(true).
+		WithOwnerPersonal(s.ownersPersonal(ctx, machine, session)).
 		WithSpaceKnown(f.SpaceKnown).
+		WithRole(f.MemoryRole).
 		WithVisitor(s.visitor(ctx, machine, session) != "").
 		WithBackground(s.isBackgroundSession(ctx, session)).
 		WithOutward(isOutwardReader(ctx) || s.outwardReader(ctx, machine, session))

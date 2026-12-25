@@ -63,11 +63,12 @@ func ExecuteToolErrorRecall(
 	if session == "" || scope == "" || sig == "" {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	domain, ok := ResolveRecallDomain(in.ownership.space, in.ownership.domain)
+	ownership := in.ownership.withProjects(in.projects)
+	domain, ok := ResolveRecallDomainFor(ownership)
 	if !ok {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	isPrivate := IsOwnerPrivateSpace(in.ownership)
+	isPrivate := IsOwnerPrivateSpace(ownership)
 
 	timeout := ToolErrorRecallTimeout
 	if in.timeout > 0 {

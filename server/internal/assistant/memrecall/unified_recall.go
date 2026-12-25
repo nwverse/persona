@@ -71,6 +71,8 @@ type SpaceOwnership struct {
 	background    bool
 	outward       bool
 	crossSpace    bool
+	workScoped    bool
+	role          string
 	space         string
 	domain        string
 }
@@ -88,48 +90,84 @@ func (o SpaceOwnership) WithVisitor(v bool) SpaceOwnership       { o.visitor = v
 func (o SpaceOwnership) WithBackground(v bool) SpaceOwnership    { o.background = v; return o }
 func (o SpaceOwnership) WithOutward(v bool) SpaceOwnership       { o.outward = v; return o }
 func (o SpaceOwnership) WithCrossSpace(v bool) SpaceOwnership    { o.crossSpace = v; return o }
+func (o SpaceOwnership) WithWorkScope(v bool) SpaceOwnership     { o.workScoped = v; return o }
+func (o SpaceOwnership) WithRole(v string) SpaceOwnership        { o.role = v; return o }
+
+func (o SpaceOwnership) withProjects(projects []string) SpaceOwnership {
+	for _, p := range projects {
+		if strings.TrimSpace(p) != "" {
+			o.workScoped = true
+			return o
+		}
+	}
+	return o
+}
 
 // IsOwnerPrivateSpace returns true ONLY when the current session is
 // affirmatively verified as belonging to the owner's own private personal
-// space. Shared spaces, named work spaces, guest/visitor sessions, background
-// runs, outward-facing conversations, cross-space requests, health spaces and
-// any unknown ownership ALWAYS return false.
+// space (the verified main personal session or an explicit life space).
+// Shared spaces, named work spaces, project directions, task workers,
+// project-bound sessions, unclassified non-main sessions, guest/visitor
+// sessions, background runs, outward-facing conversations, cross-space
+// requests, health spaces and any unknown ownership ALWAYS return false.
 func IsOwnerPrivateSpace(in SpaceOwnership) bool {
-	if !in.ownerPersonal || !in.spaceKnown || in.guest || in.visitor || in.background || in.outward || in.crossSpace {
+	if !in.ownerPersonal || !in.spaceKnown || in.guest || in.visitor || in.background || in.outward || in.crossSpace || in.workScoped {
 		return false
 	}
 	space := strings.ToLower(strings.TrimSpace(in.space))
 	domain := strings.ToLower(strings.TrimSpace(in.domain))
-	if space == "health" || domain == "health" || domain == "work" {
+	role := strings.ToLower(strings.TrimSpace(in.role))
+	if space == "health" || domain == "health" || domain == "work" || domain == "workspace" {
 		return false
 	}
-	return space == "" || domain == "life"
+	if role == "worker" || role == "background" {
+		return false
+	}
+	if role == "leader" && domain != "life" {
+		return false
+	}
+	if domain == "life" || (space == "life" && domain == "") {
+		return true
+	}
+	return space == "" && role == "main"
 }
 
 // ResolveRecallDomain resolves the authoritative recall domain for a space,
 // failing closed for health or unknown future domains.
 func ResolveRecallDomain(space, domain string) (wire.MemoryBriefDomain, bool) {
-	space = strings.ToLower(strings.TrimSpace(space))
-	domain = strings.ToLower(strings.TrimSpace(domain))
+	return ResolveRecallDomainFor(NewSpaceOwnership(space, domain))
+}
+
+// ResolveRecallDomainFor resolves the explicit recall domain from verified
+// space, role and project ownership. Workspaces, project directions, task
+// workers and project-bound sessions always resolve explicitly to "work"
+// because extensions do not infer domain from space names.
+func ResolveRecallDomainFor(in SpaceOwnership) (wire.MemoryBriefDomain, bool) {
+	space := strings.ToLower(strings.TrimSpace(in.space))
+	domain := strings.ToLower(strings.TrimSpace(in.domain))
+	role := strings.ToLower(strings.TrimSpace(in.role))
 	if space == "health" || domain == "health" {
 		return "", false
 	}
-	if domain == "" {
-		switch space {
-		case "":
-			return wire.MemoryBriefDomainGeneral, true
-		case "life":
-			return wire.MemoryBriefDomainLife, true
-		default:
-			return wire.MemoryBriefDomainWork, true
-		}
+	if domain == "work" || domain == "workspace" {
+		return wire.MemoryBriefDomainWork, true
 	}
-	switch wire.MemoryBriefDomain(domain) {
-	case wire.MemoryBriefDomainGeneral, wire.MemoryBriefDomainWork, wire.MemoryBriefDomainLife:
-		return wire.MemoryBriefDomain(domain), true
-	default:
-		return "", false
+	if domain == "life" && role != "worker" && !in.workScoped {
+		return wire.MemoryBriefDomainLife, true
 	}
+	if role == "leader" || role == "worker" || in.workScoped {
+		return wire.MemoryBriefDomainWork, true
+	}
+	if space != "" && space != "life" {
+		return wire.MemoryBriefDomainWork, true
+	}
+	if space == "life" && domain == "" {
+		return wire.MemoryBriefDomainLife, true
+	}
+	if domain == "" || domain == "general" {
+		return wire.MemoryBriefDomainGeneral, true
+	}
+	return "", false
 }
 
 // ClassifyTaskType infers a coarse task_type from the turn query and resolved
@@ -257,13 +295,14 @@ func ExecuteUnifiedRecall(
 	if query == "" {
 		return UnifiedRecallOutcome{}
 	}
-	domain, ok := ResolveRecallDomain(in.ownership.space, in.ownership.domain)
+	ownership := in.ownership.withProjects(in.projects)
+	domain, ok := ResolveRecallDomainFor(ownership)
 	if !ok {
 		return UnifiedRecallOutcome{}
 	}
 	taskType := wire.MemoryRecallTaskType(strings.TrimSpace(string(in.taskType)))
 	if taskType == "" {
-		taskType = ClassifyTaskType(query, string(domain), in.ownership.space)
+		taskType = ClassifyTaskType(query, string(domain), ownership.space)
 	}
 	session := strings.TrimSpace(string(in.sessionID))
 	trigger, excludeIDs, shouldCall := ledger.PlanUnifiedRecall(session, taskType)
@@ -283,7 +322,7 @@ func ExecuteUnifiedRecall(
 	if in.timeout > 0 {
 		timeout = in.timeout
 	}
-	isPrivate := IsOwnerPrivateSpace(in.ownership)
+	isPrivate := IsOwnerPrivateSpace(ownership)
 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

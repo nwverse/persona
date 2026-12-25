@@ -80,6 +80,52 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 		}
 	})
 
+	t.Run("workspace and project direction send explicit work domain and unknown space keeps private false", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			own         memrecall.SpaceOwnership
+			projects    []string
+			wantDomain  wire.MemoryBriefDomain
+			wantPrivate bool
+		}{
+			{
+				name:        "named workspace empty domain",
+				own:         memrecall.NewSpaceOwnership("team-ops", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+				wantDomain:  wire.MemoryBriefDomainWork,
+				wantPrivate: false,
+			},
+			{
+				name:        "project direction leader",
+				own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+				projects:    []string{"platform-core"},
+				wantDomain:  wire.MemoryBriefDomainWork,
+				wantPrivate: false,
+			},
+			{
+				name:        "unknown space fails closed",
+				own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(false),
+				wantDomain:  wire.MemoryBriefDomainGeneral,
+				wantPrivate: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				caller := &fakeRecallCaller{}
+				in := memrecall.NewToolErrorInput(true, wire.MemoryBriefSessionID("sess-"+tc.name), "cli:git", "fatal_not_a_git_repository", tc.own).
+					WithProjects(tc.projects)
+				_ = memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), in)
+				calls := caller.snapshot()
+				if len(calls) != 1 {
+					t.Fatalf("calls = %d, want 1", len(calls))
+				}
+				if calls[0].Domain != tc.wantDomain || calls[0].IsOwnerPrivateSpace != tc.wantPrivate {
+					t.Fatalf("tool_error wire params = (domain=%q, is_owner_private_space=%v), want (%q, %v)",
+						calls[0].Domain, calls[0].IsOwnerPrivateSpace, tc.wantDomain, tc.wantPrivate)
+				}
+			})
+		}
+	})
+
 	t.Run("timeout fails open with empty reply", func(t *testing.T) {
 		caller := &fakeRecallCaller{
 			handle: func(ctx context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
