@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentAvatar, type AvatarSession } from "./AgentAvatar";
 import { arrangeSessions, togglePin, updateAgentPrefs, useAgentPrefs, pendingOutgoing, providerLabel, useAgentList, type AgentMessage, type Outgoing } from "../../lib/agents";
-import { blockView, fetchMessages, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead } from "../../lib/agent-more";
+import { fetchMessages, pageRows, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead, type SaidBlock, type WorkStep } from "../../lib/agent-more";
+import { agentRoute, takeDraftAlong } from "../../lib/agent-bot";
 import {
   applyPersonalOutbox,
   discardPersonalOutgoing,
@@ -17,14 +18,15 @@ import { ApiError, errorText } from "../../lib/api";
 import { ago, clock, uuid } from "../../lib/format";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
-import { DisclosureSection } from "../../ui/DisclosureSection";
-import { Icon } from "../../ui/icons";
+import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
+import { Icon, type IconName } from "../../ui/icons";
 import { isImagePath } from "../../lib/files";
 import { FileGlyph } from "../session/files/file-glyph";
 import { Markdown } from "../../ui/Markdown";
 import { Empty } from "../session/files/parts";
 import { SearchField } from "../../ui/SearchField";
 import { formatDate, t } from "../../i18n";
+import { plainMarkdown } from "../../lib/plain-markdown";
 import { composing } from "../../lib/send-history";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
 import { personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
@@ -39,6 +41,8 @@ import { PHONE, useMedia } from "../../lib/viewport";
 import { PagedSessionList } from "./PagedSessionList";
 import { useAccountGroups } from "./account-groups";
 import { SESSION_LIST_METRICS, SESSION_LIST_STYLE } from "../../ui/list-metrics";
+import { StatusMark } from "../../ui/StatusMark";
+import { BotRow } from "./BotRow";
 import { projectAgentsDirectory } from "./agents-directory-placements";
 
 export function AgentsView({ id, onToggleSidebar }: { id?: string; onToggleSidebar: () => void }) {
@@ -67,6 +71,19 @@ function Header({ title, sub, avatar, onToggleSidebar }: { title: string; sub?: 
   );
 }
 
+/** A row's link: the conversation page, or the chat a bot's row opens (lib/agent-bot.ts), with the words left on the page
+ *  it opens in place of. */
+function agentLink(s: AgentSession) {
+  const to = agentRoute(s);
+  return {
+    href: href(to),
+    onClick: (e: React.MouseEvent) => {
+      takeDraftAlong(s.id, to);
+      onLinkClick(e, to);
+    },
+  };
+}
+
 const personalIdentity = (s: AgentSession) => s.id;
 function AgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const bounded = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
@@ -82,9 +99,11 @@ function BoundedAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) 
     <div className="min-h-0 flex-1 overflow-y-auto"><div className={SESSION_LIST_STYLE.personalPage}>
       {loaded && !error && sessions.length > 0 && <SourceNotice hints={hints} />}
       <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} providerOptions={accounts.providerOptions} renderRow={(s) => <div className={SESSION_LIST_STYLE.personalRow}>
-        <a href={href({ name: "agents", id: s.id })} onClick={(e) => onLinkClick(e, { name: "agents", id: s.id })} className="flex min-w-0 flex-1 items-center gap-2">
-          <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} /><span className={SESSION_LIST_STYLE.personalTitle}>{s.title || t("lib-format.untitled_session")}</span>
-          {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+        <a {...agentLink(s)} className="flex min-w-0 flex-1 items-center gap-2">
+          {s.bot ? <BotRow s={s} /> : <>
+            <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} /><span className={SESSION_LIST_STYLE.personalTitle}>{s.title || t("lib-format.untitled_session")}</span>
+            {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+          </>}
         </a>
         {/* host-protected personal agent pin toggle */}
         <button type="button" aria-label={t(prefs.pins.includes(s.id) ? "agents-agentsview.unpin" : "agents-agentsview.pin")} onClick={() => updateAgentPrefs((x) => togglePin(x, s.id))} className={SESSION_LIST_STYLE.pinButton}><Icon name="pin" size={SESSION_LIST_METRICS.icon} /></button>
@@ -139,7 +158,7 @@ export function RemovedAgents() {
           <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
             {list.map((s) => (
               <div key={s.id} className={SESSION_LIST_STYLE.personalRow}>
-                <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
+                <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} ring="surface" />
                 <span className="min-w-0 flex-1 truncate text-[13px] text-ink-2">{s.title || t("lib-format.untitled_session")}</span>
                 {/* host-protected restore for removed personal agent */}
                 <Button tone="quiet" onClick={() => void restoreAgentSession(s, personalHideDeps).then((ok) => ok && setList((x) => x.filter((y) => y.id !== s.id)))}>{t("agents-agentsview.restore")}</Button>
@@ -182,11 +201,13 @@ function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <span className="tabular-nums">{g.sessions.length}</span>
               </h2>
               {g.sessions.map((s) => (
-                <a key={s.id} href={href({ name: "agents", id: s.id })} onClick={(e) => onLinkClick(e, { name: "agents", id: s.id })} className={SESSION_LIST_STYLE.personalRow}>
-                  <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
-                  <span className={cx("min-w-0 flex-1 truncate text-[13px]", s.unreadCount ? "font-medium text-ink" : "text-ink-2")}>{s.title || t("lib-format.untitled_session")}</span>
-                  {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
-                  <span className="shrink-0 text-[11px] text-ink-3">{s.rankTimeMs ? ago(new Date(s.rankTimeMs).toISOString()) : ""}</span>
+                <a key={s.id} {...agentLink(s)} className={SESSION_LIST_STYLE.personalRow}>
+                  {s.bot ? <BotRow s={s} ring="surface" /> : <>
+                    <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
+                    <span className={cx("min-w-0 flex-1 truncate text-[13px]", s.unreadCount ? "font-medium text-ink" : "text-ink-2")}>{s.title || t("lib-format.untitled_session")}</span>
+                    {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+                    <span className="shrink-0 text-[11px] text-ink-3">{s.rankTimeMs ? ago(new Date(s.rankTimeMs).toISOString()) : ""}</span>
+                  </>}
                   {/* host-protected personal agent pin toggle */}
                   <button
                     type="button"
@@ -236,6 +257,18 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
     setOutState(saved);
     return saved;
   }, [outgoingStore]);
+  // A bot whose chat the hub names: this page gives way to that chat, in place, so Back leads where the reader came from
+  // (#41197). Not once they have typed here, and not over a message of theirs that has not gone out: this page has it.
+  const [typed, setTyped] = useState(false);
+  const to = session && !embedded && !typed && out.every((o) => o.status === "sent") ? agentRoute(session) : undefined;
+  const chatMid = to?.name === "session" ? to.mid : "";
+  const chatSid = to?.name === "session" ? to.sid : "";
+  useEffect(() => {
+    if (!chatMid) return;
+    const chat = { name: "session", mid: chatMid, sid: chatSid } as const;
+    takeDraftAlong(id, chat);
+    navigate(chat, true);
+  }, [id, chatMid, chatSid]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const keepFromBottom = useRef<number | null>(null);
@@ -275,11 +308,12 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   );
 
   useEffect(() => {
+    if (chatMid) return; // the chat reads its own messages
     void loadLatest(true);
     return onAgentsChanged((ids) => {
       if (!ids.length || ids.includes(id)) void loadLatest(false);
     });
-  }, [id, loadLatest]);
+  }, [id, loadLatest, chatMid]);
 
   const loadOlder = async () => {
     if (!cursor || older) return;
@@ -299,6 +333,18 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   };
 
   const shown = pendingOutgoing(out, messages ?? []);
+  const rows = useMemo(() => pageRows(messages ?? []), [messages]);
+  // the turns whose steps somebody opened, by the messages those came in
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const toggleWork = (from: string[], open: boolean) => {
+    // opened at the end of the page, it stays under the pointer: the next message does not scroll it away
+    if (open) stick.current = false;
+    setOpened((cur) => {
+      const next = new Set(cur);
+      for (const x of from) if (open) next.add(x); else next.delete(x);
+      return next;
+    });
+  };
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -333,6 +379,7 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   };
 
   const canSend = session?.canSend ?? false;
+  if (chatMid) return <Loading />;
   if (missing && !session) return <MissingAgent onToggleSidebar={onToggleSidebar} embedded={embedded} />;
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -355,7 +402,11 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
           {!messages && !error && <Loading />}
           {error && <p className="text-[13px] text-red">{error}</p>}
           {messages && !messages.length && !shown.length && <p className="text-center text-[13px] text-ink-3">{t("agents-agentsview.no_messages")}</p>}
-          {messages?.map((m) => <MessageRow key={m.externalId} m={m} />)}
+          {rows.map((r) => {
+            if (r.kind === "said") return <MessageRow key={r.key} m={r.message} blocks={r.blocks} />;
+            const open = r.from.some((x) => opened.has(x));
+            return <WorkLine key={r.key} steps={r.steps} open={open} onToggle={() => toggleWork(r.from, !open)} />;
+          })}
           {shown.map((o) => (
             <div key={o.clientId} className="flex flex-col items-end gap-1">
               <div className={cx("max-w-[85%] rounded-[14px] bg-accent-tint px-3 py-2 text-[13.5px] break-words whitespace-pre-wrap text-ink", o.status === "failed" && "ring-1 ring-red")}>{o.text}</div>
@@ -378,7 +429,7 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
           ))}
         </div>
       </div>
-      <AgentComposer id={id} disabled={!canSend} reason={session ? t("agents-agentsview.cannot_send") : t("agents-agentsview.loading")} onSend={(text) => { const at = Date.now(); void deliver({ clientId: uuid(), text, at, updatedAt: at, status: "sending" }); }} />
+      <AgentComposer id={id} onTyped={() => setTyped(true)} disabled={!canSend} reason={session ? t("agents-agentsview.cannot_send") : t("agents-agentsview.loading")} onSend={(text) => { const at = Date.now(); void deliver({ clientId: uuid(), text, at, updatedAt: at, status: "sending" }); }} />
     </div>
   );
 }
@@ -407,12 +458,64 @@ function MissingAgent({ onToggleSidebar, embedded }: { onToggleSidebar: () => vo
   );
 }
 
-function MessageRow({ m }: { m: AgentMessage }) {
+/** A turn's steps on the way to its answer behind one line (super rule 2), closed until somebody opens it: thoughts, tool
+ *  calls, work in the background and whatever else the source sends that this page has no drawing for. */
+function WorkLine({ steps, open, onToggle }: { steps: WorkStep[]; open: boolean; onToggle: () => void }) {
+  return (
+    <div data-work-line className="min-w-0 text-label text-ink-3">
+      {/* folds a turn's steps in place */}
+      <DisclosureHeader open={open} onToggle={onToggle} chevronSize={11} className="touch-hit relative flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-chip hover:text-ink-2">
+        <span>{t("lib-work-groups.work")}</span>
+        <span className="tabular-nums">· {t("agents-agentsview.work_steps", { count: steps.length })}</span>
+      </DisclosureHeader>
+      <DisclosureBody open={open} lazy className="mt-1 ml-1.5 flex min-w-0 flex-col gap-0.5 border-l-2 border-tool-rail pl-3">
+        {steps.map((step, i) => <Step key={i} step={step} />)}
+      </DisclosureBody>
+    </div>
+  );
+}
+
+const STEP_ICON: Record<WorkStep["of"], IconName> = { thinking: "sparkles", tool: "tool", result: "cornerDownRight", background: "clock", subagent: "agent", other: "layers" };
+const STEP_ROW = "flex w-full min-w-0 items-center gap-1.5 py-0.5";
+
+/** One step: what it was, on one line; the whole of it opens under that. */
+function Step({ step }: { step: WorkStep }) {
+  const { of, text, fields } = step;
+  const ownName = of === "tool" || of === "other";
+  const brief = [ownName ? "" : step.name, of === "thinking" ? plainMarkdown(text) : (text || fields[0]?.value || "").replace(/\s+/g, " ")].filter(Boolean).join(" · ");
+  const head = (
+    <>
+      <Icon name={STEP_ICON[of]} size={11} className="shrink-0" />
+      <span className="max-w-1/2 shrink-0 truncate text-ink-2">{(ownName && step.name) || t(`agents-agentsview.step_${of}`)}</span>
+      {brief && <span className="min-w-0 truncate">{brief}</span>}
+      {step.state === "running" && <StatusMark state="working" size="sm" />}
+      {step.state === "failed" && <span className="shrink-0 font-medium text-red">{t("chat-subagentcard.status_failed")}</span>}
+    </>
+  );
+  if (!text && !fields.length) return <div className={STEP_ROW}>{head}</div>;
+  return (
+    <DisclosureSection lazy header={head} chevron="end" chevronSize={11} headerClassName={cx(STEP_ROW, "touch-hit relative rounded-chip hover:text-ink-2")}
+      bodyClassName="mt-0.5 mb-1.5 max-h-60 min-w-0 overflow-auto rounded-control bg-inset px-2.5 py-1.5 text-ink-2 shadow-hairline">
+      {text && (of === "thinking" ? <Markdown text={text} /> : <p className="break-words whitespace-pre-wrap">{text}</p>)}
+      {fields.length > 0 && (
+        <dl>
+          {fields.map((f, i) => (
+            <div key={i} className="flex min-w-0 gap-2">
+              {f.name && <dt className="max-w-1/2 shrink-0 truncate text-ink-3" title={f.name}>{f.name}</dt>}
+              <dd className="min-w-0 break-words whitespace-pre-wrap">{f.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </DisclosureSection>
+  );
+}
+
+function MessageRow({ m, blocks }: { m: AgentMessage; blocks: SaidBlock[] }) {
   const mine = m.role === "user";
   return (
     <div className={cx("flex flex-col gap-1", mine ? "items-end" : "items-start")}>
-      {m.blocks.map((b, i) => {
-        const v = blockView(b);
+      {blocks.map((v, i) => {
         if (v.kind === "text")
           return mine ? (
             <div key={i} className="max-w-[85%] rounded-[14px] bg-accent-tint px-3 py-2 text-[13.5px] break-words whitespace-pre-wrap text-ink">{v.text}</div>
@@ -425,17 +528,7 @@ function MessageRow({ m }: { m: AgentMessage }) {
               <span className="text-[15px] leading-none">{v.emoji}</span> {t("agents-agentsview.reacted")}
             </span>
           );
-        if (v.kind === "tool")
-          return (
-            <DisclosureSection key={i} className="max-w-full rounded-control bg-inset px-2.5 py-1 text-[12px] text-ink-2 shadow-hairline"
-              headerClassName="flex min-w-0 items-center gap-1.5 select-none" chevronSize={11} header={<><Icon name="tool" size={11} /> {v.name}</>}>
-              {v.detail ? <pre className="mt-1 max-h-60 overflow-auto text-[11px] whitespace-pre-wrap text-ink-3">{v.detail}</pre> : <p className="mt-1 text-[11px] text-ink-3">{t("agents-agentsview.no_detail")}</p>}
-            </DisclosureSection>
-          );
-        if (v.kind === "attachment") return <AttachmentBlock key={i} name={v.name} image={v.image} url={v.url} />;
-        return (
-          <pre key={i} className="max-w-full overflow-auto rounded-control bg-inset px-2.5 py-1.5 text-[11px] whitespace-pre-wrap text-ink-3 shadow-hairline">{v.json}</pre>
-        );
+        return <AttachmentBlock key={i} name={v.name} image={v.image} url={v.url} />;
       })}
       <span className="text-[10.5px] text-ink-3" title={formatDate(m.createTimeMs, { dateStyle: "medium", timeStyle: "short" })}>
         {m.role !== "user" && m.role !== "assistant" ? `${m.role} · ` : ""}
@@ -492,7 +585,7 @@ function AttachmentBlock({ name, image, url }: { name: string; image: boolean; u
 /** The long side an attachment picture is fetched at: twice its largest drawn box, for sharp high-density screens. */
 const ATTACHMENT_IMAGE_SIZE = 720;
 
-export function AgentComposer({ id, disabled, reason, onSend }: { id: string; disabled: boolean; reason: string; onSend: (text: string) => void }) {
+export function AgentComposer({ id, disabled, reason, onSend, onTyped }: { id: string; disabled: boolean; reason: string; onSend: (text: string) => void; onTyped?: () => void }) {
   const draftKey = personalAgentDraftKey(id);
   const [text, setText] = useState(() => storedPageDraft(draftKey));
   useEffect(() => {
@@ -512,7 +605,10 @@ export function AgentComposer({ id, disabled, reason, onSend }: { id: string; di
         <textarea
           value={text}
           disabled={disabled}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            onTyped?.();
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !composing(e.nativeEvent)) {
               e.preventDefault();

@@ -37,7 +37,7 @@ import { useLazyReviewsUnread } from "../sharing/review-unread-lazy";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-read";
 import type { Session } from "../lib/types";
 import { EASE, type MenuItem } from "../ui/atoms";
-import { agentsFoldAction, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
+import { agentsFoldAction, noteSidebarRow, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { keyedRefs } from "../lib/keyed-refs";
 import { revealSidebarRow } from "../lib/sidebar-locate";
@@ -86,6 +86,7 @@ export function useGo(onNavigate?: () => void): GoFn {
     (to: Route, open?: () => boolean) => (e: React.MouseEvent) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
       e.preventDefault();
+      noteSidebarRow(e.currentTarget);
       // `open`: a row that may open more than its route (Main Chat: the page its conversation kept, #13164)
       if (!open?.()) {
         // Reselecting the open Agent makes it a root: replace its drill-down entry even though the URL is unchanged.
