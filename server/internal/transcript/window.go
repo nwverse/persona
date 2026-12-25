@@ -179,6 +179,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 			return nil, false, err
 		}
 	}
+	branches, known := f.loadBranches(fh, st, starts, lastNL, strict)
 	w.start, w.starts, w.degraded = b, starts[:b], degraded
 	parseAt := int64(0)
 	if b <= n {
@@ -193,6 +194,9 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	f.refs = nil
 	f.tree = f.freshTree()
 	f.parseLines(data, parseAt, b, &meta, f.tree, &kept, &fresh)
+	if gone := setOf(f.tree.settleCuts()); len(gone) > 0 { // the window starts inside a cut (rewind_point.go)
+		kept, fresh = withoutLines(kept, gone), withoutLines(fresh, gone)
+	}
 	tail := make([]byte, size-lastNL)
 	nr, err := fh.ReadAt(tail, lastNL)
 	if err != nil && err != io.EOF {
@@ -208,6 +212,14 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	}
 	f.firstHash = crc32.ChecksumIEEE(first)
 	f.partialMeta = true
+	f.treeWhole, f.branchesEnd = false, 0
+	if known && f.restoreBranches(branches) {
+		fresh = withoutLines(fresh, f.tree.hidden)
+	}
+	if f.treeWhole {
+		f.tree.syncWithdrawn(fresh)
+	}
+	f.noteParsed()
 	f.persistItemIndex(fh, st)
 	return fresh, true, nil
 }
@@ -681,7 +693,7 @@ func (f *File) readOlderBlock(hi int, limit int64, commit bool) (block olderBloc
 		if f.tree == nil {
 			f.tree = &branchTree{}
 		}
-		if f.coldInputs != nil || f.coldHighlights != nil {
+		if f.treeWhole || f.coldInputs != nil || f.coldHighlights != nil {
 			older = withoutLines(older, f.tree.hidden)
 			f.tree.syncWithdrawn(older)
 		} else {
@@ -725,6 +737,8 @@ func (f *File) readOlderBlock(hi int, limit int64, commit bool) (block olderBloc
 			f.win = nil
 		}
 		w.degraded = w.degraded || degraded
+		f.noteParsed()
+		f.saveBranches(fh, st)
 		f.persistItemIndex(fh, st)
 	}
 	block.items, block.firstLine, block.bytes = older, b, int64(len(data))

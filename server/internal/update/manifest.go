@@ -39,6 +39,11 @@ type Manifest struct {
 	// Ancestors is every commit the release's code contains (EncodeAncestors of git rev-list <commit>): a hub installs
 	// it by itself only when its own commit is one of them (Build.Hold).
 	Ancestors string `json:"ancestors,omitempty"`
+	// Supersedes attests the off-main stable release pins this candidate continues across a release branch whose
+	// cherry-picked pin commits are not reachable from the candidate's git history (issue #41294). It never changes
+	// Ancestors, which stays faithful to rev-list; Build.Hold accepts it only for a strict, exact stable-to-stable
+	// match. Older hubs ignore this field.
+	Supersedes []releasePin `json:"supersedes,omitempty"`
 	// Programs are the programs released with personad that the hub runs beside it (persona-hub and persona-manager): name ->
 	// "linux-amd64" -> its download. The hub swaps them with personad, and goes back with it. Older hubs ignore them.
 	Programs map[string]map[string]File `json:"programs,omitempty"`
@@ -66,7 +71,7 @@ type Manifest struct {
 var NodePrograms = []string{"persona-node"}
 
 // HelperPrograms are the programs in Manifest.Helpers: <name>-<os>-<arch>.gz.
-var HelperPrograms = []string{"persona-iphone-bridge", "persona-screen"}
+var HelperPrograms = []string{"persona-iphone-bridge", "persona-screen", "persona-sandbox-init"}
 
 // ProgramNames are the programs released with personad, each built from server/cmd/<name>: the
 // hub's and the manager's own programs (personad runs the same code: docs/server/server.md "Programs").

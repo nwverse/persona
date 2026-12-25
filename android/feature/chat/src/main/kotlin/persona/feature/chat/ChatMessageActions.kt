@@ -28,6 +28,7 @@ import persona.core.designsystem.LocalAppFeedback
 import persona.core.designsystem.LocalHubImageLimits
 import persona.core.designsystem.LocalPersonaName
 import persona.core.domain.lines.ChatTurn
+import persona.core.domain.sort.canSend
 
 /**
  * Intent-only message actions and the forward sheet. Keeping these out of the already-large ChatPage composable lets
@@ -58,6 +59,7 @@ internal fun ChatMessageActions(
     turns: List<ChatTurn> = emptyList(),
     textUpdates: Map<String, ChatTextUpdate> = emptyMap(),
     canonicalIds: Map<String, String> = emptyMap(),
+    canCompose: Boolean = session?.canSend != false,
 ) {
     val resources = LocalResources.current
     val context = LocalContext.current
@@ -130,7 +132,7 @@ internal fun ChatMessageActions(
     LaunchedEffect(pick, turns, timeline) {
         pick.updateQuestions(PickQuestions.map(turns, timeline))
     }
-    val menuWrites = messageMenuWrites(readOnly, session)
+    val menuWrites = messageMenuWrites(readOnly, session, canCompose)
     val currentComposer by rememberUpdatedState(composer)
     val currentFork by rememberUpdatedState(onFork)
     val currentEditTarget by rememberUpdatedState(onEditTarget)
@@ -189,6 +191,7 @@ internal fun ChatMessageActions(
                     repository = repository,
                     resources = resources,
                     personaName = personaName,
+                    timeline = timeline,
                 )
             },
             photos = photoReader,
@@ -243,7 +246,10 @@ internal fun ChatMessageActions(
         })
 }
 
-/** Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. */
+/**
+ * Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. The pages a
+ * reply shows ([timeline]'s `visualization` items) are named after its words.
+ */
 internal suspend fun resolveExportMessages(
     targets: List<MessageTarget>,
     key: SessionKey,
@@ -253,8 +259,11 @@ internal suspend fun resolveExportMessages(
     repository: ChatRepository,
     resources: Resources,
     personaName: String,
+    timeline: List<Item>,
 ): List<ExportMessage> = targets.map { target ->
-    val raw = target.cut?.let { repository.fullText(key, it) } ?: target.raw
+    val words = target.cut?.let { repository.fullText(key, it) } ?: target.raw
+    val pages = target.starItem?.let { pageNames(it, timeline) { name -> resources.getString(R.string.chat_export_page, name) } }.orEmpty()
+    val raw = if (pages.isEmpty()) words else words.trimEnd() + "\n\n" + pages
     exportMessageOf(
         target = target,
         raw = raw,

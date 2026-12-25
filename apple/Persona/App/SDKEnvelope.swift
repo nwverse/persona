@@ -77,7 +77,7 @@ nonisolated enum SDKEnvelope {
 
     /// `data` (an envelope, plain) with only what may leave; nil when it is not an envelope. `bundleID` is the app's,
     /// replaced by `<app>` wherever text names it.
-    static func scrubbed(_ data: Data, bundleID: String?) -> Data? {
+    static func scrubbed(_ data: Data, bundleID: String?, ownFiles: OwnFiles = .app) -> Data? {
         guard var reader = Reader(data), let header = reader.line(), var top = object(header) else { return nil }
         top.removeValue(forKey: "dsn")
         if var trace = top["trace"] as? [String: Any] {
@@ -100,7 +100,7 @@ nonisolated enum SDKEnvelope {
             }
             guard let payload else { return nil }
             guard let type = item["type"] as? String, keptItems.contains(type),
-                  let kept = rewritten(type: type, payload: payload, bundleID: bundleID) else { continue }
+                  let kept = rewritten(type: type, payload: payload, bundleID: bundleID, ownFiles: ownFiles) else { continue }
             item["length"] = kept.count
             guard let line = json(item) else { return nil }
             out.append(line)
@@ -112,7 +112,7 @@ nonisolated enum SDKEnvelope {
     }
 
     /// One item's payload with what may leave.
-    static func rewritten(type: String, payload: Data, bundleID: String?) -> Data? {
+    static func rewritten(type: String, payload: Data, bundleID: String?, ownFiles: OwnFiles = .app) -> Data? {
         if type == "replay_video" { return replay(payload, bundleID: bundleID) }
         guard var body = object(payload) else { return type == "client_report" ? payload : nil }
         switch type {
@@ -123,7 +123,7 @@ nonisolated enum SDKEnvelope {
                 body["aggregates"] = aggregates.map { a in a.filter { $0.key != "did" } }
             }
         case "event", "transaction":
-            scrubEvent(&body, bundleID: bundleID)
+            scrubEvent(&body, bundleID: bundleID, ownFiles: ownFiles)
         case "profile_chunk", "profile":
             scrubProfile(&body, bundleID: bundleID)
         default:
@@ -133,7 +133,7 @@ nonisolated enum SDKEnvelope {
     }
 
     /// An event's or a transaction's fields that could tell the user or the device apart, or carry their text.
-    static func scrubEvent(_ e: inout [String: Any], bundleID: String?) {
+    static func scrubEvent(_ e: inout [String: Any], bundleID: String?, ownFiles: OwnFiles = .app) {
         for key in ["user", "server_name"] { e.removeValue(forKey: key) }
         // a failed request's event: its route template and method only, never its query, headers, cookies or body
         if let request = e["request"] as? [String: Any], let url = request["url"] as? String {
@@ -199,7 +199,68 @@ nonisolated enum SDKEnvelope {
             e["breadcrumbs"] = values.compactMap { crumb($0) }
         }
         if let spans = e["spans"] as? [[String: Any]] {
-            e["spans"] = spans.map(span)
+            e["spans"] = spans.filter { ownFiles.keeps($0) }.map(span)
+        }
+    }
+
+    /// Where the app's own files are: its container, its App Group's and its bundle. A file read or written anywhere else
+    /// is the system's (the keyboard's haptic patterns, text services' settings, input profiles: about two thirds of the
+    /// iPhone's spans, 2026-12-23), or a document the user picked in Files (iCloud Drive or another app's provider), and
+    /// its span is not sent; the app's own stay. Only path prefixes are compared, off the main thread (`EnvelopeProtocol`),
+    /// with `/private` dropped from both sides as the system may name either. An update can move the app's bundle to a
+    /// new UUID while envelopes written before it are still waiting to go, so the bundle matches any UUID in its place
+    /// followed by the app's own bundle name. The container and the App Group's are matched exactly: a document the user
+    /// picks from another app's folder is read where it is, in that app's container beside ours, and the system's own
+    /// groups sit beside the App Group's.
+    struct OwnFiles: Sendable {
+        /// A root: the text before its container's UUID and after it (`/`, or `/Persona.app/` for the bundle), or a
+        /// plain prefix (`tail` nil).
+        struct Root: Sendable, Equatable {
+            let head: String
+            let tail: String?
+
+            func holds(_ file: String) -> Bool {
+                guard file.hasPrefix(head) else { return false }
+                guard let tail else { return true }
+                let rest = file.dropFirst(head.count)
+                return UUID(uuidString: String(rest.prefix(36))) != nil && rest.dropFirst(36).hasPrefix(tail)
+            }
+        }
+
+        let roots: [Root]
+
+        /// `roots` are matched as they are; `anyUUID` with their last UUID standing for any UUID.
+        init(roots: [String], anyUUID: [String] = []) {
+            self.roots = roots.map { Root(head: Self.directory($0), tail: nil) } + anyUUID.map { path in
+                let parts = Self.directory(path).split(separator: "/", omittingEmptySubsequences: false)
+                guard let at = parts.lastIndex(where: { UUID(uuidString: String($0)) != nil }) else {
+                    return Root(head: Self.directory(path), tail: nil)
+                }
+                return Root(head: parts[..<at].joined(separator: "/") + "/", tail: "/" + parts[(at + 1)...].joined(separator: "/"))
+            }
+        }
+
+        /// The app's: worked out once, the first time an envelope goes (on `EnvelopeProtocol`'s task).
+        static let app: OwnFiles = {
+            var group: [String] = []
+            if let name = NativeStateMigration.infoString("PersonaAppGroup"),
+               let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: name) {
+                group.append(url.path)
+            }
+            return OwnFiles(roots: [NSHomeDirectory()] + group, anyUUID: [Bundle.main.bundlePath])
+        }()
+
+        static func plain(_ path: String) -> String { path.hasPrefix("/private/") ? String(path.dropFirst(8)) : path }
+
+        static func directory(_ path: String) -> String { plain(path).hasSuffix("/") ? plain(path) : plain(path) + "/" }
+
+        /// Whether `s` may leave: any span but a file read or write, and one of those when its file is the app's or its
+        /// path is not known.
+        func keeps(_ s: [String: Any]) -> Bool {
+            guard let op = s["op"] as? String, op == "file.read" || op == "file.write",
+                  let path = (s["data"] as? [String: Any])?["file.path"] as? String, !path.isEmpty else { return true }
+            let file = Self.plain(path)
+            return roots.contains { $0.holds(file) }
         }
     }
 

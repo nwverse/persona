@@ -35,6 +35,17 @@ func (s *autoReviewStore) ListTodoDecisions(_ context.Context, todoID string, al
 	return out, nil
 }
 
+func (s *autoReviewStore) TodoRowForReview(_ context.Context, todoID string) (db.TodoRow, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range s.todos {
+		if row.ID == todoID {
+			return row, true, nil
+		}
+	}
+	return db.TodoRow{}, false, nil
+}
+
 func (s *autoReviewStore) TodoSupervisionForReview(_ context.Context, todoID string) (db.TodoSupervisionRow, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,7 +78,7 @@ func (s *autoReviewStore) ReviewTodo(ctx context.Context, id, reason string, acc
 	}
 	if expected.PriorSupervisionAt != nil {
 		cur, ok, _ := s.TodoSupervisionForReview(ctx, id)
-		if !ok || !cur.UpdatedAt.Equal(expected.PriorSupervisionAt.Truncate(time.Microsecond)) {
+		if !ok || !cur.UpdatedAt.Truncate(time.Microsecond).Equal(expected.PriorSupervisionAt.Truncate(time.Microsecond)) { // Postgres keeps microseconds
 			return nil, false, db.ErrTodoSupervisionChanged
 		}
 	}

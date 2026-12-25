@@ -72,7 +72,7 @@ served_is() { [ "$(curl -fsSL "$PERSONA_PUBLISH_URL/dl/$1" 2>/dev/null)" = "$(ca
 node_archives() {
   local gz
   for gz in "$1"/*.gz; do
-    [[ "${gz##*/}" =~ ^(personad|persona-node|persona-link|persona-iphone-bridge|persona-screen)-(linux|darwin|windows)-(amd64|arm64)(\.exe)?\.gz$ ]] && printf '%s\n' "$gz"
+    [[ "${gz##*/}" =~ ^(personad|persona-node|persona-link|persona-sandbox-init|persona-iphone-bridge|persona-screen)-(linux|darwin|windows)-(amd64|arm64)(\.exe)?\.gz$ ]] && printf '%s\n' "$gz"
   done
   return 0
 }
@@ -326,6 +326,10 @@ for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
   # persona-node from dl/<version>/ for a device that runs it, docs/operations/node-update.md "Node packages").
   (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" \
     -o "../$OUT/bin/persona-node-${t%/*}-${t#*/}" ./cmd/persona-node)
+  if [ "${t%/*}" = linux ]; then
+    (cd server && GOOS=linux GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" \
+      -o "../$OUT/bin/persona-sandbox-init-linux-${t#*/}" ./cmd/persona-sandbox-init)
+  fi
 done
 # The Windows connector and resident-node programs run natively on Windows. They are node downloads, not a native hub:
 # Windows personad is listed under Files so the manager can send it to a node; a hub never selects another OS for its
@@ -434,7 +438,7 @@ if ! "$host_bin" release check-next "$OUT/served.json" --build "$BUILD" --commit
 fi
 
 # The privacy scan checked the raw binaries; only the gzipped ones are published (to the bucket, see above).
-for bin in "$OUT/bin"/personad-* "$OUT/bin"/persona-link-* "$OUT/bin"/persona-node-* "$OUT/bin"/persona-hub-* "$OUT/bin"/persona-manager-* \
+for bin in "$OUT/bin"/personad-* "$OUT/bin"/persona-link-* "$OUT/bin"/persona-node-* "$OUT/bin"/persona-hub-* "$OUT/bin"/persona-manager-* "$OUT/bin"/persona-sandbox-init-* \
   "$OUT/bin"/persona-iphone-bridge-* "$OUT/bin"/persona-screen-*; do
   [ -f "$bin" ] || continue # no helper built here
   gzip -n -9 -c "$bin" > "$bin.gz"
@@ -530,7 +534,7 @@ if [ -n "$PUBLISH_CORE" ]; then
   done
   for v in "${VERSIONS[@]}"; do
     for gz in "$PWD/$CORE/dl/"core-*.gz; do
-      [[ "${gz##*/}" =~ ^core-(personad|persona-node|persona-link)- ]] || continue
+      [[ "${gz##*/}" =~ ^core-(personad|persona-node|persona-link|persona-sandbox-init)- ]] || continue
       put_at "release/$v/${gz##*/}" "$gz" application/gzip
     done
     put_at "release/$v/core-manifest.json" "$PWD/$CORE/dl/core-latest.json" application/json

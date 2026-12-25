@@ -772,7 +772,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 	if err := unmarshalLine(line, &e); err != nil {
 		return nil
 	}
-	meta.tree = treeLine{uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
+	meta.tree = treeLine{seq: seq, uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
 		user: e.Type == "user" && !e.IsMeta, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration",
 		compact: e.Type == "system" && e.Subtype == "compact_boundary", ts: e.Timestamp, raw: line}
 	if e.Type == "user" {
@@ -1201,13 +1201,15 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					}
 					continue
 				}
-				clean, vizRefs := SplitVisualizations(b.Text)
+				clean, vizRefs := splitVisualizations(b.Text, e.Entrypoint == orcaEntrypoint)
 				if clean != "" || len(vizRefs) == 0 {
 					it := mk(i, "assistant", proto.KindText)
 					it.Text = clip(clean)
 					it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
 					meta.said(clean, e.Timestamp)
 					out = append(out, it)
+				} else {
+					meta.said(visualizationNames(vizRefs), e.Timestamp)
 				}
 				for k, ref := range vizRefs {
 					v := mk(i*100+k+1, "assistant", proto.KindVisualization)

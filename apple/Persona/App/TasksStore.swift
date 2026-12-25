@@ -15,6 +15,11 @@ final class TasksStore {
 
     var todos: [String: TodoItem] { todoStore.byID }
     var views: [String: TodoSummary] { todoStore.views }
+    /// `TodoStore.supersededFailedStarts(now:)` for `todos`, worked out once per list (#40471); nil when the list holds an
+    /// id twice, where a set worked out from `todos` could differ, and the caller works it out as before.
+    func supersededFailedStarts(now: Date) -> Set<String>? {
+        todoStore.listsEachTodoOnce ? todoStore.supersededFailedStarts(now: now) : nil
+    }
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
@@ -75,6 +80,12 @@ final class TasksStore {
     @ObservationIgnored private let openTodoHandler: (@MainActor (String) -> Void)?
     @ObservationIgnored private let openURLHandler: (@MainActor (URL) -> Void)?
     @ObservationIgnored private let todoStore: TodoStore
+    /// `taskAgents()`'s last set and the list revision it was gathered from.
+    @ObservationIgnored private var taskAgentsKept: (revision: UInt64, keys: Set<TaskAgents.Key>)?
+    #if DEBUG
+    /// How many times `taskAgents()` gathered its set rather than reusing it (tests).
+    @ObservationIgnored private(set) var taskAgentsGathered = 0
+    #endif
     @ObservationIgnored private let viewStore: AssistantViewsStore
     @ObservationIgnored private var generation: UInt = 0
     @ObservationIgnored private var loading: [String: Task<Void, Never>] = [:]
@@ -407,9 +418,9 @@ final class TasksStore {
         return (earlierFeeds[conversation] ?? []) + current
     }
 
-    /// The tasks the conversation opened, newest first.
+    /// The tasks belonging to the conversation (by origin, current supervisor, or direction), newest first.
     func tasks(of conversation: String) -> [TodoItem] {
-        todos.values.filter { $0.origin == conversation }
+        todos.values.filter { AssistantEntries.belongsToConversation($0, conversation: conversation, everyTodo: false) }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
     }
 
@@ -426,6 +437,24 @@ final class TasksStore {
         let manual = todos.values.filter { ($0.origin ?? "").isEmpty }.map(\.id)
         return DockAgent.shown(model.goingAgents, conversation: conversation, main: main, group: group,
                                taskAgents: keys, manualTodos: Set(manual))
+    }
+
+    /// `task(of:) != nil` for many keys at once (the widget snapshot's rows, #40471): the active agents of the open tasks,
+    /// gathered once per to-do list instead of a scan of every to-do for each key. A kept set reads nothing a view
+    /// observes: its one caller, the widget snapshot, is written on `TodoStore.hubListChanged`, not by observation.
+    func taskAgents() -> TaskAgents {
+        let group = AppModel.shared.hub?.group ?? ""
+        let revision = todoStore.todosRevision
+        if let kept = taskAgentsKept, kept.revision == revision { return TaskAgents(group: group, keys: kept.keys) }
+        var keys = Set<TaskAgents.Key>()
+        for t in todos.values where t.origin != nil && t.effectiveDoneAt == nil {
+            for a in t.activeAgents { keys.insert(.init(machine: a.machineID, session: a.sessionID)) }
+        }
+        #if DEBUG
+        taskAgentsGathered += 1
+        #endif
+        taskAgentsKept = (revision, keys)
+        return TaskAgents(group: group, keys: keys)
     }
 
     /// The task (a todo from an assistant conversation, not done) an agent works for.
@@ -448,12 +477,12 @@ final class TasksStore {
     /// by the hub's view (#21809).
     func supersededInfo(for todo: TodoItem, now: Date = .now) -> TodoSupersededInfo? {
         let view = todoStore.views[todo.id]
-        let target: TodoSupersededTarget? = (todo.failedToStart(view: view) || view?.isSuperseded == true)
+        let target: TodoSupersededTarget? = (todo.failedToStart(view: view) || todo.isSuperseded(view: view))
             ? TodoTriageLogic.supersededFailedStartTargets(todoStore.todos, now: now, views: todoStore.views)[todo.id]
             : nil
         return TodoTriageLogic.supersededSummary(
             view: view,
-            superseded: target != nil,
+            superseded: todo.isSuperseded(view: view) || target != nil,
             target: target,
             titleOf: { self.todoStore.byID[$0]?.title }
         )
@@ -491,6 +520,31 @@ final class TasksStore {
     func startFailure(_ todo: TodoItem) -> String? {
         if let e = todo.startError, !e.isEmpty { return e }
         return todo.agents.isEmpty ? planError(todo) : nil
+    }
+
+    /// Whether an Agent is actively being started for a to-do with no live session yet (mirrors Web's `beingStarted`
+    /// and `AssistantEntries.startInFlight`, while preserving `#40210` follow-up start diagnostics).
+    func isStarting(_ todo: TodoItem) -> Bool {
+        let view = todoStore.views[todo.id]
+        guard todo.effectiveDoneAt(view: view) == nil,
+              !todo.isCancelled,
+              sessions(todo).isEmpty,
+              todo.wait == nil,
+              todo.openAsk == nil,
+              view?.isSuperseded != true,
+              !todo.hasStartFailureDiagnostic,
+              !todo.failedToStart(view: view),
+              startFailure(todo) == nil else {
+            return false
+        }
+        if let view {
+            return view.reason == .starting
+        }
+        if todo.corePhase == "idle" { return false }
+        if let review = todo.reviewState, review != .ongoing && review != .rework {
+            return false
+        }
+        return AssistantEntries.startInFlight(todo, plans: plans)
     }
 
     private func planError(_ todo: TodoItem) -> String? {
@@ -1069,4 +1123,20 @@ nonisolated struct TaskDetailRoute: Hashable, Sendable {
     var agent: SessionKey?
     /// A dispatch's resolved Agent, shown first on the task's page.
     var taskAgent: SessionKey?
+}
+
+/// The agents some open task works with (`TasksStore.taskAgents()`), on the hub group it was gathered for.
+nonisolated struct TaskAgents: Sendable {
+    struct Key: Hashable, Sendable {
+        let machine: String
+        let session: String
+    }
+
+    let group: String
+    let keys: Set<Key>
+
+    /// Whether `key` is one of them: `TasksStore.task(of:) != nil`.
+    func contains(_ key: SessionKey) -> Bool {
+        key.group == group && keys.contains(Key(machine: key.machineID, session: key.sessionID))
+    }
 }

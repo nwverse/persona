@@ -102,7 +102,7 @@ func TestCodexHolderHelper(t *testing.T) {
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
-		os.Exit(3)
+		exitNodeTest(3)
 	}
 	defer f.Close()
 	os.WriteFile(path+".ready", nil, 0o600)

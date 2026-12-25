@@ -46,7 +46,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x9eb897ff2a945771
+const hierarchyWireLayout = 0x47939f3f04b09dac
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -167,6 +167,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.str(`"pending_permission_mode":`, *s.PendingPermissionMode, false)
 		}
 		w.boolean(`"permission_change_failed":`, s.PermissionChangeFailed, true)
+		w.boolean(`"updates_paused":`, s.UpdatesPaused, true)
+		w.integer(`"updates_paused_count":`, int64(s.UpdatesPausedCount), true)
 	}
 	if pending := s.PendingSwitchValue(); pending != nil {
 		w.value(`"pending_switch":`, pending)
@@ -309,6 +311,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	if h := s.Hierarchy; h != nil { // sessionWire's hierarchy members, keys of the row itself (compatibility.go)
 		w.str(`"quota_scope":`, h.QuotaScope, true)
 		w.boolean(`"hidden_by_directory":`, h.HiddenByDirectory, true)
+		w.str(`"runtime_read_turn":`, h.RuntimeReadTurn, true)
+		w.boolean(`"runtime_marked_unread":`, h.RuntimeMarkedUnread, true)
 		if h.CompletedTodo != nil {
 			w.value(`"completed_todo":`, h.CompletedTodo)
 		}
@@ -383,6 +387,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		}
 		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
 		w.boolean(`"listed_in_agents":`, h.ListedInAgents, true)
+		w.boolean(`"hidden_in_agents":`, h.HiddenInAgents, true)
 		w.boolean(`"scheduled_run":`, h.ScheduledRun, true)
 		w.boolean(`"runtime_dispatch":`, h.RuntimeDispatch, true)
 		w.boolean(`"runtime_followup":`, h.RuntimeFollowup, true)

@@ -84,6 +84,9 @@ type DB struct {
 	reconcileDecisionDial reconcileDecisionDialFunc
 	// nowFn overrides Go's time.Now() for clock-skew tests (nil in production).
 	nowFn func() time.Time
+	// projectTodoNotesKey is the notes HMAC key of project-todo evidence (project_todo_admin.go); nil: none, and
+	// whatever needs a notes HMAC fails closed rather than falling back to a public digest.
+	projectTodoNotesKey atomic.Pointer[[]byte]
 }
 
 // QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
@@ -842,7 +845,8 @@ BEGIN
 	FOR t IN SELECT c.oid AS relid, g.tgname FROM pg_trigger g
 		JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = current_schema() AND NOT g.tgisinternal
-		  AND (g.tgname = 'health_authority_no_truncate' OR g.tgname LIKE 'health_authority_%_truncate_guard')
+		  AND (g.tgname = 'health_authority_no_truncate' OR g.tgname LIKE 'health_authority_%_truncate_guard'
+			OR g.tgname LIKE 'health_%_authority_truncate_guard')
 	LOOP
 		EXECUTE format('ALTER TABLE %s DISABLE TRIGGER %I', t.relid::regclass, t.tgname);
 	END LOOP;

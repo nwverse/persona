@@ -135,6 +135,12 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			w.quote(s.Launcher, '/')
 			w.str(strconv.FormatBool(s.StartedByPersona), '/')
 			w.quote(s.WorkspaceID, '\n')
+			// A manual reminder or a new receipt target can leave the transcript revision unchanged.
+			if turn := s.RuntimeReadTurn(); turn != "" {
+				w.b.WriteString("runtime-read:")
+				w.quote(turn, '/')
+				w.str(strconv.FormatBool(s.RuntimeMarkedUnread()), '\n')
+			}
 		}
 		// A new reason or link alone is a change.
 		w.b.WriteString("attention:")
@@ -350,6 +356,12 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	}
 	if c.RewindCode != nil {
 		w.b.WriteString(" rewind_code=" + strconv.FormatBool(*c.RewindCode))
+	}
+	if c.QueueEdit != nil {
+		w.b.WriteString(" queue_edit=" + strconv.FormatBool(*c.QueueEdit))
+	}
+	if c.QueueSendNow != nil {
+		w.b.WriteString(" queue_send_now=" + strconv.FormatBool(*c.QueueSendNow))
 	}
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")

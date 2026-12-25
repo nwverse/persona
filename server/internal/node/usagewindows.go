@@ -59,6 +59,13 @@ func WithUsageWindowClock(now func() time.Time) NodeOption {
 	return func(n *Node) { n.usageWin.now = now }
 }
 
+func (n *Node) usageNow() time.Time {
+	if n != nil && n.usageWin.now != nil {
+		return n.usageWin.now()
+	}
+	return time.Now()
+}
+
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
 // forgets what was read.
 func (n *Node) setUsageWindows(on bool) {
@@ -166,6 +173,9 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode orchestrator.Re
 	claudeDirs := n.usageWindowClaudeDirs()
 	found := n.collectUsageWindowsWithClaudeDirs(now(), homes, claudeDirs)
 	maps.Copy(found, n.collectLocalUsageFiles(ctx, now()))
+	if n.driverRegistry != nil && n.runtimes != nil {
+		maps.Copy(found, orchestrator.CollectDriverUsage(ctx, n.driverRegistry, n.runtimes.launchers(), disabledProviders, now()))
+	}
 	collectCodexAppUsage(ctx, n.usageWin.codexCLI, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, prevAccounts, found, mode == orchestrator.Manual)
@@ -232,7 +242,7 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 		st.mu.Unlock()
 		n.backfillAgyWrapperLaunchers(view)
 		n.filterAgyProfileUsage(view)
-		return formatUsageSnapshot(view, at)
+		return usagequota.FormatSnapshot(view, at, n.usageNow().UTC())
 	}
 	gen := st.scanGen
 	st.mu.Unlock()
@@ -260,11 +270,7 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 	}
 	n.backfillAgyWrapperLaunchers(view)
 	n.filterAgyProfileUsage(view)
-	return formatUsageSnapshot(view, at)
-}
-
-func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) proto.UsageSnapshot {
-	return usagequota.FormatSnapshot(view, at, claudeUsageNow().UTC())
+	return usagequota.FormatSnapshot(view, at, n.usageNow().UTC())
 }
 func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) map[string]proto.UsageNodeAccount {
 	return usagequota.MergeUsage(kept, found, now)
@@ -358,9 +364,9 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 			switch {
 			case cached == nil || cached.origin != origin || !usagequota.Fresh(cached.at, now, agyStatusCacheTTL):
 				probe = &agyUsageIdentity{origin: origin, at: now}
-			case cached.value.name != "" || cached.value.accountKey != "":
+			case cached.value.Name != "" || cached.value.AccountKey != "":
 				applyAgyIdentity(&a, cached.value)
-				accountKey, inferred = cached.value.accountKey, true
+				accountKey, inferred = cached.value.AccountKey, true
 			}
 		}
 	}
@@ -411,7 +417,6 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	}
 	n.persistUsageWindows()
 }
-
 func (n *Node) readableUsageCodexHomes(homes []string) []string {
 	if n.codices == nil || len(homes) == 0 {
 		return homes
@@ -471,12 +476,12 @@ func (n *Node) collectUsageWindowsWithClaudeDirs(now time.Time, homes, claudeDir
 				dirs = n.usageWindowClaudeDirs()
 			}
 			if len(dirs) == 1 {
-				local := readClaudeLocalPlan(n.claudeConfigPathForDir(dirs[0]))
+				local := orchestrator.ReadClaudeLocalPlan(n.claudeConfigPathForDir(dirs[0]))
 				if entry.Plan == "" {
-					applyClaudeLocalPlan(&entry.UsageAccount, local)
+					usagequota.ApplyClaudeLocalPlan(&entry.UsageAccount, local.Plan(), local.FromDisplayName(), local.AccountKey())
 				}
 				if entry.AccountKey == "" {
-					entry.AccountKey = local.accountKey
+					entry.AccountKey = local.AccountKey()
 				}
 				out[key] = entry
 			}
@@ -516,7 +521,6 @@ func (n *Node) usageCodexHomes() []string {
 }
 
 func codexUsageKey(value string) string { return usagequota.HashKey(value) }
-
 func codexUsageAccountIn(home string, now time.Time, pass *codexListPass) (proto.UsageAccount, bool) {
 	list, ok := rolloutsIn(home, pass)
 	if !ok {

@@ -23,9 +23,9 @@ const (
 	KindNotice     = "notice"
 	KindImage      = "image"
 	KindRecap      = "recap" // Claude Code's "while you were away" summary
-	// KindVisualization is a Codex visualize reference: a self-contained HTML fragment on the node's disk that the
-	// Codex client draws inline. The item carries the node-side path, never the bytes; clients fetch them through the
-	// session visualization route.
+	// KindVisualization is an HTML page the agent shows in its reply (Codex's visualize plugin, ::persona-visual, an Orca
+	// chat's inline visual). The item names the page, never carries it; clients fetch it through the session
+	// visualization route.
 	KindVisualization = "visualization"
 	// KindFold stands for a run of the agent's work left out of a page (Item.Fold); only for callers that ask
 	// (fold_work).
@@ -414,6 +414,8 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
+	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
 	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
 	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
@@ -439,8 +441,8 @@ type Item struct {
 	// reply. Text keeps the transcript's words, for the apps to show the original. Set by the node; absent for
 	// anything else, for text it cannot read, and from older nodes.
 	Botmux *Botmux `json:"botmux,omitempty"`
-	// Visualization is set on KindVisualization items: a Codex visualize marker's reference to an HTML fragment on
-	// the node. The bytes are not carried here; the session visualization route serves them after path checks.
+	// Visualization is set on KindVisualization items: the page they show. The bytes are not carried here; the session
+	// visualization route serves them after checking where they are.
 	Visualization *Visualization `json:"visualization,omitempty"`
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
@@ -467,8 +469,8 @@ type StoredItem struct {
 	ItemID      string `json:"item_id"`
 }
 
-// Visualization is one Codex visualize reference (the visualize plugin's in-conversation HTML contract): the
-// fragment's absolute path on the node, its display mode ("" for the regular 736 px surface, "wide" for up to
+// Visualization is one page of a reply: its absolute path on the node, or, for an Orca chat's inline visual, the bare
+// name of a file only Orca knows the folder of; its display mode ("" for the regular 736 px surface, "wide" for up to
 // 1024 px) and an optional title.
 type Visualization struct {
 	Path  string `json:"path"`
@@ -659,6 +661,8 @@ type TaskResultTurnID string
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
+	// TurnModel records the resolved request of a dedicated supervision turn in its native transcript.
+	TurnModel      string `json:"turn_model,omitempty"`
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Title          string `json:"title,omitempty"`

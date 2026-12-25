@@ -40,6 +40,10 @@ type SessionHierarchy struct {
 	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
+	// RuntimeReadTurn is an opaque receipt target for the finished turn. The manager echoes it only to the
+	// runtime that supplied it. RuntimeMarkedUnread is an explicit user choice for that same turn.
+	RuntimeReadTurn     string `json:"runtime_read_turn,omitempty"`
+	RuntimeMarkedUnread bool   `json:"runtime_marked_unread,omitempty"`
 	// CompletedTodo is display-only task ownership. Keep this sparse reference out of every Session's hot row.
 	CompletedTodo *TodoRef `json:"completed_todo,omitempty"`
 	// ParentAgentID is the session on the same machine a side session was started from (docs/protocol/protocol.md
@@ -168,6 +172,9 @@ type SessionHierarchy struct {
 	// ListedInAgents marks an eligible Lark-originated assistant conversation moved from Persona chats into the Agents
 	// sidebar section (#37843); encoded as top-level "listed_in_agents" when true.
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while remaining reachable under
+	// its owning conversation and task (#40686); encoded as top-level "hidden_in_agents" when true.
+	HiddenInAgents bool `json:"hidden_in_agents,omitempty"`
 	// ScheduledRun is a runtime hint about a structured scheduler launch, never a session identity.
 	ScheduledRun bool `json:"scheduled_run,omitempty"`
 	// RuntimeDispatch is a one-turn worker template corroborated by its independent title.
@@ -347,12 +354,13 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return h.QuotaScope == "" && !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread &&
+		h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
@@ -398,6 +406,19 @@ func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
 	h := s.hierarchy()
 	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
 	s.setHierarchy(h)
+}
+
+// RuntimeReadTurn identifies the result that a read receipt can acknowledge. Empty keeps the legacy protocol.
+func (s *Session) RuntimeReadTurn() string {
+	if s.Hierarchy == nil || s.SourceKind != SourceRuntime || s.Status != StatusDone {
+		return ""
+	}
+	return s.Hierarchy.RuntimeReadTurn
+}
+
+// RuntimeMarkedUnread distinguishes a deliberate reminder from a runtime that simply reports done.
+func (s *Session) RuntimeMarkedUnread() bool {
+	return s.RuntimeReadTurn() != "" && s.Hierarchy.RuntimeMarkedUnread
 }
 
 // HiddenByDirectory reports the manager's directory visibility without growing every session row.
@@ -784,6 +805,22 @@ func SessionNamesID(row Session, id string) bool {
 	return slices.Contains(row.Aliases(), id)
 }
 
+// UniqueSessionNamed resolves an exact ID or alias on its original machine.
+// Multiple different sessions claiming the same name are inconclusive.
+func UniqueSessionNamed(rows []Session, machine, id string) (Session, bool) {
+	var found Session
+	for _, row := range rows {
+		if row.MachineID != machine || row.SessionID == "" || !SessionNamesID(row, id) {
+			continue
+		}
+		if found.SessionID != "" && found.SessionID != row.SessionID {
+			return Session{}, false
+		}
+		found = row
+	}
+	return found, found.SessionID != ""
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
@@ -924,6 +961,21 @@ func (s *Session) SetListedInAgents(listed bool) {
 	}
 	h := s.hierarchy()
 	h.ListedInAgents = listed
+	s.setHierarchy(h)
+}
+
+// IsHiddenInAgents reports whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) IsHiddenInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.HiddenInAgents
+}
+
+// SetHiddenInAgents sets whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) SetHiddenInAgents(hidden bool) {
+	if s.IsHiddenInAgents() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.HiddenInAgents = hidden
 	s.setHierarchy(h)
 }
 

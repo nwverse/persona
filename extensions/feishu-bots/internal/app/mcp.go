@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/proactive"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -26,6 +27,8 @@ func (s *Service) handleMCPTools(ctx context.Context, method string, raw json.Ra
 			return s.toolList(json.RawMessage(req.Args))
 		case "feishubots_register_status":
 			return s.toolRegisterStatus(ctx, json.RawMessage(req.Args))
+		case "feishubots_meeting_transcript":
+			return s.toolMeetingTranscript(json.RawMessage(req.Args))
 		case "feishubots_upsert_bot", "feishubots_delete_bot", "feishubots_set_rule", "feishubots_join_meeting", "feishubots_register_start":
 			return nil, &ext.Error{Code: wire.ErrorCodeUnsupported, Message: req.Contribution.String() + " is a write tool; use mcp_tools.describe + mcp_tools.do"}
 		default:
@@ -147,6 +150,9 @@ func (s *Service) describeWriteTool(name string, args json.RawMessage) (wire.MCP
 			Summary: fmt.Sprintf("Start one-click Feishu (%s) device-code app registration for bot %q (%s) and launch background polling.", region, label, in.BotID),
 		}, nil
 
+	case "feishubots_list", "feishubots_register_status", "feishubots_meeting_transcript":
+		return wire.MCPToolDescribeResult{}, &ext.Error{Code: wire.ErrorCodeUnsupported, Message: name + " is a read-only tool; use mcp_tools.call"}
+
 	default:
 		return wire.MCPToolDescribeResult{}, ext.NoContribution(name)
 	}
@@ -198,6 +204,8 @@ func (s *Service) doWriteTool(ctx context.Context, name string, args json.RawMes
 		res, err = s.toolJoinMeeting(ctx, args)
 	case "feishubots_register_start":
 		res, err = s.toolRegisterStart(ctx, args)
+	case "feishubots_list", "feishubots_register_status", "feishubots_meeting_transcript":
+		return wire.MCPToolCallResult{}, &ext.Error{Code: wire.ErrorCodeUnsupported, Message: name + " is a read-only tool; use mcp_tools.call"}
 	default:
 		return wire.MCPToolCallResult{}, ext.NoContribution(name)
 	}
@@ -241,13 +249,30 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 		ConfigureNote   string `json:"configure_note,omitempty"`
 		LastError       string `json:"last_error,omitempty"`
 	}
+	type meetingStatusSummary struct {
+		AutoJoin            bool   `json:"auto_join"`
+		AcceptInvites       bool   `json:"accept_invites"`
+		MeetingLauncherURL  string `json:"meeting_launcher_url,omitempty"`
+		HasCalendarAuth     bool   `json:"has_calendar_auth"`
+		HasCalendarRefresh  bool   `json:"has_calendar_refresh"`
+		CalendarAuthStatus  string `json:"calendar_auth_status"`
+		CalendarTokenExpiry string `json:"calendar_token_expires_at,omitempty"`
+		CalendarAuthError   string `json:"calendar_auth_error,omitempty"`
+		PendingAuthURL      string `json:"pending_calendar_auth_url,omitempty"`
+		PendingAuthCode     string `json:"pending_calendar_auth_code,omitempty"`
+		LastScanAt          string `json:"last_scan_at,omitempty"`
+		LastScanStatus      string `json:"last_scan_status,omitempty"`
+		LastScanDetail      string `json:"last_scan_detail,omitempty"`
+	}
 	type botRow struct {
 		store.BotConfig
-		Connected    bool        `json:"connected"`
-		LastError    string      `json:"last_error,omitempty"`
-		HasSecret    bool        `json:"has_secret"`
-		Registration *regSummary `json:"registration,omitempty"`
+		Connected     bool                 `json:"connected"`
+		LastError     string               `json:"last_error,omitempty"`
+		HasSecret     bool                 `json:"has_secret"`
+		MeetingStatus meetingStatusSummary `json:"meeting_status"`
+		Registration  *regSummary          `json:"registration,omitempty"`
 	}
+	now := s.now()
 	bots := s.store.ListBots()
 	var rows []botRow
 	for _, b := range bots {
@@ -255,10 +280,41 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 			continue
 		}
 		hasSecret := b.AppSecret != ""
-		row := botRow{BotConfig: b.Redacted(), HasSecret: hasSecret}
+		calAuth, hasCalAuthRec := s.store.GetCalendarAuth(b.ID)
+		calStatus := calendarAuthStateSlug(b, calAuth, hasCalAuthRec, now)
+		ms := meetingStatusSummary{
+			AutoJoin:           b.Meeting.AutoJoin,
+			AcceptInvites:      b.Meeting.AcceptInvites,
+			HasCalendarAuth:    b.Meeting.HasCalendarAuth(),
+			HasCalendarRefresh: strings.TrimSpace(b.Meeting.CalendarRefreshToken) != "",
+			CalendarAuthStatus: calStatus,
+			CalendarAuthError:  b.Meeting.CalendarAuthError,
+		}
+		if b.AppID != "" {
+			ms.MeetingLauncherURL = feishu.MeetingLauncherURL(b.Domain, b.AppID)
+		}
+		if !b.Meeting.CalendarTokenExpiresAt.IsZero() {
+			ms.CalendarTokenExpiry = b.Meeting.CalendarTokenExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
+		}
+		if hasCalAuthRec && calAuth.Status == store.CalAuthStatusPending {
+			redAuth := calAuth.Redacted()
+			ms.PendingAuthURL = redAuth.VerificationURL
+			ms.PendingAuthCode = redAuth.UserCode
+		}
+		if s.meeting != nil {
+			if scanSt, ok := s.meeting.LastScanStatus(b.ID); ok {
+				if !scanSt.LastScanAt.IsZero() {
+					ms.LastScanAt = scanSt.LastScanAt.UTC().Format("2006-01-02T15:04:05Z")
+				}
+				ms.LastScanStatus = scanSt.Status
+				ms.LastScanDetail = scanSt.Detail
+			}
+		}
+
+		row := botRow{BotConfig: b.Redacted(), HasSecret: hasSecret, MeetingStatus: ms}
 		if secErr := s.store.BotSecretError(b.ID); secErr != "" {
 			row.LastError = "credentials locked: " + secErr
-		} else if store.IsSealed(b.AppSecret) || store.IsSealed(b.Meeting.CalendarUserToken) {
+		} else if store.IsSealed(b.AppSecret) || store.IsSealed(b.Meeting.CalendarUserToken) || store.IsSealed(b.Meeting.CalendarRefreshToken) {
 			row.LastError = "credentials locked: bot_secrets_key unavailable"
 		} else if r := s.currentRunner(b.ID); r != nil {
 			st := r.conn.State()
@@ -286,11 +342,24 @@ func (s *Service) toolList(args json.RawMessage) (wire.MCPToolCallResult, error)
 		}
 		rows = append(rows, row)
 	}
+	rawMeetings := s.store.ListMeetings(in.BotID)
+	meetings := make([]store.MeetingRecord, 0, len(rawMeetings))
+	for _, m := range rawMeetings {
+		meetings = append(meetings, publicMeetingRecord(m))
+	}
 	return mcpJSON(map[string]any{
 		"settings": s.store.GetSettings(),
 		"bots":     rows,
-		"meetings": s.store.ListMeetings(in.BotID),
+		"meetings": meetings,
 	})
+}
+
+func publicMeetingRecord(m store.MeetingRecord) store.MeetingRecord {
+	pub := m.Public()
+	if pub.Error != "" {
+		pub.Error = proactive.SanitizeOutbound(pub.Error)
+	}
+	return pub
 }
 
 func (s *Service) toolUpsertBot(args json.RawMessage) (wire.MCPToolCallResult, error) {
@@ -429,6 +498,7 @@ func (s *Service) toolDeleteBot(args json.RawMessage) (wire.MCPToolCallResult, e
 		return wire.MCPToolCallResult{}, err
 	}
 	s.stopRegistrationPoller(in.BotID)
+	s.stopCalAuthPoller(in.BotID)
 	s.syncAllRunners()
 	return mcpJSON(map[string]any{"ok": true, "deleted": deleted, "bot_id": in.BotID})
 }
@@ -502,7 +572,12 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 		return mcpJSON(map[string]any{"ok": true, "left": in.LeaveMeetingID})
 	}
 	if strings.TrimSpace(in.MeetingNo) == "" {
-		return mcpJSON(map[string]any{"meetings": s.store.ListMeetings(cfg.ID)})
+		rawMeetings := s.store.ListMeetings(cfg.ID)
+		meetings := make([]store.MeetingRecord, 0, len(rawMeetings))
+		for _, m := range rawMeetings {
+			meetings = append(meetings, publicMeetingRecord(m))
+		}
+		return mcpJSON(map[string]any{"meetings": meetings})
 	}
 	client := s.clientFor(cfg)
 	if client == nil {
@@ -512,20 +587,24 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 	if err != nil {
 		return wire.MCPToolCallResult{}, err
 	}
-	return mcpJSON(map[string]any{"ok": true, "meeting": rec})
+	return mcpJSON(map[string]any{"ok": true, "meeting": publicMeetingRecord(rec)})
 }
 
 func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (wire.MCPToolCallResult, error) {
 	var in struct {
-		BotID             string  `json:"bot_id"`
-		Name              *string `json:"name"`
-		SystemPrompt      *string `json:"system_prompt"`
-		RouteMode         *string `json:"route_mode"`
-		PermitMode        *string `json:"permit_mode"`
-		Domain            *string `json:"domain"`
-		AppID             *string `json:"app_id"`
-		EnableGroupAllMsg bool    `json:"enable_group_all_msg"`
-		EnableMeeting     bool    `json:"enable_meeting"`
+		BotID                string   `json:"bot_id"`
+		Name                 *string  `json:"name"`
+		SystemPrompt         *string  `json:"system_prompt"`
+		RouteMode            *string  `json:"route_mode"`
+		PermitMode           *string  `json:"permit_mode"`
+		Domain               *string  `json:"domain"`
+		AppID                *string  `json:"app_id"`
+		EnableGroupAllMsg    bool     `json:"enable_group_all_msg"`
+		EnableMeeting        bool     `json:"enable_meeting"`
+		EnableCalendar       bool     `json:"enable_calendar"`
+		MeetingAutoJoin      *bool    `json:"meeting_auto_join"`
+		MeetingAcceptInvites *bool    `json:"meeting_accept_invites"`
+		MeetingTitleKeywords []string `json:"meeting_title_keywords"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: err.Error()}
@@ -560,7 +639,20 @@ func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (
 		cfg.Domain = feishu.NormalizeRegion(*in.Domain)
 		changed = true
 	}
-	if in.EnableMeeting && !cfg.Meeting.AcceptInvites {
+	if in.MeetingAutoJoin != nil {
+		cfg.Meeting.AutoJoin = *in.MeetingAutoJoin
+		changed = true
+	}
+	if in.MeetingAcceptInvites != nil {
+		cfg.Meeting.AcceptInvites = *in.MeetingAcceptInvites
+		changed = true
+	}
+	if in.MeetingTitleKeywords != nil {
+		cfg.Meeting.TitleKeywords = in.MeetingTitleKeywords
+		changed = true
+	}
+	enableMeeting := in.EnableMeeting || cfg.Meeting.AutoJoin || cfg.Meeting.AcceptInvites || cfg.Meeting.QAEnabled
+	if enableMeeting && in.MeetingAcceptInvites == nil && !cfg.Meeting.AcceptInvites {
 		cfg.Meeting.AcceptInvites = true
 		changed = true
 	}
@@ -586,23 +678,28 @@ func (s *Service) toolRegisterStart(ctx context.Context, args json.RawMessage) (
 		Region:            region,
 		AppID:             appID,
 		EnableGroupAllMsg: in.EnableGroupAllMsg,
-		EnableMeeting:     in.EnableMeeting,
+		EnableMeeting:     enableMeeting,
+		EnableCalendar:    in.EnableCalendar,
 	})
 	if err != nil {
 		return wire.MCPToolCallResult{}, err
 	}
 	red := reg.Redacted()
 	return mcpJSON(map[string]any{
-		"ok":                   true,
-		"bot_id":               red.BotID,
-		"status":               red.Status,
-		"region":               red.Region,
-		"verification_url":     red.VerificationURL,
-		"user_code":            red.UserCode,
-		"expires_at":           red.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
-		"interval_sec":         red.IntervalSec,
-		"enable_group_all_msg": red.EnableGroupAllMsg,
-		"enable_meeting":       red.EnableMeeting,
+		"ok":                     true,
+		"bot_id":                 red.BotID,
+		"status":                 red.Status,
+		"region":                 red.Region,
+		"verification_url":       red.VerificationURL,
+		"user_code":              red.UserCode,
+		"expires_at":             red.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		"interval_sec":           red.IntervalSec,
+		"enable_group_all_msg":   red.EnableGroupAllMsg,
+		"enable_meeting":         red.EnableMeeting,
+		"enable_calendar":        red.EnableCalendar,
+		"meeting_auto_join":      cfg.Meeting.AutoJoin,
+		"meeting_accept_invites": cfg.Meeting.AcceptInvites,
+		"meeting_title_keywords": cfg.Meeting.TitleKeywords,
 	})
 }
 
@@ -668,6 +765,118 @@ func (s *Service) toolRegisterStatus(ctx context.Context, args json.RawMessage) 
 	}
 	if !red.ExpiresAt.IsZero() {
 		out["expires_at"] = red.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	return mcpJSON(out)
+}
+
+func (s *Service) toolMeetingTranscript(args json.RawMessage) (wire.MCPToolCallResult, error) {
+	var in struct {
+		MeetingID string `json:"meeting_id"`
+		BotID     string `json:"bot_id"`
+		Limit     *int   `json:"limit"`
+		Offset    *int   `json:"offset"`
+		Tail      *bool  `json:"tail"`
+	}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &in); err != nil {
+			return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: err.Error()}
+		}
+	}
+
+	limit := 200
+	if in.Limit != nil {
+		if *in.Limit < 1 || *in.Limit > 1000 {
+			return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: "limit must be between 1 and 1000"}
+		}
+		limit = *in.Limit
+	}
+	offset := 0
+	if in.Offset != nil {
+		if *in.Offset < 0 {
+			return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: "offset must be >= 0"}
+		}
+		offset = *in.Offset
+	}
+	tail := true
+	if in.Tail != nil {
+		tail = *in.Tail
+	} else if in.Offset != nil && *in.Offset > 0 {
+		tail = false
+	}
+
+	botID := strings.TrimSpace(in.BotID)
+	query := strings.TrimSpace(in.MeetingID)
+
+	rec, ok := s.store.FindMeeting(botID, query)
+	if !ok {
+		if query != "" {
+			return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: fmt.Sprintf("meeting %q not found", query)}
+		}
+		if botID != "" {
+			return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: fmt.Sprintf("no meetings found for bot %q", botID)}
+		}
+		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: "no meeting records found"}
+	}
+
+	page, err := s.store.ReadMeetingTranscript(rec.ID, store.TranscriptQuery{
+		Limit:  limit,
+		Offset: offset,
+		Tail:   tail,
+	})
+	if err != nil {
+		return wire.MCPToolCallResult{}, err
+	}
+
+	type transcriptRow struct {
+		Speaker string `json:"speaker,omitempty"`
+		Text    string `json:"text"`
+		IsChat  bool   `json:"is_chat"`
+		At      string `json:"at"`
+	}
+	entries := make([]transcriptRow, 0, len(page.Entries))
+	for _, e := range page.Entries {
+		at := ""
+		if !e.At.IsZero() {
+			at = e.At.UTC().Format("2006-01-02T15:04:05Z")
+		}
+		entries = append(entries, transcriptRow{
+			Speaker: e.Speaker,
+			Text:    e.Text,
+			IsChat:  e.IsChat,
+			At:      at,
+		})
+	}
+
+	linesCount := rec.LinesCount
+	if page.Total > linesCount {
+		linesCount = page.Total
+	}
+
+	pub := publicMeetingRecord(rec)
+	out := map[string]any{
+		"id":             pub.ID,
+		"bot_id":         pub.BotID,
+		"meeting_id":     pub.MeetingID,
+		"meeting_no":     pub.MeetingNo,
+		"topic":          pub.Topic,
+		"status":         pub.Status,
+		"lines_count":    linesCount,
+		"summary":        pub.Summary,
+		"error":          pub.Error,
+		"total_lines":    page.Total,
+		"returned_lines": len(entries),
+		"truncated":      page.Truncated,
+		"entries":        entries,
+	}
+	if !rec.JoinedAt.IsZero() {
+		out["joined_at"] = rec.JoinedAt.UTC().Format("2006-01-02T15:04:05Z")
+	} else {
+		out["joined_at"] = ""
+	}
+	if !rec.EndedAt.IsZero() {
+		out["ended_at"] = rec.EndedAt.UTC().Format("2006-01-02T15:04:05Z")
+	} else {
+		out["ended_at"] = ""
 	}
 	return mcpJSON(out)
 }

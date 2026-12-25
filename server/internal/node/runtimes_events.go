@@ -16,13 +16,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -328,10 +330,10 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		// Rename and rewind (#6294) are for the runtime's own top-level sessions, not a sub-Agent's row: a "<session>@<id>"
 		// is an agent inside a session, not one the runtime lists, and a session another one started folds under it.
 		sub := s.IsSubagent || strings.Contains(s.SessionID, subagentSep)
-		// A row may narrow what the runtime declared for its own session: sending, rewind, modes and model (what the
-		// agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps archived,
-		// #8133). Only a row may offer to restore the files with a rewind. A row that says nothing keeps what the runtime
-		// declared (an older bridge's rows).
+		// A row may narrow what the runtime declared for its own session: sending, rewind, modes, model and the queue's
+		// actions (what the agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps
+		// archived, #8133; an older Orca has no queue to change). Only a row may offer to restore the files with a rewind. A
+		// row that says nothing keeps what the runtime declared (an older bridge's rows).
 		var own proto.SessionCapabilities
 		if s.Capabilities != nil {
 			own = *s.Capabilities
@@ -367,7 +369,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
 			Close:             capBool(caps.Close), ReversibleClose: caps.Close && caps.ReversibleClose, Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
-			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
+			QueueEdit: capBool(caps.QueueEdit && !sub && keeps(own.QueueEdit)), QueueSendNow: capBool(caps.QueueSendNow && !sub && keeps(own.QueueSendNow)),
 			Model: capBool(model),
 			// A runtime that queues a model change during a turn says so on the row (Antigravity, #38181).
 			ModelQueue:        model && own.ModelQueue,
@@ -386,7 +388,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		}
 		s.ReadOnlyReason, s.Attached, s.CodexRoute, s.CodexRouteNote = rowReadOnly, false, "", ""
 		// The pane is the engine's to show (pi.go joins it with the engine's pane), not part of the runtime's row.
-		if s.PaneID != "" && validPane(s.PaneID) {
+		if s.PaneID != "" && light.ValidPane(s.PaneID) {
 			panes[s.SessionID] = s.PaneID
 		}
 		s.PaneID, s.TabID = "", ""
@@ -675,7 +677,8 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview = nil, false, false, nil
-	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified = false, false, false
+	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
+	ix.PlanSelfEntered = false
 	ix.ContextView = nil
 	ix = ix.WithoutQuestionBodies()
 	if isAsstSession {
@@ -709,6 +712,11 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
 		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))
+	}
+	if (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) && (n.hasSessionBoundaryConstraints(ix.SessionID) || assistantSid != "" && n.hasSessionBoundaryConstraints(assistantSid)) {
+		if res, denied := n.runtimeBoundaryDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd); denied {
+			return res, nil
+		}
 	}
 	if kind := writeboundary.ToolKind(ix.ToolName); h.assistantEnvironment() && isAsstSession && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(kind == "file" || (kind == "shell" && !strings.EqualFold(ix.ToolName, "Bash"))) {
@@ -779,45 +787,18 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	return res, nil
 }
 
-// agyPlanModeAllowed reports whether mode is a valid non-plan target mode for an Antigravity ExitPlanMode approval,
-// respecting Guest lock-down and Inbox mode restrictions (and nil-state lightweight nodes).
 func (n *Node) agyPlanModeAllowed(id, mode string) bool {
-	if id == "" || mode == "" || mode == proto.ModePlan || !slices.Contains(permissionModes, mode) {
-		return false
-	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
-		return false
-	}
-	if n.state != nil {
-		if n.assistantOrigin(id) == originInbox && (mode == "auto" || mode == proto.ModePlan) {
-			return false
-		}
-	}
-	return true
+	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	return nodekit.AgyPlanModeAllowed(id, mode, permissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
 }
 
-// applyAgyPlanApprovedMode persists the settled permission mode reported by the Antigravity companion after
-// applySessionOptions succeeds on an approved ExitPlanMode card. Only the exact requested mode—or an auto->bypassPermissions
-// fallback for non-Inbox, non-Guest sessions—is accepted so a runtime cannot escalate beyond what the user approved.
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {
-	if h == nil || h.agent() != agyAgent || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) {
+	if h == nil || h.agent() != agyAgent || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) || !n.agyPlanModeAllowed(id, applied) {
 		return false
 	}
-	if !n.agyPlanModeAllowed(id, applied) {
-		return false
-	}
-	degraded := false
-	switch {
-	case applied == pending.requested:
-	case pending.requested == "auto" && applied == proto.ModeBypass:
-		if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
-			return false
-		}
-		if n.state != nil && n.assistantOrigin(id) == originInbox {
-			return false
-		}
-		degraded = true
-	default:
+	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	ok, degraded := nodekit.AgyPlanApprovedTransition(pending.requested, applied, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
+	if !ok {
 		return false
 	}
 	n.setRuntimeModeAck(id, h, applied) // the runtime reported it applies the approved plan's mode (#25843)
@@ -834,12 +815,9 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendi
 			if st.AppMode == applied && st.AutoDegraded == degraded {
 				return false
 			}
-			st.AppMode = applied
-			st.AutoDegraded = degraded
+			st.AppMode, st.AutoDegraded = applied, degraded
 			return true
 		})
-	}
-	if n.state != nil {
 		n.publishSessionsSoon()
 	}
 	return true
@@ -847,35 +825,25 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendi
 
 var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节）$`)
 
+func (n *Node) runtimeBoundaryDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string) (proto.Resolution, bool) {
+	bc := n.sessionBoundaryConstraints(sid)
+	if !bc.Active() {
+		return proto.Resolution{}, false
+	}
+	dec := taskboundary.Evaluate(bc, n.home, stCwd, cwd, ix.ToolName, ix.MCPServerName, ix.ToolInput, nil, n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.dir, identity.DataDir(n.home))
+	return nodekit.RuntimeBoundaryResolution(dec.Denied(), dec.Reason())
+}
+
 func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string, osSandboxed bool) (proto.Resolution, error) {
 	if ix.Kind == proto.IxPlan {
-		return proto.Resolution{
-			Allow:   proto.Bool(false),
-			Reason:  "gate_rule",
-			Message: i18n.T(i18n.From(ctx), "node-dispatch-readonly.deny_plan_mode", i18n.Args{"subject": "ExitPlanMode"}),
-		}, nil
+		return nodekit.RuntimeReadonlyResolution(ctx, true, false, "", ""), nil
 	}
 	if osSandboxed {
 		v := secgate.EvaluateWithOSSandbox(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, n.dir, identity.DataDir(n.home))
-		if v.Allowed {
-			return proto.Resolution{Allow: proto.Bool(true)}, nil
-		}
-		return proto.Resolution{
-			Allow:   proto.Bool(false),
-			Reason:  "gate_rule",
-			Message: i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject}),
-		}, nil
+		return nodekit.RuntimeReadonlyResolution(ctx, false, v.Allowed, v.Code, v.Subject), nil
 	}
-	classify := n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd })
-	v := secgate.EvaluateWithServer(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, classify, n.dir, identity.DataDir(n.home))
-	if v.Allowed {
-		return proto.Resolution{Allow: proto.Bool(true)}, nil
-	}
-	return proto.Resolution{
-		Allow:   proto.Bool(false),
-		Reason:  "gate_rule",
-		Message: i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject}),
-	}, nil
+	v := secgate.EvaluateWithServer(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.dir, identity.DataDir(n.home))
+	return nodekit.RuntimeReadonlyResolution(ctx, false, v.Allowed, v.Code, v.Subject), nil
 }
 
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared

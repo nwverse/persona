@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -117,7 +118,7 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 	}
 
 	// Prefix cache protection: updating only the materialized guide bodies keeps instructionsDigest identical.
-	digestBefore := instructionsDigest(cwd)
+	digestBefore := nodeassistant.InstructionsDigest(cwd)
 	prepareAssistant(t, n, map[string]any{
 		"dir":       ".persona/assistant",
 		"claude_md": fullMD,
@@ -132,7 +133,7 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 			},
 		},
 	})
-	digestAfter := instructionsDigest(cwd)
+	digestAfter := nodeassistant.InstructionsDigest(cwd)
 	if digestBefore != digestAfter {
 		t.Fatalf("instructionsDigest changed on materialized body update: %s -> %s", digestBefore, digestAfter)
 	}

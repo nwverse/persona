@@ -121,6 +121,9 @@ type Curator struct {
 	// set them only when no pass is running.
 	DailyStageHook func(stage string)
 	DailyUnitHook  func(done int)
+	// CommitPhaseObserver records the S5 commit ordering (save, ledger release,
+	// publish, unlock, post-commit reclaim). For tests only; nil in production.
+	CommitPhaseObserver func(phase, detail string)
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
 	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent
@@ -785,8 +788,16 @@ func (c *Curator) unitsWhereForKinds(ctx context.Context, day string, kinds []st
 // non-admitted recording resolutions to be committed (cursor + DirtyRecordings cleanup)
 // at Stage 5 of a non-dry RunDaily pass instead of mutating state during Stage 1 read.
 func (c *Curator) unitsWithStatsAndRecordingResolutions(ctx context.Context, day string) ([]Unit, int, []recordingDirtyResolution, error) {
+	return c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx, day, nil)
+}
+
+// unitsWithStatsAndRecordingResolutionsAllowingPastEnd is the resume path for a
+// legacy checkpoint without a frozen snapshot. A non-day entity whose ref is in
+// the existing unit frame remains readable even when a later edit moved its
+// Updated timestamp past the target-day end.
+func (c *Curator) unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx context.Context, day string, allowPastEnd func(kind, id string) bool) ([]Unit, int, []recordingDirtyResolution, error) {
 	var resolutions []recordingDirtyResolution
-	us, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, nil, nil, &resolutions)
+	us, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, nil, nil, &resolutions, allowPastEnd)
 	return us, refused, resolutions, err
 }
 
@@ -795,7 +806,7 @@ func (c *Curator) unitsWithStatsAndRecordingResolutions(ctx context.Context, day
 // PeopleCatchUp, and Triage).
 func (c *Curator) unitsReadOnly(ctx context.Context, day string) ([]Unit, error) {
 	var discard []recordingDirtyResolution
-	us, _, err := c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, nil, nil, &discard)
+	us, _, err := c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, nil, nil, &discard, nil)
 	return us, err
 }
 
@@ -803,10 +814,10 @@ func (c *Curator) unitsReadOnly(ctx context.Context, day string) ([]Unit, error)
 // platform explicitly refused (kbsrc.ErrReadRefused) with a content-free log line and returning the skip count.
 // Transient network, timeout, offline, and unexpected errors still fail the read.
 func (c *Curator) unitsWhereForKindsWithStats(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool) ([]Unit, int, error) {
-	return c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, kinds, keep, nil)
+	return c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, kinds, keep, nil, nil)
 }
 
-func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool, resolutions *[]recordingDirtyResolution) ([]Unit, int, error) {
+func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool, resolutions *[]recordingDirtyResolution, allowPastEnd func(kind, id string) bool) ([]Unit, int, error) {
 	start, err := time.ParseInLocation("2006-01-02", day, c.loc())
 	if err != nil {
 		return nil, 0, err
@@ -839,7 +850,10 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
-		if kind == "" || !slices.Contains(unitKinds, kind) || (!byDay && !e.Updated.Before(end)) || (keep != nil && !keep(kind, e.ID)) {
+		movedPastEnd := !byDay && !e.Updated.Before(end)
+		if kind == "" || !slices.Contains(unitKinds, kind) ||
+			(movedPastEnd && (allowPastEnd == nil || !allowPastEnd(kind, e.ID))) ||
+			(keep != nil && !keep(kind, e.ID)) {
 			continue
 		}
 		// A document or meeting the hub listed only because it took it in on or after this day, though it was written

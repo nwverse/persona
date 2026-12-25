@@ -11,6 +11,7 @@
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import type { CoreTaskWait } from "./task-wait-wire";
 import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
+import { sessionKey } from "./child-sessions";
 import { sameManager } from "./manager-choice";
 import type { Todo, TodoAgent } from "./todos";
 import type { Session } from "./types";
@@ -32,6 +33,11 @@ export const TASK_INCLUDE_OWNER_ROWS = "owner_rows";
  * to the full legacy `/todos` ledger. Matches `assistantwire.TaskOwnerRowsHeader`.
  */
 export const TASK_OWNER_ROWS_HEADER = "X-Persona-Tasks-Owner-Rows";
+/**
+ * Response header set to `1` when a `/tasks` answer authoritatively carries `close_guard` on every summary
+ * (omitting `close_guard` means no server close blocker). Older hubs aggregating `/tasks` omit this header.
+ */
+export const TASK_CLOSE_GUARD_HEADER = "X-Persona-Tasks-Close-Guard";
 
 /** The one value of `/tasks`'s `cards` parameter: the cards of the page's tasks that wait on the owner come with the
  *  list (#39368). Matches `assistantwire.TaskCardsWaiting`; an older hub ignores it and sends none. */
@@ -126,6 +132,7 @@ export function coreWaitToTodoWait(wait: CoreTaskWait): TodoWait {
     ...(wait.reason ? { reason: wait.reason } : {}),
     ...(wait.wake_at ? { wake_at: wait.wake_at } : {}),
     ...(wait.until ? { until: wait.until } : {}),
+    ...(wait.since ? { since: wait.since } : {}),
     ...(first ? { waiting_on: first.title.trim(), handoff_todo_id: first.id as unknown as TodoWait["handoff_todo_id"] } : {}),
   };
 }
@@ -163,11 +170,16 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
     throw new Error("taskSummaryToTodo requires a TaskSummary with an id");
   }
   const direction = summary.effective_direction_id?.trim() || "";
+  // Server attribution fields win; an older Hub that omits them keeps the resolved direction as the legacy home.
+  const origin = summary.origin?.trim() || direction;
+  const supervisor = summary.supervisor?.trim();
+  const reviewing = summary.phase === "working" && summary.working?.reason === "reviewing";
   return {
     ...coreRow(summary),
-    ...(direction ? { origin: direction } : {}),
-    ...(summary.phase === "working" && summary.working?.reason === "reviewing" ? { supervision: { supervisor: direction, state: "pending_review" } } : {}),
+    ...(origin ? { origin } : {}),
+    ...(reviewing ? { supervision: { supervisor: supervisor || direction, state: "pending_review" as const } } : {}),
     ...(summary.phase === "pending_review" ? narrowWaitingFallback(summary) : {}),
+    ...(summary.phase !== "pending_review" && !reviewing && supervisor ? { supervision: { supervisor } } : {}),
   };
 }
 
@@ -175,7 +187,7 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
  *  are never touched. A row copied with a spread keeps the same list, and stays this module's to redo. */
 const linkedAgents = new WeakSet<readonly TodoAgent[]>();
 
-type LinkSession = Pick<Session, "machine_id" | "session_id" | "manager" | "todo" | "deleted" | "started_at" | "title" | "cwd" | "agent">;
+type LinkSession = Pick<Session, "machine_id" | "session_id" | "manager" | "todo" | "completed_todo" | "deleted" | "started_at" | "title" | "cwd" | "agent">;
 
 /** A linked session as the Agent of the task its own link names. */
 function linkedAgent(s: LinkSession): TodoAgent {
@@ -192,30 +204,41 @@ function sameAgents(a: readonly TodoAgent[] | undefined, b: readonly TodoAgent[]
 }
 
 /**
- * The Agents of each Core summary row, from the session lists' own task links (`Session.todo`, which the hub sets on
- * every session an open task holds now; a released Agent has none): the summary names none, and a detail read only
- * comes for the rows waiting on the owner. A session of another manager, or a deleted one, is never linked. Rows with
- * the Agents a manager sent, a view, or no Core phase stay as they are. Pure, and the list and each row keep their
- * identity while the links stay the same, however often the session lists are pushed; returns `todos` itself then.
+ * The Agents of each Core summary row, from the session lists' own task links (`Session.todo` for open tasks, and
+ * `Session.completed_todo` as well for closed tasks whose ownership moved off `Session.todo` when they closed): the
+ * summary names none, and a detail read only comes for the rows waiting on the owner. A released Agent's
+ * `completed_todo` is never linked onto an open task; a session of another manager, or a deleted one, is never linked.
+ * Rows with the Agents a manager sent, a view, or no Core phase stay as they are. Pure, and the list and each row keep
+ * their identity while the links stay the same, however often the session lists are pushed; returns `todos` itself then.
  */
 export function withLinkedAgents(todos: readonly Todo[], sessions: Iterable<LinkSession>): Todo[] {
   let byTodo: Map<string, Map<string, LinkSession>> | undefined;
+  let byCompletedTodo: Map<string, Map<string, LinkSession>> | undefined;
   let out: Todo[] | undefined;
   todos.forEach((todo, i) => {
     const ours = todo.agents !== undefined && linkedAgents.has(todo.agents);
     if (!ours && (todo.agents !== undefined || todo.view !== undefined || todo.phase === undefined)) return;
     if (!byTodo) {
       byTodo = new Map();
-      for (const s of sessions) {
-        const id = s.todo?.id;
-        if (!id || s.deleted) continue;
-        const rows = byTodo.get(id) ?? new Map<string, LinkSession>();
-        byTodo.set(id, rows);
-        const key = `${s.machine_id}/${s.session_id}`;
+      byCompletedTodo = new Map();
+      const index = (target: Map<string, Map<string, LinkSession>>, id: string | undefined, s: LinkSession) => {
+        if (!id) return;
+        const rows = target.get(id) ?? new Map<string, LinkSession>();
+        target.set(id, rows);
+        const key = sessionKey(s.machine_id, s.session_id);
         if (!rows.has(key)) rows.set(key, s);
+      };
+      for (const s of sessions) {
+        if (s.deleted) continue;
+        index(byTodo, s.todo?.id, s);
+        index(byCompletedTodo, s.completed_todo?.id, s);
       }
     }
-    const found = [...(byTodo.get(todo.id)?.entries() ?? [])]
+    const closed = Boolean(todo.done_at) || todo.phase === "done" || todo.phase === "cancelled";
+    const candidates = closed
+      ? new Map<string, LinkSession>([...(byCompletedTodo?.get(todo.id) ?? []), ...(byTodo.get(todo.id) ?? [])])
+      : (byTodo.get(todo.id) ?? new Map<string, LinkSession>());
+    const found = [...candidates.entries()]
       .filter(([, s]) => sameManager(s.manager, todo.manager))
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([, s]) => linkedAgent(s));
@@ -267,8 +290,8 @@ export function taskDetailToTodoRow(detail: TaskDetailRow | undefined | null): T
  * "starting" from the empty agents list. The direction id homes it in the right direction conversation. This is only
  * a classification floor: the full card actions arrive with the detail read or when the row is opened.
  */
-export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effective_direction_id">): Pick<Todo, "supervision"> {
-  const supervisor = summary.effective_direction_id?.trim() || "";
+export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effective_direction_id" | "supervisor">): Pick<Todo, "supervision"> {
+  const supervisor = summary.supervisor?.trim() || summary.effective_direction_id?.trim() || "";
   if (summary.phase === "pending_review") {
     return { supervision: { supervisor, state: "user_check" } };
   }
@@ -291,11 +314,14 @@ export function enrichDomainTaskRows(
     const detail = details.get(summary.id);
     if (detail) {
       const effectiveDirection = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
+      const origin = detail.origin?.trim() || summary.origin?.trim() || undefined;
+      const supervisor = detail.supervision?.supervisor?.trim() || summary.supervisor?.trim();
+      const supervision = detail.supervision ?? (supervisor ? { supervisor } : undefined);
       return {
         ...base,
         ...detail,
-        origin: detail.origin?.trim() || undefined,
-        supervision: detail.supervision,
+        origin,
+        supervision,
         ...(effectiveDirection ? { effective_direction_id: effectiveDirection } : {}),
       };
     }
