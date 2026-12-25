@@ -869,7 +869,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {
-	raw, err := conversationInputHandoff(ctx, st, c, segment)
+	raw, err := convswitch.InputHandoff(ctx, st, c, segment)
 	if err != nil || len(raw) == 0 {
 		return false, err
 	}
@@ -1224,7 +1224,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 			return nil
 		},
 		BusError:                 busError,
-		ConversationInputHandoff: conversationInputHandoff,
+		ConversationInputHandoff: convswitch.InputHandoff,
 		RelayReleaseUnstartedTurn: func(id, clientMsgID string) {
 			b := &s.relays
 			b.mu.Lock()
@@ -1248,6 +1248,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		PublishSoon:                 s.publishSoon,
 		AppendFeedItem:              s.appendFeedItem,
 		SetSessions:                 s.setSessions,
+		SetSessionsFromNode:         s.setSessionsFromNode,
 		InOrder:                     s.inOrder,
 		ForgetSearchRefusals: func() {
 			if search := s.search.Load(); search != nil {

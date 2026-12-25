@@ -427,6 +427,7 @@ fun CoreTaskDetailScreen(
                         onAnsweredFeedback = ::showAnsweredFeedback,
                         onDismissDecision = { reviewAt?.let(::runDismissDecision) },
                         onOpenTerminal = onOpenTerminal,
+                        machines = machines,
                     )
                 }
             } else if (latestTaskDelivery != null) {

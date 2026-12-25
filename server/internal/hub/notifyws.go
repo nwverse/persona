@@ -107,8 +107,7 @@ func (h *Hub) finishNotify(owner, kind string, build localized, fn func(NotifyPr
 	var ws wsReach
 	if held == "" {
 		ws = h.notifyWSFrom(owner, kind, build, fn, quiet, features...)
-		tracker.setLiveDelivered(ws.liveDelivered)
-		h.push.settleBurst(burstRes, selected+ws.selected > 0)
+		h.push.settleDelivery(tracker, burstRes, ws.liveDelivered, selected+ws.selected > 0)
 	}
 	return pushOutcome{devices: selected + ws.selected, reachable: reachable + ws.reachable, kept: ws.kept, held: held}
 }
@@ -364,7 +363,7 @@ func (w *webPusher) dispatchCurrent(s webSub, plain []byte, msg webpush.Message)
 	if !w.currentLocked(s) {
 		return false
 	}
-	w.dispatch(s, plain, msg)
+	w.dispatchLocked(s, plain, msg)
 	return true
 }
 

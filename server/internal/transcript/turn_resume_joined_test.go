@@ -8,6 +8,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // A message that joined a turn can be recorded behind the error that ended the turn (#41397).
@@ -91,6 +92,56 @@ func TestAssessTurnResumeFailedBeforeProperties(t *testing.T) {
 		}
 		if b, reason := AssessTurnResume(items, false, "joined"); reason == TurnResumeEligible && b.FailedBefore() != want {
 			t.Fatalf("failed before = %v, want %v", b.FailedBefore(), want)
+		}
+	})
+}
+
+// A session's error is the owner's when it says the same, also as the preview a row can carry: one line, cut when long.
+func TestMatchesOwnerFailureReadsPreviews(t *testing.T) {
+	long := "529 overloaded:\n" + strings.Repeat("the service is busy ", 20)
+	preview := func(s string, n int) string { return string([]rune(strings.Join(strings.Fields(s), " "))[:n]) + "…" }
+	for _, tc := range []struct {
+		name, own, said string
+		want            bool
+	}{
+		{"the same", "503 upstream", "503 upstream", true},
+		{"with the prefix of the transcript", "503 upstream", "API Error: 503 upstream", true},
+		{"on one line", "503\n  upstream", "503 upstream", true},
+		{"a long one, cut", long, "API Error: " + preview(long, 189), true},
+		{"cut in the transcript", preview(long, 300), long, true},
+		{"cut on both sides", preview(long, 300), preview(long, 189), true},
+		{"another long one that differs in the preview", strings.Replace(long, "busy the", "down the", 1), preview(long, 189), false},
+		{"another long one that differs behind the preview", long + "again", preview(long, 189), true},
+		{"just enough to tell", long, preview(long, 100), true},
+		{"cut too short to tell", long, preview(long, 99), false},
+		{"longer than the error itself", "503 upstream", preview(long, 189), false},
+		{"another one", "503 upstream", "401 unauthorized", false},
+		{"no error in the transcript", "", "", false},
+		{"no error in the session", "503 upstream", "", false},
+		{"only an ellipsis", "503 upstream", "…", false},
+	} {
+		if got := (TurnResumeBoundary{ownerFailure: tc.own}).MatchesOwnerFailure(tc.said); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Whatever an error says, the preview of its first 200 runes is its own, and never that of an error which differs in it.
+func TestMatchesOwnerFailurePreviewProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		words := rapid.SliceOfN(rapid.SampledFrom([]string{"stream", "error:", "503", "é", "过载", "…", "again\n", "a\tb"}), 60, 90)
+		text := strings.Join(words.Draw(t, "error"), " ")
+		row := textfmt.Clip(textfmt.OneLine("API Error: "+text), 200)
+		b := TurnResumeBoundary{ownerFailure: failureText(proto.Item{Text: "API Error: " + text})}
+		if !b.MatchesOwnerFailure(row) || !b.MatchesOwnerFailure(text) {
+			t.Fatalf("the error does not match its own preview %q", row)
+		}
+		at := rapid.IntRange(0, 100).Draw(t, "at")
+		if other := []rune(row); other[at] != 'x' {
+			other[at] = 'x'
+			if said := string(other); resumeFailureText(said) != resumeFailureText(row) && b.MatchesOwnerFailure(said) {
+				t.Fatalf("the error matches another one's preview %q", said)
+			}
 		}
 	})
 }

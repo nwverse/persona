@@ -78,7 +78,7 @@ func (p revokePort) MachinesWithUID(u devicewire.NodeUID) []wireids.MachineID {
 	return p.machinesWithUID(u)
 }
 func (p revokePort) RetireShare(ctx context.Context, id wireids.MachineID) error {
-	return p.sharing().RetireShareMachine(ctx, string(id))
+	return p.retireShareMachine(ctx, string(id))
 }
 func (p revokePort) RevokeCredential(id wireids.DeviceID)       { p.revoked(string(id)) }
 func (p revokePort) CloseMachineLinks(id wireids.MachineID) int { return p.closeMachineLinks(id) }
@@ -151,26 +151,12 @@ func (p revokePort) MemberTargets(id wireids.MachineID) []machineremove.MemberRe
 			}
 		}
 	}
-	p.mesh.mu.Lock()
-	for hid, rec := range p.mesh.records {
-		if hid == self || rec == nil || rec.Center != self {
-			continue
-		}
+	for _, hid := range p.peerComponent().MemberAndPeerHubIDs(self) {
 		whid := wireids.HubID(hid)
 		if _, ok := byHub[whid]; !ok {
 			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v != nil && v.reachable(hid)}
 		}
 	}
-	for hid := range p.mesh.peers {
-		if hid == self {
-			continue
-		}
-		whid := wireids.HubID(hid)
-		if _, ok := byHub[whid]; !ok {
-			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v != nil && v.reachable(hid)}
-		}
-	}
-	p.mesh.mu.Unlock()
 	out := make([]machineremove.MemberRevokeTarget, 0, len(byHub))
 	for _, t := range byHub {
 		out = append(out, t)

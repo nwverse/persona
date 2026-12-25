@@ -1905,7 +1905,8 @@ extension View {
 /// width) a `NavigationLink(value:)`, which pushes the page. In the split (the iPad's Settings sheet), where the list is a
 /// column beside the page, a button that opens the page through `settingsPath` (`splitOpen`), as the Agents list's rows
 /// do: a value link there showed its page by the split's own selection, outside the path, and no row on that page
-/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set.
+/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set. The Bots page's rows
+/// that open an Agent's chat use it too (`PersonalAgentListView`): the Agent console has that page in a split's column.
 struct SettingsListLink<Value: Hashable, Label: View>: View {
     #if os(iOS)
     @Environment(\.splitOpen) private var splitOpen

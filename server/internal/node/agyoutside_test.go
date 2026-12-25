@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -191,15 +192,7 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 	n, _, home := herdrNode(t)
 	root := filepath.Join(home, "agy")
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", root)
-	sweep := agyPresenceLockSweep
-	agyPresenceLockSweep = func(paths []string) []agyLockState {
-		states := make([]agyLockState, len(paths))
-		for i := range states {
-			states[i] = agyLockHeld
-		}
-		return states
-	}
-	t.Cleanup(func() { agyPresenceLockSweep = sweep })
+	withAgyPresenceHooks(t, func(string) agyLockState { return agyLockHeld }, nil)
 	fakeAgyTerminal(t, "tok-1", http.StatusOK)
 
 	caps := &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}
@@ -266,10 +259,10 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 	finish := n.runtimes.agyWorkBegin(companion, "session.send", acpRow)
 	refused("during the companion's turn")
 	finish(nil, true)
-	now = now.Add(agyExportSettleWindow / 2)
+	now = now.Add(panebind.ExportSettleWindow / 2)
 	refused("in the settle window")
 
-	now = now.Add(agyExportSettleWindow)
+	now = now.Add(panebind.ExportSettleWindow)
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-after"}); err != nil {
 		t.Fatalf("send after the companion's turn settled: %v", err)
 	}

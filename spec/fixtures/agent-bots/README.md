@@ -18,3 +18,4 @@ The server decides all of it. A client decodes `row` and draws it, and never wor
 | Consumer | File |
 | --- | --- |
 | Server (Go) | `server/internal/agents/bot_row_test.go` |
+| iOS (Swift) | `apple/PersonaTests/PersonalAgentBotTests.swift` |

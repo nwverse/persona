@@ -353,11 +353,9 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   show commands/files like hook cards), plan approvals to plan cards, and questions to question cards. Return answers with Orca option IDs and `expectedRevision`.
   Cards disappear from the phone if answered on the computer first. Every answer of a question goes: Orca 1.4.277 takes at most four in one reply and refuses more, which
   then counts as an answer not taken. An answer Orca did not take (refused, or its outcome unknown) is never dropped: while Orca still waits on the prompt it goes on the phone
-  again as a new card (its own id), a permission card with Orca's words on why in its `reason`. Since Orca 1.4.321, Orca
-  refuses `agentSession.respondToApproval`, `agentSession.respondToQuestion` and `agentSession.setOption` with
-  `permissionMode` to callers of the local socket (`invalid_argument`, tracked in #41220).
+  again as a new card (its own id), a permission card with Orca's words on why in its `reason`. Since Orca 1.4.321, Orca refuses answers over the local socket; see "Requests only Orca takes the answer to" below.
 - **Errors**: the bridge's refusals keep their codes (`runtime_away`, `refused` and `session_gone` with `delivered: none`, `unknown` with `delivered: unknown`) and carry a
-  `reason` (`orca_away`, `orca_refused`, `orca_unknown`, `orca_session_gone`, `orca_closed`) the hub words in the request's language (`rpc-errors.<reason>`), Orca's own
+  `reason` (`orca_away`, `orca_refused`, `orca_unknown`, `orca_session_gone`, `orca_closed`, `orca_mode_in_orca`) the hub words in the request's language (`rpc-errors.<reason>`), Orca's own
   words as the detail.
 - **Write envelope**: every write carries `envelope {sessionId, clientOperationId, expectedRuntimeFence, payloadFingerprint}`.
   `clientOperationId` is `<13-digit-milliseconds>-<32-hex-digits>`; the same message (same `client_msg_id`) reuses it, so Orca returns the original result on resend, never sends twice.
@@ -367,6 +365,44 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 - **Socket has request/response methods only**: `agentSession.subscribe*` are streaming methods available only on paired WebSocket, so this uses polling ("An open chat" below).
 - **Live checks** (2026-11-05, Orca 1.4.246, newly created test sessions closed afterward): `setOption`, `send` (same operation ID resend does not send twice),
   Bash approval card content and deny (file not created), answering an already answered approval, `cancel` (working → stopped), and `close` all matched the behavior above.
+
+### Requests only Orca takes the answer to
+
+Since Orca 1.4.321, `agentSession.respondToApproval`, `agentSession.respondToQuestion`, and `agentSession.setOption`
+with `permissionMode` refuse every caller except Orca's own desktop and mobile apps (`invalid_argument`, "Only a person
+using Orca…"). The local socket counts as an agent; Orca 1.4.319 and older have no such check. Sending, stopping
+(`agentSession.cancel`), `setOption` for `model`, `effort`, and `interactionMode` (plan), queue edits, rewind, close,
+and reveal stay open. Persona never presents itself as Orca's desktop app or a paired device, and never answers a
+request by stopping the turn and sending text (#41220; code: `server/internal/node/agentexec/termhost/orcahost/answers.go`,
+`server/internal/orcart/session.go`).
+
+- **Detection per runtime.** Orca checks the caller right after schema validation and before looking up the session.
+  Once per `runtimeId` (whenever open chats exist), the bridge calls `orcart.Client.TakesAnswers` — an
+  `agentSession.respondToApproval` naming a nonexistent session (`orcart.NoSession`) that changes nothing in any
+  version — and remembers the result for that `runtimeId`. A real answer or mode change refused with `orcart.PersonOnly`
+  teaches the bridge the same. When Orca restarts or updates (`runtimeId` changes), the bridge asks again; older
+  versions keep answering from Persona unchanged.
+- **One card to read.** When Orca takes answers only in its own apps, each pending prompt becomes one read-only card
+  (`terminal_only: true`, `answer_in: "orca"`) under a dedicated card-id namespace (`orcaPromptCardID`) so a version
+  change across a node restart never reattaches a card to read onto an earlier answerable card. Installed apps lock the
+  whole card (including the question pager), so a prompt with several questions is sent as one question text listing
+  every numbered question and its choices. The card waits up to 24 hours (`runtimeextras.ReadCardWait`), and the node's
+  `resident.CardTimes` keeps creation times for 25 hours so a card to read survives hub and node restarts as one card
+  with no second notification. It is withdrawn as soon as the request disappears in Orca (answered or cancelled there),
+  and never loops on refusal or immediate dismissal (at most `orcaReadTries` attempts).
+- **Owner-only, no answer buttons, row locked.** The manager keeps `AnsweredElsewhere` cards with the owner (never
+  routed or delegated), refuses `POST /api/v1/interactions/{id}/resolve` with `409 terminal_only` and the localized
+  Orca message (`card-answer_in.orca`), omits secondary actions in `card` and one-tap options (`OneTapQuestion`), omits
+  Live Activity and push action buttons (`INTERACTION_INPUT`, `card-answer_in.orca_push`), sends read-only text to
+  channels and Feishu, and sets `capabilities.approve: false` on the chat's row while every pending card is to read so
+  installed apps lock it too (`fleetinventory.CardsToRead`). The chat still counts once as waiting for the owner on the
+  Agents list (even after it was opened or marked read), on a bot's row (`status: "needs_you"`), and in the Inbox, and
+  all three clear once answered in Orca.
+- **Permission modes.** `orcaControls` narrows `capabilities.permission_modes` (for Claude chats too) to the mode the
+  chat already runs in plus `plan`; `setModes` refuses another permission mode with `orca_mode_in_orca` before changing
+  model or effort, while `plan`, `model`, `effort`, sending, and Stop stay available.
+- **Live checks.** Verified against isolated Orca 1.4.322 and 1.4.319 with the ACP stand-in agent
+  (`TestOrcaIsolatedChatAnswers` in `server/internal/node/agentexec/termhost/orcahost/answers_iso_test.go`).
 
 ### What Orca writes around a message (#41190)
 

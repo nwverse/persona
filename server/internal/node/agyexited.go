@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,7 +73,7 @@ func (n *Node) agyRuntimeReadRow(h *runtimeConn, row proto.Session) proto.Sessio
 
 // agyExitProcesses checks for a CLI that might still own work without a presence lock.
 func agyExitProcesses() agy.ExitProcessSnapshot {
-	ctx, cancel := context.WithTimeout(context.Background(), agyPresenceProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), panebind.ProbeTimeout)
 	defer cancel()
 	procs, err := agyListProcs(ctx)
 	if err != nil {

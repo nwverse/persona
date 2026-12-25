@@ -15,6 +15,7 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerEntry
+import persona.core.domain.answer.answerInDisplayName
 import persona.core.domain.fleet.FleetSummary
 import persona.core.domain.fleet.FleetText
 import persona.core.domain.sort.AgentSession
@@ -64,6 +65,15 @@ object ShortcutText {
             ?: res.getString(R.string.shortcuts_done_allowed)
         "plan" -> res.getString(R.string.shortcuts_done_plan)
         else -> needsApp(res, ix.kind)
+    }
+
+    fun needsApp(res: Resources, ix: Interaction): String {
+        if (ix.isTerminalOnly) {
+            return ix.answerInDisplayName?.let { app -> res.getString(R.string.shortcuts_needs_app_in_app, app) }
+                ?: if (ix.kind == "screen") res.getString(R.string.shortcuts_needs_app_hooks)
+                else res.getString(R.string.shortcuts_needs_app_terminal_only)
+        }
+        return needsApp(res, ix.kind)
     }
 
     fun needsApp(res: Resources, kind: String): String = res.getString(when (kind) {

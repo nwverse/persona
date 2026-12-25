@@ -3,6 +3,7 @@
 // foreground turn after the latest reply has already been written.
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { t } from "../../i18n";
+import { overlayAbove } from "../../lib/overlay-open";
 import { stalledText } from "../../lib/background-work";
 import { useStore } from "../../lib/store";
 import type { BackgroundTask } from "../../lib/types";
@@ -297,7 +298,7 @@ function QueueWaitInspectorView({
 
   // Bubble-phase Escape via useEscapeClose lets composer pickers, image stage, dialogs, and menus handle Esc first.
   useEscapeClose(open, () => {
-    if (document.querySelector('[role="dialog"],[role="menu"],[role="listbox"],[data-composer-image-stage="open"]')) return;
+    if (overlayAbove(inspectorRef.current) || document.querySelector('[role="listbox"],[data-composer-image-stage="open"]')) return;
     const hadFocus = Boolean(inspectorRef.current?.contains(document.activeElement));
     onClose();
     if (hadFocus) queueMicrotask(() => toggleRef.current?.focus({ preventScroll: true }));

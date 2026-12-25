@@ -2382,17 +2382,37 @@ export function exhaustedEmptyOwnerIds(feed: readonly { kind?: string; ref?: str
   const ids = new Set<string>();
   for (const item of feed ?? []) {
     if (item.kind !== "notice" || item.body?.empty_nudge_exhausted !== true) continue;
-    // The hub anchors the original owner item id in the feed item's Ref (a contract-free string slot).
-    if (item.ref) ids.add(item.ref);
+    // New hubs carry the owner item id in the notice body; older hubs stored it in the feed item's Ref.
+    const bodyId = typeof item.body?.owner_item_id === "string" ? item.body.owner_item_id : "";
+    const ownerId = bodyId || item.ref || "";
+    if (ownerId) ids.add(ownerId);
   }
   return ids;
 }
 
-/** Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. */
-export function retryEmptyAllowed(line: ChatLine, lastLineId: string | undefined, exhaustedOwners: ReadonlySet<string>): boolean {
+/**
+ * Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. The
+ * exhaustion anchor is only safe while every line after the owner segment is one of its own injected answer_again
+ * nudges: once the conversation has moved on (a newer owner turn, an error card, a divider), Retry would replay the
+ * stale owner payload out of order. `following` is the full ordered timeline; callers that cannot supply it keep the
+ * older id-set-only behaviour for compatibility.
+ */
+export function retryEmptyAllowed(
+  line: ChatLine,
+  lastLineId: string | undefined,
+  exhaustedOwners: ReadonlySet<string>,
+  following?: readonly ChatLine[],
+): boolean {
   if (line.kind !== "segment" || !line.seg.emptyResponse) return false;
   if (line.id === lastLineId) return true;
-  return Boolean(line.seg.user?.id && exhaustedOwners.has(line.seg.user.id));
+  const ownerId = line.seg.user?.id;
+  if (!ownerId || !exhaustedOwners.has(ownerId)) return false;
+  if (following === undefined) return true;
+  const index = following.findIndex((candidate) => candidate.id === line.id);
+  if (index < 0) return false;
+  return following.slice(index + 1).every((candidate) => (
+    candidate.kind === "segment" && candidate.seg.user?.injected?.state === "answer_again"
+  ));
 }
 
 /** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended

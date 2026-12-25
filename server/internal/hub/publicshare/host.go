@@ -10,9 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ErrNoBusStore is returned by Host.BusIdentities when the hub has no
@@ -21,10 +21,18 @@ import (
 // presence, while a store that answered makes its roster authoritative.
 var ErrNoBusStore = errors.New("bus identity store is not configured")
 
-// Host is the root-hub capability surface the stateful sharing takeover needs
-// that remains in package hub. The root adapter (hub/sharing_host.go) implements
-// it over *Hub. publicshare never imports internal/hub, so the dependency
-// direction stays one-way and acyclic.
+// ErrAuthorityUnavailable is returned by Host.OwnerSubjectLabels when the hub
+// has no owner-authority store configured.
+var ErrAuthorityUnavailable = httpauth.ErrShareAuthorityUnavailable
+
+// MachineRouteRequest aliases httpauth.ShareRouteRequest for gateway route lookups.
+type MachineRouteRequest = httpauth.ShareRouteRequest
+
+// Host is the one-way root-hub gateway port consumed by publicshare.
+// The gateway (package hub + hub/httpauth) owns principal/credential verification,
+// live revocation checks, process-level concurrency/ingress gates, and share
+// routing authority resolution. publicshare consumes only verified permission
+// and routing facts and never imports internal/hub.
 type Host interface {
 	// Identity / process shell.
 	HubID() string
@@ -32,7 +40,6 @@ type Host interface {
 	Logf(format string, args ...any)
 	RequestLang(r *http.Request) i18n.Lang
 	WebDist() fs.FS
-	PublicShareBuildExists() bool
 
 	// Configuration. Config returns a fresh value snapshot so tests that mutate
 	// the hub config are observed.
@@ -44,47 +51,39 @@ type Host interface {
 	// EndpointURL resolves an advertise endpoint through the root planner.
 	EndpointURL(raw, scheme string, port int) (string, bool)
 
-	// Generic persistence. Store returns the raw root store so the moved code can
-	// type-assert the narrow optional ports exactly as it did against Hub.store.
+	// Site persistence and read-only admin projections.
 	HasStore() bool
-	Store() any
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, v any) error
-	DeviceTokenByHash(ctx context.Context, hash string) (*db.DeviceToken, error)
 	DeviceTokens(ctx context.Context) ([]db.DeviceToken, error)
+	OwnerSubjectLabels(ctx context.Context) (map[string]string, error)
 
-	// Optional store ports. Each returns nil when the concrete store does not
-	// implement the capability, matching the former type-assertion accessors.
-	OwnerAuth() OwnerAuthStore
-	SingleOwnerClaim() SingleOwnerClaimStore
-	ShareRouting() ShareRoutingStore
+	// Gateway admission, revocation and process-level concurrency/ingress gates.
+	AdmitShareManagement(ctx context.Context, r *http.Request, fence httpauth.ShareFence) (caller devicewire.Caller, release func(), status int, code, retryAfter string)
+	AdmitSoleOwnerSiteEditor(ctx context.Context, r *http.Request, enroll bool) (principalID string, ok bool, reason string)
+	AdmitAdmin(w http.ResponseWriter, r *http.Request) (adminHash string, ok bool)
+	AdminWriteCheck(r *http.Request) (string, error)
+	AdmitPublicIngress(w http.ResponseWriter, r *http.Request, tokenKey string, now time.Time) (release func(), admitted bool)
+
+	// Verified machine revocation, share route authority and public handle routing.
+	ResolveMachineShareRoute(ctx context.Context, req MachineRouteRequest) (managerID string, authority *devicewire.ShareAuthority, status int, code string)
+	VerifyShareResponseAuthority(ctx context.Context, managerID string, expected *devicewire.ShareAuthority, got devicewire.ShareAuthority) bool
+	ResolvePublicShareManager(ctx context.Context, handle []byte) (managerID string, ok bool)
+	IsAssistantSession(machine, session string) bool
+
+	// Assistant manager-owner binding store and bus presence.
 	ManagerOwner() ManagerOwnerStore
-	FirstShareEnroll() FirstShareEnrollStore
-	EnrollFirstShare(ctx context.Context, tokenHash, label string) (created bool, credentialID string, err error)
-
-	// Manager presence and bus.
 	ManagerPresence(id string) (connected, capable bool)
 	ManagerCaller(id string) buswire.Caller
 	// BusIdentities returns the persisted manager roster. A missing store is
 	// reported as ErrNoBusStore rather than an empty list.
 	BusIdentities(ctx context.Context) ([]db.BusIdentity, error)
 
-	// Shared concurrency primitives that remain root-owned (the review surface and
-	// root white-box tests use the same instances).
-	ManagementSlots() chan struct{}
-	IngressEnter(ip, token string, now time.Time) (func(), bool)
-	// SharingPeer verifies the signed ingress proof and returns the source peer.
-	SharingPeer(r *http.Request, now time.Time) (string, bool)
-	// ShareSourceKey groups a remote address by /64 (delegates to artifactrules).
-	ShareSourceKey(remote string) string
-
-	// Machines and sessions.
+	// Read-only machine & manager inventory for admin session listing.
 	LocalMachine(id string) MachineView
-	IsMachineRevoked(id wireids.MachineID) bool
 	MachinesNow() []MachineView
 	AdminMachines() []AdminMachineView
 	MachineOwner(mid string) string
-	IsMainOn(machine, session string) bool
 	FetchManagerInventory(ctx context.Context, managerID, adminHash, machineID string, includeShares bool) (InventoryResponse, bool)
 	SharingCapableManagers() []string
 	DevicesOwner() string
@@ -99,46 +98,19 @@ type Host interface {
 	PushConfigNow()
 	MeshTouch()
 
-	// Root request plumbing that must stay on the shell.
+	// Root request plumbing that stays on the shell.
 	MemberRefuses(w http.ResponseWriter) bool
 	MemberForward(next http.Handler) http.Handler
-	AdminSession(w http.ResponseWriter, r *http.Request) (*db.AdminSession, bool)
 	ServeReviewSite(w http.ResponseWriter, r *http.Request)
 	HandlePublicReviewAPI(w http.ResponseWriter, r *http.Request)
 
 	// Administrator revoke notifications (root owns push policy/filters).
 	PushRevoke(build Localized, collapseID string, allowed map[string]bool)
 	NotifyWS(kind string, build Localized, allowed map[string]bool)
-
-	// Auth/provenance context installed by root middleware.
-	Principal(ctx context.Context) (id, role, kind string, ok bool)
-	LegacyTodoStart(ctx context.Context) bool
-	AllowTodoCreationID(ctx context.Context) bool
-	DelegatedShare(ctx context.Context) (DelegatedShare, bool)
-	Caller(ctx context.Context) (string, bool)
-	// Trusted-submission context key is owned by the root delegation protocol
-	// (several root readers inspect it); the admission writer bridges through it.
-	WithTrustedSubmission(ctx context.Context, submission devicewire.Submission) context.Context
-	TrustedSubmission(ctx context.Context) (devicewire.Submission, bool)
-
-	// Share route predicates (the delegation cluster stays in root).
-	ClaimRoute(r *http.Request) bool
-	CatalogRoute(r *http.Request) bool
-	// Admin write gate (CSRF/etc.) from the root admin package.
-	AdminWriteCheck(r *http.Request) (string, error)
 }
 
 // Localized builds a localized JSON payload for one language.
 type Localized func(i18n.Lang) map[string]any
-
-// DelegatedShare is the verified delegated-share authority in context.
-type DelegatedShare = delegatedShareView
-
-type delegatedShareView struct {
-	Caller    devicewire.Caller
-	Authority devicewire.ShareAuthority
-	Mode      devicewire.ShareCreationMode
-}
 
 // ConfigView is the origin-relevant subset of the root hub Config, copied per
 // call so the package names no root type. It is an exported alias over an
@@ -158,13 +130,10 @@ type configView struct {
 	HasSharing          bool
 }
 
-// MachineView is the machine surface the share handlers read.
+// MachineView is the read-only machine surface the admin session inventory reads.
 type MachineView interface {
 	ID() string
-	Derived() bool
-	Kind() string
 	KeptSessions() []proto.Session
-	IsAssistant(s proto.Session) bool
 }
 
 // AdminMachineView is the admin machines summary row.
@@ -185,26 +154,6 @@ type HubRecordView interface {
 	Endpoints() []string
 }
 
-// OwnerAuthStore is the owner admission capability.
-type OwnerAuthStore interface {
-	OwnerSubjects(ctx context.Context, issuer string) ([]db.OwnerSubject, error)
-	AdmitOwner(ctx context.Context, issuer, tokenHash string) (db.OwnerBinding, func(), error)
-}
-
-// SingleOwnerClaimStore is the single-owner fence.
-type SingleOwnerClaimStore interface {
-	IsSoleOwnerSubject(ctx context.Context, issuer, subject string) (bool, error)
-	AdmitOwnerWithSingleOwnerFence(ctx context.Context, issuer, tokenHash string) (db.OwnerBinding, bool, func(), error)
-}
-
-// ShareRoutingStore is the share route/authority capability.
-type ShareRoutingStore interface {
-	ShareRouting(ctx context.Context, issuer, machine, manager string) (db.ShareRoute, error)
-	RetireShareMachine(ctx context.Context, issuer, machine string) error
-	ShareManagerByHandle(ctx context.Context, handle []byte) (string, error)
-	VerifyShareAuthority(ctx context.Context, manager string, authority devicewire.ShareAuthority) error
-}
-
 // ManagerOwnerStore is the manager-owner binding capability.
 type ManagerOwnerStore interface {
 	ManagerOwnerBindings(ctx context.Context, issuer string) ([]db.ManagerOwnerBinding, error)
@@ -218,11 +167,6 @@ type ManagerOwnerStore interface {
 // ManagerOwnerAutoBindStore auto-binds the builtin manager for the sole owner.
 type ManagerOwnerAutoBindStore interface {
 	EnsureSingleOwnerBuiltinManagerBinding(ctx context.Context, issuer, managerID string) (*db.ManagerOwnerBinding, error)
-}
-
-// FirstShareEnrollStore enrolls the first sharing device.
-type FirstShareEnrollStore interface {
-	AutoEnrollFirstShareDevice(ctx context.Context, issuer, hash, defaultLabel string) (*db.OwnerFirstShareEnrollment, error)
 }
 
 // InventoryResponse is the manager sharing-inventory subset the admin sessions

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -82,7 +83,7 @@ type runtimeRegistry struct {
 	compactions map[string]*runtimeCompaction
 	// agyWork: per-conversation Antigravity companion driving state, so the non-Linux presence fallback distinguishes
 	// the companion's own turns and settling transcript exports from an external terminal agy (#14561).
-	agyWork map[string]*agyCompanionTurn
+	agyWork map[string]*agy.WorkTurn
 	// lastInstance: runtime id -> most recent non-empty hello.Instance, used to distinguish same-instance reconnects
 	// (whose persistent Assistant workers stay alive) from restarts/preemptions by a different instance.
 	lastInstance map[string]string

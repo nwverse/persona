@@ -2984,5 +2984,27 @@
         "スキル"
       ]
     }
+  },
+  "recording": {
+    "en": {
+      "name": "Meeting recording",
+      "description": "Record meetings and all-day audio with live and final transcription, meeting rooms, minutes, daily recaps, titles, and speaker labels.",
+      "tags": [
+        "Meetings",
+        "Recording",
+        "Minutes",
+        "Transcription"
+      ]
+    },
+    "ja": {
+      "name": "会議録音",
+      "description": "会議や終日の音声を録音し、リアルタイム・最終文字起こし、会議室での質問応答、議事録、1日の振り返り、タイトル生成、話者ラベル付けを行います。",
+      "tags": [
+        "会議",
+        "録音",
+        "議事録",
+        "文字起こし"
+      ]
+    }
   }
 }

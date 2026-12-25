@@ -32,7 +32,7 @@ import (
 func historyMember(primary *Hub) *Hub {
 	member := historyHub("member", newMeshStore())
 	id := primary.hubID()
-	member.mesh.group.Center = id
+	member.peerComponent().SetGroupState(meshGroup{Center: id})
 	l := historyLink(member, id, "member", "current")
 	member.setupPeerHTTP(l)
 	l.Proxy.Transport = registrationTransport(func(r *http.Request) (*http.Response, error) {
@@ -40,7 +40,7 @@ func historyMember(primary *Hub) *Hub {
 		primary.servePeerHTTP(w, r)
 		return w.Result(), nil
 	})
-	member.mesh.links[id] = l
+	member.peerComponent().SetLink(id, l)
 	member.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{id: {reachable: true, next: id}}})
 	return member
 }
@@ -100,7 +100,7 @@ func TestPeerHistory(t *testing.T) {
 	t.Run("HUB-PEER-CLOSE-ORDER", func(t *testing.T) { // #18403 9450b6e0
 		synctest.Test(t, func(t *testing.T) {
 			h := historyHub("self", newMeshStore())
-			h.mesh.ping = [2]time.Duration{time.Second, time.Second}
+			h.peerComponent().SetPing(time.Second, time.Second)
 			type live struct {
 				socket *websocket.Conn
 				rpc    *rpc.Peer
@@ -232,7 +232,7 @@ func TestPeerHistory(t *testing.T) {
 	})
 	t.Run("HUB-PEER-IMPORT-CACHE", func(t *testing.T) { // #14451 98968ce1
 		h := historyHub("primary", newMeshStore())
-		h.mesh.records["member"] = &hubRecord{HubID: "member", Center: h.hubID()}
+		h.peerComponent().SetRecord("member", &hubRecord{HubID: "member", Center: h.hubID()}, time.Time{})
 		rng := rand.New(rand.NewPCG(0xd64f831be0ee6517, 1))
 		keys := make([]string, 12)
 		for i := range keys {
@@ -335,9 +335,9 @@ func TestPeerHistory(t *testing.T) {
 			}
 			switch transition {
 			case 0:
-				delete(h.mesh.peers, "other")
+				h.peerComponent().DeletePeer("other")
 			case 1:
-				h.mesh.peers["other"] = db.Peer{HubID: "other", CredentialID: "new"}
+				h.peerComponent().SetPeer(db.Peer{HubID: "other", CredentialID: "new"})
 			case 2:
 				h.devtok.revokedIDs = map[string]time.Time{"current": time.Now()}
 			}
@@ -404,14 +404,14 @@ func TestPeerUnpairDuringReplacement(t *testing.T) {
 	for _, after := range []bool{false, true} {
 		s := &historyUnpairGate{meshStore: newMeshStore(), entered: make(chan struct{}), proceed: make(chan struct{}), after: after}
 		h := historyHub("self", s)
-		old := h.mesh.peers["other"]
+		old, _ := h.pairedWith("other")
 		old.Token = "first"
-		h.mesh.peers["other"] = old
+		h.peerComponent().SetPeer(old)
 		if err := s.SavePeer(t.Context(), old); err != nil {
 			t.Fatal(err)
 		}
 		retired := historyLink(h, "other", "self", old.CredentialID)
-		h.mesh.links["other"] = retired
+		h.peerComponent().SetLink("other", retired)
 		done := make(chan struct{})
 		go func() { h.unpairFromLink(retired); close(done) }()
 		<-s.entered
@@ -421,9 +421,7 @@ func TestPeerUnpairDuringReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		link := historyLink(h, "other", "self", replacement.CredentialID)
-		h.mesh.mu.Lock()
-		h.mesh.peers["other"], h.mesh.links["other"] = replacement, link
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetPeerAndLink(replacement, link)
 		close(s.proceed)
 		<-done
 		p, ok := h.pairedWith("other")
@@ -468,7 +466,7 @@ func TestPostgresPeerGenerationDelete(t *testing.T) {
 func TestPeerPublicationUsesCommittedGeneration(t *testing.T) {
 	s := newMeshStore()
 	h := historyHub("self", s)
-	h.mesh.committedPeers = make(map[string]string)
+	h.peerComponent().SetCommittedPeers(map[string]string{})
 	first := db.Peer{HubID: "other", CredentialID: "first", Token: "one"}
 	last := db.Peer{HubID: "other", CredentialID: "last", Token: "two"}
 	for _, row := range []db.Peer{first, last} {
@@ -483,8 +481,8 @@ func TestPeerPublicationUsesCommittedGeneration(t *testing.T) {
 	}
 	// During the stale callback its candidate is visible in the registry,
 	// but it must not authorize a handshake.
-	h.mesh.peers["other"] = first
-	if h.mesh.confirmedPairing("other", first.CredentialID) {
+	h.peerComponent().SetPeer(first)
+	if h.peerComponent().ConfirmedPairing("other", first.CredentialID) {
 		t.Fatal("uncommitted registry candidate authorized a link")
 	}
 	h.peerSaved(first)

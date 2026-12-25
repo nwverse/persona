@@ -534,6 +534,15 @@ type policySnapshot struct {
 	PrivateAskSupported    bool                     `json:"private_ask_supported,omitempty"`
 	PrivateAskEnabled      OptionalBool             `json:"private_ask_enabled,omitzero"`
 	PrivateAskMode         string                   `json:"private_ask_mode,omitempty"`
+	Owner                  policyOwnerSnapshot      `json:"owner"`
+}
+
+// policyOwnerSnapshot is whose times, words and evening the rules go by; empty from an older host.
+type policyOwnerSnapshot struct {
+	Zone     string `json:"zone,omitempty"`     // IANA name, or Local: this computer's
+	Name     string `json:"name,omitempty"`     // as the prompts call the owner
+	Language string `json:"language,omitempty"` // of a recording that says none
+	Evening  string `json:"evening,omitempty"`  // HH:MM, the evening routine's time
 }
 
 // PolicySnapshot is the typed read of the owner policy the recording rules

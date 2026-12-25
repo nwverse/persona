@@ -1187,11 +1187,21 @@ button:disabled { cursor: default; }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }
-.prose-j h1, .prose-j h2, .prose-j h3, .prose-j h4 { font-weight: 600; margin: 1.1em 0 .45em; }
-.prose-j h1 { font-size: 1.3em; line-height: 1.2; letter-spacing: -.025em; }
-.prose-j h2 { font-size: 1.15em; line-height: 1.25; letter-spacing: -.02em; }
-.prose-j h3 { font-size: 1.03em; line-height: 1.3; letter-spacing: -.015em; }
-.prose-j h4 { font-size: 1em; line-height: 1.35; letter-spacing: -.01em; color: var(--ink-2); }
+/* Measure the text, never its column. A list item or quote can contain a full-width block
+   several levels down, with ordinary paragraphs alongside it. */
+.prose-j :is(p, li, blockquote, h1, h2, h3, h4, h5, h6):not(:where(.prose-compact *, .card-ui *, [data-export-sheet] *, [data-work-detail] *)) {
+  &:is(h1, h2, h3, h4) { text-wrap: balance; }
+  &:is(p, li, blockquote) { text-wrap: pretty; }
+  &:not(:has(.code-block, pre, .md-table, .md-table-wrap, table, .katex-display, img, .card-ui)) {
+    max-width: 65ch;
+  }
+}
+.prose-j :is(h1, h2, h3, h4) { font-weight: 600; }
+.prose-j h1 { margin: 1.5em 0 .45em; font-size: 1.3em; line-height: 1.2; letter-spacing: -.025em; }
+.prose-j h2 { margin: 1.4em 0 .4em; font-size: 1.15em; line-height: 1.25; letter-spacing: -.02em; }
+.prose-j h3 { margin: 1.2em 0 .35em; font-size: 1.03em; line-height: 1.3; letter-spacing: -.015em; }
+.prose-j h4 { margin: 1.15em 0 .25em; font-size: 1em; line-height: 1.35; letter-spacing: -.01em; color: var(--ink-2); }
+.prose-j:where(.card-ui *, [data-export-sheet] *, [data-work-detail] *) :is(h1, h2, h3, h4) { margin: 1.1em 0 .45em; }
 .prose-j ul, .prose-j ol { margin: .5em 0; padding-left: 1.35em; }
 .prose-j ul { list-style: disc; } .prose-j ol { list-style: decimal; }
 .prose-j li { margin: .2em 0; } .prose-j li::marker { color: var(--ink-3); }
@@ -1333,8 +1343,9 @@ a.path-link { text-decoration-color: transparent; }
 /* Inline code's face (#9477): the system's monospaced one, then the body's CJK faces before the generic one, which would
    draw Chinese in a serif (NSimSun on Windows; Linux falls back to Noto CJK on its own). The monospaced faces come first:
    a CJK face has proportional Latin letters. Its ink is a step quieter than --ink, a long way from --ink-2 (iOS
-   Theme.Reply.codeInk; theme-contrast.test.ts keeps it readable). */
-.prose-j code { font-family: var(--font-inline-code, ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", monospace); font-size: .94em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
+   Theme.Reply.codeInk; theme-contrast.test.ts keeps it readable). At .88em the mono face matches the optical size of body text. */
+.prose-j code { font-family: var(--font-inline-code, ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", monospace); font-size: .88em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
+.prose-j:where(.prose-compact, .card-ui *, [data-export-sheet] *, [data-work-detail] *) code { font-size: .94em; }
 .prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
 .prose-j pre code { font-family: var(--font-mono); font-size: inherit; }
 /* A code block with its title bar (#2984, CodeBar): the box is the wrap's, the pre sits in it. */
