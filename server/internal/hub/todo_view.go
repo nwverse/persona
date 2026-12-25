@@ -43,37 +43,35 @@ const (
 	todoPlacesRoute = "GET /api/v1/todos/places"
 )
 
-// todoViewFeatures are todo_view and todo_places, each while every manager whose to-dos the list merges (listManagers)
-// is connected and names it in its hello: a hub-wide feature cannot promise the view for part of the list, so an older
-// or offline manager hides it until it is ready, and clients keep their own rules until then.
+// Each merged feature needs every contributing manager to name it.
 func (h *Hub) todoViewFeatures() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	view, places := true, true
-	for _, id := range h.listManagers(ctx) {
-		view = view && h.archiveManagerHas(id, assistantwire.CapabilityTodoView) == http.StatusOK
-		places = places && h.archiveManagerHas(id, assistantwire.CapabilityTodoPlaces) == http.StatusOK
+	managers := h.listManagers(ctx)
+	features := []string{}
+	if h.managersHave(managers, featureTodoView) {
+		features = append(features, featureTodoView)
 	}
-	switch {
-	case view && places:
-		return []string{featureTodoView, featureTodoPlaces}
-	case view:
-		return []string{featureTodoView}
-	case places:
-		return []string{featureTodoPlaces}
+	if h.managersHave(managers, featureTodoPlaces) {
+		features = append(features, featureTodoPlaces)
 	}
-	return nil
+	if h.managersHave(managers, assistantwire.CapabilityTodoUsage) {
+		features = append(features, assistantwire.CapabilityTodoUsage)
+	}
+	return features
+}
+
+func (h *Hub) managersHave(managers []string, capability string) bool {
+	return !slices.ContainsFunc(managers, func(id string) bool { return h.archiveManagerHas(id, capability) != http.StatusOK })
 }
 
 func (h *Hub) allManagersFeature(capability string) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, capability) != http.StatusOK {
-			return nil
-		}
+	if h.managersHave(h.listManagers(ctx), capability) {
+		return []string{capability}
 	}
-	return []string{capability}
+	return nil
 }
 
 // todoRevisionFeatures promises the cheap merged read only when every manager has it. Otherwise the web sends no extra

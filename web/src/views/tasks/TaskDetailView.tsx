@@ -64,6 +64,7 @@ import { Button, cx, Dialog, IconButton, Loading, Menu, Pill, toast, useMenu, us
 import { sayStillRunning } from "../../lib/still-running";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { DisclosureSection } from "../../ui/DisclosureSection";
+import { TaskUsage } from "./TaskUsage";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
@@ -3454,6 +3455,9 @@ export function TaskDetailView({
                     {t("tasks-core.agent_count", { count: task.agents.length })}
                   </span>}
                 </div>
+
+                <TaskUsage key={JSON.stringify([owner, targetManager, task.id])} owner={owner}
+                  manager={targetManager || effectiveManager} id={task.id} canWrite={canWrite} />
 
                 {activeAgents.length > 0 && (
                   <ul className="flex flex-col gap-1.5" data-testid="task-agents-active-list">

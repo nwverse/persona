@@ -103,7 +103,7 @@ func (c Codex) Paths(since time.Time) []string {
 		homes[key] = true
 		var paths []string
 		if time.Since(since) > CodexWindow-time.Hour {
-			paths = allRolloutPaths(home)
+			paths = AllRolloutPaths(home)
 		} else {
 			paths = c.recent(home)
 		}

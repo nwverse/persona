@@ -30,17 +30,12 @@ func scanFile(t *testing.T, m *usageledger.Meter, path string, cutoff time.Time)
 func testUsagePath(t *testing.T, path string) usageledger.Path {
 	t.Helper()
 	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return usageledger.Path{Path: path, Stat: st, Source: testUsageAdapter(path)}
-}
-
-func testUsageAdapter(path string) usagemeterlocal.UsageSource {
+	mustErr(t, err)
+	var source usagemeterlocal.UsageSource = usagemeterlocal.Claude{}
 	if strings.HasPrefix(filepath.Base(path), "rollout-") {
-		return usagemeterlocal.Codex{}
+		source = usagemeterlocal.Codex{}
 	}
-	return usagemeterlocal.Claude{}
+	return usageledger.Path{Path: path, Stat: st, Source: source}
 }
 
 // A workflow run's agents write <session>/subagents/workflows/<run>/agent-*.jsonl (#9255): the sweep lists them in
@@ -59,12 +54,8 @@ func TestUsageMeterCountsWorkflowAgents(t *testing.T) {
 		filepath.Join(session, "subagents", "workflows", "wf_1", "journal.jsonl"): claudeReply(now, "j1", "claude-opus-5-5", 9, 9, 9, 9),
 	}
 	for p, body := range files {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mkdir(t, filepath.Dir(p))
+		mustErr(t, os.WriteFile(p, []byte(body), 0o600))
 	}
 	m := usageledger.NewLiveMeter()
 	sessions := map[string]bool{}
@@ -97,4 +88,30 @@ func testSource(n *Node, agent string) usagemeterlocal.UsageSource {
 		}
 	}
 	panic("missing usage source: " + agent)
+}
+
+func TestLRU(t *testing.T) {
+	c := newLRU[string, int](3)
+	for i, k := range []string{"a", "b", "c"} {
+		c.put(k, i)
+	}
+	c.get("a")     // a is used again: b is now the oldest
+	c.put("d", 3)  // drops b
+	c.put("c", 20) // an update, not an addition
+	c.put("e", 4)  // drops a: c and d were used since
+	c.peek("d")    // peeking does not count as a use
+	c.put("f", 5)  // drops d
+	if c.len() != 3 {
+		t.Fatalf("len %d", c.len())
+	}
+	for k, want := range map[string]int{"c": 20, "e": 4, "f": 5} {
+		if v, ok := c.peek(k); !ok || v != want {
+			t.Fatalf("%s = %d %v, want %d", k, v, ok, want)
+		}
+	}
+	for _, k := range []string{"a", "b", "d"} {
+		if _, ok := c.get(k); ok {
+			t.Fatalf("%s is still there", k)
+		}
+	}
 }

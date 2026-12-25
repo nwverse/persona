@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
+	todousage "github.com/nwverse/persona/server/internal/assistant/todo/usage"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/todopush"
@@ -1007,15 +1008,12 @@ func copyTodoLocked(t *Todo) Todo {
 	out.CancelledAt = ownCopy(t.CancelledAt)
 	out.RestoredAt = ownCopy(t.RestoredAt)
 	out.SomedayUntil = ownCopy(t.SomedayUntil)
-	out.Spaces = make([]TodoSpace, len(t.Spaces))
-	copy(out.Spaces, t.Spaces)
+	out.Spaces = append([]TodoSpace{}, t.Spaces...)
 	out.After = slices.Clone(t.After)
 	out.Images = slices.Clone(t.Images)
-	out.Agents = make([]TodoAgent, len(t.Agents))
+	out.Agents = append([]TodoAgent{}, t.Agents...)
 	for i, a := range t.Agents {
-		out.Agents[i] = a
-		out.Agents[i].ReleasedAt = ownCopy(a.ReleasedAt)
-		out.Agents[i].DismissedAt = ownCopy(a.DismissedAt)
+		out.Agents[i].ReleasedAt, out.Agents[i].DismissedAt = ownCopy(a.ReleasedAt), ownCopy(a.DismissedAt)
 	}
 	out.criterionObservations = slices.Clone(t.criterionObservations)
 	out.Supervision = t.Supervision.clone() // callers may edit their copy; never the book's ledger (#36374)
@@ -1074,9 +1072,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 		}
 		out.DoneBy, out.StartError = db.DoneByReview, "" // a cancelled failed start reads as #5322 leaves one (#24264)
 	}
-	if out.Spaces == nil {
-		out.Spaces = []TodoSpace{}
-	}
+	out.Spaces = nonNilSlice(out.Spaces)
 	// Dismissed rows are not returned by the API (#762)
 	out.Agents = todolist.OrderAgents(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil },
 		func(a TodoAgent) time.Time { return a.LinkedAt }, func(a TodoAgent) *time.Time { return a.ReleasedAt })
@@ -1303,16 +1299,17 @@ func (s *Service) completedTodo(ctx context.Context, mid, sid string) (bool, err
 		return t != nil && (t.Supervision.state(*t) == reviewTimedOut || t.Supervision.state(*t) == reviewClosing), nil
 	}
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID == mid && a.SessionID == sid && a.ReleasedAt == nil && a.DismissedAt == nil {
-				return true, nil
-			}
+		if t.DoneAt != nil && t.hasCurrentAgent(mid, sid) {
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func (t *Todo) hasCurrentAgent(mid, sid string) bool {
+	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return a.MachineID == mid && a.SessionID == sid && a.ReleasedAt == nil && a.DismissedAt == nil
+	})
 }
 
 // closedTaskOf is the task the hub closed (judged done, or accepted by its supervisor) the agent mid/sid still belongs
@@ -1329,14 +1326,8 @@ func (s *Service) closedTaskOf(ctx context.Context, mid, sid string) (Todo, bool
 	}
 	var found *Todo
 	for _, t := range s.todos.todos {
-		if !hubClosedTask(t) || found != nil && !t.DoneAt.After(*found.DoneAt) {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID == mid && a.SessionID == sid && a.ReleasedAt == nil && a.DismissedAt == nil {
-				found = t
-				break
-			}
+		if hubClosedTask(t) && (found == nil || t.DoneAt.After(*found.DoneAt)) && t.hasCurrentAgent(mid, sid) {
+			found = t
 		}
 	}
 	if found == nil {
@@ -1362,6 +1353,15 @@ func ownerReadCloseCtx(ctx context.Context, r *http.Request) context.Context {
 }
 
 func (s *Service) todoRoutes() {
+	todousage.Register(s, s.tasksKernelEnabled, s.models().ModelPrice, func(ctx context.Context, id string, add func(string, string, string)) (bool, error) {
+		t, ok, err := s.todo(ctx, id)
+		for _, a := range t.Agents {
+			if a.DismissedAt == nil {
+				add(a.MachineID, a.SessionID, a.Title)
+			}
+		}
+		return ok, err
+	})
 	s.parkWatchRoutes()
 	s.criterionEvidenceRefreshRoutes()
 	s.todoCategoryRoutes()

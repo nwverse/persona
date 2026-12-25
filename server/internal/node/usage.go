@@ -2,20 +2,18 @@ package node
 
 import (
 	"context"
+	"io"
 	"os"
 	"runtime"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sysmon"
 )
 
-// The token-usage ledger state machine (meter aggregation, fork dedupe,
-// backfill scanning) lives in node/agentexec/usageledger. The *Node lifecycle
-// and peer reporting stay here; these few aliases remain only for cross-domain
-// root callers outside usage*.go.
-
+// Keep aliases for node callers outside the usage ledger.
 const (
 	usageWindow  = usageledger.Window
 	usageMaxLine = usageledger.MaxLine
@@ -41,6 +39,10 @@ func usageReportMap(m *usageledger.Meter, now time.Time) (map[string]any, bool) 
 		params["dirs"] = rep.Dirs
 	}
 	return params, true
+}
+
+func eachLine(r io.Reader, fn func([]byte)) int64 {
+	return codexlivetools.ScanLines(r, func(line []byte, _, _ int64) bool { fn(line); return true })
 }
 
 // usageFiles lists the files that may hold usage of the window, every adapter's.
@@ -112,7 +114,7 @@ func (n *Node) meterUsage(ctx context.Context, stateLoaded <-chan struct{}) {
 					_ = n.peer.Notify("usage", params)
 				}
 			}
-			if fr := m.LiveFrameFromRuntime(now, &n.runtimeUsage); fr != nil { // runtime reports share the ring; five-second frame, quiet when idle; a fresh Serve's first frame is Full
+			if fr := m.LiveFrameFromRuntime(now, &n.usage.reports); fr != nil { // runtime reports share the ring; five-second frame, quiet when idle; a fresh Serve's first frame is Full
 				_ = n.peer.Notify(proto.EventLiveRate, fr)
 			}
 		}

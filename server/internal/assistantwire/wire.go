@@ -307,6 +307,8 @@ type Device struct {
 	StartIdempotency bool `json:"start_idempotency,omitempty"`
 	// TodoCreationID: this node accepts todo_creation_id separately from sharing creation receipts.
 	TodoCreationID bool `json:"todo_creation_id,omitempty"`
+	// SessionUsage: this node can read usage for explicitly linked sessions.
+	SessionUsage bool `json:"session_usage,omitempty"`
 	// BoundaryConstraints: this node enforces structured session boundary_constraints locally.
 	BoundaryConstraints bool `json:"boundary_constraints,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).

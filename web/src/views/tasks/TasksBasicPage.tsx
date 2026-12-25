@@ -56,6 +56,7 @@ import {
   type TaskSummary,
 } from "../../features/tasks";
 import { TaskDetailView } from "./TaskDetailView";
+import { TaskUsageLine } from "./TaskUsage";
 import { TasksRailToggle } from "./TasksRailToggle";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
 import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout";
@@ -900,6 +901,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                                 managerLabel={managerLabel || undefined}
                                 terminal={isTerminal}
                               />
+                              {showBasic && <TaskUsageLine owner={owner} manager={task.manager || listManager || defaultManager()} id={task.id} />}
                             </button>
                             {rolesOn && task.role_pipeline && (
                               <div className="px-3" onClick={(e) => e.stopPropagation()}>
