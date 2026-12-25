@@ -211,14 +211,14 @@ func TestCardTimesBoundAndExpiry(t *testing.T) {
 		t.Fatalf("newest entry recall = (%s, %v), want (%s, true)", got, ok, newestAt)
 	}
 
-	// Just before 2 h, still recalled; at 2 h, expired and compacted out.
+	// Just before cardTimeKeep, still recalled; at cardTimeKeep, expired and compacted out.
 	clock = newestAt.Add(cardTimeKeep - time.Second)
 	if _, ok := times.first.recall(cardKey("example", newest)); !ok {
-		t.Fatal("entry expired before 2h retention")
+		t.Fatal("entry expired before retention window")
 	}
 	clock = newestAt.Add(cardTimeKeep)
 	if _, ok := times.first.recall(cardKey("example", newest)); ok {
-		t.Fatal("entry recalled at 2h retention boundary")
+		t.Fatal("entry recalled at retention boundary")
 	}
 	reloaded := newCardTimes(dir, func() time.Time { return clock })
 	if _, ok := reloaded.first.recall(cardKey("example", newest)); ok {

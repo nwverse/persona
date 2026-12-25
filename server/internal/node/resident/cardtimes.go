@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,10 @@ import (
 )
 
 // cardTimeKeep is how long a waiting card's time is kept while nobody asks for
-// the card again: longer than any card waits (nodeclient.HookTimeout), so what
-// is left is of a runtime that never came back.
-const cardTimeKeep = 2 * time.Hour
+// the card again: longer than any card waits (nodeclient.HookTimeout, and
+// runtimeextras.ReadCardWait — 24 h — for a card to read, #41220), so what is
+// left is of a runtime that never came back.
+const cardTimeKeep = 25 * time.Hour
 
 // CardTimes keeps when each waiting card of the runtimes was first asked for,
 // and any pending local-settlement cancellations that still have to reach the
@@ -217,8 +219,9 @@ func parseCancelKey(key string) (id string, ok bool) {
 // cardKey names one request of a runtime: the card's id, and what it asks, so
 // that another request under an old id is not taken for it. A tool call without
 // its input is known by its summary. Input fields contribute their schema only
-// (never values), and are omitted when empty so cards without fields keep their
-// pre-#41683 key across node upgrades.
+// (never values). Fields, and that a card is only to be read (#41220), have a
+// part only where there is one, so every other card keeps its pre-#41683 key
+// across node upgrades.
 func cardKey(runtime string, ix proto.Interaction) string {
 	input := strings.TrimSpace(string(ix.ToolInput))
 	if input == "" || input == "null" {
@@ -240,6 +243,9 @@ func cardKey(runtime string, ix proto.Interaction) string {
 		}
 		fields, _ := json.Marshal(schema)
 		parts = append(parts, string(fields))
+	}
+	if ix.TerminalOnly || ix.AnswerIn != "" { // a card to read is another than the one that could be answered
+		parts = append(parts, strconv.FormatBool(ix.TerminalOnly), string(ix.AnswerIn))
 	}
 	sum := sha256.Sum256(fmt.Appendf(nil, "%q", parts))
 	return hex.EncodeToString(sum[:])
