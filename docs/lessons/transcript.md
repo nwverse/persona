@@ -620,3 +620,26 @@ below the watermark (or continues such a read page by page) is complete for its 
 push above the watermark and an empty answer change nothing. Never cache the synthetic tail as committed history: an
 Android cache stores only the prefix up to the watermark, and a cache from an older build that holds two copies of one
 user message is cut before that line so catch-up reads it again.
+
+## What an engine writes around a message is not the owner's (#41190)
+
+Orca hands its agents one text: its own context, a run's or another agent's words, and the owner's. Read as typed, a
+scheduled run answered questions, opened titles and was reported to the manager as the owner's words, and
+nothing looked broken: every bubble had text in it.
+
+- A line that reads as the owner's can decide things (a pending decision, a question, a task). So the owner's is the last
+  reading, not the first: only when the whole line was read and nothing in it names another writer. What does not read to
+  its end is kept as written, under anybody's name but theirs. Never cut context off at a guess; a rule about hiding
+  nothing and a rule about attributing nothing pull in different directions there, and only "keep it, folded" satisfies both.
+- Decide whose session it is by what its transcript says on disk (Claude Code's `entrypoint`, a rollout's `originator`), not
+  by whether the engine runs: history is read when it does not.
+- The chats on disk hold most of what an engine writes, not all of it. A chat that changed its agent, a group room and the
+  prompts after a restart were in none of those at hand. List every place in the engine that sends a message, then play
+  the scenes in a throwaway one and read what the agent was really given.
+- "Nothing to say" is a state of the turn, not a text. As a text it became the last words, a finished turn, a push, a
+  task's answer and an unread mark, each in its own place; as a flag on the item and the row, each of them asks once.
+  What stands is what was said before, and `updated_at` must stay the truth, or archiving and idle rules misfire.
+- A read mark kept by turn (#41291) says nothing about the answer before a turn with nothing to say. Carry how far the
+  session was read, and remember it when the other app takes its mark away.
+- A reader that searches for an end mark from every start is quadratic on text with many starts and no end. Look for the
+  one end the format allows once.

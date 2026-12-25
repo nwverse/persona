@@ -9,7 +9,7 @@ import (
 )
 
 func TestPermissionTierParseAndNormalize(t *testing.T) {
-	for _, want := range []string{TierDefault, TierAuto, TierFullAccess} {
+	for _, want := range []string{TierDefault, TierAcceptEdits, TierAuto, TierFullAccess} {
 		got, ok := ParsePermissionTier(want)
 		if !ok || got != want {
 			t.Fatalf("ParsePermissionTier(%q) = (%q, %v), want (%q, true)", want, got, ok, want)
@@ -28,9 +28,9 @@ func TestPermissionTierParseAndNormalize(t *testing.T) {
 		{"", TierDefault, false, false},
 		{"unknown", TierDefault, false, false},
 		{"default", TierDefault, true, false},
+		{"acceptEdits", TierAcceptEdits, true, false},
 		{"auto", TierAuto, true, false},
 		{"bypassPermissions", TierFullAccess, true, false},
-		{"acceptEdits", TierDefault, true, true},
 		{"plan", TierDefault, true, true},
 		{"guided", TierDefault, true, true},
 		{"model_led", TierDefault, true, true},
@@ -62,12 +62,13 @@ func TestResolveGlobalTierPrecedenceAndFailClosed(t *testing.T) {
 	}{
 		{"fresh_unset", "", "", "", TierDefault},
 		{"explicit_default_overrides_legacy_autonomous", "default", "bypassPermissions", "autonomous", TierDefault},
+		{"explicit_acceptEdits_overrides_legacy_bypass", "acceptEdits", "bypassPermissions", "guided", TierAcceptEdits},
 		{"explicit_auto_overrides_legacy_bypass", "auto", "bypassPermissions", "guided", TierAuto},
 		{"explicit_full_overrides_legacy_guided", "bypassPermissions", "default", "guided", TierFullAccess},
 		{"legacy_autonomous_without_explicit", "", "default", "autonomous", TierFullAccess},
 		{"legacy_bypass_without_explicit", "", "bypassPermissions", "guided", TierFullAccess},
 		{"legacy_auto_without_explicit", "", "auto", "guided", TierAuto},
-		{"legacy_acceptEdits_normalizes_to_default", "", "acceptEdits", "guided", TierDefault},
+		{"legacy_acceptEdits_preserves_acceptEdits", "", "acceptEdits", "guided", TierAcceptEdits},
 		{"legacy_plan_normalizes_to_default", "", "plan", "guided", TierDefault},
 		{"legacy_model_led_normalizes_to_default", "", "", "model_led", TierDefault},
 		{"corrupt_explicit_falls_back_safely", "garbage", "", "", TierDefault},
@@ -86,6 +87,10 @@ func TestDeriveGlobalEffects(t *testing.T) {
 	def := DeriveGlobalEffects(TierDefault)
 	if def.OrchestrationPolicy() != "guided" || def.AutoApproveReversibleSettings() || def.ParkWatchAutoApprove() || def.DefaultPermissionMode() != "default" {
 		t.Fatalf("unexpected default effects: %+v", def)
+	}
+	edits := DeriveGlobalEffects(TierAcceptEdits)
+	if edits.OrchestrationPolicy() != "guided" || edits.AutoApproveReversibleSettings() || edits.ParkWatchAutoApprove() || edits.DefaultPermissionMode() != "acceptEdits" {
+		t.Fatalf("unexpected acceptEdits effects: %+v", edits)
 	}
 	auto := DeriveGlobalEffects(TierAuto)
 	if auto.OrchestrationPolicy() != "guided" || !auto.AutoApproveReversibleSettings() || auto.ParkWatchAutoApprove() || auto.DefaultPermissionMode() != "auto" {
@@ -113,23 +118,30 @@ func TestMapTierForAgentDeterministicAndNeverEscalates(t *testing.T) {
 		wantReason   string
 	}{
 		{"", "claude", 0, TierDefault, "default", false, ""},
+		{"", "claude", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{"", "claude", 0, TierAuto, "auto", false, ""},
 		{"", "claude", 0, TierFullAccess, "bypassPermissions", false, ""},
 		{"", "codex", 0, TierDefault, "default", false, ""},
+		{"", "codex", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{"", "codex", 0, TierAuto, "auto", false, ""},
 		{"", "codex", 0, TierFullAccess, "bypassPermissions", false, ""},
 		{"", "cursor", 0, TierDefault, "default", false, ""},
+		{"", "cursor", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{"", "cursor", 0, TierAuto, "default", true, "auto_fallback_to_default"},
 		{"", "cursor", 0, TierFullAccess, "bypassPermissions", false, ""},
+		{"", "agy", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{"", "agy", 0, TierAuto, "auto", false, ""},
+		{PurposeAgent, "agy", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{PurposeAgent, "agy", 0, TierAuto, "default", true, "inbox_auto_fallback_to_default"},
 		{PurposeAgent, "agy", 0, TierFullAccess, "bypassPermissions", false, ""},
 		{"", "pi", 0, TierFullAccess, "", true, "runtime_no_permission_mode"},
 		{"", "omp", 0, TierFullAccess, "", true, "runtime_no_permission_mode"},
 		{"agent.new", "traex", 0, TierFullAccess, "", true, "runtime_no_permission_mode"},
+		{PurposeMain, "traex", 0, TierAcceptEdits, "acceptEdits", false, ""},
 		{PurposeMain, "traex", 0, TierAuto, "auto", false, ""},
 		{PurposeMain, "traex", 0, TierFullAccess, "bypassPermissions", false, ""},
-		// Narrowed runtime-listed mode set: auto must fall back to default, never escalate to bypassPermissions.
+		// Narrowed runtime-listed mode set: acceptEdits and auto fall back to default, never escalate to bypassPermissions.
+		{"", "codex", proto.PermissionModeSetOf("default", "bypassPermissions"), TierAcceptEdits, "default", true, "accept_edits_fallback_to_default"},
 		{"", "codex", proto.PermissionModeSetOf("default", "bypassPermissions"), TierAuto, "default", true, "auto_fallback_to_default"},
 		// Narrowed runtime-listed mode set without bypassPermissions: full falls back to default.
 		{"", "codex", proto.PermissionModeSetOf("default"), TierFullAccess, "default", true, "full_access_fallback_to_default"},
@@ -142,6 +154,9 @@ func TestMapTierForAgentDeterministicAndNeverEscalates(t *testing.T) {
 			t.Errorf("MapTierForAgent(%q, %q, %v, %q) = %+v, want {mode:%q fallback:%v reason:%q}",
 				tc.purpose, tc.agent, tc.listed.List(), tc.tier, got, tc.wantMode, tc.wantFallback, tc.wantReason)
 		}
+	}
+	if got := CursorModeForTier(TierAcceptEdits); got != "acceptEdits" {
+		t.Fatalf("CursorModeForTier(acceptEdits) = %q, want acceptEdits", got)
 	}
 	if got := CursorModeForTier(TierAuto); got != proto.ModeDefault {
 		t.Fatalf("CursorModeForTier(auto) = %q, want default", got)

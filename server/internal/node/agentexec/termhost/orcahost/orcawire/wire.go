@@ -47,6 +47,7 @@ type SessionRow struct {
 	Rev                 int64        `json:"rev"`
 	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
 	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
+	RuntimeReadAt       time.Time    `json:"runtime_read_at,omitzero"`
 	SessionID           SessionID    `json:"session_id"`
 	SpaceID             SpaceID      `json:"space_id"`
 	SpaceName           string       `json:"space_name"`

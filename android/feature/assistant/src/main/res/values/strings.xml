@@ -225,7 +225,7 @@
     <string name="assistant_settings_target">Assistant</string>
     <string name="assistant_settings_permission">New conversation permissions</string>
     <string name="assistant_settings_permission_hint">Applies to new conversations without an explicit permission choice. Existing conversations keep their permissions.</string>
-    <string name="assistant_settings_permission_default">Default permissions</string>
+    <string name="assistant_settings_permission_default">Ask per request</string>
     <string name="assistant_settings_permission_edits">Auto accept edits</string>
     <string name="assistant_settings_permission_plan">Plan mode</string>
     <string name="assistant_settings_permission_auto">Auto-review</string>
