@@ -2666,4 +2666,19 @@
     <string name="spacepro_artifacts_error_read_only">当前 Hub 的分享地址为只读。</string>
     <string name="spacepro_artifacts_error_unavailable">请先连接 Hub 再管理制品。</string>
     <string name="spacepro_artifacts_error_failed">制品操作失败：%1$s</string>
+    <string name="spacepro_artifacts_error_not_revoked">请先撤回该制品后再永久删除。</string>
+    <string name="spacepro_artifacts_sharing_origin">分享地址：%1$s</string>
+    <string name="spacepro_board_disabled">工作区看板已在 Hub 设置中关闭。</string>
+    <string name="spacepro_archives_title">已归档 Agent</string>
+    <string name="spacepro_archives_count">已归档 %1$d 个</string>
+    <string name="spacepro_archives_expand">展开</string>
+    <string name="spacepro_archives_collapse">收起</string>
+    <string name="spacepro_archives_refresh">刷新</string>
+    <string name="spacepro_archives_dismiss">关闭</string>
+    <string name="spacepro_archives_unloaded">请刷新以加载已归档的 Agent 会话。</string>
+    <string name="spacepro_archives_unsupported">当前 Hub 不支持 Agent 会话归档。</string>
+    <string name="spacepro_archives_empty">暂无已归档的 Agent 会话。</string>
+    <string name="spacepro_archives_restore">恢复</string>
+    <string name="spacepro_archives_error_unavailable">请先连接 Hub 再查看归档。</string>
+    <string name="spacepro_archives_error_failed">归档操作失败：%1$s</string>
 </resources>

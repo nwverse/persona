@@ -122,6 +122,10 @@ class SpaceProWave55ArtifactsTest {
         assertTrue(coordinator.republishArtifact("a2"))
         assertEquals(ArtifactStatus.Active, coordinator.state.value.artifacts.first { it.artifactId == "a2" }.status)
 
+        // Permanent delete refuses Active artifacts (docs/server/web-publishing.md:348).
+        assertFalse(coordinator.deleteArtifact("a2"))
+        assertEquals(SpatialArtifactsPolicy.ERROR_NOT_REVOKED, coordinator.state.value.errorKey)
+
         assertFalse(coordinator.updateSharingOrigin("http://bad.example.com"))
         assertEquals(SpatialArtifactsPolicy.ERROR_INVALID_ORIGIN, coordinator.state.value.errorKey)
         assertTrue(coordinator.updateSharingOrigin("https://ok.example.com"))
