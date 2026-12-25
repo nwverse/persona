@@ -1,6 +1,7 @@
 import AppIntents
 import CoreSpotlight
 import Foundation
+import os
 
 // Personal agents (/api/v1/agents/*) for Siri, Shortcuts and Spotlight: pick a session, hand it a task, hear what is
 // unread. Everything goes straight to the hub, like the other intents.
@@ -226,8 +227,17 @@ nonisolated enum PersonalAgentIntentText {
 
 /// Spotlight: the sessions the Agents page just loaded become searchable (and Siri can suggest them).
 nonisolated enum PersonalAgentIndex {
+    /// What the last update indexed: a bot's state and latest words change its row far more often than what Spotlight shows.
+    private static let indexed = OSAllocatedUnfairLock<[String]>(initialState: [])
+
     static func update(_ sessions: [PersonalAgentSession]) {
         let entities = sessions.map(PersonalAgentEntity.init)
+        let shown = entities.map { [$0.id, $0.title, $0.provider, String($0.unread)].joined(separator: "\n") }
+        let changed = indexed.withLock { last in
+            defer { last = shown }
+            return last != shown
+        }
+        guard changed else { return }
         Task.detached(priority: .utility) {
             try? await CSSearchableIndex.default().indexAppEntities(entities)
         }

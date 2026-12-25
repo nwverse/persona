@@ -38,7 +38,7 @@ import PersonaWire
         let plain = try row(nil)
         #expect(plain.bot == nil && plain.title == "Research bot")
         let saved = try JSONEncoder().encode(plain)
-        #expect(!String(decoding: saved, as: UTF8.self).contains("\"bot\""), "a row without one saves as it did")
+        #expect(!String(decoding: saved, as: UTF8.self).contains("\"bot\":"), "a row without one saves as it did")
         #expect(try JSONDecoder().decode(PersonalAgentSession.self, from: saved) == plain)
     }
 
