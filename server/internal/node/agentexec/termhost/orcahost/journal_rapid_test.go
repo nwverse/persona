@@ -34,7 +34,7 @@ import (
 //     made it, or on an edit of its own.
 //   - A subagent's rows, Orca's bookkeeping, and rows of a kind or shape nobody knows show nothing and take nothing away.
 //   - An app that opened the chat at any moment and keeps up shows all of it from where it began, with no step lost from a
-//     fold, also after Orca forgot the events since. It is never told of a row from before that, and an older page joins
+//     fold, also after Orca wrote finished rows again or forgot the events since. It is never told of a row from before that, and an older page joins
 //     what it has. Asking again brings nothing.
 
 // journalModel is a chat as the one who writes its journal knows it.
@@ -162,7 +162,7 @@ func modelCall(r *modelRow, state string, more ...body) body {
 // chat's own came after it, a call ends whenever it likes, and the change it made is written in the same moment.
 func (m *journalModel) goOn(t *rapid.T) {
 	open := slices.DeleteFunc(slices.Clone(m.rows), func(r *modelRow) bool { return r.state != "running" })
-	switch what := rapid.SampledFrom([]string{"question", "reply", "thought", "call", "call", "end", "end", "end", "change", "note", "quiet", "subagent", "events"}).Draw(t, "what"); what {
+	switch what := rapid.SampledFrom([]string{"question", "reply", "thought", "call", "call", "end", "end", "end", "change", "note", "quiet", "subagent", "events", "turn's end"}).Draw(t, "what"); what {
 	case "question":
 		b, owners := said("user", ""), true
 		switch rapid.IntRange(0, 5).Draw(t, "who") {
@@ -210,6 +210,13 @@ func (m *journalModel) goOn(t *rapid.T) {
 		m.j.WriteAs("agent-1", m.next("sub"), b)
 	case "events":
 		m.j.Pass(rapid.IntRange(1, 9).Draw(t, "events"))
+	case "turn's end": // Orca writes its thoughts again, word for word, and the replies of a turn that was stopped
+		stopped := rapid.Bool().Draw(t, "stopped")
+		for _, r := range m.rows {
+			if r.kind == "thought" && r.asked == m.questions || r.kind == "reply" && stopped {
+				m.j.Write(r.id, said(map[string]string{"reply": "assistant", "thought": "reasoning"}[r.kind], r.name))
+			}
+		}
 	}
 }
 

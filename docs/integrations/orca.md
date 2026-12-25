@@ -321,6 +321,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     since its own copy of a chat's end is cut by the items' places and would leave out a row written again.
   - A row from before `after_seq` (a command that ran for long, a background task) comes only when every app has its place: within the last two questions and 500 items before `after_seq`.
     An app that does not would take it for the start of what it has loaded, ask for older pages from there, and never load what lies between. That row comes with the older page.
+  - A thought something had come after by `after_seq` was finished and is left out, though Orca wrote it again: it does that with every thought of a turn at the turn's end, word for word.
+    Alone, one would take the place of the fold an app has it in. (It also writes the replies of earlier turns again when a turn is stopped. A reply is never in a fold.)
   - Orca keeps events for a day, and at most 4,096. A cursor older than that is refused (`reset`), and the bridge reads the rows first written since instead, after the last two exchanges
     before the cursor, any row of which may have changed. Orca reads rows only backwards from a place, so the bridge steps forward by asking for the rows before a place a step ahead. It takes no
     cursor past the journal's last event either: the newest rows are only in a `tail` page.

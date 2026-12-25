@@ -284,6 +284,38 @@ func TestAppOpenedAtAnyMomentKeepsUp(t *testing.T) {
 	}
 }
 
+// When a turn ends, Orca writes every thought of it again, word for word, and when one is stopped the replies of earlier
+// turns too. An app that has those thoughts in a fold keeps the fold: it shows what it would if it opened the chat now.
+func TestThoughtsWrittenAgainLeaveTheFold(t *testing.T) {
+	c := newPagedChat(t)
+	thoughts := []string{"Let me look at the config.", "The port is set twice.", "Both are 80."}
+	c.j.Write("u0", said("user", "Hello"))
+	c.j.Write("a0", said("assistant", "Hello."))
+	c.j.Write("u1", said("user", "Move the port"))
+	for i, text := range thoughts {
+		c.j.Write(fmt.Sprintf("r%d", i), said("reasoning", text[:9]))
+		c.j.Write(fmt.Sprintf("r%d", i), said("reasoning", text))
+		c.j.Write(fmt.Sprintf("tool:c%d", i), called(fmt.Sprintf("c%d", i), "execute", `{"command":"make"}`, "completed", ended("ok", 0)))
+	}
+	var app openApp
+	app.open(c.page(`{"turns":2}`))
+	c.j.Write("a1", said("assistant", "The port is"))
+	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	c.j.Write("a1", said("assistant", "The port is 8080 now."))
+	for i, text := range thoughts {
+		c.j.Write(fmt.Sprintf("r%d", i), said("reasoning", text))
+		app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	}
+	c.j.Write("a0", said("assistant", "Hello."))
+	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	var again openApp
+	again.open(c.page(`{"turns":2}`))
+	same(t, "after the turn, the app", app.shows(), again.shows())
+	if fold := app.shows()[3].Fold; fold == nil || fold.Thoughts != 3 || fold.Tools != 3 {
+		t.Fatalf("its work %+v", app.shows()[3])
+	}
+}
+
 // An app has the chat from some place on, at the least its last two exchanges, and asks for older pages from there. So
 // a catch-up never brings a row from before that place, though it was written again: the app would take it for the start
 // of what it has, and miss all that lies between.
@@ -367,10 +399,16 @@ func TestAChangeStaysWithACallFromLongAgo(t *testing.T) {
 	var app, forgetful openApp
 	app.open(c.page(`{"turns":2}`))
 	forgetful.open(c.page(`{"turns":2}`))
+	c.j.Pass(300)
 	c.j.Write("tool:c1", edit("completed"))
 	c.j.Write(changeID("c1", file), changed(file, acpDiff))
 	c.j.Write("a1", said("assistant", "Changed."))
 	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	for name, params := range map[string]string{"a fold opened": `{"from_seq":2,"through_seq":2}`, "an older page": `{"turns":1,"before_seq":3}`} {
+		if items := c.page("%s", params).Items; items[len(items)-1].ToolUseID != "c1" || items[len(items)-1].Outcome.Patch != hunk {
+			t.Errorf("%s has the call without its change: %+v", name, items)
+		}
+	}
 	c.j.Forget()
 	c.j.Write("a2", said("assistant", "All of it."))
 	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
