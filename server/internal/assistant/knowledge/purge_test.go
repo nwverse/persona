@@ -21,16 +21,29 @@ func TestKBPurgeFencesReadsAndLateRetain(t *testing.T) {
 	st := newKBStore()
 	s := kbServiceOn(t, newFakeHub(), st, t.TempDir(), nil)
 	e := kbEng(t, s)
-	if err := e.Store.PutChat(&kb.Chat{ID: "erase-chat", Name: "Erase", Source: "erase"}); err != nil {
-		t.Fatal(err)
+	for _, source := range []string{"erase", "keep"} {
+		id := source + "-chat"
+		if err := e.Store.PutChat(&kb.Chat{ID: id, Name: source, Source: source}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Get(kb.KindChat, id, 0); err != nil {
+			t.Fatalf("read fixture %s: %v", id, err)
+		}
 	}
 	var old assistantwire.PolicyEpoch
 	i, err := memorypurge.Accept(ctx, st, "request", assistantwire.PurgeSelector{Source: "erase"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Get(ctx); !errors.Is(err, ErrKBNotOpen) {
-		t.Fatalf("archive visible behind fence: %v", err)
+	opened, err := s.Get(ctx)
+	if err != nil {
+		t.Fatalf("archive unavailable during source purge: %v", err)
+	}
+	if _, err := opened.Get(kb.KindChat, "erase-chat", 0); !errors.Is(err, kb.ErrNotFound) {
+		t.Fatalf("selected chat visible behind fence: %v", err)
+	}
+	if _, err := opened.Get(kb.KindChat, "keep-chat", 0); err != nil {
+		t.Fatalf("unselected chat unavailable during source purge: %v", err)
 	}
 	raw, _ := json.Marshal(assistantwire.KBForget{Source: "erase", PurgeID: i.Tombstone.ID})
 	out, _, err := s.Request(ctx, assistantwire.MethodKBForget, raw)
@@ -41,6 +54,9 @@ func TestKBPurgeFencesReadsAndLateRetain(t *testing.T) {
 	if err != nil || l.Intents["request"].Phase != assistantwire.PurgeComplete {
 		t.Fatalf("local receipt: %+v %v", l, err)
 	}
+	if _, ok := e.Store.Chat("erase-chat"); ok {
+		t.Fatal("selected chat remained after local deletion")
+	}
 	late := assistantwire.KBItemsPutParams{
 		Connector: "erase", PolicyEpoch: &old, Items: []kbwire.Item{{Kind: kb.KindDoc, ID: "stale", Title: "Stale"}},
 	}
@@ -50,8 +66,8 @@ func TestKBPurgeFencesReadsAndLateRetain(t *testing.T) {
 	if _, ok := e.Store.Item(kb.KindDoc, "stale"); ok {
 		t.Fatal("late result wrote an item")
 	}
-	if _, err := s.Get(ctx); err != nil {
-		t.Fatalf("clean archive could not reopen: %v", err)
+	if _, err := opened.Get(kb.KindChat, "keep-chat", 0); err != nil {
+		t.Fatalf("unselected chat unavailable after source purge: %v", err)
 	}
 	again, _, err := s.Request(ctx, assistantwire.MethodKBForget, raw)
 	if err != nil || again != out {
