@@ -323,6 +323,7 @@ func TestScriptTamperingRejectsBeforeCallingNode(t *testing.T) {
 		"consumer":         func(tk *Task) { tk.Script.Consumer = "other" },
 		"owner":            func(tk *Task) { tk.Script.Owner = "other-slot" },
 		"allow_manual":     func(tk *Task) { tk.Script.AllowManual = true },
+		"event_source":     func(tk *Task) { tk.Script.EventSource = "delivery.recorded" },
 		"generation":       func(tk *Task) { tk.Script.Generation++ },
 		"cadence":          func(tk *Task) { tk.EveryMinutes = 20 },
 		"digest":           func(tk *Task) { tk.Script.Approval.Digest = strings.Repeat("0", 64) },

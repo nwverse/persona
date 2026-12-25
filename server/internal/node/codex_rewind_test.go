@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -33,7 +34,7 @@ func TestCodexHistoryLineageExcludesAbandonedDatabaseRows(t *testing.T) {
 	})
 	p := filepath.Join(home, "canonical.jsonl")
 	tt := codexAppThread{ID: remoteRaw, Cwd: home, RolloutPath: segment, Paginated: true}
-	if _, err := writeCodexAppHistory(context.Background(), filepath.Join(home, "thread_history_1.sqlite"), tt, p, codexHistoryMark{Turn: -1}, false); err != nil {
+	if _, err := writeCodexAppHistory(context.Background(), filepath.Join(home, "thread_history_1.sqlite"), tt, p, codexhistory.Mark{Turn: -1}, false); err != nil {
 		t.Fatal(err)
 	}
 	f := transcript.NewFile(p)

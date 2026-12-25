@@ -92,6 +92,27 @@ describe("taskSummaryToTodo", () => {
     expect(taskSummaryToTodo(summary({ phase: "needs_you" })).supervision).toBeUndefined();
   });
 
+  it("maps the server attribution fields first and keeps the direction pair unchanged", () => {
+    const exploration = taskSummaryToTodo(summary({ origin: "conv-explore" as never }));
+    expect(exploration.origin).toBe("conv-explore");
+    expect(exploration.effective_direction_id).toBeUndefined();
+    expect(exploration.supervision).toBeUndefined();
+
+    const supervised = taskSummaryToTodo(summary({
+      origin: "conv-explore" as never, supervisor: "dir-lead" as never, effective_direction_id: "dir-a" as never,
+      effective_direction_name: "Growth",
+    }));
+    expect(supervised.origin).toBe("conv-explore");
+    expect(supervised.effective_direction_id).toBe("dir-a");
+    expect(supervised.effective_direction_name).toBe("Growth");
+    expect(supervised.supervision).toEqual({ supervisor: "dir-lead" });
+
+    // An older Hub omits both fields: the resolved direction remains the legacy home and supervisor floor.
+    const oldHub = taskSummaryToTodo(summary({ effective_direction_id: "dir-a" as never }));
+    expect(oldHub.origin).toBe("dir-a");
+    expect(oldHub.supervision).toBeUndefined();
+  });
+
   it("writes the Core wait in the To-dos wait's words", () => {
     const wait = (w: NonNullable<TaskSummary["wait"]>) => taskSummaryToTodo(summary({ phase: "waiting", wait: w })).wait;
     expect(wait({ kind: "external", reason: "Fix the layout" })).toEqual({ kind: "external_event", reason: "Fix the layout" });
@@ -242,6 +263,13 @@ describe("enrichDomainTaskRows", () => {
     expect(rows[0].effective_direction_id).toBe("dir-a");
     expect(taskInConversation(rows[0], "dir-a")).toBe(true);
     expect(taskInConversation(rows[0], "dir-other")).toBe(false);
+  });
+
+  it("keeps the summary's server attribution when a detail read omits origin and supervisor", () => {
+    const attributed = summary({ origin: "conv-explore" as never, supervisor: "dir-lead" as never });
+    const [row] = enrichDomainTaskRows([attributed], new Map([["todo_a", { id: "todo_a", phase: "working" } as never]]));
+    expect(row.origin).toBe("conv-explore");
+    expect(row.supervision).toEqual({ supervisor: "dir-lead" });
   });
 
   it("prefers the detail's own effective_direction_id and keeps real origin/supervisor intact", () => {

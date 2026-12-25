@@ -202,6 +202,11 @@ export function notePlace(panel: { mid: string; sid: string; cwd: string }, plac
 
 let here: { key: string; pane: { mid: string; sid: string } | null } | null = null;
 let moving = false;
+let returns = 0;
+
+/** How many times a conversation brought its panel back. Part of a "file" panel's React key: the panel it replaces may
+ *  show the same file, and the file picked in that one's tree is not this conversation's (#41361). */
+export const panelReturns = () => returns;
 /** The link open now that was opened elsewhere: in the conversation `key`, or on a page that is none (null). It stays
  *  open where there is no other panel to show, and is never kept as that page's. */
 let carried: { key: string | null; panel: Panel } | null = null;
@@ -261,12 +266,14 @@ export function useSessionPanels(at: string, pane: { mid: string; sid: string } 
             if (left.key) keepPanel(left.key, toKeep(p, left.pane));
             carried = p?.kind === "link" ? { key: left.key, panel: p } : null;
           } else if (carried.key === key) carried = null; // back where it was opened
+          viewed = null; // the next conversation may open the same file, and has picked none in it yet (#41361)
         }
       }
       if (p && p.kind !== "inbox-chat" && p.kind !== "card-details" && p.kind !== "extension-conversation" && (own || (p.kind !== "link" && p.kind !== "usage" && p.kind !== "task" && p.kind !== "agent" && p.kind !== "screen" && p.kind !== "extension" && !(p.kind === "file" && pane && p.mid === pane.mid && p.sid === pane.sid)))) closePanel();
       if (key) {
         const back = panelBack(key, carried?.key ? null : getPanel());
         if (back) {
+          returns += 1;
           openPanel(back, { push: false });
           carried = null;
         }

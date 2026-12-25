@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -52,6 +53,10 @@ type fleetCache struct {
 	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
 	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
 	spaces map[string][]assistantwire.FleetSpace
+	// places: the workspaces the listed sessions are in, whose pins, mutes and to-do links go by their names (pins.go);
+	// has a lock of its own. choosing: one change of the pins or the mutes at a time.
+	places   sessioncache.SpaceBook
+	choosing sync.Mutex
 	// clientsSend holds one fleet.clients from working out what is true to telling it (fleetClientsChanged).
 	clientsSend sync.Mutex
 }
@@ -87,7 +92,7 @@ func init() {
 			return
 		}
 		if m := h.localMachine(string(p.MachineID)); m != nil {
-			m.setArchived(c.managerID(), p.Sessions)
+			m.setArchivedList(c.managerID(), p.Sessions, p.Incomplete)
 			h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, p.Sessions)
 		}
 	})
@@ -256,6 +261,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	if list == nil {
 		list = []proto.Session{}
 	}
+	renamed := h.reported.places.Take(m.cfg.ID, list, time.Now())
 	var newlyDeleted []string
 	var wasDeleted map[string]bool
 	for _, row := range list {
@@ -274,7 +280,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 			newlyDeleted = append(newlyDeleted, row.SessionID)
 		}
 	}
-	m.setSessionListRaws(list, raws)
+	m.setSessionListState(list, raws, p.Incomplete)
 	h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, list)
 	f := &h.reported
 	f.mu.Lock()
@@ -292,6 +298,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	if reordered && h.listRevision() == before {
 		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
 	}
+	f.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.

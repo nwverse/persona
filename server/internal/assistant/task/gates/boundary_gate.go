@@ -40,12 +40,18 @@ func ValidatePlanBoundary(bc, parent *proto.BoundaryConstraints) (*proto.Boundar
 // EvaluateHubTool deterministically enforces BoundaryConstraints for a hub-mediated MCP tool call.
 // It returns (true, reason) when the call must be refused fail-closed.
 func EvaluateHubTool(bc *proto.BoundaryConstraints, name string, args json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
-	return EvaluateHubToolWithHome(bc, "", name, args, isConnector, known, readOnly)
+	return EvaluateHubToolWithContext(bc, "", "", name, args, isConnector, known, readOnly)
 }
 
 // EvaluateHubToolWithHome enforces BoundaryConstraints for a hub-mediated MCP tool call,
 // using callerHome to resolve ~/ paths when checking writable_roots.
 func EvaluateHubToolWithHome(bc *proto.BoundaryConstraints, callerHome, name string, args json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
+	return EvaluateHubToolWithContext(bc, callerHome, "", name, args, isConnector, known, readOnly)
+}
+
+// EvaluateHubToolWithContext enforces BoundaryConstraints for a hub-mediated MCP tool call,
+// using callerHome to resolve ~/ paths and sessionCwd to resolve relative writable_roots.
+func EvaluateHubToolWithContext(bc *proto.BoundaryConstraints, callerHome, sessionCwd, name string, args json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
 	if !bc.Active() {
 		return false, ""
 	}
@@ -86,7 +92,7 @@ func EvaluateHubToolWithHome(bc *proto.BoundaryConstraints, callerHome, name str
 	} else if len(norm.WritableRoots) > 0 {
 		for _, cand := range candidates {
 			if isHubFileWriteTool(cand) {
-				if denied, reason := checkHubWritableRoots(cand, args, callerHome, norm.WritableRoots); denied {
+				if denied, reason := checkHubWritableRoots(cand, args, callerHome, sessionCwd, norm.WritableRoots); denied {
 					return true, reason
 				}
 			}
@@ -104,7 +110,7 @@ func EvaluateHubToolWithHome(bc *proto.BoundaryConstraints, callerHome, name str
 	return false, ""
 }
 
-func checkHubWritableRoots(tool string, args json.RawMessage, callerHome string, roots []string) (bool, string) {
+func checkHubWritableRoots(tool string, args json.RawMessage, callerHome, sessionCwd string, roots []string) (bool, string) {
 	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(tool)), "-", "_")
 	if norm != "file_transfer" {
 		return true, fmt.Sprintf("Blocked by task boundary_constraints (writable_roots): hub write tool %q target cannot be proven inside writable_roots", tool)
@@ -127,7 +133,7 @@ func checkHubWritableRoots(tool string, args json.RawMessage, callerHome string,
 		if dest == "" {
 			return true, "Blocked by task boundary_constraints (writable_roots): file_transfer fetch requires an explicit dest inside writable_roots"
 		}
-		if !hubDestWithinWritableRoots(dest, callerHome, roots) {
+		if !hubDestWithinWritableRoots(dest, callerHome, sessionCwd, roots) {
 			return true, fmt.Sprintf("Blocked by task boundary_constraints (writable_roots): file_transfer dest %q is outside writable_roots", dest)
 		}
 		return false, ""
@@ -136,13 +142,13 @@ func checkHubWritableRoots(tool string, args json.RawMessage, callerHome string,
 	}
 }
 
-func hubDestWithinWritableRoots(dest, callerHome string, roots []string) bool {
+func hubDestWithinWritableRoots(dest, callerHome, sessionCwd string, roots []string) bool {
 	resolvedDest, ok := normalizeHubPath(dest, callerHome, true)
 	if !ok {
 		return false
 	}
 	for _, root := range roots {
-		resolvedRoot, ok := normalizeHubPath(root, callerHome, false)
+		resolvedRoot, ok := normalizeHubRoot(root, callerHome, sessionCwd)
 		if !ok {
 			continue
 		}
@@ -151,6 +157,36 @@ func hubDestWithinWritableRoots(dest, callerHome string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeHubRoot(raw, home, sessionCwd string) (string, bool) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", false
+	}
+	if strings.Contains(p, "\\") {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	if strings.HasPrefix(p, "/") || isWinDriveSlash(p) || p == "~" || strings.HasPrefix(p, "~/") {
+		return normalizeHubPath(p, home, false)
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	base, ok := normalizeHubPath(sessionCwd, "", true)
+	if !ok {
+		return "", false
+	}
+	if p == "." {
+		return base, true
+	}
+	joined := strings.TrimRight(base, "/") + "/" + strings.TrimPrefix(p, "./")
+	if isWinDriveSlash(joined) {
+		return strings.ToLower(joined[:2]) + path.Clean("/"+joined[2:]), true
+	}
+	return path.Clean(joined), true
 }
 
 func normalizeHubPath(raw, home string, rejectDotDot bool) (string, bool) {
@@ -318,11 +354,11 @@ func ResolveSessionBoundary(launchBC, briefBC *proto.BoundaryConstraints) *proto
 
 // RefuseHubTool evaluates boundary constraints against a hub MCP call and returns the error
 // text and true when the tool call must be blocked.
-func RefuseHubTool(bc *proto.BoundaryConstraints, callerHome, name string, args json.RawMessage, isConnector, known, readOnly bool) (string, bool) {
+func RefuseHubTool(bc *proto.BoundaryConstraints, callerHome, sessionCwd, name string, args json.RawMessage, isConnector, known, readOnly bool) (string, bool) {
 	if !bc.Active() {
 		return "", false
 	}
-	denied, reason := EvaluateHubToolWithHome(bc, callerHome, name, args, isConnector, known, readOnly)
+	denied, reason := EvaluateHubToolWithContext(bc, callerHome, sessionCwd, name, args, isConnector, known, readOnly)
 	return reason, denied
 }
 

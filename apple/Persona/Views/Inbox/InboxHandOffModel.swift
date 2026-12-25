@@ -672,6 +672,7 @@ extension AppModel {
     func sendForHandOff(_ key: SessionKey, text: String, item: InboxItem? = nil, file: Bool = false) async -> InboxHandOffModel.AgentSendResult {
         guard allowSend(key) else { return .failed(session(key)?.sourceSubtitle) }
         var msg = PendingMessage(text: text, images: [])
+        msg.dispatched = false
         if file, let item {
             let group = hub?.group ?? hubGroup
             msg.inboxHandOff = .init(itemID: item.id, manager: item.manager, sourceGroup: group,
@@ -722,9 +723,7 @@ extension AppModel {
                 case .failed: return .failed(current.failure)
                 case .sending, .waiting: break
                 }
-            } else if chat(key).items.contains(where: {
-                PendingMessage.arrived(tracked, as: $0) || tracked.id != msg.id && PendingMessage.arrived(msg, as: $0)
-            }) {
+            } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)
             } else {
                 return .failed() // discarded by the user or reset with its hub
@@ -732,6 +731,13 @@ extension AppModel {
             try? await Task.sleep(for: .milliseconds(50))
         }
         return .failed()
+    }
+
+    /// Its bubble went because its copy is in the chat. The chat knows which bubbles went so (`writtenAt`); `msg` alone may
+    /// be from before its request left, when no copy could be its own.
+    private func settledByItsCopy(_ key: SessionKey, _ msg: PendingMessage) -> Bool {
+        let store = chat(key)
+        return store.writtenAt[msg.id.uuidString] != nil || store.items.contains { PendingMessage.arrived(msg, as: $0) }
     }
 
     private func handOffSent(_ key: SessionKey, _ msg: PendingMessage) -> InboxHandOffModel.AgentSendResult {
