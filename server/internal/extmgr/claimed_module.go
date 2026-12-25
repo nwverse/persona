@@ -146,6 +146,21 @@ func claimedInstallationInvariants(p *extension.Extension, spaceID modapi.Storag
 	return true
 }
 
+// reconcileClaimedModuleEvidenceAfterLoad repairs the one in-memory upgrade callback that can be lost when the process
+// exits after Registry.Load commits a package but before its change handler refreshes claim evidence. It uses the same
+// fail-closed stable invariants and atomic adapter CAS as the live upgrade path; it never changes ownership or enables
+// a module.
+func (h *Manager) reconcileClaimedModuleEvidenceAfterLoad(ctx context.Context) {
+	if h == nil || h.opts.ClaimedModule == nil || h.extensions == nil || h.extensions.reg == nil {
+		return
+	}
+	p := h.extensions.reg.SnapshotExact(string(h.opts.ClaimedModule.Contract().ID))
+	if p == nil {
+		return
+	}
+	h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, "startup reconciliation")
+}
+
 // refreshClaimedModuleEvidenceAfterUpgrade re-pins the claim's package evidence after an official in-place upgrade
 // of the claimed module. It runs on the registry's upgraded change, after the new record and manifest are committed.
 // The same stable invariants as claimedInstallationMatches must hold against the current snapshot and the

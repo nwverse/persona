@@ -4257,13 +4257,7 @@ struct ChatView: View {
                 // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
                 // on its app-server takes its effort alone (setsEffortOnly).
                 // In the shell the modes are in the composer's model menu (ShellComposerBar, #1091).
-                #if canImport(PersonaAgentSwitch)
-                let canSwitchBar = AgentSwitchAdapter.isEligible(session, hubFeatures: model.features(key.group))
-                #else
-                let canSwitchBar = false
-                #endif
-                let modes = viewing == nil && !usesShellComposer && session?.canSend == true && (session.map({ $0.canChangeModes || $0.setsEffortOnly || canSwitchBar }) ?? true)
-                if modes { footerModeBar() }
+                if showsFooterModeBar() { footerModeBar() }
                 let autoResumeStopped = session?.isStopped == true && canAutoResumeStopped()
                 if let s = session, s.isStopped, !autoResumeStopped {
                     footerStoppedBar(s)
@@ -4367,6 +4361,20 @@ struct ChatView: View {
         SessionModeBar(key: key, session: session, pick: requestMode)
             .padding(.leading, Theme.Space.xs)
             .stackSegment()
+    }
+
+    @inline(never) private func showsFooterModeBar() -> Bool {
+        guard viewing == nil, !usesShellComposer else { return false }
+        guard let s = session else { return false }
+        if s.canSend {
+            #if canImport(PersonaAgentSwitch)
+            let canSwitchBar = AgentSwitchAdapter.isEligible(s, hubFeatures: model.features(key.group))
+            #else
+            let canSwitchBar = false
+            #endif
+            return s.canChangeModes || s.setsEffortOnly || canSwitchBar
+        }
+        return model.canEditStoppedClaudeModes(s, readOnly: backgroundActivity || editBranches.viewingHistory)
     }
 
     @inline(never) private func canAutoResumeStopped() -> Bool {
@@ -6393,7 +6401,7 @@ struct ChatView: View {
                     if activity {
                         ActivityChips(loop: session?.loop, background: session?.background ?? []) { overviewUI.openOverview(focus: .background) }
                     }
-                    if let mode { HeaderModeButton(session: mode, changing: modeChanging, pick: requestMode).equatable() }
+                    if let mode { HeaderModeButton(session: mode, changing: modeChanging, allowSwitch: headerModeAllowSwitch, pick: requestMode).equatable() }
                 }
             }
         }
@@ -6404,6 +6412,16 @@ struct ChatView: View {
     private var headerModeSession: Session? {
         guard host == nil, let s = session, SessionModes.showsInHeader(s) else { return nil }
         return s
+    }
+
+    /// Host/read-only switch override for stopped Claude sessions; returns nil for live sessions so live headers
+    /// never read machine heartbeat state (P5).
+    private var headerModeAllowSwitch: Bool? {
+        guard let s = headerModeSession, s.canEditStoppedClaudeModes else { return nil }
+        return model.canEditStoppedClaudePermissionOrEffort(
+            s,
+            readOnly: viewing != nil || backgroundActivity || editBranches.viewingHistory
+        )
     }
 
     struct ModeConfirm: Equatable {
@@ -8203,9 +8221,13 @@ struct Composer: View, Equatable {
     private var runningModels: [AgentModel]? { RunningModelLists.shared.models(key, model.session(key)) }
 
     /// An explicit model capability governs the picker (#6294). A node that takes picks offers its launcher's list once
-    /// read. Without that capability, only Claude Code panes get the terminal picker. The "/" list uses `takesModelCommand`.
+    /// read. Stopped resumable Claude sessions persist model picks for next start (#28681). Without that capability, only
+    /// live Claude Code panes get the terminal picker. The "/" list uses `takesModelCommand`.
     private var canPickModel: Bool {
         guard let s = model.session(key) else { return false }
+        if !s.canSend {
+            return model.canEditStoppedClaudeModel(s) && SessionModes.offersModels(s, list: runningModels)
+        }
         if s.capabilities?.model != nil { return SessionModes.offersModels(s, list: runningModels) }
         return SessionModes.paneClaude(s)
     }
@@ -8355,7 +8377,10 @@ struct Composer: View, Equatable {
     }
 
     /// `/permissions` where the page can switch this session's mode (#6513): a picked mode goes through `pickMode`.
-    private var canPickPermissions: Bool { pickMode != nil && SessionModes.offersPermissionsCommand(model.session(key)) }
+    private var canPickPermissions: Bool {
+        guard pickMode != nil, let s = model.session(key), SessionModes.offersPermissionsCommand(s) else { return false }
+        return s.canSend || model.canEditStoppedClaudePermissionOrEffort(s)
+    }
 
     /// The "/" list for the draft (`SlashMenu`): an agent's chat in the composers without the prompt bar's own menu,
     /// and the main conversation's, which adds `/clear` to those rows (#5100).
@@ -8546,8 +8571,11 @@ struct Composer: View, Equatable {
         contexts.wrappedValue = updated
     }
 
-    /// Effort and permission mode can change: Claude Code and the assistant (`SessionModeBar` shows them for the same).
-    private var setsModes: Bool { model.session(key)?.canChangeModes == true }
+    /// Effort and permission mode can change: Claude Code, the assistant, and stopped resumable Claude sessions (#28681).
+    private var setsModes: Bool {
+        guard let s = model.session(key) else { return false }
+        return s.canSend ? s.canChangeModes : model.canEditStoppedClaudePermissionOrEffort(s)
+    }
 
     /// Only the effort can change: a Codex thread on its app-server (`Session.setsEffortOnly`).
     private var setsEffortOnly: Bool { model.session(key)?.setsEffortOnly == true }
@@ -8940,13 +8968,17 @@ struct Composer: View, Equatable {
                                    switch pick {
                                    case .typeID: typingModel = true // #1644: through …/modes
                                    case .keep: break
-                                   // a session whose node takes the model (#6294): through …/modes, never as a message
-                                   case .send where currentSession?.picksModelByModes == true:
+                                   // a session whose node takes the model (#6294) or a stopped Claude session (#28681): through …/modes, never as a message
+                                   case .send where currentSession?.sendsModelViaModes == true:
                                        let keptEffort = SessionModes.keptEffort(current: currentSession?.effort, targetID: id, list: runningModels)
                                        Task {
-                                           let applied = await model.setModes(key, model: id)
-                                           if applied, let keptEffort {
-                                               await model.setModes(key, effort: keptEffort)
+                                           if currentSession?.canEditStoppedClaudeModel == true {
+                                               _ = await model.setModes(key, effort: keptEffort, model: id)
+                                           } else {
+                                               let applied = await model.setModes(key, model: id)
+                                               if applied, let keptEffort {
+                                                   await model.setModes(key, effort: keptEffort)
+                                               }
                                            }
                                        }
                                    case .send(let text): model.sendNow(key, text: text, images: []) // photos and quotes stay for the message

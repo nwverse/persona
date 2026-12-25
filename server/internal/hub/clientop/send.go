@@ -56,18 +56,19 @@ func ValidateSendControls(p map[string]any, allowMigrate bool) (status int, code
 		if !ok {
 			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
 		}
-		trimmed := strings.ToLower(strings.TrimSpace(mode))
+		trimmed := strings.TrimSpace(mode)
 		if trimmed == "" {
 			delete(p, "migrate_auth_mode")
 			return 0, "", ""
 		}
-		if trimmed != proto.AgyAuthModeOAuth && trimmed != proto.AgyAuthModeGeminiAPIKey {
+		canonical, valid := proto.CanonicalAgyNativeAuthMode(trimmed)
+		if !valid {
 			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
 		}
 		if !allowMigrate {
 			return http.StatusForbidden, "forbidden", "hub-send.migrate_forbidden"
 		}
-		p["migrate_auth_mode"] = trimmed
+		p["migrate_auth_mode"] = canonical
 	}
 	return 0, "", ""
 }
@@ -238,6 +239,11 @@ func KeepableMessage(ctx context.Context, p map[string]any, human bool) map[stri
 	// Keep the original hub receipt across automatic redelivery.
 	if timing := hubttft.TimingOf(ctx); human && timing != nil {
 		out["hub_input_at"] = timing.Start().UTC()
+	}
+	if raw, ok := p["migrate_auth_mode"].(string); ok {
+		if mode, valid := proto.CanonicalAgyNativeAuthMode(raw); valid {
+			out["migrate_auth_mode"] = mode
+		}
 	}
 	return out
 }

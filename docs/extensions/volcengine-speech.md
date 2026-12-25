@@ -94,10 +94,22 @@ owner turns everything on in one place and the switch can never disagree with Re
 Core used to hardcode this extension's recommendation and setup flow in the extension manager's speech-setup logic
 (#23457): the hub built the offer's steps, console links and button, and the web and Apple clients showed a setup
 sheet on the Meetings page and beside the composer's call entry. That Core-owned flow is removed under the
-minimal-Core, plugin-first work (#41174, part of #38391): the hub sends no vendor recommendation or offer, the write
-endpoints are gone, and the clients no longer query the offer route or show a setup sheet. Turning the extension on,
-saving its API key and switching on **Use for Meeting Transcription** stay on the extension's own settings page (see
-"One switch" above); recommendation and onboarding now belong to the extension itself.
+minimal-Core, plugin-first work (#41174, part of #38391): the hub sends no vendor recommendation or offer and the write
+endpoints are gone. The Apple client stopped querying the route in #41218 and the web client in this change; the
+Harmony removal follows. Turning the extension on, saving its API key and switching on **Use for Meeting
+Transcription** stay on the extension's own settings page (see "One switch" above); recommendation and onboarding now
+belong to the extension itself.
+
+For rolling-upgrade compatibility with clients that still read the route (Harmony until its cleanup, and older
+Apple/Web builds), the hub keeps one read-only route (`server/internal/extmgr/speech_setup.go`, full credentials
+only; the wire shape is `schema/wire/speech-setup.schema.json`, fixtures in `spec/fixtures/speech-setup`):
+
+- `GET /api/v1/extensions/-/speech-setup` answers `SpeechSetup` with `meetings.ready` (the assistant's
+  `meeting_transcription_ready`, read over `meeting.transcription_choice`'s `ready`) and `calls.ready` (a voice
+  extension running or stopped). The `offer` field is always absent.
+- The former `POST /api/v1/extensions/-/speech-setup/meetings` and `POST /api/v1/extensions/-/speech-setup/calls`
+  setup routes and the `hub-volc_extension.setup_*` catalog strings were removed. Older clients that still render an
+  offer simply show none once the hub omits it.
 
 ## Connection test
 

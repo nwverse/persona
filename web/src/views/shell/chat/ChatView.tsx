@@ -93,7 +93,7 @@ import { subscribe as subscribeLook } from "../../../ui/look";
 import { warmMarkdown } from "../../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../../ui/code-terminal";
 import { chatAgents, chatTasks, chatTodoClosed, workspaceSubjectOf } from "../../../lib/workspace-chat";
-import { useWorkspaceLab, workspaceLab } from "../../../lib/labs";
+import { useDirectionOutlineLab, useWorkspaceLab, workspaceLab } from "../../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../../lib/shell-entry";
 const ArchivedNotice = lazy(() => import("../../../ui/ArchivedNotice"));
@@ -170,7 +170,7 @@ import {
   type ChatHeaderPlacement,
 } from "../../chat/conversation-header-placements";
 import { headerOverflowPlacementIDForKey, isPanelMenuItem } from "../../chat/fixed-chat-placements";
-import { projectConversationChrome } from "../../chat/conversation-chrome-placements";
+import { CONVERSATION_QUESTION_OUTLINE, projectConversationChrome } from "../../chat/conversation-chrome-placements";
 import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./composer-layout/host";
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
@@ -234,6 +234,7 @@ import {
 } from "../../chat/follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
+import { messagesInQueue } from "../../chat/queue-dedupe";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
@@ -329,6 +330,10 @@ const TaskDecision = lazy(() => import("../../assistant/TaskDecision"));
 // a chat that is nowhere (a stale or mistyped link): rare, so its notice and words are a chunk of their own
 const LazyNotFoundNotice = lazy(() => import("../../chat/NotFoundNotice").then((m) => ({ default: m.NotFoundNotice })));
 const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").then((m) => ({ default: m.SessionChangeStatus })));
+// The direction question outline (#38708): placed in Interface layout (core/conversation.question-outline, hidden by
+// default) and with its Labs switch on, pinned above a direction's (or the main) conversation; closed, or empty until
+// the owner opens it, a slim bar reopens it. Otherwise this chunk is never loaded.
+const PinnedOutline = lazy(() => import("../../../pages/direction-outline/PinnedOutline"));
 const QueueAcceptance = lazyPage(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
 const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
 const AutoFreshSegmentNotice = lazyPage(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
@@ -978,6 +983,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, sessionClearScope, clearPanelKind, live]);
   const isDirectionLeader = Boolean(assistant && !isMain && assistantInfo?.leaders?.includes(sid));
   const isPersistentAssistant = isMain || isDirectionLeader;
+  // With its Labs switch on (off by default), a direction's conversation and the main one carry the question outline.
+  const directionOutlineOn = useDirectionOutlineLab();
   const freshSession = Boolean(assistant && !embedded && !chrome && !readOnlySession && !isMain && !session?.unlisted &&
     hubHas(hubFeatures, "assistant_new_segment") && canStartFreshSession(assistantInfo, session));
   const clears = clearsMain ? "main" : freshSession ? "fresh" : undefined;
@@ -1070,7 +1077,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => removeWithdrawnQueuedIds(ps, ids));
   }, [mid, sid, recoveryScope]);
-  const ownQueued = useMemo(() => ownQueuedSlice(session), [session]);
+  const { queued, queued_relayed } = session ?? {};
+  const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
   const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
@@ -1593,13 +1601,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
   // Reconcile visible sending bubbles before paint so the reply moves to its saved turn with the echo.
-  const claimed = useRef(new Set<string>());
   useLayoutEffect(() => {
-    if (!pending.length && !outbox.length) return;
-    const users = deliveryEchoes();
-    if (outbox.length) settleOutbox(mid, sid, users);
+    if (outbox.length) settleOutbox(mid, sid, deliveryEchoes());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
+  const claimed = useRef(new Set<string>());
+  // Only a transcript update answers this page's own sends: at any other change (another message's outbox entry), an
+  // earlier message with the same words would take the new one's bubble and hide that its send failed.
+  useLayoutEffect(() => {
     if (!pending.length) return;
-    const shown = echoed(pending, users, pendingSent, claimed.current, (p, user) => {
+    const shown = echoed(pending, deliveryEchoes(), pendingSent, claimed.current, (p, user) => {
       if (!user.id) return;
       if (p.recovery) {
         p.recovery.inputId = user.id;
@@ -1618,7 +1629,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
+  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
@@ -5457,6 +5468,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
+  // The strip is drawn above the composer, so a read-only footer has none (a phone on its side keeps it by the status).
+  const queueShown = Boolean(queue) && (short || (showComposerControls && !readOnlyTakeover));
+  // Kept as one string, so new words in the transcript do not redraw every line.
+  const inQueueKey = useMemo(() => (queueShown ? messagesInQueue(ownQueued, lines).join("\n") : ""), [queueShown, ownQueued, lines]);
+  const linesCtx = useMemo<ChatContextValue>(() => (inQueueKey ? { ...ctx, inQueue: inQueueKey.split("\n") } : ctx), [ctx, inQueueKey]);
   const queueAcceptance = !chromePlacements.showQueueStrip && session?.queued?.length ? (
     <Suspense fallback={null}>
       <QueueAcceptance key={draftKey} session={session} pending={queueCandidates} memory={queueMemory} onAccepted={queuedAccepted} />
@@ -5628,6 +5644,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           extraActions={!inPanel && !embedded ? renderPinExtraActions : undefined}
         />
       )}
+      {chromePlacements.showQuestionOutline && directionOutlineOn && isPersistentAssistant && !embedded && !inPanel && (
+        <Suspense fallback={null}><PinnedOutline data-ui-placement={CONVERSATION_QUESTION_OUTLINE} conversation={sid} main={isMain} manager={session?.manager || assistantManager || activeManager} /></Suspense>
+      )}
       <div ref={setStageEl} data-chat-stage className="shrink-0 empty:hidden" />
       <div className="relative min-h-0 flex-1">
         <ChatActionsContext.Provider value={chat}>
@@ -5728,7 +5747,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 </button>
               </div>
             )}
-            <ChatContext.Provider value={ctx}>
+            <ChatContext.Provider value={linesCtx}>
               <HandoffGroupStateContext.Provider value={handoffGroupState}>
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
@@ -5838,7 +5857,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     : -1;
                   const flow = { scrollEl, preview, virtualRef };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
-                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
+                    <Suspense fallback={<ChatContext.Provider value={{ ...linesCtx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}

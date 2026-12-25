@@ -405,8 +405,8 @@ func (g superviseSignal) id() string {
 	if g.inboxForwardFailed() {
 		return g.Todo + "|" + g.Kind + ":forward-failed@" + g.Key
 	}
-	if g.Kind == sigNeedsUserExternalInfo {
-		// The key includes the source event ID and the decision round, so feedback can share a digest.
+	if g.Kind == sigNeedsUserExternalInfo || g.decisionHandback() {
+		// One slot per source event or owner ask, independent of ordinary idle stretches.
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigDirectionIdle {
@@ -414,6 +414,9 @@ func (g superviseSignal) id() string {
 		return g.Kind + "@" + g.Key
 	}
 	return g.Todo + "|" + g.Kind
+}
+func (g superviseSignal) decisionHandback() bool {
+	return supervisequeue.IsDecisionHandoff(g.Kind, g.Key, g.Handoff)
 }
 func (g superviseSignal) inboxForwardFailed() bool {
 	return g.Kind == sigInbox && g.Report == inboxForwardFailure && g.Inbox != nil
@@ -648,7 +651,16 @@ func (s *Service) restoreSupervisePending(ctx context.Context) {
 	}
 	before := len(r.st.SupervisePending)
 	ackSupervisePendingLocked(r.st.SupervisePending, queued)
-	if len(r.st.SupervisePending) != before {
+	rekeyed := false
+	for id, g := range r.st.SupervisePending {
+		target := g.id()
+		_, exists := r.st.SupervisePending[target]
+		if g.decisionHandback() && target != id && !exists {
+			r.st.SupervisePending[target], rekeyed = g, true
+			delete(r.st.SupervisePending, id)
+		}
+	}
+	if len(r.st.SupervisePending) != before || rekeyed {
 		if len(r.st.SupervisePending) == 0 {
 			r.st.SupervisePending = nil
 		}
@@ -957,7 +969,7 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 	defer b.dedupMu.Unlock()
 	keys := map[string]struct{}{}
 	collect := func(g superviseSignal) {
-		if g.Todo == todoID && g.Kind == sigIdle {
+		if g.Todo == todoID && g.Kind == sigIdle && !g.decisionHandback() {
 			keys[g.Key] = struct{}{}
 		}
 	}

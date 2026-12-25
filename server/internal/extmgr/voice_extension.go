@@ -454,6 +454,18 @@ func (ps *extensions) voiceSpec(p *extension.Extension, s *host.Spec) {
 	}
 }
 
+// volcSpeechID is the built-in Volcengine speech extension's id.
+const volcSpeechID = "volc"
+
+// trustedVolcSpeech says whether provider is the trusted built-in Volcengine speech extension that declares a
+// meeting transcription provider: the built-in program or a verified handoff package, never an unrelated package
+// that merely carries the same id.
+func trustedVolcSpeech(provider *extension.Extension) bool {
+	return provider != nil && provider.Record.ID == volcSpeechID && provider.Problem == "" && provider.PendingBuiltin == nil &&
+		provider.SpeechProvider() != nil && provider.SpeechProvider().MeetingTranscription != "" &&
+		(provider.Record.Source == extension.SourceBuiltin && provider.Record.UsesPublicRuntime() || provider.Record.TrustedBuiltin())
+}
+
 // volcOldConsole says the Volcengine Speech extension holds the old console's App ID and Access Token (its advanced.app_id):
 // that token is not a key the realtime dialogue takes as X-Api-Key, so calls get no upstream from it.
 func volcOldConsole(config json.RawMessage) bool {

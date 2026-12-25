@@ -192,6 +192,9 @@ func (s *Service) machineMatchesPlacementConstraints(ctx context.Context, t Plan
 		m, _, _ = s.devs.MachineResources(d.ID)
 	}
 	isHub := s.isHubMachine(ctx, d, m)
+	if err := s.requireNodeBoundary(d, t.BoundaryConstraints); err != nil {
+		return "boundary_constraints_unsupported", nil, err
+	}
 	if key, args, err := admissionline.CheckPlacementHardConstraints(t.spaceWorkspace(), t.Machine, d.ID, d.Name, machinePlatformOS(m), machinePlatformArch(m), isHub, s.admissionSettings(ctx), s.canonical, t.PlacementConstraints); err != nil {
 		return key, args, err
 	}

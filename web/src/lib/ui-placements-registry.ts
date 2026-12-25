@@ -133,16 +133,21 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "conversation.activity-and-accessories": [
     protectedSurface("core/conversation.activity-status"),
-    items(
-      "core/conversation.chrome",
-      "core/conversation.nav-rail",
-      "core/conversation.relation-bar",
-      "core/conversation.topics-bar",
-      "core/conversation.pinned-anchor-bar",
-      "core/conversation.goal-bar",
-      "core/conversation.running-status-bar",
-      "core/conversation.queue-strip",
-    ),
+    {
+      ...items(
+        "core/conversation.chrome",
+        "core/conversation.nav-rail",
+        "core/conversation.relation-bar",
+        "core/conversation.topics-bar",
+        "core/conversation.pinned-anchor-bar",
+        "core/conversation.goal-bar",
+        "core/conversation.running-status-bar",
+        "core/conversation.queue-strip",
+        "core/conversation.question-outline",
+      ),
+      // ChatView reads projectConversationChrome and draws the hidden-by-default question outline from it.
+      migratedHosts: ["web/src/views/shell/chat/ChatView.tsx"],
+    },
     {
       ...items(
         "core/conversation.checkpoint-fork",

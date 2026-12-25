@@ -187,6 +187,28 @@ func TestNextRoundRefusesOtherOrdersAndStates(t *testing.T) {
 	}
 }
 
+// The event that ends a round names the statement that ended it, for a listener that hears it after the next round began.
+func TestTheEndOfARoundNamesItsLastStatement(t *testing.T) {
+	var ended []collabwire.GroupMessageID
+	eng, _, x, run := newWaitingTable(t, WithEventListener(func(ev collabwire.CollabEvent) {
+		if ev.Kind == collabwire.CollabEventKindPhaseChanged && ev.Detail == string(collabwire.RoundtablePhaseFeedbackWindow) {
+			ended = append(ended, ev.MessageID)
+		}
+	}))
+	if _, err := eng.NextRound(t.Context(), run.GroupID, run.ID, "owner", nil); err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	if len(ended) != 2 {
+		t.Fatalf("rounds ended: %v", ended)
+	}
+	for i, id := range ended {
+		if m, err := eng.Message(t.Context(), run.GroupID, id); err != nil || m.Round != i+1 || m.Kind != collabwire.GroupMessageKindStatement {
+			t.Fatalf("round %d ended with %+v, %v", i+1, m, err)
+		}
+	}
+}
+
 // A suggestion that never comes leaves the owner where they were, and says so unless they declined it themselves.
 func TestFailedSuggestionLeavesTheRoundtableWaiting(t *testing.T) {
 	for reason, failure := range map[collabwire.RunStopReason]error{
@@ -198,6 +220,12 @@ func TestFailedSuggestionLeavesTheRoundtableWaiting(t *testing.T) {
 			eng, _, x, run := newWaitingTable(t)
 			before, _ := eng.listAllMessages(t.Context(), run.GroupID)
 			x.transport = failedDispatch{failure}
+			var told collabwire.CollabEvent
+			waits := false // whether a client that reads the run on the last event finds the decision back with the owner
+			eng.SubscribeEvents(func(ev collabwire.CollabEvent) {
+				now, err := eng.GetRun(context.WithoutCancel(t.Context()), run.ID)
+				told, waits = ev, err == nil && awaitsOwner(now)
+			})
 			if err := adviseRun(t, x, run.GroupID, run.ID); err == nil {
 				t.Fatal("the failure was not reported")
 			}
@@ -209,6 +237,9 @@ func TestFailedSuggestionLeavesTheRoundtableWaiting(t *testing.T) {
 			noted := len(msgs) == len(before)+1 && strings.Contains(msgs[len(msgs)-1].Text, string(reason))
 			if noted == (reason == collabwire.RunStopReasonDispatchDenied) {
 				t.Fatalf("messages after the failure: %+v", msgs[len(before):])
+			}
+			if !waits || told.GroupID != run.GroupID || told.RunID != run.ID {
+				t.Fatalf("other clients were last told %+v, while the chair still held the turn", told)
 			}
 		})
 	}
