@@ -94,7 +94,7 @@ func (h *Hub) pinRoutes(api *http.ServeMux) {
 // preferenceDeps binds the mutes/pins routes to the root store, cache and change signals.
 func (h *Hub) preferenceDeps() httpauth.PreferenceDeps {
 	return httpauth.PreferenceDeps{
-		Writing:   &h.prefsWrite,
+		Writing:   &h.reported.choosing,
 		ReadMutes: h.readMutes,
 		SaveMutes: h.saveMutes,
 		ReadPins:  h.readPins,
@@ -179,8 +179,9 @@ func (h *Hub) carrySpace(ctx context.Context, r assistantwire.TodoSpaceRenamed) 
 	return httpauth.RenamePreferenceSpace(ctx, h.preferenceDeps(), r.MachineID+"/"+r.Old, r.MachineID+"/"+r.New)
 }
 
-// spaceRenamedThere is carrySpace for a workspace that its computer's list showed to be renamed there (Hub.spaces). It
-// is false, to be tried again, while the hub's writes are paused (quiesce.go) and when a write failed.
+// spaceRenamedThere is carrySpace for a workspace that its computer's list showed to be renamed there
+// (fleetCache.places). It is false, to be tried again, while the hub's writes are paused (quiesce.go) and when a write
+// failed.
 func (h *Hub) spaceRenamedThere(r assistantwire.TodoSpaceRenamed) bool {
 	if !h.quiesce.begin() {
 		return false

@@ -33,11 +33,11 @@ func (h *Hub) startDevices(ctx context.Context) {
 	}
 	_ = h.loadMachinesKept(ctx)   // and the machines their managers keep out of hub.json (machines_kept.go)
 	_ = h.loadMachineEntries(ctx) // what each manager last reported of them (machine_entries.go)
-	saved := devicesWarm{Spaces: &h.spaces}
+	saved := devicesWarm{Spaces: &h.reported.places}
 	if h.store != nil {
 		ok, err := h.store.TakeSetting(ctx, devicesWarmKey, &saved)
 		for id, w := range saved.Machines { // what an older hub's record says of the workspaces' names, however old
-			h.spaces.Take(id, w.Sessions, saved.SavedAt)
+			h.reported.places.Take(id, w.Sessions, saved.SavedAt)
 		}
 		if err != nil || !ok || time.Since(saved.SavedAt) > devicesWarmStale {
 			saved.Machines = nil

@@ -47,7 +47,7 @@ func (h *Hub) saveDevicesWarm(ctx context.Context) {
 		return
 	}
 	saved := devicesWarm{Machines: map[string]devicesWarmMachine{}, Engines: map[string]string{},
-		EngineHosts: map[string]proto.EngineChoice{}, SavedAt: time.Now(), Spaces: &h.spaces}
+		EngineHosts: map[string]proto.EngineChoice{}, SavedAt: time.Now(), Spaces: &h.reported.places}
 	for _, m := range h.machinesNow() {
 		if h.knownEntry(m.cfg.ID) == nil {
 			continue
