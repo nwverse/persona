@@ -16,6 +16,8 @@ import {
   compactActionSupport,
   formatHitRate,
   formatLatencyMs,
+  unattributedContextTokens,
+  type CompactDisabledReason,
   type ContextBreakdownKey,
   type SessionContextBreakdown,
 } from "../../lib/session-insights";
@@ -73,15 +75,40 @@ async function requestAssistantCompaction(session: Session): Promise<boolean> {
   }
 }
 
+const COMPACT_DISABLED_REASON_KEYS: Record<CompactDisabledReason, string> = {
+  compacting: "chat-sessioninsights.compact_disabled_compacting",
+  busy: "chat-sessioninsights.compact_disabled_busy",
+  routed: "chat-sessioninsights.compact_disabled_routed",
+  blocked: "chat-sessioninsights.compact_disabled_blocked",
+};
+
+function topConsumerOptimizationHint(
+  key: OverviewKey,
+  compact: { supported: boolean; disabled: boolean },
+): string {
+  if (key === "conversation" || key === "tool_outputs" || key === "turns_and_outputs") {
+    if (compact.supported && !compact.disabled) return t("chat-sessioninsights.breakdown_hint_compact_ready");
+    if (compact.supported) return t("chat-sessioninsights.breakdown_hint_compact_wait");
+    return t("chat-sessioninsights.breakdown_hint_compact_unavailable");
+  }
+  if (key === "tools_and_mcp") return t("chat-sessioninsights.breakdown_hint_inspect_tools");
+  if (key === "injections") return t("chat-sessioninsights.breakdown_hint_inspect_injections");
+  return t("chat-sessioninsights.breakdown_hint_inspect_system");
+}
+
 function StackedBreakdownBar({ breakdown, onSelect, lab, current = 0 }: {
   current?: number;
   breakdown: OverviewBreakdown;
   onSelect: (key: OverviewKey) => void;
   lab?: boolean;
 }) {
-  // Earlier nodes may report occupancy without enough history to attribute it.
-  const missing = breakdown.partial && breakdown.totalTokens > 0
-    ? Math.min(current, breakdown.totalTokens) - breakdown.occupiedTokens : 0;
+  // Represent any positive unaccounted gap (e.g. streaming or unloaded history) as a neutral gray segment.
+  const missing = unattributedContextTokens(breakdown, current);
+  const missingShare = missing > 0 && breakdown.totalTokens > 0 ? (missing / breakdown.totalTokens) * 100 : 0;
+  const missingLabel = t("chat-sessioninsights.breakdown_unattributed");
+  const missingTitle = missing > 0
+    ? `${missingLabel}: ${formatTokens(missing)} (${formatShare(missingShare)})`
+    : undefined;
   const markerShare = breakdown.autoCompactShare !== null ? Math.min(99, Math.max(1, breakdown.autoCompactShare)) : null;
   const markerLabel =
     breakdown.autoCompactThreshold !== null && breakdown.autoCompactShare !== null
@@ -113,8 +140,15 @@ function StackedBreakdownBar({ breakdown, onSelect, lab, current = 0 }: {
             />
           );
         })}
-        {missing > 0 && <span data-inspector-unattributed title={t("chat-sessioninsights.inspector_unavailable")}
-          className="h-full shrink-0 rounded-r-full bg-ink-3" style={{ width: `${missing / breakdown.totalTokens * 100}%` }} />}
+        {missing > 0 && (
+          <span
+            data-inspector-unattributed
+            aria-label={missingTitle}
+            title={missingTitle}
+            className="h-full shrink-0 first:rounded-l-full last:rounded-r-full bg-ink-3"
+            style={{ width: `${missingShare}%` }}
+          />
+        )}
       </div>
       {markerShare !== null && markerLabel && (
         <span
@@ -130,15 +164,24 @@ function StackedBreakdownBar({ breakdown, onSelect, lab, current = 0 }: {
   );
 }
 
-function BreakdownList({ breakdown, onSelect, lab }: {
+function BreakdownList({ breakdown, onSelect, lab, unattributedTokens = 0, compactSupported = false, compactDisabled = false }: {
   breakdown: OverviewBreakdown;
   onSelect: (key: OverviewKey) => void;
   lab?: boolean;
+  unattributedTokens?: number;
+  compactSupported?: boolean;
+  compactDisabled?: boolean;
 }) {
   const estimated = breakdown.source === "estimated";
   const topConsumer = breakdown.partial ? null : breakdown.topConsumer;
   const formatCatTokens = (n: number) =>
     estimated ? t("chat-sessioninsights.breakdown_estimated_tokens", { tokens: formatTokens(n) }) : formatTokens(n);
+  const unattributedShare = unattributedTokens > 0 && breakdown.totalTokens > 0
+    ? (unattributedTokens / breakdown.totalTokens) * 100
+    : null;
+  const optimizationHint = topConsumer && breakdown.totalTokens > 0
+    ? topConsumerOptimizationHint(topConsumer.key, { supported: compactSupported, disabled: compactDisabled })
+    : null;
 
   const rows = (
     <>
@@ -204,9 +247,42 @@ function BreakdownList({ breakdown, onSelect, lab }: {
         );
       })}
 
+      {unattributedTokens > 0 && (
+        <div
+          className={cx("flex items-center gap-2", lab ? "min-h-8 px-2 py-1" : "justify-between px-1")}
+          title={t("chat-sessioninsights.breakdown_unattributed_hint")}
+          data-breakdown-row="unattributed"
+        >
+          {lab ? (
+            <>
+              <span aria-hidden className="size-2 shrink-0 rounded-full bg-ink-3" />
+              <span className="min-w-0 flex-1 truncate text-ink-3">{t("chat-sessioninsights.breakdown_unattributed")}</span>
+              <span className="shrink-0 font-medium text-ink-2">{formatTokens(unattributedTokens)}</span>
+              {unattributedShare !== null && (
+                <span className="w-9 shrink-0 text-right text-ink-3">{formatShare(unattributedShare)}</span>
+              )}
+              <span aria-hidden className="w-3 shrink-0" />
+            </>
+          ) : (
+            <>
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 text-ink-3">
+                <span aria-hidden className="size-2 shrink-0 rounded-full bg-ink-3" />
+                <span className="truncate">{t("chat-sessioninsights.breakdown_unattributed")}</span>
+              </span>
+              <span className="shrink-0 text-ink-2">
+                <span className="font-medium">{formatTokens(unattributedTokens)}</span>
+                {unattributedShare !== null && (
+                  <span className="ml-1 text-ink-3">{formatShare(unattributedShare)}</span>
+                )}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
       {breakdown.freeTokens !== null && (
         <div
-          className={cx("flex items-center gap-2", lab ? "min-h-8 px-2 py-1" : "justify-between")}
+          className={cx("flex items-center gap-2", lab ? "min-h-8 px-2 py-1" : "justify-between px-1")}
           data-breakdown-row="free"
         >
           {lab ? (
@@ -277,21 +353,31 @@ function BreakdownList({ breakdown, onSelect, lab }: {
     <div
       data-breakdown-top-consumer={topConsumer.key}
       className={cx(
-        "flex items-center gap-1.5 border-t border-line text-submeta",
+        "flex flex-col gap-1 border-t border-line text-submeta",
         lab ? "mt-1 px-2 pt-2 text-ink-3" : "mt-1.5 pt-1.5 text-ink-2",
       )}
     >
-      <span
-        aria-hidden
-        className="size-2 shrink-0 rounded-full"
-        style={{ backgroundColor: inspectorColor(topConsumer.key) }}
-      />
-      <span className={cx("min-w-0", lab && "truncate")}>
-        {t("chat-sessioninsights.breakdown_top_consumer", {
-          category: overviewLabel(topConsumer.key),
-          percent: Math.round(topConsumer.usedShare),
-        })}
-      </span>
+      <div className="flex items-center gap-1.5">
+        <span
+          aria-hidden
+          className="size-2 shrink-0 rounded-full"
+          style={{ backgroundColor: inspectorColor(topConsumer.key) }}
+        />
+        <span className={cx("min-w-0", lab && "truncate")}>
+          {t("chat-sessioninsights.breakdown_top_consumer", {
+            category: overviewLabel(topConsumer.key),
+            percent: Math.round(topConsumer.usedShare),
+          })}
+        </span>
+      </div>
+      {optimizationHint && (
+        <p
+          data-breakdown-optimization-hint={topConsumer.key}
+          className="pl-3.5 text-submeta leading-relaxed text-ink-3"
+        >
+          {optimizationHint}
+        </p>
+      )}
     </div>
   );
 
@@ -347,6 +433,7 @@ export function SessionInsightsPopover({
   const lab = useSessionInsightsLab();
   const cardRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const compactReasonId = useId();
   const [selected, setSelected] = useState<InspectorBucketKey | null>(null);
   const path = sessionPath(session.machine_id, session.session_id) + "/context-detail";
   const [response, setResponse] = useState<{ path: string; detail?: ContextDetail }>();
@@ -437,8 +524,12 @@ export function SessionInsightsPopover({
     };
   }, [anchor, insights, selected, lab, compact.supported, place?.width]);
 
+  const effectiveDisabledReason: CompactDisabledReason | null = compactingNow ? "compacting" : compact.disabledReason;
+  const compactDisabled = Boolean(effectiveDisabledReason);
+  const compactDisabledReasonText = effectiveDisabledReason ? t(COMPACT_DISABLED_REASON_KEYS[effectiveDisabledReason]) : null;
+
   const triggerCompact = async () => {
-    if (!compact.supported || compact.running || compactingNow) return;
+    if (!compact.supported || compactDisabled) return;
     setCompactingNow(true);
     try {
       let ok = false;
@@ -459,15 +550,22 @@ export function SessionInsightsPopover({
 
   const { context, tokens, performance } = insights;
   const current = currentContextTokens(session);
+  const barCurrent = context?.tokens ?? current;
   const normalizedBreakdown = insights.breakdown?.source === "exact" && !inspector.buckets.some(b =>
     (b.key === "injections" || b.key === "skills") && b.tokens > 0)
     ? { ...inspector.breakdown, source: insights.breakdown.source }
     : context || current || insights.breakdown || inspector.breakdown.occupiedTokens > 0 ? inspector.breakdown : null;
+  const unattributedTokens = normalizedBreakdown
+    ? unattributedContextTokens(normalizedBreakdown, barCurrent)
+    : 0;
+  const hasAttributedSegments = Boolean(
+    normalizedBreakdown?.segments.some((seg) => !seg.unavailable && seg.tokens > 0 && seg.windowShare > 0),
+  );
   const showStackedBar = Boolean(
     normalizedBreakdown &&
     insights.breakdown &&
     normalizedBreakdown.totalTokens > 0 &&
-    !(normalizedBreakdown.partial && context && normalizedBreakdown.occupiedTokens < context.tokens),
+    (hasAttributedSegments || unattributedTokens > 0),
   );
   const hitText = tokens ? formatHitRate(tokens.cacheHitRate) : null;
   const compactBusy = compact.running || compactingNow;
@@ -488,16 +586,18 @@ export function SessionInsightsPopover({
     : { left: 0, top: 0, width: POPOVER_WIDTH, maxHeight: POPOVER_MAX_HEIGHT, visibility: "hidden" };
 
   const compactLabel = compactBusy ? t("chat-sessioninsights.compacting") : t("chat-sessioninsights.compact_action");
-  const compactTitle = compact.mode === "agent" ? `${compactLabel} (/compact)` : compactLabel;
+  const compactTitle = compactDisabledReasonText ?? (compact.mode === "agent" ? `${compactLabel} (/compact)` : compactLabel);
   const compactButton = compact.supported ? (
     <button
       type="button"
       onClick={() => void triggerCompact()}
-      disabled={compactBusy}
+      disabled={compactDisabled}
       title={compactTitle}
+      aria-describedby={compactDisabledReasonText && !expanded ? compactReasonId : undefined}
       data-insights-compact
+      data-insights-compact-disabled-reason={effectiveDisabledReason ?? undefined}
       className={cx(
-        "items-center whitespace-nowrap rounded-lg border border-line bg-inset text-label font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50",
+        "items-center whitespace-nowrap rounded-lg border border-line bg-inset text-label font-medium text-ink transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50",
         narrow && !expanded
           ? "flex w-full justify-between gap-2 px-3 py-1.5"
           : "inline-flex shrink-0 gap-1.5 px-2.5 py-1",
@@ -583,7 +683,6 @@ export function SessionInsightsPopover({
       );
 
   const model = session.model ? modelLabel(session.model) : tokens?.models[0]?.label;
-  const barCurrent = context?.tokens ?? current;
   if (selected) {
     const pane = anchor.current?.closest("[data-chat-pane]");
     return createPortal(
@@ -618,6 +717,15 @@ export function SessionInsightsPopover({
           {closeButton}
         </div>
         {narrow && compactButton && <div className="mt-2">{compactButton}</div>}
+        {compact.supported && compactDisabledReasonText && (
+          <p
+            id={compactReasonId}
+            data-insights-compact-reason={effectiveDisabledReason ?? undefined}
+            className="mt-1.5 text-submeta text-ink-3"
+          >
+            {compactDisabledReasonText}
+          </p>
+        )}
         <button type="button" data-insights-expand onClick={() => openCategory("system_and_rules")}
           className="mt-2 flex min-h-8 w-full items-center justify-between rounded-lg bg-inset px-2.5 font-medium text-accent hover:bg-hover">
           {t("chat-sessioninsights.inspector_open")}<Icon name="chevronRight" size={14} />
@@ -631,6 +739,14 @@ export function SessionInsightsPopover({
           {hasContextSection && (
             lab ? (
               <section className="flex flex-col gap-2.5" data-insights-context>
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-medium text-ink-2" data-insights-context-title>
+                    {t("chat-sessioninsights.context_section")}
+                  </span>
+                  <span className="text-submeta text-ink-3" data-insights-context-scope>
+                    {t("chat-sessioninsights.context_scope_hint")}
+                  </span>
+                </div>
                 {(context || current > 0) && (
                   <div className="flex items-baseline justify-between gap-2 tabular-nums">
                     {context ? (
@@ -651,7 +767,7 @@ export function SessionInsightsPopover({
                   </div>
                 )}
                 {showStackedBar && normalizedBreakdown ? (
-                  <StackedBreakdownBar breakdown={normalizedBreakdown} onSelect={openCategory} lab />
+                  <StackedBreakdownBar breakdown={normalizedBreakdown} current={barCurrent} onSelect={openCategory} lab />
                 ) : context ? (
                   <ContextUsageBar usage={context} className="h-2 w-full" />
                 ) : null}
@@ -674,22 +790,40 @@ export function SessionInsightsPopover({
                 {context && contextTier(context) !== "ok" && (
                   <p className="text-submeta leading-relaxed text-orange">{contextHint(context)}</p>
                 )}
-                {normalizedBreakdown && <BreakdownList breakdown={normalizedBreakdown} onSelect={openCategory} lab />}
+                {normalizedBreakdown && (
+                  <BreakdownList
+                    breakdown={normalizedBreakdown}
+                    onSelect={openCategory}
+                    unattributedTokens={showStackedBar ? unattributedTokens : 0}
+                    compactSupported={compact.supported}
+                    compactDisabled={compactDisabled}
+                    lab
+                  />
+                )}
               </section>
             ) : (
               <section className="flex flex-col gap-2" data-insights-context>
-                {context ? (
+                <div className="flex flex-col gap-0.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-2">{t("chat-sessioninsights.context_section")}</span>
-                    <span className="tabular-nums text-ink-3">
-                      {t("context.tokens", { used: formatTokens(context.tokens), window: formatTokens(context.window) })}
+                    <span className="font-medium text-ink-2" data-insights-context-title>
+                      {t("chat-sessioninsights.context_section")}
                     </span>
+                    {context ? (
+                      <span className="tabular-nums text-ink-3">
+                        {t("context.tokens", { used: formatTokens(context.tokens), window: formatTokens(context.window) })}
+                      </span>
+                    ) : current > 0 ? (
+                      <span className="font-medium tabular-nums text-ink-2">
+                        {t("context.current_tokens", { tokens: formatTokens(current) })}
+                      </span>
+                    ) : null}
                   </div>
-                ) : current > 0 && (
-                  <span className="font-medium tabular-nums text-ink-2">{t("context.current_tokens", { tokens: formatTokens(current) })}</span>
-                )}
+                  <span className="text-submeta text-ink-3" data-insights-context-scope>
+                    {t("chat-sessioninsights.context_scope_hint")}
+                  </span>
+                </div>
                 {showStackedBar && normalizedBreakdown ? (
-                  <StackedBreakdownBar breakdown={normalizedBreakdown} onSelect={openCategory} />
+                  <StackedBreakdownBar breakdown={normalizedBreakdown} current={barCurrent} onSelect={openCategory} />
                 ) : context ? (
                   <ContextUsageBar usage={context} className="h-1.5 w-full" />
                 ) : null}
@@ -701,7 +835,15 @@ export function SessionInsightsPopover({
                     <p className="leading-relaxed text-ink-3">{contextHint(context)}</p>
                   </div>
                 )}
-                {normalizedBreakdown && <BreakdownList breakdown={normalizedBreakdown} onSelect={openCategory} />}
+                {normalizedBreakdown && (
+                  <BreakdownList
+                    breakdown={normalizedBreakdown}
+                    onSelect={openCategory}
+                    unattributedTokens={showStackedBar ? unattributedTokens : 0}
+                    compactSupported={compact.supported}
+                    compactDisabled={compactDisabled}
+                  />
+                )}
               </section>
             )
           )}
@@ -712,12 +854,19 @@ export function SessionInsightsPopover({
           </div>}
           {tokens && (
             <DisclosureSection className={cx(hasContextSection && "border-t border-line pt-3")} data-insights-tokens headerClassName={FOLD_HEADER} bodyClassName="space-y-2 pt-2"
-              header={<span className="min-w-0">
-                {t("chat-sessioninsights.tokens_section")}{" "}
-                <span className="tabular-nums text-ink-3">
-                  {t("chat-sessioninsights.total_tokens", { tokens: formatTokens(tokens.total) })}
+              header={
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="min-w-0">
+                    {t("chat-sessioninsights.tokens_section")}{" "}
+                    <span className="tabular-nums text-ink-3">
+                      {t("chat-sessioninsights.total_tokens", { tokens: formatTokens(tokens.total) })}
+                    </span>
+                  </span>
+                  <span className="text-submeta font-normal text-ink-3" data-insights-tokens-scope>
+                    {t("chat-sessioninsights.tokens_scope_hint")}
+                  </span>
                 </span>
-              </span>}>
+              }>
               <dl className={cx("grid tabular-nums", tokenFourCol ? "grid-cols-4 gap-1.5" : "grid-cols-2 gap-2")}>
                 <div className={cx("min-w-0 rounded-lg bg-inset py-1.5", tokenFourCol ? "px-1.5" : "px-2.5")}>
                   <dt className={cx("truncate text-ink-3", tokenFourCol && "text-submeta")}>{t("chat-sessioninsights.input")}</dt>

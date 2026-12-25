@@ -200,6 +200,7 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 	if n.isAgyRemoteCLI(name, true) { // reads the list first on a cold node: a probe's answer is kept for minutes
 		name = agyAgent // the built-in remote row is agy itself, no command a probe could find (agyPaneLauncherQ)
 	}
+	listed := n.managedKnown() // before the probe: a list that arrives during it does not explain what the probe missed
 	if path := n.scriptLauncher(ctx, name); path != "" {
 		// A wrapper script on PATH is read, not run: the stubs below would not reach into it (pathlaunchers.go).
 		p, err := scriptProbeIn(path, n.home, args)
@@ -223,6 +224,9 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 			return p, err
 		}
 		return withSettingsEnv(sp, n.home), nil
+	}
+	if !ok && !listed {
+		return Probe{}, nodekit.NotReady(errProbeUnseen) // it may be a launcher added in Persona, not one of the shell's
 	}
 	if !ok {
 		return Probe{}, errProbeUnseen
@@ -277,21 +281,7 @@ func settingsArg(args []string) string {
 	return arg
 }
 
-// settingsArgIndex gives the last settings value and the argument holding it, before any prompt separator.
-func settingsArgIndex(args []string) (string, int) {
-	s, index := "", -1
-	for i, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "--settings" && i+1 < len(args) {
-			s, index = args[i+1], i+1
-		} else if v, ok := strings.CutPrefix(a, "--settings="); ok {
-			s, index = v, i
-		}
-	}
-	return s, index
-}
+func settingsArgIndex(args []string) (string, int) { return nodekit.SettingsArgIndex(args) }
 
 // --- what the probe means ---
 

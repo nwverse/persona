@@ -269,8 +269,13 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 			{maxStr: 24, maxSlice: 0},
 		}
 		for _, step := range steps {
+			trimmed, ok := trimValue(v, step.maxStr, step.maxSlice, 0).(map[string]any)
+			if !ok {
+				continue
+			}
+			syncTruncatedCounts(trimmed)
 			candidate := resp
-			candidate.Result = trimValue(v, step.maxStr, step.maxSlice, 0)
+			candidate.Result = trimmed
 			b, err := marshalWithSize(candidate)
 			if err == nil && len(b) <= maxBytes {
 				return b, true
@@ -305,6 +310,18 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 		return nil, false
 	default:
 		return nil, false
+	}
+}
+
+func syncTruncatedCounts(v map[string]any) {
+	if v["_truncated"] != true {
+		return
+	}
+	if items, ok := v["items"].([]any); ok {
+		v["returned"] = len(items)
+	}
+	if object, ok := v["object"].(map[string]any); ok {
+		v["returned"] = len(object)
 	}
 }
 

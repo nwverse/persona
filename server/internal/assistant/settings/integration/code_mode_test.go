@@ -168,6 +168,9 @@ func TestCodeModeTaskUpdateFromAdvertisedCatalog(t *testing.T) {
 	if access := directory.Tools[taskIndex].Access; access != proto.ToolAccessWrite {
 		t.Fatalf("task_update access = %q, want write", access)
 	}
+	if directory.CodeModeWriteTools == nil || !slices.Contains(*directory.CodeModeWriteTools, "task_update") {
+		t.Fatalf("code_mode_write_tools = %#v, want task_update", directory.CodeModeWriteTools)
+	}
 
 	call := func(op, name string, args any, codeWrite bool) proto.ToolResult {
 		t.Helper()

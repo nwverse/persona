@@ -296,12 +296,14 @@ func isNonRetryableJoinConflict(err error) bool {
 
 func (m *Manager) meetingHolder(meetingNo string) (botID string, meetingID string, rec *store.MeetingRecord, active bool, held bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if holder := m.activeByMeeting[meetingNo]; holder != nil {
-		cp := holder.record
-		return holder.bot.ID, holder.record.MeetingID, &cp, true, true
+	holder := m.activeByMeeting[meetingNo]
+	holderBot, joining := m.joiningByMeeting[meetingNo]
+	m.mu.Unlock()
+	if holder != nil {
+		cp := holder.recordSnapshot()
+		return holder.bot.ID, cp.MeetingID, &cp, true, true
 	}
-	if holderBot, joining := m.joiningByMeeting[meetingNo]; joining {
+	if joining {
 		return holderBot, "", nil, false, true
 	}
 	return "", "", nil, false, false

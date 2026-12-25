@@ -333,6 +333,8 @@ type config struct {
 	maxWrites       int
 	maxInputBytes   int
 	extraBlocked    map[string]struct{}
+	writeTargets    []string
+	writeTargetsSet bool
 	defaultMaxCalls int
 }
 
@@ -374,6 +376,16 @@ func WithMaxWrites(n int) Option {
 func WithMaxInputResultBytes(n int) Option {
 	return func(c *config) {
 		c.maxInputBytes = normalizeInt(n, DefaultMaxInputResultBytes, MinInputResultBytes, MaxInputResultBytesCap)
+	}
+}
+
+// WithWriteTargets sets the closed set of tools the host supports through
+// requestWrite and plan.add. Static write intents outside this set fail before
+// the script runs. Without it, the host keeps the runtime-only hook check.
+func WithWriteTargets(names ...string) Option {
+	return func(c *config) {
+		c.writeTargets = append(c.writeTargets, names...)
+		c.writeTargetsSet = true
 	}
 }
 
