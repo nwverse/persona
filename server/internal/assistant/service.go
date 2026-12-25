@@ -1318,7 +1318,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		// the main conversation's next start carry it, or the node starts the conversation again on its launcher's
 		// window (and never adopts the spare). Put on every send, a value a caller set included: the node applies the
 		// window that comes with any conversation, so only this manager says which ones are held to it.
-		id, _ := p["session_id"].(string)
+		sid, _ := p["session_id"].(string)
+		nid, _ := p["new_session_id"].(string)
+		id := cmp.Or(sid, nid) // #41213: a new main's first send has only the preassigned id
 		cfg := s.settings(ctx)
 		role := s.compactRole(ctx, cfg, device, id)
 		putMainCompactWindow(ctx, s, cfg, device, id, p, role != "" || s.supervisionRoleOf(ctx, id).IsLeader())

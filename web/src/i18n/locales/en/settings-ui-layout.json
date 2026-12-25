@@ -324,6 +324,8 @@
   "item_chrome_pinned_anchor_desc": "Show the top anchor strip for jumping back to pinned messages.",
   "item_chrome_queue_strip": "Queued Messages Strip",
   "item_chrome_queue_strip_desc": "Show follow-up messages waiting to be sent above the composer.",
+  "item_chrome_question_outline": "Question outline",
+  "item_chrome_question_outline_desc": "Pin the question outline above the main and direction conversations. Also needs Settings › Labs › Question outline.",
   "item_chrome_relation_bar": "Session Relation Bar",
   "item_chrome_relation_bar_desc": "Show the breadcrumb bar linking parent, child, and related conversations.",
   "item_chrome_running_status": "Running Status Bar",

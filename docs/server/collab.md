@@ -71,7 +71,9 @@ at the end of its summary become `proposed_todo_ids` and `proposed_card_ref`, an
 links nothing.
 
 Before saving, the manager checks each new target: a todo through the assistant, a decision card in its own interaction
-records, where only a question that is not private and is open or answered counts. A target that cannot be looked up is not linked. Links are
+records, where only a question that is not private, and is answered or still open and in time, counts. A target that cannot be
+looked up is not linked. The records are that manager's own: with several managers on a hub, the Web offers only the
+to-dos and cards of the manager the group's requests go to (the hub's default), whichever assistant is picked. Links are
 references: they change neither the run nor the todo or card, and nobody is told.
 
 On the Web this is the Interface layout entry `core/messages.collaboration-result-links`, which also starts hidden.

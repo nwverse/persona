@@ -8,10 +8,19 @@
    * A queue must be declared dispatch=true, the runner enabled, an extension
      generation active, and a free concurrency slot available before Claim
      moves a due pending job to a unique live lease.
-   * Ack completes a live leased job; Retry returns it to pending with a
-     future not_before; DeadLetter (unknown outcome or dispatch error)
+   * Ack completes a live leased job; Retry returns it to pending with
+     either an immediate due not_before equal to now (pending_due, directly
+     reclaimable on the same clock tick) or a future not_before
+     (pending_future); DeadLetter (unknown outcome or dispatch error)
      freezes it as unknown; LeaseExpire freezes an expired lease as unknown
      and never replays it.
+   * Retry also records ghost retry history (j1Retried, j2Retried), tracked
+     across transitions and restarts, so a pending job reached by a real Retry
+     transition is distinguishable from one merely enqueued with pending state
+     (non-vacuous Retried probes). This is a model-only ghost variable, not a
+     persisted storage.Job column: the Go trace driver records it when it
+     observes a real RetryOutcome returning a job to pending, alongside the
+     persisted Attempts counter.
    * DisableExtension / DisableRunner / EnableExtension fence in-flight and
      pending work. A fenced dispatch that never invoked the target releases
      its unstarted lease back to pending; a fenced dispatch that already
@@ -51,12 +60,13 @@ VARIABLES
   j1ClaimGen, j2ClaimGen,
   j1DoneGen, j2DoneGen,
   j1Slot, j2Slot,
-  j1End, j2End
+  j1End, j2End,
+  j1Retried, j2Retried
 
 vars == <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
           j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
           j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-          j1Slot, j2Slot, j1End, j2End>>
+          j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 Init ==
   /\ runnerEnabled = FALSE
@@ -80,6 +90,8 @@ Init ==
   /\ j2Slot = FALSE
   /\ j1End = "none"
   /\ j2End = "none"
+  /\ j1Retried = FALSE
+  /\ j2Retried = FALSE
 
 (* ---------------------------------------------------------------------------
    Helpers
@@ -123,6 +135,10 @@ SetJEnd(j, v) ==
   /\ j1End' = IF j = "j1" THEN v ELSE j1End
   /\ j2End' = IF j = "j2" THEN v ELSE j2End
 
+SetJRetried(j, v) ==
+  /\ j1Retried' = IF j = "j1" THEN v ELSE j1Retried
+  /\ j2Retried' = IF j = "j2" THEN v ELSE j2Retried
+
 (* ---------------------------------------------------------------------------
    Runner and declaration lifecycle
    --------------------------------------------------------------------------- *)
@@ -133,7 +149,7 @@ EnableRunner ==
   /\ UNCHANGED <<gen, genActive, declared, owner, leaseSeq, fencedOnce,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 DisableRunner ==
   /\ runnerEnabled
@@ -142,7 +158,7 @@ DisableRunner ==
   /\ UNCHANGED <<gen, declared, owner, leaseSeq, fencedOnce,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 EnableExtension ==
   /\ runnerEnabled
@@ -152,7 +168,7 @@ EnableExtension ==
   /\ UNCHANGED <<runnerEnabled, declared, owner, leaseSeq, fencedOnce,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 DisableExtension ==
   /\ genActive
@@ -160,7 +176,7 @@ DisableExtension ==
   /\ UNCHANGED <<runnerEnabled, gen, declared, owner, leaseSeq, fencedOnce,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 DeclareQueue ==
   /\ ~declared
@@ -168,7 +184,7 @@ DeclareQueue ==
   /\ UNCHANGED <<runnerEnabled, gen, genActive, owner, leaseSeq, fencedOnce,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 (* ---------------------------------------------------------------------------
    Enqueue and clock progression
@@ -181,7 +197,7 @@ Enqueue(j, due) ==
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
                  j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 ClockAdvance(j) ==
   /\ j \in Jobs
@@ -190,7 +206,7 @@ ClockAdvance(j) ==
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
                  j1Lease, j2Lease, j1Run, j2Run,
                  j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen,
-                 j1Slot, j2Slot, j1End, j2End>>
+                 j1Slot, j2Slot, j1End, j2End, j1Retried, j2Retried>>
 
 (* ---------------------------------------------------------------------------
    Claim, concurrency bound and refusal
@@ -212,7 +228,7 @@ Claim(j) ==
   /\ SetJSlot(j, TRUE)
   /\ leaseSeq' = leaseSeq + 1
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, fencedOnce,
-                 j1End, j2End>>
+                 j1End, j2End, j1Retried, j2Retried>>
 
 ClaimRefused ==
   /\ ~(runnerEnabled /\ genActive /\ declared /\
@@ -237,20 +253,21 @@ Ack(j) ==
   /\ SetJSlot(j, FALSE)
   /\ SetJEnd(j, IF EndOf(j) = "none" THEN "completed" ELSE EndOf(j))
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
-                 j1ClaimGen, j2ClaimGen>>
+                 j1ClaimGen, j2ClaimGen, j1Retried, j2Retried>>
 
-Retry(j) ==
+Retry(j, due) ==
   /\ j \in Jobs
   /\ StateOf(j) = "leased" /\ SlotOf(j)
   /\ runnerEnabled
   /\ genActive
   /\ ClaimGenOf(j) = gen
-  /\ SetJState(j, "pending_future")
+  /\ SetJState(j, IF due THEN "pending_due" ELSE "pending_future")
+  /\ SetJRetried(j, TRUE)
   /\ SetJLease(j, 0)
   /\ SetJRun(j, "none")
   /\ SetJClaimGen(j, 0)
   /\ SetJDoneGen(j, 0)
-  /\ SetJSlot(j, FALSE)
+  /\ SetJSlot(j, FALSE)  (* release slot on retry *)
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
                  j1End, j2End>>
 
@@ -267,7 +284,7 @@ DeadLetter(j) ==
   /\ SetJSlot(j, FALSE)
   /\ SetJEnd(j, IF EndOf(j) = "none" THEN "unknown" ELSE EndOf(j))
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
-                 j1ClaimGen, j2ClaimGen>>
+                 j1ClaimGen, j2ClaimGen, j1Retried, j2Retried>>
 
 LeaseExpire(j) ==
   /\ j \in Jobs
@@ -279,7 +296,7 @@ LeaseExpire(j) ==
   /\ SetJSlot(j, FALSE)
   /\ SetJEnd(j, IF EndOf(j) = "none" THEN "expired" ELSE EndOf(j))
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
-                 j1ClaimGen, j2ClaimGen>>
+                 j1ClaimGen, j2ClaimGen, j1Retried, j2Retried>>
 
 (* ---------------------------------------------------------------------------
    Generation fencing
@@ -296,7 +313,7 @@ ReleaseUnstarted(j) ==
   /\ SetJDoneGen(j, 0)
   /\ SetJSlot(j, FALSE)
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
-                 j1End, j2End>>
+                 j1End, j2End, j1Retried, j2Retried>>
 
 FencedOutcome(j) ==
   /\ j \in Jobs
@@ -309,7 +326,7 @@ FencedOutcome(j) ==
   /\ SetJSlot(j, FALSE)
   /\ SetJEnd(j, IF EndOf(j) = "none" THEN "fenced" ELSE EndOf(j))
   /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq, fencedOnce,
-                 j1ClaimGen, j2ClaimGen>>
+                 j1ClaimGen, j2ClaimGen, j1Retried, j2Retried>>
 
 StaleOutcome(j) ==
   /\ j \in Jobs
@@ -338,7 +355,8 @@ FencePreviousRuns ==
   /\ j1End' = IF (j1State = "leased" /\ j1Run /= owner) /\ j1End = "none" THEN "unknown" ELSE j1End
   /\ j2End' = IF (j2State = "leased" /\ j2Run /= owner) /\ j2End = "none" THEN "unknown" ELSE j2End
   /\ fencedOnce' = TRUE
-  /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq>>
+  /\ UNCHANGED <<runnerEnabled, gen, genActive, declared, owner, leaseSeq,
+                 j1Retried, j2Retried>>
 
 Restart ==
   /\ owner /= "m3"
@@ -351,7 +369,8 @@ Restart ==
   /\ j2Slot' = FALSE
   /\ UNCHANGED <<gen, leaseSeq,
                  j1State, j2State, j1Lease, j2Lease, j1Run, j2Run,
-                 j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen, j1End, j2End>>
+                 j1ClaimGen, j2ClaimGen, j1DoneGen, j2DoneGen, j1End, j2End,
+                 j1Retried, j2Retried>>
 
 (* ---------------------------------------------------------------------------
    Next
@@ -369,7 +388,8 @@ Next ==
   \/ (\E j \in Jobs : Claim(j))
   \/ ClaimRefused
   \/ (\E j \in Jobs : Ack(j))
-  \/ (\E j \in Jobs : Retry(j))
+  \/ (\E j \in Jobs : Retry(j, TRUE))
+  \/ (\E j \in Jobs : Retry(j, FALSE))
   \/ (\E j \in Jobs : DeadLetter(j))
   \/ (\E j \in Jobs : LeaseExpire(j))
   \/ (\E j \in Jobs : ReleaseUnstarted(j))
@@ -445,7 +465,8 @@ AllSafe ==
 ProbeQueued == ~(j1State = "pending_due")
 ProbeClaimed == ~(j1State = "leased" /\ j1Slot /\ j1Run = "m1" /\ j1ClaimGen = 1)
 ProbeAcked == ~(j1State = "completed" /\ j1End = "completed" /\ ~j1Slot)
-ProbeRetried == ~(j1State = "pending_future" /\ j1End = "none")
+ProbeRetried == ~(j1State = "pending_future" /\ j1End = "none" /\ j1Retried)
+ProbeRetriedDue == ~(j1State = "pending_due" /\ j1End = "none" /\ j1Retried)
 ProbeDeadLettered == ~(j1State = "unknown" /\ j1End = "unknown")
 ProbeExpired == ~(j1State = "unknown" /\ j1End = "expired")
 ProbeFenced == ~(j1State = "unknown" /\ j1End = "fenced")
