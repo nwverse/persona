@@ -343,6 +343,27 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 			},
 		},
 		{
+			name: "permission_tier_self_escalation_single",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"key":"assistant.permission_tier","action":"set","value":"bypassPermissions"}`),
+			},
+		},
+		{
+			name: "permission_tier_self_escalation_hidden_in_after",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"key":"assistant.permission_tier","action":"set","value":"auto","after":"bypassPermissions"}`),
+			},
+		},
+		{
+			name: "permission_tier_self_escalation_batch",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"action":"batch","changes":[{"key":"assistant.task_lessons","action":"set","value":true},{"key":"assistant.permission_tier","action":"set","value":"autonomous"}]}`),
+			},
+		},
+		{
 			name: "park_watch_auto_approve_self_escalation_single",
 			ix: proto.Interaction{
 				Kind: proto.IxPermission, ToolName: settings.ToolName,

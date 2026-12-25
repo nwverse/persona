@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -243,8 +244,8 @@ func TestQuickMetaSuccessfulTurnKeepsOrdinaryReply(t *testing.T) {
 	}
 	assertReply := func(t *testing.T, m quickMeta) {
 		t.Helper()
-		if m.lastText != "Recovered normally" || assistantAnswer(m) != "Recovered normally" {
-			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.lastText, assistantAnswer(m))
+		if m.lastText != "Recovered normally" || nodeassistant.AnswerText(m.answer, m.lastText) != "Recovered normally" {
+			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.lastText, nodeassistant.AnswerText(m.answer, m.lastText))
 		}
 	}
 	m := readQuickMeta(path, writeLines(t, path, lines))

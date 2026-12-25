@@ -543,7 +543,7 @@ func (p channelPorts) Items(ctx context.Context, machine, session string) ([]pro
 	return res.Items, nil
 }
 func (p channelPorts) WatchedMirror(ctx context.Context, items []proto.Item, machine, session string) bool {
-	return channel.WatchedMirror(ctx, busTranscript{s: p.s, machine: machine, session: session}, items, p.s.channelRuns(""), machine, session)
+	return channel.WatchedMirror(ctx, channelpace.NewTranscript(p.s.call, machine, session), items, p.s.channelRuns(""), machine, session)
 }
 func (p channelPorts) BotLang(ctx context.Context) i18n.Lang { return p.s.botLang(ctx) }
 func (p channelPorts) IxSensitive(ctx context.Context, ix proto.Interaction) bool {
