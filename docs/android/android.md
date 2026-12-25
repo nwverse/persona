@@ -2678,6 +2678,24 @@ Specification in [assistant-views.md](../assistant/assistant-views.md). Uses the
 - Tests `AssistantFencesTest`, `AssistantCardsTest`, `AssistantViewStoreTest`, `PersonaActionTagTest` (`core:domain`), `TasksContractTest.theCardsSnapshotDecodes`,
   three card tests in `HttpTasksApiTest`, `AssistantHtmlTest` (Robolectric config/policy unit tests), `AssistantHtmlSecurityInstrumentedTest` (real-WebView instrumented security acceptance).
 
+## Pages in a reply (#41216)
+
+A reply can show HTML pages: from Codex's visualize plugin ([codex.md](../integrations/codex.md), "Visualize"), a `::persona-visual` line or an Orca chat's inline visual ([orca.md](../integrations/orca.md), "Inline visuals (#41194)"). Each is a `visualization` item after the reply's words, with the same `seq`, and the app draws it as the web does. It says so with `visualizations` in `client_hello.features` and on every read of items (`X-Persona-Features`): for a client that does not, the hub names the page in the reply's words, and the app keeps what it reads.
+
+| Part | Location |
+| --- | --- |
+| The item (`Item.visualization`: `path`, `mode`, `title`; `name` is the title on one line, else the file name) and its page, `GET …/items/{id}/visualization` | `Models.kt`, `ChatRepository.loadVisualization` in `core/contracts`, `HubChatTransport`, `HubChatRepository` (kept with the pictures' bytes, at most 16 MiB) |
+| Where it stands: a row of its own in the answer, never a step of the collapsed work (super rule 2). A page shown on the way stands before the turn's last words, one of the last words after them | `core/domain/lines/ChatLines.kt` |
+| The card: the title, and the page below it | `feature/chat/ReplyPageCard.kt` |
+| The page in the sandbox of the assistant's HTML cards | `feature/settings/ReplyHtmlPage.kt`, through `ViewBlocks.page` |
+
+- **Reading**: the page is read when its row comes on screen, so a long chat reads only what is looked at. Meanwhile the card is its title with a spinner. A page that can't be read keeps the title, says so and offers **Retry**; the hub's own words are shown for the two refusals the reader can do something about (`node_unreachable`, and `runtime_away` with the reason `orca_away_page`). A row whose chat is only read (an earlier engine's part) has the title alone.
+- **Drawing**: `AssistantHtmlSandbox` unchanged, so nothing is loaded from the network and no file, cookie or storage is reachable. Of the bridge only the reported height is taken: `persona.reply` and `persona.open` do nothing. The page gets the card's own surface as `--p-surface` and starts again when the theme changes, since its script may have drawn with the old colors. At most two pages run at once, a third waits for a place; one that leaves the screen is destroyed, the one with the focus as soon as something else has it or the chat is dragged. A tap in a page gives it the focus, which its view gives up before it goes (`RowView`; [lessons](../lessons/android.md#ui-and-compose)).
+- **Height**: the page is as tall as what it draws, up to 640 dp; a taller one is cut there with **See the whole page** below it. A tap on the title shows any page full screen, where it scrolls. The row keeps its last height while the page is read or started again, so scrolling back to it moves nothing.
+- **Words**: search finds a page by its title. A copy, a forward or an exported picture of a reply names its pages after the words. A shared picture shows the card with the title only: nothing runs there.
+- `ItemsDatabase` 9 (`MIGRATION_8_9`) drops cached rows that still hold these items as unknown.
+- Tests: `ItemVisualizationWireTest`, `ReplyPagesTest`, `ReplyPageCardTest` (states, light / dark in `build/reply-page-shots/`), `ReplyHtmlPageTest`, `RowViewTest`, and on a device `ReplyHtmlPageInstrumentedTest` (height, theme, full screen after a tap in the page, the end of its process, no answer, all in a real WebView). `MOCK_REPLY_PAGES=1` gives the mock hub a chat with four pages.
+
 ## Chat content: photos, files, long-press menu, tool details, error cards
 
 Ported from old main-line App chat code (d2d484ef, 4588285d) on 2026-11-02, redrawn with the new design system; behavior aligned with iOS. Image viewing/markup is above; files below in "Files and Git in chat".
