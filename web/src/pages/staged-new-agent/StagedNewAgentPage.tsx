@@ -219,10 +219,12 @@ export function StagedNewAgentPage({
   const [defaultOpens, setDefaultOpens] = useState<DefaultOpens | undefined>();
   const presetModeRestore = useRef<{ mode: string; providerMode: string } | null>(null);
   const chooseMode = (next: string) => {
+    holdAuto();
     presetModeRestore.current = null;
     setMode(next);
   };
   const chooseProviderMode = (next: string) => {
+    holdAuto();
     presetModeRestore.current = null;
     setProviderMode(next);
   };
@@ -477,7 +479,12 @@ export function StagedNewAgentPage({
     setInWorktree(false);
     setRepo(null);
   };
+  const chooseHost = (next: string) => {
+    holdAuto();
+    setHost(next);
+  };
   const pickWorkspace = (w: HostWorkspace) => {
+    holdAuto();
     retirePreparation();
     presetCwd.current = null;
     setWorkspace(workspaceTarget(w, catalog.owner, catalog.manager));
@@ -1797,7 +1804,7 @@ export function StagedNewAgentPage({
                     type="button"
                     role="radio"
                     aria-checked={(host || hostDefault) === h}
-                    onClick={() => { setHost(h); setOpenPopover(null); }}
+                    onClick={() => { chooseHost(h); setOpenPopover(null); }}
                     className={cx(
                       "h-7 rounded-control px-2.5 text-label whitespace-nowrap transition-colors",
                       (host || hostDefault) === h ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-btn hover:bg-hover hover:text-ink",
@@ -2061,7 +2068,7 @@ export function StagedNewAgentPage({
               hosts={hosts}
               host={host}
               hostDefault={hostDefault}
-              setHost={setHost}
+              setHost={chooseHost}
               extensionSlot={newAgentSlots.slot}
             />
 
@@ -2077,8 +2084,8 @@ export function StagedNewAgentPage({
               dispatchState={dispatchState}
               showAutoChoice={showAutoChoice}
               autoMachine={autoMachine}
-              autoTargetId={autoTargetId}
-              autoTargetName={autoTargetName}
+              autoTargetId={bestMachineId}
+              autoTargetName={resolveAutoMachineName(bestMachineId, undefined, dispatchRecs, machines)}
               mid={mid}
               selectedRec={selectedRec}
               selectedRecSummary={selectedRecSummary}

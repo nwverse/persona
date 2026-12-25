@@ -1,7 +1,7 @@
 // The first message being written on the New Agent page, kept in this browser until it goes. A forward starts with an empty
 // box: a draft left from before is not part of it. That draft stays kept, with what is typed for the forward after it,
-// so neither is lost when the page is left, and it is what remains once the forward has gone. Words the forward came with
-// (a hand-off's request) are nobody's draft until they are changed.
+// so neither is lost when the page is left, and it is what remains once the forward has gone. That goes for the words a
+// hand-off came with too: some of its dialogs let the person type them.
 import { useEffect, useRef, useState } from "react";
 import { safeDraftRemove, safeDraftWrite } from "../../lib/drafts";
 import { presetPrompt, type NewAgentPreset } from "../../lib/new-agent";
@@ -13,12 +13,16 @@ const keep = (text: string) => {
   else safeDraftRemove(KEY);
 };
 
+/** `draft` without `words` at its end: the same hand-off opened before and left there. They are in the box again. */
+const without = (draft: string, words: string) => {
+  const text = draft.trimEnd();
+  return words && (text === words || text.endsWith(`\n\n${words}`)) ? text.slice(0, -words.length).trimEnd() : draft;
+};
+
 export function useFirstMessageDraft(preset: NewAgentPreset | null | undefined) {
   const forwarded = Boolean(preset?.forwards?.length);
   /** The draft set aside while a forward is written; null: the box holds the draft itself. */
   const aside = useRef<string | null>(null);
-  /** The words the forward came with. */
-  const given = useRef("");
   const [prompt, setPrompt] = useState(() => {
     if (!forwarded) return kept();
     aside.current = kept();
@@ -29,16 +33,14 @@ export function useFirstMessageDraft(preset: NewAgentPreset | null | undefined) 
 
   useEffect(() => {
     const before = aside.current;
-    const words = before !== null && prompt.trim() === given.current ? "" : prompt;
-    keep(before?.trim() ? [before.trimEnd(), words].filter((s) => s.trim()).join("\n\n") : words);
+    keep(before?.trim() ? [before.trimEnd(), prompt].filter((s) => s.trim()).join("\n\n") : prompt);
   }, [prompt]);
 
   /** Fills the box for the page's next opening. */
   const open = (next: NewAgentPreset | null | undefined) => {
     if (next?.forwards?.length) {
       revision.current++;
-      aside.current = kept();
-      given.current = next.prompt?.trim() ?? "";
+      aside.current = without(kept(), next.prompt?.trim() ?? "");
       setPrompt(presetPrompt(next.prompt, ""));
     } else if (aside.current !== null) {
       revision.current++;

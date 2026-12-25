@@ -577,6 +577,25 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     expect(launched).toMatchObject([{ machineId: "mac", cwd: "/Users/me/code/wt", text: "Start here" }]);
   });
 
+  it("keeps where to open the Agent when it was chosen before the hub's answer about Auto (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_ENGINE_HOST, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/assistant/placement/recommend") ? new Promise<Response>((r) => { answer = r; }) : reply(input, init)));
+    localStorage.setItem("draft:new-agent", "Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-host-pill"]')!.click());
+    act(() => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="start-host"] button')][1].click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    expect(launched).toMatchObject([{ machineId: "mac", host: "orca" }]);
+  });
+
   it("silences healthy machine recommendations, moves headroom into trigger tooltip, and shows frameless notices only for actionable/error states", async () => {
     let dispatchMode: "healthy" | "fallback" | "none" | "error" = "healthy";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

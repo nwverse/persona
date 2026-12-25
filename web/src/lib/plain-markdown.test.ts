@@ -70,6 +70,7 @@ describe("plainMarkdownLines (#41717)", () => {
   it("keeps words in angle brackets and code inside a quote", () => {
     expect(plainMarkdownLines("a List<String> for <me@example.com><br>", 1200)).toBe("a List<String> for <me@example.com>");
     expect(plainMarkdownLines("> ```sh\n> # a comment\n> ```\n> done", 1200)).toBe("# a comment\ndone");
+    expect(plainMarkdownLines("```\n> git status\n```\n> done", 1200)).toBe("> git status\ndone");
   });
 
   it("does not slow down with the length of an unbroken line", () => {

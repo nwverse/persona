@@ -10,6 +10,7 @@ import { clearExecutionCatalogCache } from "../../lib/execution";
 import { forwardRef } from "../../lib/forward-block";
 import type { NewAgentPreset } from "../../lib/new-agent";
 import { recentSetupsKey } from "../../lib/recent-setups";
+import { modeTitle } from "../../lib/session-actions";
 import { resetModelListsForTests } from "../../lib/session-models";
 import type { Machine } from "../../lib/types";
 
@@ -93,6 +94,14 @@ const chooseComputer = async (id: string) => {
   act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
   act(() => q<HTMLButtonElement>(`[data-machine-chip="${id}"]`)!.click());
   await flush();
+};
+const typeFolder = async (path: string) => {
+  act(() => q<HTMLButtonElement>('[data-testid="new-agent-folder-trigger"]')!.click());
+  const folder = q<HTMLInputElement>('[data-testid="new-agent-folder-popover"] input')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(folder, path);
+    folder.dispatchEvent(new Event("input", { bubbles: true }));
+  });
 };
 let opened = 0;
 /** Picks a model in the pill's panel by its row's key. */
@@ -227,17 +236,43 @@ describe("the computer Auto picks", () => {
     answer = new Promise((r) => { release = r; });
     await open();
     expect(computer()).toBe("Tower");
-    act(() => q<HTMLButtonElement>('[data-testid="new-agent-folder-trigger"]')!.click());
-    const folder = q<HTMLInputElement>('[data-testid="new-agent-folder-popover"] input')!;
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(folder, "/home/me/other");
-      folder.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    await typeFolder("/home/me/other");
     release();
     await flush();
     expect(recommended).toEqual(["agy"]);
     expect(computer()).toContain("Tower");
     expect(q('[data-testid="new-agent-folder-trigger"]')?.textContent).toContain("other");
+  });
+
+  it("does not trade a permission mode chosen before the hub answered for the other computer's", async () => {
+    follows = "claude";
+    bestFor = { claude: "mini" };
+    localStorage.setItem("new.mode.mini", "bypassPermissions");
+    let release!: () => void;
+    answer = new Promise((r) => { release = r; });
+    await open();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-permission-trigger"]')!.click());
+    act(() => [...document.body.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes(modeTitle("plan")))!.click());
+    release();
+    await flush();
+    expect(computer()).toContain("Tower");
+    type("Look around");
+    act(() => send().click());
+    expect(launched).toMatchObject([{ machineId: "tower", permissionMode: "plan" }]);
+  });
+
+  it("says so when the computer something was picked on can't run the start, and offers the one that can", async () => {
+    let release!: () => void;
+    answer = new Promise((r) => { release = r; });
+    await open();
+    await typeFolder("/home/me/other");
+    release();
+    await flush();
+    expect(computer()).toContain("Tower");
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain("launcher missing");
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await flush();
+    expect(computer()).toContain("Mini");
   });
 
   it("is left for the one a recent setup names, on this computer too", async () => {
@@ -335,19 +370,18 @@ describe("a forward", () => {
     localStorage.setItem(DRAFT, "Old draft");
     await open({ forwards: [forward()], prompt: "Look into this" });
     expect(box().value.trim()).toBe("Look into this");
-    // nobody typed those words: left or sent, they are in no later message
-    expect(localStorage.getItem(DRAFT)).toBe("Old draft");
-    await open({ forwards: [forward()], prompt: "Look into this" });
+  });
+
+  it("left unsent keeps the words it came with once, however often it was opened, and none of them once it is sent", async () => {
+    localStorage.setItem(DRAFT, "Old draft");
+    const handOff = { forwards: [forward()], prompt: "Look into this" };
+    await open(handOff);
+    await open(handOff);
+    expect(localStorage.getItem(DRAFT)?.trim()).toBe("Old draft\n\nLook into this"); // typed in the dialog it comes from, perhaps
+    await open(handOff);
     act(() => send().click());
     await open();
     expect(box().value).toBe("Old draft");
-  });
-
-  it("keeps the words it comes with once they were changed", async () => {
-    await open({ forwards: [forward()], prompt: "Look into this" });
-    type("Look into this today");
-    await open();
-    expect(box().value).toBe("Look into this today");
   });
 
   it("reads as text over the box, and stays in view while there is no computer", async () => {

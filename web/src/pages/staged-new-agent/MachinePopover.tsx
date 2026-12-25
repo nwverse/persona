@@ -233,7 +233,8 @@ export function MachineRecommendationStrip({
     );
   }
 
-  if (showAutoChoice && autoMachine) {
+  // Auto on a computer something was picked for says so when that one can't run the start
+  if (showAutoChoice && autoMachine && !selectedIneligible) {
     return null;
   }
 
