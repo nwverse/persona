@@ -5,19 +5,39 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+const (
+	// readonlyElsewhereMost bounds the whole search for a stand-in. A handoff has no deadline of its own, and the claim
+	// behind the owner's retry (rolepipeline's recoveryClaimLease) should outlive it.
+	readonlyElsewhereMost = 8 * time.Second
+	// readonlyElsewhereSpare is how long before that nothing more is settled. OwnService cannot tell a caller that leaves
+	// from a computer that does not answer: it would keep "unknown" in the shared cache in place of the last answer. The
+	// mark the pickers give it (PickerDiscoveryDeadline) is borrowed here to make it give up first and keep that answer.
+	readonlyElsewhereSpare = 100 * time.Millisecond
+)
+
 // readonlyElsewhere answers a refusal of a role that has no Agent enforcing read-only on its computer: the role on the
-// first stand-in there that does, is within quota and can start, with what it stands in for. Without one the refusal is a
-// NoReadonlyAgentError; when somebody chose the Agent or its model it stands as it is. The draft stays read-only throughout.
+// first stand-in there that does, is within quota and can start, with what it stands in for. When the computer's launchers
+// were read and none of them can, the refusal is a NoReadonlyAgentError. It stands as it is when somebody chose the Agent or
+// its model, when the launchers could not be read and when the time is up. The draft stays read-only throughout.
 func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq, refusal error) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	refuse := func() (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 		return assistantwire.ResolvedLaunchWire{}, nil, refusal
 	}
+	ctx, cancel := context.WithTimeout(ctx, readonlyElsewhereMost)
+	defer cancel()
+	ends, _ := ctx.Deadline()
+	settled := ends.Add(-readonlyElsewhereSpare)
+	ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, settled)
+	// From then on an unread answer may read as none: a provider that skips this computer as usable, nothing as hidden.
+	// So whatever is found by then does not count, and neither does finding nothing.
+	late := func() bool { return ctx.Err() != nil || !time.Now().Before(settled) }
 	profile, err := c.ActiveTiers(ctx)
 	if err != nil || profile == nil || req.Draft.Machine == "" || req.Draft.Channel != "" {
 		return refuse()
@@ -35,13 +55,20 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 	req.Draft.Launcher, req.Draft.Runtime, req.Draft.Model, req.Draft.Effort, req.Draft.Speed = "", "", "", "", ""
 	req.Draft.ReadonlyWork, req.FailClosedReadonly, req.Caller.Ceiling = true, true, "readonly"
 	if swapped {
-		if wire, pick, err := c.resolveReadonly(ctx, req); err == nil {
+		if wire, pick, err := c.resolveReadonly(ctx, req); err == nil && !late() {
 			return wire, pick, nil // another candidate of the role itself
 		}
 	}
-	for _, launcher := range c.readonlyStandIns(ctx, req.Draft.Machine) {
+	launchers, known := c.readonlyStandIns(ctx, req.Draft.Machine)
+	if !known || late() {
+		return refuse()
+	}
+	for _, launcher := range launchers {
 		req.Draft.Launcher = launcher
 		wire, pick, err := c.resolveReadonly(ctx, req)
+		if late() {
+			return refuse()
+		}
 		if err != nil {
 			continue
 		}
@@ -101,9 +128,13 @@ func (c *Component) resolveReadonly(ctx context.Context, req LaunchResolveReq) (
 }
 
 // readonlyStandIns are the launchers a computer may use for somebody else's read-only work, in the order launchers
-// replace each other: never a hidden one, a desktop app or an external adapter. The resolver judges each of them.
-func (c *Component) readonlyStandIns(ctx context.Context, machine string) []string {
-	list, _ := c.LaunchersHere(ctx, machine)
+// replace each other: never a hidden one, a desktop app or an external adapter. The resolver judges each of them. known is
+// false when the computer's list could not be read.
+func (c *Component) readonlyStandIns(ctx context.Context, machine string) (names []string, known bool) {
+	list, known := c.LaunchersHere(ctx, machine)
+	if !known {
+		return nil, false
+	}
 	list = slices.Clone(list)
 	if d, ok := c.host.Device(ctx, machine); ok && d.ClaudeVersion != "" {
 		list = append(list, proto.Launcher{Name: "claude", Agent: "claude"})
@@ -113,11 +144,10 @@ func (c *Component) readonlyStandIns(ctx context.Context, machine string) []stri
 		return !StartableLauncher(l) || l.RemoteAgent || l.IsAgyProfile() || l.ReadonlyUnsupported || slices.Contains(hidden, l.Name)
 	})
 	SortReplacementOrder(list, func(l proto.Launcher) (string, string) { return l.Name, l.Agent })
-	var names []string
 	for _, l := range list {
 		if !slices.Contains(names, l.Name) {
 			names = append(names, l.Name)
 		}
 	}
-	return names
+	return names, true
 }

@@ -2,11 +2,13 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pgregory.net/rapid"
@@ -223,6 +225,127 @@ func TestWhoStandsInForReadonlyWork(t *testing.T) {
 				tc.outside != (other != nil && other.Reason == assistantwire.ReadonlyFallbackOutsideRole && other.Preferred == "Antigravity") {
 				t.Fatalf("launch = %s %+v, %v", wire.LegacyLauncher, other, err)
 			}
+		})
+	}
+}
+
+// slowInventory is a computer whose first look-up, which every launch begins with, takes as long as wait says.
+type slowInventory struct {
+	*roleLaunchTestHost
+	wait func(context.Context)
+}
+
+func (h *slowInventory) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
+	if wait := h.wait; wait != nil {
+		h.wait = nil
+		wait(ctx)
+	}
+	return h.roleLaunchTestHost.MachineByName(ctx, name)
+}
+
+// The search for a stand-in ends in time, and what it could not find out it neither says nor leaves behind: the refusal
+// stays as it was, and the launchers' health, their list and the computer's own service read as before.
+func TestSearchForAStandInEnds(t *testing.T) {
+	after := func(d time.Duration) func(context.Context) {
+		return func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(d):
+			}
+		}
+	}
+	never := func(ctx context.Context) { <-ctx.Done() }
+	for _, tc := range []struct {
+		name       string
+		inventory  func(context.Context)
+		list       func(context.Context) // before the list is answered
+		unread     bool                  // the list fails
+		ownService bool                  // a provider that asks for the computer's own service, which does not answer
+		signedOut  bool                  // Claude Code
+		leaves     time.Duration         // the caller
+		want       string
+		took       time.Duration
+	}{
+		{name: "the list cannot be read", unread: true},
+		{name: "the list never comes", list: never, took: readonlyElsewhereMost},
+		{name: "the first one never answers", inventory: never, took: readonlyElsewhereMost},
+		{name: "the first one is slow and cannot, the second can", inventory: after(3 * time.Second), signedOut: true, want: "codex", took: 3 * time.Second},
+		{name: "found just in time", inventory: after(7850 * time.Millisecond), want: "claude", took: 7850 * time.Millisecond},
+		{name: "found after the mark and before the end", inventory: after(7950 * time.Millisecond), took: 7950 * time.Millisecond},
+		{name: "the own service is not answered", ownService: true, took: readonlyElsewhereMost - readonlyElsewhereSpare},
+		{name: "the caller leaves", inventory: never, leaves: time.Second, took: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				launchers := []proto.Launcher{{Name: "claude", Agent: "claude", Source: "zshrc"}, {Name: "codex", Agent: "codex", Source: "zshrc"}}
+				c, h := newRoleLaunchComponent(t)
+				answer := launchersOnly(launchers)
+				h.HandleCalls(func(ctx context.Context, machine, method string, params any) (any, error) {
+					switch {
+					case method == DeviceLaunchersOwnService:
+						never(ctx)
+						return nil, ctx.Err()
+					case method == assistantwire.DeviceLaunchersList && tc.unread:
+						return nil, errors.New("the computer does not answer")
+					case method == assistantwire.DeviceLaunchersList && tc.list != nil:
+						tc.list(ctx)
+						return nil, ctx.Err()
+					}
+					return answer(ctx, machine, method, params)
+				})
+				c.models.Zshrc = map[string][]proto.Launcher{"box": launchers}
+				putRoleLaunchProfile(t, h, map[string]ModelTier{"core": {Launcher: "agy-first"}})
+				health := HealthStore{Records: []LauncherHealth{}}
+				if tc.signedOut {
+					health.Records = append(health.Records, LauncherHealth{Machine: "box", Launcher: "claude", Agent: "claude", Channel: proto.NativeChannel("claude"),
+						ChannelKind: proto.ChannelNative, State: HealthNotLoggedIn, Kind: ErrKindNotLoggedIn, Source: HealthSourceCheck, CheckedAt: time.Now()})
+				}
+				if err := h.MemStore().PutSetting(t.Context(), LaunchersHealthKey, health); err != nil {
+					t.Fatal(err)
+				}
+				own := OwnSeen{St: proto.OwnServiceState{Agent: "claude", Known: true, Own: true, Via: "login"}, At: time.Now().Add(-2 * OwnServiceFresh)}
+				if tc.ownService {
+					putLaunchers(t, c, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example.com",
+						APIKey: "example-key", OwnService: proto.OwnServiceSkip}})
+					c.models.Own = map[string]OwnSeen{"box/claude": own}
+				}
+				seen := func() string {
+					records, limits := c.LauncherHealthSnapshot(t.Context())
+					var stored HealthStore
+					_, _ = h.MemStore().Setting(t.Context(), LaunchersHealthKey, &stored)
+					raw, _ := json.Marshal([]any{records, limits, stored})
+					return string(raw)
+				}
+				before := seen()
+				c.host = &slowInventory{roleLaunchTestHost: h, wait: tc.inventory}
+				ctx, leave := context.WithCancel(t.Context())
+				defer leave()
+				if tc.leaves > 0 {
+					time.AfterFunc(tc.leaves, leave)
+				}
+				refusal, began := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box."}, time.Now()
+				wire, _, err := c.readonlyElsewhere(ctx, readonlyStageRequest(assistantwire.LaunchDraftInput{Preset: "@core"}), refusal)
+				if took := time.Since(began); took != tc.took {
+					t.Errorf("it took %v, want %v", took, tc.took)
+				}
+				if wire.LegacyLauncher != tc.want || tc.want == "" && err != error(refusal) || tc.want != "" && err != nil {
+					t.Errorf("launch = %q, %v; want %q or the refusal as it was", wire.LegacyLauncher, err, tc.want)
+				}
+				synctest.Wait()
+				if now := seen(); now != before {
+					t.Errorf("health was %s, is %s", before, now)
+				}
+				if tc.ownService && c.models.Own["box/claude"] != own {
+					t.Errorf("the own service was %+v, is %+v", own, c.models.Own["box/claude"])
+				}
+				// The computer answers again: nothing kept from the search stands in the way.
+				if !tc.unread {
+					h.HandleCalls(answer)
+					if list, known := c.LaunchersHere(t.Context(), "box"); !known || len(list) < len(launchers) {
+						t.Errorf("launchers = %v, %v", list, known)
+					}
+				}
+			})
 		})
 	}
 }
