@@ -287,3 +287,22 @@ describe("a registration beside the computers' own launcher", () => {
     expect(sent("PUT", "/launchers/mycc")[0]!.body).toEqual({ name: "mycc", kind: "launcher", local: true, display_name: "My wrapper", program: "~/bin/mycc", model: "glm-y", args: ["--settings=/tmp/a b.json"], small_model: "glm-mini" });
   });
 });
+
+describe("other engines on a provider's gateway", () => {
+  const open = async (over: Record<string, unknown>) => {
+    registration = { ...REGISTERED, ...over } as typeof REGISTERED;
+    await show();
+    await act(async () => rows().find((b) => b.textContent!.includes("My wrapper"))!.click());
+    await flush();
+    expect(dialog().textContent).toContain("My wrapper");
+    return calls.filter((c) => c.path.endsWith("/harnesses"));
+  };
+
+  it("are not offered for this computer's CLI, which has no gateway to share", async () => {
+    expect(await open({})).toEqual([]);
+  });
+
+  it("are asked for a gateway's provider", async () => {
+    expect(await open({ local: false, base_url: "https://gateway.example.com" })).toHaveLength(1);
+  });
+});

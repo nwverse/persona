@@ -658,7 +658,7 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
             </KV>
           )}
 
-          {managedProvider(l.source) && !l.channel && !l.harness_of && (!l.kind || l.kind === "launcher") && <LauncherHarnesses name={l.name} onChanged={onChanged} />}
+          {managedProvider(l.source) && !l.local && !l.channel && !l.harness_of && (!l.kind || l.kind === "launcher") && <LauncherHarnesses name={l.name} onChanged={onChanged} />}
 
           {/* how much is left comes before trying it, as in the app */}
           {l.kind !== "api" && !l.local && !twin && (managedProvider(l.source) || l.source === "zshrc" || l.source === "path") && <LauncherQuota name={l.name} />}
