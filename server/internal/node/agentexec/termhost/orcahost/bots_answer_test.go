@@ -31,13 +31,14 @@ func (l *listLocal) Roster() *BotRoster { return &l.roster }
 
 func personaOf(orca string) string { return "persona-of-" + orca }
 
-func (l *listLocal) NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (string, string, int64) {
+func (l *listLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !slices.Contains(l.seen, orca) {
-		l.seen = append(l.seen, orca)
+	if !slices.Contains(l.seen, e.Orca) {
+		l.seen = append(l.seen, e.Orca)
 	}
-	return personaOf(orca), title, updated
+	e.Persona = personaOf(e.Orca)
+	return e
 }
 
 func (l *listLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, _ time.Time) []*orcawire.SessionRow {
