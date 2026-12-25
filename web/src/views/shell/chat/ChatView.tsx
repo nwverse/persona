@@ -250,6 +250,7 @@ import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSea
 import type { SearchLoadOutcome } from "../../../lib/chat-search-history";
 import { chatFiles } from "../../../lib/mentions";
 import { canRepresentQueued, dedupeQueuedOutbox, OutboxBubbles } from "../../chat/OutboxBubbles";
+import { useCancelledSends, type AcceptedSend } from "../../chat/use-cancelled-sends";
 import { MainRuntimeSlot, PersistentAssistantStatus } from "../../assistant/MainRuntimeSlot";
 import { AssistantFace, CompactionStrip, useAssistantMenu } from "../../assistant/AssistantChat";
 import { PageBoundary } from "../../PageBoundary";
@@ -531,6 +532,11 @@ interface Pending extends QueueCandidate {
   meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean };
 }
 
+/** What the outbox keeps of a pending send. */
+const pendingRecord = (p: Pending) => ({
+  id: p.id, text: p.raw, images: p.images ?? [], at: p.at, acceptedAt: p.acceptedAt, launcher: p.launcher, model: p.model,
+  editGroupId: p.meta?.editGroupId, reuseImagesFromItemId: p.meta?.reuseImagesFromItemId, afterRewind: p.meta?.afterRewind,
+});
 const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at });
 
 /** How many times a message held back for an ultracode change goes again before it is taken as not sent. */
@@ -1655,19 +1661,28 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         if (isFastSettleCommand({ text: p.raw, images })) {
           forgetOutgoing(key, p.id);
         } else {
-          degradePendingToUnconfirmed(mid, sid, {
-            id: p.id, text: p.raw, images, at: p.at, acceptedAt: p.acceptedAt,
-            launcher: p.launcher, model: p.model,
-            editGroupId: p.meta?.editGroupId,
-            reuseImagesFromItemId: p.meta?.reuseImagesFromItemId,
-            afterRewind: p.meta?.afterRewind,
-          });
+          degradePendingToUnconfirmed(mid, sid, pendingRecord(p));
         }
       }
       setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     }, Math.max(0, Math.min(...deadlines) - Date.now()));
     return () => clearTimeout(timer);
   }, [mid, sid, assistant, expiringPending, outbox]);
+
+  // A Stop can cancel an accepted send before the model reads it. Its queue row then becomes a Cancelled bubble here,
+  // without waiting for the deadline above.
+  const acceptedSends = useMemo<AcceptedSend[]>(() => [
+    ...pending.filter((p) => !p.waits && !p.removing).map((p) => ({ ...pendingRecord(p), posting: p.posting, queueing: p.queueing || p.queued })),
+    ...outbox.filter((e) => e.state === "sent" && !e.wordsOnly && !pending.some((p) => p.id === e.id)),
+  ], [pending, outbox]);
+  const recheckSends = useCancelledSends({ mid, sid, state, sends: acceptedSends, onCancelled: (id, patch) => {
+    const send = pending.find((p) => p.id === id) ?? outbox.find((e) => e.id === id && e.state === "sent");
+    if (!send) return;
+    noteRecoveryWithdrawal(recoveryScope, [id]);
+    settleMessageWithdrawn(mid, sid, [id]);
+    degradePendingToUnconfirmed(mid, sid, "raw" in send ? pendingRecord(send) : send, patch);
+    setPending((ps) => ps.filter((p) => p.id !== id));
+  } });
 
   // A message of this tab's that Claude Code took back before answering it (#24231): the chat no longer draws it
   // (lib/turns.ts), its send settled above by its client_msg_id, and its words, pictures and attachments go back into
@@ -3280,6 +3295,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const { interruptAgent } = await import("../../../lib/interrupt-agent");
       const ack = await interruptAgent(mid, sid);
       if (cancelledQueuedIds.length) queuedRemoved(cancelledQueuedIds);
+      recheckSends();
       toast(t("chat-chatview.interrupted"));
       if (waited) setStoppedInput({ chat: `${mid}/${sid}`, id: waited });
       if (seq !== stopSeq.current) return;
@@ -3291,7 +3307,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error");
       stopDone(seq);
     }
-  }, [mid, sid, queuedRemoving, queuedRemoved, stopDone]);
+  }, [mid, sid, queuedRemoving, queuedRemoved, recheckSends, stopDone]);
   // The chat slots modules fill (core/ChatSlots.tsx, core/module-host.ts ChatSlotComponents): what the page hands them.
   const canSendHere = !offlineLine && canCompose;
   const slotPage = useMemo<ChatPageProps>(
