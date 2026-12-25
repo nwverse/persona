@@ -1,18 +1,15 @@
-//go:build !node_shard || node_assistant
-
-package node
+package assistant
 
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
 func TestAssistantExistingProfileKeepsSettings(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	source := filepath.Join(n.home, ".claude")
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +17,7 @@ func TestAssistantExistingProfileKeepsSettings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "settings.json"), []byte(sourceSettings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	profile := filepath.Join(n.dir, "profiles", "claude")
+	profile := filepath.Join(t.TempDir(), "profiles", "claude")
 	if err := os.MkdirAll(profile, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -29,11 +26,10 @@ func TestAssistantExistingProfileKeepsSettings(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p, err := n.spawnClaude("a5500000-0000-4000-8000-000000000559", t.TempDir(), "claude", false, false, cliExec())
-	if err != nil {
+	var mu sync.Mutex
+	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	defer p.stop()
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -44,15 +40,14 @@ func TestAssistantExistingProfileKeepsSettings(t *testing.T) {
 }
 
 func TestAssistantNewProfileWithoutSourceCreatesNoSettings(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	p, err := n.spawnClaude("a5500000-0000-4000-8000-000000000560", t.TempDir(), "claude", false, false, cliExec())
-	if err != nil {
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
+	profile := filepath.Join(t.TempDir(), "profiles", "claude")
+	var mu sync.Mutex
+	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	defer p.stop()
-	path := filepath.Join(n.dir, "profiles", "claude", "settings.json")
+	path := filepath.Join(profile, "settings.json")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("a profile without a source hook gained settings: %v", err)
 	}
@@ -65,7 +60,7 @@ func TestTaggedAssistantBypassGroupsIgnoresMalformedSettings(t *testing.T) {
 		{"hooks": map[string]any{"PermissionRequest": "not a list"}},
 		{"hooks": map[string]any{"PermissionRequest": []any{nil, "not a group", map[string]any{"hooks": "not a list"}}}},
 	} {
-		if got := taggedAssistantBypassGroups(settings); len(got) != 0 {
+		if got := taggedBypassGroups(settings); len(got) != 0 {
 			t.Errorf("malformed settings produced hooks: %+v", got)
 		}
 	}
