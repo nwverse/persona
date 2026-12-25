@@ -217,12 +217,15 @@ func titled(t *testing.T, rows func() map[string]orcawire.SessionRow, want map[s
 		}
 		return got
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline, tick := time.NewTimer(5*time.Second), time.NewTicker(5*time.Millisecond)
+	defer deadline.Stop()
+	defer tick.Stop()
 	for len(wrong()) > 0 {
-		if time.Now().After(deadline) {
+		select {
+		case <-deadline.C:
 			t.Fatalf("titles %q, want %q", wrong(), want)
+		case <-tick.C:
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 
