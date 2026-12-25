@@ -794,11 +794,6 @@ struct MessageActionBar: View {
         let showsEdit = allowsEdit && shows(.edit)
         // Any turn or reply where the conversation takes it, whoever wrote it; its confirmation says what goes.
         let point = pending || menu.viewingHistory() || !shows(.rewindConversation) ? nil : menu.rewindsToPoint(id, bar.starItem)
-        if point == true {
-            all.append(Action(placement: .rewindConversation, title: String(localized: "Rewind"), symbol: Theme.Icon.rewindChat) {
-                menu.rewindPoint = RewindStart(id: id)
-            })
-        }
         let showsRewind = point == nil && allowsEdit && menu.rewind != nil && (shows(.rewindConversation) || shows(.rewindCode))
         // The lift resolves one message on demand. The shortcut reads just that transcript entry.
         let eligibility: RewindEditEligibility? = if showsEdit || showsRewind {
@@ -811,19 +806,19 @@ struct MessageActionBar: View {
                 if let editByID = menu.editByID { editByID(id, text) } else { menu.edit?(text) }
             })
         }
-        if showsRewind, mayEdit, rewinds(id: id, menu: menu, eligibility: eligibility) {
-            let custom = choice(.rewindConversation) != nil || choice(.rewindCode) != nil
-            if shows(.rewindConversation) {
-                let title = custom ? Rewind.Restore.conversation.title : String(localized: "Rewind")
-                all.append(Action(placement: .rewindConversation, title: title, symbol: Theme.Icon.rewindChat) {
-                    menu.rewinding = RewindAsk(id: id, text: text, restore: custom ? .conversation : nil)
-                })
-            }
-            if custom, shows(.rewindCode), menu.rewindOffer().code {
-                all.append(Action(placement: .rewindCode, title: Rewind.Restore.codeAndConversation.title, symbol: Theme.Icon.rewindChat) {
-                    menu.rewinding = RewindAsk(id: id, text: text, restore: .codeAndConversation)
-                })
-            }
+        let asks = showsRewind && mayEdit && rewinds(id: id, menu: menu, eligibility: eligibility)
+        let custom = asks && (choice(.rewindConversation) != nil || choice(.rewindCode) != nil)
+        if point == true || (asks && shows(.rewindConversation)) {
+            let title = custom ? Rewind.Restore.conversation.title : String(localized: "Rewind")
+            all.append(Action(placement: .rewindConversation, title: title, symbol: Theme.Icon.rewindChat) {
+                if point == true { menu.rewindPoint = RewindStart(id: id) }
+                else { menu.rewinding = RewindAsk(id: id, text: text, restore: custom ? .conversation : nil) }
+            })
+        }
+        if custom, shows(.rewindCode), menu.rewindOffer().code {
+            all.append(Action(placement: .rewindCode, title: Rewind.Restore.codeAndConversation.title, symbol: Theme.Icon.rewindChat) {
+                menu.rewinding = RewindAsk(id: id, text: text, restore: .codeAndConversation)
+            })
         }
         if shows(.fork), forks(id: id, isUser: isUser, menu: menu) {
             let custom = choice(.fork) != nil

@@ -336,13 +336,11 @@ private struct RewindConfirmation: View {
             .disabled(model.running)
             .accessibilityIdentifier("rewind-choose")
             if model.error != nil {
-                Button { model.checkAgain() } label: { Text("Check again").buttonLabelLine().frame(maxWidth: .infinity) }
+                Button { retry() } label: { Text("Check again").buttonLabelLine().frame(maxWidth: .infinity) }
                     .themedButton(prominent: true)
                     .accessibilityIdentifier("rewind-check-again")
             } else {
-                Button(role: .destructive) {
-                    Task { if await model.confirm() { done() } }
-                } label: {
+                Button(role: .destructive) { confirm() } label: {
                     HStack(spacing: Theme.Space.s) {
                         if model.running { ProgressView() }
                         Text(model.stops ? "Stop and rewind" : "Rewind").buttonLabelLine()
@@ -359,6 +357,9 @@ private struct RewindConfirmation: View {
         .padding(.vertical, Theme.Space.m)
         .background(.bar)
     }
+
+    private func retry() { model.checkAgain() }
+    private func confirm() { Task { if await model.confirm() { done() } } }
 
     private func lead(_ preview: RewindPreview) -> LocalizedStringKey {
         if preview.moved == true { return "This exact point can't be cut, so the chat goes back a little further, to before this." }
@@ -473,10 +474,12 @@ private struct RewindTurnList: View {
         .accessibilityIdentifier("rewind-blocked-" + row.id)
     }
 
+    private func retry() { Task { await model.loadOlder() } }
+
     @ViewBuilder private var end: some View {
         if let error = model.listError {
             Text("Couldn't load earlier turns: \(error)").foregroundStyle(Theme.danger)
-            Button("Load earlier turns") { Task { await model.loadOlder() } }
+            Button("Load earlier turns") { retry() }
         } else if model.more {
             HStack(spacing: Theme.Space.s) {
                 ProgressView()
@@ -488,33 +491,5 @@ private struct RewindTurnList: View {
         } else if model.rows.isEmpty {
             Text("There is nothing to go back to yet.").foregroundStyle(.secondary)
         }
-    }
-}
-
-/// "Rewind to before this turn" under a last turn that was refused, failed or was interrupted. What was refused stays in the
-/// context, so every later turn is refused as well until the conversation goes back to before it.
-struct RewindStuckTurn: View {
-    @Environment(AppModel.self) private var app
-    let key: SessionKey
-    let menu: MessageMenu
-
-    var body: some View {
-        if let id = target {
-            Button { menu.rewindPoint = RewindStart(id: id) } label: {
-                Label("Rewind to before this turn", systemImage: Theme.Icon.rewindChat).font(Theme.Font.label)
-            }
-            .themedButton()
-            .accessibilityIdentifier("rewind-stuck-turn")
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .flippedBack()
-        }
-    }
-
-    private var target: String? {
-        guard let s = app.session(key), s.capabilities?.rewindAnyPoint == true, s.state != .working, s.starting != true,
-              s.unlisted != true, !app.rewinding.contains(key) else { return nil }
-        let failed = [s.turnError, s.turnErrorKind, s.turnErrorCode].contains { $0?.isEmpty == false }
-        let entry = RewindTurn.stuck(app.chat(key).items, failed: failed) { APIErrorInfo.parse($0) != nil }
-        return entry.flatMap { RewindPoint.evaluate(session: s, item: $0, entry: [$0]).canRewind ? $0.id : nil }
     }
 }
