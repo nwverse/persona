@@ -2,5 +2,7 @@
   "attach": "Link it live to answer it here, or answer it on the computer.",
   "computer": "This session can't be answered from here. Answer it on the computer.",
   "hooks_review": "Review the hooks in the original Codex terminal.",
-  "source_unavailable": "Waiting for the original question to reconnect."
+  "source_unavailable": "Waiting for the original question to reconnect.",
+  "orca": "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+  "stop": "Stop"
 }

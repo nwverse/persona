@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -375,7 +374,7 @@ func TestOrcaBridgeApprovalCard(t *testing.T) {
 	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow, Always: true} }
 	hub.mu.Unlock()
 	o.Set("blocked", orcaApproval)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Fake.Params("agentSession.respondToApproval")) > 0 })
+	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToApproval")) > 0 })
 	hub.mu.Lock()
 	ix := hub.asked[0]
 	hub.mu.Unlock()
@@ -383,13 +382,13 @@ func TestOrcaBridgeApprovalCard(t *testing.T) {
 		ix.Agent != "" || !strings.Contains(string(ix.ToolInput), `"description":"Remove the build"`) {
 		t.Fatalf("card %+v", ix)
 	}
-	got := o.Fake.Params("agentSession.respondToApproval")[0]
+	got := o.Answered("agentSession.respondToApproval")[0]
 	if got["optionId"] != "allowForSession" || got["itemId"] != "it-1" || got["expectedRevision"] != float64(2) {
 		t.Fatalf("answer %v", got)
 	}
 	o.Set("working", "[]")
 	time.Sleep(200 * time.Millisecond)
-	if n := len(o.Fake.Params("agentSession.respondToApproval")); n != 1 {
+	if n := len(o.Answered("agentSession.respondToApproval")); n != 1 {
 		t.Errorf("answered %d times", n)
 	}
 }
@@ -433,7 +432,7 @@ func TestOrcaBridgeWithdrawsAnsweredCards(t *testing.T) {
 		defer hub.mu.Unlock()
 		return len(hub.cancels) == 1 && hub.cancels[0] == hub.asked[0].ID
 	})
-	if n := len(o.Fake.Params("agentSession.respondToApproval")); n != 0 {
+	if n := len(o.Answered("agentSession.respondToApproval")); n != 0 {
 		t.Errorf("answered %d times", n)
 	}
 }
@@ -450,14 +449,14 @@ func TestOrcaBridgeQuestionCard(t *testing.T) {
 	o.Set("blocked", `[{"itemId":"q-1","revision":1,"body":{"kind":"question","question":"Which tests?","options":[],
 "questions":[{"id":"qa","question":"Which tests?","multiSelect":true,"options":[{"id":"u","label":"Unit"},{"id":"e","label":"E2E"}]},
 {"id":"qb","question":"Where?","multiSelect":false,"options":[{"id":"s","label":"staging"}]}],"resolution":{"state":"pending"}}}]`)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Fake.Params("agentSession.respondToQuestion")) > 0 })
+	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToQuestion")) > 0 })
 	hub.mu.Lock()
 	ix := hub.asked[0]
 	hub.mu.Unlock()
 	if ix.Kind != proto.IxQuestion || len(ix.Questions) != 2 || !ix.Questions[0].MultiSelect || ix.Questions[0].Options[1].Label != "E2E" {
 		t.Fatalf("card %+v", ix)
 	}
-	got, _ := json.Marshal(o.Fake.Params("agentSession.respondToQuestion")[0]["answers"])
+	got, _ := json.Marshal(o.Answered("agentSession.respondToQuestion")[0]["answers"])
 	if want := `[{"optionIds":["u","e"],"questionId":"qa"},{"optionIds":[],"other":"staging-2","questionId":"qb"}]`; string(got) != want {
 		t.Fatalf("answers %s, want %s", got, want)
 	}
@@ -471,12 +470,8 @@ func TestOrcaBridgeOffersARefusedAnswerAgain(t *testing.T) {
 	hub.mu.Lock()
 	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow} }
 	hub.mu.Unlock()
-	var mu sync.Mutex
-	answers := 0
 	o.Fake.Handle("agentSession.respondToApproval", func(map[string]any) any {
-		mu.Lock()
-		defer mu.Unlock()
-		if answers++; answers == 1 {
+		if len(o.Answered("agentSession.respondToApproval")) == 1 {
 			return map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_revision_stale",
 				"message": "The request changed; answer it again."}}
 		}
@@ -484,7 +479,7 @@ func TestOrcaBridgeOffersARefusedAnswerAgain(t *testing.T) {
 	})
 	o.Set("blocked", orcaApproval)
 	waitFor(t, "the second card", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.asked) >= 2 })
-	waitFor(t, "the second answer in Orca", func() bool { return len(o.Fake.Params("agentSession.respondToApproval")) >= 2 })
+	waitFor(t, "the second answer in Orca", func() bool { return len(o.Answered("agentSession.respondToApproval")) >= 2 })
 	hub.mu.Lock()
 	first, second := hub.asked[0], hub.asked[1]
 	hub.mu.Unlock()
@@ -495,7 +490,7 @@ func TestOrcaBridgeOffersARefusedAnswerAgain(t *testing.T) {
 	o.Set("working", "[]")
 	polls := o.Fake.Count("worktree.ps")
 	waitFor(t, "a few more refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+3 })
-	if n := len(o.Fake.Params("agentSession.respondToApproval")); n != 2 {
+	if n := len(o.Answered("agentSession.respondToApproval")); n != 2 {
 		t.Errorf("answered %d times", n)
 	}
 }
@@ -515,8 +510,8 @@ func TestOrcaBridgeKeepsEveryAnswer(t *testing.T) {
 	hub.mu.Unlock()
 	o.Set("blocked", `[{"itemId":"q-5","revision":1,"body":{"kind":"question","question":"Question A?","options":[],"questions":[`+
 		strings.Join(qs, ",")+`],"resolution":{"state":"pending"}}}]`)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Fake.Params("agentSession.respondToQuestion")) > 0 })
-	got := o.Fake.Params("agentSession.respondToQuestion")[0]["answers"].([]any)
+	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToQuestion")) > 0 })
+	got := o.Answered("agentSession.respondToQuestion")[0]["answers"].([]any)
 	if len(got) != 5 {
 		t.Fatalf("%d answers: %v", len(got), got)
 	}

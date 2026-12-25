@@ -1,6 +1,7 @@
 package orcaisotest
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -30,6 +31,7 @@ type Chats struct {
 	Provider       string // the Claude chat's Claude session ("" before its first message)
 	Tabs           []any  // chat tabs beyond the listed chats' (session.tabs.listAll)
 	Journal        []any  // the Codex chat's journal rows
+	PersonOnly     bool   // answers to requests and permission modes are taken only in Orca's own apps (1.4.321 and later)
 }
 
 // fakeCursor is the history page's liveCursor.
@@ -150,14 +152,30 @@ func NewChats(t *testing.T) *Chats {
 		defer o.mu.Unlock()
 		return fakeTabsReply{Snapshots: []fakeTabsSnapshot{{Worktree: "repo::/w/app", Tabs: o.Tabs}}}
 	})
-	for _, m := range []string{"agentSession.send", "agentSession.cancel", "agentSession.setOption",
-		"agentSession.respondToApproval", "agentSession.respondToQuestion"} {
-		o.Fake.Handle(m, func(orcarttest.Params) any { return fakeOKValue{OK: true} })
+	for m, person := range map[string]string{"agentSession.send": "", "agentSession.cancel": "",
+		"agentSession.setOption":         "change agent session permission mode",
+		"agentSession.respondToApproval": "answer agent session prompts", "agentSession.respondToQuestion": "answer agent session prompts"} {
+		o.Fake.Handle(m, func(p orcarttest.Params) any {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			if o.PersonOnly && person != "" && (m != "agentSession.setOption" || p["key"] == "permissionMode") {
+				return orcarttest.Refuse("invalid_argument", "Only a person using Orca desktop or mobile can "+person+".")
+			}
+			return fakeOKValue{OK: true}
+		})
 	}
 	o.Fake.Handle("agentSession.reveal", func(p orcarttest.Params) any {
 		return fakeRevealReply{OK: true, SessionID: p["sessionId"].(string), WorkspaceID: "repo::/w/app", Agent: "claude", Readable: true}
 	})
 	return o
+}
+
+// Answered are the calls of method about the fake's chats, without the one that asks who may answer (orcart.TakesAnswers).
+func (o *Chats) Answered(method string) []orcarttest.Params {
+	return slices.DeleteFunc(o.Fake.Params(method), func(p orcarttest.Params) bool {
+		envelope, _ := p["envelope"].(orcarttest.Params)
+		return envelope["sessionId"] == orcart.NoSession
+	})
 }
 
 func (o *Chats) trees() {

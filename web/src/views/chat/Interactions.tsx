@@ -26,7 +26,7 @@ import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock, isNativeAsyncQuestion } from "../../lib/answer-target";
+import { answerBlock, cardToRead, isNativeAsyncQuestion } from "../../lib/answer-target";
 import { safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
 import { interactionAskLine } from "../../lib/inbox";
@@ -1711,6 +1711,8 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
 /** Under a card this page can't answer (#7497): why, and Live link where there is one. Its own chunk, loaded with the
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
+/** A card only another app takes the answer to (#41220), to read. Its own chunk, loaded with the first such card. */
+const CardToRead = lazyPage(() => import("./CardToRead").then((m) => m.CardToRead));
 
 function QueuedAnswerAction({ ix }: { ix: Interaction }) {
   const [sending, setSending] = useState(false);
@@ -1734,8 +1736,9 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const { pending, line } = usePendingLine(ix);
   // a card a task's supervisor holds is not the user's yet: what it asks, read-only, never its answers
   const held = supervisorHeld(ix);
-  // Pending answers, manager work and supervisor-held cards have their own status and controls.
-  const blockedReason = pending || managerWork || held ? null : block;
+  const toRead = !held && cardToRead(ix) !== undefined;
+  // Pending answers, manager work, supervisor-held cards and cards to read have their own status and controls.
+  const blockedReason = pending || managerWork || held || toRead ? null : block;
   useOwnerCardSeen(ix, !held);
   const renderer = useCardRenderer(ix.kind);
   const screenClose = !held && !renderer && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !ix.dialog?.held && !ix.dialog?.multi;
@@ -1752,6 +1755,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
       </p>
     </div>
   ) : held ? <SupervisorHeldCard key={ix.id} ix={ix} />
+    : toRead ? <PermissionCardFrame key={ix.id} ix={ix} loading={<Card kicker={t("chat-interactions.question")} title={cardLine(ix)} footer={null}><Loading /></Card>}><CardToRead ix={ix} /></PermissionCardFrame>
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "web_publish" ? (
@@ -1773,7 +1777,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
-  const disabled = pending || (!canApprove && !managerWork);
+  const disabled = pending || (!canApprove && !managerWork && !toRead);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
   // To decide's controls go over the card when it has no header for them, or when it cannot be answered here (its
@@ -1803,7 +1807,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
               </div>
             )}
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
-              <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
+              <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
