@@ -9,6 +9,13 @@
     <string name="spacepro_key_esc" translatable="false">Esc</string>
     <string name="spacepro_key_tab" translatable="false">Tab</string>
     <string name="spacepro_key_ctrl_c" translatable="false">Ctrl+C</string>
+    <string name="spacepro_key_ctrl_d" translatable="false">Ctrl+D</string>
+    <string name="spacepro_key_ctrl_l" translatable="false">Ctrl+L</string>
+    <string name="spacepro_key_ctrl_z" translatable="false">Ctrl+Z</string>
+    <string name="spacepro_key_up" translatable="false">↑</string>
+    <string name="spacepro_key_down" translatable="false">↓</string>
+    <string name="spacepro_key_left" translatable="false">←</string>
+    <string name="spacepro_key_right" translatable="false">→</string>
 
     <string name="spacepro_nav_assistant">Assistant</string>
     <string name="spacepro_nav_settings">Settings</string>
@@ -2436,4 +2443,35 @@
     <string name="spacepro_ports_demo_title_dashboard">Spatial Dashboard Preview</string>
     <string name="spacepro_ports_demo_title_api">Local API Docs</string>
     <string name="spacepro_ports_demo_title_app">Local Dev App</string>
+    <string name="spacepro_terminals_git_fetch">Fetch</string>
+    <string name="spacepro_terminals_git_pull">Pull</string>
+    <string name="spacepro_terminals_git_push">Push</string>
+    <string name="spacepro_terminals_fb_git_ok">Git command finished.</string>
+    <string name="spacepro_terminals_fb_agent_started">Agent started in pane.</string>
+    <string name="spacepro_terminals_err_invalid_launcher">Enter a valid launcher name (no spaces, max 64 characters).</string>
+    <string name="spacepro_terminals_err_launcher_unsupported">This launcher cannot be started inside an existing terminal pane on this computer.</string>
+    <string name="spacepro_terminals_git_push_prompt">Push local commits in %1$s to the remote branch?</string>
+    <string name="spacepro_terminals_git_push_confirm">Confirm Push</string>
+    <string name="spacepro_terminals_git_outcome_fetched">fetched</string>
+    <string name="spacepro_terminals_git_outcome_up_to_date">up to date</string>
+    <string name="spacepro_terminals_git_outcome_pulled">pulled</string>
+    <string name="spacepro_terminals_git_outcome_nothing_to_push">nothing to push</string>
+    <string name="spacepro_terminals_git_outcome_pushed">pushed</string>
+    <string name="spacepro_terminals_git_receipt_op_only">Git %1$s</string>
+    <string name="spacepro_terminals_git_receipt_title">Git %1$s · %2$s</string>
+    <string name="spacepro_terminals_run_agent">Run Agent</string>
+    <string name="spacepro_terminals_run_agent_placeholder">Launcher (e.g. claude)</string>
+    <string name="spacepro_terminals_run_agent_start">Start</string>
+    <string name="spacepro_terminal_zoom_out">−</string>
+    <string name="spacepro_terminal_zoom_in">+</string>
+    <string name="spacepro_terminal_zoom_reset">Reset zoom</string>
+    <string name="spacepro_terminal_find">Find</string>
+    <string name="spacepro_terminal_find_placeholder">Search output…</string>
+    <string name="spacepro_terminal_find_prev">Prev</string>
+    <string name="spacepro_terminal_find_next">Next</string>
+    <string name="spacepro_terminal_find_count">%1$d/%2$d</string>
+    <string name="spacepro_terminals_git_push_target_changed">The workspace branch or folder changed before pushing. Refresh and confirm again.</string>
+    <string name="spacepro_terminals_git_target_changed">The workspace or target pane changed before the Git action ran. Refresh and try again.</string>
+    <string name="spacepro_terminals_git_unavailable">Git actions are no longer available for this terminal host.</string>
+    <string name="spacepro_terminal_tools_toggle">Terminal tools</string>
 </resources>

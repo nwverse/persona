@@ -167,9 +167,6 @@ func (n *Node) desktopPlanReady(id string) bool {
 	return n.desktopNewFlow().PlanReady(id)
 }
 
-// desktopStartMode is the permission mode a new session of the app starts in for a start asking mode (#9350).
-func desktopStartMode(mode string) string { return desktop.StartMode(mode) }
-
 // stampDesktopMode writes mode as the permissionMode of the user lines of the transcript at path that name none. The
 // byte transform lives in node/agentexec/claude/desktop; the node supplies its atomic writer.
 func stampDesktopMode(path, mode string) error {

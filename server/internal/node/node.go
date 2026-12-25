@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
@@ -442,11 +443,11 @@ type Node struct {
 
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
-	ompDisk    *ompDiskState
+	ompDisk    *light.DiskStore
 	// ompFullIndex is the uncapped catalog of every omp session file (sessions.history and old stopped sessions);
 	// ompTranscripts caches the parsed pi-compatible JSONL of stopped omp sessions for session.items paging.
-	ompFullIndex   *ompFullIndex
-	ompTranscripts *ompTranscriptCache
+	ompFullIndex   *light.FullIndex
+	ompTranscripts *light.TranscriptCache
 	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
 	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
@@ -467,16 +468,12 @@ type Node struct {
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
 	usageRetried map[string]time.Time
 
-	// Antigravity automatic compaction. Policy and account reservations each
-	// own their synchronization. agyIdleMu protects per-session tracking.
+	// Antigravity automatic compaction. Policy, account reservations, and per-session
+	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
-	agyIdleMu         sync.Mutex
-	agyIdleClock      func() time.Time // nil uses time.Now (tests override per-node)
-	agyIdleSessions   map[string]*agyIdleState
-	agyIdleInFlight   int
-	agyAttemptSeq     uint64
-	pendingIxSessions map[string]bool
+	agyIdle           agy.IdleCompactor
+	pendingIxSessions atomic.Pointer[map[string]bool]
 	// adoptedFailures: failures a handover carried here, resumed once this connection's session state is loaded.
 	adoptedFailures []adoptedFailure
 	// fallbacks: each conversation's last model switch that answered, and the hold on it (assistant_fallback_hold.go).

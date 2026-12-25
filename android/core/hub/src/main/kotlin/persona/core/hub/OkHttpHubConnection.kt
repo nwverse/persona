@@ -1736,6 +1736,9 @@ class OkHttpHubConnection(
         var helloDeadline: Job? = null
     }
 
+    /** What the app itself says in its hello, beside what every app built on this connection does. */
+    internal val clientFeatures: Set<String> get() = config.clientFeatures
+
     private fun clientHello(features: Set<String>) = buildJsonObject {
         put("type", "client_hello")
         put("platform", "android")

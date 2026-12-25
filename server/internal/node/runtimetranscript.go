@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -368,9 +369,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
-		s.Queued = m.queue
-	}
+	runtimeextras.TranscriptQueue(s, m.queue)
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
 	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)

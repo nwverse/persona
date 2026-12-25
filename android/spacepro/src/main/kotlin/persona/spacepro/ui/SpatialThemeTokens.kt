@@ -108,6 +108,7 @@ object SpatialTokens {
     val MarkSize = 38.dp
     val ComposerInset = 8.dp
     val ReadingWidth = 780.dp
+    val TerminalToolbarMaxHeight = 220.dp
     val BodyFontSize = 17.sp
     val MetaFontSize = 14.sp
     val Heading5FontSize = 15.sp

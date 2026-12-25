@@ -264,6 +264,8 @@
   "terminal_unsupported": "このセッションではターミナルを利用できません。チャットを開いてください。",
   "engine_unsupported": "このコンピューターの{engine}ではこの操作はできません。更新すると使えるようになる場合があります。",
   "orca_unsupported": "この Orca のチャットではその操作はできないため、何も変更していません。",
+  "orca_queue_changed": "待機中のメッセージがその間に変わったため、何も変更していません。最新の状態を確認してから、もう一度お試しください。",
+  "orca_queue_taken": "このメッセージはすでに Agent に届いているため、取り消せません。",
   "launcher_incompatible": "このランチャーはこの種類の会話に対応していません。設定 › モデル構成で対応するランチャーを選んでください。",
   "runtime_launcher_switch_unsupported": "このセッションのランチャーは切り替えられません。別のランチャーを使うには、新しい会話を開始してください。",
   "assistant_agent_switch_new_conversation": "別の種類のエージェントに切り替えるには、新しい会話を開始してください。",

@@ -213,6 +213,11 @@ type SettingsView struct {
 	launcher string
 	// defaultPermissionMode is new conversations' permission mode ("": the built-in default).
 	defaultPermissionMode string
+	// permissionTier is the explicit unified global three-tier permission setting ("default", "auto",
+	// "bypassPermissions"), or "" when not yet configured (pre-unification rolling-upgrade state).
+	permissionTier string
+	// resolvedPermissionTier is the effective three-tier permission level always projected to clients.
+	resolvedPermissionTier string
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
 	limitFallbacks []string
 
@@ -228,6 +233,31 @@ type SettingsView struct {
 func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
 		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
+}
+
+// WithPermissionTier returns a copy of v carrying the explicit unified global three-tier permission setting
+// and optional resolved effective tier projected on wire responses.
+func (v SettingsView) WithPermissionTier(explicit string, resolved ...string) SettingsView {
+	v.permissionTier = explicit
+	if len(resolved) > 0 && resolved[0] != "" {
+		v.resolvedPermissionTier = resolved[0]
+	} else if explicit != "" {
+		v.resolvedPermissionTier = explicit
+	}
+	return v
+}
+
+// WirePermissionTier returns the effective three-tier permission value projected on /api/v1/model-config
+// when the unified tier is explicitly configured (or empty for pre-unification profiles so the wire
+// response stays strictly additive and backward-compatible).
+func (v SettingsView) WirePermissionTier() string {
+	if v.permissionTier == "" {
+		return ""
+	}
+	if v.resolvedPermissionTier != "" {
+		return v.resolvedPermissionTier
+	}
+	return v.permissionTier
 }
 
 // WithMainCompactWindow returns a copy of v carrying the global assistant.main_compact_window value.

@@ -96,7 +96,7 @@ func ReadOwners(d OwnerDeps, threads map[string]Thread) OwnerSet {
 				if procName[o.PID] == "" {
 					procName[o.PID] = o.ProcessName
 				}
-				if AppServerName(o.ProcessName) {
+				if appServerName(o.ProcessName) {
 					sharedByName[o.PID] = true
 				}
 			}
@@ -153,7 +153,7 @@ func ReadOwners(d OwnerDeps, threads map[string]Thread) OwnerSet {
 		if len(ids) == 0 {
 			continue
 		}
-		if sharedByName[pid] || IsSharedWriter(d.ProcessArgv, pid, procName[pid]) {
+		if sharedByName[pid] || isSharedWriter(d.ProcessArgv, pid, procName[pid]) {
 			set.Shared[pid] = ids
 			for _, id := range ids {
 				set.SharedThreads[id] = true
@@ -165,10 +165,13 @@ func ReadOwners(d OwnerDeps, threads map[string]Thread) OwnerSet {
 	return set
 }
 
-// IsSharedWriter reports whether pid is a shared app-server writer by name or argv.
-func IsSharedWriter(processArgv func(int) ([]string, error), pid int, processName string) bool {
-	if AppServerName(processName) {
+// isSharedWriter reports whether pid is a shared app-server writer by name or argv.
+func isSharedWriter(processArgv func(int) ([]string, error), pid int, processName string) bool {
+	if appServerName(processName) {
 		return true
+	}
+	if processArgv == nil {
+		return false
 	}
 	argv, err := processArgv(pid)
 	return err == nil && AppServerArgs(argv)

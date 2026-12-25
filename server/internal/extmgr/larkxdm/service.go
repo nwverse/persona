@@ -28,7 +28,24 @@ const (
 	guestBusy        = "guest_busy"
 )
 
+type topicRule struct {
+	Sender string `json:"sender_id"`
+	Allow  string `json:"allow"`
+	Deny   string `json:"deny"`
+}
+
+type guestPolicy struct {
+	Plain     bool        `json:"guest_dm_plain"`
+	Scope     string      `json:"guest_group_scope"`
+	Groups    []string    `json:"guest_groups"`
+	Excluded  []string    `json:"guest_excluded_groups"`
+	Allow     string      `json:"guest_topic_allow"`
+	Deny      string      `json:"guest_topic_deny"`
+	Overrides []topicRule `json:"guest_topic_overrides"`
+}
+
 type config struct {
+	policy           guestPolicy
 	enabled          bool
 	mode             string
 	senders          map[string]bool
