@@ -247,8 +247,8 @@ func TestOrcaChatListsWhatOrcaHolds(t *testing.T) {
 	r := runBridge(t, o, 20*time.Millisecond)
 	stays := func(what, chat string, listed ...string) {
 		t.Helper()
-		reads := o.Fake.Count("agentSession.history")
-		waitUntil(t, "a few more reads", func() bool { return o.Fake.Count("agentSession.history") >= reads+4 })
+		polls := o.Fake.Count("worktree.ps")
+		waitUntil(t, "a few refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+4 })
 		r.shows(t, codexChat, listed...)
 		answer, _ := r.ask(t, "session.items", map[string]any{"session_id": codexChat, "turns": 10})
 		var page struct{ Items []proto.Item }
@@ -263,6 +263,7 @@ func TestOrcaChatListsWhatOrcaHolds(t *testing.T) {
 			t.Fatalf("%s: the chat shows %q, want %q", what, shown, chat)
 		}
 	}
+	r.shows(t, codexChat, "first", "second")
 	q.End()
 	stays("Orca holds the first", "", "first", "second")
 	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_taken/orca_queue_taken" {
@@ -487,7 +488,8 @@ func TestOrcaChatSendsTheNextNow(t *testing.T) {
 }
 
 // While the message sent now is still on its way, sending the next, or one for the turn, stops nothing: a stop would put it
-// back in the queue. With nothing behind it there is nothing more to do.
+// back in the queue. With nothing behind it there is nothing more to do. Those Orca holds stay listed until the agent has
+// them.
 func TestOrcaChatStopsNothingForAMessageOnItsWay(t *testing.T) {
 	o := orcaisotest.NewChats(t)
 	q := o.Queue(codexChat, orcart.SteerQueue)
@@ -497,16 +499,18 @@ func TestOrcaChatStopsNothingForAMessageOnItsWay(t *testing.T) {
 	q.Hold()
 	r := runBridge(t, o, 20*time.Millisecond)
 	r.shows(t, codexChat, "one", "two")
-	for _, waits := range [][]string{{"two"}, {}, {}} {
+	for range 3 { // the first, the second, and with none left
 		if answer, refused := r.ask(t, "session.queue.send_now", map[string]any{"session_id": codexChat}); answer != `{"sent":true}` {
 			t.Fatalf("answers %s %q", answer, refused)
 		}
-		r.shows(t, codexChat, waits...)
+	}
+	if waits := q.Waiting(); len(waits) != 0 {
+		t.Fatalf("%v still wait", waits)
 	}
 	if answer, refused := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": "three", "client_msg_id": "m-1", "steer": true}); answer != `{"ok":true,"queued":true}` {
 		t.Fatalf("a steer answers %s %q", answer, refused)
 	}
-	r.shows(t, codexChat, "three")
+	r.shows(t, codexChat, "one", "two", "three")
 	if stops, sent := o.Fake.Count("agentSession.cancel"), o.Fake.Count("agentSession.queuedMessageSend"); stops != 1 || sent != 2 {
 		t.Fatalf("%d stops and %d sent for two messages", stops, sent)
 	}
@@ -514,6 +518,7 @@ func TestOrcaChatStopsNothingForAMessageOnItsWay(t *testing.T) {
 	if got := q.Got(); !slices.Equal(got, []string{"one", "two"}) {
 		t.Fatalf("the agent got %v", got)
 	}
+	r.shows(t, codexChat, "three")
 }
 
 // A message sent to a chat at rest is on its way until the agent has it, and a stop would keep it from the agent for good
