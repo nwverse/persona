@@ -1,6 +1,6 @@
 // The right-hand panel next to the page (docs/web/web.md "Side panels"): one at a time, chosen in lib/panel.ts.
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../../../lib/panel";
 import { panelReturns } from "../../../lib/panel-memory-session";
 import { focusPageFallback, isTextField, pageOpener } from "../../../lib/page-focus";
@@ -10,7 +10,7 @@ import { activeComposer } from "../../../lib/link-more";
 import { focusables, returnFocus, trapTabIn } from "../../../ui/overlay";
 import { CHAT_MIN, PANEL_MIN, useLayout, type Layout } from "../../../lib/layout";
 import { navigate } from "../../../lib/router";
-import { sameValue } from "../../../lib/stable-lines";
+import { useCachedExternalValue, useTrackedScope } from "../../use-controlled-values";
 import { cx, IconButton, Loading } from "../../../ui/atoms";
 import { usePanelMotion } from "../../../ui/use-panel-motion";
 import { ResizeHandle } from "../../../ui/ResizeHandle";
@@ -56,7 +56,6 @@ const PinnedMessagePanel = lazy(() => import("../../chat/PinnedMessagePanel"));
 
 const WIDTH_KEY = "persona.panelWidth";
 const DEFAULT_WIDTH = 600;
-const noopSubscribe = () => () => {};
 // the panel's least and the conversation's least beside it live with the shell's other widths (lib/layout.ts)
 export { CHAT_MIN };
 
@@ -217,65 +216,6 @@ function readInitialWidth(deps: SidePanelDeps | undefined): number {
   } catch {
     return fallback;
   }
-}
-
-function useTrackedScope(
-  source: string | (() => string) | undefined,
-  subscribe: ((listener: () => void) => () => void) | undefined,
-) {
-  const isGetter = typeof source === "function";
-  const read = useCallback(() => (typeof source === "function" ? source() : (source ?? "")), [source]);
-  const committedRef = useRef<{ value: string; version: number } | null>(null);
-  const snapRef = useRef<{ value: string; version: number } | null>(null);
-  const sub = useCallback((listener: () => void) => {
-    if (!subscribe || !isGetter) return noopSubscribe();
-    return subscribe(() => {
-      const next = read();
-      const cur = committedRef.current;
-      if (!cur || next !== cur.value) {
-        committedRef.current = { value: next, version: (cur?.version ?? 0) + 1 };
-      }
-      listener();
-    });
-  }, [subscribe, isGetter, read]);
-  const getSnapshot = useCallback(() => {
-    const next = read();
-    const cur = committedRef.current;
-    if (cur && next === cur.value) return cur;
-    const nextVersion = cur ? cur.version + 1 : 0;
-    if (snapRef.current && snapRef.current.value === next && snapRef.current.version === nextVersion) {
-      return snapRef.current;
-    }
-    snapRef.current = { value: next, version: nextVersion };
-    return snapRef.current;
-  }, [read]);
-  const snap = useSyncExternalStore(sub, getSnapshot, getSnapshot);
-  useLayoutEffect(() => {
-    committedRef.current = snap;
-  }, [snap]);
-  const readToken = useCallback(() => {
-    const cur = read();
-    const committed = committedRef.current;
-    return committed && committed.value === cur ? `${committed.version}:${cur}` : `drift:${cur}`;
-  }, [read]);
-  return { value: snap.value, token: `${snap.version}:${snap.value}`, readToken };
-}
-
-function useCachedExternalValue<T>(
-  source: T | (() => T) | undefined,
-  subscribe: ((listener: () => void) => () => void) | undefined,
-): T | undefined {
-  const cache = useRef<{ has: boolean; value: T | undefined }>({ has: false, value: undefined });
-  const getSnapshot = useCallback((): T | undefined => {
-    const next = typeof source === "function" ? (source as () => T)() : source;
-    if (cache.current.has && sameValue(cache.current.value, next)) {
-      return cache.current.value;
-    }
-    cache.current = { has: true, value: next };
-    return next;
-  }, [source]);
-  const sub = subscribe && typeof source === "function" ? subscribe : noopSubscribe;
-  return useSyncExternalStore(sub, getSnapshot, getSnapshot);
 }
 
 function DefaultPanelBridge({ render }: { render: (panel: Panel | null) => ReactNode }) {
