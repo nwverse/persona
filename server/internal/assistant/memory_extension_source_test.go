@@ -814,8 +814,12 @@ func TestMemoryStandingOutwardSkipsSource(t *testing.T) {
 func TestLongContextOffAndSharedDeadline(t *testing.T) {
 	s, _, st, _ := memoryAssembleService(t)
 	s.memoryEntries = &memEntrySource{}
-	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.Leaders = []string{"qa-lead"} })
+	setSettings(t, s, func(v *Settings) { v.Main = "qa-main" })
+	spaceSupervised(s, "qa-space", "qa-lead")
 	ctx := t.Context()
+	if !s.supervisionRoleOf(ctx, "qa-lead").IsLeader() {
+		t.Fatal("the lead has no active seat")
+	}
 	tools := func() string {
 		data, err := json.Marshal(s.sessionMCPTools(ctx, "qa-machine", "worker", false, false))
 		if err != nil {

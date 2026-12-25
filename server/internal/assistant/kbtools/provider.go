@@ -53,21 +53,14 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 }
 
 // Primary reads share the transport, validation and ordering contract. Search
-// may use a partial result, automatic facts and worker grants fail closed.
-type primaryRead uint8
-
-const (
-	searchRead primaryRead = iota
-	mainRead
-	workerRead
-)
-
-func recallPrimary(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, private bool, plan primaryRead) (memoryapp.Merged, bool) {
+// may use a partial result. Automatic facts and worker grants are strict: a
+// failed, unmatched or dropped page refuses the whole read.
+func recallPrimary(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, private, strict bool) (memoryapp.Merged, bool) {
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {
 		return memoryapp.Merged{}, false
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
-	if plan != searchRead {
+	if strict {
 		bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
 	}
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, private)
@@ -76,11 +69,11 @@ func recallPrimary(ctx context.Context, reader memorySearchReader, p wire.Memory
 	}
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {
-		if plan != searchRead && (r.Err != nil || !r.SceneMatched || len(r.Drops) > 0 || len(r.Pages) == 0 || slices.ContainsFunc(r.Pages, func(page wire.MemoryEntriesResult) bool { return !page.Tagged })) {
+		if strict && (r.Err != nil || !r.SceneMatched || len(r.Drops) > 0 || len(r.Pages) == 0 || slices.ContainsFunc(r.Pages, func(page wire.MemoryEntriesResult) bool { return !page.Tagged })) {
 			return memoryapp.Merged{}, false
 		}
 		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
 	}
 	merged := memoryapp.MergeSearchSources(sources)
-	return merged, plan == searchRead || merged.Tagged() && len(merged.SemanticDrops()) == 0
+	return merged, !strict || merged.Tagged() && len(merged.SemanticDrops()) == 0
 }

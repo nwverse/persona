@@ -72,7 +72,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 		return nil
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
-	merged, ok := recallPrimary(ctx, reader, params, true, mainRead)
+	merged, ok := recallPrimary(ctx, reader, params, true, true)
 	if !ok {
 		return nil
 	}

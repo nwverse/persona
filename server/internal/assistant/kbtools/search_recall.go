@@ -96,7 +96,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if topic, _ := ctx.Value(memoryTopicKey{}).(string); guest == "" && topic != "" {
 		params.Projects = []string{topic}
 	}
-	merged, ok := recallPrimary(readCtx, reader, params, includeAssistantOnly, searchRead)
+	merged, ok := recallPrimary(readCtx, reader, params, includeAssistantOnly, false)
 	if !ok {
 		return nil
 	}
