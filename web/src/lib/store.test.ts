@@ -707,8 +707,8 @@ describe("the closed window is read together with the open list", () => {
   });
   type Lists = Record<string, { open: string[]; closed: string[] }>;
   /** A hub whose managers hold lists. Every read answers what they hold when it arrives; an open one waits for its turn. */
-  function hub(lists: Lists) {
-    const sent: string[] = [], turns: (() => void)[] = [], away = new Set<string>(), unlisted = new Set<string>();
+  function hub(lists: Lists, limit = 200) {
+    const sent: string[] = [], turns: ((failed: boolean) => void)[] = [], away = new Set<string>(), unlisted = new Set<string>();
     const counts = (ids: string[]) => ({
       open: ids.reduce((n, id) => n + (lists[id]?.open.length ?? 0), 0), closed: ids.reduce((n, id) => n + (lists[id]?.closed.length ?? 0), 0), needs_you: 0,
     });
@@ -718,9 +718,11 @@ describe("the closed window is read together with the open list", () => {
       const manager = new Headers(init?.headers).get("X-Persona-Manager") ?? "";
       sent.push(filter === "active" ? "open" : `closed ${manager}`);
       if (filter === "active") {
-        await new Promise<void>((turn) => turns.push(turn));
-        const ids = Object.keys(lists).filter((id) => !away.has(id) && !unlisted.has(id));
-        return Response.json({ tasks: ids.flatMap((id) => lists[id].open.map((t) => row(t, id))), counts: counts(ids) }, { headers: { "X-Persona-Tasks-Owner-Rows": "1" } });
+        if (await new Promise<boolean>((turn) => turns.push(turn))) return Response.json({ error: "failed" }, { status: 502 });
+        const ids = Object.keys(lists).filter((id) => !away.has(id) && !unlisted.has(id)), from = Number(u.searchParams.get("cursor") ?? 0);
+        const open = ids.flatMap((id) => lists[id].open.map((t) => row(t, id)));
+        return Response.json({ tasks: open.slice(from, from + limit), counts: counts(ids), ...(open.length > from + limit ? { next_cursor: String(from + limit) } : {}) },
+          { headers: { "X-Persona-Tasks-Owner-Rows": "1" } });
       }
       if (away.has(manager)) return Response.json({ error: "away" }, { status: 502 });
       return Response.json({ tasks: (lists[manager]?.closed ?? []).map((t) => row(t, manager, "done")), next_cursor: `older-${manager}`, counts: counts([manager]) },
@@ -729,14 +731,20 @@ describe("the closed window is read together with the open list", () => {
     const settle = () => new Promise((r) => setTimeout(r, 0));
     return {
       sent, away, unlisted,
-      /** One refresh: what is sent before the open list answers, and what after. */
-      async read(meanwhile = () => {}) {
+      /** One refresh: what is sent before the open list answers, and what after. meanwhile happens before its page of that
+       *  number answers. */
+      async read(meanwhile = () => {}, page = 0, failed = false) {
         sent.length = 0;
         const done = refreshTodos();
-        await settle();
-        const before = [...sent];
-        meanwhile();
-        turns.shift()!();
+        let before: string[] = [];
+        for (let i = 0; ; i += 1) {
+          await settle();
+          if (i === 0) before = [...sent];
+          const turn = turns.shift();
+          if (!turn) break;
+          if (i === page) meanwhile();
+          turn(failed);
+        }
         await done;
         return { before: before.sort(), after: sent.slice(before.length).sort() };
       },
@@ -784,14 +792,34 @@ describe("the closed window is read together with the open list", () => {
     expect(shown()).toEqual(["t1", "t2", "t3"]);
   });
 
-  it("reads again when a task closes between the two answers, so that it is in one of them", async () => {
-    const lists: Lists = { assistant: { open: ["t1", "t2"], closed: [] } };
+  it.each<[string, Lists["a"]]>([
+    ["closes", { open: ["t1"], closed: ["t2", "t0"] }],
+    ["closes and another is made", { open: ["t1", "t3"], closed: ["t2", "t0"] }],
+    ["closes and a closed one is deleted", { open: ["t1"], closed: ["t2"] }],
+  ])("reads again when, between the two answers, a task %s", async (_, then) => {
+    const lists: Lists = { assistant: { open: ["t1", "t2"], closed: ["t0"] } };
     const h = hub(lists);
     await h.read();
-    const reads = await h.read(() => { lists.assistant = { open: ["t1"], closed: ["t2"] }; });
-    expect(reads).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant"] });
-    expect(shown()).toEqual(["t1", "t2"]);
+    expect(await h.read(() => { lists.assistant = then; })).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant"] });
+    expect(shown()).toEqual([...then.open, ...then.closed].sort());
     expect(getState().todos.find((t) => t.id === "t2")?.phase).toBe("done");
+  });
+
+  it("reads again when a task closes while the open list is read page by page", async () => {
+    const lists: Lists = { assistant: { open: ["t1", "t2", "t3"], closed: [] } };
+    const h = hub(lists, 2);
+    await h.read();
+    expect(await h.read()).toEqual({ before: ["closed assistant", "open"], after: ["open"] });
+    expect(await h.read(() => { lists.assistant = { open: ["t1", "t2"], closed: ["t3"] }; }, 1)).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant", "open"] });
+    expect(shown()).toEqual(["t1", "t2", "t3"]);
+  });
+
+  it("asks for the open list alone after one that failed", async () => {
+    const h = hub({ assistant: { open: ["t1"], closed: ["t0"] } });
+    await h.read();
+    await h.read(undefined, 0, true).catch(() => {});
+    expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant"] });
+    expect(shown()).toEqual(["t0", "t1"]);
   });
 
   it("asks a manager that does not answer once a refresh, after the open list, until it is back", async () => {

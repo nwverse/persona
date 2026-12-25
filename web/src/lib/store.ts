@@ -2519,7 +2519,6 @@ interface TodosRead {
 
 /** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
 async function readTodosLegacy(dedupe: boolean, kept: { etag: string } | null, owner: string): Promise<TodosRead> {
-  lastClosedWindows = null; // this hub does not answer by domains
   let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
@@ -2702,8 +2701,9 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
   const cards: WaitingCard[] = [];
   let counts: DomainTasksPage["counts"];
-  const early = lastClosedWindows?.owner === owner && lastClosedWindows.roster && lastClosedWindows.roster === rosterManagers()
-    ? readClosedWindows(lastClosedWindows.managers, dedupe) : undefined;
+  const last = lastClosedWindows;
+  lastClosedWindows = null; // until this read has gone well too
+  const early = last?.owner === owner && last.roster && last.roster === rosterManagers() ? readClosedWindows(last.managers, dedupe) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
@@ -2737,7 +2737,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
     if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
     if (Array.isArray(pageBody.cards)) cards.push(...pageBody.cards);
-    if (page === 0) counts = pageBody.counts;
+    counts = pageBody.counts; // of the whole list, as of the page read last
     cursor = pageBody.next_cursor;
     if (!cursor) break;
   }
