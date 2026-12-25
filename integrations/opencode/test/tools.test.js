@@ -190,6 +190,86 @@ test("a visitor's conversation without tools of its own is refused, and OpenCode
   assert.deepEqual(await f.used(given), [['process', true]], 'once they can')
 })
 
+test("a visitor's conversation asked for before the node has answered hello runs behind what the node says", { timeout: 200_000 }, async (t) => {
+  const f = await fixture(t), { node } = f
+  f.works()
+  // The node comes back: its requests arrive before its answer to hello.
+  const again = async (method, params) => {
+    const hello = Promise.withResolvers(), { hellos, peer } = node
+    node.holdHello = hello.promise
+    peer.close()
+    await until('its hello', () => node.hellos > hellos)
+    const p = [...node.peers].find((p) => !p.closed), done = p.call(method, { cwd: join(f.home, 'work'), session_id: given, ...params })
+    done.catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    return { p, done, hello }
+  }
+  const gone = await again('session.start', { assistant: true })
+  gone.p.close()
+  await assert.rejects(gone.done)
+  gone.hello.resolve()
+  await until('it is back', () => node.peer && !node.peer.closed)
+  assert.deepEqual([f.fronts, f.loads, f.companion.live.has(given)], [[], [], false], 'a node that goes before it answers')
+  for (const [method, params] of [['session.start', { assistant: true }], ['session.send', { text: 'probe' }]]) {
+    f.fronts.length = 0
+    const { done, hello } = await again(method, params)
+    assert.deepEqual(f.fronts, [])
+    hello.resolve()
+    await done
+    const s = f.companion.live.get(given)
+    await until('the turn', () => !s.running && !s.queued, 40_000)
+    assert.deepEqual(f.fronts, [given], method)
+    await f.companion.assistantWorkers.discard(s.worker)
+  }
+  if (process.platform !== 'linux') return
+  node.visitorRun = () => []
+  await assert.rejects(node.peer.call('session.send', { session_id: given, text: 'probe' }), refused, 'nothing to run it behind')
+})
+
+test("messages of a visitor whose tools have ended are each refused, also while the conversation loads", { timeout: 200_000 }, async (t) => {
+  const f = await fixture(t), call = (method, params) => f.node.peer.call(method, { session_id: given, ...params })
+  const asked = () => readFileSync(join(f.home, 'record'), 'utf8').split('\n').filter((l) => /session\/prompt/.test(l)).length
+  f.works()
+  await f.start({ session_id: given })
+  const s = f.companion.live.get(given)
+  const ended = async () => {
+    rmSync(f.program)
+    const { toolsPid } = s
+    process.kill(toolsPid, 'SIGKILL')
+    await until('its tools end', () => { try { process.kill(toolsPid, 0) } catch { return true } })
+  }
+  // Holds the next call of name to OpenCode until let go.
+  const hold = (name) => {
+    const { acp } = s.worker, was = acp[name], entered = Promise.withResolvers(), go = Promise.withResolvers()
+    acp[name] = async (...args) => { acp[name] = was; entered.resolve(); await go.promise; return was.apply(acp, args) }
+    return { entered: entered.promise, go: go.resolve }
+  }
+  await ended()
+  let held = hold('resumeSession')
+  const both = [call('session.send', { text: 'probe' }).catch((e) => e)]
+  await held.entered
+  both.push(call('session.send', { text: 'probe' }).catch((e) => e))
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  held.go()
+  for (const error of await Promise.all(both)) assert.ok(refused(error), String(error?.code))
+
+  f.works()
+  await f.companion.assistantWorkers.discard(s.worker)
+  const { acquire } = f.companion.assistantWorkers
+  let modes
+  f.companion.assistantWorkers.acquire = async (...args) => { const worker = await acquire(...args); modes ??= hold('setConfigOption'); return worker }
+  const changed = call('session.modes', { permission_mode: 'default' })
+  await until('its load', () => modes)
+  await modes.entered
+  await ended()
+  const later = call('session.send', { text: 'probe' }).catch((e) => e)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  modes.go()
+  await changed
+  assert.ok(refused(await later), 'a load under way does not hide it')
+  assert.deepEqual([asked(), f.node.toolCalls.length], [0, 0])
+})
+
 test('where a caller cannot be told, a visitor is refused', { timeout: 60_000 }, async (t) => {
   const f = await fixture(t, 'win32')
   f.works()

@@ -400,7 +400,10 @@ export function createOpencodeCompanion(options = {}) {
     async create(worker, session) {
       const config = { ...acpOptions, args: privateAcpArgs(acpOptions.args), processGroup: true }
       let allocated
-      if (isGiven(session?.id)) config.before = await rt.visitorRun(session.id)
+      if (isGiven(session?.id)) {
+        config.before = await rt.visitorRun(session.id)
+        if (process.platform === 'linux' && !config.before?.length) throw noVisitor()
+      }
       try {
         if (session && !session.mcpRoute && !ownTools) {
           session.mcpRoute = allocated = await mcpProxy.allocate({ session, sessionId: session.id, assistant: true })
@@ -1991,8 +1994,7 @@ export function createOpencodeCompanion(options = {}) {
 
   // Loads s for a message, again when its tools have ended.
   function loadWithTools(s, acp, options) {
-    if (s.assistant && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0
-    return ensureLoaded(s, acp, options)
+    return ensureLoaded(s, acp, { ...options, tools: true })
   }
 
   // Loads of one conversation follow one another, so each sees what the one before it left.
@@ -2001,12 +2003,13 @@ export function createOpencodeCompanion(options = {}) {
     return s.loading = s.loading.catch(() => {}).then(() => loadOnce(s, acp, options))
   }
 
-  async function loadOnce(s, acp, { isCancelled } = {}) {
+  async function loadOnce(s, acp, { isCancelled, tools } = {}) {
     if (acp === sharedAcp) cancelAcpIdleStop()
     const initialized = await acp.ensureStarted()
     assertSessionOpen(s.id)
     if (isCancelled?.()) return
     verifyWorkerPolicy(s, initialized)
+    if (tools && s.assistant && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0
     if (!s.rotating && s.loadedGeneration === acp.generation && acp.loadedSessions.has(s.native)) return
     const desiredMode = s.mode
     if (!s.mcpRoute && !(s.assistant && ownTools)) {
@@ -2582,8 +2585,8 @@ export function createOpencodeCompanion(options = {}) {
       const isCompact = images.length === 0 && isCompactCommand(rawPromptText)
       const promptText = isCompact ? rawPromptText.trim() : rawPromptText
 
-      // A visitor is told why at once, before the message is taken.
-      if (isGiven(id) && !wasBusy) await loadWithTools(s, acp)
+      // A visitor is told why at once, before the message is taken: also of one that comes while another is looked at.
+      if (isGiven(id) && !s.running) await loadWithTools(s, acp)
 
       // Validate model/mode/effort upfront when idle so invalid requests fail immediately instead of asynchronously.
       if (!wasBusy) {
