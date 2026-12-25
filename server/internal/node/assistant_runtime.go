@@ -1258,9 +1258,6 @@ func (n *Node) assistantRuntimeSkillsForSend(cwd string) {
 func (n *Node) assistantRuntimeSkills(cwd string) {
 	nodeassistant.AssistantRuntimeSkills(w123GateDeps{n}, cwd)
 }
-func (n *Node) restoreAssistantInstructionFallback(cwd string) {
-	nodeassistant.RestoreInstructionFallback(w123GateDeps{n}, cwd)
-}
 
 // gateScript finds a command gate's skill in this runtime view, the owner's skills, or the main assistant.
 func (n *Node) gateScript(cwd string, g *proto.CommandGate) string {
@@ -1280,9 +1277,6 @@ func (n *Node) gateTool(name string) *proto.CommandGate {
 func (n *Node) gateTools() []proto.Tool {
 	return nodeassistant.GateTools(w123GateDeps{n})
 }
-func gateToolSchema(g proto.CommandGate) json.RawMessage {
-	return nodeassistant.GateToolSchema(g)
-}
 
 // assistantGateTool runs a gated command for an assistant conversation on a runtime: the gate decides first, as for a
 // Bash call of Claude's or a local assistant_environment runtime's (larkCheckOutcome: reads go, writes are confirmed on
@@ -1290,9 +1284,6 @@ func gateToolSchema(g proto.CommandGate) json.RawMessage {
 // skill's script runs here with the gate's credentials in its environment only.
 func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
 	return nodeassistant.AssistantGateTool(ctx, w123GateDeps{n}, g, session, raw)
-}
-func appendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) proto.ToolResult {
-	return nodeassistant.AppendEditedExecutionErrorNotice(res, editedText)
 }
 
 // gateToolDenyResult maps a non-allow larkCheckOutcome to an MCP tool result, keeping detached pending cards as

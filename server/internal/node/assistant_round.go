@@ -176,9 +176,6 @@ func (p *assistantProc) workingLocked() bool {
 func (p *assistantProc) onlyTerminalsLocked() bool {
 	return nodeassistant.W123RoundOnlyTerminalsLocked(w123RoundProc{p})
 }
-func (p *assistantProc) workingBesidesTasksLocked() bool {
-	return nodeassistant.W123RoundWorkingBesidesLocked(w123RoundProc{p})
-}
 
 // workWord says, for a log line, what keeps p working (workingLocked): its turn, its background tasks, a compaction or
 // a message Claude Code holds.
