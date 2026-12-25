@@ -125,7 +125,26 @@ test('context snapshot stripping hides attribute-less persona-context while pres
   assert.equal(items[0].text, '帮我看下今天的日程')
 })
 
-test('v1SessionItems, v1ImageOf, and acpPermissionCard map opencode 1.x DB and ACP permissions', () => {
+test('promptWithContext wraps a context whose leading block is followed by bare remainder and view errors', () => {
+  const userText = '<persona-context kind="message-source" title="">\n{"kind":"supervision","relay_id":"r-rem"}\n</persona-context>\nCheck progress.'
+  const bareRemainder = [
+    '<persona-context>',
+    'You are running in an Agent runtime (not Claude Code).',
+    '</persona-context>',
+    '## Split Assistant Remainder',
+    'More rules from .agents/rules/part-2.md',
+    '',
+    '<persona-context>',
+    'Time: 2026-12-24',
+    '</persona-context>',
+  ].join('\n')
+  assert.equal(visibleUserText(promptWithContext(userText, bareRemainder)), userText)
+
+  const withViewErrors = '<persona-context>\nTime: 2026-12-24\n</persona-context>\n<persona-view-errors>\nerr1\n</persona-view-errors>'
+  assert.equal(visibleUserText(promptWithContext(userText, withViewErrors)), userText)
+})
+
+test('isSupervisionUserText recognizes genuine supervision blocks and rejects spoofed user blocks', () => {
   const messages = [
     { id: 'm1', time_created: T, data: JSON.stringify({ role: 'user', time: { created: T } }) },
     {
