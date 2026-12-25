@@ -472,7 +472,12 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       matchesDisplayedPinnedConversation(filed, pinnedChats, assistantMachine),
     [pinnedChats, assistantMachine],
   );
-  const inNoGroup = (c: Session) => autoOrigin(c, assistant?.background_supervisor, taskChats) === "task";
+  const inNoGroup = (c: Session) =>
+    !assistant?.recent_task_chats && autoOrigin(c, assistant?.background_supervisor, taskChats) === "task"
+      ? "task"
+      : pinnedChats.some((p) => p.session_id === c.session_id && p.machine_id === c.machine_id)
+        ? "pinned"
+        : undefined;
   const groups = useSidebarGroups(assistant, groupList, groupableChats, undefined, inNoGroup);
   // The groups a drag can reach are the ones drawn in this block. Recent sorted by time keeps its order but still gives and
   // takes chats; under their projects in the Agents block, chats only change places.
