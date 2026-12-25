@@ -1003,7 +1003,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 							return
 						}
 						inCard := in
-						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
 						inCard.Text = wire
 						missingDec, dialectRes := frozen.EffectiveAnnotations(applied)
 						ix, op, _ := buildCard(baseCtx, inCard, prepCard, applied, prepared.EditableText, missingDec, dialectRes, frozen.EffectivePreSendWarnings(applied), fixedCreatedAt, nil, nil)
@@ -1032,12 +1032,12 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				if freshID {
 					a.ID = "ix_" + randomHex(6)
 				}
+				preSendWarnings = s.outboundComposers().FallbackMissingRefWarnings(asyncReq)
 			} else {
 				unlockOrigin()
 				frozen := s.outboundComposers().ComposeSync(ctx, asyncReq)
-				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
-				missingDecision, dialectResidual = frozen.EffectiveAnnotations(composedApplied)
-				preSendWarnings = frozen.EffectivePreSendWarnings(composedApplied)
+				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+				missingDecision, dialectResidual, preSendWarnings = frozen.EffectiveCardSignals(composedApplied)
 			}
 		}
 	}

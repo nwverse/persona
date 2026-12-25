@@ -3,6 +3,7 @@ package tuisubmit
 import (
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -10,6 +11,7 @@ import (
 )
 
 type Translator struct {
+	pending          atomic.Pointer[firstOutput]
 	busy, apiPending bool // apiPending: main-thread request waits; start preserves it, explicit local commands clear
 	version          string
 	messages         map[string]bool // assistant message ids whose message_start went out
@@ -85,7 +87,7 @@ func (t *Translator) Row(line []byte) []map[string]any {
 			}
 			if !r.Meta && b.Type == "text" && strings.HasPrefix(text, "[Request interrupted by user") {
 				t.interruptAt.Observe(r.Timestamp) // transcript time, not the node's read time (#33624 R2-Q3)
-				return t.end("Request interrupted by user", false)
+				return t.end("Request interrupted by user", false, r.Timestamp)
 			}
 		}
 		if r.Meta {
@@ -96,8 +98,15 @@ func (t *Translator) Row(line []byte) []map[string]any {
 				return nil // within a turn
 			}
 		}
+		t.observePrompt(line, &r)
 		return t.start()
+	case "attachment":
+		t.observePrompt(line, &r)
 	case "assistant":
+		at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
+		if r.APIError && !r.Meta {
+			t.releasePrompt(at)
+		}
 		if r.Message.Model == "<synthetic>" {
 			blocks := r.blocks()
 			if len(blocks) == 1 && blocks[0].Type == "text" && nativetranscript.ReplyPlaceholder(blocks[0].Text) {
@@ -105,7 +114,6 @@ func (t *Translator) Row(line []byte) []map[string]any {
 			}
 		}
 		out := t.start()
-		at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
 		if !at.Before(t.apiRequestAt) {
 			t.apiPending = false
 		}
@@ -116,6 +124,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 				"message": map[string]any{"model": r.Message.Model, "usage": map[string]any{"input_tokens": u.Input, "cache_read_input_tokens": u.CacheRead, "cache_creation_input_tokens": u.CacheCreate}}}})
 		}
 		for _, b := range r.blocks() {
+			if !r.Meta && r.Message.Model != "<synthetic>" && (b.Type == "tool_use" || b.Type == "text" && strings.TrimSpace(b.Text) != "" && !nativetranscript.ReplyPlaceholder(b.Text)) {
+				t.releasePrompt(at)
+			}
 			if b.Type != "text" || b.Text == "" {
 				continue
 			}
@@ -130,7 +141,7 @@ func (t *Translator) Row(line []byte) []map[string]any {
 		case "compact_boundary":
 			return []map[string]any{{"type": "system", "subtype": "compact_boundary", "compact_metadata": map[string]any{"post_tokens": r.Compact.Post}}}
 		case "turn_duration":
-			return t.end(t.lastText, t.apiError)
+			return t.end(t.lastText, t.apiError, r.Timestamp)
 		}
 	}
 	return nil
@@ -148,7 +159,9 @@ func (t *Translator) start() []map[string]any {
 	return []map[string]any{init}
 }
 
-func (t *Translator) end(text string, failed bool) []map[string]any {
+func (t *Translator) end(text string, failed bool, timestamp string) []map[string]any {
+	at, _ := time.Parse(time.RFC3339Nano, timestamp)
+	t.releasePrompt(at)
 	if !t.busy {
 		return nil
 	}
@@ -167,7 +180,7 @@ func (t *Translator) Idle() []map[string]any {
 	if t.apiPending {
 		return nil
 	}
-	return t.end(t.lastText, t.apiError)
+	return t.end(t.lastText, t.apiError, "")
 }
 
 func (t *Translator) Undeliverable(note string) []map[string]any {
@@ -175,7 +188,7 @@ func (t *Translator) Undeliverable(note string) []map[string]any {
 		t.undelivered = note
 		return nil
 	}
-	return append(t.start(), t.end(note, true)...)
+	return append(t.start(), t.end(note, true, "")...)
 }
 
 func (t *Translator) Busy() bool { return t.busy }

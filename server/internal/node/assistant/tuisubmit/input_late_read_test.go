@@ -3,6 +3,7 @@
 package tuisubmit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -352,4 +353,85 @@ func TestTUIEarlierAttemptTurnsOutRead(t *testing.T) {
 			t.Fatalf("%d entries, %d earlier attempts, want 1 and %d", len(j.inputs), got, earlierKeep)
 		}
 	})
+}
+
+// Message B waits while message A was sent before it and again after it. Only a send of A that was read, and is newer
+// than B, keeps B from going in.
+func TestTUIOrderGoesByTheSendThatWasRead(t *testing.T) {
+	first := func(f *inputFixture, id string) { f.read(id) }
+	again := func(f *inputFixture, id string) {
+		f.row(map[string]any{"type": "user", "uuid": "read-again", "message": map[string]any{"content": tuiDeliveryMarker("token-again")}})
+	}
+	for _, tc := range []struct {
+		name string
+		read []func(*inputFixture, string)
+		want string
+	}{
+		{"the first send of A was read", []func(*inputFixture, string){first}, "replay B, read A"},
+		{"the second send of A was read", []func(*inputFixture, string){again}, "read A, unconfirmed B"},
+		{"both were read", []func(*inputFixture, string){first, again}, "read A, unconfirmed B"},
+		{"neither was read", nil, "replay B, replay A"},
+	} {
+		for _, typed := range []bool{true, false} {
+			for _, seen := range []string{"at recovery", "by the running process"} {
+				if !typed && tc.want != "replay B, read A" || seen != "at recovery" && len(tc.read) == 0 {
+					continue
+				}
+				name := tc.name + ", seen " + seen
+				if !typed {
+					name += ", B accepted only"
+				}
+				t.Run(name, func(t *testing.T) {
+					f := newInputFixture(t)
+					f.queue(f.accept("A"), false)
+					f.stop()
+					f.want(f.recover(true), "cancelled A")
+					f.reports("cancelled A")
+					b := f.accept("B")
+					if typed {
+						f.queue(b, false)
+					}
+					f.queue(f.resend("A", "token-again"), false)
+					before, err := os.ReadFile(f.session)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, read := range tc.read {
+						read(f, "A")
+					}
+					if seen == "by the running process" {
+						rows, err := os.ReadFile(f.session)
+						if err != nil {
+							t.Fatal(err)
+						}
+						j := f.open()
+						for line := range bytes.Lines(rows[len(before):]) {
+							j.Observe(line)
+						}
+						_ = j.Close()
+					}
+					f.want(f.recover(true), tc.want)
+				})
+			}
+		}
+	}
+}
+
+// The transcript that would say which send was read is gone: nothing goes in that might be older.
+func TestTUIOrderIsKeptWhenTheReadSendIsUnknown(t *testing.T) {
+	f := newInputFixture(t)
+	f.queue(f.accept("A"), false)
+	f.stop()
+	f.want(f.recover(true), "cancelled A")
+	f.reports("cancelled A")
+	f.accept("B")
+	f.queue(f.resend("A", "token-again"), false)
+	row := f.row(map[string]any{"type": "user", "uuid": "read-A", "message": map[string]any{"content": tuiDeliveryMarker("token-A")}})
+	j := f.open()
+	j.Observe(row)
+	_ = j.Close()
+	if err := os.Remove(f.session); err != nil {
+		t.Fatal(err)
+	}
+	f.want(f.recover(true), "read A, unconfirmed B")
 }

@@ -121,7 +121,7 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
@@ -2380,6 +2380,7 @@ describe("a queued message restored after reload", () => {
     const resting = (state_since: number, updated_at?: number): Session => ({ ...row, assistant, state: "idle", status: "idle",
       state_since: iso(state_since), updated_at: updated_at === undefined ? undefined : iso(updated_at) });
     const show = async (session: Session) => { await render(session); await flush(); };
+    const connect = (session: Session) => act(() => applyCompleteSessions([session], [], { conn: "online", link: { ...priorConnection.link, networkUp: true, nextTry: 0 } }));
 
     it("keeps waiting once the reply before it is read, and offers Resend when its own turn is over", async () => {
       await show(resting(sentAt - 5_000, sentAt - 6_000));
@@ -2391,6 +2392,31 @@ describe("a queued message restored after reload", () => {
       await show(resting(sentAt + 9_000, sentAt + 8_000));
       expect(resend()).not.toBeNull();
       expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/messages"))).toBe(false);
+    });
+
+    // The end of a turn is the computer's clock; the receipt's time is the hub's.
+    it.each([["fast", 60_000], ["slow", -60_000]] as const)("does not take the turn before for its own when the computer's clock is %s", async (_clock, skew) => {
+      connect(resting(sentAt - 5_000, sentAt - 6_000 + skew)); // the row as the message goes
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      acceptOutgoing(key, id, sentAt);
+      await show(resting(sentAt + 5_000, sentAt - 6_000 + skew)); // the reply before it was read
+      await checkReceipt();
+      expectWaiting();
+      await show(resting(sentAt + 90_000, sentAt + 80_000 + skew)); // its own turn is over
+      expect(resend()).not.toBeNull();
+    });
+
+    it("keeps the time of the turn before across a reload", async () => {
+      connect(resting(sentAt - 5_000, sentAt + 54_000));
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      acceptOutgoing(key, id, sentAt);
+      resetRestoredForTests();
+      expect(JSON.parse(localStorage.getItem(`outbox-msg:${key}/${id}`)!)).toMatchObject({ rowAt: iso(sentAt + 54_000) });
+      await show(resting(sentAt + 5_000, sentAt + 54_000));
+      await checkReceipt();
+      expectWaiting();
     });
 
     it("offers no Resend when nothing says when the last turn ended", async () => {
@@ -2553,6 +2579,15 @@ describe("a queued message restored after reload", () => {
       await show();
       expect(bubble()).not.toBeNull();
       expect(failure()).toBeNull();
+    });
+
+    it("goes with an untagged copy already on screen once the receipt says it was delivered", async () => {
+      ops = op("done");
+      transcript.items = [...transcript.items, { id: "other", seq: 2, role: "user", kind: "text", text, ts: iso(sentAt + 500) }];
+      await show();
+      expect(bubble()).not.toBeNull();
+      await checkReceipt();
+      expect(bubble()).toBeNull();
     });
 
     it("says it is checking, then fails with a Retry under the same id when the hub never got it", async () => {

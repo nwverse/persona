@@ -238,8 +238,16 @@ func (c *Component) runOwnedSlotOnce(t Task, due, now time.Time, manual, retried
 	if !now.IsZero() && runAt.Before(now.UTC()) {
 		runAt = now.UTC()
 	}
+	runID := "run_" + randomHex(12)
+	requestID := ""
+	if dispatch != nil {
+		if dispatch.runID != "" {
+			runID = dispatch.runID
+		}
+		requestID = dispatch.manualRequestID
+	}
 	run := ScheduleRun{
-		ID:      "run_" + randomHex(12),
+		ID:      runID,
 		Kind:    t.Kind(),
 		RefID:   t.ID,
 		Title:   t.Label(),
@@ -285,9 +293,13 @@ func (c *Component) runOwnedSlotOnce(t Task, due, now time.Time, manual, retried
 		}
 	}
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey: cur.Owner.Key,
-		TaskID:   modapi.OwnedScheduleID(cur.ID),
-		RunID:    modapi.ScheduleRunID(run.ID),
+		OwnerKey:  cur.Owner.Key,
+		TaskID:    modapi.OwnedScheduleID(cur.ID),
+		RunID:     modapi.ScheduleRunID(run.ID),
+		RequestID: modapi.ManualRequestID(requestID),
+	}
+	if cur.scriptMode() {
+		return c.runOwnedScriptSlot(cur, run, manual, dispatch, consumer, occurrence)
 	}
 	err = consumer.DispatchSchedule(baseCtx, occurrence)
 	if errors.Is(err, modapi.ErrScheduleNotEligible) {
@@ -323,5 +335,5 @@ func (c *Component) settleOwnedSlot(t Task, run ScheduleRun, err error, skipped 
 		// must not retry, alert or start a session for an ineligible occurrence.
 		return taskAttemptResult{task: t, run: run, err: nil, handled: true}
 	}
-	return taskAttemptResult{task: t, run: run, err: err, handled: true}
+	return taskAttemptResult{task: t, run: run, err: err, unknown: run.DeliveryUnknown, handled: true}
 }

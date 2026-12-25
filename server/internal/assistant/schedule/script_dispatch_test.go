@@ -32,6 +32,7 @@ type scriptZeroModelHost struct {
 	t    *testing.T
 	base *platformtest.FakeBase
 
+	machine   string
 	mu        sync.Mutex
 	mux       *http.ServeMux
 	nodeLayer bool
@@ -52,6 +53,7 @@ func newScriptScheduleHarness(t *testing.T, machine string) (*Component, *script
 	h := &scriptZeroModelHost{
 		t:         t,
 		base:      base,
+		machine:   machine,
 		mux:       http.NewServeMux(),
 		nodeLayer: true,
 		askFn: func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -74,7 +76,10 @@ func newScriptScheduleHarness(t *testing.T, machine string) (*Component, *script
 	return c, h, dir
 }
 
-func (h *scriptZeroModelHost) RunCtx() context.Context             { return h.base.RunCtx() }
+func (h *scriptZeroModelHost) RunCtx() context.Context { return h.base.RunCtx() }
+func (h *scriptZeroModelHost) SettingsMachineID(context.Context) string {
+	return h.machine
+}
 func (h *scriptZeroModelHost) Store() platform.Store               { return h.base.Store() }
 func (h *scriptZeroModelHost) Lang(ctx context.Context) i18n.Lang  { return h.base.Lang(ctx) }
 func (h *scriptZeroModelHost) RequestLang(*http.Request) i18n.Lang { return i18n.En }
