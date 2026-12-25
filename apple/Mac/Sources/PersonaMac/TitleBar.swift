@@ -16,6 +16,12 @@ final class PageTop {
     private let backdrop = PageTopFill()
     private weak var page: NSView?
     private var target: CGFloat = 0
+    private lazy var fullScreenBar: NSTitlebarAccessoryViewController = {
+        let bar = NSTitlebarAccessoryViewController()
+        bar.view = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: WindowChrome.titleBarHeight))
+        bar.layoutAttribute = .leading
+        return bar
+    }()
 
     /// Whether a control of the page is under a point of the window.
     var isControl: (NSPoint) -> Bool {
@@ -27,8 +33,7 @@ final class PageTop {
         strip.onInset = { [weak self] in self?.layOut() }
     }
 
-    /// Frames and autoresizing, not constraints: a constrained page cannot get narrower than nothing, which would keep the
-    /// window as wide as the sidebar instead of letting the split view hide it.
+    /// The strip stays the same from page to page, with the button in it.
     func place(_ view: NSView, in host: NSView) {
         host.subviews.forEach { $0.removeFromSuperview() }
         page = view
@@ -43,6 +48,24 @@ final class PageTop {
         layOut()
         (view as? LoomView)?.onUpdate = { [weak backdrop = self.backdrop] _ in backdrop?.refresh() }
         backdrop.refresh()
+    }
+
+    /// The button lies in the strip, beside the traffic lights, and not in the title bar: an accessory there, even a hidden
+    /// one, keeps the window from getting narrower than the sidebar, which then never hides by itself. Only in full screen,
+    /// where the title bar slides in over the page, does the button have to come with it.
+    func place(_ button: SidebarButton, for chrome: WindowChrome, in window: NSWindow) {
+        button.isHidden = !chrome.showsSidebarButton
+        let inBar = window.titlebarAccessoryViewControllers.contains { $0 === fullScreenBar }
+        if chrome.fullScreen && chrome.showsSidebarButton {
+            guard !inBar else { return }
+            button.setFrameOrigin(NSPoint(x: 8, y: 3))
+            fullScreenBar.view.addSubview(button)
+            window.addTitlebarAccessoryViewController(fullScreenBar)
+        } else {
+            if inBar { fullScreenBar.removeFromParent() }
+            button.setFrameOrigin(NSPoint(x: 75, y: 3))
+            if button.superview !== strip { strip.addSubview(button) }
+        }
     }
 
     /// Animated together with the sidebar. `pageMoved`: the page is already at the window's edge, as when the sidebar was
@@ -88,8 +111,8 @@ private final class TitleBarStrip: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let hit = super.hitTest(point), let superview, !isControl(superview.convert(point, to: nil)) else { return nil }
-        return hit
+        guard let hit = super.hitTest(point), let superview else { return nil }
+        return hit === self && isControl(superview.convert(point, to: nil)) ? nil : hit // else the button in the strip
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -159,39 +182,26 @@ private extension LoomView {
 }
 
 /// "Show sidebar" beside the traffic lights: the counterpart of the button in the sidebar's own header.
-final class SidebarButton: NSTitlebarAccessoryViewController {
-    private let label: String
+final class SidebarButton: NSButton {
     private let onPress: () -> Void
 
-    /// The title bar only folds a hidden accessory away: the view is hidden as well, so nothing can draw or read it.
-    override var isHidden: Bool {
-        didSet { view.isHidden = isHidden }
-    }
-
     init(label: String, onPress: @escaping () -> Void) {
-        self.label = label
         self.onPress = onPress
-        super.init(nibName: nil, bundle: nil)
-        layoutAttribute = .leading
-        isHidden = true
+        super.init(frame: NSRect(x: 0, y: 0, width: 28, height: 22))
+        image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: label)
+        imagePosition = .imageOnly
+        isBordered = false
+        contentTintColor = .secondaryLabelColor
+        toolTip = label
+        setAccessibilityLabel(label)
+        target = self
+        action = #selector(press)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    override func loadView() {
-        let button = NSButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: label) ?? NSImage(),
-                              target: self, action: #selector(press))
-        button.isBordered = false
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = label
-        button.setAccessibilityLabel(label)
-        button.frame = NSRect(x: 8, y: 3, width: 28, height: 22)
-        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: WindowChrome.titleBarHeight))
-        holder.addSubview(button)
-        holder.isHidden = isHidden
-        view = holder
-    }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     @objc private func press() { onPress() }
 }

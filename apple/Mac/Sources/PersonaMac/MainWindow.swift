@@ -80,12 +80,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
             }
         }
         pageTop.isControl = { [weak self] in self?.isControl(at: $0) ?? false }
-        let button = SidebarButton(label: controller.l10n("Sidebar.Show")) { [weak self] in self?.toggleSidebar() }
-        window.addTitlebarAccessoryViewController(button)
-        sidebarButton = button
+        sidebarButton = SidebarButton(label: controller.l10n("Sidebar.Show")) { [weak self] in self?.toggleSidebar() }
         // Hidden or shown by none of the calls below, which tell the chrome first: the user dragged the divider, or the window.
         sidebarHiddenObservation = sidebarItem.observe(\.isCollapsed) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.updateChrome(animated: true, pageMoved: true) }
+            MainActor.assumeIsolated { self?.sidebarMoved() }
         }
         updateChrome()
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -405,13 +403,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
         return true
     }
 
+    /// While a window too narrow for the sidebar is resized, the system shows the sidebar and hides it again at every step.
+    /// So a hidden one counts at once, for the page to clear the traffic lights, and a shown one only if it still is on the
+    /// main thread's next turn, which comes during a drag as well.
+    private func sidebarMoved() {
+        guard !sidebarItem.isCollapsed else { return updateChrome(animated: true, pageMoved: true) }
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.sidebarItem.isCollapsed else { return }
+                self.updateChrome(animated: true)
+            }
+        }
+    }
+
     private func updateChrome(sidebarHidden: Bool? = nil, animated: Bool = false, pageMoved: Bool = false) {
         let next = WindowChrome(sidebarHidden: sidebarHidden ?? sidebarItem.isCollapsed, fullScreen: fullScreen,
                                 pairing: currentRoute.name == "setup")
         guard next != chrome else { return }
         chrome = next
         pageTop.setInset(CGFloat(next.pageInset), animated: animated, pageMoved: pageMoved)
-        sidebarButton?.isHidden = !next.showsSidebarButton
+        if let sidebarButton { pageTop.place(sidebarButton, for: next, in: window) }
         sidebar?.set("chromeInset", .int(next.sidebarInset))
     }
 
