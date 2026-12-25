@@ -2,8 +2,10 @@ package kbtools
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -15,6 +17,24 @@ import (
 )
 
 const mainFactTimeout = 1200 * time.Millisecond
+
+// Match whole conversational turns only. A short name or a ticket number
+// remains useful even when it has no surrounding words.
+var factFiller = regexp.MustCompile(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
+var credentialTopic = regexp.MustCompile(`密[码鑰钥碼]|秘钥|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|accesstoken`)
+
+func skipFactTurn(query string) bool {
+	compact := strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			r -= '！' - '!'
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, query)
+	return compact == "" || factFiller.MatchString(compact) || credentialTopic.MatchString(compact)
+}
 
 func privateFactText(text string) bool {
 	return kb.PrivateProfileLine(text) || outboundtext.PrivacySignal(text)
@@ -28,7 +48,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
 		return nil
 	}
-	if len(query) > 2048 || !utf8.ValidString(query) || strings.ContainsAny(query, "<\x00") || privateFactText(query) {
+	if len(query) > 2048 || !utf8.ValidString(query) || strings.ContainsAny(query, "<\x00") || skipFactTurn(query) || privateFactText(query) {
 		return nil
 	}
 	matches := memoryapp.MainFactMatcher(query)
@@ -64,7 +84,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	for _, entry := range merged.Entries() {
+	for _, entry := range merged.RankedRecall(query) {
 		if ctx.Err() != nil {
 			return nil
 		}

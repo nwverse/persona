@@ -72,7 +72,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	seen := make(map[string]bool)
 	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
-	for _, entry := range merged.Entries() {
+	for _, entry := range merged.RankedRecall(query) {
 		picked := entry.Assistant("")
 		ref := entry.SourceRef()
 		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {

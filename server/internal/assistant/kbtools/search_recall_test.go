@@ -666,7 +666,7 @@ func TestMainFactsScreensBeforeProvider(t *testing.T) {
 	for _, q := range []string{"OK", "warehouse", "medical diagnosis", "<context>private", "warehouse pickup", "warehouse delivery"} {
 		c.MainFacts(t.Context(), q, screen)
 	}
-	if checks != 4 || reads != 1 {
+	if checks != 3 || reads != 1 {
 		t.Fatalf("checks=%d reads=%d", checks, reads)
 	}
 }
@@ -675,7 +675,7 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	rows := []wire.MemoryEntry{}
-	for i, text := range []string{"Deleted source inference", "Prefer rail", "Check luggage", "Pack lightly", "Fourth option"} {
+	for i, text := range []string{"Deleted source inference", "Prefer rail", "Check luggage", "Pack lightly"} {
 		row := wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", SourceRef: ref, Text: text}
 		if i <= 1 {
 			row.Observation = true
@@ -690,7 +690,59 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
 	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
-	if len(got) != 3 || !strings.Contains(got[0].Assistant("").Text, "Inference from "+ref) || !strings.HasSuffix(got[0].Assistant("").Text, "Prefer rail") || got[2].Assistant("").Text != "Pack lightly" {
+	if len(got) != 3 || !strings.Contains(got[2].Assistant("").Text, "Inference from "+ref) || !strings.HasSuffix(got[2].Assistant("").Text, "Prefer rail") || got[1].Assistant("").Text != "Pack lightly" {
 		t.Fatalf("ranked facts: %v", got)
+	}
+}
+
+func TestMainFactsSkipsFillerAndCredentialRequests(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		t.Fatal("blocked turn reached provider")
+		return nil
+	}))
+	for _, q := range []string{"嗯", "继续", "咋样了", "好", "那个呢", " 好的，继续！", "我的密码是什么", "查口令", "我的密钥", "私钥在哪", "API key", "ＰＡＳＳＷＯＲＤ", "my passphrase", "access_token", "我的银行卡号是多少", "我的身份证号码"} {
+		if got := c.MainFacts(t.Context(), q, func(context.Context, string) bool { t.Fatal("blocked turn reached remote screen"); return true }); len(got) != 0 {
+			t.Fatal(q)
+		}
+	}
+	for _, q := range []string{"天气", "Go", "继续查配送", "39757"} {
+		if skipFactTurn(q) {
+			t.Fatalf("dropped topic %q", q)
+		}
+	}
+}
+
+func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	var rows []wire.MemoryEntry
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	for _, tc := range []struct{ q, wrong, right string }{
+		{"ticket 39757", "ticket 39756", "ticket #39757"},
+		{"1234567890123457", "ticket 1234567890123456", "ticket 1234567890123457"},
+		{"123456789012345", "ticket 1234567890123456", "ticket 123456789012345"},
+		{"warehouse delivery schedule", "warehouse information", "warehouse delivery schedule"},
+	} {
+		rows = nil
+		for i, text := range []string{"inferred " + tc.right, tc.wrong, tc.right} {
+			row := wire.MemoryEntry{ID: fmt.Sprint(i), Text: text, Layer: "fact", SourceRef: ref, Status: "active"}
+			if i == 0 {
+				row.Observation = true
+				row.SourceRefs = []string{ref}
+			}
+			rows = append(rows, row)
+		}
+		want := 2
+		if strings.HasPrefix(tc.q, "warehouse") {
+			want = 3
+		}
+		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true, 10)
+		facts := c.MainFacts(t.Context(), tc.q, nil)
+		if len(hits) != want || len(facts) != want || hits[0].Text != tc.right || facts[0].Assistant("").Text != tc.right || !strings.Contains(hits[want-1].Text, "Inference from") || !strings.Contains(facts[want-1].Assistant("").Text, "Inference from") {
+			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
+		}
 	}
 }

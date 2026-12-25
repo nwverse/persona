@@ -64,7 +64,7 @@ func (e Entry) IsStanding() bool  { return e.record.Standing }
 // AtSource attaches the authenticated source and the page-level trust decision.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
 	if e.record.Observation {
-		e.record.Text = "[Inference from " + strings.Join(e.record.SourceRefs, ", ") + "] " + e.record.Text
+		e.record.Text = inferencePrefix(e.record.SourceRefs) + e.record.Text
 	}
 	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
