@@ -25,12 +25,15 @@ func none(func(string, time.Time) bool) {}
 func TestOwnerAlertsWaitForNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var got []string
+		ctx, stop := context.WithCancel(t.Context())
+		defer synctest.Wait() // what still waits then ends, and logs, before the test does
+		defer stop()
 		store := deafStore{make(chan struct{})}
-		o := StartOwnerAlerts(t.Context(), t.TempDir(), "postgres://persona@127.0.0.1:1/persona", store,
+		o := StartOwnerAlerts(ctx, t.TempDir(), "postgres://persona@127.0.0.1:1/persona", store,
 			none, func(a OwnerAlert) bool { got = append(got, a.Key()); return true }, t.Logf)
 		<-store.asked
 		reads := 0
-		o.space = func(string) DiskSpace { reads++; <-t.Context().Done(); return DiskSpace{} }
+		o.space = func(string) DiskSpace { reads++; <-ctx.Done(); return DiskSpace{} }
 		for i := range 13 {
 			o.Look(start.Add(time.Duration(i)*5*time.Second), false)
 			synctest.Wait()
