@@ -718,6 +718,7 @@ test('a /compact that answers at its checkpoint still runs a queued message as i
   flag('.checkpoint')
   await until('queued message ran', () => prompts().length === 1)
   assert.deepEqual(prompts()[0], { text: 'next turn', compactOpen: false })
+  await until('compaction settled event emitted', () => node.all('session.compaction.settled').length > 0)
   assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
   const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
   const delivered = page.items.find(item => item.client_msg_id === 'after-compact')
