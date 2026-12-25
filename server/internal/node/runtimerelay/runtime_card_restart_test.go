@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 // cardNode is a whole resident node over a directory of its own, with its hub and a runtime at the other ends. A test
@@ -49,7 +48,11 @@ type cardAsk struct {
 }
 
 func newCardNode(t *testing.T) *cardNode {
-	home := testhome.ShortTempDir(t)
+	home, err := os.MkdirTemp("", "rc") // a socket's path is short; what the node still writes as it ends may stay
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	t.Setenv("HOME", home)
 	t.Setenv("PERSONA_HOME", "")
 	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(home, "herdr.sock"))
