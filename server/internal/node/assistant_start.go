@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -243,12 +244,12 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		}
 		extensions := n.assistantLark(context.Background()).MCPServers
 		var extra map[string]any
-		extra, allow, deny = assistantMCPServers(extensionMCPMounts(extensions, mounts.ExtensionPins))
+		extra, allow, deny = nodeassistant.MCPServers(nodeassistant.ExtensionMCPMounts(extensions, mounts.ExtensionPins))
 		for name, s := range extra {
 			servers[name] = s
 		}
 		if !inbox {
-			privateConfig = addCustomMCPMounts(servers, mounts.Servers, extensions)
+			privateConfig = nodeassistant.AddCustomMCPMounts(servers, mounts.Servers, extensions)
 		}
 	} else {
 		builtins = roundBuiltinTools
@@ -261,7 +262,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		allow = append(allow, "Read")
 		allow = append(allow, n.inboxReadRules()...) // inbox_policy.go
 	}
-	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
+	allow = append(allow, nodeassistant.HealthReportRules(cwd)...)
 	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
 	if toolSet != "" {
 		toolFlags = append(toolFlags, "--strict-mcp-config")
@@ -273,7 +274,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if inbox {
 		deny = append(deny, n.inboxSecretDenyRules()...)
 	}
-	deny = append(deny, n.healthDenyRules(cwd)...)    // healthdeny.go
+	deny = append(deny, n.healthDenyRules(cwd)...)                  // healthdeny.go
 	deny = append(deny, nodeassistant.SpaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
 	if len(deny) > 0 {
 		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
@@ -291,7 +292,7 @@ func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShell
 func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, args, env []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		env = osproc.PowerShellEnvironment(shell, env)
-		env = append(withoutEnv(env, []string{claudePowerShellToolEnv}), claudePowerShellToolEnv+"=1")
+		env = append(withoutEnv(env, []string{claude.PowerShellToolEnv}), claude.PowerShellToolEnv+"=1")
 	}
 	command := n.launcherCommandIn(launcher, envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	if itself {
@@ -607,9 +608,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		return nil, err
 	}
 	if privateMCP {
-		args, cleanupMCP, err = privateAssistantMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.PrivateAssistantMCPFlags(args)
 	} else {
-		args, cleanupMCP, err = assistantCLIMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.CLIMCPFlags(args)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("prepare assistant MCP config: %w", err)
@@ -658,7 +659,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	msysCmdLine(cmd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
-	instructions := instructionsDigest(cwd)
+	instructions := nodeassistant.InstructionsDigest(cwd)
 	if runner != nil {
 		ctx, cancel := context.WithTimeout(startCtx, 30*time.Second)
 		if proto.IsExternalLauncher(launcher) {
@@ -727,7 +728,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if runner != nil {
 		stderrLogger = log.New(io.Discard, "", 0)
 	}
-	go watchAssistantStderr(stderrLogger, p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, stderrLogger, stderr)
 	go n.readAssistant(p, stdout)
 	go n.watchClaudeExit(p, cmd, cacheProxy, cleanupMCP, cleanupAdapter, releaseGates)
 	if proto.IsExternalLauncher(launcher) {
@@ -743,19 +744,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		}
 	}
 	return p, nil
-}
-
-func assistantStderrPipe(cmd *exec.Cmd) (io.ReadCloser, func(), error) {
-	return nodeassistant.StderrPipe(cmd)
-}
-
-// watchAssistantStderr logs an assistant process's error lines, and, when its stderr ends (it exited) within
-// assistantEarlyExit of born, its last lines whatever they say: it did not start. WSL's "open terminal failed: not a
-// terminal" has no "error" in it, and the assistant stayed silent with nothing in any log (#1994).
-// The tail is kept on the process too (without blank lines and terminal colors): a send that started it reports it when
-// it exits before starting (awaitStart).
-func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCloser) {
-	nodeassistant.WatchStderr(w123StartProc{p}, logger, stderr)
 }
 
 // ansiRe: terminal color and style sequences (an interactive zsh's prompt plugins print them on stderr).

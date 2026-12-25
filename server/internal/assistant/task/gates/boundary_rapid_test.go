@@ -114,5 +114,28 @@ func TestHubBoundaryWritableRootsProperty(t *testing.T) {
 				t.Fatalf("escaping file_transfer payload %s was allowed", raw)
 			}
 		}
+
+		// Relative writable_roots resolve against an absolute session cwd and fail closed when cwd is missing/relative.
+		relBC := &proto.BoundaryConstraints{WritableRoots: []string{seg}}
+		cwd := "/work/" + seg + "_repo"
+		relIn, _ := json.Marshal(map[string]any{
+			"direction": "fetch", "machine": "other", "path": "/remote/" + file,
+			"dest": cwd + "/" + seg + "/" + file,
+		})
+		if denied, reason := gates.EvaluateHubToolWithContext(relBC, "/home/alice", cwd, "file_transfer", relIn, false, false, false); denied {
+			t.Fatalf("in-root relative file_transfer denied: %s", reason)
+		}
+		for _, badCwd := range []string{"", "relative/cwd"} {
+			if denied, _ := gates.EvaluateHubToolWithContext(relBC, "/home/alice", badCwd, "file_transfer", relIn, false, false, false); !denied {
+				t.Fatalf("relative root with invalid session cwd %q must fail closed", badCwd)
+			}
+		}
+		relPrefixTrap, _ := json.Marshal(map[string]any{
+			"direction": "fetch", "machine": "other", "path": "/remote/" + file,
+			"dest": cwd + "/" + seg + "-other/" + file,
+		})
+		if denied, _ := gates.EvaluateHubToolWithContext(relBC, "/home/alice", cwd, "file_transfer", relPrefixTrap, false, false, false); !denied {
+			t.Fatalf("relative root prefix trap %s was allowed", relPrefixTrap)
+		}
 	})
 }

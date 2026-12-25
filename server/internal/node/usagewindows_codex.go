@@ -89,14 +89,9 @@ func readCodexAppUsageWithEnv(ctx context.Context, cli, home string, proxyEnv []
 	}
 	account, _ := usagequota.ParseCodexAppRateLimits(
 		raw,
-		codexUsageKey(realPath(home)),
-		func(accountID string) string { return codexUsageAccountLabel(home, accountID) },
+		usagequota.HashKey(realPath(home)),
+		func(accountID string) string { return orchestrator.CodexUsageAccountLabel(home, accountID) },
 		time.Now(),
 	)
 	return account
-}
-
-// Only label a current snapshot whose account matches the local login; never relabel historical rollouts.
-func codexUsageAccountLabel(home, accountID string) string {
-	return orchestrator.CodexUsageAccountLabel(home, accountID)
 }

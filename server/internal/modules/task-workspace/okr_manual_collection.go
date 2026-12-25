@@ -113,11 +113,20 @@ func (s *okrStore) authorizeCollection(ctx context.Context, direction, requested
 	if err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
-	if _, err := s.admitCollection(ctx, direction, tenure); err != nil {
+	if _, _, err := s.admitCollectionWithCycle(ctx, direction, tenure); err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
 	key := collectionKey(direction, tenure)
 	if _, err := s.owned.AuthorizeCollector(ctx, key, okrCollectorSpec()); err != nil {
+		return okrwire.CollectionBindingView{}, err
+	}
+	// Fix the reviewed source contract and the cycle population manifest into
+	// the binding only after the owner approves the collector scope.
+	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, tenure)
+	if err != nil {
+		return okrwire.CollectionBindingView{}, err
+	}
+	if err := s.stampCollectionProof(ctx, ticket.binding, view); err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
 	board, err := s.board(ctx, okrwire.DirectionQuery{
@@ -150,8 +159,11 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
-	ticket, err := s.admitCollection(ctx, direction, tenure)
+	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, tenure)
 	if err != nil {
+		return okrwire.CollectionRunResult{}, err
+	}
+	if err := s.verifyCollectionProof(ticket.binding, view); err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
 	if !ticket.collector.Approved || !ticket.collector.AllowManual {
@@ -485,11 +497,19 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 	if err != nil {
 		return err
 	}
-	ticket, err := s.admitCollection(ctx, binding.Direction, binding.Tenure)
+	ticket, cycleView, err := s.admitCollectionWithCycle(ctx, binding.Direction, binding.Tenure)
 	if err != nil {
 		return err
 	}
+	// The pre-run proof must still match at receipt time; the ledger batch
+	// re-checks the binding, controls, pointer and cycle revisions as well.
+	if err := s.verifyCollectionProof(ticket.binding, cycleView); err != nil {
+		return err
+	}
 
+	// Only the execution admission can be committed with its artifact. The
+	// receipt's idempotent replay is handled inside ingest; a terminal
+	// admission is never reopened to bypass this state guard.
 	var admission *boundAdmissionCommit
 	if occurrence.RequestID != "" {
 		requestID := string(occurrence.RequestID)
@@ -497,7 +517,8 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		if loadErr != nil {
 			return loadErr
 		}
-		if request == nil || request.State != modapi.ManualStateExecution || request.RunID != string(occurrence.RunID) {
+		if request == nil || request.State != modapi.ManualStateExecution ||
+			request.RunID != string(occurrence.RunID) {
 			return modapi.ErrScheduleNotEligible
 		}
 		requestRecord, getErr := s.get(ctx, okrStateCollection, okrManualKey(binding.Direction, binding.Tenure, requestID))
@@ -512,9 +533,24 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 			return err
 		}
 	} else if occurrence.EventKey != "" {
-		admission, err = s.commitMergeEvent(ctx, binding, occurrence)
-		if err != nil {
-			return err
+		eventAdmission, loadErr := s.loadMergeEvent(ctx, binding.Direction, binding.Tenure, occurrence.EventKey)
+		if loadErr != nil {
+			return loadErr
+		}
+		if eventAdmission != nil &&
+			eventAdmission.State == modapi.ManualStateCommitted &&
+			eventAdmission.RunID == string(occurrence.RunID) {
+			if eventAdmission.CycleID != ticket.cycle {
+				// The committed observation belongs to the original cycle; a
+				// replay after rollover must not be ingested into the active one.
+				return modapi.ErrScheduleNotEligible
+			}
+			// The receipt replay below is idempotent and writes no new evidence.
+		} else {
+			admission, err = s.commitMergeEvent(ctx, binding, occurrence, ticket)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

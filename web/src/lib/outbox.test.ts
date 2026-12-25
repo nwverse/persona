@@ -415,6 +415,67 @@ describe("sending from another page", () => {
     }
   });
 
+  it("drops stale launcher/model on Retry once the user switches models on a hub with assistant_model_pick", async () => {
+    const st = getState() as unknown as { features: string[]; sessions: Record<string, Array<Record<string, unknown>>> };
+    const prevFeatures = st.features;
+    const prevSessions = st.sessions;
+    st.features = ["assistant_model_pick"];
+    st.sessions = { m: [{ session_id: "s", machine_id: "m", assistant: true, launcher: "removed-gw", model_pick: { launcher: "new-gw", model: "model-b" } }] };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      keepFailed("m", "s", { id: "stale-1", text: "still need migration?", images: [], at: Date.now(), launcher: "removed-gw", model: "old-model" },
+        new ApiError(409, "launcher missing", { code: "launcher_missing", delivered: "none", launcher: "removed-gw" }));
+      expect(await retryOutbox("m", "s", "stale-1")).toBe(true);
+      const body = JSON.parse(fetcher.mock.calls[0][1].body);
+      expect(body.text).toBe("still need migration?");
+      expect(body).not.toHaveProperty("launcher");
+      expect(body).not.toHaveProperty("model");
+      expect(body.client_msg_id).not.toBe("stale-1");
+    } finally {
+      st.features = prevFeatures;
+      st.sessions = prevSessions;
+    }
+  });
+
+  it("uses the updated page-local pick (or drops stale launcher_missing) on Retry on legacy hubs", async () => {
+    const key = "m/s";
+    const st = getState() as { features: string[] };
+    const prevFeatures = st.features;
+    st.features = [];
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }))
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      pickLauncher(key, "removed-gw");
+      pickModel(key, "old-model");
+      expect(await sendToSession("m", "s", { text: "first try" }, { launcher: pickedLauncher(key), model: pickedModel(key) })).toBe(false);
+      const failed1 = outbox()[key].find((e) => e.text === "first try")!;
+
+      // User switches to another launcher/model before clicking Retry.
+      pickLauncher(key, "active-gw");
+      pickModel(key, "new-model");
+      expect(await retryOutbox("m", "s", failed1.id)).toBe(true);
+      expect(JSON.parse(fetcher.mock.calls[1][1].body)).toMatchObject({ text: "first try", launcher: "active-gw", model: "new-model" });
+
+      // If the user instead returns to Default after launcher_missing, Retry omits the deleted launcher.
+      expect(await sendToSession("m", "s", { text: "second try" }, { launcher: "removed-gw", model: "old-model" })).toBe(false);
+      const failed2 = outbox()[key].find((e) => e.text === "second try")!;
+      pickLauncher(key, undefined);
+      expect(await retryOutbox("m", "s", failed2.id)).toBe(true);
+      const retried2 = JSON.parse(fetcher.mock.calls[3][1].body);
+      expect(retried2).toMatchObject({ text: "second try" });
+      expect(retried2).not.toHaveProperty("launcher");
+      expect(retried2).not.toHaveProperty("model");
+    } finally {
+      pickLauncher(key, undefined);
+      st.features = prevFeatures;
+    }
+  });
+
   it("checks an uncertain send under its original id instead of posting another message", async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(response({ error: "timeout", delivered: "unknown" }, 504));
     vi.stubGlobal("fetch", fetcher);

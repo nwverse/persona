@@ -363,8 +363,9 @@ type Item struct {
 	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
 	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
 	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
-	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
-	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	// message, and the device that sent it gets the words back in its composer. An item of the agent's that its row does
+	// not have any more is taken back the same way, without a text (an Orca chat's half-written page, #41424). Absent on
+	// anything else and from older nodes. docs/protocol/protocol.md "Withdrawn messages".
 	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
@@ -407,8 +408,9 @@ type Item struct {
 	Compact *Compact `json:"compact,omitempty"`
 	// ModelRefusal preserves Claude Code's refusal record on a notice.
 	ModelRefusal *ModelRefusal `json:"model_refusal,omitempty"`
-	// CodexHeartbeatQuiet identifies a generated answer from a DONT_NOTIFY envelope, not model-written prose.
-	// It travels from the node to the hub so the hub can localize Text without guessing from its wording.
+	// CodexHeartbeatQuiet: the turn ended with nothing to say, and Text is the node's, not model-written prose: a Codex
+	// heartbeat's DONT_NOTIFY envelope, or a reply that was only Orca's NO_REPLY (#41190). No reader takes it for an
+	// answer. It travels from the node to the hub so the hub can localize Text without guessing from its wording.
 	CodexHeartbeatQuiet bool `json:"codex_heartbeat_quiet,omitempty"`
 	// Model is the model that wrote this assistant item as the transcript records it: Claude Code's message.model
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
@@ -692,7 +694,7 @@ const (
 	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
 	SourceNotice        = "notice"         // a notice relayed by Persona
-	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
+	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
 	// the attending session"): other people's words, never the user's; Title is the meeting's name.
 	SourceMeeting = "meeting"

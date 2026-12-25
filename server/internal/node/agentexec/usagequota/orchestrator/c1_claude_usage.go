@@ -68,7 +68,7 @@ func NewClaudeUsageDeps(
 // both steps while disable/shutdown cancels immediately. settings is the probe settings JSON of that directory.
 func ReadClaudeCLIUsage(d ClaudeUsageDeps, ctx context.Context, configDir string, env []string, settings []byte, allowPrintFallback bool) (proto.UsageAccount, bool, bool) {
 	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, claudeUsagePollTimeout)
-	acct, available, err := ReadClaudeControlUsage(d, ctrlCtx, configDir, env, settings)
+	acct, available, err := readClaudeControlUsage(d, ctrlCtx, configDir, env, settings)
 	cancelCtrl()
 	fallbackPlan := acct.Plan
 	if err == nil {
@@ -86,7 +86,7 @@ func ReadClaudeCLIUsage(d ClaudeUsageDeps, ctx context.Context, configDir string
 	}
 	printCtx, cancelPrint := context.WithTimeout(ctx, claudeUsagePollTimeout)
 	defer cancelPrint()
-	printAcct, ok, modelTurn := ReadClaudePrintUsage(d, printCtx, configDir, env, settings)
+	printAcct, ok, modelTurn := readClaudePrintUsage(d, printCtx, configDir, env, settings)
 	if ok && printAcct.Plan == "" && fallbackPlan != "" {
 		printAcct.Plan = fallbackPlan
 		printAcct.Name = usagequota.ClaudeAccountName(fallbackPlan)
@@ -94,8 +94,8 @@ func ReadClaudeCLIUsage(d ClaudeUsageDeps, ctx context.Context, configDir string
 	return printAcct, ok, modelTurn
 }
 
-// ReadClaudeControlUsage runs the stream-json initialize + get_usage control probe.
-func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, error) {
+// readClaudeControlUsage runs the stream-json initialize + get_usage control probe.
+func readClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, error) {
 	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
 	if err != nil {
 		return proto.UsageAccount{}, false, err
@@ -192,8 +192,8 @@ func ReadClaudeControlUsage(d ClaudeUsageDeps, ctx context.Context, configDir st
 	return acct, available, nil
 }
 
-// ReadClaudePrintUsage runs the `claude -p /usage --output-format json --verbose` fallback probe.
-func ReadClaudePrintUsage(d ClaudeUsageDeps, ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, bool) {
+// readClaudePrintUsage runs the `claude -p /usage --output-format json --verbose` fallback probe.
+func readClaudePrintUsage(d ClaudeUsageDeps, ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, bool) {
 	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
 	if err != nil {
 		return proto.UsageAccount{}, false, false
