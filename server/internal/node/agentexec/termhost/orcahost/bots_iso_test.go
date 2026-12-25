@@ -274,11 +274,11 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	// A turn with a command.
 	send(helperChat, "What is in the folder?")
 	got(helper, "What is in the folder?")
-	within("bot at work", func() bool { return bot(helperID).State == proto.StatusWorking })
+	within("bot at work", func() bool { return bot(helperID).State == proto.OrcaBotStateWorking })
 	helper.Reply(t, "One file, the notes.", orcaisotest.Tool{Command: "ls -la", Output: "notes.md"})
 	within("answer of the bot at rest", func() bool {
 		b := bot(helperID)
-		return b.LastSaid == "One file, the notes." && b.State == proto.StatusIdle
+		return b.LastSaid == "One file, the notes." && b.State == proto.OrcaBotStateIdle
 	})
 	if b := bot(helperID); string(b.SessionID) != helperChat || b.Paused || b.NeedsYou != 0 {
 		t.Fatalf("the bot at rest: %+v", b)
@@ -341,7 +341,7 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	t.Logf("open-chat chunked quiet reply: Orca wrote partial NO at seq=%d, session.watch pushed partial NO=%v", partialSeq, sawPartialNO)
 	checker.Reply(t, "_REPLY")
 	within("paused bot at rest", func() bool {
-		return bot(checkerID).State == proto.StatusIdle && n.chat(checkerName).Status == proto.StatusDone && len(items(checkerChat)) > 1
+		return bot(checkerID).State == proto.OrcaBotStateIdle && n.chat(checkerName).Status == proto.StatusDone && len(items(checkerChat)) > 1
 	})
 	finalLive := int64(0)
 	if page, err := o.Client.History(t.Context(), checkerOrca, "", 20); err == nil {
