@@ -51,16 +51,8 @@ import (
 // or an audited reversible change. The hub's settings app handles its own approvals.
 
 // personaSettingsInput is the complete built-in call, shared by direct and exact-batch execution.
-type personaSettingsInput struct {
-	Action string          `json:"action"`
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value"`
-	ID     string          `json:"id"` // remove's, as the hub's own settings take it
-	// Reason and UserQuote are what the approval card shows besides the change (settingcard): why the
-	// assistant asks, and the owner's own words that asked for it. Optional; never the setting's value.
-	Reason    string `json:"reason,omitempty"`
-	UserQuote string `json:"user_quote,omitempty"`
-}
+// It is the contract wire shape aliased so existing call sites keep their field literals.
+type personaSettingsInput = settings.ToolInput
 
 // ownSetting is one of the assistant's own settings persona_settings offers.
 type ownSetting struct {
@@ -314,6 +306,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setOutboundDocBriefMode},
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
+		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)},
 		{Setting: settings.ManagerEntry(modulesKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.moduleChanges.JSON(ctx, s.store()) }, set: s.setModuleSwitch},
 		{Setting: settings.ManagerEntry(standingAuthorizationsKey, getSet),
@@ -740,6 +733,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		})})
 	}
 	own = append(own, s.inboxRunSettings()...)
+	if layout := s.layoutSetting(); layout.UsageAvailable(ctx) {
+		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsUsageKey, []string{"get"})})
+	}
 	if layout := s.layoutSetting(); layout.Available(ctx) {
 		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsKey, []string{"get", "set", "reset"}), get: layout.Get,
 			change: func(ctx context.Context, action string, v json.RawMessage) (*ownChange, error) {
@@ -917,23 +913,7 @@ func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall
 }
 
 func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args json.RawMessage) proto.ToolResult {
-	if batchReq, isBatch, err := settings.ParseBatchRequest(args); err != nil {
-		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
-	} else if isBatch {
-		call.Arguments = args
-		return s.runBatchPersonaSettings(ctx, call, batchReq)
-	}
-	var a personaSettingsInput
-	if err := json.Unmarshal(args, &a); err != nil {
-		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
-	}
-	if a.Action == "remove" && len(a.Value) == 0 && a.ID != "" {
-		a.Value, _ = json.Marshal(a.ID)
-	}
-	call.Arguments = args
-	return settings.Tool(ctx, settingsHost{s, s}, call, a.Action, func() (proto.ToolResult, bool) {
-		return s.managedSettingTool(ctx, call, a)
-	})
+	return settings.RunTool(ctx, settingsHost{s, s}, call, args, s.runBatchPersonaSettings, s.managedSettingTool)
 }
 
 func settingCardTitle(o ownSetting, l i18n.Lang) string {
@@ -1000,6 +980,9 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 }
 
 func missingManagedSettingErr(key string) error {
+	if key == settings.UIPlacementsUsageKey {
+		return uiplacementshttp.ErrUnavailable
+	}
 	return settings.MissingManagedSettingError(key, uiplacementshttp.ErrUnavailable, errNoDirection)
 }
 
@@ -1138,6 +1121,9 @@ func (s *Service) ownSettingAction(ctx context.Context, call ToolCall, o ownSett
 // Without a grant the ordinary approval path is byte-for-byte unchanged.
 func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ownSetting, action string, value json.RawMessage, execution *ownerActionExecution) (string, error) {
 	if action == "get" {
+		if o.Key == settings.UIPlacementsUsageKey {
+			return s.layoutSetting().GetUsage(ctx, value)
+		}
 		return o.get(ctx)
 	}
 	change, err := s.prepareOwnSettingAction(ctx, o, action, value)
@@ -2239,6 +2225,7 @@ func (s *Service) setOutboundChoice(ctx context.Context, v json.RawMessage, key,
 			}
 			s.settingsChanged(ctx)
 			if invalidateLark {
+				s.mcpChanges.Notify()
 				_, _ = s.invalidateAssistantLark(ctx)
 			}
 			return fmt.Sprintf("%s is %s from the next outbound message on.", key, after), nil
@@ -2264,7 +2251,7 @@ func (s *Service) setOutboundDocBriefMode(ctx context.Context, v json.RawMessage
 	return s.setOutboundChoice(ctx, v, outboundDocBriefModeKey, "assistant-settings_tool.change_outbound_doc_brief_mode",
 		"value must be off, shadow or enforce", outboundDocBriefMode(s, ctx).String(),
 		func(r string) (string, bool) { m, ok := outboundcompose.ParseMode(r); return m.String(), ok },
-		func(st *Settings, val string) { st.OutboundDocBriefMode = &val }, false)
+		func(st *Settings, val string) { st.OutboundDocBriefMode = &val }, true)
 }
 
 // setMemoryEntityNonMain opens entity-mentioned memory outside the main chat.

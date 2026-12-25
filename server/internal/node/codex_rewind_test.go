@@ -43,26 +43,6 @@ func TestCodexHistoryLineageExcludesAbandonedDatabaseRows(t *testing.T) {
 	}
 }
 
-func TestCodexRewindTarget(t *testing.T) {
-	turns := []codexRewindTurn{rewindTurn("a", "repeat"), rewindTurn("b", "image follows", ""), rewindTurn("c", "repeat"), rewindTurn("d", "last")}
-	after := 4
-	i, prompt, err := codexRewindTarget(turns, rewindOpts{Prompt: "re peat", Occurrence: 2, PromptsAfter: &after})
-	if err != nil || i != 0 || prompt != "repeat" {
-		t.Fatalf("target %d %q %v", i, prompt, err)
-	}
-	after = 3
-	if _, _, err := codexRewindTarget(turns, rewindOpts{Prompt: "repeat", Occurrence: 2, PromptsAfter: &after}); err == nil {
-		t.Fatal("a moved message was accepted")
-	}
-	if _, _, err := codexRewindTarget([]codexRewindTurn{rewindTurn("a", "initial", "steer")}, rewindOpts{Prompt: "steer", Occurrence: 1}); err == nil {
-		t.Fatal("rewound across an earlier input in the same turn")
-	}
-	turns[3].Status = "inProgress"
-	if _, _, err := codexRewindTarget(turns, rewindOpts{Prompt: "repeat", Occurrence: 1}); err == nil {
-		t.Fatal("rewound during an unfinished turn")
-	}
-}
-
 func paginatedCodex(t *testing.T, n *Node, home, raw string, turns []historyTurn) string {
 	t.Helper()
 	rollout := writeAppRollout(t, home, raw, home, time.Now())

@@ -32,7 +32,7 @@ import (
 // answering and change nothing. When multiple cards are open, an exact option label is not settled silently: only the
 // matched cards are handed back, leaving unrelated open cards untouched.
 func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text, clientMsgID string) {
-	if !supervisorOwnerText(text) {
+	if strings.TrimSpace(text) == "" || !taskapp.DecisionTextAllowed(ctx, text) {
 		return
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -66,10 +66,6 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 	if len(matched) > 0 {
 		s.handBackSupervisorReplies(ctx, r, at, matched, text)
 	}
-}
-
-func supervisorOwnerText(text string) bool {
-	return strings.TrimSpace(text) != "" && taskapp.OwnerAuthoredDecisionText(text)
 }
 
 func relevantSupervisorTodos(text string, candidates []Todo, views []ownerwords.SupervisorCandidate) []Todo {

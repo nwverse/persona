@@ -30,7 +30,7 @@ const summary = (over: Partial<RolePipelineSummary> = {}): RolePipelineSummary =
     { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
     { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), current: true, sent_back: true },
   ],
-  last_head: "0123456789abcdef", last_finding: "the regression test is missing",
+  last_head: "0123456789abcdef", last_finding: "go test", human_reason: "The work is being revised.",
   updated_at: "2026-12-14T01:00:00Z", ...over,
 });
 const todo = (rp: RolePipelineSummary | undefined): Todo => ({
@@ -44,7 +44,8 @@ it("draws the dynamic stages, rework count and receipt, with no request", () => 
   expect(host.querySelector('[data-mini-stage="0"]')?.textContent).toContain("@codeinsight");
   expect(host.querySelector('[data-mini-stage="1"]')?.textContent).toContain("@dev");
   expect(host.querySelector("[data-role-pipeline-mini-rework]")?.textContent).toContain("1/2");
-  expect(host.querySelector("[data-role-pipeline-mini-finding]")?.textContent).toContain("regression test");
+  expect(host.querySelector("[data-role-pipeline-mini-finding]")?.textContent).toContain("The work is being revised.");
+  expect(host.textContent).not.toContain("go test");
   expect(api).not.toHaveBeenCalled();
 });
 

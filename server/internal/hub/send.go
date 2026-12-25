@@ -430,6 +430,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if kept, _ := p["model"].(string); strings.TrimSpace(asked) != "" && kept == strings.TrimSpace(asked) {
 			picked = kept
 		}
+		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
+		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
+			p["recover_owner_input"] = true
+		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)
 	}
@@ -757,28 +761,7 @@ func (h *Hub) conversationSent(owner, mid, sid, id string, status int, body []by
 	h.asstOf(owner).notify(assistantwire.EventConversationSent, r)
 }
 
-// sendOutcome reads a node call's error: what may have reached the terminal.
-func sendOutcome(err error) string {
-	if err == nil {
-		return sendDelivered
-	}
-	if errors.Is(err, errOffline) {
-		return ""
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		var d struct {
-			Delivered string `json:"delivered"`
-		}
-		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == sendUnknown || re.Code == devicewire.CodeDeadline && d.Delivered != "none" {
-			return sendUnknown
-		}
-		return ""
-	}
-	// No answer (the connection closed, the deadline passed): the node had the request and may have typed it.
-	return sendUnknown
-}
+func sendOutcome(err error) string { return clientop.SendOutcome(err) }
 
 func hasDelivered(err error) bool {
 	var re *rpc.Error
@@ -854,14 +837,10 @@ func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Mach
 	if credential == "" && originDev != "" {
 		credential = originDev
 	}
-	var blocker proto.UndeliveredBlocker
-	var bgTasks []proto.BlockingBackgroundTask
-	var bgCount int
-	if code == assistantwire.CodeConversationBusy {
-		blocker, bgTasks, bgCount = clientop.ParseBackgroundTasksBlocker(errBody)
-	}
+	busyReason, blocker, bgTasks, bgCount := clientop.ParseBusyRefusal(code, errBody)
 	res, err := callAssistant(kctx, h.asstOf(owner), assistantwire.KeepUndeliveredMethod, assistantwire.KeepUndeliveredParams{
-		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
+		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why,
+		Reason: busyReason, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
 		CredentialID: credential, OriginDeviceID: wireids.DeviceID(originDev),
 		Blocker: blocker, BackgroundTasks: bgTasks, BackgroundTasksCount: bgCount,
 	})

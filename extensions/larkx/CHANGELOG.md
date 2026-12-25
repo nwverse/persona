@@ -1,8 +1,11 @@
 # larkx changelog
 
-## 0.9.8 - 2026-12-24
+## 0.9.9 - 2026-12-25
 
 - For an allowlisted private-DM visitor request written inside an existing direct-chat topic, the `channel.receive` guest descriptor now carries the verified topic root as an additive `topic_root` field. The root is reported only when it is a non-empty, non-`0` id that is in topic mode and matches a message stored in the same chat; otherwise the field is omitted and the hub routes the answer under the request id. Main-stream quotes are not treated as existing topics. Older hubs ignore the field, so new and old hub/extension versions can be mixed without breaking.
+## 0.9.7 - 2026-12-25
+
+- Deduplicate trailing standalone reply suffix lines in `channel.send`, push messages, guest DM replies and guest refusal notices so replies that already end with `agent_reply_suffix` (or `guest_dm_reply_suffix` / route `suffix`) are not emitted with a doubled footer.
 
 ## 0.9.6 - 2026-12-24
 

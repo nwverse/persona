@@ -377,7 +377,8 @@ internal class AgentsViewModel(
         val (todosSupported, activeConsoleMode) = todosAndConsole
         val now = Instant.now()
         // Directory-hidden sessions stay excluded until "Include hidden sessions" is toggled on (#26541).
-        val directoryScoped = if (showHidden) hubSessions else hubSessions.filterNot { it.hiddenByDirectory }
+        val directoryScoped = (if (showHidden) hubSessions else hubSessions.filterNot { it.hiddenByDirectory })
+            .filterNot { it.hiddenInAgents }
         // The current assistant's (the hub's lists are every manager's, each row with its own).
         val (hiddenSessions, visibleSessions) = if (localPrefs.hiddenBotmuxHubs.isEmpty()) emptyList<Session>() to directoryScoped
             else directoryScoped.partition(localPrefs::hides)

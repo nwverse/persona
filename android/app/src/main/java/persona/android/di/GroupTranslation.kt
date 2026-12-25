@@ -725,6 +725,7 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         }
         override suspend fun revokeTaskTrust(key: String) = source.revokeTaskTrust(key)
         override suspend fun leaders() = source.leaders()
+        override suspend fun directionNotes(id: String) = source.directionNotes(id)
         override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?) =
             source.updateDirectionNotes(id, notes, notesAt)
         override suspend fun repositories() = source.repositories()

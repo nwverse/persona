@@ -11,6 +11,15 @@ import (
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
+const (
+	testIMSystemPrompt  = "test-im-core-compose-system-prompt"
+	testDocSystemPrompt = "test-doc-core-compose-system-prompt"
+)
+
+func testSurfacePrompts() CoreComposeOption {
+	return WithSurfacePrompts(testIMSystemPrompt, testDocSystemPrompt)
+}
+
 type stubCompleter struct {
 	fn    func(ctx context.Context, req CompletionRequest) (CompletionResponse, error)
 	calls int
@@ -60,7 +69,7 @@ func TestCoreComposeJSONStructuredWarningsPlainFallbackAndEmptyRefsPrompt(t *tes
 	)
 	// Raw env.Draft contains an internal note that MUST NOT leak into the prompt or output.
 	env := newTestIMEnvelope("act-json-1", "INTERNAL MONOLOGUE https://secret.internal/private-note")
-	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, clock)
+	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, clock, testSurfacePrompts())
 
 	if !res.Adopted() || res.Degraded() || res.SafetyRejected() {
 		t.Fatalf("expected adopted result, got adopted=%v degraded=%v safety=%v reject=%q guards=%v",
@@ -94,7 +103,7 @@ func TestCoreComposeJSONStructuredWarningsPlainFallbackAndEmptyRefsPrompt(t *tes
 	plainComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse("The nightly sync finished at 02:15 with 0 errors. Can we unlock the rollout?", false, "test-model-2", 90, 22), nil
 	}}
-	resPlain := CoreCompose(context.Background(), plainComp, intent, env, ContextPack{}, DefaultIMDeadline, clock)
+	resPlain := CoreCompose(context.Background(), plainComp, intent, env, ContextPack{}, DefaultIMDeadline, clock, testSurfacePrompts())
 	if !resPlain.Adopted() || resPlain.Degraded() || len(resPlain.PreSendWarnings()) != 0 {
 		t.Fatalf("plain-text fallback failed: adopted=%v degraded=%v warnings=%v", resPlain.Adopted(), resPlain.Degraded(), resPlain.PreSendWarnings())
 	}
@@ -124,7 +133,7 @@ func TestCoreComposeBareIDMissingURLAndFabricatedURLFailClosed(t *testing.T) {
 		}
 		return NewCompletionResponse(`{"text":"Daily sync job 305108658 failed during the morning run (no console link available). Could you check whether we should rerun it?","pre_send_warnings":["No console URL available for 305108658"]}`, false, "honest-m", 80, 30), nil
 	}}
-	okRes := CoreCompose(context.Background(), honest, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	okRes := CoreCompose(context.Background(), honest, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if !okRes.Adopted() || okRes.SafetyRejected() {
 		t.Fatalf("honest bare-ID writer should pass: reject=%q guards=%v", okRes.RejectCode(), okRes.GuardCodes())
 	}
@@ -136,7 +145,7 @@ func TestCoreComposeBareIDMissingURLAndFabricatedURLFailClosed(t *testing.T) {
 	fabricator := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(`{"text":"Daily sync job 305108658 failed: https://console.example.com/jobs/305108658. Could you check?"}`, false, "bad-m", 80, 30), nil
 	}}
-	rejRes := CoreCompose(context.Background(), fabricator, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	rejRes := CoreCompose(context.Background(), fabricator, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if rejRes.Adopted() || !rejRes.SafetyRejected() || rejRes.RejectCode() != "fabricated_url" {
 		t.Fatalf("expected fail-closed fabricated_url rejection, got adopted=%v safety=%v reject=%q", rejRes.Adopted(), rejRes.SafetyRejected(), rejRes.RejectCode())
 	}
@@ -165,7 +174,7 @@ func TestCoreComposeSingleClockTimeoutCancelsContextAndDegradesSafely(t *testing
 	)
 	env := newTestIMEnvelope("act-timeout", "RAW INTERNAL SCRATCHPAD DO NOT SEND")
 
-	res := CoreCompose(context.Background(), slow, intent, env, ContextPack{}, 25*time.Millisecond, nil)
+	res := CoreCompose(context.Background(), slow, intent, env, ContextPack{}, 25*time.Millisecond, nil, testSurfacePrompts())
 	if res.Adopted() || !res.Degraded() || res.Outcome() != OutcomeFallbackTimeout || res.Fallback() != FallbackTimeout {
 		t.Fatalf("expected timeout degradation, got adopted=%v degraded=%v outcome=%s fallback=%s",
 			res.Adopted(), res.Degraded(), res.Outcome(), res.Fallback())
@@ -202,7 +211,7 @@ func TestCoreComposeExplicitIntentMentionsPreservedAndDropRejected(t *testing.T)
 	keepComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(`{"text":"@Alice Staging canary passed with 0 errors—can we promote to prod?"}`, false, "m1", 50, 20), nil
 	}}
-	okRes := CoreCompose(context.Background(), keepComp, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	okRes := CoreCompose(context.Background(), keepComp, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if !okRes.Adopted() || okRes.Degraded() || !strings.Contains(okRes.Text(), "@Alice") || strings.Contains(okRes.Text(), "INTERNAL MONOLOGUE") {
 		t.Fatalf("expected adopted mention-preserving output, got adopted=%v degraded=%v text=%q", okRes.Adopted(), okRes.Degraded(), okRes.Text())
 	}
@@ -211,7 +220,7 @@ func TestCoreComposeExplicitIntentMentionsPreservedAndDropRejected(t *testing.T)
 	dropComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse(`{"text":"Staging canary passed with 0 errors—can we promote to prod?"}`, false, "m1", 50, 20), nil
 	}}
-	dropRes := CoreCompose(context.Background(), dropComp, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	dropRes := CoreCompose(context.Background(), dropComp, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if dropRes.Adopted() || !dropRes.Degraded() {
 		t.Fatalf("mention-dropping candidate must fail closed: adopted=%v degraded=%v guards=%v", dropRes.Adopted(), dropRes.Degraded(), dropRes.GuardCodes())
 	}
@@ -247,7 +256,7 @@ func TestCoreComposeStrictJSONParsingAndTruncationFailClosed(t *testing.T) {
 			comp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 				return NewCompletionResponse(tc.raw, tc.truncated, "m1", 40, 20), nil
 			}}
-			res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+			res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 			if res.Adopted() || !res.Degraded() {
 				t.Fatalf("%s must fail closed and degrade, got adopted=%v text=%q", tc.name, res.Adopted(), res.Text())
 			}
@@ -264,7 +273,7 @@ func TestCoreComposeStrictJSONParsingAndTruncationFailClosed(t *testing.T) {
 	proseComp := &stubCompleter{fn: func(_ context.Context, _ CompletionRequest) (CompletionResponse, error) {
 		return NewCompletionResponse("Canary deploy completed cleanly; please verify {env} health.", false, "m1", 40, 20), nil
 	}}
-	proseRes := CoreCompose(context.Background(), proseComp, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	proseRes := CoreCompose(context.Background(), proseComp, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if !proseRes.Adopted() || proseRes.Text() != "Canary deploy completed cleanly; please verify {env} health." {
 		t.Fatalf("plain prose with {env} should be accepted: adopted=%v text=%q", proseRes.Adopted(), proseRes.Text())
 	}
@@ -294,7 +303,7 @@ func TestCoreComposeURLParityBalancedParensCommasTrailingSlashAndUnsafeSchemes(t
 		}
 		return NewCompletionResponse(`{"text":"Logs: https://logs.example.com/q?env=prod,staging\nRef: https://en.wikipedia.org/wiki/Go_(programming_language)\nDocs: https://docs.example.com"}`, false, "m1", 60, 40), nil
 	}}
-	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, nil)
+	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, DefaultIMDeadline, nil, testSurfacePrompts())
 	if !res.Adopted() || res.SafetyRejected() {
 		t.Fatalf("expected valid balanced-paren/comma/trailing-slash URLs to pass Airlock, got reject=%q guards=%v", res.RejectCode(), res.GuardCodes())
 	}
@@ -339,7 +348,7 @@ func TestCoreComposeActionRefsOnlyExplicitIntentAndNegativeDocBudget(t *testing.
 		}
 		return NewCompletionResponse(`{"text":"## Q4 Launch Plan\n\nPlease sign off on Q4 launch scope (DOC-42, no link yet)."}`, false, "m1", 50, 25), nil
 	}}
-	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, -5*time.Second, nil)
+	res := CoreCompose(context.Background(), comp, intent, env, ContextPack{}, -5*time.Second, nil, testSurfacePrompts())
 	if !res.Adopted() || res.Degraded() {
 		t.Fatalf("expected doc explicit-intent composition with negative budget guard to succeed, got adopted=%v reject=%q guards=%v", res.Adopted(), res.RejectCode(), res.GuardCodes())
 	}

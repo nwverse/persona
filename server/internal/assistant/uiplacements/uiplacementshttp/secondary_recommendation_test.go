@@ -114,7 +114,8 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/messages.workspace-toolbar", `
 			core/messages.pin=pinned core/messages.refresh=pinned core/messages.new-collaboration=pinned
 			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
-			core/messages.collaboration-quarantine=pinned`, ""},
+			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`, ""},
 		{"core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned", ""},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {

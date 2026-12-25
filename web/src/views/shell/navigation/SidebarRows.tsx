@@ -26,6 +26,7 @@ import { getFeedState } from "../../../lib/feed";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { conversationTitle } from "../../../lib/conversations";
 import { hasFinePointer } from "../../../lib/viewport";
+import { countUse } from "../../../lib/ui-placement-activation";
 import { prefetchSessionItems } from "../../../lib/early-reads";
 import { draftLine, rowLine } from "../../../lib/row-line";
 import { usageLimitLabel } from "../../../lib/usage-limit";
@@ -279,10 +280,17 @@ function stripeOf(st: string, phase: string, working: boolean): Stripe {
 }
 
 export const NavRow = memo(function NavRow(props: NavRowProps) {
-  const { k, reg, hover, active, to, go, title, onMenu, menuLabel, placementId } = props;
+  const { k, reg, hover, active, to, go: rawGo, title, onMenu, menuLabel, placementId } = props;
   const inFill = useContext(InGroupFill);
   // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
   const ref = useMemo(() => reg(k), [reg, k]);
+  const go: GoFn = (target, open) => {
+    const h = rawGo(target, open);
+    return (e) => {
+      if (placementId === "core/navigation.sidebar-history" || placementId === "core/navigation.sidebar-terminal") countUse(placementId);
+      h(e);
+    };
+  };
   const link = (
     <a
       ref={ref}

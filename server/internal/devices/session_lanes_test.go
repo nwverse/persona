@@ -91,6 +91,9 @@ func (h *laneTestHarness) callAsync(ctx context.Context, method, params string) 
 	return ch
 }
 
+// NewPreflightTestDevices returns a Devices with no machines, for local preflight assertions.
+func NewPreflightTestDevices() *Devices { return New(Options{Hub: &fakeHost{}, Store: newMemStore()}) }
+
 func (h *laneTestHarness) waitQueue(t *testing.T, sid string, lane uint8, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

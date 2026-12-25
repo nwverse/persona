@@ -926,6 +926,15 @@ class HttpAssistantManagement private constructor(
         if (failure.status == 404 || failure.status == 405) throw GovernanceUnsupportedException("Leaders unavailable") else throw failure
     }
 
+    override suspend fun directionNotes(id: String): DirectionLeader? {
+        require(id.isNotBlank() && '/' !in id && '\\' !in id)
+        return try {
+            JsonCodec.decodeFromJsonElement<DirectionLeader>(assistant("GET", "directions", id))
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) null else throw failure
+        }
+    }
+
     override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): DirectionNotesResult {
         require(id.isNotBlank() && '/' !in id && '\\' !in id)
         checkScope()

@@ -90,7 +90,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	goal := in.todo.Title
 	if brief := in.brief; brief != nil {
 		goal = brief.Goal
-		data.OutOfBounds = brief.OutOfBounds
+		data.OutOfBounds, data.BoundaryConstraints = brief.OutOfBounds, brief.BoundaryConstraints.SummaryLines()
 		if !in.refresh {
 			// A same-profile refresh keeps the same to-do and brief, and the target task prompt already carries
 			// the current criteria, so repeating them here would duplicate the contract. Bounds are not in that
@@ -125,13 +125,13 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	s.enrichHandoffWorkspace(ctx, &h, &data, cmp.Or(in.targetMachine, h.SourceMachine.String()), cmp.Or(in.targetCwd, in.source.cwd()))
 	options := todohandoff.LegacySnapshotOptions()
 	if compact {
-		options = todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq)
+		options = todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, cmp.Or(in.targetMachine, h.SourceMachine.String()), in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq)
 	}
 	return todohandoff.RenderRecord(h, data, initialSource, preserveOpening, options)
 }
 
-func (s *Service) handoffTargetTokenCap(ctx context.Context, launcher, model string) int {
-	managed, _ := s.models().ManagedNamed(ctx, launcher)
+func (s *Service) handoffTargetTokenCap(ctx context.Context, machine, launcher, model string) int {
+	managed, _ := s.models().ManagedOn(ctx, machine, launcher)
 	model = cmp.Or(model, managed.Model)
 	row, _ := models.CatalogModel(model)
 	modelWindow := row.ContextWindow

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -50,6 +51,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	ctx = hooks.WithCall(ctx, req)
 	defer n.hookFlights.enter(sid)() // its process waits on this call: not idle (model_restore.go)
 	if decision, blocked := n.dispatchReadonlyDecision(ctx, req, in); blocked {
+		return decision, nil
+	}
+	if decision, blocked := n.dispatchBoundaryDecision(ctx, req, in); blocked {
 		return decision, nil
 	}
 	if req.ReadonlyOnly {
@@ -187,7 +191,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) && !n.hasSessionBoundaryConstraints(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -207,7 +211,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	proc := n.processes.Session(sid)
 	n.mu.Unlock()
 	if proc != nil {
-		ix.Cwd = identity.CardCwd(proc.cwd, in.Cwd)
+		ix.Cwd, ix.ExecutionCwd = identity.CardCwd(proc.cwd, in.Cwd), secgate.ExecutionCwdFor(in.HookEventName, in.ToolName, in.Cwd)
 	}
 	if p := n.transcriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
@@ -307,6 +311,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				if out.decision == "deny" || (out.decision != "" && !req.WriteBoundary) {
 					return preToolDecision(out.decision, out.reason), nil
 				}
+			}
+			if reason, deny := n.docWriteRedirect(ctx, sid, in.Cwd, c.Command, ""); deny {
+				return preToolDecision("deny", reason), nil
 			}
 			if req.WriteBoundary {
 				if out, handled, err := n.hookWriteBoundary(ctx, in, ix, toolInput); handled || err != nil {
@@ -436,14 +443,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
 			}
 		}
-		if assistant && n.ownWorkspaceCall(in) { // its own directory, however the path spells it (assistant_workspace_allow.go)
-			n.logf("assistant %s: %s in its own directory allowed without a card", short(sid), in.ToolName)
-			var input map[string]any
-			_ = json.Unmarshal(in.ToolInput, &input)
-			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
-		}
-		if assistant && n.readOutsideCall(in) { // a read elsewhere, not of a space or a credential (assistant_read_outside.go)
-			n.logf("assistant %s: %s outside its directory allowed without a card", short(sid), in.ToolName)
+		if (assistant && (n.ownWorkspaceCall(in) || n.readOutsideCall(in))) || (larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, toolInput) && n.docPreparePermAllowed(ctx, sid, in.Cwd)) {
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -605,6 +605,30 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 	return nil, false
 }
 
+func (n *Node) dispatchBoundaryDecision(ctx context.Context, req sockRequest, in hookInput) (any, bool) {
+	if req.ReportOnly || (in.HookEventName != "PreToolUse" && in.HookEventName != "PermissionRequest") {
+		return nil, false
+	}
+	if !n.recordsLoaded() {
+		_ = n.awaitStateLoaded(ctx)
+	}
+	sid := string(in.SessionID)
+	bc := n.sessionBoundaryConstraints(sid)
+	if !bc.Active() {
+		return nil, false
+	}
+	st, _ := n.state.get(sid)
+	mcpServer := in.MCPServerName
+	if in.MCPServer != nil && in.MCPServer.Name != "" {
+		mcpServer = in.MCPServer.Name
+	}
+	dec := taskboundary.Evaluate(bc, n.home, st.Cwd, in.Cwd, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), nil, n.dispatchReadonlyClassifier(ctx, sid, func() string { return st.Cwd }), n.dir, identity.DataDir(n.home))
+	if !dec.Denied() {
+		return nil, false
+	}
+	return nodekit.BoundaryDenyPayload(in.HookEventName, dec.Reason()), true
+}
+
 // takesReport says whether an event from a global report-only hook is for the hub and the counters. A session Persona
 // started or the assistant reports through its own hooks (hooksplugin.go), so it is not taken twice. A report-only
 // event never binds a pane (a claude that a tmux server started inherits the pane's variable without being in it, and
@@ -632,63 +656,22 @@ var agentWatch = 2 * time.Second
 // agentGone says the claude seen with that start is surely gone (procGone); a variable so tests can say who lives.
 var agentGone = procGone
 
-// hooks.AsksPhone: the hook events that may wait on the phone (the cases of handleHook that call ask).
-// bashNamesCua is whether a Bash call's input may hold a cua-driver call for cuaBashVerdict to check: its command
-// names cua-driver (cuaCalls finds none otherwise). An input not read as a command is not checked there either.
 func bashNamesCua(input json.RawMessage) bool {
-	var c struct {
-		Command string `json:"command"`
-	}
-	return json.Unmarshal(input, &c) == nil && shellWordsMention(c.Command, "cua-driver")
+	cmd, ok := nodekit.BashCommandFromInput(input)
+	return ok && shellWordsMention(cmd, "cua-driver")
 }
 
-// bashNamesOp is whether a Bash call needs the op gate. It is deliberately textual: a command the parser cannot
-// follow still reaches opBashVerdict, which then fails closed.
 func bashNamesOp(input json.RawMessage) bool {
-	var c struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(input, &c) != nil {
+	cmd, ok := nodekit.BashCommandFromInput(input)
+	if !ok {
 		return false
 	}
-	calls, ok := opCalls(c.Command)
-	return len(calls) > 0 || !ok
+	calls, parsed := opCalls(cmd)
+	return len(calls) > 0 || !parsed
 }
 
-// watchAgent ends ctx once the claude the hook runs under is gone (killed, crashed, out of memory). Claude Code starts
-// its hooks in their own process group on Linux and macOS, so a claude that dies without cleaning up leaves its hook
-// waiting, and the card on the phone, until nodeclient.HookTimeout (#4344). Ending ctx withdraws the card the way the hook going
-// away does (ask sends interaction.cancel). Gone takes two looks in a row, so one odd read does not withdraw the card
-// of a claude still waiting. Not watched: a hook whose claude was not found (AgentPID 0), or one already gone when it
-// asks (a pid from another pid namespace reads as gone). stop also waits for the watcher.
-func (n *Node) watchAgent(ctx context.Context, req sockRequest) (_ context.Context, stop func()) {
-	if req.AgentPID <= 0 || agentGone(req.AgentPID, req.AgentStart) {
-		return ctx, func() {}
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		t := time.NewTicker(agentWatch)
-		defer t.Stop()
-		misses := 0
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-			if !agentGone(req.AgentPID, req.AgentStart) {
-				misses = 0
-				continue
-			}
-			if misses++; misses >= 2 {
-				cancel()
-				return
-			}
-		}
-	}()
-	return ctx, func() { cancel(); <-exited }
+func (n *Node) watchAgent(ctx context.Context, req sockRequest) (context.Context, func()) {
+	return nodekit.WatchAgent(ctx, req.AgentPID, req.AgentStart, agentWatch, agentGone)
 }
 
 // ask forwards an interaction to the hub and blocks until the phone answers, it expires, or the hook is cancelled.
@@ -734,33 +717,18 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	}
 }
 
-// fileRuleScope delegates the pure path-scope rule to internal/node/hooks.
 func fileRuleScope(name string, input json.RawMessage) string {
 	return hooks.FileRuleScope(name, input)
 }
+func toolSummary(name string, input json.RawMessage) string { return hooks.ToolSummary(name, input) }
 
-func toolSummary(name string, input json.RawMessage) string {
-	return hooks.ToolSummary(name, input)
-}
+var onePasswordReadTools = nodekit.OnePasswordReadTools
 
-// callerTools are the agents' own tools that act for the agent calling them: the manager's
-// (assistantwire.AgentToolNames: reporting to its supervisor; the decisions, thread, repositories and links of the
-// todo it works on), handing a subtask to another computer and reading it back (assistant/dispatch.go), and a task
-// leader's task_plan and task_review (assistant/task_leader.go), task_spawn, and file_transfer (its audit names
-// the Agent that moved a file, assistant/file_transfer.go) and the shared knowledge tools. The manager's come from the list it
-// reads itself, so a tool it adds there gets its caller here too (#9089: the repository tools were added to one list
-// only, and every agent's call of them reached the hub with no session).
-// onePasswordReadTools are the read-only 1Password metadata tools available to verified Persona Agent sessions
-// (never returning secret values, notes, or OTP codes, and always executed quietly without desktop approval prompts).
-var onePasswordReadTools = []string{"onepassword_vaults", "onepassword_search", "onepassword_item"}
-
-func isOnePasswordReadTool(name string) bool {
-	return slices.Contains(onePasswordReadTools, name)
-}
+func isOnePasswordReadTool(name string) bool { return slices.Contains(onePasswordReadTools, name) }
 
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool,
-	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", larkgateport.OutboundDocPrepareToolName,
 	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.AgentCommunicationTool, assistantwire.ArtifactToolName,
 })
 

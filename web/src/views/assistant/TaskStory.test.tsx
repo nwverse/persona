@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
+import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { CriterionLine } from "./CriterionLine";
 import { reset } from "../../lib/store";
 import type { TaskGlance } from "../../lib/task-glance";
@@ -115,7 +116,7 @@ function TaskStoryCriteria({ story }: { story: TaskStoryData; todo: Todo }) {
         : entry.mark === "met" && confidence === "unknown" ? t("task-story.criterion_met_unknown")
           : entry.mark === "met" ? t("task-story.criterion_verified_short") : t(`criterion-review.acceptance_${entry.mark}`);
     return <CriterionLine key={index} text={entry.criterion} mark={entry.mark} state={state} evidence={entry.evidence}
-      confidence={confidence} byline={t(`task-story.confidence_${confidence}`)} bylineAt={entry.at} />;
+      confidence={confidence} byline={evidenceAuthorLabel(entry.by)} bylineAt={entry.at} />;
   })}</ul></section>;
 }
 
@@ -150,7 +151,7 @@ describe("Task Story evidence presentation", () => {
     expect(criterion.querySelector("button .text-green")).toBeNull();
     act(() => criterion.querySelector<HTMLButtonElement>("button")!.click());
     expect(criterion.textContent).toContain("The Agent said it checked");
-    expect(criterion.textContent).toContain("Reported only; not verified");
+    expect(criterion.querySelector("[data-task-story-criterion-source]")?.textContent).toMatch(/^Agent · /);
   });
 
   it("links a merged change while keeping deployment unknown or reported separate", () => {

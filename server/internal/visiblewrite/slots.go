@@ -1031,7 +1031,8 @@ func ValidateSlotOutput(table SlotTable, composedText string, format ContentForm
 //  3. ASCII Subset Guard: every technical ASCII run in composedText belongs to draft or
 //     allowedContextSnippets (invented or mutated symbols always fail).
 //  4. Audience-Aware Coverage Guard: RegisterEngineer requires 100% of draft's technical ASCII runs
-//     verbatim; RegisterExecutive permits dropping internal runs while still forbidding invention.
+//     verbatim; non-engineer registers (r.AllowsOmittingInternalSymbols()) permit omitting internal
+//     runs while still forbidding invented or mutated symbols.
 //  5. Zero dangerous URL schemes, unauthorized http(s)/protocol-relative/www/non-http links, or
 //     unauthorized free-text @mentions appear in composedText.
 func ValidateComposedOutput(
@@ -1115,7 +1116,7 @@ func ValidateComposedOutput(
 				diags = append(diags, NewDiagnostic(DiagASCIISymbolMutated, "ascii_run", "invented_or_mutated_symbol"))
 			}
 		}
-		if register != RegisterExecutive {
+		if !register.AllowsOmittingInternalSymbols() {
 			for _, r := range draftRuns {
 				if _, present := outSet[r]; !present {
 					droppedSymbols = append(droppedSymbols, r)

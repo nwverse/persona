@@ -668,7 +668,7 @@ func TestFakeSupervisionCodexServer(t *testing.T) {
 		}
 	}
 	_ = log.Close()
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 func TestAssistantSupervisionNativeCodexStartupResume(t *testing.T) {

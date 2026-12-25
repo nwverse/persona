@@ -20,10 +20,10 @@ func TestAssistantStderrWaitHelper(t *testing.T) {
 	switch os.Getenv("PERSONA_TEST_STDERR_WAIT_HELPER") {
 	case "1":
 		fmt.Fprint(os.Stderr, "launcher setup failed\n\x1b[31mERROR\x1b[0m: last startup diagnostic")
-		os.Exit(1)
+		exitNodeTest(1)
 	case "long":
 		fmt.Fprintln(os.Stderr, strings.Repeat("x", 128*1024))
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 }
 

@@ -693,7 +693,7 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 			return a
 		}
 	} // a provider Persona stores names its own kind below, which proves it
-	if managed, ok := c.ManagedNamed(ctx, launcher); ok {
+	if managed, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		k := managed.AgentType()
 		return StartAgent{Agent: k, Snapshot: k, Source: "persona"}
 	}
@@ -1172,6 +1172,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	} else if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); defL != "" && targetMachine != "" && !hostRuntime && len(swapNotes) == 0 {
+		if scopeErr := c.LauncherScopeErr(ctx, targetMachine, defL); LocalNodeRefused(scopeErr) {
+			return assistantwire.ResolvedLaunchWire{}, pick, scopeErr // update that computer: no other launcher runs in its place
+		}
 		if mr, ok := d.Machines[targetMachine]; ok && (mr.Known || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) &&
 			(!launcherPresent(mr, defL) || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) {
 			c.host.PlacementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": defL})

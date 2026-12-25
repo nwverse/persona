@@ -71,7 +71,7 @@ func (n *Node) contextSources(s *proto.Session, detail bool) localext.ContextSou
 		if src.TranscriptPath != "" {
 			src.Deferred = n.metas[src.TranscriptPath].contextStats.DeferredMCPTools()
 		}
-		src.Tools = n.ctxTools[s.SessionID]
+		src.Tools = n.assistantState.ctxTools[s.SessionID]
 		n.mu.Unlock()
 	case agyAgent:
 		if detail || len(s.ContextBreakdown().MCPServers) == 0 {

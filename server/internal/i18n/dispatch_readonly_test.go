@@ -62,3 +62,20 @@ func TestReadonlyDenialAvoidsUnmountedToolNames(t *testing.T) {
 		}
 	}
 }
+
+func TestReadonlyContinuationGuidance(t *testing.T) {
+	for lang, markers := range map[Lang][]string{
+		"en":      {"Start", "task_decided cannot grant execution"},
+		"zh-Hans": {"启动", "task_decided 无法授予执行权限"},
+		"ja":      {"開始", "task_decided では実行権限を付与できません"},
+	} {
+		for _, key := range []string{"assistant-tasks.readonly_overlap", "assistant-tasks.readonly_scope_owner", "assistant-tasks.readonly_scope_wait_hint"} {
+			msg := T(lang, key, Args{"todo": "example"})
+			for _, marker := range append(markers, "example", "needs_user", "grants_execute") {
+				if !strings.Contains(msg, marker) {
+					t.Errorf("%s %s missing %q: %s", lang, key, marker, msg)
+				}
+			}
+		}
+	}
+}

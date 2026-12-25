@@ -67,11 +67,11 @@ func runFakeCursorACPServer() {
 
 	if scenario == "unknown_subcommand" {
 		_, _ = fmt.Fprintln(os.Stderr, "error: unknown command 'acp'")
-		os.Exit(2)
+		exitNodeTest(2)
 	}
 	if scenario == "handshake_crash" {
 		_, _ = fmt.Fprintln(os.Stderr, "fatal: handshake crash")
-		os.Exit(1)
+		exitNodeTest(1)
 	}
 
 	// Capture startup argv/env/cwd into trace file.
