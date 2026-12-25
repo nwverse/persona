@@ -302,7 +302,9 @@ func (b *Bridge) bring(ctx context.Context, o *openChat, j *chatJournal) (bool, 
 		o.back = false
 		more := page.MoreAfter
 		page.MoreAfter = more && n == followPages-1
-		page.Items = o.news(page.Items)
+		if news := o.news(page.Items); !j.whole {
+			page.Items = news
+		}
 		if err := b.push(o, page, more); err != nil {
 			return n > 0, err
 		}
@@ -320,7 +322,8 @@ func (b *Bridge) push(o *openChat, page *itemsPage, more bool) error {
 
 // news are the items of a page the apps were not sent yet, or not as they are now. Orca writes rows again without a change:
 // the user's when the agent takes the message, a reply once something follows it, the replies of earlier turns at a stop. A
-// page without news still goes out, so that the apps know they have the chat up to there and do not ask for it.
+// page without news still goes out, so that the apps know they have the chat up to there and do not ask for it. A whole one
+// goes out as it is: a fold an app has gives way to all of its steps, or it keeps none.
 func (o *openChat) news(items []proto.Item) []proto.Item {
 	out := []proto.Item{}
 	if o.told == nil {

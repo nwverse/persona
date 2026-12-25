@@ -93,7 +93,8 @@ type chatJournal struct {
 	orca  string
 	epoch string
 	live  int64 // the last event read about
-	// whole: a catch-up has every row of the exchanges it goes on from, as when Orca forgot which were written again.
+	// whole: a catch-up has every row of the exchanges it goes on from, as asked, or because Orca forgot which of them
+	// were written again.
 	whole bool
 }
 
@@ -296,14 +297,14 @@ func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error
 	items, to := []proto.Item{}, j.live
 	if after < j.live {
 		rows, through, err := j.touched(ctx, after)
-		forgot := lostPlace(err)
-		if forgot { // what was written again before the event cannot be told any more: withPast has it all
+		if lostPlace(err) { // what was written again before the event cannot be told any more: withPast has it all
+			j.whole = true
 			rows, through, err = j.forward(ctx, after, j.live, afterItems)
 		}
 		if err != nil {
 			return nil, err
 		}
-		rows, opts, err := j.withPast(ctx, after, rows, forgot || j.whole)
+		rows, opts, err := j.withPast(ctx, after, rows, j.whole)
 		if err != nil {
 			return nil, err
 		}

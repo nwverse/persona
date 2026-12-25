@@ -302,6 +302,34 @@ func TestAChatOpenedBeforeItCanBeRead(t *testing.T) {
 	}
 }
 
+// When Orca has forgotten what happened since the last push, the last exchanges come again, every step of them, also those
+// that were pushed before: an app that opened the chat meanwhile has them in a fold, and gives it up for the steps. (Found by
+// TestRapidAnOpenChatShowsWhatWasWritten.)
+func TestWhatOrcaForgotComesWhole(t *testing.T) {
+	c := watchedChat(t)
+	c.j.Write("u1", said("user", "Hello"))
+	c.j.Write("tool:c1", called("c1", "shell", `{"command":"make"}`, "completed", ended("ok", 0)))
+	c.opens(orcaWatchParams{})
+	c.j.Write("r1", said("reasoning", "It builds."))
+	c.j.Write("a1", said("assistant", "Done."))
+	c.look()
+	var other openApp
+	other.open(c.page(`{"turns":2}`))
+	if fold := other.shows()[1].Fold; fold == nil || fold.Items != 3 {
+		t.Fatalf("the other app shows %+v", other.shows())
+	}
+	c.j.Write("u2", said("user", "Thanks"))
+	c.j.Forget()
+	pushes, _ := c.look()
+	for _, p := range pushes {
+		other.catchUp(p.itemsPage)
+	}
+	if lost := other.lost(c.all()); len(lost) > 0 {
+		t.Fatalf("%v are neither there nor in a fold after %+v", lost, idsOf(pushes...))
+	}
+	c.showsAsOpenedNow("the app that was there")
+}
+
 // A chat Persona has just started is known before Orca lists it.
 func TestAStartedChatCanBeReadAtOnce(t *testing.T) {
 	c := watchedChat(t)

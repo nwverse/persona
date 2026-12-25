@@ -76,7 +76,14 @@ func (m *liveModel) rewind(t *rapid.T) {
 	to := rapid.SampledFrom(questions).Draw(t, "to before")
 	m.epoch++
 	m.j.Rewind(to.id, fmt.Sprintf("ep-%d", m.epoch))
-	m.rows, m.questions, m.given = m.rows[:slices.Index(m.rows, to)], to.asked-1, nil
+	at := slices.Index(m.rows, to)
+	gone := m.rows[at:]
+	m.rows, m.questions, m.given = m.rows[:at], to.asked-1, nil
+	for _, r := range m.rows { // an edit from before it, whose change was written after it
+		if slices.ContainsFunc(gone, func(row *modelRow) bool { return row.id == changeID(r.name, "/w/app/main.go") }) {
+			r.change = ""
+		}
+	}
 }
 
 // watch is the hub's session.watch, from where it was told of the chat last.
@@ -196,7 +203,11 @@ func TestRapidAnOpenChatShowsWhatWasWritten(t *testing.T) {
 				return
 			}
 			for _, a := range m.apps { // the hub was told nothing yet: what an app missed it notices by itself
-				a.keepUp(t)
+				if now := openModelApp(t, m.r); a.history == m.o.history {
+					a.keepUp(t)
+				} else {
+					*a = liveApp{now, m.o.history}
+				}
 			}
 		}
 		t.Repeat(map[string]func(*rapid.T){
