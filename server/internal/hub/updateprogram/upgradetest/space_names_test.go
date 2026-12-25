@@ -144,7 +144,7 @@ func (f *spaceNamesHub) event(event string, params json.RawMessage) {
 	}
 }
 
-// heard are how often the manager was told said, and the app's events, since the last forget.
+// heard is how often the manager was told said, and the app's events, since the last forget.
 func (f *spaceNamesHub) heard(said string) (n int, events string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -164,8 +164,12 @@ func (f *spaceNamesHub) forget() {
 
 func (f *spaceNamesHub) eventually(what string, ok func() bool) {
 	f.t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for deadline := time.After(20 * time.Second); !ok(); {
+		select {
+		case <-tick.C:
+		case <-deadline:
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.t.Fatalf("not in time: %s (the manager was told %q, the app %q)", what, f.told, f.events)
