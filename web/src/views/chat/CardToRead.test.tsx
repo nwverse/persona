@@ -109,8 +109,9 @@ it("stops the turn, where the chat can be stopped", async () => {
 
 it("stays in Inbox waitingAgents while pending and clears once answered in Orca", () => {
   const mutes = { sessions: [], spaces: [], allowed: [] };
-  expect(waitingAgents([question], { m: [session()] }, mutes, {}).map((ix) => ix.id)).toEqual([question.id]);
-  expect(waitingAgents([], { m: [session()] }, mutes, {})).toEqual([]);
+  const all = { source: "", kind: "", query: "" };
+  expect(waitingAgents([question], { m: [session()] }, mutes, all).map((ix) => ix.id)).toEqual([question.id]);
+  expect(waitingAgents([], { m: [session()] }, mutes, all)).toEqual([]);
 });
 
 it("keeps a card of an app it does not know locked, with the line for the computer", async () => {
