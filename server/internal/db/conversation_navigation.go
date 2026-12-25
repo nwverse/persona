@@ -14,7 +14,10 @@ import (
 )
 
 const (
-	navigationReadColumns = `item_id,seq,position,role,kind,safe_plain,safe_highlight,highlight,meta`
+	// Keep both JSON slots for the same scanner. Previews, including those
+	// requested for highlighted positions, only use the excerpt metadata.
+	navigationReadColumns = `item_id,seq,position,role,kind,safe_plain,safe_highlight`
+	navigationMetaColumns = navigationReadColumns + `,NULL::jsonb,meta`
 	// navigationBackfillMax bounds a caller's requested batch size.
 	navigationBackfillMax = 5000
 	// navigationBackfillMaxDecodeBytes bounds the JSON payload bytes decoded in one backfill call. A row-count-only
@@ -61,8 +64,8 @@ func scanNavigationRows(rows pgx.Rows) ([]logwire.NavigationRow, error) {
 			return nil, err
 		}
 		row.ID = logwire.NavigationItemID(id)
-		row.Highlight = append(json.RawMessage(nil), highlight...)
-		row.Meta = append(json.RawMessage(nil), meta...)
+		// pgx copies jsonb into *[]byte. These slices outlive rows.Close().
+		row.Highlight, row.Meta = highlight, meta
 		out = append(out, row)
 	}
 	return out, rows.Err()
@@ -126,6 +129,19 @@ func (d *DB) ConversationNavigationIndex(ctx context.Context, machine, session, 
 		return NavigationIndexResult{}, errors.New("invalid navigation sequence")
 	}
 	const limit = 1024
+	const pageSQL = ` FROM conversation_navigation_items
+		WHERE machine_id=$1 AND session_id=$2 AND history=$3 AND seq>$4 AND seq<=$5
+		AND (seq,position,item_id)>($6,$7,$8)
+		ORDER BY seq,position,item_id LIMIT $9`
+	var query string
+	switch {
+	case !highlights:
+		query = `SELECT ` + navigationMetaColumns + pageSQL
+	case metaOnly:
+		query = `SELECT ` + navigationReadColumns + `,highlight,NULL::jsonb` + pageSQL
+	default:
+		query = `SELECT ` + navigationReadColumns + `,highlight,meta` + pageSQL
+	}
 	var version string
 	var clearFloor *int
 	var all []logwire.NavigationRow
@@ -152,10 +168,7 @@ func (d *DB) ConversationNavigationIndex(ctx context.Context, machine, session, 
 			if len(all) > 0 {
 				cursor = all[len(all)-1]
 			}
-			rows, err := tx.Query(ctx, `SELECT `+navigationReadColumns+` FROM conversation_navigation_items
-				WHERE machine_id=$1 AND session_id=$2 AND history=$3 AND seq>$4 AND seq<=$5
-				AND (seq,position,item_id)>($6,$7,$8)
-				ORDER BY seq,position,item_id LIMIT $9`, machine, session, history, floor, through, cursor.Seq, cursor.Position, string(cursor.ID), limit)
+			rows, err := tx.Query(ctx, query, machine, session, history, floor, through, cursor.Seq, cursor.Position, string(cursor.ID), limit)
 			if err != nil {
 				return err
 			}
@@ -271,7 +284,7 @@ func (d *DB) ConversationNavigationPreviews(ctx context.Context, machine, sessio
 			}
 			var navRows []logwire.NavigationRow
 			if through >= firstIncluded {
-				rows, err := tx.Query(ctx, `SELECT `+navigationReadColumns+` FROM conversation_navigation_items
+				rows, err := tx.Query(ctx, `SELECT `+navigationMetaColumns+` FROM conversation_navigation_items
 					WHERE machine_id=$1 AND session_id=$2 AND history=$3 AND seq >= $4 AND seq <= $5 AND seq > $6
 					ORDER BY seq,position,item_id`, machine, session, history, seq, through, floor)
 				if err != nil {
