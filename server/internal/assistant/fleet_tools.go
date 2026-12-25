@@ -447,7 +447,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
 		typed := (background || cfg.NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
 		var search knowledge.MemorySearch
-		if settings.BoolOn(cfg.AgentMemorySearch) {
+		if s.workerMemoryEnabled(ctx) {
 			search = s.agentMemorySearch(machine, session)
 		}
 		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, search)

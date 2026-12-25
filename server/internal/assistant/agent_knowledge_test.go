@@ -87,6 +87,12 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "extra": "ignored"}), `{"paths":[],"truncated":false}`)
 	})
 
+	t.Run("worker switch without a primary keeps legacy search", func(t *testing.T) {
+		old := s.settings(ctx).AgentMemorySearch
+		setSettings(t, s, func(v *Settings) { v.AgentMemorySearch = new(true) })
+		defer setSettings(t, s, func(v *Settings) { v.AgentMemorySearch = old })
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "extra": "ignored"}), `{"paths":[],"truncated":false}`)
+	})
 	t.Run("publish, search, read and revoke", func(t *testing.T) {
 		write(t, project, "# Project synthesis\n- Timeline: shipped a bounded rollout.")
 		write(t, topic, "# Topic synthesis\n- Use a dry run before a rollout.")
