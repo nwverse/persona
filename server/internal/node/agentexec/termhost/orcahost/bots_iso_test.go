@@ -366,10 +366,17 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	if raw, err := json.Marshal(n.pushedFor(checkerChat)); err == nil {
 		t.Logf("checker session.items pushes: %s", raw)
 	}
+	hasQuiet := false
 	for _, it := range n.openItemsFor(checkerChat) {
+		if it.Role == "assistant" && it.CodexHeartbeatQuiet {
+			hasQuiet = true
+		}
 		if it.Role == "assistant" && !it.Withdrawn && !it.CodexHeartbeatQuiet && (it.Text == "NO" || strings.Contains(it.Text, "NO_REPLY")) {
 			t.Errorf("open chat still shows %+v after quiet reply ended", it)
 		}
+	}
+	if !hasQuiet {
+		t.Errorf("open chat did not receive the quiet-reply replacement for the chunked NO_REPLY turn")
 	}
 	if b := bot(checkerID); !b.Paused || b.LastSaid != "" {
 		t.Errorf("the paused bot: %+v", b)
