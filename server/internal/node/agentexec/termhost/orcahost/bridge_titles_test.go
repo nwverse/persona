@@ -56,6 +56,7 @@ func (l *bookBridgeLocal) Flush()                                 { l.book.Flush
 func (l *bookBridgeLocal) ForgetChat(orcaID string)               { l.book.Forget(orcaID) }
 func (l *bookBridgeLocal) PublishChats(map[string]string)         {}
 func (l *bookBridgeLocal) PublishBotHomes(*orcahost.BotHomes)     {}
+func (l *bookBridgeLocal) BotsChanged()                           {}
 func (l *bookBridgeLocal) Preview(s string) string                { return s }
 func (l *bookBridgeLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
 func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {

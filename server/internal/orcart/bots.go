@@ -44,6 +44,44 @@ func (c *Client) Bots(ctx context.Context) ([]proto.OrcaBot, error) {
 	return out, nil
 }
 
+// BotsAtOnce is bots.list: every bot in one call with its Home Chat's Orca session (its owner's; empty before it was
+// opened once) and, when Orca could count them (counted), how many of its items wait on the owner. homes is each bot's
+// home folder as worktree.ps names it, also while none of its chats is listed there. LastActiveMs is when the bot was
+// made: a bot nobody has talked to has no later time. An Orca without the method answers method_not_found.
+func (c *Client) BotsAtOnce(ctx context.Context) (bots []proto.OrcaBot, homes map[proto.OrcaRef]string, counted bool, err error) {
+	var res struct {
+		Bots []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Agent     string `json:"agent"`
+			Paused    bool   `json:"paused"`
+			Home      string `json:"chatSessionId"`
+			Workspace string `json:"folderWorkspaceId"`
+			CreatedAt int64  `json:"createdAt"`
+		} `json:"bots"`
+		NeedsYou map[string]int `json:"needsYou"`
+	}
+	if err := c.Call(ctx, BotsTimeout, "bots.list", map[string]any{}, &res); err != nil {
+		return nil, nil, false, err
+	}
+	bots, homes = make([]proto.OrcaBot, 0, len(res.Bots)), make(map[proto.OrcaRef]string, len(res.Bots))
+	for _, b := range res.Bots {
+		if b.ID == "" {
+			continue
+		}
+		id := proto.OrcaRef(b.ID)
+		bots = append(bots, proto.OrcaBot{BotID: id, Name: firstWord(b.Name, b.ID), Agent: b.Agent, Paused: b.Paused,
+			HomeSessionID: proto.OrcaRef(b.Home), LastActiveMs: b.CreatedAt, NeedsYou: res.NeedsYou[b.ID]})
+		if b.Workspace != "" {
+			homes[id] = folderWorkspacePrefix + b.Workspace
+		}
+	}
+	return bots, homes, res.NeedsYou != nil, nil
+}
+
+// folderWorkspacePrefix starts the worktree id of a folder workspace (worktree.ps), before the workspace's own id.
+const folderWorkspacePrefix = "folder:"
+
 // botChat is one chat of a bot (bots.chats): an Orca structured session.
 type botChat struct {
 	ID             string `json:"id"`
@@ -136,6 +174,7 @@ func (c *Client) BotItems(ctx context.Context, botID proto.OrcaRef, statuses ...
 				Title string `json:"title"`
 			} `json:"chat"`
 			LastActivityAt int64 `json:"lastActivityAt"`
+			SnoozedUntil   int64 `json:"snoozedUntil"` // null when it is not
 			Question       *struct {
 				EventID   string `json:"eventId"`
 				Text      string `json:"text"`
@@ -151,18 +190,24 @@ func (c *Client) BotItems(ctx context.Context, botID proto.OrcaRef, statuses ...
 				} `json:"decisions"`
 			} `json:"question"`
 		} `json:"items"`
+		Counts map[string]int `json:"counts"` // all of the bot's items by status, whatever was asked for
 	}
 	if err := c.Call(ctx, BotsTimeout, "bots.items.list", params, &res); err != nil {
 		return nil, err
 	}
 	out := &proto.OrcaBotItems{BotID: proto.OrcaRef(firstWord(res.BotID, string(botID))), Name: res.BotName,
 		Items: make([]proto.OrcaBotItem, 0, len(res.Items))}
+	for status, n := range res.Counts {
+		if openItem(proto.OrcaItemStatus(status)) {
+			out.Open += n
+		}
+	}
 	for _, it := range res.Items {
 		if it.UID == "" {
 			continue
 		}
 		item := proto.OrcaBotItem{ItemID: proto.OrcaRef(it.UID), Number: it.Number, Title: it.Title, DoneMeans: it.DoneMeans,
-			Status: proto.OrcaItemStatus(it.Status), LastActiveMs: it.LastActivityAt}
+			Status: proto.OrcaItemStatus(it.Status), LastActiveMs: it.LastActivityAt, SnoozedUntilMs: it.SnoozedUntil}
 		if it.Chat != nil {
 			item.ChatSessionID, item.ChatTitle = proto.OrcaRef(it.Chat.ID), it.Chat.Title
 		}
@@ -184,8 +229,16 @@ func (c *Client) BotItems(ctx context.Context, botID proto.OrcaRef, statuses ...
 			item.Question = question
 		}
 		out.Items = append(out.Items, item)
+		if res.Counts == nil && openItem(item.Status) {
+			out.Open++
+		}
 	}
 	return out, nil
+}
+
+// openItem: an item of this status is not finished.
+func openItem(s proto.OrcaItemStatus) bool {
+	return s != proto.OrcaItemDone && s != proto.OrcaItemCanceled
 }
 
 // AnswerBotItem answers the item's open question as its owner (bots.items.owner.comment): text names the question by

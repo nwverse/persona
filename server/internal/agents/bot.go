@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -77,6 +78,7 @@ func (f BotCallFunc) CallBot(ctx context.Context, machineID, method string, para
 type BotRegistry struct {
 	caller BotCaller
 	ops    *botOperationBook
+	last   BotLookup // the bots as last read (bot_row.go); nil: every row asks the computer
 }
 
 func NewBotRegistry(kv KV, caller BotCaller) *BotRegistry {
@@ -97,7 +99,7 @@ func (r *BotRegistry) Source(reg BotRegistration) (*BotSource, error) {
 		len(reg.SessionID) > 512 || len(reg.BotID) > 200 {
 		return nil, fail(http.StatusBadRequest, "agents: incomplete bot registration")
 	}
-	return &BotSource{reg: reg, caller: r.caller, ops: r.ops}, nil
+	return &BotSource{reg: reg, caller: r.caller, ops: r.ops, last: r.last}, nil
 }
 
 // DiscoveredBot is the registration of an Orca bot the manager found on a computer (agentbot.roster, #16891): bound
@@ -121,6 +123,7 @@ type BotSource struct {
 	reg    BotRegistration
 	caller BotCaller
 	ops    *botOperationBook
+	last   BotLookup
 }
 
 func (s *BotSource) Name() string { return "bot_" + s.reg.ID }
@@ -163,7 +166,12 @@ func (s *BotSource) binding(ctx context.Context) (BotRegistration, error) {
 	return reg, nil
 }
 
+// session is the row beside a page the computer has just answered with.
 func (s *BotSource) session(page *BotPage) Session {
+	if row, ok := s.row(); ok {
+		row.CanSend = page.CanSend
+		return row
+	}
 	return Wrap(s.Name(), AgentSession{SessionKey: BotSessionKey, AccountID: s.reg.ID, Provider: "bot", Title: s.reg.Title,
 		Kind: "bot", CanSend: page.CanSend, RankTimeMs: page.RankTimeMs}, "")
 }
@@ -172,7 +180,8 @@ func (s *BotSource) Status(ctx context.Context) (Status, error) {
 	st := Status{Source: s.Name(), Enabled: true,
 		Providers: []AgentProvider{{Provider: "bot", Connection: "server", Available: true}},
 		Accounts:  []AgentAccount{{AccountID: s.reg.ID, Provider: "bot", DisplayName: s.reg.Title, Status: "active", SessionCount: 1}}}
-	if _, err := s.Sessions(ctx); err != nil {
+	err := s.away(ctx)
+	if err != nil {
 		st.Error = err.Error()
 		st.Providers[0].Available = false
 		st.Accounts[0].Status = "unavailable"
@@ -181,7 +190,22 @@ func (s *BotSource) Status(ctx context.Context) (Status, error) {
 	return st, nil
 }
 
+// away is why the bot cannot be reached, nil when it can.
+func (s *BotSource) away(ctx context.Context) error {
+	if row, ok := s.row(); ok {
+		if row.Bot.Status == proto.BotUnavailable {
+			return errBotAway
+		}
+		return nil
+	}
+	_, err := s.Sessions(ctx)
+	return err
+}
+
 func (s *BotSource) Sessions(ctx context.Context) ([]Session, error) {
+	if row, ok := s.row(); ok {
+		return []Session{row}, nil
+	}
 	page, err := s.page(ctx, "agentbot.describe", "", 1)
 	if err != nil {
 		return nil, err

@@ -112,10 +112,13 @@ type orcaItemAsk struct {
 	done    bool      // answered, handed back or expired: not offered again while the item waits on this question
 }
 
+// botChatMeta is what the bots' list last said of their chats, by Orca session: the bot's name and id, the chat's own
+// title, and which one is the bot's open Home Chat.
 type botChatMeta struct {
 	names  map[string]string
 	titles map[string]string
 	botIDs map[string]proto.OrcaRef
+	homes  map[string]bool
 }
 
 func (m *botChatMeta) botNameFor(orca string) (string, bool) {
@@ -142,6 +145,9 @@ type orcaBotsState struct {
 	homes   *BotHomes
 	meta    *botChatMeta
 	logged  bool // a failed read was logged (one line until a read works again)
+	// What the manager was last told to read: the bots' chats by Home Chat (tellBots) and the bots' own list (tellItems).
+	rows map[string]proto.OrcaBot
+	list string
 }
 
 func (st *orcaBotsState) botMeta() *botChatMeta {
@@ -176,7 +182,7 @@ func (st *orcaBotsState) noteRename(orca, title string) {
 	} else {
 		titles[orca] = trimmed
 	}
-	st.meta = &botChatMeta{names: st.meta.names, titles: titles, botIDs: st.meta.botIDs}
+	st.meta = &botChatMeta{names: st.meta.names, titles: titles, botIDs: st.meta.botIDs, homes: st.meta.homes}
 }
 
 // botsTick starts a read of the bots when orcaBotsPoll has passed since the last one and none runs: off the refresh
@@ -229,9 +235,11 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	}
 	prev := b.bots.botMeta()
 	homes := &BotHomes{keep: map[string]bool{}}
-	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{}}
-	live := map[string]bool{} // the cards wanted now
-	read := map[string]bool{} // the bots whose items were read
+	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{},
+		homes: map[string]bool{}}
+	live := map[string]bool{}    // the cards wanted now
+	waiting := map[string]bool{} // the items waiting on the owner, by the question they ask
+	read := map[string]bool{}    // the bots whose items were read
 	for i := range bots {
 		bot := &bots[i]
 		if open, chatTitles, err := b.c.BotChatTitles(ctx, bot); err == nil {
@@ -251,7 +259,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 			}
 			home := string(bot.HomeSessionID)
 			if home != "" {
-				meta.botIDs[home] = bot.BotID
+				meta.botIDs[home], meta.homes[home] = bot.BotID, true
 				if botName != "" {
 					meta.names[home] = botName
 				}
@@ -267,7 +275,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 				if owner != bot.BotID {
 					continue
 				}
-				meta.botIDs[id] = owner
+				meta.botIDs[id], meta.homes[id] = owner, prev.homes[id]
 				if name, ok := prev.names[id]; ok {
 					meta.names[id] = name
 				}
@@ -282,9 +290,13 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		}
 		read[string(bot.BotID)] = true
 		for _, it := range items.Items {
+			if it.Status == proto.OrcaItemNeedsYou && it.Question == nil {
+				waiting[string(it.ItemID)] = true
+			}
 			if it.Status != proto.OrcaItemNeedsYou || it.Question == nil || it.Question.EventID == "" {
 				continue
 			}
+			waiting[orcaItemKey(it)] = true
 			persona := personaOf[string(it.ChatSessionID)]
 			if home := personaOf[string(bot.HomeSessionID)]; home != "" && (persona == "" || closed[persona]) {
 				persona = home // raised in a chat Persona does not list, or lists closed: the bot's open Home Chat
@@ -301,6 +313,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	b.bots.setMeta(meta)
 	b.publishBotHomes(homes)
 	b.settleItemCards(live, read)
+	b.tellItems(bots, waiting)
 }
 
 // noteBotsFailure logs a failed read once until one works again.
