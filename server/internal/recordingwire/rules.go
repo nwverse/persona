@@ -2,6 +2,8 @@ package recordingwire
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +39,10 @@ const (
 	CalendarAhead = 15 * time.Minute
 	// MatchVersionSpanOverlap marks a recording matched using event span overlap (rather than start-only CalendarAhead).
 	MatchVersionSpanOverlap = 1
+	// BackfillBatchLimit caps historical calendar-link backfill writes per matchRecordings round.
+	BackfillBatchLimit = 20
+	// BackfillThrottle paces consecutive historical calendar-link backfill writes to avoid disk I/O bursts.
+	BackfillThrottle = 100 * time.Millisecond
 	// MinutesHubWait is how long a hub-mode meeting's minutes wait for its final transcript after the complete upload.
 	MinutesHubWait = 45 * time.Minute
 	// SpeakersFinalWait is the minimum wait for speaker separation after the final transcript was stored (#17674).
@@ -162,8 +168,21 @@ func ApplyBackfillCalendarMatch(r *Recording, kind CalendarKind, id ItemID, name
 	return ShouldUpdateBackfillName(r)
 }
 
+// DetachCalendarLinks removes r's current Meeting and ImportedMeeting references from r.Items.
+func DetachCalendarLinks(r *Recording) {
+	for _, old := range []*MeetingRef{r.Meeting, r.ImportedMeeting} {
+		if old != nil {
+			ref := string(old.Kind) + "/" + string(old.ID)
+			r.Items = slices.DeleteFunc(slices.Clone(r.Items), func(s string) bool { return s == ref })
+		}
+	}
+}
+
 // ClassifyMatchCandidates partitions complete recordings into due, backfill, and late-import queues.
+// Backfill candidates are ordered deterministically newest first (tie-breaking by recording ID) so capped
+// multi-round backfill resumes predictably without starving or dropping any entry.
 func ClassifyMatchCandidates(recs []*Recording, now time.Time, importWait time.Duration) (due, backfill, late []string) {
+	var backfillRecs []*Recording
 	for _, r := range recs {
 		if !r.CanMatchCalendar() {
 			continue
@@ -173,13 +192,101 @@ func ClassifyMatchCandidates(recs []*Recording, now time.Time, importWait time.D
 			continue
 		}
 		if CanBackfillCalendarMatch(r) {
-			backfill = append(backfill, string(r.ID))
+			backfillRecs = append(backfillRecs, r)
 		}
 		if r.ImportedMeeting == nil && now.Sub(RecordingEnd(r)) < importWait {
 			late = append(late, string(r.ID))
 		}
 	}
+	if len(backfillRecs) > 1 {
+		slices.SortFunc(backfillRecs, func(a, b *Recording) int {
+			if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ID, b.ID)
+		})
+	}
+	if len(backfillRecs) > 0 {
+		backfill = make([]string, len(backfillRecs))
+		for i, r := range backfillRecs {
+			backfill[i] = string(r.ID)
+		}
+	}
 	return due, backfill, late
+}
+
+// BackfillPacer caps historical backfill writes per round and paces consecutive writes while honoring context
+// cancellation. Zero Limit or Delay uses BackfillBatchLimit / BackfillThrottle; negative Delay disables waiting.
+type BackfillPacer struct {
+	Limit int
+	Delay time.Duration
+	Wait  func(ctx context.Context, d time.Duration) error
+}
+
+// Run iterates ids in order, calling ready(id) (when non-nil) to skip non-matching entries without consuming the
+// batch cap or triggering waits. Before each subsequent ready write, it waits Delay via Wait (or WaitContext) outside
+// caller locks. It stops once Limit apply calls return true, ids are exhausted, or ctx is canceled, returning writes.
+func (p BackfillPacer) Run(ctx context.Context, ids []string, ready func(id string) bool, apply func(id string) bool) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = BackfillBatchLimit
+	}
+	delay := p.Delay
+	if delay == 0 {
+		delay = BackfillThrottle
+	}
+	wait := p.Wait
+	if wait == nil {
+		wait = WaitContext
+	}
+	written := 0
+	needWait := false
+	for _, id := range ids {
+		if written >= limit || ctx.Err() != nil {
+			break
+		}
+		if ready != nil && !ready(id) {
+			continue
+		}
+		if needWait && delay > 0 {
+			if err := wait(ctx, delay); err != nil {
+				break
+			}
+			needWait = false
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if apply(id) {
+			written++
+			needWait = true
+		}
+	}
+	return written
+}
+
+// WaitContext waits for d or returns early when ctx is canceled, stopping its timer cleanly.
+func WaitContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // MinutesSpan is the recording's start and end in the user's zone, to the second: the span minutes are about.
