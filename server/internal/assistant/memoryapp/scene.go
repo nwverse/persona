@@ -327,3 +327,11 @@ func Turn(ctx context.Context) (string, string) {
 	facts, _ := ctx.Value(turnKey{}).([2]string)
 	return facts[0], facts[1]
 }
+
+// WorkerFact excludes standing instructions and scoped entries whose
+// applicability a general worker lookup cannot establish.
+func (e Entry) WorkerFact() bool {
+	r := e.record
+	return e.sceneMatched && r.Layer == "fact" && e.domain() != "health" && r.OriginSpace == "" && len(r.Categories) == 0 &&
+		!r.Standing && e.where == nil && e.who == nil && e.when == nil
+}

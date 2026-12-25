@@ -1,0 +1,162 @@
+package kbtools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/kb"
+)
+
+func TestWorkerFacts(t *testing.T) {
+	h := newHost(t)
+	putRetainedEntities(t, h)
+	_, digest := archiveSemanticChat(t, h)
+	if err := h.e.Store.PutPerson(&kb.Person{ID: "sample", Name: "Sample"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.Store.PutItem(&kb.Item{ID: "letter", Kind: kb.KindDoc, Source: "mail"}); err != nil {
+		t.Fatal(err)
+	}
+	write := platformtest.ArchiveWriter(h.e.Store.Dir)
+	write(t, "projects/example/meta.json", `{"slug":"example"}`)
+	write(t, "projects/restricted/meta.json", `{"slug":"restricted","sensitive_categories":["health"]}`)
+	const query = "warehouse delivery"
+	const ref = "remember-" + retainedRememberID
+	var entries []wire.MemoryEntry
+	add := func(source, text string) {
+		entries = append(entries, wire.MemoryEntry{ID: fmt.Sprintf("item-%d", len(entries)), Text: text, Status: "active", Layer: "fact", SourceRef: source})
+	}
+	for _, source := range []string{digest, "chat:sample", "chats/sample/summary.md", "person:sample", "people/sample/profile.md", "kb-backfill:people:sample:c01", "mail/sample", "docs/letter.json", "kb-backfill:docs:letter:c01", "project:restricted", "project:missing", "legacy-md:note", ""} {
+		add(source, "unsafe "+source)
+	}
+	add(ref, "medical diagnosis")
+	add(ref, "Post-deploy health check revision 123abc456 failures=12")
+	add(ref, "foreign")
+	entries[len(entries)-1].OriginSpace = "other"
+	add(ref, "sensitive")
+	entries[len(entries)-1].Categories = []string{"health"}
+	add(ref, "instruction")
+	entries[len(entries)-1].Standing = true
+	add(ref, "allowed content")
+	calls := 0
+	tagged := true
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
+			t.Fatalf("unexpected read: %+v private=%v", p, private)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: entries}}
+	})
+	st := &platformtest.MemStore{}
+	task, project := "task", "example"
+	auth := func(context.Context) (string, string) { return task, project }
+	var audit string
+	logf := func(format string, args ...any) { audit = fmt.Sprintf(format, args...) }
+	search := NewWithSync(h, reader).WorkerSearch(st, auth, logf)
+	denied := func(q string) {
+		t.Helper()
+		if rows, status, _ := search(t.Context(), q); len(rows) != 0 || status != "" || calls != 0 {
+			t.Fatalf("query escaped: %v %s %d", rows, status, calls)
+		}
+	}
+	for _, q := range []string{"", "medical diagnosis", strings.Repeat("x", 257), "<context>"} {
+		denied(q)
+	}
+	h.outward = true
+	denied(query)
+	h.outward = false
+	for _, project = range []string{"", "missing", "restricted", "../example"} {
+		denied(query)
+	}
+	project = "example"
+	task = ""
+	denied(query)
+	task = "task"
+	rows, status, _ := search(t.Context(), query)
+	if status != "ok" || len(rows) != 1 || rows[0].Text != "allowed content" || rows[0].Note == "" || rows[0].Kind != "memory" {
+		t.Fatalf("unsafe result: %v %s", rows, status)
+	}
+	if !strings.Contains(audit, string(rows[0].ID)) || !strings.Contains(audit, task) || strings.Contains(audit, query) || strings.Contains(audit, rows[0].Text) {
+		t.Fatalf("audit: %s", audit)
+	}
+	tagged = false
+	if rows, status, _ := search(t.Context(), query); len(rows) != 0 || status != "unavailable" {
+		t.Fatalf("untagged %v %s", rows, status)
+	}
+	tagged = true
+	if err := os.Remove(filepath.Join(h.e.Store.Dir, "docs", retainedRememberID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if rows, status, _ := search(t.Context(), query); len(rows) != 0 || status != "empty" {
+		t.Fatalf("deleted %v %s", rows, status)
+	}
+	entries = nil
+	add("project:example", strings.Repeat("&", 500))
+	for i := 0; i < 8; i++ {
+		add("kb-backfill:topics:memory-lab:c01", fmt.Sprintf("result %d", i))
+	}
+	rows, status, limited := search(t.Context(), query)
+	raw, _ := json.Marshal(rows)
+	if status != "ok" || !limited || len(rows) != 5 || len(raw) > 2048 || rows[0].Text != "result 0" {
+		t.Fatalf("budget: %s %s", status, raw)
+	}
+	entries = nil
+	for i := 0; i < 5; i++ {
+		add("project:example", fmt.Sprintf("%d%s", i, strings.Repeat("x", 800)))
+	}
+	rows, _, limited = search(t.Context(), query)
+	raw, _ = json.Marshal(rows)
+	if !limited || len(rows) != 2 || len(raw) > 2048 || len(rows[0].Text) != 801 {
+		t.Fatalf("whole rows: %d %d", len(rows), len(raw))
+	}
+	changed := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		task = "other"
+		return reader(p, private)
+	})
+	if rows, status, _ := NewWithSync(h, changed).WorkerSearch(st, auth, logf)(t.Context(), query); len(rows) > 0 || status != "" {
+		t.Fatal("task changed during read")
+	}
+}
+
+func TestWorkerSearchBudget(t *testing.T) {
+	st := &platformtest.MemStore{}
+	var wg sync.WaitGroup
+	var count atomic.Int32
+	for range 40 {
+		wg.Go(func() {
+			if reserveWorkerSearch(t.Context(), st, "task") {
+				count.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if count.Load() != 20 || reserveWorkerSearch(t.Context(), st, "task") || !reserveWorkerSearch(t.Context(), st, "another") {
+		t.Fatalf("admitted %d", count.Load())
+	}
+	st.SetRaw("assistant.worker_memory_queries.bad", []byte("null"))
+	if reserveWorkerSearch(t.Context(), st, "bad") || reserveWorkerSearch(t.Context(), nil, "task") {
+		t.Fatal("unknown budget")
+	}
+}
+
+func TestWorkerSearchTimeout(t *testing.T) {
+	h := newHost(t)
+	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
+	search := NewWithSync(h, delayedFacts{delay: 3 * time.Second}).WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "example" }, t.Logf)
+	start := time.Now()
+	rows, status, _ := search(t.Context(), "warehouse delivery")
+	t.Logf("elapsed %s", time.Since(start))
+	if len(rows) != 0 || status != "unavailable" || time.Since(start) > 1600*time.Millisecond {
+		t.Fatal(status)
+	}
+}
