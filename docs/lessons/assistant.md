@@ -1447,6 +1447,23 @@ snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOn
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
 
+## A content revision is not a save counter (#40923)
+
+The recording extension's saves compare and swap by the recording's `revision`, and each save raised it. The rest of the
+system reads the same number as the version of the text. So minutes were older than their recording the moment they were
+stored, and were written again every two minutes, and the summary followed each time. A recording created that way was
+numbered from 1, while the phones number by the clock, so each of them kept sending it. Every test passed, because the
+fake store raised its own counter and left the number inside the record alone.
+
+- Before a number gets a second use, list who reads it and what each reader concludes when it moves.
+- Repeated work hides what never asked for it: a photo added to finished minutes, a request made while the model wrote
+  and the second notice of a failure all worked only because everything was made again. When a loop goes, look for what
+  relied on it.
+- Reproduce with the numbers the real clients send. With 1, 2, 3 the server seemed to refuse a phone's later upload; no
+  phone counts like that.
+- A fake store has to change the record the way the real one does. Run the flow twice through the real store: the second
+  round after a success is where a missed "already done" shows (`TestRecordingContentRevisionThroughTheRealStore`).
+
 ## Maintenance in front of a message is the message's wait (#35565)
 
 An Antigravity Assistant conversation at its soft window (`assistant.main_compact_window`) was compacted before the

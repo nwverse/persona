@@ -80,6 +80,12 @@ func decodeCompatArgs(r *http.Request, w http.ResponseWriter, lang, action strin
 		compatWriteError(w, http.StatusBadRequest, "invalid_params", compatMessage(lang, "compat.error.entry"))
 		return false
 	}
+	// allowed is a space-separated field list; membership must be exact so a
+	// typo such as "amoun" is not accepted via substring matching.
+	allowedKeys := make(map[string]struct{})
+	for _, key := range strings.Fields(allowed) {
+		allowedKeys[key] = struct{}{}
+	}
 	for key, value := range raw {
 		if string(value) == "null" {
 			compatWriteError(w, http.StatusBadRequest, "invalid_params", compatMessage(lang, "compat.error.entry"))
@@ -88,7 +94,7 @@ func decodeCompatArgs(r *http.Request, w http.ResponseWriter, lang, action strin
 		if key == "action" {
 			continue
 		}
-		if !strings.Contains(allowed, key) {
+		if _, ok := allowedKeys[key]; !ok {
 			compatWriteError(w, http.StatusBadRequest, "invalid_params",
 				fmt.Sprintf("%s is not valid for %s", key, action))
 			return false

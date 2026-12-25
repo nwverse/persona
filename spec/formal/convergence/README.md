@@ -26,8 +26,8 @@ the exported production methods and are checked against the TLC transition
 graph.
 
 - Base revision: `origin/main` @ `d520f538c96eb3c0dc51325b6ff89d8d862c3058`.
-- Checker: TLC `tla2tools.jar` **v1.8.0** (official release), SHA-256
-  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89` on
+- Checker: TLC `tla2tools.jar` **v1.7.4** (official release), SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` on
   OpenJDK 21.0.13.1 (tested on an Apple M1 Max).
 - Lane: local opt-in only, invoked by
   `/bin/bash scripts/ci/verify_formal_convergence.sh`. It is not wired into any

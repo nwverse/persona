@@ -328,6 +328,11 @@ func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.
 	})
 }
 
+// minutesFailedKey names one failure: the host tells each key once.
+func minutesFailedKey(ev summarywriter.MinutesFailedEvent) string {
+	return fmt.Sprintf("minutes_failed_%s_%d_%d_%s", ev.ID, ev.Revision, ev.Asks, ev.Reason)
+}
+
 func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.MinutesFailedEvent) {
 	if n.app == nil {
 		return
@@ -335,7 +340,7 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 	id := string(ev.ID)
 	title := "Minutes could not be written"
 	body := fmt.Sprintf("Minutes for recording %s failed: %s", id, ev.Reason)
-	occurrence := fmt.Sprintf("minutes_failed_%s_%d_%s", id, ev.Revision, ev.Reason)
+	occurrence := minutesFailedKey(ev)
 	_, _ = n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverMinutesFailed,
 		OccurrenceKey: occurrence,
@@ -499,13 +504,17 @@ type hostModel struct {
 	sessions *sessionport.Client
 }
 
+// longModelCallSeconds is how long the minutes and the recap of a recording may take the model: the most the host gives
+// one call (model.complete's timeout_seconds). An hour of talk is minutes of writing.
+const longModelCallSeconds = 600
+
 func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
-	slot := ""
+	slot, seconds := "", 0
 	switch purpose {
 	case purposeMeetingMinutes:
-		slot = sessionport.ModelSlotMinutes
+		slot, seconds = sessionport.ModelSlotMinutes, longModelCallSeconds
 	case purposeKBCompress:
-		slot = sessionport.ModelSlotCompress
+		slot, seconds = sessionport.ModelSlotCompress, longModelCallSeconds
 	case purposeMeetingTitle:
 		slot = sessionport.ModelSlotTitle
 	case purposeMeetingAnswer:
@@ -519,7 +528,7 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	res, err := m.sessions.AssignedModel(ctx, slot, sessionport.ModelCompleteInput{
 		System:    system,
 		Messages:  []sessionport.ModelMessage{{Role: wire.ModelRoleUser, Content: user}},
-		MaxTokens: maxTokens,
+		MaxTokens: maxTokens, TimeoutSeconds: seconds,
 	})
 	if err != nil {
 		return nil, classifyModelError(err)

@@ -537,7 +537,7 @@ func (s *Service) recordRecapFailure(ctx context.Context, did kbdoc.DomainID, er
 	}
 	if becameFailed && s.notify.OnMinutesFailed != nil {
 		if m, _, _, lerr := s.loadMeta(ctx, did); lerr == nil {
-			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Reason: reason})
+			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Asks: m.RecapAsks, Reason: reason})
 		}
 	}
 	return nil, err

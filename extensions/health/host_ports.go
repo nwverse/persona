@@ -61,6 +61,7 @@ type hostWorkoutTaskParams struct {
 	Activity       string `json:"activity,omitempty"`
 	TrainingDay    string `json:"training_day,omitempty"`
 	Timezone       string `json:"timezone,omitempty"`
+	Report         string `json:"report,omitempty"`
 }
 
 type hostWorkoutTaskResult struct {
@@ -219,6 +220,7 @@ func (p *hostWorkoutTasks) EnsureWorkoutTask(ctx context.Context, task devices.W
 		Title:          task.Title,
 		Activity:       task.Activity,
 		TrainingDay:    task.TrainingDay.Date,
+		Report:         task.ReportDocument,
 	}, &res)
 	if err != nil {
 		return devices.WorkoutTaskConfirmation{}, err
