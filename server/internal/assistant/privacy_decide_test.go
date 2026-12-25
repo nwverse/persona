@@ -21,6 +21,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	defer cancel()
 	s, f, store := infoUseService(t)
 	s.noInfoTag = false
+	_ = store.PutSetting(ctx, channelsStateKey, platformtest.RelayChannelState())
 	f.setHello(func(h *Hello) { h.Assistant.MachineID, h.Assistant.Machines = "qa-machine", []string{"qa-machine"} })
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID, v.Main = "qa-machine", "qa-machine", "qa-main" })
 	s.trackReg.mu.Lock()
@@ -28,7 +29,6 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.trackReg.mu.Unlock()
 	s.tracksChanged()
 	platformtest.SetupRelaySessions(f.setSessions, s.recordSubagentLink)
-	_ = store.PutSetting(ctx, channelsStateKey, platformtest.RelayChannelState())
 
 	// A tagging timeout in an ordinary space uses the general default.
 	f.mu.Lock()

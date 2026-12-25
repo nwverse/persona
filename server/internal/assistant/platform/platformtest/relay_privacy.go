@@ -445,9 +445,6 @@ func (c OutboundChecks) CheckInternalTaskWrites(t *testing.T, ctx context.Contex
 			{"agent_start_health_to_ordinary", "qa-health-1", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/code/gateway", "prompt": "Checkup prep"}, []string{reasonPrefix, "health"}},
 			{"agent_start_confirm_to_ordinary", "confirm", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/code/gateway", "prompt": "Regular note"}, []string{reasonPrefix, "confirm"}},
 			{"agent_start_redact_to_ordinary", "redact", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/code/gateway", "prompt": opsKeyPrompt}, []string{reasonPrefix, legalCat}},
-			{"agent_start_main_to_health_dir", "qa-main", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/home/u/.persona/health/work", "prompt": opsKeyPrompt}, []string{reasonPrefix, legalCat}},
-			{"agent_start_main_to_restricted_dir", "qa-main", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/home/u/.persona/tracks/restricted/work", "prompt": opsKeyPrompt}, []string{reasonPrefix, legalCat}},
-			{"agent_start_plain_to_other_plain_dir", "qa-plain-1", "agent_start", ctx, map[string]any{"machine": "box", "cwd": "/home/u/.persona/tracks/other-plain/work", "prompt": opsKeyPrompt}, []string{reasonPrefix, legalCat}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				raw, _ := json.Marshal(tc.args)
@@ -464,6 +461,21 @@ func (c OutboundChecks) CheckInternalTaskWrites(t *testing.T, ctx context.Contex
 				r := <-done
 				if r.err != nil || (!strings.Contains(r.out, "did not allow") && !strings.Contains(r.out, "declined")) {
 					t.Fatalf("RunTool(%s) for %s = (%q, %v), want declined", tc.tool, tc.name, r.out, r.err)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name, caller, cwd string
+		}{
+			{"agent_start_main_to_health_dir", "qa-main", "/home/u/.persona/health/work"},
+			{"agent_start_main_to_restricted_dir", "qa-main", "/home/u/.persona/tracks/restricted/work"},
+			{"agent_start_plain_to_other_plain_dir", "qa-plain-1", "/home/u/.persona/tracks/other-plain/work"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, _ := json.Marshal(map[string]any{"machine": "box", "cwd": tc.cwd, "prompt": opsKeyPrompt})
+				out, err := c.RunTool(ctx, "qa-machine", tc.caller, "agent_start", raw)
+				if err == nil || len(c.Pending()) != 0 {
+					t.Fatalf("RunTool(agent_start) for %s = (%q, %v) pending=%d, want hard workspace refusal", tc.name, out, err, len(c.Pending()))
 				}
 			})
 		}
