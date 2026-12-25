@@ -6,8 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -256,221 +255,34 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	return res, nil
 }
 
-// resolveCodexTargetItem resolves a target_item_id from a Codex transcript File into the prompt text,
-// 1-based reverse occurrence, and prompts_after count expected by codexAssistantRewindTarget.
+// resolveCodexTargetItem is the node-side adapter for the pure transcript
+// target grouping in node/assistant.
 func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt string, occurrence, promptsAfter int, canonicalID string, err error) {
-	items, _, _ := f.Page(0, 1<<20)
-	if len(items) == 0 {
-		return "", 0, 0, "", rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
-	}
-	compactSeq := f.LatestCompactSeq()
-	linePrefix := func(id string) string {
-		if i := strings.LastIndexByte(id, '#'); i > 0 {
-			return id[:i]
-		}
-		return id
-	}
-	wantPrefix := linePrefix(targetItemID)
-
-	type lineGroup struct {
-		prefix  string
-		firstID string
-		seq     int
-		items   []proto.Item
-	}
-	var groups []lineGroup
-	byPrefix := map[string]int{}
-	for _, it := range items {
-		pref := linePrefix(it.ID)
-		if idx, ok := byPrefix[pref]; ok {
-			groups[idx].items = append(groups[idx].items, it)
-			continue
-		}
-		byPrefix[pref] = len(groups)
-		groups = append(groups, lineGroup{prefix: pref, firstID: it.ID, seq: it.Seq, items: []proto.Item{it}})
-	}
-
-	type codexInput struct {
-		prefix    string
-		firstID   string
-		seq       int
-		raw       string
-		matchText bool
-	}
-	authoredText := func(list []proto.Item) (string, bool) {
-		var parts []string
-		hasContent := false
-		for _, it := range list {
-			if it.Role != "user" || it.Queued || it.Wake || it.From != "" || it.Injected != nil || it.Source != nil {
-				return "", false
-			}
-			switch it.Kind {
-			case proto.KindText:
-				if prompts.IsSuperviseRound(it.Text) {
-					return "", false
-				}
-				if it.ClientMsgID == "" && prompts.ParseInjected(it.Text) != nil {
-					return "", false
-				}
-				parts = append(parts, it.Text)
-				hasContent = true
-			case proto.KindImage:
-				if it.ToolUseID != "" {
-					return "", false
-				}
-				hasContent = true
-			default:
-				return "", false
-			}
-		}
-		if !hasContent {
-			return "", false
-		}
-		return strings.Join(parts, "\n"), true
-	}
-	// codexInputGroup matches every transcript group produced from a Codex UserMessage item (including mid-turn
-	// steers, heartbeats, peer relays, wake notices, supervision rounds, and injected prompts) so occurrence and
-	// promptsAfter stay aligned with Codex app-server's turn items in codexAssistantRewindTarget / codexRewindTarget.
-	codexInputGroup := func(list []proto.Item) (string, bool, bool) {
-		hasUserItem := false
-		for _, it := range list {
-			if it.Role == "user" && (it.Kind == proto.KindText || (it.Kind == proto.KindImage && it.ToolUseID == "")) {
-				hasUserItem = true
-				break
-			}
-		}
-		var parts []string
-		hasContent := false
-		matchText := true
-		for _, it := range list {
-			switch {
-			case it.Role == "user" && it.Kind == proto.KindText:
-				if it.From != "" || it.Source != nil {
-					// Transcript parsing strips peer-relay and heartbeat envelopes that raw Codex turn items retain.
-					matchText = false
-				}
-				parts = append(parts, it.Text)
-				hasContent = true
-			case it.Role == "user" && it.Kind == proto.KindImage && it.ToolUseID == "":
-				hasContent = true
-			case it.Role == "system" && it.Kind == proto.KindNotice && (it.Wake || hasUserItem):
-				matchText = false
-				hasContent = true
-			default:
-				return "", false, false
-			}
-		}
-		if !hasContent {
-			return "", false, false
-		}
-		return strings.Join(parts, "\n"), matchText, true
-	}
-
-	targetIdx, ok := byPrefix[wantPrefix]
-	if !ok {
-		return "", 0, 0, "", rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
-	}
-	if _, authored := authoredText(groups[targetIdx].items); !authored {
-		return "", 0, 0, "", rewindError(rewindUnsupported, "Only your own messages can be edited or rewound.")
-	}
-	if compactSeq > 0 && groups[targetIdx].seq < compactSeq {
-		return "", 0, 0, "", rewindError(proto.CodeRewindBeforeCompact, "Messages before a context compaction cannot be rewound. You can branch to a new chat from there instead.")
-	}
-
-	var inputs []codexInput
-	chosenPos := -1
-	for i := range groups {
-		raw, matchText, isInput := codexInputGroup(groups[i].items)
-		if !isInput {
-			continue
-		}
-		if i == targetIdx {
-			chosenPos = len(inputs)
-		}
-		inputs = append(inputs, codexInput{
-			prefix:    groups[i].prefix,
-			firstID:   groups[i].firstID,
-			seq:       groups[i].seq,
-			raw:       raw,
-			matchText: matchText,
-		})
-	}
-	if chosenPos < 0 {
-		return "", 0, 0, "", rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
-	}
-	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
-	clean := func(s string) string {
-		if stripped := strings.TrimSpace(transcript.StripInjected(s)); stripped != "" {
-			return stripped
-		}
-		return strings.TrimSpace(s)
-	}
-	targetPrompt := clean(inputs[chosenPos].raw)
-	wantSquashed := squash(targetPrompt)
-	occ := 0
-	for i := len(inputs) - 1; i >= chosenPos; i-- {
-		if inputs[i].matchText && squash(clean(inputs[i].raw)) == wantSquashed {
-			occ++
-		}
-	}
-	return targetPrompt, occ, len(inputs) - 1 - chosenPos, inputs[chosenPos].firstID, nil
+	return nodeassistant.ResolveCodexTargetItem(w123RewindDeps{}, f, targetItemID)
 }
 
-// codexAssistantRewindTarget matches a Codex assistant turn while stripping injected Persona context blocks
-// that deliver() prepends alongside the user's message.
+// codexAssistantRewindTarget is the node-side adapter for the pure turn
+// matching in node/assistant; it maps the W11 codexRewindTurn wire shape.
 func codexAssistantRewindTarget(turns []codexRewindTurn, o rewindOpts) (int, string, error) {
-	type input struct {
-		turn, inTurn int
-		raw, clean   string
-	}
-	var inputs []input
-	for ti, turn := range turns {
-		if turn.Status == "inProgress" {
-			return 0, "", rewindError(rewindBusy, "Codex has an unfinished turn.")
-		}
-		inTurn := 0
+	projected := make([]nodeassistant.CodexRewindTurn, len(turns))
+	for i, turn := range turns {
+		items := make([]nodeassistant.CodexRewindItem, 0, len(turn.Items))
 		for _, item := range turn.Items {
-			if item.Type != "userMessage" {
-				continue
-			}
-			var parts []string
+			parts := make([]nodeassistant.CodexRewindPart, 0, len(item.Content))
 			for _, part := range item.Content {
-				if part.Type == "text" {
-					parts = append(parts, part.Text)
-				}
+				parts = append(parts, nodeassistant.NewCodexRewindPart(part.Type, part.Text))
 			}
-			raw := strings.Join(parts, "\n")
-			clean := strings.TrimSpace(transcript.StripInjected(raw))
-			if clean == "" {
-				clean = strings.TrimSpace(raw)
-			}
-			inputs = append(inputs, input{turn: ti, inTurn: inTurn, raw: raw, clean: clean})
-			inTurn++
+			items = append(items, nodeassistant.NewCodexRewindItem(item.Type, parts))
 		}
+		projected[i] = nodeassistant.NewCodexRewindTurn(turn.Status, items)
 	}
-	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
-	wantRaw := squash(o.Prompt)
-	wantClean := squash(transcript.StripInjected(o.Prompt))
-	if wantClean == "" {
-		wantClean = wantRaw
-	}
-	occurrence := 0
-	for i := len(inputs) - 1; i >= 0; i-- {
-		p := inputs[i]
-		if squash(p.raw) != wantRaw && squash(p.clean) != wantClean && squash(p.clean) != wantRaw {
-			continue
-		}
-		occurrence++
-		if occurrence != o.Occurrence {
-			continue
-		}
-		if o.PromptsAfter != nil && len(inputs)-1-i != *o.PromptsAfter {
-			break
-		}
-		if p.inTurn != 0 {
-			return 0, "", rewindError(rewindUnsupported, "Codex can rewind to the first message of a turn. Select that message to rewind this turn.")
-		}
-		return p.turn, p.clean, nil
-	}
-	return 0, "", rewindError(rewindMismatch, "The selected message moved. Reload the conversation before rewinding.")
+	request := nodeassistant.NewCodexRewindRequest(o.Prompt, o.Occurrence, o.PromptsAfter)
+	return nodeassistant.SelectCodexRewindTurn(w123RewindDeps{}, projected, request)
+}
+
+// w123RewindDeps rebuilds the root rewind rpc.Error for the pure matcher.
+type w123RewindDeps struct{}
+
+func (w123RewindDeps) Fail(code, format string, args ...any) error {
+	return rewindError(code, format, args...)
 }
