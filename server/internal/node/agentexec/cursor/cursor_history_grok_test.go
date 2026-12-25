@@ -207,7 +207,7 @@ func TestGrokHistoryScanMappingFallbackAndSubagents(t *testing.T) {
 		t.Fatalf("expected 3 unarchived main grok sessions (no subagents, no archived), got %d: %+v", len(rows), rows)
 	}
 
-	rFull, ok := rows[EGrokIDPrefix+idFull]
+	rFull, ok := rows[grokIDPrefix+idFull]
 	if !ok {
 		t.Fatalf("missing grok-%s: %+v", idFull, rows)
 	}
@@ -216,27 +216,27 @@ func TestGrokHistoryScanMappingFallbackAndSubagents(t *testing.T) {
 		t.Fatalf("full grok row mismatch: %+v caps=%+v", rFull, rFull.Capabilities)
 	}
 
-	rFB, ok := rows[EGrokIDPrefix+idFallback]
+	rFB, ok := rows[grokIDPrefix+idFallback]
 	if !ok || rFB.Title != "Real user question" || rFB.Cwd != realProj {
 		t.Fatalf("fallback row = %+v (ok=%v), want title='Real user question' cwd=%q", rFB, ok, realProj)
 	}
 
-	rNoCwd, ok := rows[EGrokIDPrefix+idNoCwd]
+	rNoCwd, ok := rows[grokIDPrefix+idNoCwd]
 	if !ok || rNoCwd.Cwd != "" {
 		t.Fatalf("no-cwd row = %+v (ok=%v), want empty cwd", rNoCwd, ok)
 	}
 
-	if _, hasSub := rows[EGrokIDPrefix+idSub]; hasSub {
+	if _, hasSub := rows[grokIDPrefix+idSub]; hasSub {
 		t.Fatal("subagent transcript must not be listed as a main session")
 	}
-	if _, hasArch := rows[EGrokIDPrefix+idArchived]; hasArch {
+	if _, hasArch := rows[grokIDPrefix+idArchived]; hasArch {
 		t.Fatal("archived grok session must be excluded")
 	}
 
-	if !IsHistoryID(EGrokIDPrefix + idFallback) {
-		t.Fatal("IsHistoryID should return true for grok-<uuid>")
+	if !isCursorHistoryID(grokIDPrefix + idFallback) {
+		t.Fatal("isCursorHistoryID should return true for grok-<uuid>")
 	}
-	ch, ok := store.Chat(home, EGrokIDPrefix+idFallback)
+	ch, ok := store.Chat(home, grokIDPrefix+idFallback)
 	if !ok {
 		t.Fatal("HistoryStore.Chat missed grok fallback session")
 	}
@@ -298,14 +298,14 @@ func TestGrokHistoryDedupAcrossRoots(t *testing.T) {
 	if _, hasOld := rows[IDPrefix+sharedUUID]; hasOld {
 		t.Fatal("legacy cursor-cli row must be dropped when Grok has the same native UUID")
 	}
-	shared, ok := rows[EGrokIDPrefix+sharedUUID]
+	shared, ok := rows[grokIDPrefix+sharedUUID]
 	if !ok || shared.Title != "Grok Shared" || shared.Cwd != "/grok/shared" {
 		t.Fatalf("grok row must win for shared UUID: %+v", shared)
 	}
 	if _, ok := rows[IDPrefix+legacyOnly]; !ok {
 		t.Fatal("legacy-only session should remain with cursor-cli- prefix")
 	}
-	if _, ok := rows[EGrokIDPrefix+grokOnly]; !ok {
+	if _, ok := rows[grokIDPrefix+grokOnly]; !ok {
 		t.Fatal("grok-only session should appear with grok- prefix")
 	}
 }
@@ -346,33 +346,33 @@ func TestGrokHistoryWindowAndMaxTruncation(t *testing.T) {
 		"sessionId":      oldGrok,
 		"title":          "Too Old Grok",
 		"workspacePaths": []string{"/work/old"},
-		"updatedAtMs":    now.Add(-(RecentDays + 2) * 24 * time.Hour).UnixMilli(),
+		"updatedAtMs":    now.Add(-(cursorRecentDays + 2) * 24 * time.Hour).UnixMilli(),
 		"isArchived":     false,
 	}, testCursorLine("user", "ancient"))
 
 	var store HistoryStore
 	list := OfflineRows(store.Chats(home), nil, now)
-	if len(list) != RecentMax {
-		t.Fatalf("expected %d rows (truncated), got %d", RecentMax, len(list))
+	if len(list) != cursorRecentMax {
+		t.Fatalf("expected %d rows (truncated), got %d", cursorRecentMax, len(list))
 	}
 	for i := 1; i < len(list); i++ {
 		if list[i].UpdatedAt.After(list[i-1].UpdatedAt) {
 			t.Fatalf("rows not sorted descending at %d: %v > %v", i, list[i].UpdatedAt, list[i-1].UpdatedAt)
 		}
 	}
-	if list[0].SessionID != EGrokIDPrefix+"10000000-0000-4000-8000-000000000000" {
+	if list[0].SessionID != grokIDPrefix+"10000000-0000-4000-8000-000000000000" {
 		t.Fatalf("newest row = %s, want grok-10000000-...-000000000000", list[0].SessionID)
 	}
 	if list[1].SessionID != IDPrefix+"20000000-0000-4000-8000-000000000000" {
 		t.Fatalf("second newest row = %s, want cursor-cli-20000000-...-000000000000", list[1].SessionID)
 	}
 	for _, r := range list {
-		if r.SessionID == EGrokIDPrefix+oldGrok {
+		if r.SessionID == grokIDPrefix+oldGrok {
 			t.Fatal("session older than 7 days must be filtered out of live list")
 		}
 	}
 	// The last CLI chat missed the row cap and the Grok chat missed the age window.
-	for _, id := range []string{IDPrefix + "20000000-0000-4000-8000-000000000044", EGrokIDPrefix + oldGrok} {
+	for _, id := range []string{IDPrefix + "20000000-0000-4000-8000-000000000044", grokIDPrefix + oldGrok} {
 		ch, ok := store.Chat(home, id)
 		info, err := store.Info(ch, ok)
 		if err != nil || info.HistoryUnavailable || info.TranscriptPath != ch.Path ||
@@ -529,7 +529,7 @@ func TestCursorAndGrokColdScanAndRescanErrors(t *testing.T) {
 		if chats := store.Chats(home); len(chats) != 0 {
 			t.Fatalf("broken transcripts must stay out of Chats list, got %+v", chats)
 		}
-		for _, id := range []string{IDPrefix + curLargeUID, EGrokIDPrefix + grokLargeID} {
+		for _, id := range []string{IDPrefix + curLargeUID, grokIDPrefix + grokLargeID} {
 			if !store.Handles(home, id) {
 				t.Fatalf("cold Handles(%s) = false, want true", id)
 			}
@@ -538,7 +538,7 @@ func TestCursorAndGrokColdScanAndRescanErrors(t *testing.T) {
 			_, err = store.SnapshotLookup(home, id, true)
 			assertTooLarge(t, err, "cold SnapshotLookup("+id+")")
 		}
-		for _, id := range []string{IDPrefix + curDirUID, IDPrefix + curFlatUID, EGrokIDPrefix + grokDirID, EGrokIDPrefix + grokFlatID} {
+		for _, id := range []string{IDPrefix + curDirUID, IDPrefix + curFlatUID, grokIDPrefix + grokDirID, grokIDPrefix + grokFlatID} {
 			if !store.Handles(home, id) {
 				t.Fatalf("cold Handles(%s) = false, want true", id)
 			}
@@ -604,17 +604,17 @@ func TestCursorAndGrokColdScanAndRescanErrors(t *testing.T) {
 		_, err := store.InfoLookup(home, IDPrefix+curUID, true)
 		assertTooLarge(t, err, "rescan Cursor oversized")
 
-		if !store.Handles(home, EGrokIDPrefix+grokUID) {
+		if !store.Handles(home, grokIDPrefix+grokUID) {
 			t.Fatal("rescan Handles(grok dir) = false, want true")
 		}
-		_, err = store.InfoLookup(home, EGrokIDPrefix+grokUID, true)
+		_, err = store.InfoLookup(home, grokIDPrefix+grokUID, true)
 		assertNotNotFound(t, err, "rescan Grok non-regular")
 
 		if os.Geteuid() != 0 {
-			if !store.Handles(home, EGrokIDPrefix+permUID) {
+			if !store.Handles(home, grokIDPrefix+permUID) {
 				t.Fatal("rescan Handles(grok unreadable meta) = false, want true")
 			}
-			_, err = store.InfoLookup(home, EGrokIDPrefix+permUID, true)
+			_, err = store.InfoLookup(home, grokIDPrefix+permUID, true)
 			if !errors.Is(err, os.ErrPermission) {
 				t.Fatalf("rescan Grok unreadable meta = %v, want os.ErrPermission", err)
 			}
@@ -642,10 +642,10 @@ func TestCursorAndGrokLookupCaseNormalization(t *testing.T) {
 		grokDirUpper  = "D0000000-0000-4000-8000-00000000DEAD"
 	)
 
-	if got := ECursorSessionID(curOKUpper); got != IDPrefix+curOKLower {
+	if got := cursorSessionID(curOKUpper); got != IDPrefix+curOKLower {
 		t.Fatalf("cursorSessionID(%q) = %q, want %q", curOKUpper, got, IDPrefix+curOKLower)
 	}
-	if got := ECursorSessionID(curOKMixed); got != IDPrefix+curOKLower {
+	if got := cursorSessionID(curOKMixed); got != IDPrefix+curOKLower {
 		t.Fatalf("cursorSessionID(%q) = %q, want %q", curOKMixed, got, IDPrefix+curOKLower)
 	}
 
@@ -680,12 +680,12 @@ func TestCursorAndGrokLookupCaseNormalization(t *testing.T) {
 		t.Fatalf("SnapshotLookup(%q) = (%+v, %v), want non-empty items", IDPrefix+curOKLower, snap, err)
 	}
 
-	ch, ok, err = store.Lookup(home, EGrokIDPrefix+grokOKLower)
-	if err != nil || !ok || ch.ID != EGrokIDPrefix+grokOKLower {
-		t.Fatalf("Lookup(%q) = (%+v, %v, %v), want id=%q", EGrokIDPrefix+grokOKLower, ch, ok, err, EGrokIDPrefix+grokOKLower)
+	ch, ok, err = store.Lookup(home, grokIDPrefix+grokOKLower)
+	if err != nil || !ok || ch.ID != grokIDPrefix+grokOKLower {
+		t.Fatalf("Lookup(%q) = (%+v, %v, %v), want id=%q", grokIDPrefix+grokOKLower, ch, ok, err, grokIDPrefix+grokOKLower)
 	}
-	if info, err := store.InfoLookup(home, EGrokIDPrefix+grokOKLower, true); err != nil || info == nil || info.Title != "Grok OK" {
-		t.Fatalf("InfoLookup(%q) = (%+v, %v), want Grok OK", EGrokIDPrefix+grokOKLower, info, err)
+	if info, err := store.InfoLookup(home, grokIDPrefix+grokOKLower, true); err != nil || info == nil || info.Title != "Grok OK" {
+		t.Fatalf("InfoLookup(%q) = (%+v, %v), want Grok OK", grokIDPrefix+grokOKLower, info, err)
 	}
 
 	if !store.Handles(home, IDPrefix+curLargeLower) {
@@ -700,12 +700,12 @@ func TestCursorAndGrokLookupCaseNormalization(t *testing.T) {
 		t.Fatalf("SnapshotLookup(%q) = %v, want transcript_too_large", IDPrefix+curLargeLower, err)
 	}
 
-	if !store.Handles(home, EGrokIDPrefix+grokDirLower) {
-		t.Fatalf("Handles(%q) = false, want true", EGrokIDPrefix+grokDirLower)
+	if !store.Handles(home, grokIDPrefix+grokDirLower) {
+		t.Fatalf("Handles(%q) = false, want true", grokIDPrefix+grokDirLower)
 	}
 	remote = nil
-	if _, err := store.InfoLookup(home, EGrokIDPrefix+grokDirLower, true); err == nil || (errors.As(err, &remote) && remote.Code == codeNotFound) {
-		t.Fatalf("InfoLookup(%q) = %v, want non-not_found scan error", EGrokIDPrefix+grokDirLower, err)
+	if _, err := store.InfoLookup(home, grokIDPrefix+grokDirLower, true); err == nil || (errors.As(err, &remote) && remote.Code == codeNotFound) {
+		t.Fatalf("InfoLookup(%q) = %v, want non-not_found scan error", grokIDPrefix+grokDirLower, err)
 	}
 
 	// Non-canonical uppercase/mixed-case wire IDs are never folded on lookup so hub deletion checks stay case-aligned.
@@ -713,9 +713,9 @@ func TestCursorAndGrokLookupCaseNormalization(t *testing.T) {
 		IDPrefix + curOKUpper,
 		IDPrefix + curOKMixed,
 		IDPrefix + curLargeUpper,
-		EGrokIDPrefix + grokOKUpper,
-		EGrokIDPrefix + grokOKMixed,
-		EGrokIDPrefix + grokDirUpper,
+		grokIDPrefix + grokOKUpper,
+		grokIDPrefix + grokOKMixed,
+		grokIDPrefix + grokDirUpper,
 	} {
 		if gotCh, gotOK, gotErr := store.Lookup(home, nonCanonical); gotOK || gotErr != nil || gotCh.ID != "" {
 			t.Fatalf("Lookup(%q) = (%+v, %v, %v), want (zero, false, nil)", nonCanonical, gotCh, gotOK, gotErr)

@@ -189,7 +189,7 @@ func (p *assistantProc) workWord() string {
 // every message (lifecycle) and has said nothing of this one yet, for up to assistantInputKeep. One that never says
 // anything (no command_lifecycle) holds none it did not queue.
 func (p *assistantProc) holdsLocked(w assistantInput) bool {
-	return w.queued || p.lifecycle && time.Since(w.at) <= assistantInputKeep
+	return w.queued || p.lifecycle && time.Since(w.at) <= nodeassistant.InputKeep
 }
 
 // assistantSettle is how long a process that is not working (workingLocked) prints nothing before the node takes it for

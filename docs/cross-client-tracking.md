@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -93,6 +94,27 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### orca-bot-rows
+
+**Title:** Say on a bot's row what it is doing and needs, and open its own chat · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read `bot` of a personal Agent's row as the server sends it (docs/protocol/protocol.md, "An Orca bot's row"). Never work out a status or a count.
+   - Say on the row what matters now, the newest question first.
+   - Open `machineId` and `sessionId` as that computer's ordinary Agent chat. Without a `sessionId`, open the row's own messages as before.
+2. **Impact**: People see which of their bots works, waits for them or cannot be reached, and answer it in its own chat, with its approvals, questions, stop, model and images.
+3. **Rollout**: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
+4. **Client status**:
+   - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
+   - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
+   - **iOS** (`gap`): In work: #41199.
+   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+   - **Harmony** (`gap`): Lists the rows and opens their own messages; reads none of `bot`.
+5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
+6. **Evidence**:
+   - Issues: [#41188](https://github.com/nwverse/persona/issues/41188)
+   - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`, `spec/fixtures/agent-bots/rows.json`
 
 ### rewind-any-point
 

@@ -37,7 +37,6 @@ vi.mock("../../../lib/api", async (orig) => ({
       return out;
     }
     if (path === "/assistant") return { meeting_transcription_ready: true };
-    if (path === "/extensions/-/speech-setup") throw new Error("404 page not found");
     if (path === "/kb/recordings") return { items: [] };
     if (path === "/recordings") return { now: [] };
     return {};
@@ -544,6 +543,21 @@ describe("the join card", () => {
     await flush();
     expect(calls("DELETE", "/meetings/joins/j2")).toHaveLength(1);
     expect(q('[data-testid="meeting-join"]')).toBeNull();
+  });
+
+  it("says the meeting's AI Summary is off in the hub's words, with Try again for when the host turned it on", async () => {
+    const message = "AI Summary is off in this meeting, so Persona can't join. Ask the host to turn on AI Summary in the meeting, then try again.";
+    answer("POST /meetings/join", { provider: "feishu", state: "failed", reason: "ai_summary_off", message, retryable: true, action: "none" });
+    await open();
+    await click(row("ev_live").querySelector<HTMLElement>('[data-testid="meeting-row-join"]')!);
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("failed");
+    expect(q('[data-testid="meeting-join-message"]')?.textContent).toBe(message);
+    expect(q('[data-testid="meeting-join-passcode"]')).toBeNull();
+    answer("POST /meetings/join", { provider: "feishu", join_id: "j3", state: "joined", recording_id: "rec-3" });
+    await click(q<HTMLButtonElement>('[data-testid="meeting-join-retry"]')!);
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
   });
 
   it("says a failure in the hub's words and offers what the hub says: the passcode and Try again", async () => {

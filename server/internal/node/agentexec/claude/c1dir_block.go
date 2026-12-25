@@ -93,6 +93,41 @@ func AutomaticOnlySources(sources map[string]bool, explicitKnown bool) bool {
 	return !(sources["known"] && !explicitKnown)
 }
 
+// ExpiredTemporaryDir reports whether a discovered root under a temporary
+// directory may be hidden after a completed process scan with no live process
+// using it. A root named by any non-automatic source, an explicit root, a live
+// root, a non-temporary root, or an incomplete scan keeps the root eligible.
+func ExpiredTemporaryDir(dir, real string, sources map[string]bool, explicit []string,
+	explicitKnown, isTemp, isLive, scanComplete bool, expand func(string) string,
+) bool {
+	if !scanComplete || len(sources) == 0 {
+		return false
+	}
+	if !AutomaticOnlySources(sources, explicitKnown) {
+		return false
+	}
+	if DirExplicit(dir, real, explicit, expand) || !isTemp || isLive {
+		return false
+	}
+	return true
+}
+
+// FanoutDirEligible reports whether a candidate config directory may be
+// searched during sessions/<pid>.json fan-out lookup. The default root is
+// always exempt from blocked/foreign-profile exclusion; non-default roots must
+// not be excluded by ProfileExcluded, and no root may be an expired temporary
+// directory under the latest completed scan.
+func FanoutDirEligible(isDefault bool, dir, real, def, defReal, home, homeReal string,
+	blocked, explicit []string, sources map[string]bool,
+	explicitKnown, isTemp, isLive, scanComplete bool,
+	isForeign func(string) bool, expand func(string) string,
+) bool {
+	if !isDefault && ProfileExcluded(dir, real, def, defReal, home, homeReal, blocked, sources["profile"], isForeign, expand) {
+		return false
+	}
+	return !ExpiredTemporaryDir(dir, real, sources, explicit, explicitKnown, isTemp, isLive, scanComplete, expand)
+}
+
 // dirHasParentLexical reports whether dir lexically contains a ".." component. It mirrors
 // mcpcatalog.DirHasParent so the blocking core stays a leaf without adding a node-side edge.
 func dirHasParentLexical(dir string) bool {

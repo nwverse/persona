@@ -39,37 +39,7 @@ type agyShown struct {
 // each agy pane's row showed in this pass, by row id, whether or not the row is in list.
 func (n *Node) nameAgyAliases(list []proto.Session, panes map[string]string) {
 	earlier := n.rememberAgyPanes(panes, time.Now())
-	if len(panes) == 0 && len(earlier) == 0 {
-		return
-	}
-	listed := map[string]int{}
-	for i := range list {
-		if id := list[i].SessionID; strings.HasPrefix(id, agyAgent+"-") {
-			listed[id] = i
-		}
-	}
-	paneOf := make(map[string]string, len(panes)) // conversation -> the pane row showing it ("" when two do)
-	for id, conversation := range panes {
-		if _, two := paneOf[conversation]; two {
-			id = ""
-		}
-		paneOf[conversation] = id
-		if _, ok := earlier[conversation]; !ok {
-			earlier[conversation] = nil
-		}
-	}
-	for conversation, before := range earlier {
-		own := agyAgent + "-" + conversation
-		row, ownListed := listed[own] // the companion's row when it is listed, else the pane's
-		if !ownListed {
-			var ok bool
-			if row, ok = listed[paneOf[conversation]]; !ok {
-				continue // the conversation is not listed
-			}
-		}
-		s := &list[row]
-		s.SetAliases(panebind.ConversationAliases(s.Aliases(), own, before, listed, agyAliasesMost))
-	}
+	panebind.ApplyConversationAliases(list, panes, earlier, agyAgent, agyAliasesMost)
 }
 
 // rememberAgyPanes keeps, as of now, the conversation each pane row in panes shows, and answers the rows remembered that

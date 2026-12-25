@@ -716,15 +716,24 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     }
     return false;
   }, [locateReq, launches, botmuxHidden, locateSession, dimFilters.machines, filter, pagedHeldRows, mutes, effectiveHideAgentIntroduced]);
-  useEffect(() => {
-    if (locateReq?.session && pagedHiddenByFilter) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
-  }, [locateReq, pagedHiddenByFilter, locateCtx]);
   const hasAnyPagedFilter = botmuxHidden || filter !== "all" || hasActiveDimensionFilters(dimFilters);
+  const pagedAbsent = Boolean(
+    locateReq?.session
+    && locateSession
+    && !launches.some((l) => l.machineId === locateReq.session!.machineId && l.id === locateReq.session!.sessionId)
+    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived),
+  );
+  useEffect(() => {
+    if (!locateReq?.session) return;
+    if (pagedHiddenByFilter) {
+      locateCtx.report(locateReq.id, "hidden-by-filter");
+    } else if (pagedAbsent) {
+      locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
+    }
+  }, [locateReq, pagedHiddenByFilter, pagedAbsent, hasAnyPagedFilter, locateCtx]);
   const onPagedLocateMiss = useCallback(() => {
     if (!locateReq?.session) return;
-    if (hasAnyPagedFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
+    locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
   }, [locateReq, hasAnyPagedFilter, locateCtx]);
   const openPagedSession = useMemo(() => {
     if (locateReq?.session) return locateSession;
@@ -798,7 +807,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
             needsYou={rowNeedsYou}
             isOpen={(s) => activeKey === rowKey(s)}
             openSession={openPagedSession}
-            locating={Boolean(locateReq?.session) && !pagedHiddenByFilter}
+            locating={Boolean(locateReq?.session) && !pagedHiddenByFilter && !pagedAbsent}
             onLocateMiss={onPagedLocateMiss}
             catalog={catalog}
             justFinished={justFinished}
@@ -1165,12 +1174,14 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       locateCtx.report(locateReq.id, "hidden-by-filter");
       return;
     }
+    const anyFilter = botmuxHidden || dimActive || filter !== "all" || !localOnly.includeDispatched;
+    if (target && (target.hidden_by_directory || target.hidden_in_agents || target.archived)) {
+      locateCtx.report(locateReq.id, anyFilter ? "hidden-by-filter" : "missing");
+      return;
+    }
     if (!loaded && !snapshot) return;
     if (listNote) return;
-    const anyFilter = botmuxHidden || dimActive || filter !== "all" || !localOnly.includeDispatched;
-    if (anyFilter || all.some(match) || every.some(match)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
+    locateCtx.report(locateReq.id, anyFilter || all.some(match) || every.some(match) ? "hidden-by-filter" : "missing");
   }, [locateReq, locateCtx, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, dimActive, filter, localOnly.includeDispatched]);
   const filterMenu = useAgentFilterMenu();
   const listButton = useRef<HTMLButtonElement>(null);

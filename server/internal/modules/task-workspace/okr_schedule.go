@@ -45,11 +45,34 @@ func (s *okrStore) DispatchSchedule(ctx context.Context, occurrence modapi.Sched
 	if b.Direction == "" || b.Tenure == "" || string(occurrence.TaskID) != b.Task {
 		return modapi.ErrScheduleNotEligible
 	}
-	if _, err := s.admitCollection(ctx, b.Direction, b.Tenure); err != nil {
+	ticket, cycleView, err := s.admitCollectionWithCycle(ctx, b.Direction, b.Tenure)
+	if err != nil {
 		if errors.Is(err, errOKRForbidden) {
 			return modapi.ErrScheduleNotEligible
 		}
 		return err
+	}
+	if err := s.verifyCollectionProof(ticket.binding, cycleView); err != nil {
+		if errors.Is(err, errOKRForbidden) {
+			return modapi.ErrScheduleNotEligible
+		}
+		return err
+	}
+	if occurrence.RequestID != "" {
+		if err := s.markManualExecution(ctx, b, occurrence); err != nil {
+			if errors.Is(err, errOKRForbidden) {
+				return modapi.ErrScheduleNotEligible
+			}
+			return err
+		}
+	}
+	if occurrence.EventKey != "" {
+		if err := s.markEventExecution(ctx, b, occurrence); err != nil {
+			if errors.Is(err, errOKRForbidden) {
+				return modapi.ErrScheduleNotEligible
+			}
+			return err
+		}
 	}
 	// Eligible: the scheduler has already recorded the durable occurrence and
 	// the ledger is the measurement authority. Reports arrive through the

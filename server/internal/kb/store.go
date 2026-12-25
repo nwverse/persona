@@ -293,6 +293,8 @@ type Store struct {
 	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
 	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
 	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
+	receiptsCache           receiptCache     // bounded two-layer .receipts.json/.receipts.log cache (archive_cache.go)
+	ledgerCache             ledgerCache      // bounded two-layer retention.json/.retention.log cache (archive_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -319,10 +321,13 @@ type Store struct {
 	audioRangeSyncPCM func(*os.File) error
 	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
-	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
-	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
-	itemFullReads     atomic.Int64               // full-body Item reads, for N+1 regression assertions
-	recordingRemove   func(string) error         // per-store commit fault injection
+	// legacyItemWriteFault is a test-only fault seam for the one-time legacy
+	// metadata reconciliation; it is consulted before each conditional write.
+	legacyItemWriteFault func(kind, id string) error
+	recordingReadWait    func()             // per-store read-entry observation for concurrency tests
+	itemMetaReadDone     func()             // per-store metadata-miss observation for cancellation tests
+	itemFullReads        atomic.Int64       // full-body Item reads, for N+1 regression assertions
+	recordingRemove      func(string) error // per-store commit fault injection
 	// kbdocRollbackWrite overrides the durable restore primitive used by a
 	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
 	// normal archiveWrite); forward writes keep bypassing it so recovery and
@@ -426,6 +431,8 @@ func NewStore(dir string) (*Store, error) {
 func (s *Store) configureCacheLimits() {
 	s.meta.configureFromEnv()
 	s.itemMeta.configureFromEnv()
+	s.receiptsCache.configureFromEnv()
+	s.ledgerCache.configureFromEnv()
 	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
 	s.projectList.budget = &s.entryBudget
 	s.peopleList.budget = &s.entryBudget

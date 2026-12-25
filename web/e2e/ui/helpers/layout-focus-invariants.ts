@@ -60,6 +60,10 @@ export interface FocusSnapshot {
   ariaHidden: boolean;
   visible: boolean;
   focusVisible: boolean;
+  focusRing: boolean;
+  focusRingApplicable: boolean;
+  outline: string;
+  boxShadow: string;
   width: number;
   height: number;
   matches: string[];
@@ -360,7 +364,8 @@ function focusSnapshotInPage(options: FocusSnapshotOptions): FocusSnapshot {
   const active = document.activeElement as HTMLElement | null;
   const base: FocusSnapshot = {
     present: false, tag: "", id: "", role: "", label: "", inRoot: false, inert: false,
-    ariaHidden: false, visible: false, focusVisible: false, width: 0, height: 0, matches: [],
+    ariaHidden: false, visible: false, focusVisible: false, focusRing: false, focusRingApplicable: false,
+    outline: "", boxShadow: "", width: 0, height: 0, matches: [],
   };
   if (!active || active === document.body || active === document.documentElement) return base;
   const rect = active.getBoundingClientRect();
@@ -379,9 +384,51 @@ function focusSnapshotInPage(options: FocusSnapshotOptions): FocusSnapshot {
       // Invalid selector is reported by the caller's locator resolution instead.
     }
   }
+  const tag = active.tagName.toLowerCase();
+  const cs = getComputedStyle(active);
+  const parseAlpha = (token: string): number => {
+    const value = token.trim();
+    if (value.endsWith("%")) return (Number.parseFloat(value) || 0) / 100;
+    return Number.parseFloat(value) || 0;
+  };
+  const colorAlpha = (raw: string): number => {
+    const color = raw.trim().toLowerCase();
+    if (!color) return 0;
+    if (color === "transparent") return 0;
+    const slash = /\/\s*(none|[0-9.]+%?)\s*\)/.exec(color);
+    if (slash) {
+      if (slash[1] === "none") return 0;
+      return parseAlpha(slash[1]!);
+    }
+    const fn = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(([^)]+)\)$/.exec(color);
+    if (fn) {
+      const parts = fn[1]!.split(",");
+      return parts.length >= 4 ? parseAlpha(parts[3]!) : 1;
+    }
+    if (/^#[0-9a-f]{8}$/.test(color)) return Number.parseInt(color.slice(7, 9), 16) / 255;
+    if (/^#[0-9a-f]{4}$/.test(color)) return Number.parseInt(color.slice(4, 5), 16) / 15;
+    return 1;
+  };
+  const shadowVisible = (layer: string): boolean => {
+    const lengths = [...layer.matchAll(/(-?\d*\.?\d+)px/g)].map((match) => Number.parseFloat(match[1]!));
+    const [offsetX = 0, offsetY = 0, blur = 0, spread = 0] = lengths;
+    const color = layer.replace(/(-?\d*\.?\d+)px/g, "").replace(/\binset\b/g, "").trim();
+    const sized = blur > 0 || spread > 0 || offsetX !== 0 || offsetY !== 0;
+    return sized && colorAlpha(color) > 0;
+  };
+  const outlineWidth = Number.parseFloat(cs.outlineWidth) || 0;
+  const outlineVisible = cs.outlineStyle !== "none" && cs.outlineStyle !== "hidden" && outlineWidth > 0 && colorAlpha(cs.outlineColor) > 0;
+  const shadowLayers = cs.boxShadow && cs.boxShadow !== "none" ? cs.boxShadow.split(/,(?![^(]*\))/) : [];
+  const visibleShadow = shadowLayers.some(shadowVisible);
+  // Only real text-entry controls may rely on the caret; checkboxes, radios, ranges, selects and buttons must draw a
+  // visible outline or ring on keyboard focus.
+  const textInputTypes = new Set(["text", "search", "email", "url", "tel", "password", "number"]);
+  const inputType = tag === "input" ? (active.getAttribute("type") || "text").trim().toLowerCase() : "";
+  const textEntry = (tag === "input" && textInputTypes.has(inputType)) || tag === "textarea" || active.isContentEditable;
+  const focusRingApplicable = !textEntry;
   return {
     present: true,
-    tag: active.tagName.toLowerCase(),
+    tag,
     id: active.id,
     role: active.getAttribute("role") ?? "",
     label: (active.getAttribute("aria-label") || active.textContent || "").trim().replace(/\s+/g, " ").slice(0, 60),
@@ -390,6 +437,10 @@ function focusSnapshotInPage(options: FocusSnapshotOptions): FocusSnapshot {
     ariaHidden: Boolean(active.closest('[aria-hidden="true"]')),
     visible,
     focusVisible: active.matches(":focus-visible"),
+    focusRing: outlineVisible || visibleShadow,
+    focusRingApplicable,
+    outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineColor}`,
+    boxShadow: cs.boxShadow,
     width: rect.width,
     height: rect.height,
     matches,
@@ -412,6 +463,8 @@ export interface FocusWalkOptions {
   targets?: string[];
   /** Require :focus-visible on every step after the first Tab (default: true). */
   requireFocusVisible?: boolean;
+  /** Require a visible outline/ring on every keyboard-focused non-text control (default: false). */
+  requireFocusRing?: boolean;
   /** Stop walking when a Tab press leaves the page's document (document.activeElement becomes body). */
   stopWhenMissing?: boolean;
 }
@@ -432,11 +485,18 @@ export async function walkTabFocus(page: Page, options: FocusWalkOptions = {}): 
   }
   const logs: FocusWalkStep[] = [];
   const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireFocusRing = options.requireFocusRing ?? false;
   for (let step = 1; step <= steps; step++) {
     await page.keyboard.press(direction === "backward" ? "Shift+Tab" : "Tab");
     const snapshot = await activeFocus(page, { root: options.scope, matchSelectors: options.targets });
     if (requireFocusVisible && snapshot.present) {
       expect(snapshot.focusVisible, `Tab step ${step}: keyboard-focused ${snapshot.tag} "${snapshot.label}" lacks :focus-visible`).toBe(true);
+    }
+    if (requireFocusRing && snapshot.present && snapshot.focusRingApplicable) {
+      expect(
+        snapshot.focusRing,
+        `Tab step ${step}: keyboard-focused ${snapshot.tag} "${snapshot.label}" shows no focus ring (outline=${snapshot.outline}, box-shadow=${snapshot.boxShadow})`,
+      ).toBe(true);
     }
     logs.push({ step, snapshot });
     if (options.stopWhenMissing && !snapshot.present) break;
@@ -445,9 +505,10 @@ export async function walkTabFocus(page: Page, options: FocusWalkOptions = {}): 
 }
 
 /** Asserts every Tab step keeps focus on a visible, non-inert control and (when given) inside the scope. */
-export function expectFocusStepsValid(logs: FocusWalkStep[], options: { scope?: string; requireFocusVisible?: boolean; allowCycleEnd?: boolean } = {}): void {
+export function expectFocusStepsValid(logs: FocusWalkStep[], options: { scope?: string; requireFocusVisible?: boolean; requireFocusRing?: boolean; allowCycleEnd?: boolean } = {}): void {
   const snapshots = logs.map((entry) => entry.snapshot);
   const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireFocusRing = options.requireFocusRing ?? false;
   expect(snapshots.length, "Focus walk recorded at least one step").toBeGreaterThan(0);
   for (const [index, snapshot] of snapshots.entries()) {
     const step = logs[index]!.step;
@@ -461,6 +522,12 @@ export function expectFocusStepsValid(logs: FocusWalkStep[], options: { scope?: 
     }
     if (requireFocusVisible) {
       expect(snapshot.focusVisible, `Tab step ${step}: keyboard-focused ${snapshot.tag} "${snapshot.label}" lacks :focus-visible`).toBe(true);
+    }
+    if (requireFocusRing && snapshot.focusRingApplicable) {
+      expect(
+        snapshot.focusRing,
+        `Tab step ${step}: keyboard-focused ${snapshot.tag} "${snapshot.label}" shows no focus ring (outline=${snapshot.outline}, box-shadow=${snapshot.boxShadow})`,
+      ).toBe(true);
     }
   }
 }
@@ -476,11 +543,13 @@ export async function expectTabReaches(
     startSelector?: string;
     scope?: string;
     requireFocusVisible?: boolean;
+    requireFocusRing?: boolean;
   } = {},
 ): Promise<FocusWalkStep[]> {
   expect(targets.length, "Tab reachability declares at least one target").toBeGreaterThan(0);
   const steps = options.steps ?? Math.max(12, targets.length * 6);
   const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireFocusRing = options.requireFocusRing ?? false;
   const logs = await walkTabFocus(page, {
     direction: options.direction,
     steps,
@@ -488,11 +557,13 @@ export async function expectTabReaches(
     scope: options.scope,
     targets,
     requireFocusVisible,
+    requireFocusRing,
     stopWhenMissing: true,
   });
   expectFocusStepsValid(logs, {
     scope: options.scope,
     requireFocusVisible,
+    requireFocusRing,
     allowCycleEnd: true,
   });
   const reached = new Set(logs.flatMap((entry) => entry.snapshot.matches));
@@ -511,19 +582,22 @@ export async function expectFocusContained(
     directions?: ("forward" | "backward")[];
     minDistinct?: number;
     requireFocusVisible?: boolean;
+    requireFocusRing?: boolean;
   },
 ): Promise<FocusWalkStep[]> {
   const steps = options.steps ?? 8;
   const directions = options.directions ?? ["forward", "backward"];
   const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireFocusRing = options.requireFocusRing ?? false;
   const inside = await activeFocus(page, { root: options.scope });
   expect(inside.inRoot, `focus should start inside ${options.scope}, found ${inside.tag} "${inside.label}"`).toBe(true);
   const all: FocusWalkStep[] = [];
   for (const direction of directions) {
-    const logs = await walkTabFocus(page, { direction, steps, scope: options.scope, requireFocusVisible });
+    const logs = await walkTabFocus(page, { direction, steps, scope: options.scope, requireFocusVisible, requireFocusRing });
     expectFocusStepsValid(logs, {
       scope: options.scope,
       requireFocusVisible,
+      requireFocusRing,
     });
     all.push(...logs);
   }
@@ -532,6 +606,239 @@ export async function expectFocusContained(
     expect(distinct.size, `focus trap visited distinct controls inside ${options.scope}`).toBeGreaterThanOrEqual(options.minDistinct ?? 0);
   }
   return all;
+}
+
+export interface FocusCycleOptions {
+  scope: string;
+  /** Require :focus-visible on every cycle step (default: true). */
+  requireFocusVisible?: boolean;
+  /** Require a visible outline/ring on non-text controls (default: true). */
+  requireFocusRing?: boolean;
+  /** Fail when fewer visible focusable controls were found inside the scope (default: 2). */
+  minControls?: number;
+  /** Opt-in wait (ms) for a focused control revealed by a controlled opacity transition on a `:focus-within` ancestor
+   *  (such as message actions that fade in on focus). Default 0: visibility must be immediate. */
+  focusRevealMs?: number;
+}
+
+export interface FocusCycleReport {
+  count: number;
+  labels: string[];
+  steps: FocusWalkStep[];
+}
+
+const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+/**
+ * Asserts an overlay opened with focus on the first visible keyboard-focusable control inside its scope, or on the
+ * scope element itself when it has no visible control. Focus left outside the scope or on a later control fails closed.
+ */
+export async function expectModalInitialFocus(
+  page: Page,
+  options: { scope: string; requireFocusVisible?: boolean },
+): Promise<FocusSnapshot> {
+  const first = await page.evaluate(({ scope, focusable }) => {
+    const root = document.querySelector<HTMLElement>(scope);
+    if (!root) return { found: false, matches: false, active: "missing scope", target: "" };
+    const visible = [...root.querySelectorAll<HTMLElement>(focusable)].filter((el) => {
+      if (el.tabIndex < 0 || el.getClientRects().length === 0 || el.closest("[inert]")) return false;
+      for (let node: HTMLElement | null = el; node && node !== root.parentElement; node = node.parentElement) {
+        const cs = getComputedStyle(node);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      }
+      return true;
+    });
+    const active = document.activeElement as HTMLElement | null;
+    const target = visible[0] ?? root;
+    const labelOf = (el: HTMLElement | null) =>
+      `${el?.tagName.toLowerCase() ?? "none"} "${(el?.getAttribute("aria-label") || el?.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40)}"`;
+    return { found: true, matches: active === target, active: labelOf(active), target: labelOf(target) };
+  }, { scope: options.scope, focusable: FOCUSABLE_SELECTOR });
+  expect(first.found, `initial focus scope ${options.scope} exists`).toBe(true);
+  expect(first.matches, `initial focus is on the first visible control ${first.target} inside ${options.scope} (found ${first.active})`).toBe(true);
+  const snapshot = await activeFocus(page, { root: options.scope });
+  expectFocusSnapshotValid(snapshot, { scope: options.scope });
+  if (options.requireFocusVisible) {
+    expect(snapshot.focusVisible, `initial focus on ${snapshot.tag} "${snapshot.label}" lacks :focus-visible`).toBe(true);
+  }
+  return snapshot;
+}
+
+/**
+ * Walks real Tab and Shift+Tab keyboard cycles inside a modal or drawer: focuses the first visible control, presses Tab
+ * once per control, and asserts focus visits every control in document order and wraps from the last back to the first;
+ * then resets to the first control and presses Shift+Tab once per control, asserting the full backward cycle wraps from
+ * the first to the last and visits every control in reverse order until focus returns to the first. Every step must stay
+ * inside the scope, show :focus-visible and (on non-text controls) a visible outline or ring.
+ */
+export async function expectTabCycle(page: Page, options: FocusCycleOptions): Promise<FocusCycleReport> {
+  const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireFocusRing = options.requireFocusRing ?? true;
+  const setup = await page.evaluate(({ scope, focusable }) => {
+    const root = document.querySelector<HTMLElement>(scope);
+    if (!root) return { count: 0, labels: [] as string[] };
+    const visible = () => [...root.querySelectorAll<HTMLElement>(focusable)].filter((el) => {
+      if (el.tabIndex < 0 || el.getClientRects().length === 0 || el.closest("[inert]")) return false;
+      for (let node: HTMLElement | null = el; node && node !== root.parentElement; node = node.parentElement) {
+        const cs = getComputedStyle(node);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      }
+      return true;
+    });
+    const label = (el: HTMLElement) => `${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40)}"`;
+    const list = visible();
+    const state = { list: visible, prev: list[0] ?? null, visited: [] as HTMLElement[], first: list[0] ?? null };
+    (window as unknown as { __d5FocusCycle?: typeof state }).__d5FocusCycle = state;
+    list[0]?.focus({ preventScroll: true });
+    return { count: list.length, labels: list.map(label) };
+  }, { scope: options.scope, focusable: FOCUSABLE_SELECTOR });
+  expect(setup.count, `Tab cycle found visible controls inside ${options.scope}: ${setup.labels.join(", ")}`).toBeGreaterThanOrEqual(options.minControls ?? 2);
+  const checkStep = async (step: number, direction: "forward" | "backward"): Promise<FocusWalkStep & { returnedToFirst: boolean; visited: number }> => {
+    let snapshot = await activeFocus(page, { root: options.scope });
+    if (snapshot.present && !snapshot.visible && (options.focusRevealMs ?? 0) > 0) {
+      // Only a control whose ancestor is a controlled opacity transition may settle after the key event; without that
+      // opt-in evidence, or for any other hidden control, the visibility assertion below fails immediately.
+      const reveal = await page.evaluate((scope) => {
+        const root = document.querySelector<HTMLElement>(scope);
+        const active = document.activeElement as HTMLElement | null;
+        if (!root || !active || !root.contains(active)) return false;
+        for (let node = active.parentElement; node && node !== root.parentElement; node = node.parentElement) {
+          const cs = getComputedStyle(node);
+          const transitionsOpacity = cs.transitionProperty.split(",").some((part) => part.trim() === "opacity");
+          if (transitionsOpacity && Number.parseFloat(cs.opacity) < 1) return true;
+        }
+        return false;
+      }, options.scope);
+      if (reveal) {
+        await expect
+          .poll(async () => {
+            const next = await activeFocus(page, { root: options.scope });
+            return next.present && next.visible;
+          }, {
+            message: `cycle step ${step}: focused ${snapshot.tag} "${snapshot.label}" becomes visibly rendered`,
+            timeout: options.focusRevealMs,
+          })
+          .toBe(true);
+        snapshot = await activeFocus(page, { root: options.scope });
+      }
+    }
+    expect(snapshot.present, `cycle step ${step}: active element exists`).toBe(true);
+    expect(snapshot.inRoot, `cycle step ${step}: focus stays inside ${options.scope} (found ${snapshot.tag} "${snapshot.label}")`).toBe(true);
+    expect(snapshot.inert, `cycle step ${step}: focus is not inert`).toBe(false);
+    expect(snapshot.ariaHidden, `cycle step ${step}: focus is not behind aria-hidden`).toBe(false);
+    expect(snapshot.visible, `cycle step ${step}: focused control is visibly rendered`).toBe(true);
+    if (requireFocusVisible) {
+      expect(snapshot.focusVisible, `cycle step ${step}: ${snapshot.tag} "${snapshot.label}" lacks :focus-visible`).toBe(true);
+    }
+    if (requireFocusRing && snapshot.focusRingApplicable) {
+      expect(
+        snapshot.focusRing,
+        `cycle step ${step}: ${snapshot.tag} "${snapshot.label}" shows no focus ring (outline=${snapshot.outline}, box-shadow=${snapshot.boxShadow})`,
+      ).toBe(true);
+    }
+    const order = await page.evaluate((dir) => {
+      const state = (window as unknown as {
+        __d5FocusCycle?: { list: () => HTMLElement[]; prev: HTMLElement | null; visited: HTMLElement[]; first: HTMLElement | null };
+      }).__d5FocusCycle!;
+      const list = state.list();
+      const active = document.activeElement as HTMLElement | null;
+      const activeIndex = active ? list.indexOf(active) : -1;
+      const prevIndex = state.prev ? list.indexOf(state.prev) : -1;
+      const expectedIndex = prevIndex >= 0
+        ? (dir === "forward" ? (prevIndex + 1) % list.length : (prevIndex - 1 + list.length) % list.length)
+        : activeIndex;
+      const expected = expectedIndex >= 0 ? list[expectedIndex] : null;
+      if (active && !state.visited.includes(active)) state.visited.push(active);
+      state.prev = active;
+      return {
+        activeIndex,
+        expectedIndex,
+        matches: Boolean(active && expected && active === expected),
+        returnedToFirst: Boolean(active && state.first && active === state.first),
+        visited: state.visited.length,
+      };
+    }, direction);
+    expect(order.matches, `cycle step ${step}: focus order index (expected ${order.expectedIndex}, got ${order.activeIndex} on ${snapshot.tag} "${snapshot.label}")`).toBe(true);
+    return { step, snapshot, returnedToFirst: order.returnedToFirst, visited: order.visited };
+  };
+
+  const steps: FocusWalkStep[] = [];
+  const initialCount = setup.count;
+  let returned = false;
+  for (let step = 1; step <= Math.max(64, initialCount * 2 + 8); step++) {
+    await page.keyboard.press("Tab");
+    const entry = await checkStep(step, "forward");
+    steps.push({ step: entry.step, snapshot: entry.snapshot });
+    if (entry.returnedToFirst) {
+      returned = true;
+      break;
+    }
+  }
+  expect(returned, `Tab cycle wraps back to the first control inside ${options.scope}`).toBe(true);
+  const readCoverage = () => page.evaluate(() => {
+    const state = (window as unknown as { __d5FocusCycle?: { list: () => HTMLElement[]; visited: HTMLElement[] } }).__d5FocusCycle!;
+    const list = state.list();
+    const unvisited = list.filter((el) => !state.visited.includes(el));
+    return {
+      total: list.length,
+      visited: state.visited.length,
+      unvisited: unvisited.length,
+      unvisitedLabels: unvisited.map((el) => `${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40)}"`),
+    };
+  });
+  let coverage = await readCoverage();
+  // A lazily enabled control can appear after the first pass; one bounded extra cycle must visit it too.
+  for (let extra = 0; coverage.unvisited > 0 && extra < 2; extra++) {
+    for (let step = 0; step < Math.max(32, coverage.total + 4); step++) {
+      await page.keyboard.press("Tab");
+      const entry = await checkStep(steps.length + 1, "forward");
+      steps.push({ step: entry.step, snapshot: entry.snapshot });
+      if (entry.returnedToFirst) break;
+    }
+    coverage = await readCoverage();
+  }
+  expect(coverage.visited, `Tab cycle visited distinct controls inside ${options.scope}`).toBeGreaterThanOrEqual(options.minControls ?? 2);
+  expect(coverage.unvisited, `Tab cycle visits every focusable control inside ${options.scope}: unvisited ${coverage.unvisitedLabels.join(", ")}`).toBe(0);
+  const forwardVisited = coverage.visited;
+
+  // Full backward cycle: from the first control, Shift+Tab wraps to the last and continues through every focusable
+  // control in reverse order until focus returns to the first control.
+  await page.evaluate(() => {
+    const state = (window as unknown as {
+      __d5FocusCycle?: { first: HTMLElement | null; prev: HTMLElement | null; visited: HTMLElement[] };
+    }).__d5FocusCycle!;
+    state.first?.focus({ preventScroll: true });
+    state.prev = state.first;
+    state.visited = [];
+  });
+  let backwardReturned = false;
+  for (let step = 1; step <= Math.max(64, initialCount * 2 + 8); step++) {
+    await page.keyboard.press("Shift+Tab");
+    const entry = await checkStep(steps.length + 1, "backward");
+    steps.push({ step: entry.step, snapshot: entry.snapshot });
+    if (entry.returnedToFirst) {
+      backwardReturned = true;
+      break;
+    }
+  }
+  expect(backwardReturned, `Shift+Tab cycle wraps back to the first control inside ${options.scope}`).toBe(true);
+  let backwardCoverage = await readCoverage();
+  for (let extra = 0; backwardCoverage.unvisited > 0 && extra < 2; extra++) {
+    for (let step = 0; step < Math.max(32, backwardCoverage.total + 4); step++) {
+      await page.keyboard.press("Shift+Tab");
+      const entry = await checkStep(steps.length + 1, "backward");
+      steps.push({ step: entry.step, snapshot: entry.snapshot });
+      if (entry.returnedToFirst) break;
+    }
+    backwardCoverage = await readCoverage();
+  }
+  expect(backwardCoverage.visited, `Shift+Tab cycle visited distinct controls inside ${options.scope}`).toBeGreaterThanOrEqual(options.minControls ?? 2);
+  expect(
+    backwardCoverage.unvisited,
+    `Shift+Tab cycle visits every focusable control inside ${options.scope}: unvisited ${backwardCoverage.unvisitedLabels.join(", ")}`,
+  ).toBe(0);
+  await page.evaluate(() => { delete (window as unknown as { __d5FocusCycle?: unknown }).__d5FocusCycle; });
+  return { count: forwardVisited, labels: setup.labels, steps };
 }
 
 /** Lists the validity problems of a focus snapshot (pure; also used by synthetic anti-vacuity self-checks). */

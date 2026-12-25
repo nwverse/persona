@@ -11,6 +11,24 @@
   differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
   sides replay.
 
+## Take only what changed when a chat's history gets a new token (#41375)
+
+- The newest page was compared with the loaded rows as a whole, and one differing step in its last turn threw all of them
+  away: someone reading far above was put at the end, with everything they had opened gone. Compare line by line, keep what
+  comes before the first difference, and join only at a message that is the same in id, line number, time and words.
+- Test a join against what the new history says, row by row, over random histories
+  (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+
+## A chat's rows become a window without moving the reader (#41633)
+
+- React takes old rows out before it puts new ones in, and Safari's engine lays the page out in between: the scroll is
+  cut to 0 and stays there. Read it in a layout effect's cleanup, which runs before the rows go, and write it back in
+  the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
+- A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
+  or the next layout takes it for reading on and gives it back.
+- "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
+  difference in height.
+
 ## Saving a chat copies what is new (#39469)
 
 - A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
@@ -107,6 +125,15 @@ assistant's list.
 An expanding sidebar can clip its full-width layer while the list inside already reports valid row geometry.
 Use the shell's transition state to resume row scrolling after the opening commit, including when reduced
 motion skips the transition. A list's own transition events cannot report that its outer column has finished.
+
+## Where a sticky heading is now is not where it will stick (#41518)
+
+`getBoundingClientRect` gives a sticky heading's place at this moment: the list's top while it sticks, further down while
+its group has not come up yet. That answers "is this row covered", not "where can this row go". `revealSidebarRow` took
+the bottom of a heading past the list's lower edge as the start of the free space, found none, and left the first row
+under it at that edge, just out of view, on every later try too. For a place to scroll to, add up the heights of the
+headings that will stick over the row. Test with the row's heading below the view, at its edge and above it, not only
+with one that sticks already.
 
 ## A box that scrolls itself needs every ancestor to stop growing (#27121)
 

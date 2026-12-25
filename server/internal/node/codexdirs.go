@@ -22,10 +22,6 @@ func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string)
 	return def, legacy
 }
 
-func isDefaultCodexHome(canon, def, legacy string) bool {
-	return codexhome.IsDefaultHome(canon, def, legacy)
-}
-
 func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *codexListPass) bool {
 	return codexhome.NewHomeBlocker(n.home, func() string {
 		return realHome(n.home)
@@ -237,7 +233,7 @@ func (n *Node) listCodexDirs() []proto.CodexDir {
 		if !blocked {
 			sessions = threadCounts[canon]
 			if sessions == 0 {
-				sessions = countCodexRolloutFiles(canon)
+				sessions = codexhome.CountRolloutFiles(canon)
 			}
 		}
 		out = append(out, proto.CodexDir{
@@ -253,15 +249,13 @@ func (n *Node) listCodexDirs() []proto.CodexDir {
 		add(defaultHome, "default", true)
 	}
 	for _, h := range homes {
-		add(h, "found", isDefaultCodexHome(canonicalCodexHome(h, n.home), def, legacy))
+		add(h, "found", codexhome.IsDefaultHome(canonicalCodexHome(h, n.home), def, legacy))
 	}
 	for _, h := range found {
-		add(h, "found", isDefaultCodexHome(canonicalCodexHome(h, n.home), def, legacy))
+		add(h, "found", codexhome.IsDefaultHome(canonicalCodexHome(h, n.home), def, legacy))
 	}
 	if out == nil {
 		return []proto.CodexDir{}
 	}
 	return out
 }
-
-func countCodexRolloutFiles(home string) int { return codexhome.CountRolloutFiles(home) }

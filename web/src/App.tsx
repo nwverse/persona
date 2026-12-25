@@ -79,7 +79,7 @@ import { IncomingCallHost } from "./views/shell/overlays/IncomingCallHost";
 import { NodePrompt } from "./views/shell/overlays/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
-import { closePanel, registerSidePanelPreloader, usePanel, useSidePanelHost } from "./lib/panel";
+import { closePanel, getPanel, registerSidePanelPreloader, usePanel, useSidePanelHost } from "./lib/panel";
 import { registerTodoTriageLoader } from "./lib/todo-triage-loader";
 import { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
 import { registerPhoneTabBarView, type PhoneTabBarPreviewProps } from "./ui/phone-preview";
@@ -612,12 +612,26 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
 
   // ── the sidebar: a column on a wide screen, a drawer over the page on a narrow one (#1996) ──
   const narrow = useMedia(NARROW);
+  const panelOpen = Boolean(usePanel());
   const phoneNav = usePhoneNavMode();
   // the toasts' placement, in before the first toast in practice
   useEffect(() => {
     if (narrow) void ToastLift.preload().catch(() => {});
   }, [narrow]);
-  const toggle = useCallback(() => setDrawer((d) => !d), []);
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const drawerOpenRef = useRef(drawer);
+  drawerOpenRef.current = drawer;
+  // Narrow screens show the sidebar drawer and the side panel as two overlays of the same page: opening either closes
+  // the other, so one modal owns focus and Escape at a time.
+  const setDrawerOpen = useCallback((open: boolean) => {
+    if (open && narrowRef.current && getPanel()) closePanel();
+    setDrawer(open);
+  }, []);
+  const toggle = useCallback(() => {
+    if (drawerOpenRef.current) setDrawer(false);
+    else setDrawerOpen(true);
+  }, [setDrawerOpen]);
   const close = useCallback(() => setDrawer(false), []);
   // The scrim leaves the page once it has faded out (#2102): kept there at opacity 0, iOS took its colour (the page's
   // under 20% black) for the status bar strip of the installed app.
@@ -632,6 +646,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     setMainEl(el);
   }, []);
   const a11y = drawerA11y(narrow, drawer);
+  const narrowSidePanelModal = narrow && panelOpen;
+  // A narrow side panel opening over an open drawer closes the drawer: the two overlays never share the Escape key.
+  useLayoutEffect(() => {
+    if (narrowSidePanelModal) setDrawer(false);
+  }, [narrowSidePanelModal]);
   // folded to its icons on a wide screen (⌘⌥B, kept in this browser); a narrow screen keeps the full drawer
   const rail = !narrow && sidebarRail(layout);
   const [peek, setPeek] = useState(false);
@@ -666,19 +685,19 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // One-click "locate current conversation in sidebar" opens the collapsed rail, exits maximize, or opens the drawer.
   useEffect(() => onSidebarLocate(() => {
     if (narrow) {
-      setDrawer(true);
+      setDrawerOpen(true);
     } else {
       setPeek(false);
       revealSidebar();
     }
-  }), [narrow]);
+  }), [narrow, setDrawerOpen]);
   // dragged out and back with a finger anywhere on the page or the drawer (not on a full-screen side panel)
   useDrawerDrag({
     root: shell,
     drawer: drawerBox,
     scrim,
     open: drawer,
-    setOpen: setDrawer,
+    setOpen: setDrawerOpen,
     enabled: narrow,
     scope: (t) => [mainBox, drawerBox, scrim].some((r) => r.current?.contains(t)),
   });
@@ -1041,7 +1060,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         className={cx("fixed inset-0 z-20 bg-black/20 transition-opacity duration-200 lg:hidden", drawer ? "opacity-100 starting:opacity-0" : "pointer-events-none opacity-0", !scrimShown && "hidden")}
         onClick={close}
       />
-      <main ref={setMainRef} inert={a11y.modal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
+      <main ref={setMainRef} inert={a11y.modal || narrowSidePanelModal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
         {macChrome !== undefined && <MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} />}
         {/* dropped after loading: which phase, and a click explains with "Retry now" (views/ConnectionPill.tsx). A strip
             over the page that pushes it down while it shows, never a layer over its header, its fields or its title

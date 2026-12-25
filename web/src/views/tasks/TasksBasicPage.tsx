@@ -185,6 +185,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
   const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
+  const [detailRevealTick, setDetailRevealTick] = useState(0);
   const quickInputRef = useRef<HTMLInputElement>(null);
   const quickCreateRetry = useRef<TaskCreateRetry>({});
   const fullCreateRetry = useRef<TaskCreateRetry>({});
@@ -505,6 +506,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   );
 
   const selectTask = useCallback((task: TaskSummary) => {
+    setDetailRevealTick((n) => n + 1);
     navigate({
       name: "tasks",
       id: task.id,
@@ -513,6 +515,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, []);
 
   const selectTaskById = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
     const resolvedManager = manager?.trim() || listManager;
     navigate({
       name: "tasks",
@@ -522,6 +525,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, [listManager]);
 
   const openStandaloneTask = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
     const resolvedManager = manager?.trim() || listManager;
     navigate({
       name: "tasks",
@@ -532,6 +536,15 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, [listManager]);
 
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
+  const selectedSummary = useMemo(
+    () => (selectedId ? tasks.find((item) => taskCompositeKey(item.manager || detailManager, item.id) === selectedKey) : undefined),
+    [selectedId, tasks, detailManager, selectedKey],
+  );
+  const selectedPreferDetail = Boolean(
+    selectedSummary &&
+    !isTerminalTaskPhase(selectedSummary.phase) &&
+    (selectedSummary.ask_pending || parseCoreTaskPhase(selectedSummary.phase) === "pending_review"),
+  );
   const showListPane = !isStandaloneDetail && (!narrow || !selectedId);
   const showDetailPane = !narrow || Boolean(selectedId);
   const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
@@ -632,6 +645,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       railCollapsed={isStandaloneDetail ? false : isRailCollapsed}
       onToggleRail={!narrow && !isStandaloneDetail ? rail.toggle : undefined}
       panes={panes}
+      preferDetailWhileLoading={selectedPreferDetail}
+      detailRevealTick={detailRevealTick}
     />
   ) : (
     detailPlaceholderElement

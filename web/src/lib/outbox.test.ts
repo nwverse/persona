@@ -415,6 +415,67 @@ describe("sending from another page", () => {
     }
   });
 
+  it("drops stale launcher/model on Retry once the user switches models on a hub with assistant_model_pick", async () => {
+    const st = getState() as unknown as { features: string[]; sessions: Record<string, Array<Record<string, unknown>>> };
+    const prevFeatures = st.features;
+    const prevSessions = st.sessions;
+    st.features = ["assistant_model_pick"];
+    st.sessions = { m: [{ session_id: "s", machine_id: "m", assistant: true, launcher: "removed-gw", model_pick: { launcher: "new-gw", model: "model-b" } }] };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      keepFailed("m", "s", { id: "stale-1", text: "still need migration?", images: [], at: Date.now(), launcher: "removed-gw", model: "old-model" },
+        new ApiError(409, "launcher missing", { code: "launcher_missing", delivered: "none", launcher: "removed-gw" }));
+      expect(await retryOutbox("m", "s", "stale-1")).toBe(true);
+      const body = JSON.parse(fetcher.mock.calls[0][1].body);
+      expect(body.text).toBe("still need migration?");
+      expect(body).not.toHaveProperty("launcher");
+      expect(body).not.toHaveProperty("model");
+      expect(body.client_msg_id).not.toBe("stale-1");
+    } finally {
+      st.features = prevFeatures;
+      st.sessions = prevSessions;
+    }
+  });
+
+  it("uses the updated page-local pick (or drops stale launcher_missing) on Retry on legacy hubs", async () => {
+    const key = "m/s";
+    const st = getState() as { features: string[] };
+    const prevFeatures = st.features;
+    st.features = [];
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }))
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      pickLauncher(key, "removed-gw");
+      pickModel(key, "old-model");
+      expect(await sendToSession("m", "s", { text: "first try" }, { launcher: pickedLauncher(key), model: pickedModel(key) })).toBe(false);
+      const failed1 = outbox()[key].find((e) => e.text === "first try")!;
+
+      // User switches to another launcher/model before clicking Retry.
+      pickLauncher(key, "active-gw");
+      pickModel(key, "new-model");
+      expect(await retryOutbox("m", "s", failed1.id)).toBe(true);
+      expect(JSON.parse(fetcher.mock.calls[1][1].body)).toMatchObject({ text: "first try", launcher: "active-gw", model: "new-model" });
+
+      // If the user instead returns to Default after launcher_missing, Retry omits the deleted launcher.
+      expect(await sendToSession("m", "s", { text: "second try" }, { launcher: "removed-gw", model: "old-model" })).toBe(false);
+      const failed2 = outbox()[key].find((e) => e.text === "second try")!;
+      pickLauncher(key, undefined);
+      expect(await retryOutbox("m", "s", failed2.id)).toBe(true);
+      const retried2 = JSON.parse(fetcher.mock.calls[3][1].body);
+      expect(retried2).toMatchObject({ text: "second try" });
+      expect(retried2).not.toHaveProperty("launcher");
+      expect(retried2).not.toHaveProperty("model");
+    } finally {
+      pickLauncher(key, undefined);
+      st.features = prevFeatures;
+    }
+  });
+
   it("checks an uncertain send under its original id instead of posting another message", async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(response({ error: "timeout", delivered: "unknown" }, 504));
     vi.stubGlobal("fetch", fetcher);
@@ -877,7 +938,62 @@ describe("automatic delivery checks", () => {
     expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(fetcher).toHaveBeenCalledOnce(); // that answer is final
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetcher).toHaveBeenCalledTimes(2); // once more on the signal, and no polling
+  });
+
+  it.each([["a reconnect", () => hubHello()], ["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "idle", status: "idle" }] };
+    storeEvents.changes.forEach((listener) => listener());
+  }]])("lets go of a cancelled message at %s once it turned out read", async (_name, wake) => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "working", status: "working" }] };
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"][0]).toMatchObject({ cancelled: true });
+    storeEvents.changes.forEach((listener) => listener());
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    wake();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = {};
+  });
+
+  it("asks about a cancelled message once more after its late read can no longer come, and then stops", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    const fetcher = receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(at + 26 * 60 * 60_000);
+    fetcher.mockResolvedValueOnce(response(null, 502)); // no answer settles nothing
+    for (const calls of [2, 3, 3, 3]) {
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(calls);
+    }
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+  });
+
+  it("finds a read that came while nothing asked, after the time for late reads", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.setSystemTime(at + 30 * 60 * 60_000);
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
   });
 
   it.each([["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {

@@ -728,6 +728,8 @@ internal class SpatialSessionStreamCoordinator(
         tab: SubwindowTab = SubwindowTab.Chat,
         expectedHubGen: Long? = null,
         returnWebDestination: HubWebDestination? = null,
+        expectedNavigationToken: Long? = null,
+        canProceedLocked: (() -> Boolean)? = null,
     ) {
         val capturedHubGen: Long
         val transport: ChatTransport?
@@ -736,6 +738,8 @@ internal class SpatialSessionStreamCoordinator(
         var departedKey: SessionKey? = null
         val delta = synchronized(runtime.hubStorageLock) {
             if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
+            if (expectedNavigationToken != null && terminalNavigationToken != expectedNavigationToken) return
+            if (canProceedLocked != null && !canProceedLocked()) return
             terminalNavigationToken += 1L
             capturedHubGen = runtime.lifecycleGen
             transport = runtime.activeChatTransport
@@ -791,11 +795,13 @@ internal class SpatialSessionStreamCoordinator(
         expectedHubGen: Long? = null,
         onlyIfStillOnMachinesOrTerminal: Boolean = false,
         expectedNavigationToken: Long? = null,
+        canProceedLocked: (() -> Boolean)? = null,
     ) {
         val capturedHubGen: Long
         val delta = synchronized(runtime.hubStorageLock) {
             if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
             if (expectedNavigationToken != null && terminalNavigationToken != expectedNavigationToken) return
+            if (canProceedLocked != null && !canProceedLocked()) return
             if (onlyIfStillOnMachinesOrTerminal) {
                 val cur = state.value
                 val stillInTerminalFlow = !cur.settingsOpen && (

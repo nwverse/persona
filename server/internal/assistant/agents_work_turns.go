@@ -264,7 +264,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			Wait: clip(oneLine(c.TurnError), 200)}
 	}
 	if skip {
-		return // the agent asks itself (or its terminal does): the list shows that
+		return // the agent asks itself (or its terminal does), which the list shows, or it had nothing to say
 	}
 	if (c.Assistant || !s.workOn(ctx)) && (w == nil || w.On != proto.WaitTransient && !(quotaWait && w.On == proto.WaitExternal)) {
 		// A turn that ended outside mechanical recovery breaks the run of transient failures.

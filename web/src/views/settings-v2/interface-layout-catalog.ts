@@ -293,8 +293,8 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     clients: ["web", "ios", "android", "harmony", "macos"],
     variants: [
       { id: "default", titleKey: "settings-ui-layout.variant_conv_default", descKey: "settings-ui-layout.variant_conv_default_desc", thumb: "standard" },
-      { id: "three-column", titleKey: "settings-ui-layout.variant_conv_three_column", descKey: "settings-ui-layout.variant_conv_three_column_desc", thumb: "enhanced" },
       { id: "compact", titleKey: "settings-ui-layout.variant_conv_compact", descKey: "settings-ui-layout.variant_conv_compact_desc", thumb: "compact" },
+      { id: "three-column", titleKey: "settings-ui-layout.variant_conv_three_column", descKey: "settings-ui-layout.variant_conv_three_column_desc", thumb: "enhanced" },
     ],
     limitConfig: {
       labelKey: "settings-ui-layout.limit_recent_chats",
@@ -1083,6 +1083,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/conversation.goal-bar", titleKey: "settings-ui-layout.item_chrome_goal_bar", descKey: "settings-ui-layout.item_chrome_goal_bar_desc", icon: "target", defaultVisibility: "pinned" },
       { id: "core/conversation.running-status-bar", titleKey: "settings-ui-layout.item_chrome_running_status", descKey: "settings-ui-layout.item_chrome_running_status_desc", icon: "sparkles", defaultVisibility: "pinned" },
       { id: "core/conversation.queue-strip", titleKey: "settings-ui-layout.item_chrome_queue_strip", descKey: "settings-ui-layout.item_chrome_queue_strip_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/conversation.question-outline", titleKey: "settings-ui-layout.item_chrome_question_outline", descKey: "settings-ui-layout.item_chrome_question_outline_desc", icon: "list", defaultVisibility: "hidden" },
     ],
   },
   {
@@ -1996,6 +1997,19 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         descKey: "settings-ui-layout.item_tasks_direction_okr_desc",
         icon: "target",
         defaultVisibility: "pinned",
+        management: {
+          labelKey: "settings-ui-layout.link_task_workspace_module",
+          targetNameKey: "settings-ui-layout.item_tasks_direction_okr",
+          route: { category: "integrations", integrationSub: "builtin_module:task-workspace" },
+          assistantScoped: true,
+        },
+      },
+      {
+        id: "module/task-workspace/direction-okr-collection",
+        titleKey: "settings-ui-layout.item_tasks_direction_okr_collection",
+        descKey: "settings-ui-layout.item_tasks_direction_okr_collection_desc",
+        icon: "play",
+        defaultVisibility: "hidden",
         management: {
           labelKey: "settings-ui-layout.link_task_workspace_module",
           targetNameKey: "settings-ui-layout.item_tasks_direction_okr",

@@ -92,11 +92,10 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if !ok {
 		return
 	}
-	if raw, present := p["steer"]; present {
-		if _, ok := raw.(bool); !ok {
-			writeErrCode(w, http.StatusBadRequest, "invalid_steer", i18n.Err("hub-send.invalid_steer"))
-			return
-		}
+	allowMigrate := !annotationSend(r) && !terminalAgentSend(r.Context()) && !answerOnly(r) && personSent(r.Context())
+	if st, code, key := clientop.ValidateSendControls(p, allowMigrate); st != 0 {
+		writeCode(w, st, code, i18n.T(h.requestLang(r), key), map[string]any{"delivered": "none", "retryable": false})
+		return
 	}
 	if id, _ := p["client_msg_id"].(string); strings.HasPrefix(id, assistantwire.FirstMessageIDPrefix) || strings.HasPrefix(id, proto.A2ADeliveryPrefix) || strings.HasPrefix(id, proto.SegmentOnceIDPrefix) {
 		// Reserve first-message and internal relay IDs for server delivery.
@@ -368,7 +367,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if p["steer"] == false {
 			p["interject_background"] = false
 		}
-		asSent = clientop.KeepableMessage(p)
+		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
 		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
@@ -432,7 +431,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
 		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
-			p["recover_owner_input"] = true
+			clientop.RecoverOwnerInput(p, asSent)
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)
@@ -475,7 +474,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		callErr(w, r, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_need_id"), Data: json.RawMessage(`{"delivered":"none"}`)})
 		return
 	}
-	if apply, _ := p["apply_switch"].(bool); id != "" && known && !assistantConv && todoID == "" && !fresh && !apply &&
+	if apply, _ := p["apply_switch"].(bool); id != "" && known && !assistantConv && todoID == "" && !fresh && !apply && p["migrate_auth_mode"] == nil &&
 		personSent(r.Context()) {
 		// The owner's message to an Agent the hub lists (#10661), from a person's own full device: the row draws a held
 		// one as the owner's bubble and only a full device can Retry or Delete it. Not a to-do's hand-off, an Agent's

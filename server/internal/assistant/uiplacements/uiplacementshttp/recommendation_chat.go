@@ -140,6 +140,9 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
+				// The question outline pinned above the main and direction conversations (#38708): opt-in, and drawn
+				// only while the browser's Labs switch is on too, so an upgrade shows nothing new.
+				web("core/conversation.question-outline", hidden),
 			},
 		},
 		{
@@ -362,7 +365,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		}
 		rec.EntryChoices = append(rec.EntryChoices, choice)
 	}
-	sidebarVariants := []assistantwire.UIPlacementVariantID{"three-column", "default", "compact"}
+	sidebarVariants := []assistantwire.UIPlacementVariantID{"default", "compact", "three-column"}
 	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
 		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
 			Scope:    scope,
@@ -421,6 +424,14 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		} else {
 			rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
 		}
+	}
+	harmonySidebarVariants := []assistantwire.UIPlacementVariantID{"default", "three-column"}
+	for _, scope := range []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"} {
+		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
+			Scope:    scope,
+			RegionID: "core/navigation.sidebar-conversations",
+			Variants: harmonySidebarVariants,
+		})
 	}
 	for _, scope := range []assistantwire.UIPlacementScope{
 		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",

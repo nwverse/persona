@@ -50,6 +50,7 @@ type ScheduledScriptSpec struct {
 	Owner       string                   `json:"owner,omitempty"`
 	Consumer    string                   `json:"consumer,omitempty"`
 	AllowManual bool                     `json:"allow_manual,omitempty"`
+	EventSource string                   `json:"event_source,omitempty"`
 	Generation  uint64                   `json:"generation,omitempty"`
 	Approval    *ScheduledScriptApproval `json:"approval,omitempty"`
 }
@@ -93,10 +94,27 @@ func (s ScheduledScriptSpec) Valid() bool {
 	if !s.Program.Valid() {
 		return false
 	}
+	if s.EventSource != "" && (s.Program.Output != ScriptJSON || !ValidScriptEventSource(s.EventSource)) {
+		return false
+	}
 	if s.Program.Output == ScriptExitOnly {
 		return s.Owner == "" && s.Consumer == ""
 	}
 	return s.Owner != "" && s.Consumer != ""
+}
+
+// ValidScriptEventSource accepts one explicit internal event name. Wildcards,
+// lists and display text must never widen an approved trigger.
+func ValidScriptEventSource(name string) bool {
+	if len(name) == 0 || len(name) > 64 || name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for _, ch := range name {
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // ScheduledScriptResult carries no diagnostic text. A zero-value or partial

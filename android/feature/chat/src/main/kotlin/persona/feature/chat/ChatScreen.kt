@@ -1324,7 +1324,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         jumpItem = pageLines.jumpItem, headerFold = pageHeaderFold.headerFold,
         foldsHeader = pageHeaderFold.foldsHeader, reduceMotion = pageHeaderFold.reduceMotion,
         headerBusy = pageCovered || chromeOverlay, list = pageReader.list,
-        seenBlocked = chrome.covered || pageHeaderFold.search.visible || pageHeaderFold.search.pending ||
+        seenBlocked = session?.unlisted == true || chrome.covered || pageHeaderFold.search.visible || pageHeaderFold.search.pending ||
             pageHeaderFold.search.returning || !pageHeaderFold.chatList.restored ||
             pageHeaderFold.chatList.programmaticScroll || overlay || chromeOverlay || fullText != null ||
             linkVisible || statusSheet || terminalHelp || taskPageVisible || pushedDetail != null ||
@@ -1804,6 +1804,7 @@ private fun ChatPageBottomBar(
                             repository = inputs.repository,
                             resources = resources,
                             personaName = personaName,
+                            timeline = ctx.viewSnapshot.items,
                         )
                         val text = ExportText.copy(messages, resources)
                         if (copyExportTextToClipboard(context, text)) {

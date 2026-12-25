@@ -26,6 +26,8 @@ type scriptScope struct {
 	Owner       string
 	Consumer    string
 	AllowManual bool
+	// Omit the zero value so existing reviewed bytes and grants remain valid.
+	EventSource string `json:",omitempty"`
 	Program     proto.ScheduledScript
 }
 
@@ -36,6 +38,9 @@ func (s scriptScope) valid() bool {
 		}
 	}
 	if s.Manager == "" || s.TaskID == "" || s.Definition == "" || s.Generation == 0 || !s.Program.Valid() {
+		return false
+	}
+	if s.EventSource != "" && (s.Program.Output != proto.ScriptJSON || !proto.ValidScriptEventSource(s.EventSource)) {
 		return false
 	}
 	if s.Program.Output == proto.ScriptExitOnly {
@@ -95,14 +100,20 @@ func (g scriptGrant) program(scope scriptScope, machine string, capable, manual 
 		return proto.ScheduledScript{}, false
 	}
 	scope.Program.Args = slices.Clone(scope.Program.Args)
-	if !scope.valid() {
-		return proto.ScheduledScript{}, false
-	}
-	current, err := json.Marshal(scope)
-	if err != nil || sha256.Sum256(current) != g.approved {
+	if !g.matches(scope) {
 		return proto.ScheduledScript{}, false
 	}
 	return scope.Program, true
+}
+
+// matches recomputes the canonical scope digest and compares it with the
+// approved grant. It never exposes the digest to callers.
+func (g scriptGrant) matches(scope scriptScope) bool {
+	if !scope.valid() {
+		return false
+	}
+	current, err := json.Marshal(scope)
+	return err == nil && sha256.Sum256(current) == g.approved
 }
 
 var errInvalidScriptResult = errors.New("invalid scheduled script result")

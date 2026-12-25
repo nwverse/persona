@@ -93,6 +93,25 @@ const SCREEN_MARGIN = 16;
 const ROOM_BELOW = 300;
 const PROCESS_BLOCKS_REGION = "core/message.process-blocks";
 const WORK_STEPS_BLOCK = "core/message.work-steps";
+const THINKING_BLOCK = "core/message.thinking-block";
+
+/** Which process blocks actually render in this host (the same governed projection SegmentView reads). The chip can be
+ *  drawn by the work block, or by the separate thinking block when work steps are hidden and the turn has nonempty
+ *  thinking; call targets need mounted work nodes, while planId targets need the chip surface itself. */
+function useProcessBlockVisibility(): { workStepsVisible: boolean; thinkingVisible: boolean } {
+  const placements = usePublicUIPlacements();
+  const compactViewport = useMedia(PHONE);
+  return useMemo(() => {
+    if (!placements) return { workStepsVisible: true, thinkingVisible: true };
+    const region = projectUIPlacements(
+      placements.layout,
+      placements.recommendation,
+      webUIPlacementScope(compactViewport ? "compact" : "regular"),
+    ).find((bucket) => bucket.region_id === PROCESS_BLOCKS_REGION);
+    const visible = (id: string) => region?.entries?.find((entry) => entry.id === id)?.visibility !== "hidden";
+    return { workStepsVisible: visible(WORK_STEPS_BLOCK), thinkingVisible: visible(THINKING_BLOCK) };
+  }, [placements, compactViewport]);
+}
 
 /** Where the flyout goes, on screen, and the band from it to what opened it (hover only). */
 interface Place {
@@ -363,6 +382,7 @@ function PlanReveal({ todos, anchors, resolveAnchors, canJumpPlan, canJumpCall, 
  *  watches (latest-plan.ts usePlanOutOfView). */
 export function PlanChip({ id, plan, live, segs }: { id: string; plan: PlanList; live: boolean; segs?: readonly Segment[] }) {
   const { scope, jumpToCall } = useChatContext();
+  const { workStepsVisible } = useProcessBlockVisibility();
   // the chip comes (with PlanHead, after the watch started) and goes in place of a header of the same size: say so
   useEffect(() => {
     chipMoved();
@@ -387,7 +407,7 @@ export function PlanChip({ id, plan, live, segs }: { id: string; plan: PlanList;
   const total = plan.total || own.total;
   const step = plan.step ?? own.step;
   return (
-    <PlanReveal todos={plan.todos} resolveAnchors={resolveAnchors} canJumpPlan onSelectStep={onSelectStep} live={live} anchor="trigger">
+    <PlanReveal todos={plan.todos} resolveAnchors={resolveAnchors} canJumpCall={workStepsVisible} canJumpPlan onSelectStep={onSelectStep} live={live} anchor="trigger">
       {(tr) => (
         <button
           ref={tr.ref}
@@ -558,18 +578,16 @@ export function PlanPill({ todos, total, step, live, onClose, planId, segs, scop
   onJumpPlan?: (planId: string) => void;
   hasPlanChip?: boolean;
 }) {
-  const placements = usePublicUIPlacements();
-  const compactViewport = useMedia(PHONE);
-  const workStepsVisible = useMemo(() => {
-    if (!placements) return true;
-    const region = projectUIPlacements(
-      placements.layout,
-      placements.recommendation,
-      webUIPlacementScope(compactViewport ? "compact" : "regular"),
-    ).find((bucket) => bucket.region_id === PROCESS_BLOCKS_REGION);
-    const workEntry = region?.entries?.find((entry) => entry.id === WORK_STEPS_BLOCK);
-    return workEntry?.visibility !== "hidden";
-  }, [placements, compactViewport]);
+  const { workStepsVisible, thinkingVisible } = useProcessBlockVisibility();
+  // Without loaded segments (standalone callers), the host's `hasPlanChip` alone decides. In the chat the chip is drawn
+  // by the work block, or by the thinking block of the newest exchange when work steps are hidden (SegmentView
+  // thinkingProps); planId jumps target that real chip, so the thinking surface must be present too.
+  const lastSegHasThinking = useMemo(() => {
+    if (!segs) return true;
+    const last = segs[segs.length - 1];
+    return Boolean(last?.steps.some((step) => step.kind === "thinking" && step.item.text?.trim()));
+  }, [segs]);
+  const chipSurfaceVisible = workStepsVisible || (thinkingVisible && lastSegHasThinking);
   const resolveAnchors = useCallback(
     () => (segs ? planStepAnchors(segs, { id: planId, todos, done: 0, total: total ?? todos.length }) : undefined),
     [segs, planId, todos, total],
@@ -598,7 +616,7 @@ export function PlanPill({ todos, total, step, live, onClose, planId, segs, scop
         todos={todos}
         resolveAnchors={resolveAnchors}
         canJumpCall={workStepsVisible}
-        canJumpPlan={Boolean(hasPlanChip) && workStepsVisible}
+        canJumpPlan={Boolean(hasPlanChip) && chipSurfaceVisible}
         onSelectStep={onSelectStep}
         live={live}
         onClose={onClose}

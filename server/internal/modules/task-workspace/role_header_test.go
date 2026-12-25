@@ -124,6 +124,7 @@ type customHost struct {
 	tools     []modapi.MCPTool
 	records   modapi.RecordsPort
 	schedules modapi.SchedulePort
+	events    modapi.EventPort
 }
 
 func (h *customHost) AddSetting(s modapi.Setting) error {
@@ -152,6 +153,7 @@ func (h *customHost) AddHubRoute(pattern string, handler http.HandlerFunc) error
 }
 func (h *customHost) Records() modapi.RecordsPort    { return h.records }
 func (h *customHost) Schedules() modapi.SchedulePort { return h.schedules }
+func (h *customHost) Events() modapi.EventPort       { return h.events }
 
 func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	var calls atomic.Int64
@@ -173,8 +175,8 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	patterns := (Module{}).Info().HubRoutes
-	if len(patterns) != 42 {
-		t.Fatalf("manifest declares %d hub routes, want 42", len(patterns))
+	if len(patterns) != 44 {
+		t.Fatalf("manifest declares %d hub routes, want 44", len(patterns))
 	}
 
 	send := func(pattern string, setHeader func(http.Header)) *httptest.ResponseRecorder {
@@ -348,8 +350,8 @@ func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 		if err := (Module{}).Register(h); err != nil {
 			t.Fatalf("Register: %v", err)
 		}
-		if len(h.jobs) != 0 || len(h.tools) != 8 {
-			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 8 OKR tools", len(h.jobs), len(h.tools))
+		if len(h.jobs) != 0 || len(h.tools) != 12 {
+			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 12 OKR tools", len(h.jobs), len(h.tools))
 		}
 		for _, path := range []string{
 			modapi.TaskWorkspacePath + "/board",

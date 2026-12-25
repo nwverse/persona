@@ -1154,21 +1154,49 @@ func trimChannelConfig(in proto.ChannelConfig) proto.ChannelConfig {
 // deleteChannel removes the channel called name, and with it its aliases, as a change at revision (nil: any).
 func (s *Component) deleteChannel(ctx context.Context, name string, revision *int64) error {
 	s.models.Mu.Lock()
-	defer s.models.Mu.Unlock()
 	r, err := s.readChannelRecords(ctx)
 	if err != nil {
+		s.models.Mu.Unlock()
 		return err
 	}
 	if revision != nil && *revision != r.state.Revision {
+		s.models.Mu.Unlock()
 		return ErrChannelRevision
 	}
 	i := slices.IndexFunc(r.catalog, func(c StoredChannel) bool { return c.Name == name })
 	if i < 0 {
+		s.models.Mu.Unlock()
 		return errChannelNotFound
+	}
+	caps := s.RuntimeCaps(ctx)
+	deleted := r.catalog[i].upgradeLegacy(caps)
+	removedAliases := map[string]bool{}
+	for _, run := range deleted.Runs(caps) {
+		if alias := strings.TrimSpace(run.Name); alias != "" {
+			removedAliases[alias] = true
+		}
+	}
+	for _, alias := range deleted.AliasNames {
+		if aliasName := strings.TrimSpace(alias.Name); aliasName != "" {
+			removedAliases[aliasName] = true
+		}
 	}
 	r.point(time.Now().UTC(), "delete", name, nil, nil)
 	r.catalog = slices.Delete(slices.Clone(r.catalog), i, i+1)
-	return s.storeChannelRecords(ctx, r)
+	for _, other := range r.catalog {
+		for _, run := range other.Runs(caps) {
+			delete(removedAliases, run.Name)
+		}
+	}
+	for _, owned := range r.owned {
+		delete(removedAliases, owned.Name)
+	}
+	err = s.storeChannelRecords(ctx, r)
+	s.models.Mu.Unlock()
+	if err == nil && len(removedAliases) > 0 {
+		s.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return removedAliases[launcher] })
+	}
+	return err
 }
 
 // rollbackChannels restores the rollback point of revision (nil: the newest). What it replaces becomes a point of its

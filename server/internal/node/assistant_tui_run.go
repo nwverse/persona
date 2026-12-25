@@ -169,7 +169,7 @@ func (b *tuiBridge) submitter() *tuisubmit.Submitter {
 		defer b.mu.Unlock()
 		return cmp.Or(path, b.path)
 	}
-	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).
+	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).Following(b.tr).
 		Telling(b.stderr, b.emitInputOutcomes, b.undelivered)
 }
 
@@ -194,13 +194,9 @@ func (b *tuiBridge) typeIn(ctx context.Context, text string) error {
 // undelivered tells the node that count messages never reached Claude Code, and why.
 func (b *tuiBridge) undelivered(err error, count int) {
 	fmt.Fprintf(b.stderr, "assistant-tui: %d message(s) not submitted: %v\n", count, err)
-	note := "Interactive Claude Code did not get your message (" + err.Error() + "). Send it again."
-	if count > 1 {
-		note = fmt.Sprintf("Interactive Claude Code did not get your last %d messages (%v). Send them again.", count, err)
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, ev := range b.tr.Undeliverable(note) {
+	for _, ev := range b.tr.Undelivered(err, count) {
 		b.out.emit(ev)
 	}
 }
