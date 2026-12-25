@@ -4311,8 +4311,6 @@ nonisolated struct OddIsNil<Value: Codable & Equatable & Sendable>: Codable, Equ
     }
 }
 
-nonisolated extension OddIsNil: Hashable where Value: Hashable {}
-
 /// Decodes an optional/omitted/null `Bool` capability flag as `false` so legacy hubs and cached Codable snapshots
 /// decode without migration (#31269).
 @propertyWrapper

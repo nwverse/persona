@@ -52,6 +52,13 @@ nonisolated struct PersonalAgentBot: Codable, Hashable, Sendable {
     }
 }
 
+nonisolated extension KeyedDecodingContainer {
+    /// What a row's own decoder calls for its `bot`: a value that is no object reads as none, and never costs the row.
+    func decodeIfPresent(_ type: PersonalAgentBot.Type, forKey key: Key) throws -> PersonalAgentBot? {
+        try? decode(type, forKey: key)
+    }
+}
+
 nonisolated extension PersonalAgentSession {
     /// Where a tap goes: the bot's own chat, the computer's ordinary Agent chat, in the hub group the row was read from.
     /// Nil for every other row and while no list has a bot's chat: the conversation page opens, as before.
