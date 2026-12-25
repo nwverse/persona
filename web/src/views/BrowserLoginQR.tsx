@@ -179,7 +179,9 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
     let done = false;
     let replacing = false;
     let autoRebuilds = 0;
+    let challengeSeq = 0;
     const isStale = () => controller.signal.aborted || activeRunRef.current !== runId;
+    const isChallengeCurrent = (seq: number) => !isStale() && !done && challengeSeq === seq;
     const stopTimer = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -221,18 +223,18 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       return false;
     }
 
-    function activateChallenge(c: BrowserLoginChallenge) {
-      if (isStale() || done) return;
+    function activateChallenge(c: BrowserLoginChallenge, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
       confirmRef.current = {
         runId,
         run: async (n) => {
-          if (isStale() || done) return;
+          if (!isChallengeCurrent(seq)) return;
           try {
             const result = await callConfirm({ id: c.id, secret: c.secret, number: n });
-            if (isStale() || done) return;
+            if (!isChallengeCurrent(seq)) return;
             finish(result);
           } catch (err) {
-            if (isStale() || done) return;
+            if (!isChallengeCurrent(seq)) return;
             const status = requestStatus(err);
             if (status === 409) finish({ state: requestState(err) || "voided" });
             else if (status === 410) { done = true; stopTimer(); setState("expired"); }
@@ -246,16 +248,17 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       setError("");
       setNumber("");
       setSending(false);
-      void poll(c);
+      void poll(c, seq);
     }
 
-    function rebuildChallenge(cause: unknown) {
-      if (isStale() || done) return;
+    function rebuildChallenge(cause: unknown, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
       if (autoRebuilds >= MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
         failed(cause);
         return;
       }
       autoRebuilds += 1;
+      const nextSeq = ++challengeSeq;
       stopTimer();
       confirmRef.current = null;
       pendingConfirmRef.current = null;
@@ -266,33 +269,37 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       setError("");
       setNumber("");
       setSending(false);
-      startChallenge().then(activateChallenge).catch(failed);
+      startChallenge(nextSeq).then((next) => {
+        if (isChallengeCurrent(nextSeq)) activateChallenge(next, nextSeq);
+      }).catch((err) => {
+        if (isChallengeCurrent(nextSeq)) failed(err);
+      });
     }
 
-    async function poll(c: BrowserLoginChallenge) {
-      if (isStale() || done) return;
+    async function poll(c: BrowserLoginChallenge, seq: number) {
+      if (!isChallengeCurrent(seq)) return;
       const visible = depsRef.current?.isVisible ? depsRef.current.isVisible() : document.visibilityState !== "hidden";
       if (visible) {
         try {
           const result = await callPoll({ id: c.id, secret: c.secret });
-          if (isStale() || done) return;
+          if (!isChallengeCurrent(seq)) return;
           if (finish(result)) return;
           setState(result.state);
         } catch (err) {
-          if (isStale() || done) return;
+          if (!isChallengeCurrent(seq)) return;
           const status = requestStatus(err);
           if (err instanceof TypeError || (status !== undefined && (status >= 500 || status === 429))) {
             setState((s) => (s === "confirm" ? s : "retrying"));
-            timer = setTimeout(() => void poll(c), 3000);
+            timer = setTimeout(() => void poll(c, seq), 3000);
           } else if (isBrowserFlowInvalidated(err) && autoRebuilds < MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
-            rebuildChallenge(err);
+            rebuildChallenge(err, seq);
           } else {
             failed(err);
           }
           return;
         }
       }
-      if (!isStale() && !done) timer = setTimeout(() => void poll(c), 1500);
+      if (isChallengeCurrent(seq)) timer = setTimeout(() => void poll(c, seq), 1500);
     }
 
     setChallenge(undefined);
@@ -301,7 +308,7 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
     setNumber("");
     setSending(false);
 
-    async function startChallenge(): Promise<BrowserLoginChallenge> {
+    async function startChallenge(seq: number): Promise<BrowserLoginChallenge> {
       // The credential this browser had before, as pair() sends it: the hub revokes it once the new one is issued.
       const replaces = depsRef.current?.replacesTokenId
         ? depsRef.current.replacesTokenId()
@@ -310,17 +317,22 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       if (!replaces) return callStart({ name });
       try {
         const c = await callStart({ name, replaces });
-        replacing = true;
+        if (isChallengeCurrent(seq)) replacing = true;
         return c;
       } catch (err) {
-        if (isStale()) throw err;
+        if (!isChallengeCurrent(seq)) throw err;
         // A hub from before #10291 refuses the unknown field: sign in without replacing, as before.
         if (requestStatus(err) === 400) return callStart({ name });
         throw err;
       }
     }
 
-    startChallenge().then(activateChallenge).catch(failed);
+    const initialSeq = ++challengeSeq;
+    startChallenge(initialSeq).then((c) => {
+      if (isChallengeCurrent(initialSeq)) activateChallenge(c, initialSeq);
+    }).catch((err) => {
+      if (isChallengeCurrent(initialSeq)) failed(err);
+    });
 
     return () => {
       controller.abort();

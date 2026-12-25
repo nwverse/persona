@@ -387,7 +387,7 @@ func (a *Admin) maybeRenewSession(w http.ResponseWriter, r *http.Request, store 
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Persona-CSRF")), []byte(s.CSRF)) != 1 {
+		(s.CSRF == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Persona-CSRF")), []byte(s.CSRF)) != 1) {
 		return
 	}
 	now := a.now()

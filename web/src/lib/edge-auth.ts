@@ -92,9 +92,13 @@ function handleChannelMessage(raw: unknown): void {
   if (typeof msg.owner !== "string" || !msg.owner) return;
   if (msg.type === "reload-claimed") {
     if (msg.owner === currentTabOwnerId()) return;
-    if (typeof msg.at !== "number" || typeof msg.expiresAt !== "number" || msg.expiresAt <= msg.at) return;
+    if (
+      typeof msg.at !== "number" || typeof msg.expiresAt !== "number"
+      || !Number.isFinite(msg.at) || !Number.isFinite(msg.expiresAt)
+      || msg.expiresAt <= msg.at
+    ) return;
     if (msg.expiresAt - msg.at > RELOAD_LOCK_LEASE_MS + LOCK_CLOCK_SKEW_MS) return;
-    if (!peerReloadLease || msg.expiresAt > peerReloadLease.expiresAt) {
+    if (!isLeaseActive(peerReloadLease, Date.now()) || msg.expiresAt > peerReloadLease!.expiresAt) {
       peerReloadLease = { owner: msg.owner, at: msg.at, expiresAt: msg.expiresAt };
     }
     return;
@@ -118,6 +122,7 @@ function defaultBroadcastChannel(): BroadcastChannel | null {
     }
     const ch = new BroadcastChannel(EDGE_AUTH_CHANNEL_NAME);
     ch.onmessage = (ev: MessageEvent) => handleChannelMessage(ev.data);
+    (ch as unknown as { unref?: () => void }).unref?.();
     sharedChannel = ch;
     return ch;
   } catch {
@@ -126,14 +131,25 @@ function defaultBroadcastChannel(): BroadcastChannel | null {
   }
 }
 
+function ensureBroadcastChannel(channel?: ChannelSender | null): ChannelSender | null {
+  if (channel !== undefined) return channel;
+  return defaultBroadcastChannel();
+}
+
 function postChannelMessage(channel: ChannelSender | null | undefined, msg: EdgeAuthChannelMessage): void {
-  const target = channel === undefined ? defaultBroadcastChannel() : channel;
+  const target = ensureBroadcastChannel(channel);
   if (!target) return;
   try {
     target.postMessage(msg);
   } catch {
     /* BroadcastChannel unavailable or closed: degrade cleanly */
   }
+}
+
+// Subscribe eagerly in browser tabs so a sibling tab that has not yet called reloadForSignIn
+// still receives the very first cross-tab reload-claimed broadcast when localStorage is unavailable.
+if (typeof window !== "undefined") {
+  ensureBroadcastChannel();
 }
 
 function safeLocalStorage(): LockStorage | undefined {
@@ -165,6 +181,7 @@ function tryAcquireReloadLease(
   owner: string,
   channel: ChannelSender | null | undefined,
 ): ReloadLease | null {
+  ensureBroadcastChannel(channel);
   if (!force) {
     if (inTabReloadLease?.owner === owner && isLeaseActive(inTabReloadLease, now)) return null;
     if (peerReloadLease && peerReloadLease.owner !== owner && isLeaseActive(peerReloadLease, now)) return null;
@@ -208,6 +225,7 @@ function releaseReloadLease(
 
 /** Clear any active cross-tab reload lock after a confirmed hub response shows sign-in has recovered. */
 export function clearEdgeAuthReloadLock(options?: Pick<ReloadForSignInOptions, "lockStorage" | "channel" | "ownerId">): void {
+  ensureBroadcastChannel(options?.channel);
   const lockStorage = options && "lockStorage" in options ? options.lockStorage : safeLocalStorage();
   const hadLocal = inTabReloadLease !== null || peerReloadLease !== null;
   let hadStored = false;
@@ -345,22 +363,27 @@ async function readProbeError(r: Response): Promise<string> {
   return r.statusText ? `HTTP ${r.status} ${r.statusText}` : `HTTP ${r.status}`;
 }
 
-let activeProbe: { promise: Promise<boolean>; signal?: AbortSignal; isCurrent?: () => boolean } | null = null;
+interface ProbeOutcome {
+  reloaded: boolean;
+  abandoned: boolean;
+}
 
-function awaitWithSignal(promise: Promise<boolean>, signal: AbortSignal | undefined, stale: () => boolean): Promise<boolean> {
-  if (!signal) return promise.then((value) => (stale() ? false : value));
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => resolve(false);
+let activeProbe: { promise: Promise<ProbeOutcome>; signal?: AbortSignal; isCurrent?: () => boolean } | null = null;
+
+function awaitWithSignal(promise: Promise<ProbeOutcome>, signal: AbortSignal | undefined, stale: () => boolean): Promise<ProbeOutcome> {
+  if (!signal) return promise.then((value) => (stale() ? { reloaded: false, abandoned: false } : value));
+  if (signal.aborted) return Promise.resolve({ reloaded: false, abandoned: false });
+  return new Promise<ProbeOutcome>((resolve) => {
+    const onAbort = () => resolve({ reloaded: false, abandoned: false });
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {
         signal.removeEventListener("abort", onAbort);
-        resolve(stale() ? false : value);
+        resolve(stale() ? { reloaded: false, abandoned: false } : value);
       },
       () => {
         signal.removeEventListener("abort", onAbort);
-        resolve(false);
+        resolve({ reloaded: false, abandoned: false });
       },
     );
   });
@@ -382,21 +405,25 @@ export async function probeEdge(
   signal?: AbortSignal,
   isCurrent?: () => boolean,
 ): Promise<boolean> {
+  ensureBroadcastChannel();
   const stale = () => Boolean(signal?.aborted) || isCurrent?.() === false;
   if (stale()) return false;
-  if (activeProbe && !activeProbe.signal?.aborted && activeProbe.isCurrent?.() !== false) {
-    return awaitWithSignal(activeProbe.promise, signal, stale);
+  while (activeProbe && !activeProbe.signal?.aborted && activeProbe.isCurrent?.() !== false) {
+    const outcome = await awaitWithSignal(activeProbe.promise, signal, stale);
+    if (stale()) return false;
+    if (!outcome.abandoned) return outcome.reloaded;
   }
-  const entry: { promise: Promise<boolean>; signal?: AbortSignal; isCurrent?: () => boolean } = {
-    promise: Promise.resolve(false),
+  let settled = false;
+  const entry: { promise: Promise<ProbeOutcome>; signal?: AbortSignal; isCurrent?: () => boolean } = {
+    promise: Promise.resolve({ reloaded: false, abandoned: false }),
     signal,
     isCurrent,
   };
-  entry.promise = (async () => {
+  entry.promise = (async (): Promise<ProbeOutcome> => {
     try {
       const r = await fetcher(`${BASE}/api/v1/health`, { redirect: "manual", cache: "no-store", ...(signal ? { signal } : {}) });
-      if (stale()) return false;
-      if (intercepted(r)) return reloadForSignIn();
+      if (stale()) return { reloaded: false, abandoned: true };
+      if (intercepted(r)) return { reloaded: reloadForSignIn(), abandoned: false };
       if (r.status < 500) {
         clearEdgeAuthReloadLock();
         noteSignInRecovered();
@@ -405,13 +432,15 @@ export async function probeEdge(
         const reason = await readProbeError(r);
         if (!stale()) onServerError?.(reason);
       }
-      return false;
+      return { reloaded: false, abandoned: false };
     } catch {
-      return false;
+      return { reloaded: false, abandoned: stale() };
     } finally {
+      settled = true;
       if (activeProbe === entry) activeProbe = null;
     }
   })();
-  activeProbe = entry;
-  return entry.promise;
+  if (!settled) activeProbe = entry;
+  const outcome = await entry.promise;
+  return outcome.reloaded;
 }

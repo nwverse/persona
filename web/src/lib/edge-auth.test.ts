@@ -182,6 +182,58 @@ describe("probing after the socket failed", () => {
     expect(await probeEdge(nextFetcher)).toBe(false);
     expect(nextFetcher).toHaveBeenCalledTimes(1);
   });
+
+  it("does not wedge the single-flight probe when fetcher throws synchronously", async () => {
+    const syncThrowFetcher = vi.fn(() => { throw new TypeError("sync failure"); }) as unknown as typeof fetch;
+    expect(await probeEdge(syncThrowFetcher)).toBe(false);
+    expect(syncThrowFetcher).toHaveBeenCalledTimes(1);
+
+    const answered = vi.fn(async () => {});
+    const recoveryFetcher = vi.fn(async () => res(200)) as unknown as typeof fetch;
+    expect(await probeEdge(recoveryFetcher, answered)).toBe(false);
+    expect(recoveryFetcher).toHaveBeenCalledTimes(1);
+    expect(answered).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a still-active coalesced waiter run a fresh probe if the leading caller turns stale", async () => {
+    let resolveFirst!: (r: Response) => void;
+    const firstPending = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+    const firstFetcher = vi.fn(() => firstPending) as unknown as typeof fetch;
+    const secondFetcher = vi.fn(async () => res(200)) as unknown as typeof fetch;
+    const firstAnswered = vi.fn(async () => {});
+    const secondAnswered = vi.fn(async () => {});
+
+    let firstCurrent = true;
+    const p1 = probeEdge(firstFetcher, firstAnswered, undefined, undefined, () => firstCurrent);
+    const p2 = probeEdge(secondFetcher, secondAnswered);
+    expect(firstFetcher).toHaveBeenCalledTimes(1);
+    expect(secondFetcher).not.toHaveBeenCalled();
+
+    // Leading caller becomes stale before its fetch resolves: waiter must not silently drop recovery.
+    firstCurrent = false;
+    resolveFirst(res(200));
+
+    expect(await Promise.all([p1, p2])).toEqual([false, false]);
+    expect(firstAnswered).not.toHaveBeenCalled();
+    expect(secondFetcher).toHaveBeenCalledTimes(1);
+    expect(secondAnswered).toHaveBeenCalledTimes(1);
+
+    // Same guarantee when the leading caller's AbortSignal rejects its fetch with AbortError.
+    const leaderCtrl = new AbortController();
+    const abortingFetcher = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+    })) as unknown as typeof fetch;
+    const waiterAnswered = vi.fn(async () => {});
+    const waiterFetcher = vi.fn(async () => res(200)) as unknown as typeof fetch;
+
+    const p3 = probeEdge(abortingFetcher, firstAnswered, undefined, leaderCtrl.signal);
+    const p4 = probeEdge(waiterFetcher, waiterAnswered);
+    leaderCtrl.abort();
+
+    expect(await Promise.all([p3, p4])).toEqual([false, false]);
+    expect(waiterFetcher).toHaveBeenCalledTimes(1);
+    expect(waiterAnswered).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("cross-tab and single-flight reload locking", () => {
@@ -299,5 +351,59 @@ describe("cross-tab and single-flight reload locking", () => {
     const reload = vi.fn();
     expect(reloadForSignIn(100_000, store(), reload, false, { lockStorage: sharedLocal })).toBe(true);
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("subscribes eagerly in a fresh tab so the first peer reload-claimed broadcast suppresses reload when localStorage throws", async () => {
+    const channels: FakeBroadcastChannel[] = [];
+    class FakeBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) {
+        channels.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) {
+            ch.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+    vi.resetModules();
+
+    const freshEdgeAuth = await import("./edge-auth");
+    try {
+      const peerChannel = new FakeBroadcastChannel(EDGE_AUTH_CHANNEL_NAME);
+      const brokenLocal = {
+        getItem: () => { throw new Error("storage disabled"); },
+        setItem: () => { throw new Error("storage disabled"); },
+      };
+      const reload = vi.fn();
+      const now = Date.now();
+
+      // Fresh tab has never called reloadForSignIn yet; peer broadcast must already be received.
+      peerChannel.postMessage({ type: "reload-claimed", owner: "peer-tab-1", at: now, expiresAt: now + RELOAD_LOCK_LEASE_MS });
+      expect(freshEdgeAuth.reloadForSignIn(now + 100, store(), reload, false, { lockStorage: brokenLocal })).toBe(false);
+      expect(reload).not.toHaveBeenCalled();
+
+      // Malformed non-finite timestamps are ignored and do not poison the peer lease.
+      peerChannel.postMessage({ type: "reload-claimed", owner: "peer-bad", at: Number.NaN, expiresAt: Number.POSITIVE_INFINITY });
+      peerChannel.postMessage({ type: "reload-released", owner: "peer-tab-1" });
+
+      // An already-expired peer lease can be overwritten even by a valid lease with a smaller expiresAt.
+      peerChannel.postMessage({ type: "reload-claimed", owner: "peer-old", at: now - 30_000, expiresAt: now - 20_000 });
+      peerChannel.postMessage({ type: "reload-claimed", owner: "peer-fresh", at: now - 5_000, expiresAt: now + 5_000 });
+      expect(freshEdgeAuth.reloadForSignIn(now, store(), reload, false, { lockStorage: brokenLocal })).toBe(false);
+      expect(reload).not.toHaveBeenCalled();
+
+      peerChannel.close();
+    } finally {
+      freshEdgeAuth.resetEdgeAuthForTests(null);
+      vi.resetModules();
+    }
   });
 });

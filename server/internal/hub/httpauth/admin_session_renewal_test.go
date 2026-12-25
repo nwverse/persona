@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -371,6 +372,23 @@ func TestAdminSessionSlidingRenewalSecurityGuards(t *testing.T) {
 		t.Fatalf("POST with invalid CSRF must not renew: cookies=%d calls=%d", len(rec.Result().Cookies()), store.extendCalls.Load())
 	}
 
+	// 2b. Write request when stored session has an empty CSRF must NOT match an absent X-Persona-CSRF header.
+	emptyCSRFCookie := "empty-csrf-cookie"
+	if err := store.CreateAdminSession(context.Background(), db.AdminSession{
+		IDHash:    SHA256Hex(emptyCSRFCookie),
+		CSRF:      "",
+		ExpiresAt: base.Add(12 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	if _, ok := admin.Session(rec, newAdminRequest(http.MethodPost, true, "__Host-persona_admin", emptyCSRFCookie, "")); !ok {
+		t.Fatal("expected session lookup success for empty-CSRF defense test")
+	}
+	if len(rec.Result().Cookies()) != 0 || store.extendCalls.Load() != 0 {
+		t.Fatalf("POST with empty stored CSRF and missing header must not renew: cookies=%d calls=%d", len(rec.Result().Cookies()), store.extendCalls.Load())
+	}
+
 	// 3. Duplicate cookie fails closed and never renews.
 	dupReq := newAdminRequest(http.MethodGet, true, "__Host-persona_admin", cookieVal, "")
 	dupReq.AddCookie(&http.Cookie{Name: "__Host-persona_admin", Value: "other"})
@@ -547,5 +565,128 @@ func TestAdminSessionSlidingRenewalConcurrentSingleFlight(t *testing.T) {
 	}
 	if got := cookiesEmitted.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 Set-Cookie under %d concurrent requests, got %d", workers, got)
+	}
+}
+
+func TestAdminSessionRenewalCacheCleanupAndEviction(t *testing.T) {
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cur := base.Add(8 * time.Hour)
+	now := func() time.Time { return cur }
+
+	pwHash, err := HashAdminPassword("Initial-Strong-Pass-123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newRenewalMemStore(pwHash, now)
+	admin := newRenewalTestAdmin(t, 12, store, now)
+
+	cookieA := "session-cookie-a"
+	cookieB := "session-cookie-b"
+	hashA := SHA256Hex(cookieA)
+	hashB := SHA256Hex(cookieB)
+	for _, item := range []struct {
+		hash string
+		csrf string
+	}{{hashA, "csrf-a"}, {hashB, "csrf-b"}} {
+		if err := store.CreateAdminSession(context.Background(), db.AdminSession{
+			IDHash:    item.hash,
+			CSRF:      item.csrf,
+			ExpiresAt: base.Add(12 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Trigger renewal on both sessions so both populate admin.renewedAt.
+	for _, ck := range []string{cookieA, cookieB} {
+		rec := httptest.NewRecorder()
+		if _, ok := admin.Session(rec, newAdminRequest(http.MethodGet, true, "__Host-persona_admin", ck, "")); !ok {
+			t.Fatalf("expected valid session for %s", ck)
+		}
+		if len(rec.Result().Cookies()) != 1 {
+			t.Fatalf("expected initial renewal cookie for %s", ck)
+		}
+	}
+
+	// HandleLogout removes cookieA's cooldown entry while leaving cookieB intact.
+	logoutRec := httptest.NewRecorder()
+	admin.HandleLogout(logoutRec, newAdminRequest(http.MethodPost, true, "__Host-persona_admin", cookieA, "csrf-a"))
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("HandleLogout status = %d, body = %s", logoutRec.Code, logoutRec.Body.String())
+	}
+	admin.renewMu.Lock()
+	_, hasA := admin.renewedAt[hashA]
+	_, hasB := admin.renewedAt[hashB]
+	admin.renewMu.Unlock()
+	if hasA || !hasB {
+		t.Fatalf("after HandleLogout: hasA=%v hasB=%v, want false/true", hasA, hasB)
+	}
+
+	// Re-create cookieA, renew it so both A and B are cached, then change password as B:
+	// HandlePassword must clear other sessions (A) and keep only the active session (B).
+	if err := store.CreateAdminSession(context.Background(), db.AdminSession{
+		IDHash:    hashA,
+		CSRF:      "csrf-a2",
+		ExpiresAt: base.Add(12 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	if _, ok := admin.Session(rec, newAdminRequest(http.MethodGet, true, "__Host-persona_admin", cookieA, "")); !ok {
+		t.Fatal("expected valid recreated session A")
+	}
+	pwReq := httptest.NewRequest(http.MethodPost, "https://hub.example.test/api/v1/admin/password",
+		strings.NewReader(`{"current":"Initial-Strong-Pass-123!","new":"Rotated-Strong-Pass-456!"}`))
+	pwReq.TLS = &tls.ConnectionState{}
+	pwReq.RemoteAddr = "127.0.0.1:43210"
+	pwReq.AddCookie(&http.Cookie{Name: "__Host-persona_admin", Value: cookieB})
+	pwReq.Header.Set("Content-Type", "application/json")
+	pwReq.Header.Set("X-Persona-CSRF", "csrf-b")
+	pwRec := httptest.NewRecorder()
+	admin.HandlePassword(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK {
+		t.Fatalf("HandlePassword status = %d, body = %s", pwRec.Code, pwRec.Body.String())
+	}
+	admin.renewMu.Lock()
+	_, hasA = admin.renewedAt[hashA]
+	_, hasB = admin.renewedAt[hashB]
+	admin.renewMu.Unlock()
+	if hasA || !hasB {
+		t.Fatalf("after HandlePassword: hasA=%v hasB=%v, want false/true", hasA, hasB)
+	}
+
+	// Cache eviction: first prune expired entries at capacity, then clear when all entries are still active.
+	evictAdmin := newRenewalTestAdmin(t, 12, store, now)
+	expiredAt := cur.Add(-2 * adminSessionRenewCooldown)
+	for i := range adminSessionRenewCacheMax {
+		evictAdmin.finishSessionRenew(SHA256Hex("expired-"+strconv.Itoa(i)), expiredAt, true)
+	}
+	evictAdmin.finishSessionRenew("fresh-after-expired", cur, true)
+	evictAdmin.renewMu.Lock()
+	gotAfterExpiredPrune := len(evictAdmin.renewedAt)
+	_, hasFresh := evictAdmin.renewedAt["fresh-after-expired"]
+	evictAdmin.renewMu.Unlock()
+	if gotAfterExpiredPrune != 1 || !hasFresh {
+		t.Fatalf("expired prune left len=%d hasFresh=%v, want 1/true", gotAfterExpiredPrune, hasFresh)
+	}
+
+	// Fill a fresh cache to capacity with active entries; inserting one more triggers full clear so size stays bounded.
+	activeEvictAdmin := newRenewalTestAdmin(t, 12, store, now)
+	for i := range adminSessionRenewCacheMax {
+		activeEvictAdmin.finishSessionRenew(SHA256Hex("active-"+strconv.Itoa(i)), cur, true)
+	}
+	activeEvictAdmin.renewMu.Lock()
+	gotAtCap := len(activeEvictAdmin.renewedAt)
+	activeEvictAdmin.renewMu.Unlock()
+	if gotAtCap != adminSessionRenewCacheMax {
+		t.Fatalf("cache at capacity len=%d, want %d", gotAtCap, adminSessionRenewCacheMax)
+	}
+	activeEvictAdmin.finishSessionRenew("newest-active", cur, true)
+	activeEvictAdmin.renewMu.Lock()
+	gotAfterActiveClear := len(activeEvictAdmin.renewedAt)
+	_, hasNewest := activeEvictAdmin.renewedAt["newest-active"]
+	activeEvictAdmin.renewMu.Unlock()
+	if gotAfterActiveClear != 1 || !hasNewest {
+		t.Fatalf("active cap eviction left len=%d hasNewest=%v, want 1/true", gotAfterActiveClear, hasNewest)
 	}
 }
