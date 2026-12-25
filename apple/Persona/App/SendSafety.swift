@@ -279,7 +279,7 @@ extension AppModel {
             let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
             noteFailure(key, msg.id, reason)
             toast = Toast(reason, style: .error)
-            if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) { chat(key).pending[i].mayHaveArrived = true }
+            chat(key).change(msg.id) { $0.mayHaveArrived = true }
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
             return .waiting
@@ -307,6 +307,7 @@ extension AppModel {
     func keptUndelivered(_ key: SessionKey, _ id: UUID, _ kept: UndeliveredMessage?) {
         chat(key).settleSendFeedback(id, state: SendOutcome.kept.state) // no Processing left hanging (`settleSend` finds no bubble)
         chat(key).pending.removeAll { $0.id == id }
+        chat(key).forgetEchoed(id)
         saveOutbox()
         guard let kept else { return }
         patchListedSession(key) { row in
@@ -454,21 +455,21 @@ extension AppModel {
     }
 
     private func holdForEffort(_ key: SessionKey, _ id: UUID, effort: String) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].requiredEffort = effort
+        chat(key).change(id) { $0.requiredEffort = effort }
     }
 
     func noteFailure(_ key: SessionKey, _ id: UUID, _ reason: String?) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].failure = reason
-        if reason == nil { chat(key).pending[i].failureCode = nil }
+        chat(key).change(id) {
+            $0.failure = reason
+            if reason == nil { $0.failureCode = nil }
+        }
     }
 
     /// The hub answered this message's id with a refusal it keeps: the next try goes with a new id (`retry`).
     private func markRefused(_ key: SessionKey, _ id: UUID, code: String? = nil) {
-        if let i = chat(key).pending.firstIndex(where: { $0.id == id }) {
-            chat(key).pending[i].refused = true
-            chat(key).pending[i].failureCode = code
+        chat(key).change(id) {
+            $0.refused = true
+            $0.failureCode = code
         }
     }
 

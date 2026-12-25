@@ -105,4 +105,32 @@ struct EchoedSendFailureTests {
         #expect(model.chat(key).pending.map(\.state) == (receipt == "done" ? [] : [.failed]))
         #expect(hub.sent("POST", messages).count == 1, "typed a second time")
     }
+
+    /// The app is killed before the hub could be asked: the next one asks, and says what it learned.
+    @Test func itIsStillCheckedAfterTheAppWasKilled() async throws {
+        let hub = FakeHub(), gate = Gate()
+        let (model, socket) = try await connected(hub, gate)
+        let sent = try await sendBehind(model, socket, hub)
+        let op = "/api/v1/ops/\(sent.id.uuidString.lowercased())"
+        hub.on("GET", op) { _ in throw URLError(.notConnectedToInternet) }
+        gate.error = APIError(status: 502, message: "The connection broke while typing", fields: ["code": "rpc_error", "delivered": "unknown"])
+        gate.open = true
+        try await until { !hub.sent("GET", op).isEmpty }
+        #expect(model.chat(key).pending.isEmpty, "said before anybody knows")
+        try await Task.sleep(for: .milliseconds(600)) // the outbox is written 300 ms after a change
+        finish(model)
+
+        let next = AppModel(stateFolder: model.stateFolder)
+        defer { finish(next) }
+        next.forgetRestoredForTests()
+        next.apiForTests = hub.client
+        next.linksUpForTests = true
+        hub.on("GET", op, json: #"{"state":"unknown"}"#)
+        next.restoreOutbox()
+        #expect(next.chat(key).pending.isEmpty)
+        next.flushOutbox()
+        try await until { next.chat(key).pending.first?.state == .failed }
+        #expect(next.chat(key).pending.map(\.id) == [sent.id] && next.chat(key).pending.first?.mayHaveArrived == true)
+        #expect(hub.sent("POST", messages).count == 1, "typed a second time")
+    }
 }

@@ -733,6 +733,9 @@ final class ChatStore {
     /// case): a failed message goes by the phone's own times, not by when the computer wrote a copy (a queued message
     /// is written when the agent takes it in, minutes later; its clock may differ) (#6023). This run's only.
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
+    func forgetWritten(_ id: UUID) { writtenAt[id.uuidString] = nil }
+    /// See `ChatStore+Echoed.swift`. Not drawn; kept in the outbox until the send's end is known.
+    @ObservationIgnored var echoed: [PendingMessage] = []
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
     /// Pending messages removed because their transcript copy arrived (for outbox receipt reconciliation, and the app's
@@ -1600,6 +1603,7 @@ final class ChatStore {
                 if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
                     let p = pending.remove(at: i)
                     arrived.append(p)
+                    if p.state == .sending, it.clientMsgID == nil { echoed.append(p) }
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
@@ -1622,6 +1626,7 @@ final class ChatStore {
                 onArrivedMessages?(arrived)
             }
         }
+        if !echoed.isEmpty { echoed.removeAll { p in added.contains { PendingMessage.tied($0, to: p.id) == true } } } // its own copy after all
         let echoedClientIDs = added.compactMap(\.clientMsgID)
         if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
         if var feedback = sendFeedback, feedback.phase != .finished {

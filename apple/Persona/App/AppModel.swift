@@ -1043,6 +1043,8 @@ final class AppModel {
     }
     /// Per group: the one retry of its waiting messages due in a few seconds (`retryOutboxSoon`).
     @ObservationIgnored var outboxRetry: [String: Task<Void, Never>] = [:]
+    /// Messages the hub is being asked about (`checkEchoed`).
+    @ObservationIgnored var checkingEchoed: Set<UUID> = []
     /// One selective shell-question resend per conversation; ordinary outbox flushing remains independent.
     @ObservationIgnored var resendingShellStarts = Set<SessionKey>()
     #if DEBUG
@@ -3380,7 +3382,8 @@ final class AppModel {
     private func evictChats() {
         // A chat with messages still going out stays (its pending list is the outbox).
         let idle = chats.keys.filter { k in
-            subscribers[k] == nil && !shown.contains { $0.key == k } && k != visibleSession && chats[k]?.pending.isEmpty != false
+            subscribers[k] == nil && !shown.contains { $0.key == k } && k != visibleSession
+                && chats[k]?.pending.isEmpty != false && chats[k]?.echoed.isEmpty != false
         }
         guard idle.count > Self.keptChats else { return }
         for k in idle.sorted(by: { chatUse[$0, default: 0] < chatUse[$1, default: 0] }).prefix(idle.count - Self.keptChats) {

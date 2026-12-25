@@ -47,7 +47,7 @@ extension AppModel {
         let store = chat(key)
         // Echo can remove the pending bubble before the HTTP response. Its acknowledgement must not disappear.
         store.settleSendFeedback(id, state: outcome.state)
-        guard let i = store.pending.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let i = store.pending.firstIndex(where: { $0.id == id }) else { return settleEchoed(key, id, outcome) }
         let linkUp = outboxLinkUp(key.group)
         let wait = OutboxWait.next(outcome, since: store.pending[i].stalledSince, now: .now, linkUp: linkUp)
         store.pending[i].state = wait.outcome.state
@@ -84,6 +84,54 @@ extension AppModel {
         default: break
         }
         return wait.outcome
+    }
+
+    /// How the send of a message ended whose bubble a line with its words had taken (`ChatStore.echoed`). It went: that line,
+    /// or its copy when it comes, is the message. It surely did not: the bubble is back, with the reason and its Retry. Nobody
+    /// knows: the hub is asked, and nothing goes again by itself.
+    private func settleEchoed(_ key: SessionKey, _ id: UUID, _ outcome: SendOutcome) -> SendOutcome? {
+        let store = chat(key)
+        guard let message = store.echoed.first(where: { $0.id == id }) else { return nil }
+        defer { saveOutbox() }
+        switch outcome {
+        case .sent, .kept:
+            store.forgetEchoed(id)
+            return nil
+        case .failed where message.mayHaveArrived != true, .effortWaiting:
+            store.bringBackEchoed(id) { $0.state = outcome.state }
+            if outcome == .effortWaiting, outboxLinkUp(key.group) { retryOutboxSoon(key.group) }
+            return outcome
+        case .failed, .waiting:
+            store.change(id) { $0.state = .waiting }
+            checkEchoed(key, id)
+            return nil
+        }
+    }
+
+    /// Asks the hub what became of it (`GET /api/v1/ops/{id}`): done means it went. Still running, or no answer: asked again
+    /// later. Anything else: it may have gone or not, which the bubble says; sending it again is the user's call (`retry`).
+    private func checkEchoed(_ key: SessionKey, _ id: UUID) {
+        guard checkingEchoed.insert(id).inserted else { return }
+        Task {
+            defer { checkingEchoed.remove(id) }
+            guard let client = api(key.group), let state = try? await client.opRecord(id) else {
+                if outboxLinkUp(key.group) { retryOutboxSoon(key.group) }
+                return
+            }
+            let store = chat(key)
+            guard store.echoed.contains(where: { $0.id == id }) else { return }
+            switch state {
+            case "done": store.forgetEchoed(id)
+            case "pending": retryOutboxSoon(key.group)
+            default:
+                store.bringBackEchoed(id) {
+                    $0.state = .failed
+                    $0.mayHaveArrived = true
+                    $0.failure = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
+                }
+            }
+            saveOutbox()
+        }
     }
 
     /// Files a delivered Agent hand-off once, including one restored from disk. `filed` means the Done write was
@@ -149,6 +197,9 @@ extension AppModel {
     /// first fetches its latest messages: one that did arrive before the link broke is in the transcript and drops
     /// out (ChatStore.apply). One that never went out stays and goes, whatever the chat says (`PendingMessage.dispatched`).
     func flushOutbox() {
+        for (key, store) in chats where isLive(key.group) {
+            for message in store.echoed where message.state == .waiting { checkEchoed(key, message.id) }
+        }
         let waiting = chats.compactMap { key, store in
             outboxCanFlush(key, store) ? key : nil
         }
@@ -266,7 +317,9 @@ extension AppModel {
 
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
     func writeOutbox() {
-        let list = chats.flatMap { key, store in store.pending.map { OutboxEntry(key: key, message: $0) } }
+        let list = chats.flatMap { key, store in
+            store.pending.map { OutboxEntry(key: key, message: $0) } + store.echoed.map { OutboxEntry(key: key, message: $0, echoed: true) }
+        }
         StateCache.saveIfChanged(Self.outboxName, list, in: stateFolder)
     }
 
@@ -288,6 +341,10 @@ extension AppModel {
                 msg.state = .waiting
             }
             let store = chat(e.key)
+            if e.echoed == true { // the hub says what became of it once the app is connected (`flushOutbox`)
+                if !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) { store.echoed.append(msg) }
+                continue
+            }
             guard !store.pending.contains(where: { $0.id == msg.id }),
                   !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { continue }
             store.pending.append(msg)
@@ -299,6 +356,8 @@ extension AppModel {
 private nonisolated struct OutboxEntry: Codable, Sendable {
     var key: SessionKey
     var message: PendingMessage
+    /// Its bubble is gone and its send's end is not known (`ChatStore.echoed`).
+    var echoed: Bool?
 }
 
 /// Which chats' waiting messages go out now (pure, for the tests).

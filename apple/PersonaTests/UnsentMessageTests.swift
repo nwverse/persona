@@ -235,7 +235,9 @@ struct UnsentMessageTests {
     @Test func aHandOffThatArrivedIsReportedSent() async throws {
         let chat = Transcript(), hub = hub(chat), model = try app(hub)
         defer { finish(model) }
-        hub.onAsync("POST", messages) { _ in
+        hub.onAsync("POST", messages) { request in
+            // The hub took it, and says so when asked.
+            hub.on("GET", "/api/v1/ops/\((request.headers[OpRetry.header] ?? "").lowercased())", json: #"{"state":"done"}"#)
             chat.say("Summarize this mail")
             await model.fill(SessionKey(machineID: "m", sessionID: "unsent"), startingAfter: 0)
             throw URLError(.timedOut)

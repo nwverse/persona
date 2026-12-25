@@ -723,6 +723,8 @@ extension AppModel {
                 case .failed: return .failed(current.failure)
                 case .sending, .waiting: break
                 }
+            } else if chat(key).echoed.contains(where: { $0.id == tracked.id }) {
+                // the chat has its words, its answer was lost: the hub is being asked
             } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)
             } else {
