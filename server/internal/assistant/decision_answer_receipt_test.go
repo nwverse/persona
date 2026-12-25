@@ -26,7 +26,6 @@ func askRyokanDecision(t *testing.T, s *Service, f *fakeHub, id string) {
 	waitsForReview(t, s, f, id, "Three ryokan fit the dates.")
 	reviewTask(t, s, id, ryokanDecision())
 }
-
 func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, acceptAsk) {
 	t.Helper()
 	database := todoTestDB(t)
@@ -38,7 +37,6 @@ func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, ac
 	}
 	return s, f, todo, database, *a
 }
-
 func assertDecisionRecorded(t *testing.T, s *Service, database *db.DB, todoID string, a acceptAsk) {
 	t.Helper()
 	deliverytest.CheckDecisionRows(t, database, todoID, decisionReceiptKey(a.AskedAt))
@@ -52,7 +50,6 @@ func assertDecisionRecorded(t *testing.T, s *Service, database *db.DB, todoID st
 		t.Fatal("answered ask still listed")
 	}
 }
-
 func TestRecordedDecisionRetryKeepsOriginalChoice(t *testing.T) {
 	_, f, todo, database, a := recordedDecisionFixture(t)
 	key := decisionReceiptKey(a.AskedAt)
@@ -78,7 +75,6 @@ func TestRecordedDecisionRetryKeepsOriginalChoice(t *testing.T) {
 		t.Fatalf("receipt %+v, sends %q", got, sends)
 	}
 }
-
 func TestRecordedDecisionDeliverySuccess(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
 	if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusOK {
@@ -92,7 +88,6 @@ func TestRecordedDecisionDeliverySuccess(t *testing.T) {
 		t.Fatalf("agent sends: %d, want 1", sends)
 	}
 }
-
 func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
 	deliverytest.CheckUnknownAnswer(t, waitFor, deliverytest.UnknownAnswer{
@@ -113,7 +108,6 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 		Told: func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
 	})
 }
-
 func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
 	failSends(f, context.DeadlineExceeded)
@@ -147,7 +141,6 @@ func answerDeliveriesTold(f *fakeHub) []assistantwire.TodoAnswerDelivery {
 	}
 	return out
 }
-
 func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
 	text := "Use the smaller rollout and watch the error budget"
@@ -190,7 +183,6 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 		t.Fatalf("direct retry feed has relay marker: %v", rawBody)
 	}
 }
-
 func TestRecordedRecoverySkipsASendAlreadyInFlight(t *testing.T) {
 	s, f, todo, _, _ := recordedDecisionFixture(t)
 	inFlight := make(chan struct{})
@@ -466,5 +458,13 @@ func TestWriteDecisionIntentBindsInitialVerifyingReceipt(t *testing.T) {
 	mustDo(t, s.writeDecisionIntent(context.Background(), id, at, nil, &bound))
 	if got := s.accept.asks[id].Answer; got == nil || got.ProbeID != "msg-1" {
 		t.Fatalf("bound receipt = %+v", got)
+	}
+	if err := s.writeDecisionIntent(context.Background(), id, at, nil, &bound); !errors.Is(err, errAskStale) {
+		t.Fatalf("nil previous after bind allowed: %v", err)
+	}
+	prev := bound
+	prev.ProbeID = "other"
+	if err := s.writeDecisionIntent(context.Background(), id, at, &prev, &bound); !errors.Is(err, errAskStale) {
+		t.Fatalf("mismatched previous allowed: %v", err)
 	}
 }

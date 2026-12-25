@@ -361,6 +361,7 @@ func (r *decisionAnswerReceipt) InitialBindMatches(next *decisionAnswerReceipt) 
 	}
 	return r.Delivery == Verifying && r.ProbeID == "" && !r.HandbackPending() &&
 		next != nil && next.Delivery == Verifying && r.Observed != nil && next.Observed != nil &&
+		r.Observed.ID != "" && r.Observed.AskID != "" &&
 		r.Observed.ID == next.Observed.ID && r.Observed.AskID == next.Observed.AskID &&
 		r.Choice == next.Choice && r.Answer == next.Answer && r.RelayText == next.RelayText && r.DecisionAskedAt.Equal(next.DecisionAskedAt)
 }
