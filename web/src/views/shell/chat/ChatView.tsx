@@ -1341,8 +1341,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (clearTargetOnline === false || state === "offline" || session.status === "interrupted") {
       outboxSettledAt = Infinity;
     } else if (!streaming && !compacting && (idle || stateOf(session) === "error")) {
-      // state_since also moves when a reply is read or the hub restarts, which ends no turn
-      outboxSettledAt = Date.parse(session.work?.turn_at ?? session.state_since ?? session.updated_at ?? "") || Infinity;
+      // The hub names the turn's end only for a triaged Agent. updated_at is the last exchange, and stands still once a turn
+      // is over (fleetstate.EndedAt). Never state_since: reading a reply or a hub restart moves it. Unknown: no Resend.
+      outboxSettledAt = Date.parse(session.work?.turn_at ?? session.updated_at ?? "") || 0;
     }
   }
   // when this page learnt it: only a receipt read since then may offer Resend

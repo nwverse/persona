@@ -217,6 +217,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
       captured.session = {
         machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
         state: sessionState, status: sessionState,
+        updated_at: new Date(Date.now() + 1_000).toISOString(), // the last exchange, after the message went
       } as Session;
       applyCompleteSessions([captured.session], [], { conn: "online" });
 
@@ -304,7 +305,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
     await flush();
 
-    const ended = { ...captured.session, state: "idle", status: "idle" } as Session;
+    const ended = { ...captured.session, state: "idle", status: "idle", updated_at: new Date().toISOString() } as Session;
     captured.session = ended;
     act(() => applyCompleteSessions([ended], [], { conn: "online" }));
     await flush();
