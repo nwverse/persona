@@ -116,7 +116,7 @@ func StartFailure(d StartProc) error {
 	if id == "" {
 		id = "\x00"
 	}
-	tail = strings.ReplaceAll(strings.ReplaceAll(tail, id, "\x00"), "\x00", id)
+	tail = strings.ReplaceAll(d.RedactSecrets(strings.ReplaceAll(tail, id, "\x00")), "\x00", id)
 	return fmt.Errorf("%s \u6ca1\u6709\u542f\u52a8\u8d77\u6765\uff08%s \u540e\u9000\u51fa\uff09\uff0c\u6d88\u606f\u6ca1\u6709\u9001\u8fbe\uff1a%s",
 		d.Launcher(), time.Since(d.Born()).Round(100*time.Millisecond), tail)
 }
