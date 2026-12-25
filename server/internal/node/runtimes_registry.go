@@ -1007,7 +1007,7 @@ func (b *runtimeRegistry) startsVisitor(h *runtimeConn, id string) bool {
 	return h.daemon == "" && !h.hello.Caps.RemoteAgent && !h.superseded && b.processes.Start(h.proc, id)
 }
 
-// visitorsStart records with note what became of visitor's start id, which startsVisitor recorded.
+// visitorsStart asks note of session id's processes, or records with it what became of visitor's start id.
 func (b *runtimeRegistry) visitorsStart(note func(s *nodekit.SessionProcesses, id string), id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1015,13 +1015,11 @@ func (b *runtimeRegistry) visitorsStart(note func(s *nodekit.SessionProcesses, i
 }
 
 // strayOf is nodekit.SessionProcesses.StrayOf.
-func (b *runtimeRegistry) strayOf(session string) string {
-	if b == nil || session == "" {
-		return ""
+func (b *runtimeRegistry) strayOf(session string) (stray string) {
+	if b != nil && session != "" {
+		b.visitorsStart(func(s *nodekit.SessionProcesses, id string) { stray = s.StrayOf(id) }, session)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.processes.StrayOf(session)
+	return stray
 }
 
 // ownerOfProcess is the session that process pid alone runs, and its runtime's process, as nodekit.SessionProcesses says.
@@ -1054,13 +1052,11 @@ func (b *runtimeRegistry) recordProcessesLocked(h *runtimeConn, rows []proto.Ses
 }
 
 // runsIn is the process session id runs in, as nodekit.SessionProcesses.Where says; kept is what its record says.
-func (b *runtimeRegistry) runsIn(id, kept string) string {
-	if b == nil {
-		return ""
+func (b *runtimeRegistry) runsIn(id, kept string) (where string) {
+	if b != nil {
+		b.visitorsStart(func(s *nodekit.SessionProcesses, id string) { where = s.Where(id, kept) }, id)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.processes.Where(id, kept)
+	return where
 }
 
 func (b *runtimeRegistry) pidOf(runtime string) int {
