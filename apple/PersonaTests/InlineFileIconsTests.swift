@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 struct InlineFileIconsTests {
     private static func content(_ source: String, names: [String: String] = [:]) -> MarkdownContent {
-        MarkdownContent(PathMarkdown(source).linked(plainCode: true, names: names, marks: { _ in true }) { _ in true }.markdown)
+        MarkdownContent(lines: PathMarkdown(source).linked(plainCode: true, names: names, marks: { _ in true }) { _ in true }.markdown)
     }
 
     @Test func anIconStandsBeforeEachFileWhereItsPlaceIs() throws {

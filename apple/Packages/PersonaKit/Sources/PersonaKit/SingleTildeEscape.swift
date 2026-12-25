@@ -7,9 +7,19 @@ public nonisolated enum SingleTildeEscape {
         guard text.utf8.contains(UInt8(ascii: "~")) else { return text }
 
         let lines = splitLinesPreservingCRLF(text)
-        var out: [Substring] = []
-        out.reserveCapacity(lines.count)
         var changed = false
+        let out = zip(lines, prose(lines)).map { line, isProse in
+            guard isProse, let escaped = escapeLine(line) else { return line }
+            changed = true
+            return Substring(escaped)
+        }
+        return changed ? out.joined(separator: "\n") : text
+    }
+
+    /// Which lines are words: not blank, in a code block, in a formula or a link's definition.
+    static func prose(_ lines: [Substring]) -> [Bool] {
+        var out: [Bool] = []
+        out.reserveCapacity(lines.count)
 
         /// Active fenced code block opener and blockquote depth (`CJKEmphasis`'s fence rule).
         var fence: (opener: MarkdownFence, quotes: Int)?
@@ -27,7 +37,7 @@ public nonisolated enum SingleTildeEscape {
                 let (depth, inner) = unquoted(trimmed, upTo: open.quotes)
                 if depth == open.quotes {
                     if open.opener.isClosed(by: inner) { fence = nil }
-                    out.append(line)
+                    out.append(false)
                     continue
                 }
                 fence = nil
@@ -35,14 +45,14 @@ public nonisolated enum SingleTildeEscape {
 
             if let end = mathEnd {
                 if trimmed == end { mathEnd = nil }
-                out.append(line)
+                out.append(false)
                 continue
             }
 
             if trimmed.isEmpty {
                 afterBlank = true
                 afterText = false
-                out.append(line)
+                out.append(false)
                 continue
             }
 
@@ -50,7 +60,7 @@ public nonisolated enum SingleTildeEscape {
             if indent >= 4, !inList, inCode || !afterText {
                 inCode = true
                 afterBlank = false
-                out.append(line)
+                out.append(false)
                 continue
             }
             inCode = false
@@ -67,37 +77,32 @@ public nonisolated enum SingleTildeEscape {
             let (quotes, quoted) = unquoted(trimmed)
             if indent < 4 || inList || quotes > 0, let open = MarkdownFence.opening(listContent(quoted) ?? quoted) {
                 fence = (open, quotes)
-                out.append(line)
+                out.append(false)
                 continue
             }
 
             if trimmed == "$$" || trimmed == "\\[" {
                 mathEnd = trimmed == "$$" ? "$$" : "\\]"
-                out.append(line)
+                out.append(false)
                 continue
             }
 
             if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\["), MathMarkdown.display(trimmed) != nil {
-                out.append(line)
+                out.append(false)
                 continue
             }
 
             if isLinkReferenceDefinition(quoted, indent: quotes > 0 ? 0 : indent) {
-                out.append(line)
+                out.append(false)
                 continue
             }
 
             afterText = !trimmed.hasPrefix("#")
 
-            if let escaped = escapeLine(line) {
-                out.append(Substring(escaped))
-                changed = true
-            } else {
-                out.append(line)
-            }
+            out.append(true)
         }
 
-        return changed ? out.joined(separator: "\n") : text
+        return out
     }
 
     // MARK: - Line Escaping
@@ -407,7 +412,7 @@ public nonisolated enum SingleTildeEscape {
         return String(slice)
     }
 
-    private static func leadingIndent(_ line: Substring) -> Int {
+    static func leadingIndent(_ line: Substring) -> Int {
         var n = 0
         for scalar in line.unicodeScalars {
             if scalar == " " {
@@ -476,7 +481,7 @@ public nonisolated enum SingleTildeEscape {
         return false
     }
 
-    private static func listContent(_ trimmed: String) -> String? {
+    static func listContent(_ trimmed: String) -> String? {
         var rest = Substring(trimmed)
         if let first = rest.first, "-*+".contains(first) {
             rest = rest.dropFirst()
