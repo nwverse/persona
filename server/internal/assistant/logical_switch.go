@@ -297,11 +297,7 @@ func (s *Service) logicalUpdatePick(ctx context.Context, session string, change 
 	if !ok {
 		return false, nil
 	}
-	handled, picked, err := (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
-	if handled && err == nil && picked {
-		s.models().DropFollowMark(ctx, session)
-	}
-	return handled, err
+	return (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
 }
 
 // logicalSwitches is the single-conversation switch owner behind convswitch.ConversationSwitch.
@@ -386,42 +382,37 @@ func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwit
 // updatePick commits a single conversation's pick change directly through the switch owner (for switched
 // segments) or the epoch-1 original pick store, avoiding bidirectional callbacks through models.UpdateModelPick.
 func (l logicalSwitches) updatePick(ctx context.Context, id string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) error {
-	modelsNow := l.s.models()
 	if st, ok := l.st.(logicalPickStore); ok {
-		handled, picked, err := l.updateSegmentPick(ctx, st, id, change)
-		if handled {
-			if err == nil && picked {
-				modelsNow.DropFollowMark(ctx, id)
-			}
+		if handled, err := l.updateSegmentPick(ctx, st, id, change); handled {
 			return err
 		}
 	}
-	return modelsNow.CommitOriginalModelPick(ctx, id, change)
+	return l.s.models().CommitOriginalModelPick(ctx, id, change)
 }
 
 // updateSegmentPick is the single writer to SetConversationPick for switched conversations (active segment
 // ordinal > 1). Unswitched conversations return handled=false so the epoch-1 pick book owns them.
-func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (handled, picked bool, err error) {
+func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
 	c, err := convswitch.PickRoot(ctx, st, l.s.logicalHistory().PhysicalDevices(), models.PickMachine(ctx), session, func() (string, bool, error) {
 		return l.s.lookupConversationMachine(ctx, l.s.settings(ctx), session, 0)
 	})
 	if err != nil {
-		return true, false, err
+		return true, err
 	}
 	if c == nil {
-		return false, false, nil
+		return false, nil
 	}
 	a, ok := c.Active()
 	if !ok || a.Ordinal == 1 {
-		return false, false, nil
+		return false, nil
 	}
 	route := c.Route(a.ID)
 	old := models.ModelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Runtime: route.Runtime, Channel: route.Channel}
 	next, changed := change(old, true)
 	if !changed {
-		return true, false, nil
+		return true, nil
 	}
-	picked = next != nil
+	picked := next != nil
 	if next == nil {
 		cfg := l.s.settings(ctx)
 		main, purposeMachine := cfg.Main != "" && session == cfg.Main && l.s.sameConversationMachine(session, cfg.mainRouteMachine(), c.MachineID), c.MachineID
@@ -434,29 +425,32 @@ func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickSt
 			return t.Engine, err
 		})
 		if models.RemovedLauncherPrune(ctx) && !follows && r.Launcher == a.Launcher {
-			return true, false, nil
+			return true, nil
 		}
 		next = &r
 	}
 	if !l.s.sameConversationMachine(session, next.MachineID, c.MachineID) {
-		return true, false, db.ErrConversationEpoch
+		return true, db.ErrConversationEpoch
 	}
 	if picked || next.Launcher != a.Launcher {
 		target, err := l.s.logicalTarget(ctx, a.MachineID, next.Launcher)
 		if err != nil {
-			return true, false, err
+			return true, err
 		}
 		if target.Engine != a.Engine || l.s.models().LeavesPrivateProfile(ctx, old, *next) {
-			return true, false, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
+			return true, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
 		}
 	}
 	if err = st.SetConversationPick(ctx, c.MachineID, session, c.Epoch, db.ConversationPick{Switch: models.SwitchPick(ctx), Launcher: next.Launcher, Runtime: next.Runtime, Channel: next.Channel, Model: next.Model, Effort: next.Effort}); err != nil {
-		return true, false, err
+		return true, err
+	}
+	if picked {
+		l.s.models().DropFollowMark(ctx, session)
 	}
 	l.s.logicalHistory().LogicalChanged()
 	l.s.publish(ctx)
 	l.s.resumeSetupRelays(ctx, "", session, true)
-	return true, picked, nil
+	return true, nil
 }
 
 func (l logicalSwitches) Observe(ctx context.Context, k convswitch.OperationKey) (convswitch.Receipt, error) {
