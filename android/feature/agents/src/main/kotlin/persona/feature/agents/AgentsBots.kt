@@ -52,10 +52,12 @@ internal data class AgentBotsSection(
  * The page with the section on it: the paired hubs' [bots] under the page's own search, filters, assistant and hub group.
  * None in History, which lists what has ended.
  */
-internal fun AgentsPageState.withBots(bots: List<AgentBot>, folded: Boolean = false, opened: SessionKey? = null): AgentsPageState {
+internal fun AgentsPageState.withBots(
+    bots: List<AgentBot>, folded: Boolean = false, opened: SessionKey? = null, now: Instant = Instant.now(),
+): AgentsPageState {
     val leftOut = botsLeftOut ?: return this
     if (bots.isEmpty()) return this
-    val rows = agentBotRows(bots.filter { it.machineId !in leftOut }, settings) { id -> machines.firstOrNull { it.id == id }?.displayName }
+    val rows = agentBotRows(bots.filter { it.machineId !in leftOut }, settings.copy(now = now)) { id -> machines.firstOrNull { it.id == id }?.displayName }
     return if (rows.isEmpty()) this else copy(bots = AgentBotsSection(rows, folded, opened))
 }
 

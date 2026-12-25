@@ -54,6 +54,6 @@ fun agentBotRows(bots: List<AgentBot>, settings: AgentListSettings, machineName:
         (settings.quick == AgentQuickFilter.All || bot.waitsForYou) &&
             (settings.machineFilter.isEmpty() || settings.machineFilter == bot.machineId) &&
             query.terms.all { bot.name.contains(it, ignoreCase = true) } &&
-            (query.conditions.isEmpty() || query.admits(bot.asSession, pinned = false, bot.machineName ?: machineName(bot.machineId), settings.now, words = false))
+            (query.conditions.isEmpty() || query.admits(bot.asSession, pinned = false, machineName(bot.machineId) ?: bot.machineName, settings.now, words = false))
     }
 }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -19,7 +20,9 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -154,6 +157,22 @@ class AgentsBotsUiTest {
         rule.onNodeWithText("Bots").performClick()
         rule.waitForIdle()
         row("Garden").assertIsDisplayed()
+    }
+
+    /** The list holds the hub's pushes back while it settles after a scroll (AgentsFeedHold.kt), but not the user's own fold. */
+    @Test fun aFoldDoesNotWaitForTheListToSettle() {
+        service.bots.value = List(14) { bot("Bot $it", activeAt = now) }
+        show()
+        rule.mainClock.autoAdvance = false
+        rule.onRoot().performTouchInput { down(center); moveBy(Offset(0f, -viewConfiguration.touchSlop - 40f)); up() }
+        rule.mainClock.advanceTimeBy(64)
+        rule.runOnIdle { service.bots.value = service.bots.value.map { it.copy(preview = "Pushed meanwhile") } }
+        rule.mainClock.advanceTimeBy(64)
+        rule.onNodeWithContentDescription("Pushed meanwhile", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Bots").performClick()
+        rule.mainClock.advanceTimeBy(64)
+        row("Bot 3").assertDoesNotExist()
+        rule.mainClock.autoAdvance = true
     }
 
     @Test fun glassRowsKeepTheirPlace() = rowsKeepTheirPlace(AppStyle.Glass)

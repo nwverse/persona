@@ -17,6 +17,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import java.time.Duration
+import java.time.Instant
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +40,7 @@ import persona.core.contracts.api.ManagerRoster
 import persona.core.designsystem.ListTapMotion
 import persona.core.designsystem.ListTapMotionKind
 import persona.core.domain.sort.AgentGrouping
+import persona.core.domain.sort.AgentListSettings
 import persona.core.domain.sort.AgentQuickFilter
 import persona.core.navigation.ChatRoute
 
@@ -84,6 +87,14 @@ class AgentsBotsTest {
         assertEquals(3, after { model.range(AgentRange.Running) }?.size)
         assertNull("the console's running agents have no bots among them", after { model.setConsoleMode(AgentConsoleAgentsMode.Running) })
         assertEquals(3, after { model.setConsoleMode(AgentConsoleAgentsMode.External) }?.size)
+    }
+
+    @Test fun aSearchByTimeReadsTheClockOfToday() {
+        val now = Instant.parse("2026-11-05T09:30:00Z")
+        // The page keeps the settings of the day it was opened.
+        val page = AgentsPageState(settings = AgentListSettings(query = "since:24h", now = now.minus(Duration.ofDays(9))))
+        val bots = listOf(mine.copy(activeAtMs = now.minus(Duration.ofHours(2)).toEpochMilli()), garden.copy(activeAtMs = now.minus(Duration.ofDays(3)).toEpochMilli()))
+        assertEquals(listOf("mybot"), page.withBots(bots, now = now).bots?.rows?.map { it.name })
     }
 
     @Test fun anotherAssistantsAndAnotherHubsBotsAreLeftOut() = runTest {
