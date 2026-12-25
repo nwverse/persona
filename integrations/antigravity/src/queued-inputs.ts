@@ -360,6 +360,8 @@ const seenText = (text: unknown) => queuedText(text).replace(ZERO_WIDTH_RE, "");
 
 // Antigravity dates an input to when it took it, also when it writes it down much later.
 const CLAIM_WINDOW_MS = 60_000;
+/** Whether a step dated created can record a message sent at. */
+const records = ({ at }: { at: number }, created: number) => atOrAfter(created, at) && created <= at + CLAIM_WINDOW_MS;
 
 // How many other sends of the same words an input remembers. More than that leave it in doubt.
 const MAX_OTHERS = 32;
@@ -394,7 +396,7 @@ function sendsNear(input: QueuedInput, state: State): Sent[] {
 /** The steps that record written inputs, by content and time. A place in the transcript can shift, and Antigravity can
  *  use a step number again, so neither keeps an input unconfirmed. Sends of the same words within a minute take one step
  *  each, in order. When there are more or fewer steps than sends, nobody can say which is which: no claim. */
-function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep) => boolean) {
+function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep) => boolean, whole: ReadonlyMap<NativeStep, NativeStep>) {
   const claims = new Map<NativeStep, QueuedInput>(), contested = new Set<NativeStep>();
   const open = state.inputs.flatMap(input => {
     if (!input.dispatch || !seenText(input.text) && !input.images.length || (input.dispatch.others?.length ?? 0) >= MAX_OTHERS) return [];
@@ -408,11 +410,11 @@ function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: Na
     const created = Date.parse(step.created_at!);
     if (atOrAfter(created, from) && created <= until) dated.push({ step, created });
   }
-  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   for (const { input, sends } of open) {
     const text = seenText(input.text), images = input.images.length;
     const found = dated.filter(({ step, created }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
-      step.status === "DONE" && Number.isSafeInteger(step.step_index) && !isTruncatedStep(step) && seenText(step.content) === text &&
+      step.status === "DONE" && Number.isSafeInteger(step.step_index) && (whole.has(step) || !isTruncatedStep(step)) &&
+      seenText((whole.get(step) ?? step).content) === text &&
       (!images || mediaImages(step).length === images));
     if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created))) continue;
     const { step } = found[sends.findIndex(send => send.input)]!;
@@ -1351,7 +1353,17 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const echo = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at);
       return state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
     };
-    const claims = claimSteps(state, steps, owned), claimed = new Set(claims.values());
+    // The short export leaves out the middle of a long input. Its words are then those of the full record.
+    const whole = new Map<NativeStep, NativeStep>();
+    for (const step of steps) {
+      const created = Date.parse(step.created_at!);
+      if (!explicitInput(step) || !isTruncatedStep(step) || !state.inputs.some(({ dispatch: d }) =>
+        d && [d, ...d.others ?? []].some(send => records(send, created)))) continue;
+      const found = await findValidatedFull(step, undefined, stepNativeSeq(step));
+      if (found) whole.set(step, found.step);
+      else pendingFull = true;
+    }
+    const claims = claimSteps(state, steps, owned, whole), claimed = new Set(claims.values());
     for (const step of steps) {
       if (!explicitInput(step)) continue;
       ordinal++;
@@ -1379,7 +1391,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
           const foundFull = await findValidatedFull(step, input.clientMsgId, seq, !!step.client_msg_id);
           if (!step.client_msg_id) {
             if (foundFull) {
-              if (!matchesCursor(input, foundFull.step)) {
+              if (!claim && !matchesCursor(input, foundFull.step)) {
                 current.reason = "mismatch";
                 pendingFull = true;
                 continue;

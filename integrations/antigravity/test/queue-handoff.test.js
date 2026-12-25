@@ -624,6 +624,28 @@ for (const [what, text, change, before = []] of [
   })
 }
 
+// The short export leaves out the middle of a long message. The full one has all of it, sometimes a little later.
+for (const [what, change, before = []] of [
+  ['a step number that was used before', { step_index: 10 }],
+  ['another place among the messages', { step_index: 13 }, [{ content: 'Earlier', step_index: 11 }]],
+]) {
+  test(`a long message is found in spite of ${what}, once the full record has it`, async t => {
+    const text = `${'Check the build log. '.repeat(400)}Then report.`, omitted = Buffer.byteLength(text) - 400
+    const short = { content: `${text.slice(0, 200)}<truncated ${omitted} bytes>${text.slice(-200)}`, truncated_fields: ['content'] }
+    for (const [full, found] of [[text, true], [text.replace('build log. Check', 'other log. Check'), false]]) {
+      const { q, logs, step, check } = nativeQueue(t, text)
+      const steps = [...before.map(other => ({ ...step, ...other })), { ...step, ...change, ...short }]
+      assert.equal(await check(steps), undefined, 'the short export alone does not say')
+      assert.equal(q.lookup(SESSION, 'relay'), 'uncertain')
+      writeFileSync(join(logs, 'transcript_full.jsonl'), JSON.stringify({ ...step, ...change, content: full }) + '\n')
+      assert.equal(q.needsReconcile(SESSION, steps), true, 'the full record is looked at again')
+      assert.deepEqual(await check(steps), found ? [] : undefined)
+      assert.equal(q.lookup(SESSION, 'relay'), found ? 'confirmed' : 'uncertain')
+      if (found) assert.equal(q.clientMsgId(SESSION, steps.at(-1).step_index, short.content, steps.length, step.created_at), 'relay')
+    }
+  })
+}
+
 test('a message stays unconfirmed when its text, its time or its claim is in doubt', async t => {
   const refuses = async (text, make, what) => {
     const { q, step, check } = nativeQueue(t, text)
