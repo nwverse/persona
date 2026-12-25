@@ -257,3 +257,32 @@ func pad2(i int) string {
 	}
 	return string(rune('0'+i/10)) + string(rune('0'+i%10))
 }
+
+func TestSearchWithMore(t *testing.T) {
+	entries := []Entry{
+		NewEntry("alpha", "g", "first", nil).WithKeywords("  FIND all "),
+		NewEntry("alpha", "g", "second", nil).WithKeywords("all"),
+		NewEntry("beta", "g", "find the description", nil),
+	}
+	for _, compact := range []bool{false, true} {
+		rows, more := SearchWithMore(entries, "  FIND all\u2003tools", nil, 2, compact)
+		if more != 1 || len(rows) != 2 || rows[0].Description() != "first" || rows[1].Description() != "second" {
+			t.Fatalf("compact=%v: tied keyword matches = %+v, more=%d", compact, rows, more)
+		}
+		rows, more = SearchWithMore(entries, "find", []string{"alpha", "alpha", "beta"}, 1, compact)
+		if more != 0 || len(rows) != 1 || rows[0].Description() != "first" {
+			t.Fatalf("compact=%v: exact names = %+v, more=%d", compact, rows, more)
+		}
+	}
+}
+
+func TestEncodeGroupIndexWholeGroupBoundary(t *testing.T) {
+	entries := []Entry{NewEntry("last", "z", "", nil), NewEntry("a&b", "a", "", nil)}
+	const first = `{"a":["a\u0026b"]}`
+	if got := string(EncodeGroupIndex(entries, len(first))); got != first {
+		t.Fatalf("exact fit = %q, want %q", got, first)
+	}
+	if got := string(EncodeGroupIndex(entries, len(first)-1)); got != "{}" {
+		t.Fatalf("one byte short = %q, want no groups", got)
+	}
+}

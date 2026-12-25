@@ -934,13 +934,10 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 		// Deterministic group -> names index, bounded to GroupIndexMaxBytes by the library (whole groups drop last).
 		return toolResult(proto.TextResult(string(toolfold.EncodeGroupIndex(st.entries, toolfold.GroupIndexMaxBytes)), false)), nil
 	}
-	var hits []toolfold.Entry
+	hits, more := toolfold.SearchWithMore(st.entries, query, names, limit, compact)
 	maxBytes := toolfold.SearchResultMaxBytes
 	if compact {
-		hits = toolfold.SearchCompact(st.entries, query, names, limit)
 		maxBytes = toolfold.CompactSearchMaxBytes
-	} else {
-		hits = toolfold.Search(st.entries, query, names, limit)
 	}
 	tools := make([]map[string]any, 0, len(hits))
 	for _, e := range hits {
@@ -957,10 +954,6 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 			entry["direct"] = true
 		}
 		tools = append(tools, entry)
-	}
-	more := 0
-	if len(names) == 0 {
-		more = max(0, toolfold.MatchCount(st.entries, query)-len(hits))
 	}
 	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes)
 	folded := make([]string, 0, kept)
