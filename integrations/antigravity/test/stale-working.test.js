@@ -916,6 +916,34 @@ test('a wake after one that never replied keeps the steps of that one and goes o
   assert.ok(await commands() >= 2)
 })
 
+test('a client that watches shows the steps of a wake once when it had them before the wake was noticed', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 2, wakeNotice: NOTICE, wakeNoticedOnFile: 'noticed' }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await fx.node.peer.call('session.watch', { session_id: SESSION })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go' })
+  await until('foreground finished before wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  // A client keeps rows by id until the history they belong to is replaced, so within one history a step has one id.
+  const ids = (kind) => {
+    const byHistory = new Map()
+    for (const { history, items } of fx.node.all('session.items')) {
+      for (const item of items ?? []) if (item.kind === kind && item.seq > 7) byHistory.set(history, new Set(byHistory.get(history)).add(item.id))
+    }
+    return [...byHistory.values()].map((set) => set.size)
+  }
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  await until('the command was pushed as history', () => ids('tool_use').length === 1, SLOW)
+  writeFileSync(join(fx.home, 'noticed'), '')
+  await until('wake working', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  await until('the command was pushed again as the wake\'s own', () => ids('tool_use').reduce((a, b) => a + b, 0) > 1, SLOW)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await until('the wake ended', () => fx.runtime.idle() && fx.row()?.status === 'done', 5_000)
+  assert.deepEqual([...new Set([...ids('tool_use'), ...ids('tool_result')])], [1])
+})
+
 test('a checkpoint written with the notice before a wake stays in the history while the wake runs', async (t) => {
   const fx = await setupSession(t, {
     triggerStale: 'none',

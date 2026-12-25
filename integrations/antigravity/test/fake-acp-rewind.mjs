@@ -400,14 +400,18 @@ input.on('line', (line) => {
           appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
         }
       }
-      let wakes = 0
+      let wakes = 0, written = false
       const base = plan
       const waitWake = () => {
         if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
-          plan = { ...base, ...base.wakes?.[wakes++] }
+          plan = { ...base, ...base.wakes?.[wakes] }
           // Antigravity can write steps of a wake before the runtime hears of it.
           const early = plan.wakeStepsFirst || 0
-          if (early) appendWakeExport(plan.wakeReply, 0, early)
+          if (early && !written) appendWakeExport(plan.wakeReply, 0, early)
+          written = true
+          if (plan.wakeNoticedOnFile && !existsSync(`${directory}/${plan.wakeNoticedOnFile}`)) { setTimeout(waitWake, 20); return }
+          written = false
+          wakes++
           if (!plan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
           }
