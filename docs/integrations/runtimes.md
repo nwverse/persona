@@ -505,6 +505,8 @@ To avoid going to the computer and clicking every time, the plugin is split into
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
   (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
+  The compressed form never leaves the program that carries it. A part is named `<directory>-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
+  it looks for that name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
   (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with

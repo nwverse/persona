@@ -83,9 +83,8 @@ func TestGenerate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// What an earlier run left: a tree of the layout before parts, a part from before zstd and a part no package takes
-	// now. README.md stays.
-	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "dsh-0000000000000000.tar.zst", "README.md"} {
+	// What an earlier run left: a tree of the layout before parts and a part no package takes now. README.md stays.
+	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "README.md"} {
 		_ = os.MkdirAll(filepath.Join(out, filepath.Dir(stale)), 0o755)
 		if err := os.WriteFile(filepath.Join(out, stale), []byte("old"), 0o644); err != nil {
 			t.Fatal(err)
@@ -107,6 +106,12 @@ func TestGenerate(t *testing.T) {
 	parts, _ := filepath.Glob(filepath.Join(out, "*"+partSuffix))
 	if entries, _ := os.ReadDir(out); len(parts) != 8 || len(entries) != 10 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
 		t.Fatalf("wrote %d parts, %d entries", len(parts), len(entries))
+	}
+	// Released programs find a part by this name inside a new program, or refuse to install it (partSuffix).
+	for _, part := range parts {
+		if name := filepath.Base(part); !regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*-[0-9a-f]{16}\.tar\.gz$`).MatchString(name) {
+			t.Errorf("a released program does not know the part name %s", name)
+		}
 	}
 	again := t.TempDir()
 	if _, err := Generate(src, again); err != nil {
@@ -486,7 +491,7 @@ func TestDistEmbeddedNames(t *testing.T) {
 
 	t.Run("populated dist returns sorted package names without unpacking", func(t *testing.T) {
 		dir := t.TempDir()
-		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.zst"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.zst"]}` + "\n"
+		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.gz"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.gz"]}` + "\n"
 		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(index), 0o644); err != nil {
 			t.Fatal(err)
 		}

@@ -44,10 +44,10 @@ var embeddedDist = &dist{fsys: embedded, root: "dist"}
 const (
 	// indexFile names each package's parts: {"<package>": ["<part file>", ...]}.
 	indexFile = "index.json"
-	// partSuffix ends a part's file name, <directory>-<hash of its files>.tar.zst.
-	partSuffix = ".tar.zst"
-	// gzipSuffix ended it before parts were zstd. Generate still removes those from dist/.
-	gzipSuffix = ".tar.gz"
+	// partSuffix ends a part's file name, <directory>-<hash of its files>.tar.gz. The name says gzip and the content is
+	// zstd, on purpose. Every released program looks for this name inside a new program before it installs it
+	// (update.CheckRuntimePackages) and refuses one that has none, so another suffix would end updates from all of them.
+	partSuffix = ".tar.gz"
 	// partWindow is how far back a part's compression can refer: a whole package. No part needs more to unpack.
 	partWindow = MaxSize
 )
@@ -522,7 +522,7 @@ func clean(out string) error {
 	for _, e := range entries {
 		n := e.Name()
 		_, tree := allPackages()[compat.RuntimePackage(n)]
-		if n == indexFile || strings.HasSuffix(n, partSuffix) || strings.HasSuffix(n, gzipSuffix) || (tree && e.IsDir()) {
+		if n == indexFile || strings.HasSuffix(n, partSuffix) || (tree && e.IsDir()) {
 			if err := os.RemoveAll(filepath.Join(out, n)); err != nil {
 				return err
 			}
@@ -560,7 +560,8 @@ func byDirectory(files []File) []partFiles {
 }
 
 // pack is files as a zstd tar, sorted by path. Every header field that could vary between machines or runs is fixed: the
-// tar entries carry mode 0644, time 0 and no owner. One goroutine at one level gives the same bytes everywhere.
+// tar entries carry mode 0644, time 0 and no owner. One goroutine at one level gives the
+// same bytes on every run.
 func pack(files []File) ([]byte, error) {
 	sorted := append([]File(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })

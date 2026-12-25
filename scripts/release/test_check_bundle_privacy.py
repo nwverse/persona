@@ -741,6 +741,53 @@ class GoDependenciesTests(unittest.TestCase):
         code, output = self.scan(plain + b"\x1f\x8b\x08\x00" * 4, words=(word,))
         self.assertEqual(code, 0, output)
 
+    def zstd_frame(self, data):
+        if cbp.zstd is not None:
+            return cbp.zstd.compress(data, options={cbp.zstd.CompressionParameter.checksum_flag: 1})
+        command = shutil.which("zstd")
+        if not command:
+            self.skipTest("needs Python 3.14 or the zstd command")
+        return subprocess.run([command, "-cq19", "--check"], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+    def test_zstd_frames_in_a_binary_are_scanned_unpacked(self):
+        # The runtime packages' parts are zstd tars, whatever their name says (server/internal/runtimepkg).
+        def part(text):
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                info = tarfile.TarInfo("runtime-sdk/lib/runtime.js")
+                info.size = len(text.encode())
+                tar.addfile(info, io.BytesIO(text.encode()))
+            return self.zstd_frame(archive.getvalue())
+
+        key = "sk-" + "placeholder-key-that-is-not-real"
+        filler = "".join("%x;" % (i * 2654435761 % 2**32) for i in range(60000))
+        plain, long = part("const a = 1;\n" * 50), part("// " + key + " " + filler)
+        binary = b"\x7fELF\x00" * 64
+        cases = {"alone": part("export const key = '" + key + "'"), "inside a binary": binary + part("// " + key) + b"\x00junk" * 8,
+                 "after another frame": plain + part("// " + key), "after a constant that looks like one": cbp.ZSTD_MAGIC + b"\x00\x00" + binary + part("// " + key),
+                 "cut short": long[:len(long) // 2]}
+        readers = [("the library", cbp.zstd)] if cbp.zstd is not None else []
+        if shutil.which("zstd"):
+            readers.append(("the command", None))
+        for reader, library in readers:
+            for name, data in cases.items():
+                with self.subTest(reader=reader, name=name), patch.object(cbp, "zstd", library):
+                    self.assertNotIn(key.encode(), data)
+                    code, output = self.scan(data, words=(key,))
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("private value", output)
+                    self.assertNotIn(key, output)
+            with self.subTest(reader=reader, name="clean"), patch.object(cbp, "zstd", library):
+                code, output = self.scan(binary + plain + cbp.ZSTD_MAGIC * 3 + b"\x00" * 40, words=(key,))
+                self.assertEqual(code, 0, output)
+        # Nothing to unpack it with: the file fails, it is not passed over.
+        with patch.object(cbp, "zstd", None), patch.object(cbp.shutil, "which", return_value=None):
+            code, output = self.scan(binary + plain, words=(key,))
+            self.assertNotEqual(code, 0)
+            self.assertIn("zstd frame nothing here can unpack", output)
+            code, output = self.scan(binary, words=(key,))
+            self.assertEqual(code, 0, output)
+
     def test_app_accepts_only_the_exact_configured_public_relay_url(self):
         relay = "https://relay.example.test/relay"
         config = {"app": {"push_relay": relay}}
