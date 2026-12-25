@@ -292,8 +292,6 @@ type PromptQuestion struct {
 type Prompt struct {
 	ItemID   string `json:"itemId"`
 	Revision int64  `json:"revision"`
-	// ObservedAt is when Orca wrote the request down (epoch ms), the same each time it is read.
-	ObservedAt int64 `json:"observedAt,omitempty"`
 	// AgentID is set for a subagent's prompt.
 	AgentID string `json:"agentId,omitempty"`
 	Body    struct {

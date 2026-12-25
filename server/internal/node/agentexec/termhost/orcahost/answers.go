@@ -26,7 +26,7 @@ const (
 type orcaAnswers struct {
 	runtime string    // the Orca it is known of (its runtime id); "" for none
 	inOrca  bool      // that one takes answers only in its own apps
-	asked   time.Time // when Orca was last asked and did not say: not again before orcaStatusMaxAge
+	asked   time.Time // non-zero when Orca was last asked and did not say: not again on that runtime before orcaStatusMaxAge
 }
 
 // takesAnswers reports whether the Orca running now takes the answer to a chat's request from here. Orca is asked once
@@ -37,17 +37,17 @@ func (b *Bridge) takesAnswers(ctx context.Context) bool {
 	b.mu.Lock()
 	known := b.answers
 	b.mu.Unlock()
-	if id != "" && known.runtime == id {
+	if id != "" && known.runtime == id && known.asked.IsZero() {
 		return !known.inOrca
 	}
-	if time.Since(known.asked) < orcaStatusMaxAge {
+	if known.runtime == id && !known.asked.IsZero() && b.now().Sub(known.asked) < orcaStatusMaxAge {
 		return true
 	}
 	takes, err := b.c.TakesAnswers(ctx)
 	switch {
 	case err != nil:
 		b.mu.Lock()
-		b.answers = orcaAnswers{asked: time.Now()}
+		b.answers = orcaAnswers{runtime: b.c.RuntimeID(), asked: b.now()}
 		b.mu.Unlock()
 		return true
 	case !takes:
@@ -62,16 +62,20 @@ func (b *Bridge) takesAnswers(ctx context.Context) bool {
 
 // answersInOrca notes that the Orca running now takes answers only in its own apps.
 func (b *Bridge) answersInOrca() {
-	b.logf("orca bridge: this Orca takes the answer to a chat's request only in its own apps: requests are shown to read")
+	id := b.c.RuntimeID()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.answers = orcaAnswers{runtime: b.c.RuntimeID(), inOrca: true}
+	already := id != "" && b.answers.runtime == id && b.answers.inOrca && b.answers.asked.IsZero()
+	b.answers = orcaAnswers{runtime: id, inOrca: true}
+	b.mu.Unlock()
+	if !already {
+		b.logf("orca bridge: this Orca takes the answer to a chat's request only in its own apps: requests are shown to read")
+	}
 }
 
-// readAgain has a's card to read, which ended after being up for this long, put up again under the next id while Orca
+// readAgain has a's card to read, which ended at now after being up for up, put up again under the next id while Orca
 // still waits; one that keeps ending at once is left alone.
-func (a *orcaAsk) readAgain(up time.Duration) {
-	at := time.Now()
+func (a *orcaAsk) readAgain(up time.Duration, now time.Time) {
+	at := now
 	if a.atOnce++; up >= orcaReadLong {
 		a.atOnce = 0
 	} else if a.atOnce >= orcaReadTries {

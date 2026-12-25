@@ -20,13 +20,11 @@ import (
 )
 
 const (
-	// waitingSince is when Orca wrote the request below down.
-	waitingSince = 1793850000000
 	// aBashRequest is a chat's request to run a command.
-	aBashRequest = `[{"itemId":"it-1","revision":2,"observedAt":1793850000000,"body":{"kind":"approval","title":"Allow Bash?",
+	aBashRequest = `[{"itemId":"it-1","revision":2,"body":{"kind":"approval","title":"Allow Bash?",
 "detail":"{\"command\":\"rm -rf build\"}","options":[{"id":"allow","label":"Allow"},{"id":"deny","label":"Deny"}],"resolution":{"state":"pending"}}}]`
 	// twoQuestions is one request that asks two things.
-	twoQuestions = `[{"itemId":"q-1","revision":1,"observedAt":1793850000000,"body":{"kind":"question","options":[],"questions":[
+	twoQuestions = `[{"itemId":"q-1","revision":1,"body":{"kind":"question","options":[],"questions":[
 {"id":"a","question":"Which tests?","multiSelect":true,"options":[{"id":"u","label":"Unit"},{"id":"e","label":"E2E","description":"the slow ones"}]},
 {"id":"b","question":"Where?","multiSelect":false,"options":[{"id":"s","label":"staging"}]}],"resolution":{"state":"pending"}}}]`
 )
@@ -34,8 +32,9 @@ const (
 // chatsLocal lists the fake's chats as they are.
 type chatsLocal struct{ startLocal }
 
-func (chatsLocal) NoteChat(orca, _, _, title string, _ Worktree, updated int64, _ time.Time) (string, string, int64) {
-	return "persona-of-" + orca, title, updated
+func (chatsLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
+	e.Persona = "persona-of-" + e.Orca
+	return e
 }
 
 func (chatsLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _ map[string]string, _ map[string]bool, _ time.Time) []*orcawire.SessionRow {
@@ -188,15 +187,15 @@ func onlyInOrca(t *testing.T) *orcaisotest.Chats {
 	return o
 }
 
-// A request of an Orca that takes answers only in its own apps is one card to read from the start, with the time Orca
-// has for it; Orca is asked once who may answer. The card goes when the request was answered in Orca.
+// A request of an Orca that takes answers only in its own apps is one card to read from the start; Orca is asked once
+// who may answer. The card goes when the request was answered in Orca.
 func TestOrcaRequestOnlyOrcaAnswersIsACardToRead(t *testing.T) {
 	o := onlyInOrca(t)
 	o.Set("blocked", aBashRequest)
 	h := runCards(t, o)
 	ix := h.card(1)
 	if !ix.TerminalOnly || ix.AnswerIn != proto.AnswerAppOrca || !ix.AnsweredElsewhere() || ix.Kind != proto.IxPermission ||
-		ix.ToolName != "Bash" || ix.Summary != "rm -rf build" || !ix.CreatedAt.Equal(time.UnixMilli(waitingSince)) {
+		ix.ToolName != "Bash" || ix.Summary != "rm -rf build" {
 		t.Fatalf("card %+v", ix)
 	}
 	if asked := o.Fake.Count("agentSession.respondToApproval"); asked != 1 || h.answers() != 0 {
@@ -260,7 +259,8 @@ func TestOrcaRefusedAnswerTeachesTheBridge(t *testing.T) {
 	}
 }
 
-// The hub went away under a card to read: it is asked again under its id and its time, so the hub goes on with it.
+// The hub went away under a card to read: it is asked again under its id, so the node's CardTimes keeps its first
+// creation time and the hub goes on with it.
 func TestOrcaCardToReadSurvivesTheHub(t *testing.T) {
 	saved := orcaAskRetry
 	orcaAskRetry = 10 * time.Millisecond
@@ -270,8 +270,8 @@ func TestOrcaCardToReadSurvivesTheHub(t *testing.T) {
 	h := runCards(t, o)
 	first := h.card(1)
 	h.end(1, proto.Resolution{}, errors.New("node going away"))
-	if again := h.card(2); again.ID != first.ID || !again.CreatedAt.Equal(first.CreatedAt) || h.takenBack(first.ID) {
-		t.Fatalf("asked again as %s at %s, want %s at %s", again.ID, again.CreatedAt, first.ID, first.CreatedAt)
+	if again := h.card(2); again.ID != first.ID || h.takenBack(first.ID) {
+		t.Fatalf("asked again as %s, want %s", again.ID, first.ID)
 	}
 	// Ended by the hub although nobody can hand it back (an id it has ended before): put up again under the next id.
 	h.end(2, proto.Resolution{Dismiss: true}, nil)
@@ -282,17 +282,18 @@ func TestOrcaCardToReadSurvivesTheHub(t *testing.T) {
 
 // A card to read is put up again when its time ran out, and left alone when it keeps ending at once.
 func TestOrcaCardToReadComesBackWhileItIsWanted(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	a := &orcaAsk{}
 	for i := 1; i < orcaReadTries; i++ {
-		if a.readAgain(time.Second); a.attempt != i || a.retryAt.IsZero() {
+		if a.readAgain(time.Second, now); a.attempt != i || a.retryAt.IsZero() {
 			t.Fatalf("ended at once %d times: %+v", i, a)
 		}
 		a.retryAt = time.Time{}
 	}
-	if a.readAgain(time.Second); a.attempt != orcaReadTries-1 || !a.retryAt.IsZero() {
+	if a.readAgain(time.Second, now); a.attempt != orcaReadTries-1 || !a.retryAt.IsZero() {
 		t.Fatalf("still put up after %d times: %+v", orcaReadTries, a)
 	}
-	if a.readAgain(24 * time.Hour); a.attempt != orcaReadTries || a.retryAt.After(time.Now()) || a.atOnce != 0 {
+	if a.readAgain(24*time.Hour, now); a.attempt != orcaReadTries || a.retryAt.After(now) || a.atOnce != 0 {
 		t.Fatalf("its time ran out: %+v", a)
 	}
 }

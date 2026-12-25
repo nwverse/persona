@@ -663,7 +663,7 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes b
 			live[key] = true
 			b.mu.Lock()
 			a := b.asks[key]
-			due := a == nil || !a.retryAt.IsZero() && !time.Now().Before(a.retryAt)
+			due := a == nil || !a.retryAt.IsZero() && !b.now().Before(a.retryAt)
 			if a != nil && a.toRead == takes { // who takes its answer was learned meanwhile: another card
 				if a.cancel != nil {
 					a.cancel()
@@ -707,9 +707,6 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 		b.logf("orca bridge: a %s request Persona cannot show (left to Orca)", p.Body.Kind)
 		return
 	}
-	if p.ObservedAt > 0 { // its time in Orca, so that the hub knows the card again after a restart
-		ix.CreatedAt = time.UnixMilli(p.ObservedAt).UTC()
-	}
 	askCtx, cancel := context.WithCancel(ctx)
 	b.mu.Lock()
 	mine.cancel, mine.retryAt = cancel, time.Time{}
@@ -730,9 +727,14 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 			change(mine)
 		}
 	}
-	up := time.Now()
+	up := b.now()
 	go func() {
-		defer cancel()
+		defer func() {
+			cancel()
+			b.mu.Lock()
+			mine.cancel = nil
+			b.mu.Unlock()
+		}()
 		var res proto.Resolution
 		err := b.peer.Call(askCtx, "interaction.create", interactionParams{Interaction: ix}, &res)
 		if askCtx.Err() != nil {
@@ -742,13 +744,13 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 			return
 		}
 		if err != nil {
-			again(func(a *orcaAsk) { a.retryAt = time.Now().Add(orcaAskRetry) })
+			again(func(a *orcaAsk) { a.retryAt = b.now().Add(orcaAskRetry) })
 			return
 		}
-		if res.Dismiss {
-			if toRead { // nobody can hand it back: it ran out, or the hub did not put it up
+		if res.Dismiss || toRead {
+			if toRead { // nobody can answer or hand it back: it ran out, or the hub did not put it up
 				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
-				again(func(a *orcaAsk) { a.readAgain(time.Since(up)) })
+				again(func(a *orcaAsk) { a.readAgain(b.now().Sub(up), b.now()) })
 			}
 			return // else handed back to the computer: Orca's own window answers it
 		}
@@ -768,7 +770,7 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 			case errors.As(err, &oe):
 				why = strings.TrimSpace(oe.Message)
 			}
-			again(func(a *orcaAsk) { a.failed, a.attempt, a.retryAt = why, a.attempt+1, time.Now() })
+			again(func(a *orcaAsk) { a.failed, a.attempt, a.retryAt = why, a.attempt+1, b.now() })
 		} else if ix.Kind == proto.IxPlan && res.Approve != nil && *res.Approve && orcaModes[res.Mode] != "" && res.ModeActor != nil {
 			_ = b.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: persona, From: from, To: res.Mode, Actor: res.ModeActor})
 		}
