@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,11 +88,15 @@ func TestOrcaIsolatedChatQueue(t *testing.T) {
 
 			got("one")
 			row(proto.StatusWorking)
-			for range 2 { // again, as after a lost answer: the same message
-				send("two", picture, `{"ok":true,"queued":true}`)
-			}
+			send("two", picture, `{"ok":true,"queued":true}`)
+			send("two", picture, `{"ok":true}`) // again, as after a lost answer: the node knows it
 			send("three", picture, `{"ok":true,"queued":true}`)
-			send("four", nil, `{"ok":true,"queued":true}`)
+			w := orcart.Write{SessionID: "persona-" + id, OperationID: orcart.OperationID(time.Now(), "four")}
+			for range 2 { // one the bridge did not send; Orca too keeps one message of an operation sent again
+				if queued, err := o.Client.SendChat(isoCtx(t), w, "four", nil, false); err != nil || !queued {
+					t.Fatalf("a message behind the turn: queued %v, %v", queued, err)
+				}
+			}
 			row(proto.StatusWorking, "two", "three", "four")
 			call("session.queue.edit", map[string]any{"keep": []int{2, 1}},
 				`{"queue":["two","three","four"],"images":[[{"mime":"image/png","data":"`+isoPicture+`"}],[{"mime":"image/png","data":"`+isoPicture+`"}],null]}`)
