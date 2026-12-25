@@ -246,6 +246,32 @@ describe("FullFeed and the hub link", () => {
     feed.dispose();
   });
 
+  it("reopens after herdr_end on hub hello and acknowledges the new output", async () => {
+    const { feed, id, term } = await liveFeed();
+    term.deferCallbacks = true;
+    deliver("herdr_data", { id, data: btoa("tail") });
+    deliver("herdr_end", { id });
+    term.flushCallbacks();
+    vi.advanceTimersByTime(300);
+    expect(hub.sent.filter((m) => m.type === "herdr_ack")).toHaveLength(0);
+
+    // After end the id is empty and the status is not live, so hello's reset branch is skipped;
+    // begin() opens a replacement view and the writer must accept its output.
+    hub.sent.length = 0;
+    deliver("hello", {});
+    const next = opens()[0]!.id;
+    expect(next).not.toBe(id);
+    deliver("herdr_state", { id: next, cols: 80, rows: 24 });
+    deliver("herdr_data", { id: next, data: btoa("fresh") });
+    term.flushCallbacks();
+    vi.advanceTimersByTime(300);
+    const acks = hub.sent.filter((m) => m.type === "herdr_ack");
+    expect(acks.length).toBeGreaterThan(0);
+    expect(acks.at(-1)?.bytes).toBe(5);
+
+    feed.dispose();
+  });
+
   it("leaves a live view alone while the link stays up, and stops checking once disposed", async () => {
     const { feed } = await liveFeed();
     vi.advanceTimersByTime(5000);

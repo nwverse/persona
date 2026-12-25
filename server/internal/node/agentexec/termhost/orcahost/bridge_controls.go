@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -227,7 +228,7 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		if cursor != nil {
 			dir = "before"
 		}
-		page, err := b.c.Journal(ctx, orca, dir, cursor, orcaItemsMax)
+		page, err := b.c.Journal(ctx, orca, dir, cursor, journalRows)
 		if err != nil {
 			return nil, orcaWriteErr(err)
 		}
@@ -239,8 +240,8 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		items := page.Items
 		slices.SortFunc(items, func(a, b orcart.JournalItem) int { return cmp.Compare(b.Sequence, a.Sequence) })
 		for _, it := range items {
-			if it.Body.Kind == "message" && it.Body.Role == "user" {
-				users = append(users, message{it.ItemID, orcaSquash(orcaUserText(it.Body))})
+			if text, ok := promptText(it); ok {
+				users = append(users, message{it.ItemID, orcaSquash(text)})
 			}
 		}
 		if !page.HasOlder || len(items) == 0 {
@@ -279,15 +280,21 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
 }
 
-// orcaUserText is a user message's words as the user wrote them: its text blocks, one after another.
-func orcaUserText(body orcart.JournalBody) string {
+// promptText is the message to the agent a user row is, its texts one after another as the chat shows them. ok is false
+// for a row that is none and that the apps do not count either: a command, a compaction Orca ran on its own, a
+// subagent's row. A picture alone is a message without words.
+func promptText(row orcart.JournalItem) (text string, ok bool) {
+	if row.Body.Role != journalwire.RoleUser || row.AgentID != "" {
+		return "", false
+	}
 	var parts []string
-	for _, b := range body.Blocks {
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			parts = append(parts, b.Text)
+	for _, it := range chatItems([]orcart.JournalItem{row}, itemOptions{}) {
+		if it.Role == "user" && it.Kind == proto.KindText {
+			parts = append(parts, it.Text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	picture := slices.ContainsFunc(row.Body.Blocks, func(b orcart.JournalBlock) bool { return b.Type == journalwire.BlockImage })
+	return strings.Join(parts, "\n"), picture || len(parts) > 0
 }
 
 // orcaSquash is text with each run of white space as one space: a message as the app shows it (its transcript's or
