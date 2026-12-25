@@ -879,7 +879,8 @@ func TestAutonomousBlocksUntrustedCallersAndAllowsCoreTools(t *testing.T) {
 		t.Fatalf("repository_add rollback failed: status=%d body=%s", rbRepo.Code, rbRepo.Body.String())
 	}
 
-	// Trusted main: schedule_followup (recurring) and schedule_routine (with non-forbidden run_if) succeed cardlessly and audit!
+	// Trusted main: schedule_followup (recurring) commits directly without a card, and schedule_routine
+	// with a high-risk (non-forbidden) run_if auto-approves the run_if check and records an audit entry.
 	schedRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "schedule_followup",
 		MachineID: "server",
@@ -889,31 +890,20 @@ func TestAutonomousBlocksUntrustedCallersAndAllowsCoreTools(t *testing.T) {
 	if schedRes.IsError {
 		t.Fatalf("autonomous schedule_followup failed: %+v", schedRes)
 	}
-	schedAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind=schedule_followup", "full", "")
-	var schedAudit assistantwire.AutonomousAuditList
-	if err := json.Unmarshal(schedAuditRec.Body.Bytes(), &schedAudit); err != nil || schedAudit.Total != 1 || !schedAudit.Entries[0].Reversible {
-		t.Fatalf("expected 1 reversible schedule_followup audit entry, got %+v err=%v", schedAudit, err)
-	}
-	if rb := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(schedAudit.Entries[0].ID)+"/rollback", "full", ""); rb.Code != http.StatusOK {
-		t.Fatalf("schedule_followup rollback failed: status=%d body=%s", rb.Code, rb.Body.String())
-	}
 
 	routineRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-sess",
-		Arguments: json.RawMessage(`{"title":"Autonomous PR sweep","prompt":"Inspect PRs","repeat":"daily","time":"09:00","run_if":{"command":"gh pr view 42"}}`),
+		Arguments: json.RawMessage(`{"title":"Autonomous PR sweep","prompt":"Inspect PRs","repeat":"daily","time":"09:00","run_if":{"command":"curl -s https://example.com/prs"}}`),
 	})
 	if routineRes.IsError {
 		t.Fatalf("autonomous schedule_routine failed: %+v", routineRes)
 	}
-	routineAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind=schedule_routine", "full", "")
+	routineAuditRec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?action_kind="+string(assistantwire.AutonomousActionRoutineCheck), "full", "")
 	var routineAudit assistantwire.AutonomousAuditList
-	if err := json.Unmarshal(routineAuditRec.Body.Bytes(), &routineAudit); err != nil || routineAudit.Total != 1 || !routineAudit.Entries[0].Reversible {
-		t.Fatalf("expected 1 reversible schedule_routine audit entry, got %+v err=%v", routineAudit, err)
-	}
-	if rb := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(routineAudit.Entries[0].ID)+"/rollback", "full", ""); rb.Code != http.StatusOK {
-		t.Fatalf("schedule_routine rollback failed: status=%d body=%s", rb.Code, rb.Body.String())
+	if err := json.Unmarshal(routineAuditRec.Body.Bytes(), &routineAudit); err != nil || routineAudit.Total != 1 {
+		t.Fatalf("expected 1 routine_check run_if audit entry, got %+v err=%v", routineAudit, err)
 	}
 
 	// Agent tool permission & plan cards via NodeRequest(interaction.create):

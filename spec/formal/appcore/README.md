@@ -12,8 +12,8 @@ Rust tests. It reuses the shared L1 harness in `spec/formal/harness/` directly
 any harness code. The JSONL traces are emitted by real calls to the production
 `SyncDriver` API and checked against the TLC transition graph.
 
-- Checker: TLC `tla2tools.jar` **v1.8.0** (official release), SHA-256
-  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89` on
+- Checker: TLC `tla2tools.jar` **v1.7.4** (official release), SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` on
   OpenJDK 21.0.13.1 (tested on an Apple M1 Max).
 - Lane: local opt-in only, invoked by
   `bash scripts/ci/verify_formal_appcore.sh`. It is not wired into any hosted

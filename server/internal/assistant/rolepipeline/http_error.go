@@ -15,6 +15,8 @@ var ErrOff = errors.New("collaboration roles are off")
 // WriteHTTPError writes the stable error code for a pipeline request failure.
 func WriteHTTPError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrTaskFactsUnavailable):
+		apierr.WriteCode(w, http.StatusServiceUnavailable, "pipeline_projection_unavailable", err)
 	case errors.Is(err, ErrOff):
 		apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", err)
 	case errors.Is(err, ErrNotFound):

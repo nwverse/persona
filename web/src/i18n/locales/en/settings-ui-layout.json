@@ -570,6 +570,8 @@
   "item_messages_collab_next_round_desc": "Decide on another round when everyone at a roundtable has spoken.",
   "item_messages_collab_chair_advice": "Chair’s Suggestion",
   "item_messages_collab_chair_advice_desc": "Ask the chair whether another round is worth it.",
+  "item_messages_collab_result_links": "Result Links",
+  "item_messages_collab_result_links_desc": "Link a roundtable’s result to a to-do or decision card.",
   "item_messages_new_collab": "New Collaboration Group",
   "item_messages_new_collab_desc": "Start a new multi-agent collaboration group.",
   "item_messages_pin": "Pin Conversation",

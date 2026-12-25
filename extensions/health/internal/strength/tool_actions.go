@@ -231,43 +231,41 @@ func (s *Strength) toolSaveExercise(ctx context.Context, req ToolRequest) (ToolO
 			return ToolOutcome{}, ErrToolInvalidID
 		}
 		id := ExerciseID(strings.ToLower(req.ID))
-		current, getErr := s.store.Exercise(ctx, id)
-		if getErr != nil {
-			return ToolOutcome{}, getErr
+		// Only the fields explicitly supplied in this request are patched onto
+		// the latest row inside the store's CAS loop. A missing pointer/slice
+		// leaves the stored value untouched; an explicit empty string/list clears
+		// it, matching the legacy tool contract. Re-merging on each retry keeps
+		// concurrent partial updates from overwriting one another.
+		patch := func(current Exercise) ExerciseInput {
+			input := ExerciseInput{
+				Name: current.Name, Aliases: current.Aliases,
+				PrimaryMuscles: current.PrimaryMuscles, SecondaryMuscles: current.SecondaryMuscles,
+				Equipment: current.Equipment, WeightRule: current.WeightRule, Setting: current.Setting,
+			}
+			if req.Name != nil {
+				input.Name = *req.Name
+			}
+			if req.Aliases != nil {
+				input.Aliases = req.Aliases
+			}
+			if req.Primary != nil {
+				input.PrimaryMuscles = req.Primary
+			}
+			if req.Secondary != nil {
+				input.SecondaryMuscles = req.Secondary
+			}
+			if req.Equipment != nil {
+				input.Equipment = *req.Equipment
+			}
+			if req.WeightRule != nil {
+				input.WeightRule = *req.WeightRule
+			}
+			if req.Setting != nil {
+				input.Setting = *req.Setting
+			}
+			return input
 		}
-		if current == nil || current.DeletedAt != nil {
-			return ToolOutcome{}, ErrNotFound
-		}
-		// Merge only fields explicitly supplied. A missing pointer/slice keeps the
-		// stored value; an explicit empty string/list clears it, matching the
-		// legacy tool contract.
-		input = ExerciseInput{
-			Name: current.Name, Aliases: current.Aliases,
-			PrimaryMuscles: current.PrimaryMuscles, SecondaryMuscles: current.SecondaryMuscles,
-			Equipment: current.Equipment, WeightRule: current.WeightRule, Setting: current.Setting,
-		}
-		if req.Name != nil {
-			input.Name = *req.Name
-		}
-		if req.Aliases != nil {
-			input.Aliases = req.Aliases
-		}
-		if req.Primary != nil {
-			input.PrimaryMuscles = req.Primary
-		}
-		if req.Secondary != nil {
-			input.SecondaryMuscles = req.Secondary
-		}
-		if req.Equipment != nil {
-			input.Equipment = *req.Equipment
-		}
-		if req.WeightRule != nil {
-			input.WeightRule = *req.WeightRule
-		}
-		if req.Setting != nil {
-			input.Setting = *req.Setting
-		}
-		exercise, err = s.UpdateExercise(ctx, id, input)
+		exercise, err = s.UpdateExercise(ctx, id, patch)
 		if err != nil {
 			if errors.Is(err, ErrExerciseNameExists) {
 				return ToolOutcome{}, fmt.Errorf("exercise already exists: %s", req.ID)
