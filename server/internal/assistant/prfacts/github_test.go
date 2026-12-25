@@ -416,7 +416,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go archguard Delta Gate",
 			wantFailingID:   100,
 			wantFailingCnt:  1,
-			wantDigest:      "go archguard delta gate",
+			wantDigest:      "go archguard delta gate:cancelled",
 		},
 		{
 			name: "mixed checks report only the genuinely failing check",
@@ -442,7 +442,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go Tests",
 			wantFailingID:   200,
 			wantFailingCnt:  1,
-			wantDigest:      "go tests",
+			wantDigest:      "go tests:cancelled",
 		},
 		{
 			name: "newer skipped run does not supersede older executed cancelled run",
@@ -454,7 +454,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go Tests",
 			wantFailingID:   100,
 			wantFailingCnt:  1,
-			wantDigest:      "go tests",
+			wantDigest:      "go tests:cancelled",
 		},
 		{
 			name: "newer skipped run supersedes never-ran cancelled run",
@@ -698,8 +698,8 @@ func TestReadGitHubChecksTimedOutJobNotHiddenBySameNamedJobInOtherWorkflow(t *te
 				t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
 			}
 			fc := got.FailingCheck()
-			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build" {
-				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build", got.Checks(), fc.Name(), fc.Digest())
+			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build:cancelled" {
+				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build:cancelled", got.Checks(), fc.Name(), fc.Digest())
 			}
 		})
 	}
@@ -986,10 +986,10 @@ func TestReadGitHubChecksCancelledToRerunFailureReplay(t *testing.T) {
 		checks, digest, conclusion string
 		count                      int
 	}{
-		{"failure", "go tests", "cancelled", 1}, // first snapshot: only the cancelled run
-		{"pending", "", "", 0},                  // re-run in flight supersedes it; no failing check
-		{"failure", "go tests", "failure", 1},   // the re-run fails: same identity, new episode
-		{"success", "", "", 0},                  // a later re-run passes in the same suite: green again
+		{"failure", "go tests:cancelled", "cancelled", 1}, // first snapshot: only the cancelled run
+		{"pending", "", "", 0},                            // re-run in flight supersedes it; no failing check
+		{"failure", "go tests", "failure", 1},             // the re-run fails: real failure identity, new episode
+		{"success", "", "", 0},                            // a later re-run passes in the same suite: green again
 	}
 	for i, want := range cases {
 		phase.Store(int32(i))
@@ -1019,6 +1019,8 @@ func TestCIFailureEventIDEpisodeReplay(t *testing.T) {
 		episodeAt          time.Time
 	}{
 		{"first observation keeps base", "go tests", base, 0, "", time.Time{}},
+		{"cancelled digest is distinct from real failure", "go tests:cancelled", "checks:go tests:cancelled", 0, "", time.Time{}},
+		{"real failure digest stays historical base", "go tests", base, 0, "", time.Time{}},
 		{"armed episode is stable across polls", "go tests", base + "#" + suffix, 0, "", episode},
 		{"numeric id fallback keeps prefix", "", "check:9001#" + suffix, 9001, "", episode},
 		{"name fallback keeps prefix", "", "check:lint#" + suffix, 0, "lint", episode},
@@ -1058,5 +1060,93 @@ func TestFailureEpisodeAtReplay(t *testing.T) {
 				t.Fatalf("FailureEpisodeAt = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestReadGitHubChecksCancelledAndFailedRerunConsecutiveDigests locks the P1 identity split when the 10-minute
+// poll misses the in-flight pending state or the workflow lookup fails to supersede the cancelled run: the
+// cancelled snapshot carries the ":cancelled" digest and the genuine failed re-run the plain name digest, so the
+// routed event id changes without any non-failure aggregate snapshot in between.
+func TestReadGitHubChecksCancelledAndFailedRerunConsecutiveDigests(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	workflowFailure := func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	failedRerun := checkRunJSON(200, "Go Tests", "completed", "failure", "2026-12-26T10:05:00Z", "2026-12-26T10:12:00Z", 20, 2000)
+
+	first := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil, checkRunsPageJSON(1, cancelled))
+	if got := first.FailingCheck().Digest(); got != "go tests:cancelled" {
+		t.Fatalf("cancelled-only digest=%q, want go tests:cancelled", got)
+	}
+	second := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil, checkRunsPageJSON(1, failedRerun))
+	if got := second.FailingCheck().Digest(); got != "go tests" {
+		t.Fatalf("failed re-run digest=%q, want go tests", got)
+	}
+	if first.FailingCheck().Digest() == second.FailingCheck().Digest() {
+		t.Fatal("cancelled and genuine failure must not share a digest identity")
+	}
+}
+
+// TestReadGitHubChecksMixedCancelledAndFailedChecksReissueIdentity covers another way the aggregate Checks stays
+// "failure" continuously: A stays red while B is first cancelled and later really fails. The mixed digest changes.
+func TestReadGitHubChecksMixedCancelledAndFailedChecksReissueIdentity(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	workflowFailure := func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}
+	lintFailure := checkRunJSON(100, "lint", "completed", "failure", "2026-12-26T10:00:00Z", "2026-12-26T10:01:00Z", 10, 1000)
+	testCancelled := checkRunJSON(101, "test", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	testFailed := checkRunJSON(201, "test", "completed", "failure", "2026-12-26T10:05:00Z", "2026-12-26T10:12:00Z", 20, 2000)
+
+	cancelledPhase := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil,
+		checkRunsPageJSON(2, lintFailure, testCancelled))
+	if got := cancelledPhase.FailingCheck().Digest(); got != "lint,test:cancelled" {
+		t.Fatalf("mixed cancelled digest=%q, want lint,test:cancelled", got)
+	}
+	failedPhase := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil,
+		checkRunsPageJSON(2, lintFailure, testFailed))
+	if got := failedPhase.FailingCheck().Digest(); got != "lint,test" {
+		t.Fatalf("mixed real-failure digest=%q, want lint,test", got)
+	}
+}
+
+// TestReadGitHubChecksSameNamedFailuresFromDistinctProvidersCountedSeparately locks P2: two same-named failing runs
+// from different apps/workflows are two checks even though the name-only digest stays one stable key; a legacy
+// status with the same name is merged away without merging the two runs.
+func TestReadGitHubChecksSameNamedFailuresFromDistinctProvidersCountedSeparately(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	runA := `{"id":100,"name":"build","status":"completed","conclusion":"failure","app":{"id":1,"slug":"app-a"}}`
+	runB := `{"id":200,"name":"build","status":"completed","conclusion":"failure","app":{"id":2,"slug":"app-b"}}`
+	got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(2, runA, runB))
+	if fc := got.FailingCheck(); fc.Count() != 2 || fc.Digest() != "build" {
+		t.Fatalf("count=%d digest=%q, want 2 / build", fc.Count(), fc.Digest())
+	}
+
+	status := `{"state":"failure","total_count":1,"statuses":[{"id":9,"context":"build","state":"failure"}]}`
+	withStatus := readCheckRunsFixture(t, status, checkRunsPageJSON(2, runA, runB))
+	if fc := withStatus.FailingCheck(); fc.Count() != 2 || fc.Digest() != "build" {
+		t.Fatalf("with legacy status count=%d digest=%q, want 2 / build (status merged, runs kept)", fc.Count(), fc.Digest())
+	}
+}
+
+// TestReadGitHubChecksTruncatedCancelledDigest distinguishes an all-cancelled truncated page from a mixed one so a
+// later genuine failure after truncation still re-announces.
+func TestReadGitHubChecksTruncatedCancelledDigest(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	failure := checkRunJSON(200, "Lint", "completed", "failure", "2026-12-26T10:01:00Z", "2026-12-26T10:02:00Z", 10, 1000)
+
+	allCancelled := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}, nil, checkRunsPageJSON(3, cancelled))
+	if fc := allCancelled.FailingCheck(); fc.Digest() != "truncated:cancelled" || fc.Count() != 1 {
+		t.Fatalf("all-cancelled truncated: digest=%q count=%d, want truncated:cancelled / 1", fc.Digest(), fc.Count())
+	}
+	mixed := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}, nil, checkRunsPageJSON(3, failure, cancelled))
+	if fc := mixed.FailingCheck(); fc.Digest() != "truncated" || fc.Count() != 2 {
+		t.Fatalf("mixed truncated: digest=%q count=%d, want truncated / 2", fc.Digest(), fc.Count())
 	}
 }
