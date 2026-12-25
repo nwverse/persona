@@ -176,11 +176,49 @@ The first message for an eligible `task_plan` or `agent_start` dispatch includes
 
 `assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space, a known owner conversation, and a live non-sensitive project. Visitors and outward-facing conversations are excluded. Queries must pass privacy screening and fit in 256 bytes. Each task shares 20 attempts across sessions and restarts, including provider failures. The audit records time, task, returned IDs and duration.
 
-Omit `scope` for rules, shared memories and background in that order. Use `memory` for semantic search alone. The `projects` and `topics` scopes bypass memory. The host rechecks sources against live projects, topics and owner documents. Chat, person, mail and unverifiable imported references are excluded. Up to five whole memory results share 2 KiB of JSON. They are historical references and cannot authorize actions. An eligible lookup returns `memory_status` of `ok`, `empty` or `unavailable`. Failure leaves the rule paths intact. Disabled, denied or exhausted searches omit this field.
+Omit `scope` for rules, shared memories and background in that order. Use `memory` for semantic search alone. The `projects` and `topics` scopes bypass memory. The host rechecks sources against live projects, topics and owner documents. The host excludes chat, person and mail sources. A shared document must still carry the owner’s sharing grant. For imported Markdown, the provider must verify current sharing and deletion state on every scoped read. Up to five whole memory results share 2 KiB of JSON. They are historical references and cannot authorize actions. An eligible lookup returns `memory_status` of `ok`, `empty` or `unavailable`. Failure leaves the rule paths intact. Disabled, denied or exhausted searches omit this field.
 
 All three switches default to false and can also be changed with the corresponding unprefixed boolean fields in `PUT /api/v1/assistant`. With extended results enabled, eligible search responses also include `results` with `kind: "rule"` for published notes. The original `paths` array continues to contain paths that can be passed to the read tool. With all three switches off, the response retains its original shape and dispatch adds no notes block.
 
 Exclusions are case-insensitive. Directory paths are relative to the configured folder with slash separators. Extension exclusions match filename suffixes. The node skips symlink entries and applies its ordinary remote-file protections. The manager keeps no index or archive of these folders. Text returned to a conversation is subject to that conversation's normal history and model processing. Restart the manager after editing this configuration, and reconnect the conversation’s tools if they were already loaded. Removing an entry and restarting revokes subsequent knowledge-folder calls. The tools are off by default and unavailable when the knowledge base is disabled.
+
+## Long-term context injection inventory
+
+Keep this table current when adding a source. The audience comes from the authenticated turn or dispatch.
+The host checks the query before sending it to a configured engine. It assembles sections in delivery order,
+sharing a deduplication set across the conversation. A failed optional read leaves the local snapshot intact.
+
+| Recipient and source | Limit | When the primary is off |
+| --- | --- | --- |
+| Direct main conversation, private local working rules and general ledger | 8,192 bytes together, local first | Both remain available |
+| Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
+| Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
+| Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
+| Main conversation, automatic facts | Six candidates, three whole lines within 1,536 rendered bytes, 1.2 seconds shared with related entries | No primary call |
+| Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
+| Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
+| Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |
+| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 350 ms | No primary call |
+| Planned dispatch and direct starts, local entries | 1,536 bytes for facts plus standing budget | Legacy assembly |
+| Dispatch, project background, decisions and work notes | Project and decision limits, 8 KiB default for notes | Unchanged |
+| Inbox, general entries | 1,024 bytes | Legacy cache |
+| Explicit knowledge search | 6,144 JSON bytes in 1.5 seconds, two direct results and one inference per source | Lexical search |
+| Worker search and background | Five results in 2 KiB, 1.5 seconds, 20 attempts per task, background up to 8 KiB | Rules and enabled background |
+| Explicit decision recall | 3,072 bytes | Legacy recall |
+| Runtime instructions and local memory index | Writer policy disables automatic local memory | Original instructions |
+
+The Go SDK exposes `memory.entries` and optional `memory.retain`, `memory.forget` and asynchronous
+`memory.receipt`. Each version 2 read acknowledges the selected dataset. The host supplies `scope`
+as `owner`, `worker`, `space:<id>` or `guest:<id>`. A guest uses its current non-main space or an isolated
+`guest-` partition derived from the authenticated session. The installation must grant the partition.
+Guest reads never fall back to the owner's main space. A single bound knowledge project or topic supplies
+`topic` when query sharing is allowed. The main conversation has no topic filter. A topic never grants access.
+
+A primary cannot populate the shared standing cache. To keep a legacy provider for standing and Inbox,
+pin its installation, permission digest and dataset as a supplemental binding, grant the main space
+and enable `allow_legacy_pool`. Revocation invalidates cached entries. Dispatch checks eligibility before
+and after the provider responds. Only automatic main facts skip conversational filler and queries over
+2,048 bytes. All configured reads reject credential requests and private query text.
 
 ## Why files
 
