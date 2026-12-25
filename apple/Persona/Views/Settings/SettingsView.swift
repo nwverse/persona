@@ -910,11 +910,22 @@ struct PhoneDataView: View {
             model.registerPhone() // what the hub may call follows the switch
             #if os(iOS)
             if s == .location { BackgroundLocation.shared.apply() } // Location off: no Always session, no wakes (#13200)
+            if s == .health {
+                HealthSummaryObserver.shared.sync()
+                HealthSampleWatcher.shared.start()
+                model.workoutReports.syncObservation(for: model)
+            }
             #endif
         }
         guard on else {
             s.isEnabled = false
             enabled[s] = false
+            #if os(iOS)
+            if s == .health {
+                HealthBackgroundEligibility.shared.revokeActiveScope()
+                Task { await HealthOfflineCacheSync.shared.handleHealthSourceDisabled(model: model) }
+            }
+            #endif
             return
         }
         var st = statuses[s] ?? PhoneAuthorization.status(s)
@@ -928,6 +939,17 @@ struct PhoneDataView: View {
         if st.isUsable {
             s.isEnabled = true
             enabled[s] = true
+            #if os(iOS)
+            if s == .health, let link = model.hub {
+                HealthBackgroundEligibility.shared.recordHello(
+                    group: link.group,
+                    hubID: link.hello.hubID,
+                    features: link.currentFeatures,
+                    isActiveHub: true,
+                    isDemo: link.isDemo
+                )
+            }
+            #endif
             Haptics.tap()
         } else if st == .unavailable {
             s.isEnabled = false
@@ -1883,7 +1905,8 @@ extension View {
 /// width) a `NavigationLink(value:)`, which pushes the page. In the split (the iPad's Settings sheet), where the list is a
 /// column beside the page, a button that opens the page through `settingsPath` (`splitOpen`), as the Agents list's rows
 /// do: a value link there showed its page by the split's own selection, outside the path, and no row on that page
-/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set.
+/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set. The Bots page's rows
+/// that open an Agent's chat use it too (`PersonalAgentListView`): the Agent console has that page in a split's column.
 struct SettingsListLink<Value: Hashable, Label: View>: View {
     #if os(iOS)
     @Environment(\.splitOpen) private var splitOpen

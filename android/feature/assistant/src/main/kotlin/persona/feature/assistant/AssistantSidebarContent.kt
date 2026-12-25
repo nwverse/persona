@@ -352,12 +352,12 @@ fun AssistantSidebarContent(
     }
     val searchOn = management != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
     val openChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits) {
-        history.tagged(received.conversations.filter { !it.deleted && !it.archived && it.key !in archived && it.key !in history.deleted }.map {
+        history.tagged(received.conversations.filter { !it.deleted && !it.archived && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         })
     }
     val knownChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = received.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
+        val listed = received.conversations.filter { !it.deleted && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(openChats))).distinctBy { it.sessionId })
@@ -390,9 +390,9 @@ fun AssistantSidebarContent(
                     AssistantInfo.Launcher, AssistantInfo.Settings -> onAction(AssistantSidebarAction.Launcher)
                 } },
                 onNew = { onAction(AssistantSidebarAction.NewConversation) },
-                // The health space (docs/assistant/health.md): the Assistant page opens its newest chat or its new-chat page when module.health is active.
-                onHealth = if (demo || !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = hubConnected) ||
-                    (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
+                // The health space (docs/assistant/health.md, #41744): stays reachable even when module.health is off or
+                // disconnected so historical Health chats and permanent read-only Health records remain accessible.
+                onHealth = if (demo || (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
                     else ({ onAction(AssistantSidebarAction.Health) }),
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
@@ -404,7 +404,16 @@ fun AssistantSidebarContent(
                     }
                 }) else null,
                 onDelete = if (deleteSupported) ({ session: Session -> history.requestDelete(session) }) else null,
-                canDelete = { session -> conversationDeleteAllowed(session, deleteSupported, received.mainSession, received.backgroundSupervisor) },
+                canDelete = { session ->
+                    conversationDeleteAllowed(
+                        session = session,
+                        supported = deleteSupported,
+                        main = received.mainSession,
+                        builtIn = received.backgroundSupervisor,
+                        pinned = isConversationPinnedForDelete(session, received),
+                        leader = isConversationLeaderForDelete(session, received),
+                    )
+                },
                 onPin = if (management != null && !demo && received.conversationPinsSupported) ({ session: Session ->
                     mutations.togglePin(session, session.sessionId in groups.pinnedIds, received.conversationPins)
                 }) else null,
@@ -510,6 +519,8 @@ fun AssistantSidebarContent(
         customizedTagFilters = received.conversationTagFilters.customized,
         mainSession = received.mainSession,
         builtInSupervisor = received.backgroundSupervisor,
+        pinnedIds = groups.pinnedIds,
+        leaderIds = groups.leaderIds,
         deleteSupported = deleteSupported,
         onDeleted = onRetired,
         notice = { feedback?.notice(it, persona.core.designsystem.FeedbackStyle.Success) }, failure = ::failed)

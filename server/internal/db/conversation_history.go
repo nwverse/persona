@@ -354,6 +354,11 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				return err
 			}
 		}
+		if generationChanged || changed || p.Tail || p.ClearFloorSeq != nil {
+			if err := reconcileReactionsTx(ctx, tx, p, generationChanged, navClearFloor); err != nil {
+				return err
+			}
+		}
 		raw, err := json.Marshal(ranges)
 		if err != nil {
 			return err
@@ -461,7 +466,7 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 			return ErrConversationHistoryChanged
 		}
 		*checkpoint = version
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, logread.HistoryPageSQL(ctx, query), args...)
 		if err != nil {
 			return err
 		}

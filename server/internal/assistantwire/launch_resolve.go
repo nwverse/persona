@@ -69,6 +69,9 @@ type LaunchDraftInput struct {
 	PlanThen             string `json:"plan_then,omitempty"`
 	ReadonlyWork         bool   `json:"readonly_work,omitempty"`
 	Todo                 string `json:"todo_id,omitempty"`
+	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
+	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
+	ReadonlyElsewhere bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -168,39 +171,46 @@ type ReadonlyFallbackWire struct {
 	Reason    string `json:"reason"`
 }
 
+// ReadonlyFallbackOutsideRole is the Reason of a read-only launch on an Agent that is not one of its role's: none of
+// those enforces read-only on the computer. Preferred and Actual are then names for people.
+const ReadonlyFallbackOutsideRole = "role_cannot_enforce_readonly"
+
 // ResolvedLaunchWire is the single persisted and preflight-reused snapshot of launch.ResolvedLaunch.
 type ResolvedLaunchWire struct {
-	DelegatedReadScopes *DelegatedReadScopes  `json:"delegated_read_scopes,omitempty"`
-	Machine             wireids.MachineID     `json:"machine_id"`
-	Runtime             string                `json:"runtime"`
-	Agent               string                `json:"agent,omitempty"`
-	Channel             string                `json:"channel"`
-	Model               string                `json:"model,omitempty"`
-	Effort              string                `json:"effort,omitempty"`
-	WireModel           string                `json:"wire_model,omitempty"`
-	WireEffort          string                `json:"wire_effort,omitempty"`
-	Folded              bool                  `json:"folded,omitempty"`
-	Tier                proto.EdgeTier        `json:"tier,omitempty"`
-	Speed               string                `json:"speed,omitempty"`
-	Host                string                `json:"host,omitempty"`
-	Workdir             string                `json:"workdir,omitempty"`
-	Branch              string                `json:"branch,omitempty"`
-	Capability          string                `json:"capability"`
-	Outbound            string                `json:"outbound"`
-	PlanThen            string                `json:"plan_then,omitempty"`
-	LegacyLauncher      string                `json:"legacy_launcher,omitempty"`
-	LegacyMode          string                `json:"legacy_mode"`
-	ConfiguredMode      string                `json:"configured_mode,omitempty"`
-	ParentMachine       wireids.MachineID     `json:"parent_machine,omitempty"`
-	ParentSession       wireids.SessionID     `json:"parent_session,omitempty"`
-	Todo                string                `json:"todo_id,omitempty"`
-	Preset              string                `json:"preset,omitempty"`
-	RequestedPreset     string                `json:"requested_preset,omitempty"`
-	PresetDisplayName   string                `json:"preset_display_name,omitempty"`
-	ActualModel         string                `json:"actual_model,omitempty"`
-	ReadonlyFallback    *ReadonlyFallbackWire `json:"readonly_fallback,omitempty"`
-	Sources             LaunchSourcesWire     `json:"sources"`
-	Notices             []LaunchNoticeWire    `json:"notices,omitempty"`
+	DelegatedReadScopes *DelegatedReadScopes       `json:"delegated_read_scopes,omitempty"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	Machine             wireids.MachineID          `json:"machine_id"`
+	Runtime             string                     `json:"runtime"`
+	Agent               string                     `json:"agent,omitempty"`
+	Channel             string                     `json:"channel"`
+	Model               string                     `json:"model,omitempty"`
+	Effort              string                     `json:"effort,omitempty"`
+	WireModel           string                     `json:"wire_model,omitempty"`
+	WireEffort          string                     `json:"wire_effort,omitempty"`
+	Folded              bool                       `json:"folded,omitempty"`
+	Tier                proto.EdgeTier             `json:"tier,omitempty"`
+	Speed               string                     `json:"speed,omitempty"`
+	Host                string                     `json:"host,omitempty"`
+	Workdir             string                     `json:"workdir,omitempty"`
+	Branch              string                     `json:"branch,omitempty"`
+	Capability          string                     `json:"capability"`
+	Outbound            string                     `json:"outbound"`
+	PlanThen            string                     `json:"plan_then,omitempty"`
+	LegacyLauncher      string                     `json:"legacy_launcher,omitempty"`
+	LegacyMode          string                     `json:"legacy_mode"`
+	ConfiguredMode      string                     `json:"configured_mode,omitempty"`
+	ParentMachine       wireids.MachineID          `json:"parent_machine,omitempty"`
+	ParentSession       wireids.SessionID          `json:"parent_session,omitempty"`
+	Todo                string                     `json:"todo_id,omitempty"`
+	Preset              string                     `json:"preset,omitempty"`
+	RequestedPreset     string                     `json:"requested_preset,omitempty"`
+	PresetDisplayName   string                     `json:"preset_display_name,omitempty"`
+	ActualModel         string                     `json:"actual_model,omitempty"`
+	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
+	Sources             LaunchSourcesWire          `json:"sources"`
+	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
+	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	ReadonlyMode string `json:"readonly_mode,omitempty"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -349,9 +359,38 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 	return true
 }
 
+// WithReadonlyMode records the assistant policy without changing the other resolved choices.
+func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
+	r.ReadonlyMode = mode
+	return r
+}
+
+// PromptOnlyReadonly reports whether this resolved launch explicitly opted canonical Claude Code into
+// instructions-only read-only behavior. Empty, unknown, and non-Claude combinations stay fail closed.
+func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
+	return r.Capability == "readonly" && r.Runtime == "claude" && r.ReadonlyMode == "prompt"
+}
+
+// EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.
+func (r ResolvedLaunchWire) EnforcesReadonly() bool {
+	return r.Capability == "readonly" && !r.PromptOnlyReadonly()
+}
+
+// TaskEnforcesReadonly keeps a missing resolved snapshot fail closed and shares launch and card policy.
+func TaskEnforcesReadonly(readonly bool, r *ResolvedLaunchWire) bool {
+	return readonly && (r == nil || r.EnforcesReadonly())
+}
+
 // ApplyToParams writes r onto node session.start params (exec turn + legacy compat fields)
 // and returns the effective legacy launcher name for fingerprint stamping.
 func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported bool) string {
+	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
+	// bypassPermissions while the hub still holds a readonly ceiling. Clear stale markers before resumes too.
+	if r.EnforcesReadonly() {
+		params["enforce_readonly"] = true
+	} else {
+		delete(params, "enforce_readonly")
+	}
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if r.Runtime != "" {
 			params["exec"] = proto.ExecTurn{Spec: r.ExecSpec()}
@@ -388,14 +427,6 @@ func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported b
 		if _, set := params["permission_mode"]; !set {
 			params["permission_mode"] = r.LegacyMode
 		}
-	}
-	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
-	// bypassPermissions while the hub still holds a readonly ceiling. This independent boolean reaches the node's
-	// pre-execution hook and is never inferred from the mode (Y1).
-	if r.Capability == "readonly" {
-		params["enforce_readonly"] = true
-	} else {
-		delete(params, "enforce_readonly")
 	}
 	if r.Workdir != "" {
 		if _, set := params["cwd"]; !set {

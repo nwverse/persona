@@ -120,6 +120,14 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
+A read-only stage never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
+computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
+apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
+(`instead_of`, `used`) and the task's reason line says who stands in for whom. Parallel verification seats are not
+switched: they are there to differ. With no such Agent the stage does not start: its attempt has `not_started:
+"no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
+(`server/internal/assistant/models/readonly_elsewhere.go`).
+
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
 running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is

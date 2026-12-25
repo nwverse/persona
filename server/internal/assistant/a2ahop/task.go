@@ -3,6 +3,8 @@ package a2ahop
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,14 +71,6 @@ var (
 	ErrA2ALaunchDisabled = errA2ALaunchDisabled
 )
 
-type workflowBudgetAdmitter interface {
-	AdmitA2ALaunchBudget(ctx context.Context, from Ref, taskID string) error
-}
-
-type stopLossAdmitter interface {
-	AdmitA2AStopLoss(ctx context.Context, from, to Ref, launcher, model string) error
-}
-
 func a2aLaunchEffective(launch *Launch) (string, string) {
 	if launch == nil {
 		return "", ""
@@ -85,11 +79,6 @@ func a2aLaunchEffective(launch *Launch) (string, string) {
 		return cmp.Or(launch.Resolved.LegacyLauncher, launch.Launcher), cmp.Or(launch.Resolved.EffectiveModel(), launch.Model)
 	}
 	return launch.Launcher, launch.Model
-}
-
-type contentTaintPropagator interface {
-	PropagateA2ATaint(ctx context.Context, from Ref, extra *proto.ContentTaint, text string, sessionScoped bool) *proto.ContentTaint
-	RecordSessionContentTaint(machine, session string, ct *proto.ContentTaint)
 }
 
 type a2aStore interface {
@@ -126,6 +115,21 @@ type a2aSendOpts struct {
 	Interrupt       bool
 	// ConfirmPeer runs only for a new tool request to an existing session, with the resolved, sendable row.
 	ConfirmPeer func(proto.Session) error
+	// PrepareLaunch runs only for a new subagent launch after target validation, dedupe, and permission checks,
+	// outside the admission lock, to resolve the launch plan, grant delegated read scopes, and confirm with the user.
+	PrepareLaunch func(Device, *a2aLaunch) error
+}
+
+type a2aContinueOpts struct {
+	ExpectedTarget  *a2aRef
+	ExpectedContext string
+	CheckSendPolicy bool
+	Confirm         func(target a2aRef) error
+}
+
+type dispatchStart struct {
+	Store a2aStore
+	Task  *a2aTask
 }
 
 type a2aBody struct {
@@ -518,6 +522,27 @@ func (s *Engine) EnsureSpaceWorkdir(ctx context.Context, dev Device, space, cwd 
 	return nil
 }
 
+// commitNewTask is the single atomic A2A task creation boundary shared by A2AStart and AdmitDispatch.
+// It marshals the task body, creates the row (or resolves a concurrent same-request retry via CheckRetry),
+// and indexes subagent launches. createdNew reports whether this call persisted a brand-new row rather than
+// returning an idempotent retry.
+func (s *Engine) commitNewTask(ctx context.Context, st a2aStore, t *a2aTask, checkTo a2aRef, requestContext, checkText string, wake bool, launch *a2aLaunch, opts a2aSendOpts) (*a2aTask, bool, error) {
+	raw, err := json.Marshal(t.TaskBody)
+	if err != nil {
+		return nil, false, err
+	}
+	t.Body = raw
+	created, err := DecodeA2A(st.A2ACreate(ctx, t.A2ARow))
+	out, err := CheckRetry(created, err, checkTo, requestContext, checkText, wake, launch, opts)
+	if err != nil || out == nil {
+		return out, false, err
+	}
+	if out.Launch != nil {
+		s.recordA2ASubagent(out)
+	}
+	return out, out.ID == t.ID, nil
+}
+
 func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || contextID != "" && !relaypriority.ValidA2AID(contextID) {
 		return nil, errA2AInvalid
@@ -529,78 +554,127 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			return nil, err
 		}
 	}
+	if to == c.Ref {
+		return nil, errA2AInvalid
+	}
+	// Concurrent retries may share an approval. Compare only the context supplied by the caller.
+	requestContext := contextID
 	if launch != nil {
-		if _, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
+		explicitCallerCeiling := launch.CallerCeiling != ""
+		dev, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch)
+		if err != nil {
 			return nil, err
 		}
-		// Check for an idempotent retry BEFORE validating current launch toggle or caller permission,
-		// so a caller recovering from a lost launch reply is never blocked by later policy/mode changes.
+		requestedPermissionMode := launch.PermissionMode
+		// Check for an idempotent retry BEFORE validating current launch toggle, caller permission,
+		// model resolution, or user confirmation, so a caller recovering from a lost launch reply
+		// is never blocked by later policy/mode changes or re-prompted.
 		if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
-			return CheckRetry(old, err, to, contextID, text, wake, launch, opts)
+			return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
 		}
 		if !cfg.LaunchAllowed() {
 			return nil, errA2ALaunchDisabled
 		}
-		if launch.PermissionMode != "" {
-			var err error
-			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, launch.PermissionMode); err != nil {
+		if !explicitCallerCeiling {
+			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+		}
+		if requestedPermissionMode != "" {
+			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
 				return nil, err
 			}
 		}
-		if launch.CallerCeiling == "" {
-			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+		if opts.PrepareLaunch != nil {
+			if err := opts.PrepareLaunch(dev, launch); err != nil {
+				return nil, err
+			}
+			// Re-check for an idempotent retry before revalidating live launch policy so a
+			// concurrent caller that raced through PrepareLaunch for an already-committed
+			// request still gets its task back even if policy tightened afterward.
+			if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
+				return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
+			}
+			// PrepareLaunch may block waiting for user confirmation; revalidate launch
+			// enablement, target policy, caller ceiling, and launch permission mode against
+			// live state before acquiring the admission lock and committing.
+			liveCfg := s.A2AConfig(ctx)
+			if !cfg.LaunchAllowed() || !liveCfg.LaunchAllowed() {
+				return nil, errA2ALaunchDisabled
+			}
+			if liveCfg.Machines != nil && !s.A2AMachineAllowed(ctx, liveCfg, to.Machine) {
+				return nil, errA2AUnavailable
+			}
+			if _, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
+				return nil, err
+			}
+			if !explicitCallerCeiling {
+				launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+			}
+			if requestedPermissionMode != "" {
+				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
+					return nil, err
+				}
+			}
+			if err := s.checkResolvedLaunchCeiling(ctx, launch); err != nil {
+				return nil, err
+			}
+		}
+		s.admit.Lock()
+		defer s.admit.Unlock()
+		if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
+			return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
 		}
 		to.Session = newStartSessionID()
-		s.d.DispatchAdmitLock()
-		defer s.d.DispatchAdmitUnlock()
-	}
-	if to == c.Ref {
-		return nil, errA2AInvalid
-	}
-	if launch == nil && s.A2ATargetHiddenByPrivacy(ctx, c.Ref, to) {
-		return nil, errA2AUnavailable
-	}
-	if !s.A2AEndpointAllowed(ctx, cfg, to, launch != nil) {
-		if launch == nil {
-			return nil, s.A2AEndpointRefusal(ctx, cfg, to)
-		}
-		return nil, errA2AUnavailable
-	}
-	if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
-		return CheckRetry(old, err, to, contextID, text, wake, launch, opts)
-	}
-	var targetSess proto.Session
-	var taskID string
-	if launch == nil {
-		if c.Ref.Session != "" && !s.A2AAllowed(ctx, cfg, c.Ref) {
+		if !s.A2AEndpointAllowed(ctx, cfg, to, true) {
 			return nil, errA2AUnavailable
 		}
-		var err error
-		if targetSess, err = s.A2ASession(ctx, cfg, to); err != nil {
-			if errors.Is(err, errA2ANotFound) && s.A2ATargetMachineOffline(ctx, to) {
-				return nil, fmt.Errorf("%w: the receiving computer is offline", errA2AUnavailable)
-			}
-			return nil, err
-		}
-	} else {
 		if err := s.checkDispatchCapacity(ctx, c.Ref, time.Now(), dispatchlimit.SurfaceA2A); err != nil {
 			return nil, err
 		}
-		if sl, ok := s.d.(stopLossAdmitter); ok {
-			effLauncher, effModel := a2aLaunchEffective(launch)
-			if err := sl.AdmitA2AStopLoss(ctx, c.Ref, to, effLauncher, effModel); err != nil {
-				return nil, err
-			}
+		effLauncher, effModel := a2aLaunchEffective(launch)
+		if err := s.d.AdmitA2AStopLoss(ctx, c.Ref, to, effLauncher, effModel); err != nil {
+			return nil, err
 		}
-		taskID = randomHex(16)
-		if b, ok := s.d.(workflowBudgetAdmitter); ok {
-			if err := b.AdmitA2ALaunchBudget(ctx, c.Ref, taskID); err != nil {
-				return nil, err
-			}
+		taskID := randomHex(16)
+		if err := s.d.AdmitA2ALaunchBudget(ctx, c.Ref, taskID); err != nil {
+			return nil, err
 		}
+		alertMins := 0
+		if d := cfg.QueueAlertAfter(); d > 0 && wake && c.Ref.Session != "" {
+			alertMins = int(d / time.Minute)
+		}
+		ct := s.d.PropagateA2ATaint(ctx, c.Ref, nil, text, true)
+		t := a2aTask{A2ARow: db.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: randomHex(16),
+			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
+			TaskBody: a2aBody{Wake: wake, Launch: launch,
+				Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt,
+				PriorityQueue: cfg.PriorityQueueEnabled(), UrgentInterrupt: cfg.UrgentInterruptEnabled(), QueueAlertMinutes: alertMins,
+				ContentTaint: ct}}
+		t.Append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued})
+		out, createdNew, err := s.commitNewTask(ctx, st, &t, to, requestContext, text, wake, launch, opts)
+		if err == nil && createdNew {
+			s.A2ASignal()
+		}
+		return out, err
 	}
-	// Concurrent retries may share an approval. Compare only the context supplied by the caller.
-	requestContext := contextID
+	if s.A2ATargetHiddenByPrivacy(ctx, c.Ref, to) {
+		return nil, errA2AUnavailable
+	}
+	if !s.A2AEndpointAllowed(ctx, cfg, to, false) {
+		return nil, s.A2AEndpointRefusal(ctx, cfg, to)
+	}
+	if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
+		return CheckRetry(old, err, to, requestContext, text, wake, nil, opts)
+	}
+	if c.Ref.Session != "" && !s.A2AAllowed(ctx, cfg, c.Ref) {
+		return nil, errA2AUnavailable
+	}
+	targetSess, err := s.A2ASession(ctx, cfg, to)
+	if err != nil {
+		if errors.Is(err, errA2ANotFound) && s.A2ATargetMachineOffline(ctx, to) {
+			return nil, fmt.Errorf("%w: the receiving computer is offline", errA2AUnavailable)
+		}
+		return nil, err
+	}
 	if contextID == "" {
 		contextID = randomHex(16)
 	} else if rows, err := st.A2AList(ctx, c.Owner, to.Machine, to.Session, contextID, "", "", false, nil, 1); err != nil {
@@ -608,69 +682,128 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	} else if len(rows) == 0 {
 		return nil, errA2ANotFound
 	}
-	if launch == nil && opts.ConfirmPeer != nil {
+	if opts.ConfirmPeer != nil {
 		if err := opts.ConfirmPeer(targetSess); err != nil {
 			return nil, err
 		}
 	}
-	var initialReason string
-	var disconnected, hopAnswer bool
-	var hop int
-	if launch == nil {
-		now := s.a2aWakes.clock()
-		var err error
-		if hop, hopAnswer, err = s.A2ACheckHop(ctx, c.Ref, to); err != nil {
-			return nil, err
-		}
-		probe := a2aTask{
-			A2ARow:   db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
-			TaskBody: a2aBody{Wake: wake, Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt, UrgentInterrupt: cfg.UrgentInterruptEnabled()},
-		}
-		if initialReason, disconnected, err = s.A2APlanDelivery(ctx, &probe, targetSess, now); err != nil {
-			return nil, err
-		}
+	now := s.a2aWakes.clock()
+	hop, hopAnswer, err := s.A2ACheckHop(ctx, c.Ref, to)
+	if err != nil {
+		return nil, err
+	}
+	probe := a2aTask{
+		A2ARow:   db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
+		TaskBody: a2aBody{Wake: wake, Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt, UrgentInterrupt: cfg.UrgentInterruptEnabled()},
+	}
+	initialReason, disconnected, err := s.A2APlanDelivery(ctx, &probe, targetSess, now)
+	if err != nil {
+		return nil, err
 	}
 	alertMins := 0
 	if d := cfg.QueueAlertAfter(); d > 0 && wake && c.Ref.Session != "" {
 		alertMins = int(d / time.Minute)
 	}
-	if taskID == "" {
-		if sl, ok := s.d.(stopLossAdmitter); ok {
-			if err := sl.AdmitA2AStopLoss(ctx, c.Ref, to, cmp.Or(targetSess.Launcher, targetSess.Agent), targetSess.Model); err != nil {
-				return nil, err
-			}
-		}
-		taskID = randomHex(16)
+	if err := s.d.AdmitA2AStopLoss(ctx, c.Ref, to, cmp.Or(targetSess.Launcher, targetSess.Agent), targetSess.Model); err != nil {
+		return nil, err
 	}
-	var ct *proto.ContentTaint
-	if tp, ok := s.d.(contentTaintPropagator); ok {
-		ct = tp.PropagateA2ATaint(ctx, c.Ref, nil, text, launch != nil)
-	}
+	taskID := randomHex(16)
+	ct := s.d.PropagateA2ATaint(ctx, c.Ref, nil, text, false)
 	t := a2aTask{A2ARow: db.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: contextID,
 		TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
-		TaskBody: a2aBody{Wake: wake, Launch: launch, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer,
+		TaskBody: a2aBody{Wake: wake, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer,
 			Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt,
 			PriorityQueue: cfg.PriorityQueueEnabled(), UrgentInterrupt: cfg.UrgentInterruptEnabled(), QueueAlertMinutes: alertMins,
 			ContentTaint: ct}}
 	t.Append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued, DeliveryReason: initialReason})
-	t.Body, _ = json.Marshal(t.TaskBody)
-	created, err := DecodeA2A(st.A2ACreate(ctx, t.A2ARow))
-	out, err := CheckRetry(created, err, to, requestContext, text, wake, launch, opts)
-	if err == nil && out != nil {
-		if out.Launch != nil {
-			s.recordA2ASubagent(out)
-		} else if out.ID == t.ID {
-			if hopAnswer {
-				s.A2AConsumeHopAnswer(ctx, c.Ref.Session)
-			}
-			if out.Wake && c.Ref.Machine != "" && c.Ref.Session != "" && to.Session != "" {
-				// Retiring the sender's pending agent_send wait avoids a duplicate turn-end wake
-				// when an outside session replies directly through a2a_send (#16407).
-				s.dismissAgentSendReplyTarget(to.Session, SessionRef{MachineID: c.Ref.Machine, SessionID: c.Ref.Session}, s.a2aWakes.clock())
-			}
+	out, createdNew, err := s.commitNewTask(ctx, st, &t, to, requestContext, text, wake, nil, opts)
+	if err == nil && createdNew {
+		if hopAnswer {
+			s.A2AConsumeHopAnswer(ctx, c.Ref.Session)
 		}
+		if out.Wake && c.Ref.Machine != "" && c.Ref.Session != "" && to.Session != "" {
+			// Retiring the sender's pending agent_send wait avoids a duplicate turn-end wake
+			// when an outside session replies directly through a2a_send (#16407).
+			s.dismissAgentSendReplyTarget(to.Session, SessionRef{MachineID: c.Ref.Machine, SessionID: c.Ref.Session}, s.a2aWakes.clock())
+		}
+		s.A2ASignal()
 	}
 	return out, err
+}
+
+// AdmitDispatch answers a retry by requestID with its task, or admits a new dispatch_start launch
+// under the shared A2A admission lock and atomically commits its A2A task record with Delivery=sending.
+// Managers without an A2A store still enforce capacity, online, refusal, stop-loss and budget checks,
+// then return (nil, false, nil) so the legacy dispatch path continues.
+func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch, now time.Time, refused error, surface string) (*dispatchStart, bool, error) {
+	digest := sha256.Sum256([]byte(prompt))
+	launch.PromptHash = hex.EncodeToString(digest[:])
+	s.admit.Lock()
+	defer s.admit.Unlock()
+
+	st, storeErr := s.A2AStore()
+	caller := a2aSessionCaller(from)
+	if storeErr == nil && requestID != "" {
+		row, err := DecodeA2A(st.A2ARequest(ctx, caller.Owner, requestID))
+		if row != nil || err != nil {
+			cfg := s.A2AConfig(ctx)
+			if !s.A2AToolAllowed(ctx, cfg, from) || row != nil && !s.A2ATaskEndpointAllowed(ctx, cfg, row.Target(), row) {
+				return nil, false, errA2AUnavailable
+			}
+			launch.Dispatch, launch.Subagent = true, true
+			row, err = CheckRetry(row, err, a2aRef{Machine: target}, "", prompt, true, &launch)
+			return &dispatchStart{Store: st, Task: row}, true, err
+		}
+	}
+	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
+		return nil, false, err
+	}
+	if dev, ok := s.machineByName(ctx, target); !ok || !dev.Online && !dev.Reachable {
+		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
+	}
+	if refused != nil {
+		return nil, false, refused
+	}
+	var to a2aRef
+	if storeErr == nil {
+		to = a2aRef{Machine: target, Session: newStartSessionID()}
+		cfg := s.A2AConfig(ctx)
+		if !s.A2AToolAllowed(ctx, cfg, from) || !s.A2AEndpointAllowed(ctx, cfg, to, true) {
+			return nil, false, errA2AUnavailable
+		}
+		if requestID == "" {
+			requestID = randomHex(16)
+		}
+		if !relaypriority.ValidA2AID(requestID) {
+			return nil, false, errA2AInvalid
+		}
+	}
+	effLauncher, effModel := a2aLaunchEffective(&launch)
+	if err := s.d.AdmitA2AStopLoss(ctx, from, a2aRef{Machine: target}, effLauncher, effModel); err != nil {
+		return nil, false, err
+	}
+	taskID := randomHex(16)
+	if err := s.d.AdmitA2ALaunchBudget(ctx, from, taskID); err != nil {
+		return nil, false, err
+	}
+	if storeErr != nil {
+		// Managers without the A2A store retain the legacy dispatch path.
+		return nil, false, nil
+	}
+	launch.Dispatch, launch.Pending, launch.Subagent = true, true, true
+	attempted := time.Now().UTC()
+	ct := s.d.PropagateA2ATaint(ctx, from, nil, prompt, true)
+	task := a2aTask{
+		A2ARow: db.A2ARow{ID: taskID, Owner: caller.Owner, Request: requestID, Context: randomHex(16),
+			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: from.Machine, SourceSession: from.Session},
+		TaskBody: a2aBody{Wake: true, Launch: &launch, ContentTaint: ct},
+	}
+	task.Append(a2aEvent{ID: requestID, Kind: "message", Text: relaypriority.CleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: attempted})
+	row, createdNew, err := s.commitNewTask(ctx, st, &task, to, "", prompt, true, &launch, a2aSendOpts{})
+	if err != nil {
+		return nil, false, err
+	}
+	return &dispatchStart{Store: st, Task: row}, !createdNew, nil
 }
 
 func PermissionRank(mode string) (int, bool) { return relaypriority.PermissionRank(mode) }
@@ -686,6 +819,25 @@ func (s *Engine) A2ALaunchPermissionMode(ctx context.Context, caller a2aRef, req
 		return "", fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": requested, "ceiling": ceiling, "source": why}))
 	}
 	return mode, nil
+}
+
+// checkResolvedLaunchCeiling verifies that a launch plan resolved before user
+// confirmation still fits within the caller's refreshed live capability ceiling.
+func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaunch) error {
+	if launch == nil || launch.Resolved == nil || launch.CallerCeiling == "" {
+		return nil
+	}
+	exceeded := ""
+	if capLevel := strings.TrimSpace(launch.Resolved.Capability); capLevel != "" && !dispatchcap.Covers(launch.CallerCeiling, capLevel) {
+		exceeded = capLevel
+	} else if mode := strings.TrimSpace(launch.Resolved.LegacyMode); mode != "" && mode != "plan" && !dispatchcap.Covers(launch.CallerCeiling, dispatchcap.ModeRequiredCeiling(mode)) {
+		exceeded = mode
+	}
+	if exceeded == "" {
+		return nil
+	}
+	why := launchadapt.CeilingSourceText(string(s.lang(ctx)), launch.CallerCeilingSource).Text
+	return fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": exceeded, "ceiling": launch.CallerCeiling, "source": why}))
 }
 
 func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
@@ -804,10 +956,8 @@ func (s *Engine) A2AContinueWithPlan(ctx context.Context, t *a2aTask, id, text s
 	if err != nil || !changed {
 		return changed, err
 	}
-	if tp, ok := s.d.(contentTaintPropagator); ok {
-		if ct := tp.PropagateA2ATaint(ctx, t.Source(), nil, text, t.Launch != nil); ct.Active() {
-			t.ContentTaint = proto.MergeContentTaint(t.ContentTaint, ct)
-		}
+	if ct := s.d.PropagateA2ATaint(ctx, t.Source(), nil, text, t.Launch != nil); ct.Active() {
+		t.ContentTaint = proto.MergeContentTaint(t.ContentTaint, ct)
 	}
 	if reason != "" {
 		t.Events[len(t.Events)-1].DeliveryReason = reason
@@ -816,6 +966,106 @@ func (s *Engine) A2AContinueWithPlan(ctx context.Context, t *a2aTask, id, text s
 		t.Disconnected = true
 	}
 	return true, nil
+}
+
+// A2AContinueTask is the unified dedupe, policy, one-shot confirmation, atomic CAS commit, and
+// post-commit signal boundary for continuing an existing A2A task from either a2a_send or HTTP RPC.
+func (s *Engine) A2AContinueTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, taskID, id, text string, opts a2aContinueOpts) (*a2aTask, error) {
+	if opts.ExpectedTarget != nil && !relaypriority.ValidA2AID(taskID) {
+		return nil, errA2AInvalid
+	}
+	t, err := s.A2AGet(ctx, st, cfg, c, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if t.Owner != c.Owner || (opts.ExpectedTarget != nil && t.Target() != *opts.ExpectedTarget) {
+		return nil, errA2ANotFound
+	}
+	if opts.ExpectedContext != "" && opts.ExpectedContext != t.Context {
+		return nil, errA2AInvalid
+	}
+	if t.State == a2aInput && relaypriority.ValidA2AID(id) && relaypriority.ValidA2AText(text) &&
+		!slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
+		// An answer that would be sent, not a retry of one already sent (Continue).
+		if opts.CheckSendPolicy {
+			if err := s.a2aCanSendMessage(ctx, c.Ref, t.Target(), text); err != nil {
+				return nil, err
+			}
+		}
+		if opts.Confirm != nil {
+			if err := opts.Confirm(t.Target()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	committed := false
+	out, err := s.A2AMutate(ctx, st, cfg, c, taskID, func(cur *a2aTask) (bool, error) {
+		if cur.Owner != c.Owner || (opts.ExpectedTarget != nil && cur.Target() != *opts.ExpectedTarget) {
+			return false, errA2ANotFound
+		}
+		if opts.ExpectedContext != "" && opts.ExpectedContext != cur.Context {
+			return false, errA2AInvalid
+		}
+		if opts.CheckSendPolicy {
+			if err := s.a2aCanSendMessage(ctx, c.Ref, cur.Target(), text); err != nil {
+				return false, err
+			}
+		}
+		changed, err := s.A2AContinueWithPlan(ctx, cur, id, text)
+		if err == nil {
+			committed = changed
+		}
+		return changed, err
+	})
+	if err == nil && committed {
+		s.A2ASignal()
+	}
+	return out, err
+}
+
+// Report records a recipient's progress or status report on t, clearing any in-flight or queued
+// message receipt as appropriate and enforcing idempotency by event id.
+func Report(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
+	if sender != t.Target() {
+		return false, errA2ANotFound
+	}
+	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) {
+		return false, errA2AInvalid
+	}
+	kind := "status"
+	switch state {
+	case "progress":
+		kind, state = "progress", ""
+	case a2aInput, a2aComplete, a2aFailed:
+	default:
+		return false, fmt.Errorf("%w: state must be progress, input_required, completed or failed", errA2AInvalid)
+	}
+	ev := Return(t, a2aEvent{ID: id, Kind: kind, State: state, Text: text})
+	if !slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
+		for i := len(t.Events) - 1; i >= 0; i-- {
+			e := &t.Events[i]
+			if e.Kind != "message" {
+				continue
+			}
+			// A report from the verified recipient can arrive ahead of the send's acknowledgment.
+			if e.Delivery == a2aSending || e.Delivery == a2aUncertain {
+				e.Delivery = a2aDelivered
+				t.DiscardStaleQueueAlert()
+			}
+			if e.Delivery == a2aQueued && relaypriority.A2ATerminal(state) {
+				// A verified recipient may clear undelivered work. Do not
+				// fabricate a receipt or leave its input eligible for delivery.
+				e.Delivery = a2aDiscarded
+			} else if e.Delivery != a2aDelivered {
+				return false, fmt.Errorf("%w: request is still queued; report failed or completed to clear it", errA2AInvalid)
+			}
+			if t.State == a2aSubmitted && kind == "progress" {
+				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+			}
+			break
+		}
+	}
+	return AppendOnce(t, ev)
 }
 
 func Continue(t *a2aTask, id, text string) (bool, error) {
@@ -900,10 +1150,9 @@ func (s *Engine) DispatchCollabTurn(ctx context.Context, req collabwire.TurnDisp
 		if t.Owner != owner || t.Request != request || t.Target() != to || t.Source() != (a2aRef{}) {
 			return "", errA2ANotFound
 		}
-		s.A2ASignal()
 		return t.ID, nil
 	}
-	read := func(owner, id string) (a2aTaskView, error) {
+	read := func(ctx context.Context, owner, id string) (a2aTaskView, error) {
 		t, err := s.A2AGet(ctx, st, s.A2AConfig(ctx), a2aCaller{Owner: owner}, id)
 		if err != nil || t.Owner != owner {
 			return a2aTaskView{}, errA2ANotFound

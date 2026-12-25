@@ -22,6 +22,7 @@ import { hitFolder, hitName, nameEntries, searchNames, type NameHit } from "../.
 import { bytes, shortPath } from "../../lib/format";
 import { When } from "../../ui/When";
 import { openPanel, useSidePanelBack } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { navigate } from "../../lib/router";
 import { notePlace } from "../../lib/panel-memory";
 import { FILE_MKDIR_FEATURE, FILE_WRITE_FEATURE } from "../../lib/file-ops";
@@ -244,7 +245,7 @@ export function FilesPanel({
   // without, the panel is a narrow one: the tree folds away while a file is open and lays over it when asked for.
   const compact = narrow || (panelWidth !== null && panelWidth < treePane.wanted + FILE_VIEWER_MIN);
   // where it is, kept when the page leaves the session so coming back opens it here again (#5150)
-  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }), [mid, sid, cwd, dir, open]);
+  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }, file), [mid, sid, cwd, dir, open, file]);
   const newMenu = useMenu();
   const features = useStore((s) => s.features);
   const [newKind, setNewKind] = useState<NewKind | null>(null);
@@ -299,7 +300,7 @@ export function FilesPanel({
     if (!selecting || e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     const panel = splitContainerRef.current?.closest("[data-side-panel]");
     if (panel && getComputedStyle(panel).display === "none") return;
-    if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+    if (overlayAbove(splitContainerRef.current)) return;
     if (isTextField(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -447,7 +448,7 @@ export function FilesPanel({
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (headerPopoverRef.current?.contains(target) || headerTriggerRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest("[data-menu],[role=menu],[role=dialog],[role=alertdialog]")) return;
+      if (overlayAbove(headerPopoverRef.current)) return;
       setHeaderPopoverOpen(false);
     };
     addEventListener("pointerdown", down, true);

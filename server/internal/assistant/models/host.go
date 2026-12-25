@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
 // Host is what the models take from the rest of the assistant: the platform's base, and what they ask of the other
@@ -107,8 +108,6 @@ type Host interface {
 	SavedLauncher(ctx context.Context) (string, bool)
 	// SecretRefs is Service.refs.
 	SecretRefs() LauncherSecrets
-	// SendOnPick is Service.sendOnPick.
-	SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick ModelPick, lang i18n.Lang) error
 	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
 	// SettleDelay is Service.settleDelay.
@@ -173,18 +172,64 @@ type DeviceLayer interface {
 	UsageGatewaySourceForURL(baseURL string) (string, bool)
 }
 
+// DirectionPort supplies direction-lead membership, lead enumeration, and compatibility-checked direction-pin picks.
+type DirectionPort interface {
+	IsDirectionLead(ctx context.Context, sid string) bool
+	DirectionLeads(ctx context.Context) []string
+	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
+}
+
+// ConversationPolicyPort supplies assistant-owned policy gates, conversation switch metadata, and pick-change
+// notifications applied during purpose execution, model picking, and Switch all models.
+type ConversationPolicyPort interface {
+	ModelPurposeAllowed(ctx context.Context, purpose string) bool
+	IsVisitorConversation(ctx context.Context, machine, sid string) bool
+	ModelPickChanged(ctx context.Context, sid string)
+	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
+	FollowAcrossAgents(ctx context.Context) bool
+}
+
+// WorkflowBudgetPort supplies the assistant's workflow-budget controller and resume wake callback wired alongside
+// spending-cap routes.
+type WorkflowBudgetPort interface {
+	WorkflowBudgetController() *workflowbudget.Controller
+	OnWorkflowBudgetResumed(ctx context.Context, workflowID assistantwire.WorkflowID)
+}
+
+// Option configures a Component at construction.
+type Option func(*Component)
+
+// WithDirections wires the direction-lead and direction-pin collaborator port.
+func WithDirections(p DirectionPort) Option {
+	return func(c *Component) { c.directions = p }
+}
+
+// WithConversationPolicy wires the assistant conversation/purpose policy and switch-all collaborator port.
+func WithConversationPolicy(p ConversationPolicyPort) Option {
+	return func(c *Component) { c.policy = p }
+}
+
+// WithWorkflowBudget wires the assistant workflow-budget collaborator port.
+func WithWorkflowBudget(p WorkflowBudgetPort) Option {
+	return func(c *Component) { c.workflowBudget = p }
+}
+
 // Component is the assistant's model configuration and execution, with the state that was the Service's.
 type Component struct {
 	host               Host
+	directions         DirectionPort
+	policy             ConversationPolicyPort
+	workflowBudget     WorkflowBudgetPort
 	discoveredAllowAll bool
 	execChannels       execChannelBook
 	health             healthBook
 	nativeAuth         nativeAuthBook
 	lastGood           lastGoodBook
 	modelPicks         ModelPickBook
-	follow             followBook  // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
-	pickPinsBook       pickPinBook // conversations whose own model is pinned (model_pick_pins.go)
-	dirPins            dirPinCache // the direction pins as the snapshot reads them (model_pick_pins.go)
+	compactWindows     compactWindowBook // per-conversation, per-model main_compact_window overrides (compact_window.go)
+	follow             followBook        // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
+	pickPinsBook       pickPinBook       // conversations whose own model is pinned (model_pick_pins.go)
+	dirPins            dirPinCache       // the direction pins as the snapshot reads them (model_pick_pins.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
 	purposeHealth      PurposeHealthBook
@@ -205,4 +250,12 @@ type Component struct {
 }
 
 // New is the models component on h, its books empty as the Service's were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

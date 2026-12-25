@@ -49,6 +49,7 @@ func TestARefusedStartIsToldInTheVisitorsLanguage(t *testing.T) {
 		{rpc.NotSent(&rpc.Error{Code: proto.CodeLauncherOutOfScope, Message: private}), "_launcher"},
 		{&rpc.Error{Code: proto.CodeLauncherOwnService, Message: private}, "_launcher"},
 		{apierr.OnMachine(&rpc.Error{Code: proto.CodeLauncherKindMissing, Message: private}, "studio-mac"), "_launcher"},
+		{refusedAs(codeVisitorSystem, private), "_system"},
 		{refusedAs(ErrOwnershipUnavailable.Code, private), "_records"},
 		{rpc.NotSent(ErrOwnershipUnavailable), "_records"},
 		{RecordsUnavailable(errors.New(private)), "_records"},
@@ -144,7 +145,7 @@ func TestKeepStartsRefusalsAreToldApart(t *testing.T) {
 		before                      error
 		key                         string
 	}{
-		{"a launcher that picks its own id", "full", "opencode", "opencode", true, nil, "_launcher"},
+		{"a launcher that picks its own id", "full", "grok", "grok", true, nil, "_launcher"},
 		{"Pi with no route", "full", "pi", "", true, nil, "_launcher"},
 		{"a tree that cannot be told", Unsure, "claude", "claude", false, nil, "_records"},
 		{"Pi in a tree that cannot be told", Unsure, "pi-web", "pi", true, nil, "_records"},

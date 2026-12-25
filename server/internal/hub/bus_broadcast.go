@@ -40,7 +40,7 @@ import (
 // managerMessageTypes lists the built-in manager events.
 var managerMessageTypes = map[string]bool{
 	// the assistant
-	"saved_agent_searches": true, "assistant_feed": true, "assistant_saved_prompts": true, "assistant_starred": true, "assistant_schedule": true, "assistant_view": true, "assistant_view_action": true,
+	"saved_agent_searches": true, "assistant_feed": true, "assistant_saved_prompts": true, "assistant_starred": true, "assistant_message_reactions": true, "assistant_schedule": true, "assistant_view": true, "assistant_view_action": true,
 	"assistant_view_block": true, "agents.triage": true, "direction_offer": true, "directions": true, "interaction_reanswered": true, "kb_selection": true, "launcher_health": true,
 	"model_profile": true, "navigation": true, "task_plan": true, "todos": true, "workspace_board": true, "workspace_board_settings": true, "conversation_topics": true,
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
@@ -116,6 +116,13 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		return
 	case "inbox": // before the apps hear it: the list they ask for then is fetched afresh (inbox_answers.go)
 		h.inboxAnswers.changed(from)
+	case string(assistantwire.FeedItemChanged):
+		var feed assistantwire.FeedEvent
+		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&
+			strings.HasPrefix(feed.Item.ID, "assistant-reply-") {
+			// Recovery's notice does not change the node transcript. Republish the settled projection to an open chat.
+			go h.refreshSettledReplyProjection(feed.Conversation)
+		}
 	}
 	var intake uint64 // the widget revision this event carries to the open apps (widget_wake.go)
 	if (typ == "health_intake" || typ == "health_items") && h.live != nil {
@@ -386,14 +393,14 @@ var hopHeaders = map[string]bool{"Connection": true, "Keep-Alive": true, "Te": t
 
 // strippedRelayHeaders are never forwarded from callers: only the authenticated hub supplies caller metadata,
 // and hub credentials (Authorization, Cookie, CSRF tokens) never leave the hub boundary.
-var strippedRelayHeaders = []string{
+var strippedRelayHeaders = append([]string{
 	"Authorization", "Cookie", "X-Persona-Csrf", compat.HeaderName("X-Persona-CSRF"),
 	assistantwire.RoleHeader, assistantwire.ExtensionHeader, assistantwire.AdminHeader,
 	assistantwire.DeviceNameHeader, assistantwire.DeviceIDHeader, assistantwire.ClientHeader, assistantwire.PersonHeader,
 	assistantwire.UIPlacementHubHeader, assistantwire.HealthCatalogHeader, assistantwire.ConversationPinsHeader,
-	extwire.HeaderVoiceOriginDevice,
+	extwire.HeaderVoiceOriginDevice, extwire.HeaderUIPlatform,
 	"Traceparent", "Tracestate", causaltrace.HeaderLineageID,
-}
+}, assistantwire.ProjectTodoHeaders...)
 
 // forwardHTTP passes r on to manager id as http.request and writes its answer.
 func (h *Hub) forwardHTTP(w http.ResponseWriter, r *http.Request, id string) {
@@ -635,6 +642,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if p.Role == roleExtension {
 		set(assistantwire.ExtensionHeader, p.Extension)
 	}
+	p.ptc.RelayHeaders(p.Manager, set)
 	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: hdr, Body: body, RouteScopes: p.Scopes, RouteScopesKnown: p.Role == roleScoped || p.Role == roleExtension}
 	readReply := readsBusReply(w, r)
 	// Check actual size too: an upload without a declared length may still go through http.request_streamed.

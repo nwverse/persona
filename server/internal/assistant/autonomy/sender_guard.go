@@ -208,21 +208,22 @@ const previewMentionCap = 20
 // everyoneTagRe matches a raw mention tag of everyone in the text, whatever name the tag shows.
 var everyoneTagRe = lazyre.New(`(?i)<at\b[^>]*\ball\b`)
 
-// isPreviewedUserMessageSend reports whether a command-gate card is exactly one send or reply as the owner that the
-// card shows in full. The node fills in MessagePreview only for a command that is one gated call with fixed text and
+// isPreviewedUserMessageSend reports whether a command-gate card is exactly one send or reply as the owner whose text
+// the card shows in full. The node fills in MessagePreview only for a command that is one gated call with fixed text and
 // nothing else around it (larkgate.LarkPreviewVerdictEligible), so a script, a second call, a comment, a mail or any
-// other outward write has none. A cut-off text, an unknown recipient and a mention of everyone are left to the owner.
+// other outward write has none. The call also names its chat or the message it answers; a reply may name only the
+// message, and then TargetID is empty. A cut-off text and a mention of everyone are left to the owner.
 func isPreviewedUserMessageSend(ix proto.Interaction) bool {
 	if ix.GatedCommand == nil || ix.MessagePreview == nil || !ix.OutwardWrite ||
 		ix.GatedCommand.Risk != proto.GatedCommandWrite || ix.GatedCommand.Script || len(ix.GatedCommand.References) != 1 {
 		return false
 	}
 	p := ix.MessagePreview
-	return !p.Truncated && strings.TrimSpace(p.Body) != "" && strings.TrimSpace(string(p.TargetID)) != "" && !mentionsEveryone(p)
+	return !p.Truncated && strings.TrimSpace(p.Body) != "" && !mentionsEveryone(p)
 }
 
 // mentionsEveryone reads the labels the node gives a mention of everyone, "(all)" added when it carries another name.
-// A full list may hide one.
+// A full list may hide one, and so may a label cut short: older nodes cut "(all)" off a long name.
 func mentionsEveryone(p *proto.ApprovalMessagePreview) bool {
 	return len(p.Mentions) >= previewMentionCap || everyoneTagRe.MatchString(p.Body) ||
 		slices.ContainsFunc(p.Mentions, func(label string) bool {
@@ -231,6 +232,6 @@ func mentionsEveryone(p *proto.ApprovalMessagePreview) bool {
 			case "all", "everyone", "所有人", "全体成员", "全員": // i18n-ignore: the node's labels (larkgate.IsAllMentionLabel)
 				return true
 			}
-			return strings.HasSuffix(label, "(all)")
+			return strings.HasSuffix(label, "(all)") || strings.HasSuffix(label, "…")
 		})
 }

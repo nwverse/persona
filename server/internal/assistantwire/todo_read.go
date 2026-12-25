@@ -11,6 +11,12 @@ type TodoLifecycle struct {
 	ReviewAt       time.Time              `json:"review_at,omitzero"`
 	ExpiresAt      time.Time              `json:"expires_at,omitzero"`
 	LastReviewedAt time.Time              `json:"last_reviewed_at,omitzero"`
+	// Freshness is the server-owned decision freshness group ("current" or "recheck") worked out by
+	// DecisionFreshness. Absent on closed rows, non-decision rows and older hubs; clients fall back to
+	// their local rule when absent.
+	Freshness TodoFreshnessGroup `json:"freshness,omitempty"`
+	// FreshnessReason is the stable reason code behind Freshness.
+	FreshnessReason string `json:"freshness_reason,omitempty"`
 }
 
 // SetLifecycleSignals applies the shared LifecycleRows projection; it satisfies overviewdigest.LifecycleSink.

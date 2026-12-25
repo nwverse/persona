@@ -42,6 +42,14 @@ func previewedSend(edit func(*proto.Interaction)) proto.Interaction {
 	return ix
 }
 
+// replyByMessage is the card of one reply that names the message it answers and no chat.
+func replyByMessage() proto.Interaction {
+	return previewedSend(func(ix *proto.Interaction) {
+		ix.MessagePreview.TargetID = ""
+		ix.ToolInput = json.RawMessage(`{"command":"ex POST /messages/7000000000000000002/replies '{\"text\":\"The build is green.\"}'"}`)
+	})
+}
+
 func runAgentCard(t *testing.T, st SettingStore, caller TrustDecision, ix proto.Interaction, authLink, privateSpace bool) bool {
 	t.Helper()
 	res, ok := ExecuteAgentCard(t.Context(), NewEngine(), st, caller, ix, authLink, privacy(privateSpace))
@@ -62,7 +70,7 @@ func TestOutboundUserConfirmKeepsCardByDefault(t *testing.T) {
 		"cannot be read": unreadableSettings{confirmStore(t, `false`)},
 		"no store":       nil,
 	} {
-		if runAgentCard(t, st, leader, previewedSend(nil), false, false) {
+		if runAgentCard(t, st, leader, previewedSend(nil), false, false) || runAgentCard(t, st, leader, replyByMessage(), false, false) {
 			t.Errorf("%s: the message went out without a card", name)
 		}
 	}
@@ -82,6 +90,7 @@ func TestOutboundUserConfirmOff(t *testing.T) {
 			ix.MessagePreview.TargetKind = proto.ApprovalMessageTargetTopic
 			ix.ToolInput = json.RawMessage(`{"command":"ex POST /messages/7000000000000000002/replies '{\"text\":\"The build is green.\"}'"}`)
 		}),
+		"reply that names only the message": replyByMessage(),
 		"CLI send": previewedSend(func(ix *proto.Interaction) {
 			ix.GatedCommand.References = []string{"lark-cli im +messages-send"}
 			ix.MessagePreview.TargetID = "oc_team"
@@ -100,7 +109,6 @@ func TestOutboundUserConfirmOff(t *testing.T) {
 	kept := map[string]proto.Interaction{
 		"no preview (a comment, a mail, a file body)": previewedSend(func(ix *proto.Interaction) { ix.MessagePreview = nil }),
 		"text past the preview limit":                 previewedSend(func(ix *proto.Interaction) { ix.MessagePreview.Truncated = true }),
-		"unknown recipient":                           previewedSend(func(ix *proto.Interaction) { ix.MessagePreview.TargetID = " " }),
 		"empty text":                                  previewedSend(func(ix *proto.Interaction) { ix.MessagePreview.Body = "\n" }),
 		"script":                                      previewedSend(func(ix *proto.Interaction) { ix.GatedCommand.Script = true }),
 		"unknown risk":                                previewedSend(func(ix *proto.Interaction) { ix.GatedCommand.Risk = proto.GatedCommandUnknown }),
@@ -108,6 +116,9 @@ func TestOutboundUserConfirmOff(t *testing.T) {
 		"no named command":                            previewedSend(func(ix *proto.Interaction) { ix.GatedCommand.References = nil }),
 		"everyone, by label":                          previewedSend(func(ix *proto.Interaction) { ix.MessagePreview.Mentions = []string{"Alice", "@All"} }),
 		"everyone, under another name":                previewedSend(func(ix *proto.Interaction) { ix.MessagePreview.Mentions = []string{"Alice (all)"} }),
+		"a label an older node cut short": previewedSend(func(ix *proto.Interaction) {
+			ix.MessagePreview.Mentions = []string{strings.Repeat("a", 80) + "…"}
+		}),
 		"everyone, by tag": previewedSend(func(ix *proto.Interaction) {
 			ix.MessagePreview.Body = `<at user_id="all">Alice</at> it is green`
 			ix.MessagePreview.Mentions = []string{"Alice"}

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,33 +36,12 @@ const (
 	urgentCallRingFeature = "urgent_call_ring"
 )
 
-// Subscription is one browser's subscription, as persisted and answered by the hub. It is an alias to an unexported
-// wire shape so this package adds no exported-field record.
-type Subscription = subscription
-
-type subscription struct {
-	Device     string    `json:"device"`
-	Credential string    `json:"credential,omitempty"`
-	Endpoint   string    `json:"endpoint"`
-	P256DH     string    `json:"p256dh"`
-	Auth       string    `json:"auth"`
-	Key        string    `json:"key"`
-	Locale     string    `json:"locale,omitempty"`
-	Features   []string  `json:"features,omitempty"`
-	Browser    string    `json:"browser,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
+// Subscription is one browser's subscription, as persisted and answered by the hub. Its wire shape lives in
+// hub/push/app beside the Web Push delivery runtime.
+type Subscription = pushapp.Subscription
 
 // Delivery is how the last push to a browser went; in memory, as a phone's push failure is.
-type Delivery = delivery
-
-type delivery struct {
-	OKAt     *time.Time `json:"last_ok_at,omitempty"`
-	FailedAt *time.Time `json:"failed_at,omitempty"`
-	Status   int        `json:"status,omitempty"`
-	Error    string     `json:"error,omitempty"`
-}
+type Delivery = pushapp.Delivery
 
 // Status is a browser's subscription as GET / PUT /api/v1/push/web/{device} answer it.
 type Status = status
@@ -322,12 +302,16 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) 
 }
 
 // writeBodyErr mirrors the hub root: an over-limit body gets the TooLarge code; any other decode error is a plain
-// 400 carrying the decode error.
-func writeBodyErr(w http.ResponseWriter, err error) {
+// 400 carrying bad (the caller's own message, or err when omitted).
+func writeBodyErr(w http.ResponseWriter, err error, bad ...error) {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		writeErrCode(w, http.StatusRequestEntityTooLarge, proto.CodeTooLarge,
 			fmt.Errorf("request body is larger than %d bytes", tooLarge.Limit))
+		return
+	}
+	if len(bad) > 0 && bad[0] != nil {
+		writeErr(w, http.StatusBadRequest, bad[0])
 		return
 	}
 	writeErr(w, http.StatusBadRequest, err)

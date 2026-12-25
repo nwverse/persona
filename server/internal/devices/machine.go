@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -128,6 +129,8 @@ type Machine struct {
 	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
 	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
 	sessionRevision     uint64                   // advanced by sessions.changed, independent of node transcript revisions
+	deltaRevision       uint64                   // advanced on every mutation to m.sessions, separate from sessionRevision
+	deltaRing           [8]SessionDelta          // recent per-revision deltas indexed by deltaRevision % len(deltaRing), under mu
 	sessionListSeq      uint64                   // allocated in sessions.list request order
 	appliedListSeq      uint64                   // greatest request sequence accepted into sessions
 	sessionsUnforwarded bool                     // an accepted sessions.list response still needs a forwarding pass
@@ -686,7 +689,9 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 	}, nil
 }
 
-func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) error {
+func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
@@ -949,7 +954,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1017,6 +1022,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 		defer releaseGate()
 	}
+	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}
@@ -1201,10 +1207,30 @@ func (m *Machine) forgetSeqLocked(id string) {
 
 // setSessionsEvent installs a sessions.changed list with its reported completeness without marking initial sessions.list done.
 func (m *Machine) setSessionsEvent(list []proto.Session, complete bool) bool {
-	return m.setSessionsState(list, false, complete)
+	return m.setSessionsStateDelta(list, false, complete, SessionDelta{full: true})
+}
+
+func (m *Machine) setSessionsPatchEvent(list []proto.Session, complete bool, delta SessionDelta) bool {
+	return m.setSessionsStateDelta(list, false, complete, delta)
 }
 
 func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete bool) bool {
+	return m.setSessionsStateDelta(list, markInitial, complete, SessionDelta{full: true})
+}
+
+// recordDeltaLocked advances deltaRevision and stores delta in the ring buffer (m.mu held).
+// Every code path that mutates m.sessions must call recordDeltaLocked so SessionDeltaSince never misses a change.
+func (m *Machine) recordDeltaLocked(delta SessionDelta) {
+	m.deltaRevision++
+	if delta.full {
+		delta = SessionDelta{revision: m.deltaRevision, full: true}
+	} else {
+		delta.revision = m.deltaRevision
+	}
+	m.deltaRing[m.deltaRevision%uint64(len(m.deltaRing))] = delta
+}
+
+func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, complete bool, delta SessionDelta) bool {
 	m.takeRows(list)
 	m.mu.Lock()
 	annotated, fences := m.reconcileRouteLeasesLocked(list)
@@ -1215,12 +1241,75 @@ func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete b
 	}
 	m.sessionsComplete = complete
 	m.sessionRevision++
+	if !complete || annotated || delta.full {
+		m.recordDeltaLocked(SessionDelta{full: true})
+	} else {
+		m.recordDeltaLocked(delta)
+	}
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
+}
+
+// sessionDeltaSince returns the merged SessionDelta from sinceRev+1 through the machine's current deltaRevision.
+// When too many updates elapsed, or any intermediate update was a full snapshot, full is set to true.
+func (m *Machine) sessionDeltaSince(sinceRev uint64) SessionDelta {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.deltaRevision
+	if cur == 0 || sinceRev == 0 || sinceRev > cur || cur-sinceRev > uint64(len(m.deltaRing)) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	if sinceRev == cur {
+		return SessionDelta{revision: cur}
+	}
+	if cur == sinceRev+1 {
+		d := m.deltaRing[cur%uint64(len(m.deltaRing))]
+		if d.revision != cur || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		return SessionDelta{
+			revision:     cur,
+			changed:      maps.Clone(d.changed),
+			removed:      maps.Clone(d.removed),
+			orderChanged: d.orderChanged,
+		}
+	}
+	merged := SessionDelta{revision: cur}
+	for rev := sinceRev + 1; rev <= cur; rev++ {
+		d := m.deltaRing[rev%uint64(len(m.deltaRing))]
+		if d.revision != rev || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		if d.orderChanged {
+			merged.orderChanged = true
+		}
+		for id := range d.removed {
+			if merged.changed != nil {
+				delete(merged.changed, id)
+			}
+			if merged.removed == nil {
+				merged.removed = make(map[string]struct{}, len(d.removed))
+			}
+			merged.removed[id] = struct{}{}
+		}
+		for id := range d.changed {
+			if merged.removed != nil {
+				delete(merged.removed, id)
+			}
+			if merged.changed == nil {
+				merged.changed = make(map[string]struct{}, len(d.changed))
+			}
+			merged.changed[id] = struct{}{}
+		}
+	}
+	if len(m.sessions) > 0 && len(merged.changed)*2 >= len(m.sessions) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	return merged
 }
 
 // takeRows makes a node's listed rows the manager's, in place, before they are kept: on this machine, and each title
@@ -1234,8 +1323,8 @@ func (m *Machine) takeRows(list []proto.Session) {
 	}
 }
 
-func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
-	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
+func (m *Machine) currentConnectionListedLocked(now time.Time) bool {
+	if m.peer == nil || !m.online || !m.sessionsListed ||
 		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
 		return false
 	}
@@ -1245,6 +1334,10 @@ func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
 	default:
 		return true
 	}
+}
+
+func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
+	return m.currentConnectionListedLocked(now) && m.initialListDone && m.sessionsComplete
 }
 
 func (m *Machine) sessionList() []proto.Session {
@@ -1270,6 +1363,13 @@ func (m *Machine) appendSessionListSnapshot(dst []proto.Session, now time.Time) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append(dst, m.sessions...), m.currentConnectionListCompleteLocked(now)
+}
+
+func (m *Machine) appendSessionListState(dst []proto.Session, now time.Time) ([]proto.Session, bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	listed := m.currentConnectionListedLocked(now)
+	return append(dst, m.sessions...), listed, listed && m.initialListDone && m.sessionsComplete
 }
 
 // sessionsWhere copies out the sessions keep accepts (Devices.SessionsWhere).
@@ -1331,9 +1431,10 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	}
 	var patchedList []proto.Session
 	var patchedRaws []string
+	var patchedDelta SessionDelta
 	patched := false
 	if event == nodeproto.EventSessionsPatch { // the rows that changed: taken as the whole list they make (session_list_patch.go)
-		full, list, raws, ask := m.listBase.apply(params)
+		full, list, raws, delta, ask := m.listBase.apply(params)
 		if full == nil {
 			if ask {
 				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
@@ -1341,7 +1442,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			}
 			return
 		}
-		event, params, patched, patchedList, patchedRaws = "sessions.changed", full, true, list, raws
+		event, params, patched, patchedList, patchedRaws, patchedDelta = "sessions.changed", full, true, list, raws, delta
 	}
 	m.noteClosed(event, params)
 	switch event {
@@ -1380,7 +1481,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			} else {
 				m.listBase.take(list, raws, patched)
 			}
-			if m.setSessionsEvent(list, !incomplete) {
+			var annotated bool
+			if patched && !incomplete {
+				annotated = m.setSessionsPatchEvent(list, true, patchedDelta)
+			} else {
+				annotated = m.setSessionsEvent(list, !incomplete)
+			}
+			if annotated {
 				if raw, err := json.Marshal(sessionEventPayload(list, !incomplete)); err == nil {
 					params = raw
 				}
@@ -1394,10 +1501,18 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if json.Unmarshal(params, &p) == nil {
 			m.mu.Lock()
+			var changed map[string]struct{}
 			for i := range m.sessions {
-				if r, ok := p.Revs[m.sessions[i].SessionID]; ok {
+				if r, ok := p.Revs[m.sessions[i].SessionID]; ok && m.sessions[i].Rev != r {
 					m.sessions[i].Rev = r
+					if changed == nil {
+						changed = make(map[string]struct{}, len(p.Revs))
+					}
+					changed[m.sessions[i].SessionID] = struct{}{}
 				}
+			}
+			if len(changed) > 0 {
+				m.recordDeltaLocked(SessionDelta{changed: changed})
 			}
 			m.mu.Unlock()
 		}
@@ -1577,7 +1692,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		if slErr != nil {
 			return nil, slErr
 		}
-		answer := map[string]any{"sessions": out, "stop_loss": slSnap}
+		answer := map[string]any{"sessions": out, "stop_loss": slSnap, "keeps_rewinds": true}
 		var request struct {
 			AgyIdleQuotas bool `json:"agy_idle_quotas"`
 		}
@@ -1670,7 +1785,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
+	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim || method == assistantwire.NodeHeldRefused
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
@@ -1734,4 +1849,38 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. A new node method that does either belongs
+// here, or in devicewire.LauncherParam when the node reads the name from `launcher` or `name`.
+func runsLauncher(method string) bool {
+	if devicewire.IsSessionStart(method) || devicewire.LauncherParam(method) != "" {
+		return true
+	}
+	switch method {
+	// These name a launcher too.
+	case "session.switch", "session.modes", "session.a2a.send", "panes.agent", "model.run", "launchers.show",
+		"launchers.repair", "assistant.content", "assistant.segment.check", "assistant.segment.prepare",
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceChannelStart,
+		assistantwire.DeviceCLICapabilities, assistantwire.DeviceSkillInspect, "skills.list",
+		// These name none, and run or read the one on the session's record.
+		"session.a2a.wake", "session.fork", "session.skills", "assistant.compact", proto.ClaudeTakeoverPrepare, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return false
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }

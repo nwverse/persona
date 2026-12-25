@@ -102,6 +102,9 @@ type Options struct {
 	// NodeCalls are the manager's own calls to a node right after the hub's part of its connection (the launchers
 	// added in Persona, with their keys: the assistant holds those); nil: none.
 	NodeCalls func(ctx context.Context, machine string) []devicewire.NodeCall
+	// LocalLaunchers says whether machine has a launcher registered as the computer's own CLI: a node not yet sent it
+	// would run its shell launcher of the same name, so a call that runs a launcher waits for the catalog. nil: none.
+	LocalLaunchers func(ctx context.Context, machine string) bool
 	// DialRelay opens the hub's relay channel (devicewire.RelayPath) with query.
 	DialRelay func(ctx context.Context, query string) (Relay, error)
 	// Connected says whether the connection to the hub is up now (nil: always).
@@ -218,8 +221,9 @@ type Devices struct {
 	ownMu   sync.Mutex
 	ownSaid string // the last trouble keeping the list said (ownMu)
 	// ownHeld: the list running is the own list, held as its own in manager.json (reported: States.OwnList).
-	ownHeld bool
-	ownWait time.Duration // ownListWait as New found it
+	ownHeld   bool
+	ownWait   time.Duration // ownListWait as New found it
+	noteStall time.Duration // for this instance only, set before any notes are queued
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
@@ -812,6 +816,20 @@ func (d *Devices) forward(machine, event string, params any) {
 	}
 }
 
+// Keep admission refusals distinct from a timeout after the RPC began.
+// Both the hub relay and direct manager calls pass these checkpoints.
+func markNodePreflight(method string, invoked *bool, result *error) {
+	if !*invoked && *result != nil && assistantwire.TracksSessionWrite(method) {
+		if re, ok := errors.AsType[*rpc.Error](*result); ok {
+			switch re.Code {
+			case devicewire.CodeHeld, codeHeldAhead, codeHeldFull:
+				return // Preserve the queue's explicit acceptance or refusal.
+			}
+		}
+		*result = rpc.NotSent(*result)
+	}
+}
+
 // Call is devices.call: a call to a machine's node, coded for the hub (no_device, machine_offline, node_closed;
 // the node's own coded errors as they are; held for a session.send that may be, held.go). A read of a computer being
 // updated says so instead of waiting (deploy_reads.go).
@@ -822,13 +840,15 @@ func (d *Devices) Call(ctx context.Context, p devicewire.NodeCall) (json.RawMess
 	}
 	out, err := d.callNode(ctx, p)
 	if err = settle(err); err != nil {
-		return nil, wireError(err)
+		return nil, buswire.EncodeDispatchError(err, wireError(err))
 	}
 	return out, nil
 }
 
 // callNode is Call with its errors as they are: a held message's delivery tells what wrote nothing apart (held.go).
-func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.RawMessage, error) {
+func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(p.Method, &invoked, &resultErr)
 	if strings.HasPrefix(p.Method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -946,7 +966,6 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	invoked := false
 	if p.Method == "session.items" && isBackfillItemsParams(params) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
@@ -1150,10 +1169,11 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online:         m.online || m.warmLocked(time.Now()),
-		RepoAdapters:   m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
-		TodoCreationID: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
-		GoalSync:       m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+		Online:              m.online || m.warmLocked(time.Now()),
+		RepoAdapters:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
+		TodoCreationID:      m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
+		BoundaryConstraints: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.BoundaryConstraints),
+		GoalSync:            m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	s.HubOwn = d.hubOwn(m)
@@ -1264,11 +1284,12 @@ type Summary struct {
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
 	// said: the same for as long as that connection lasts. "" from a node that does not say. The assistant names it to
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
-	Executable        string
-	Online, Reachable bool
-	RepoAdapters      bool // the online node advertised a local repository adapter
-	TodoCreationID    bool
-	GoalSync          bool
+	Executable          string
+	Online, Reachable   bool
+	RepoAdapters        bool // the online node advertised a local repository adapter
+	TodoCreationID      bool
+	BoundaryConstraints bool
+	GoalSync            bool
 	// HubOwn: one of the computer's paths is a local entry, so it is the hub's own computer, whatever kind the entry
 	// it is listed under has. A link entry whose node reports the local node's machine_uid is merged into the same
 	// computer ("Multiple paths to one computer", docs/server/mesh.md), and is listed under its kind when hub.json
@@ -1315,18 +1336,9 @@ func (d *Devices) CurrentConnectionListed(id string) bool {
 	if m == nil {
 		return false
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.peer == nil || !m.online || !m.sessionsListed || now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
-		return false
-	}
-	select {
-	case <-m.peer.Done():
-		return false
-	default:
-		return true
-	}
+	return m.currentConnectionListedLocked(time.Now())
 }
 
 // CurrentConnectionListComplete reports whether id has a live node connection
@@ -1360,7 +1372,9 @@ func (d *Devices) NodeAnnounced(id, capability string) bool {
 
 // CallNode is a call to a machine's node from the manager itself (the assistant's device.call): errors as the
 // hub's were (apierr.ErrOffline, rpc.ErrClosed, the node's *rpc.Error).
-func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	if strings.HasPrefix(method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -1462,6 +1476,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	d.handedTrace(m.cfg.ID, handedTP)
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
+		invoked = true
 		out = nil
 		return m.call(ctx, method, callParams, &out)
 	})
@@ -1527,6 +1542,15 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 	return m.sessionList(), true
 }
 
+// SessionDeltaSince returns the merged SessionDelta since sinceRev for machine id; false when no such machine exists.
+func (d *Devices) SessionDeltaSince(id string, sinceRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	return m.sessionDeltaSince(sinceRev), true
+}
+
 // SessionsSnapshot returns machine id's sessions together with whether that exact snapshot
 // is complete enough to prune absent state marks, read under the same machine lock.
 func (d *Devices) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
@@ -1558,6 +1582,18 @@ func (d *Devices) AppendSessionsSnapshot(dst []proto.Session, id string) ([]prot
 	}
 	list, complete := m.appendSessionListSnapshot(dst, time.Now())
 	return list, true, complete
+}
+
+// AppendSessionsSnapshotState appends machine id's sessions to dst and returns whether that exact
+// snapshot was supplied by the current live connection outside warm/reload grace (listed) and
+// whether it is complete enough to prune absent state marks (complete), read under one machine lock.
+func (d *Devices) AppendSessionsSnapshotState(dst []proto.Session, id string) ([]proto.Session, bool, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return dst, false, false, false
+	}
+	list, listed, complete := m.appendSessionListState(dst, time.Now())
+	return list, true, listed, complete
 }
 
 // SessionsWhere are those of a machine's sessions keep accepts, copied out without the rest; false when there is no

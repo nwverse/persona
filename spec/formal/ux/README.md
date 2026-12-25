@@ -1,0 +1,246 @@
+# D4 UX state machines - bounded TLA+ models and U7 chat timeline contract
+
+This directory holds the bounded L1 TLA+ models for the cross-client UX state machines of
+`docs/review/ux-invariants.md` (issue #40625):
+
+| Model | Invariant | Production source |
+| --- | --- | --- |
+| `spec/formal/ux/chat-scroll/ChatScrollU4.tla` | **U4 [P1] History scroll, send and undo** | `web/src/lib/chat-scroll-fsm.ts` and the scroll mode transitions in `web/src/views/shell/chat/ChatView.tsx` |
+| `spec/formal/ux/approval-wait/ApprovalWaitU2.tla` | **U2 [P0] Native approval cards and terminal screen cards are mutually exclusive** | `web/src/lib/approval-wait.ts` |
+| `spec/formal/ux/chat-timeline/ChatTimelineU7.tla` | **U7 [P1] Chat timeline causal ordering and convergence** | Wave 5 PR 1 specification only: no production code yet. Server trace emitters follow in Wave 5 PR 2 and the four clients in Wave 5 PR 3-6; shared contract data is `spec/fixtures/chat-timeline/`. |
+
+All modules reuse the shared L1 harness under `spec/formal/harness/` directly: no Python or shell helper
+is copied. The harness supplies the four anti-vacuity gates (`spec/formal/harness/anti_vacuity.py`), the
+strict TLC runner (`spec/formal/harness/tlc.py`), the JSONL trace validator and tamper self-test
+(`spec/formal/harness/trace_validator.py`), and the Bash 3.2 helpers (`spec/formal/harness/common.sh`).
+
+The lane is a standalone local opt-in runner: `scripts/ci/verify_formal_ux.sh` is not an option of
+`scripts/ci/verify_dual_track.sh` and is not wired into any hosted GitHub Actions workflow. It commits no
+`.jar` or image and changes no production TypeScript. The Wave 5 U7 foundation also owns
+`spec/fixtures/chat-timeline/` and `scripts/test/test_chat_timeline_fixtures.py`; production Server and
+client adoption remains in Wave 5 PR 2-6.
+
+## Files
+
+- `spec/formal/ux/chat-scroll/ChatScrollU4.tla` - scroll modes, scroll-anchor preservation, user-scroll
+  override, layout pin, automatic older-history paging and scrollbar track-press classification.
+- `spec/formal/ux/chat-scroll/module.json` - descriptor for the shared harness.
+- `spec/formal/ux/chat-scroll/cfg/` - `normal.cfg`, `reset.cfg`, `deadlock.cfg`, `graph.cfg`,
+  `ablate.cfg`, and one `probe_<Name>.cfg` per reachability probe.
+- `spec/formal/ux/approval-wait/ApprovalWaitU2.tla` - pending/settled card lifecycle, one-to-one step
+  assignment, scope fencing, finished-call pinning and denial-result classification.
+- `spec/formal/ux/approval-wait/module.json` - descriptor for the shared harness.
+- `spec/formal/ux/approval-wait/cfg/` - `normal.cfg`, `reset.cfg`, `deadlock.cfg`, `graph.cfg`,
+  `ablate.cfg`, and one `probe_<Name>.cfg` per reachability probe.
+- `spec/formal/ux/chat-timeline/ChatTimelineU7.tla` - bounded dual-stream chat timeline: causal
+  anchors, bidirectional clock skew, out-of-order WebSocket delivery, reconnect catch-up, history
+  pagination, optimistic send and echo, settled fallback, clear floor, branch rewind and the single
+  ordering key. The key is lexicographic: causal entries use `(causal_seq, role_rank, time_bucket,
+  time_value_ns, id)` and legacy/ablation entries use `(time_bucket, time_value_ns, id)`, with
+  `time_value_ns` on one nanosecond scale (`NsPerMs = 1_000_000`, max `5_000_000` ns) and
+  `time_bucket = 1` for Unknown rather than Epoch `0`.
+- `spec/formal/ux/chat-timeline/module.json` - descriptor for the shared harness.
+- `spec/formal/ux/chat-timeline/cfg/` - `normal.cfg`, `fault.cfg`, `deadlock.cfg`, `graph.cfg`,
+  `ablate.cfg`, `ablate_causal.cfg`, `ablate_unanchored.cfg`, and one `probe_<Name>.cfg` per
+  reachability probe.
+- `spec/formal/ux/chat-timeline/traces/` - eight reference JSONL traces (75 checkpoints) replayed over
+  the exported TLC graph. They are not production code traces; Server/client trace emitters follow in
+  Wave 5 PR 2-6.
+- `spec/fixtures/chat-timeline/` - shared cross-client contract fixtures (`README.md`, `schema.json`,
+  `cases.json`, 13 scenarios) and `scripts/test/test_chat_timeline_fixtures.py`.
+- `web/src/lib/ux-formal-trace.test.ts` - real-code JSONL trace emitter. It drives the production
+  functions with deterministic targeted scenarios and a seeded Mulberry32 PRNG (no `Math.random`, no
+  stubs, no production edits) and writes traces only when `PERSONA_UX_TRACE_DIR` is set.
+- `scripts/ci/verify_formal_ux.sh` - local opt-in runner for all three modules: Gates 1-4, real
+  TypeScript trace export for the Wave 3 models, trace refinement and `--tamper-selftest`.
+
+## ChatScrollU4
+
+### State abstraction and invariants
+
+The bounded state has `mode` in `following`, `reading`, `jumping_to_end`, `landing_target` and
+`disclosure_anchored`; a bounded `scrollTop` in `{0, 1, 2}` (top, middle, end); anchor, landing, reader
+ownership and pinning flags; the last layout-pin and auto-load modes; and the last pointer press
+classification (`pressOnView`, `pressInGutter`, `trackPressed`, `dragging`). `Strict = TRUE` models the
+current guards; `Strict = FALSE` is the ablation.
+
+| Invariant | Meaning |
+| --- | --- |
+| `I1_LayoutPinOnlyFollowing` | `canPinEndInLayout` allows a layout pin only in `following` |
+| `I2_AutoLoadOnlyWhenAllowed` | `canAutoLoadEarlier` never fires during `jumping_to_end` or `disclosure_anchored` |
+| `I3_ReadingNeverAtEnd` | reading is away from the end and never jumps to the end on content arrival |
+| `I4_UserScrollNeverStolen` | a reader scroll up never leaves the viewport in `following` |
+| `I5_TrackPressSafety` | `isScrollbarTrackPress` requires both the view target and gutter geometry, and a drag starts only from a track press |
+
+### Probes, ablation and mutants
+
+Gate 2 probes cover every modeled mode and action family: `Reading` (BFS min 1), `LandingTarget` (1),
+`DisclosureAnchor` (1), `JumpingToEnd` (1), `LayoutPinned` (1), `AutoLoaded` (2) and `DragLeftEnd` (2).
+The full graph is 240 states / 2452 edges / 1 initial state.
+
+`cfg/ablate.cfg` sets `Strict = FALSE`, which lets a layout pin fire outside `following`; TLC must
+violate `AllSafe` and does. Gate 4 runs six single-line mutants, each killing exactly its directed
+invariant:
+
+| Mutant | Perturbation | Killed invariant |
+| --- | --- | --- |
+| `M1_pin_outside_following` | allow a layout pin in `landing_target` | `I1_LayoutPinOnlyFollowing` |
+| `M2_autoload_during_jump` | drop the `jumping_to_end` guard from `CanAutoLoadEarlier` | `I2_AutoLoadOnlyWhenAllowed` |
+| `M3_content_pins_in_reading` | content arrival snaps to the end outside `following` | `I3_ReadingNeverAtEnd` |
+| `M4_scroll_up_stays_following` | `UserScrollUp` stays in `following` | `I4_UserScrollNeverStolen` |
+| `M5_track_press_ignores_target` | `IsTrackPress` drops the view target check | `I5_TrackPressSafety` |
+| `M6_drag_without_track_press` | `PointerDown` starts dragging unconditionally | `I5_TrackPressSafety` |
+
+## ApprovalWaitU2
+
+### State abstraction and invariants
+
+The bounded model has one permission card, two identical tool steps (`old` and `new`), a card lifecycle
+state (`pending`, `approved`, `denied`, `expired`, `superseded`), a scope (`in_scope`, `other_session`,
+`other_machine`), a card kind (`command_only`, `id_old`, `id_new`), call-finished flags, the assigned
+step and waiting flags, an `everSettled` marker, and the normalized result-classification input and
+denial result. `Strict = TRUE` models the current scope guard; `Strict = FALSE` is the ablation.
+
+| Invariant | Meaning |
+| --- | --- |
+| `I1_AssignmentSafety` | a finished call never shows waiting and one card lights at most one step |
+| `I2_ScopeFenced` | an out-of-scope card claims no step and lights no step |
+| `I3_SettledNeverResurrects` | a settled card never returns to `pending` and is never waiting |
+| `I4_DenialInputValid` | `resultIsApprovalDenied` fires only from the structured outcome or an error prefix |
+
+### Probes, ablation and mutants
+
+Gate 2 probes cover the assignment, scope, settlement, pinning and denial states: `CommandWaiting`
+(BFS min 1), `IdOldWaiting` (2), `OutOfScope` (1), `Settled` (1), `FinishedPinned` (2) and
+`DeniedOutcome` (1). The full graph is 1152 states / 23076 edges / 1 initial state.
+
+`cfg/ablate.cfg` sets `Strict = FALSE`, which removes the scope fence; TLC must violate `AllSafe` and
+does. Gate 4 runs five single-line mutants, each killing exactly its directed invariant:
+
+| Mutant | Perturbation | Killed invariant |
+| --- | --- | --- |
+| `M1_finished_call_waits` | `RecomputeCore` drops the `~newFinished` guard | `I1_AssignmentSafety` |
+| `M2_drop_scope_fence` | `InScope` is always true | `I2_ScopeFenced` |
+| `M3_both_steps_wait` | `waitingNew` also accepts the `old` step | `I1_AssignmentSafety` |
+| `M4_reconnect_resurrects` | `Reconnect` resets the card to `pending` | `I3_SettledNeverResurrects` |
+| `M5_denial_on_success` | `IsDenied` also matches a successful result quoting the prefix | `I4_DenialInputValid` |
+
+## ChatTimelineU7
+
+### State abstraction and invariants
+
+The bounded model has two feed cards (`f1` anchored after turn 1, `f2` unanchored), two user items
+(`u1` turn 1, `u2` turn 2 through the optimistic echo path), one assistant item (`a1` turn 1), one
+optimistic bubble (`opt`), clock skew in `{-1, 0, +1}`, inbox/missed/received feed sets,
+inbox/missed/visible item sets, resolved/settled card sets, a clear floor in `{0, 2}`, optimistic,
+accepted and rewritten flags, and the rendered projection. `CausalAware = TRUE` models the U7
+causal-aware client; `CausalAware = FALSE` is the wall-clock-only ablation.
+
+| Invariant | Meaning |
+| --- | --- |
+| `NoCardBeforeCausalTurn` | A resolved anchored card renders after its anchor user item and before the next user item when that turn is visible |
+| `NoUnanchoredCardFlash` | An unresolved card is never rendered inline |
+| `MonotonicPlacement` | State-level invariant for settled fallback cards: `CardCausalSeqV` dynamically takes `MaxUserTurn(vis)`, so a settled card follows new user items and never jumps before a known user item; resolved anchored cards are covered by `NoCardBeforeCausalTurn` |
+| `UniqueInlineIds` | Every inline id occupies at most one position and the optimistic bubble never renders with its echo |
+| `ClearFloorHonored` | No rendered entry, visible item or received card is below the clear floor |
+| `TypeOK` | Bounded domains, rendered projection consistency, no Epoch 0 time and disjoint resolved/settled |
+
+### Probes, ablation and mutants
+
+Gate 2 probes cover the held, resolved, settled, paginated, optimistic, echoed, out-of-order,
+reconnect catch-up, clear-floor and branch-rewind states: `FeedHeld` (BFS min 2), `UnanchoredHeld`
+(2), `AnchorResolved` (5), `AssistantDelivered` (3), `SettledFallback` (6), `HistoryPrepended` (7),
+`PrependFeedPageReached` (3), `OptimisticShown` (2), `SendAccepted` (3), `EchoReconciled` (4),
+`OutOfOrderConverged` (5), `CatchUpFeedReached` (4), `CatchUpItemsReached` (4),
+`ClearFloorDropsOlder` (5), `BranchRewindReached` (2) and `BranchRewindAtomic` (7). The full graph is
+57948 states / 363114 edges / 3 initial states.
+
+Gate 3 automatically runs `cfg/ablate.cfg`, which sets `CausalAware = FALSE` (the deliberately buggy
+wall-clock-only ablation mode) and must violate `AllSafe`. `cfg/ablate_causal.cfg` and
+`cfg/ablate_unanchored.cfg` are independent manual directed ablation witnesses, not invoked
+automatically by the runner: run `java -jar "$TLA_JAR" -config cfg/ablate_causal.cfg
+ChatTimelineU7.tla` and `java -jar "$TLA_JAR" -config cfg/ablate_unanchored.cfg
+ChatTimelineU7.tla` from `spec/formal/ux/chat-timeline/`; they must exit 12 naming
+`NoCardBeforeCausalTurn` and `NoUnanchoredCardFlash`. The safe legacy-hub fallback
+(`hub.causal_fields = false`) is verified by the shared fixtures. Gate 4 runs six single-line
+mutants, each killing exactly its directed invariant:
+
+| Mutant | Perturbation | Killed invariant |
+| --- | --- | --- |
+| `M1_causal_anchor_ignored` | resolved card causal sequence becomes 0 | `NoCardBeforeCausalTurn` |
+| `M2_unanchored_card_flashes` | unresolved `f2` is rendered inline | `NoUnanchoredCardFlash` |
+| `M3_fallback_before_known_user` | settled fallback causal sequence becomes 0 | `MonotonicPlacement` |
+| `M4_echo_keeps_optimistic_bubble` | echo leaves `optimistic` true | `UniqueInlineIds` |
+| `M5_clear_floor_keeps_old_visible` | clear floor leaves `visibleItems` unchanged | `ClearFloorHonored` |
+| `M6_resolved_out_of_domain` | `ResolveAnchor` adds an out-of-domain id to `resolved` | `TypeOK` |
+
+## Real TypeScript JSONL trace refinement
+
+`web/src/lib/ux-formal-trace.test.ts` imports the production functions from `web/src/lib/chat-scroll-fsm.ts`
+(`canPinEndInLayout`, `canAutoLoadEarlier`, `decideToEndStrategy`, `isScrollbarTrackPress`,
+`createScrollWriterState`, `writeScrollTop`) and `web/src/lib/approval-wait.ts`
+(`assignAwaitingSteps`, `candidatesFromToolSteps`, `commandFromToolInput`, `interactionAwaitsCall`,
+`resolveAwaitingCall`, `resultIsApprovalDenied`). The exact production boundary is:
+
+- **ChatScrollU4:** 5 of the 14 modeled actions invoke exported functions from `web/src/lib/chat-scroll-fsm.ts`
+  directly: `ContentArrives` and `LayoutPin` call `canPinEndInLayout` and `writeScrollTop`; `StartJumpToEnd`
+  calls `decideToEndStrategy`; `AutoLoadEarlier` calls `canAutoLoadEarlier`; and `PointerDown` calls
+  `isScrollbarTrackPress` (`createScrollWriterState` builds the test writer environment). The remaining 9 of
+  14 mode transitions (`UserScrollUp`, `RepinNearEnd`, `FinishJump`, `LandTarget`, `ReleaseLanding`,
+  `AnchorDisclosure`, `ClearDisclosureAnchor`, `TrackDragLeavesEnd`, `Reset`) mirror the scroll-mode logic
+  in `web/src/views/shell/chat/ChatView.tsx` inside the trace harness; they do not call production code.
+  Trace refinement therefore exercises the exported guard and scroll-writer helpers directly and models the
+  other transitions from `ChatView.tsx`.
+- **ApprovalWaitU2:** `Assign`, `Recompute` and `Reconnect` call `candidatesFromToolSteps`,
+  `assignAwaitingSteps` and `resolveAwaitingCall`; `ClassifyResult` calls `resultIsApprovalDenied`; the
+  direct self-checks also exercise `commandFromToolInput` and `interactionAwaitsCall`. The scope, card-kind,
+  finish, settle and reset transitions mirror `ApprovalWaitU2.tla` and cross-check the production assignment
+  helpers where representable.
+
+It runs:
+
+- targeted scenarios for every modeled mode, action and edge case;
+- seeded randomized scenarios using a local Mulberry32 PRNG (seeds 40625-40630 for scroll, 40625-40629
+  for approval-wait);
+- deterministic self-checks of the production helpers that run even when `PERSONA_UX_TRACE_DIR` is unset.
+
+With `PERSONA_UX_TRACE_DIR` set, the test writes one JSONL stream per scenario under
+`chat-scroll/` and `approval-wait/` in that directory. Without it, the test writes no files. The runner
+regenerates traces from the current TypeScript on every run and validates each model's directory against
+its fresh `graph.dot` with `spec/formal/harness/trace_validator.py --tamper-selftest`, which rejects all
+eight tamper classes (illegal initial action, skipped transition, forged state, unknown action, seq gap,
+interleaved scenarios, empty file and tampered second append segment). `ChatTimelineU7` has no
+production trace emitter in Wave 5 PR 1: its committed reference traces are validated against its fresh
+graph with the same tamper self-test.
+
+## Running it
+
+```sh
+# Full local opt-in lane for all three models (JDK 17+/21 required; never installs Java):
+/bin/bash scripts/ci/verify_formal_ux.sh
+
+# Use a preinstalled pinned tla2tools.jar (TLA2TOOLS_JAR wins over TLA_JAR):
+TLA2TOOLS_JAR=/path/to/tla2tools.jar /bin/bash scripts/ci/verify_formal_ux.sh
+TLA_JAR=/path/to/tla2tools.jar /bin/bash scripts/ci/verify_formal_ux.sh
+
+# Skip the mutant matrix while iterating:
+SKIP_MUTANTS=1 /bin/bash scripts/ci/verify_formal_ux.sh
+
+# Run the real TypeScript trace test alone (writes nothing when the env var is unset):
+cd web && npx vitest run src/lib/ux-formal-trace.test.ts
+```
+
+The runner creates its own temporary work directory, copies the module inputs there, terminates any
+tracked background child processes first and then removes all TLC `states/`, `*_TTrace_*` and trace
+outputs on exit, so the worktree stays clean.
+
+## Explicit non-goals
+
+- Unbounded proofs, React rendering internals, layout pixel arithmetic and DOM event plumbing are
+  covered by the Web tests, not this bounded model.
+- The model covers the cross-client U2/U4/U7 guards anchored above, not every card kind or every
+  chat surface (for example other clients and server projections). U7 production Server and client
+  adoption and trace emitters follow in Wave 5 PR 2-6; PR 1 delivers only the specification, model,
+  reference traces and shared contract fixtures.
+- Lean 4 remains deferred; this lane is L1 bounded TLA+ plus trace refinement only.
+- Hosted CI: the lane stays local opt-in and never edits `.github/workflows/*`.

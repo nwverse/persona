@@ -572,12 +572,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 		// The older proof was already persisted before its send. If this projection cannot be saved, loading
 		// and checking that proof still refuses a fresh-ID retry; no new outward action occurs here.
 		s.saveInbox(context.WithoutCancel(ctx), []*InboxItem{it})
-		b.mu.Lock()
-		out := InboxItem{}
-		if live := b.items[it.ID]; live != nil {
-			out = live.listed()
-		}
-		b.mu.Unlock()
+		out, _ := b.snapshotItemListed(it.ID)
 		return out, unknownSuggestionReply()
 	}
 	if a != nil {
@@ -702,21 +697,11 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 		b.mu.Unlock()
 		prevState, stateErr := s.userDirectSendState(ctx, candSendID)
 		if stateErr != nil {
-			b.mu.Lock()
-			var out InboxItem
-			if live := b.items[expectedID]; live != nil {
-				out = live.listed()
-			}
-			b.mu.Unlock()
+			out, _ := b.snapshotItemListed(expectedID)
 			return out, unrecordedSuggestionReply()
 		}
 		if prevState != "" && prevState != db.SendStateDelivered {
-			b.mu.Lock()
-			var out InboxItem
-			if live := b.items[expectedID]; live != nil {
-				out = live.listed()
-			}
-			b.mu.Unlock()
+			out, _ := b.snapshotItemListed(expectedID)
 			return out, unknownSuggestionReply()
 		}
 		var chosen assistantwire.InboxOutboundOption
@@ -728,23 +713,13 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 			var resolveErr error
 			chosen, resolveErr = s.resolveSelectedInboxSender(ctx, spec, text, activeMentions, in.SelectedSender)
 			if resolveErr != nil {
-				b.mu.Lock()
-				var out InboxItem
-				if live := b.items[expectedID]; live != nil {
-					out = live.listed()
-				}
-				b.mu.Unlock()
+				out, _ := b.snapshotItemListed(expectedID)
 				return out, resolveErr
 			}
 			var payloadErr error
 			chosenSendText, chosenAuditText, chosenWireMentions, payloadErr = prepareInboxOutboundPayload(text, activeMentions, chosen.Connector)
 			if payloadErr != nil {
-				b.mu.Lock()
-				var out InboxItem
-				if live := b.items[expectedID]; live != nil {
-					out = live.listed()
-				}
-				b.mu.Unlock()
+				out, _ := b.snapshotItemListed(expectedID)
 				return out, errInboxInvalidSender
 			}
 		}
@@ -818,12 +793,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 					b.touched(it.ID)
 					b.mu.Unlock()
 					s.saveInbox(context.WithoutCancel(ctx), []*InboxItem{it})
-					b.mu.Lock()
-					var out InboxItem
-					if live := b.items[it.ID]; live != nil {
-						out = live.listed()
-					}
-					b.mu.Unlock()
+					out, _ := b.snapshotItemListed(it.ID)
 					return out, unknownSuggestionReply()
 				}
 				if g.DraftSeq != draftSeq || g.DraftSeqKnown != draftSeqKnown {
@@ -848,12 +818,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 								b.settle(w)
 								b.mu.Unlock()
 								s.saveWrites(context.WithoutCancel(ctx), []*inboxWrite{w}, "send fact confirm settlement")
-								b.mu.Lock()
-								var out InboxItem
-								if live := b.items[expectedID]; live != nil {
-									out = live.listed()
-								}
-								b.mu.Unlock()
+								out, _ := b.snapshotItemListed(expectedID)
 								return out, errSuggestionStale
 							}
 						}
@@ -1112,20 +1077,17 @@ func (s *Service) finishSuggestionReply(ctx context.Context, it *InboxItem, a *I
 			}
 		}
 	}
-	if b.items[it.ID] == it {
-		b.touched(it.ID)
-	}
+	committedMark, _ := b.touchIfCurrent(it)
 	out := InboxItem{}
 	if live := b.items[it.ID]; live != nil {
 		out = live.listed()
 	}
-	committedMark := b.mark[it.ID]
 	b.mu.Unlock()
 	// A completed send is never rolled back if this write fails. Its persisted reservation still carries the
 	// original identity and becomes unknown after reload, rather than permitting a second fresh-ID send.
 	s.saveInbox(context.WithoutCancel(ctx), []*InboxItem{it})
 	b.mu.Lock()
-	still := b.items[it.ID] == it && b.mark[it.ID] == committedMark
+	still := b.sameMark(it, committedMark)
 	if live := b.items[it.ID]; live != nil {
 		out = live.listed()
 	}

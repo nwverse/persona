@@ -52,6 +52,7 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 				web("core/navigation.conversation-row-timestamp", pinned),
 				web("core/navigation.conversation-row-secondary-hints", pinned),
 				hostedPlacement("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos"),
+				web("core/navigation.conversation-create-direction", hidden),
 			},
 		},
 		{
@@ -159,11 +160,11 @@ func scopedNavigationDefaults() []assistantwire.UIPlacementBucket {
 	}
 	return []assistantwire.UIPlacementBucket{
 		{
-			Scope: "web:compact", RegionID: "core/navigation.sidebar-conversations", Variant: "three-column",
+			Scope: "web:compact", RegionID: "core/navigation.sidebar-conversations", Variant: "default",
 			Entries: webConversationDefaults,
 		},
 		{
-			Scope: "web:regular", RegionID: "core/navigation.sidebar-conversations", Variant: "three-column",
+			Scope: "web:regular", RegionID: "core/navigation.sidebar-conversations", Variant: "default",
 			Entries: webConversationDefaults,
 		},
 	}

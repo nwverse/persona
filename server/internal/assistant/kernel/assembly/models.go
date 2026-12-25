@@ -59,7 +59,6 @@ type modelsPorts struct {
 	SavedEffectiveLauncher     func(ctx context.Context) (string, bool)
 	SavedLauncher              func(ctx context.Context) (string, bool)
 	SecretRefs                 func() models.LauncherSecrets
-	SendOnPick                 func(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error
 	Settings                   func(ctx context.Context) models.SettingsView
 	SettleDelay                func(ctx context.Context) time.Duration
 	SpaceDispatchDefaults      func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
@@ -78,6 +77,7 @@ type modelsPorts struct {
 	SwitchAllConversation      func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 	DirectionLeads             func(ctx context.Context) []string
 	IsDirectionLead            func(ctx context.Context, sid string) bool
+	DirectionPinPick           func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
 	FollowAcrossAgents         func(ctx context.Context) bool
 	HistoryTimeout             func() time.Duration
 	TaskStartTimeout           func() time.Duration
@@ -90,9 +90,50 @@ type modelsPorts struct {
 	OnWorkflowBudgetResumed    func(ctx context.Context, wf assistantwire.WorkflowID)
 }
 
-// NewModels constructs the models component on the root's narrow ports.
+// NewModels constructs the models component on the root's narrow ports. Required policy, budget, direction, and
+// isolation ports are verified at construction time so none can be silently dropped.
 func NewModels(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) *models.Component {
-	return models.New(modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p})
+	requireModelsPorts(base, routes, sessions, request, p)
+	h := modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p}
+	return models.New(
+		h,
+		models.WithDirections(h),
+		models.WithConversationPolicy(h),
+		models.WithWorkflowBudget(h),
+	)
+}
+
+func requireModelsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"SessionLookup", sessions != nil},
+		{"Request", request != nil},
+		{"Settings", p.Settings != nil},
+		{"ConversationMachine", p.ConversationMachine != nil},
+		{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		{"LogicalRefusal", p.LogicalRefusal != nil},
+		{"ExternalScope", p.ExternalScope != nil},
+		{"ExternalStartScope", p.ExternalStartScope != nil},
+		{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
+		{"IsVisitorConversation", p.IsVisitorConversation != nil},
+		{"ModelPickChanged", p.ModelPickChanged != nil},
+		{"SwitchAllConversation", p.SwitchAllConversation != nil},
+		{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
+		{"IsDirectionLead", p.IsDirectionLead != nil},
+		{"DirectionLeads", p.DirectionLeads != nil},
+		{"DirectionPinPick", p.DirectionPinPick != nil},
+		{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
+		{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewModels: missing required port " + check.name)
+		}
+	}
 }
 
 type modelsHost struct {
@@ -104,26 +145,10 @@ type modelsHost struct {
 }
 
 var (
-	_ models.Host = modelsHost{}
-	// The models reach these through optional assertions, so the main Host does not require them. They were all
-	// implemented by the old root adapter and must stay present.
-	_ interface {
-		ModelPickChanged(ctx context.Context, sid string)
-	} = modelsHost{}
-	_ interface {
-		IsVisitorConversation(ctx context.Context, machine, sid string) bool
-	} = modelsHost{}
-	_ interface {
-		ModelPurposeAllowed(ctx context.Context, purpose string) bool
-	} = modelsHost{}
-	_ models.DirectionLeadHost         = modelsHost{}
-	_ models.DirectionLeadsHost        = modelsHost{}
-	_ models.SwitchAllConversationHost = modelsHost{}
-	_ models.FollowAcrossAgentsHost    = modelsHost{}
-	_ interface {
-		WorkflowBudgetController() *workflowbudget.Controller
-		OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID)
-	} = modelsHost{}
+	_ models.Host                   = modelsHost{}
+	_ models.DirectionPort          = modelsHost{}
+	_ models.ConversationPolicyPort = modelsHost{}
+	_ models.WorkflowBudgetPort     = modelsHost{}
 )
 
 func (h modelsHost) AdmissionLauncherGroups(ctx context.Context) ([]models.LauncherGroup, bool) {
@@ -264,10 +289,6 @@ func (h modelsHost) SavedLauncher(ctx context.Context) (string, bool) {
 
 func (h modelsHost) SecretRefs() models.LauncherSecrets { return h.modelsPorts.SecretRefs() }
 
-func (h modelsHost) SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error {
-	return h.modelsPorts.SendOnPick(ctx, machine, sid, p, pick, lang)
-}
-
 func (h modelsHost) Settings(ctx context.Context) models.SettingsView {
 	return h.modelsPorts.Settings(ctx)
 }
@@ -334,6 +355,10 @@ func (h modelsHost) IsDirectionLead(ctx context.Context, sid string) bool {
 	return h.modelsPorts.IsDirectionLead(ctx, sid)
 }
 
+func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (models.ModelPick, bool) {
+	return h.modelsPorts.DirectionPinPick(ctx, machine, sid)
+}
+
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {
 	return h.modelsPorts.FollowAcrossAgents(ctx)
 }
@@ -363,7 +388,11 @@ func (h modelsHost) InRequestDeviceMemo(ctx context.Context) bool {
 }
 
 func (h modelsHost) WorkflowBudgetController() *workflowbudget.Controller {
-	return h.modelsPorts.WorkflowBudgetController()
+	ctrl := h.modelsPorts.WorkflowBudgetController()
+	if ctrl == nil {
+		panic("assembly.modelsHost: nil WorkflowBudgetController collaborator")
+	}
+	return ctrl
 }
 
 func (h modelsHost) OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID) {

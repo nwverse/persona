@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { ago } from "../../lib/format";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
@@ -22,6 +23,17 @@ import {
 } from "./tasks-split-layout";
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
+
+const storyPagePlacementState = vi.hoisted(() => ({ visible: true }));
+vi.mock("../../lib/ui-placements-client", async (original) => {
+  const actual = await original<typeof import("../../lib/ui-placements-client")>();
+  const fixture = await import("../assistant/task-story-placements.test-fixture");
+  const snapshot = { ...fixture.visibleTaskStoryPlacements,
+    layout: { owner: { kind: "hub_public", hub_scope: "tasks-test", manager_id: "assistant" }, revision: "tasks-test", baseline: [], overrides: [] },
+    recommendation: { digest: "tasks-test", baseline: [] },
+  } as unknown as PublicPlacements;
+  return { ...actual, usePublicUIPlacements: () => storyPagePlacementState.visible ? snapshot : undefined };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -229,6 +241,7 @@ beforeEach(() => {
   resetRoster();
   reset();
   resetTasksRailCollapsedForTest();
+  storyPagePlacementState.visible = true;
   mockObservers.length = 0;
   vi.stubGlobal(
     "IntersectionObserver",
@@ -1373,7 +1386,9 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(byId("task-notes-section")!.compareDocumentPosition(tab("overview")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(byId("task-ask-card")!.closest('[role="tabpanel"]')).toBeNull();
     expect(byId("task-links-section")!.querySelector<HTMLAnchorElement>("a[data-task-link-anchor]")?.href).toBe(detail.links[0].url);
-    expect(byId("task-brief-section")!.closest(".task-detail-columns")?.contains(byId("task-agents-section"))).toBe(true);
+    expect(byId("task-brief-section")!.closest("[data-task-story-scene]")).not.toBeNull();
+    expect(byId("task-brief-section")!.closest('[role="tabpanel"]')).toBeNull();
+    expect(byId("task-agents-section")!.closest(".task-detail-columns")).not.toBeNull();
     // the at-a-glance card stands over the tabs, as it does in the default layout
     expect(byId("task-glance")!.closest('[role="tabpanel"]')).toBeNull();
     expect(byId("task-criteria-list")!.querySelectorAll('button[aria-expanded="false"]')).toHaveLength(detail.criteria.length);
@@ -2366,6 +2381,88 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
   });
 
+  it("uses the ledger stale mark and reviewer byline instead of a green detail-level met claim", async () => {
+    const detail = makeRichDetail({ id: "todo_story_stale", title: "Stale Story criterion", images: [], ask: null, start_error: "" });
+    detail.criteria = [{ criterion: "Zero board requests", state: "met", evidence: "Recorded stale evidence" }];
+    Object.assign(detail.task, {
+      supervision: {
+        supervisor: "main",
+        done_when: ["Zero board requests"],
+        criteria: [{
+          criterion: "Zero board requests",
+          state: "met",
+          by: "judge",
+          at: "2026-12-24T10:00:00Z",
+          evidence: "Recorded stale evidence",
+          artifacts: [{ kind: "deploy", head_oid: "checked-head", observed_state: "included", observed_at: "2026-12-24T09:00:00Z", stale: true }],
+        }],
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, location.origin);
+      if (url.pathname.endsWith("/timeline")) return json({ events: [] });
+      if (url.pathname.endsWith("/rounds")) return json({ rounds: [] });
+      return json(detail);
+    }));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager="team-mgr" />));
+    await flush();
+    const criterion = host.querySelector<HTMLElement>('[data-testid="task-criteria-list"] li')!;
+    expect(criterion.getAttribute("data-mark")).toBe("stale");
+    expect(criterion.getAttribute("data-story-confidence")).toBe("unknown");
+    expect(criterion.textContent).toContain(t("criterion-review.acceptance_stale"));
+    expect(criterion.querySelector(".text-green")).toBeNull();
+    act(() => criterion.querySelector<HTMLButtonElement>("button")!.click());
+    const source = criterion.querySelector<HTMLElement>("[data-task-story-criterion-source]")!;
+    expect(source.textContent).toContain(t("assistant-tasks.evidence_author_reviewer"));
+    expect(source.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-24T10:00:00Z");
+  });
+
+  it("uses served reopened criteria instead of stale detail-level verified proof", async () => {
+    const detail = makeRichDetail({ id: "todo_story_reopened", title: "Reopened Story criterion", images: [], ask: null, start_error: "" });
+    detail.criteria = [{ criterion: "Zero board requests", state: "met", evidence: "Old proof" }];
+    storyPagePlacementState.visible = false;
+    Object.assign(detail.task, {
+      reopened_at: "2026-12-24T11:00:00Z",
+      supervision: { supervisor: "main", done_when: ["Zero board requests"], criteria: [{ criterion: "Zero board requests", state: "met", by: "judge", at: "2026-12-24T10:00:00Z", evidence: "Old proof" }] },
+    });
+    const story = {
+      task: { id: detail.task.id, title_known: true, evidence: [] },
+      current: { status: "working", delivery_state: "unknown", evidence: [] },
+      next_action: { action: "monitor_running", reason: "agent_running", age_seconds: 0, evidence: [] },
+      criteria_known: true,
+      criteria: [{ criterion: "Zero board requests", state: "unknown", verification: "unknown", evidence_text: "Current proof", evidence: [] }],
+      latest_change: null,
+      blockers_known: true,
+      blockers: [],
+      pending_decision_known: true,
+      pending_decision: null,
+      prior_decisions_known: true,
+      prior_decisions: [],
+      as_of: "2026-12-24T12:00:00Z",
+      source_revision: "reopened-story-revision",
+      history_limits: [],
+    };
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, location.origin);
+      if (url.pathname.endsWith("/journey")) return json({ todo_id: detail.task.id, title: detail.task.title, events: [], count: 0, next_action: { action: "monitor_running", reason: "agent_running", age_seconds: 0 }, history_limits: [], story });
+      if (url.pathname.endsWith("/timeline")) return json({ events: [] });
+      if (url.pathname.endsWith("/rounds")) return json({ rounds: [] });
+      return json(detail);
+    }));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager="team-mgr" />));
+    await flush();
+    await expect.poll(() => host.querySelector("[data-task-story-criteria]")).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-criteria-list"]')).not.toBeNull();
+    const criterion = host.querySelector<HTMLElement>("[data-task-story-criterion]")!;
+    expect(criterion.getAttribute("data-story-confidence")).toBe("unknown");
+    expect(criterion.textContent).toContain("Zero board requests");
+    expect(criterion.textContent).not.toContain("Verified");
+    expect(criterion.querySelector(".text-green")).toBeNull();
+    act(() => criterion.querySelector<HTMLButtonElement>("button")!.click());
+    expect(criterion.textContent).toContain("Current proof");
+    expect(host.querySelector("[data-task-story-current]")?.getAttribute("data-task-story-source-revision")).toBe("reopened-story-revision");
+  });
+
   it("uses dedicated left-aligned vertical classes for criteria and decisions, auto-links safe URLs, merges repeated titles, folds past 3 groups, and auto-expands after recording (P4-18c)", async () => {
     const baseDecisions = [
       {
@@ -2805,23 +2902,22 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(stageBar.querySelector('li[data-stage="merge"]')?.getAttribute("data-state")).toBe("ahead");
     expect(stageBar.querySelector("a")).toBeNull();
 
-    // 2. Five-tier DOM ordering:
-    // Tier 1 (stageBar -> description -> at-a-glance card -> startError -> askCard -> waitBanner -> activeGates)
-    // -> Tier 2 (links) -> Tier 3 (brief -> agents -> externalRun)
-    // -> Tier 4 (decisions) -> Tier 5 (gatesHistory -> timeline)
+    // 2. Task Story order: current situation and pending ask, then criteria and folded prior decisions,
+    // material Journey history, wait/active gates, links and workers, then historical gates and raw events.
     const orderedTestIds = [
       "task-detail-stage-bar",
       "task-notes-section",
       "task-glance",
       "task-start-error",
       "task-ask-card",
+      "task-brief-section",
+      "task-decisions-section",
+      "task-story-history",
       "task-detail-wait-banner",
       "task-gates-section",
       "task-links-section",
-      "task-brief-section",
       "task-agents-section",
       "task-external-run-section",
-      "task-decisions-section",
       "task-gates-history",
       "task-timeline-section",
     ];

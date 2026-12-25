@@ -13,18 +13,21 @@
 // While the chat picks messages to forward at once (#3838, Forward to's Select messages…), a message with a Forward has a
 // checkbox over it (Picking.tsx PickRow, which comes with Forward to): a click anywhere on it picks it or unpicks it, the
 // tick before it; its menus and bars are off. Not picking, the row is drawn as it always was.
+import { MESSAGE_REACT, projectMessageReactions } from "../../chat/message-reaction-placements";
 import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
+import { withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import { t } from "../../../i18n";
 import { clock } from "../../../lib/format";
 import { sendDraft, type QuotedTask } from "../../../lib/drafts";
 import type { ForwardPick } from "../../../lib/forward";
 import { useDirectionOutlineLab } from "../../../lib/labs";
 import { addContext, newContext } from "../../../lib/links";
+import { useReactionCanWrite } from "../../../lib/message-reactions";
 import type { StarOrigin } from "../../../lib/starred-rows";
 import type { MessagePinSource } from "../../../lib/message-pins";
 import type { UserMessage } from "../../../lib/turns";
 import type { Item } from "../../../lib/types";
-import { indexFooterActions, useMessageFooter, type MessageActionKey } from "./message-action-model";
+import { footerIDs, indexFooterActions, useMessageFooter, type MessageActionKey } from "./message-action-model";
 import { showsTurnUsage } from "./message-display-mode";
 import { copyText, cx, type MenuItem } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
@@ -57,6 +60,7 @@ const MessageMenu = lazyOverlay(() => replyBar().then((m) => m.MessageMenu));
 const ReplyTranslationView = lazy(loadTranslationView);
 const ReplyTranslationStatus = lazy(() => loadTranslationView().then((m) => ({ default: m.ReplyTranslationStatus })));
 // "+ Add to outline" (#38708, `core/message.add-to-outline`, hidden until placed): its code loads once it is placed.
+const MessageReactionForm = lazy(() => import("../../chat/MessageReactions").then(m => ({ default: m.MessageReactionForm })));
 const MessageOutlineSlot = lazy(() => import("../../chat/MessageOutlineSlot").then((m) => ({ default: m.MessageOutlineSlot })));
 
 
@@ -294,6 +298,14 @@ export function MessageActions({
   // the chat picks messages to forward (#3838): the checkbox over this one, when it is one to forward
   const picker = interactive && chat?.forward ? chat.pick : undefined;
   const picking = Boolean(picker);
+  const reactions = projectMessageReactions(footerPlacements);
+  const reactionSource = reactions.visible && interactive && !picking && chat?.assistant && !chat.viewingHistory ? starSource : undefined;
+  const canWriteReactions = useReactionCanWrite(reactionSource, chat?.history, chat?.sourceManager, Boolean(chat?.canCompose));
+  const reactionForm = (menuClose?: () => void) => reactions.visible && reactionSource ? (
+    <Suspense fallback={null}>
+      <MessageReactionForm placementId={MESSAGE_REACT} source={reactionSource} footer={footerPlacements} menuClose={menuClose} />
+    </Suspense>
+  ) : undefined;
   // whether the bar's usage has a cost card (TurnUsage), for the words above it: undefined until the bar says
   const [priced, setPriced] = useState<boolean | undefined>(undefined);
   const card: ReplyCard = !(interactive && !picking && bar && usage && turnUsageVisible) ? "none" : priced === undefined ? "pending" : priced ? "card" : "none";
@@ -306,11 +318,12 @@ export function MessageActions({
   const canSaveAsPrompt = Boolean(isUser && chat?.canCompose && !chat?.viewingHistory && text.trim());
   const canScrollToTop = Boolean(!side && !isUser && corner);
   const canSelectText = Boolean(!imageOnly && text.trim());
-  const scrollToTop = () => {
+  const rawScrollToTop = () => {
     const el = rootRef.current;
     if (!el) return;
     el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   };
+  const scrollToTop = withUse("core/message.scroll-to-top", rawScrollToTop);
   type SideBarEntry =
     | { kind: "action"; action: Action; placementId?: MessageFooterEntryID }
     | { kind: "extra"; placementId: MessageFooterEntryID };
@@ -384,13 +397,13 @@ export function MessageActions({
     if (copyTimer.current) clearTimeout(copyTimer.current);
   }, []);
 
-  const triggerCopy = async () => {
+  const triggerCopy = withUse("core/message.copy", async () => {
     const ok = await copyShown();
     if (!ok || !rootRef.current) return;
     setCopied(true);
     if (copyTimer.current) clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
-  };
+  });
 
   const openAt = (x: number, y: number) => setMenu({ anchor: { x, y } });
   const close = () => setMenu(null);
@@ -413,8 +426,9 @@ export function MessageActions({
   return (
     <div
       ref={rootRef}
+      data-reaction-message={reactionSource ? "" : undefined}
       data-message-overlay={interactive && (menu || selecting) ? "" : undefined}
-      className={cx("group/msg", (side || corner || PickRow || (interactive && (starAvailable || Boolean(pinSource)))) && "relative", PickRow && (side ? "isolate" : "isolate pl-7"), className)}
+      className={cx("group/msg", (side || corner || reactionSource || PickRow || (interactive && (starAvailable || Boolean(pinSource)))) && "relative", PickRow && (side ? "isolate" : "isolate pl-7"), className)}
       onPointerEnter={interactive && side ? (e) => e.pointerType !== "touch" && placeBar(e.currentTarget) : undefined}
       onFocus={interactive && side ? (e) => placeBar(e.currentTarget) : undefined}
     >
@@ -477,6 +491,7 @@ export function MessageActions({
           ) : <MarkdownOverride.Provider value={interactive ? translation.override : null}>{children}</MarkdownOverride.Provider>}
         </ReplyCardContext.Provider>
       </div>
+      {reactionForm()}
       {interactive && canTranslate && translation.entry && <Suspense fallback={null}><ReplyTranslationStatus entry={translation.entry} /></Suspense>}
       {interactive && canTranslate && translation.error && <p role="alert" className="mt-1 text-xs text-red">{translation.error}</p>}
       {interactive && canTranslate && translation.notice && <p role="status" className="mt-1 text-xs text-ink-3">{translation.notice}</p>}
@@ -528,8 +543,10 @@ export function MessageActions({
                 </Suspense>
               );
             }
-            const { action: a, placementId } = entry;
-            const isCopy = a.key === "copy";
+            const { action: rawAction, placementId } = entry;
+            const isCopy = rawAction.key === "copy";
+            const useId = placementId ?? footerIDs[rawAction.key as keyof typeof footerIDs];
+            const a = !isCopy && useId && rawAction.key !== "scroll-to-top" ? wrapUseItem(useId, rawAction) : rawAction;
             return (
               // renders projected footer actions and native message edits
               <button
@@ -608,11 +625,12 @@ export function MessageActions({
         </Suspense>
       )}
       {interactive && menu && !picking && <MessageMenu
+        reactionPicker={canWriteReactions ? reactionForm(close) : undefined}
         anchor={menu.anchor} onClose={close} primary={actions} more={menu.more}
         itemId={itemId} text={text} ts={ts} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} rewindText={editText ?? text} messageId={messageId} isUser={isUser} onDelete={onDelete} pick={pick}
         beforeCompact={userMessage?.beforeCompact} retiredSegment={userMessage?.retiredSegment} imageOnly={imageOnly} inPlaceEdit={inPlaceEdit}
         onSelectText={() => setSelecting(true)}
-        onScrollToTop={canScrollToTop ? scrollToTop : undefined}
+        onScrollToTop={canScrollToTop ? rawScrollToTop : undefined}
         placements={footerPlacements}
       />}
       {interactive && <SelectMessageText open={selecting} onClose={() => setSelecting(false)} text={text} load={completeText} plain={plain} />}

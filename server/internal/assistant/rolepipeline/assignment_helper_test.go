@@ -9,7 +9,7 @@ import (
 
 // checkReportAssignment is the guard HandleReport applies on every load of a worker's receipt.
 func checkReportAssignment(origin, current *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt) error {
-	if in.SeatRole != "" && !sameParallelSeat(origin, current, in.SeatRole) {
+	if in.SeatRole != "" && !sameParallelReceiptSeat(origin, current, in.SeatRole) {
 		return ErrConflict
 	}
 	return nil
@@ -32,7 +32,9 @@ func SubmitReceipt(ctx context.Context, h DeliveryHost, req assistantwire.RolePi
 		return h.Save(ctx, p, expected, at)
 	}, req.Receipt, req.ExpectedRevision, now)
 	if err == nil {
-		ReleaseResolvedSeats(ctx, h, saved, req.Receipt.StageIndex, decision)
+		if ledger, ok := h.(seatLedger); ok {
+			saved = releaseRetired(ctx, ledger, saved, now)
+		}
 	}
 	return saved, decision, err
 }

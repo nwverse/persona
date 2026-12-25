@@ -111,7 +111,7 @@ func TestParallelReportAfterPostgresReload(t *testing.T) {
 		t.Fatalf("old reviewer reported on the replacement's behalf: %v", err)
 	}
 	stored, err := h.Load(ctx)
-	if err != nil || stored.Revision != original.Revision+1 || len(stored.Attempts) != len(original.Attempts) || h.releases != 0 {
+	if err != nil || stored.Revision != original.Revision+1 || len(stored.Attempts) != len(original.Attempts) || h.releases.Load() != 0 {
 		t.Fatalf("refusal changed the persisted round or released a worker: %v", err)
 	}
 	for _, role := range []string{"@qa", "@review"} {
@@ -121,7 +121,13 @@ func TestParallelReportAfterPostgresReload(t *testing.T) {
 		}
 	}
 	got, err := h.Load(ctx)
-	if err != nil || got.State != assistantwire.RolePipelinePendingReview || h.releases != 2 {
+	if err != nil || got.State != assistantwire.RolePipelinePendingReview || h.releases.Load() != 2 {
 		t.Fatalf("expected pending approval after both seats were released: %v", err)
 	}
+}
+
+// ReleaseSeat makes the fixture the ledger that clears retired seats.
+func (h *persistedReview) ReleaseSeat(context.Context, assistantwire.RolePipelineVerifySeat) error {
+	h.releases.Add(1)
+	return nil
 }

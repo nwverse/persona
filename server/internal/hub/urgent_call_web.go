@@ -62,7 +62,7 @@ func (h *Hub) ringComputers(call assistantwire.CallRing) int {
 	if w == nil {
 		return rang
 	}
-	for _, s := range w.list() {
+	for _, s := range w.List() {
 		if open[s.Device] || s.Credential != "" && open[credentialKey(s.Credential)] || !slices.Contains(s.Features, urgentCallRingFeature) {
 			continue
 		}
@@ -71,7 +71,7 @@ func (h *Hub) ringComputers(call assistantwire.CallRing) int {
 			h.logf("urgent call %s: web push %s: %v", call.ID, cmp.Or(s.Browser, s.Device), err)
 			continue
 		}
-		w.dispatch(s, plain, webpush.Message{TTL: time.Duration(relayproto.ClampVoIPTTL(call.TTL)) * time.Second, Urgency: webpush.UrgencyHigh, Topic: webpush.TopicFor(webPushTag(map[string]any{"kind": "call", "id": call.ID.String()}))})
+		w.Dispatch(s, plain, webpush.Message{TTL: time.Duration(relayproto.ClampVoIPTTL(call.TTL)) * time.Second, Urgency: webpush.UrgencyHigh, Topic: webpush.TopicFor(webPushTag(map[string]any{"kind": "call", "id": call.ID.String()}))})
 		rang++
 	}
 	return rang

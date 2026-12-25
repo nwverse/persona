@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
-	"math"
 	"slices"
 	"time"
 
@@ -23,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
@@ -31,8 +30,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -62,6 +63,17 @@ func (s *Service) conversationAttention() *convattention.Component {
 
 // setSessions takes a node's session list: the turns it shows starting and ending (the finished push, the assistant's own business), then the list the apps get.
 func (s *Service) setSessions(machine string, list []proto.Session) {
+	s.setSessionsWithDelta(machine, list, devices.NewFullSessionDelta(0))
+}
+
+func (s *Service) setSessionsFromNode(machine string, list []proto.Session) {
+	delta := s.fleet.dirty.ConsumeDelta(machine, func(since uint64) (devices.SessionDelta, bool) {
+		return logicalhistory.SessionDeltaSince(s.devs, machine, since)
+	})
+	s.setSessionsWithDelta(machine, list, delta)
+}
+
+func (s *Service) setSessionsWithDelta(machine string, list []proto.Session, delta devices.SessionDelta) {
 	list = s.deletionRows(context.Background(), machine, list, false)
 	list = slices.DeleteFunc(list, func(row proto.Session) bool { return row.IsDeleted() })
 	before, beforeConn := s.fleetPrevious(machine), s.fleetPreviousConn(machine)
@@ -209,7 +221,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (len(before) == 0 || reconnected) {
-		go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).Recheck(context.Background(), machine, list, s.relays.timings().maxTurn)
+		go missingReplyOf(s).Recheck(context.Background(), machine, list, s.relays.timings().maxTurn)
 	}
 	if len(list) > 0 && reconnected {
 		s.invalidateMachineProofs(machine)
@@ -241,6 +253,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
+	s.fleet.dirty.Note(machine, delta)
 	s.sessionsChanged(machine)
 	s.searchIndex().ObserveSessions(machine, list) // the chat search index reads what changed (searchindex)
 	s.durableHistory().ObserveSessions(machine, list)
@@ -502,13 +515,19 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if len(fixed) > 0 {
 		mark = fixed[0]
 	}
+	pendingBatch, admitted := f.dirty.Consume(machine), false
+	defer f.dirty.RestoreIf(machine, pendingBatch, &admitted)
+	f.mu.Lock()
+	heldHash, ixHash := fleetinventory.HashHeldRows(f.heldRows[machine]), fleetinventory.HashPendingInteractions(machine, f.interactions, func(p *pending) (proto.Interaction, proto.Interaction) { return p.ix, p.displayInteraction() })
+	f.mu.Unlock()
+	repRev, seenRev, todosGen := f.rep.rev.Load(), f.seenRev.Load(), s.todos.gen.Load()
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	segments := make(logicalhistory.SegmentGenerations)
-	list, known, complete, sourceComplete := logicalhistory.ReadSnapshot(s.devs, machine, nil, true, segments)
+	list, known, complete, sourceListed, sourceComplete := logicalhistory.ReadSnapshotState(s.devs, machine, nil, true, segments)
 	if !known || logicalhistory.PublicationGeneration(s.devs, machine) != generation {
 		return nil, false, false
 	}
-	delivery, ready := f.sent.Delivery(machine, generation, sourceComplete, segments)
+	delivery, ready := f.sent.DeliveryState(machine, generation, sourceListed, sourceComplete, segments, hello.IncompleteSessions)
 	if !ready {
 		return nil, false, false
 	}
@@ -537,20 +556,18 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, archived.Rows))
 		hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, archived.Rows))
 	}
-	reviewWorktrees := map[string]bool{}
-	for _, e := range mustSessionReviews(s) {
-		if e.MachineID == machine && e.Worktree != "" {
-			reviewWorktrees[e.Worktree] = true
-		}
-	}
+	reviewWorktrees := fleetinventory.CollectReviewWorktrees(machine, mustSessionReviews(s), func(e sessionReview) (string, string) { return e.MachineID, e.Worktree })
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
 	// Decoration can overlap a replacement of the device connection.
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
 		return nil, false, false
 	}
-	archivedOK := !apart || f.sent.TellArchived(machine, archived, hide, s.attachArchivedViews, s.hub.Tell)
+	admitted = true
+	archivedOK := !apart || delivery.TellArchived(archived, hide, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
-	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
+	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
+	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
+	s.noteFinishedDue(machine, due)
 	f.shownMu.Lock()
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
@@ -561,7 +578,16 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if hello.TodosTold { // an older hub does not ask
 		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
 	}
-	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
+	mainSession, mainMachine := pubCfg.Main, pubCfg.mainRouteMachine()
+	ambient := fleetinventory.NewPublishAmbient().WithRevisions(mark, repRev, seenRev, todosGen).
+		WithPolicy(string(s.lang(pubCtx)), justFinishedDur, s.agentPrefs().HideDispatchedAgents(), s.supervisedQuietUnreadEnabled()).
+		WithDigests(ixHash, heldHash).WithCounts(len(reviewWorktrees), len(hide), len(msg.Muted)).WithMainRoute(mainSession, mainMachine)
+	event, payload := fleetinventory.PreparePublish(&f.dirty, machine, list, pendingBatch, ambient, mainSession, mainMachine, due, time.Now(), hello.SessionsPatch && !delivery.Incomplete(),
+		func(dirty map[string]struct{}) (string, rpc.Marshaled) {
+			return delivery.PrepareDirty(msg, hello.SessionsPatch, dirty)
+		},
+		func() (string, rpc.Marshaled) { return delivery.Prepare(msg, hello.SessionsPatch) },
+	)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
@@ -675,31 +701,16 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	cutoffs := s.supersededCutoffs(opts...)
 	cutoffMachine := s.canonical(machine)
 	s.fleet.mu.Lock()
-	counts := map[string]int{}
-	freshCounts := map[string]int{} // NeedsAnswer cards created after the supersession cutoff
-	waiting := map[string]bool{}
-	asking := map[string]proto.Interaction{} // a session's card: its own before the manager's
-	for _, p := range s.fleet.interactions {
-		if p.ix.MachineID != machine || machine == mainMachine && p.ix.SessionID == mainSession && !cardpolicy.DirectUserInteraction(p.ix) {
-			continue
-		}
-		if !p.displayInteraction().NeedsAnswer() {
-			waiting[p.ix.SessionID] = true
-			continue
-		}
-		counts[p.ix.SessionID]++
-		cutoff, superseded := cutoffs[[2]string{cutoffMachine, p.ix.SessionID}]
-		stale := superseded && fleetstate.StaleWait(cutoff, fleetstate.EffectiveWaitAt(p.ix.CreatedAt, p.receivedAt))
-		if superseded && !stale {
-			freshCounts[p.ix.SessionID]++
-		}
-		if stale {
-			continue // a settled wait must not drive Work wording or awaits_reply
-		}
-		if cur, ok := asking[p.ix.SessionID]; !ok || cur.ToolName == assistantwire.WorkCardTool {
-			asking[p.ix.SessionID] = p.ix
-		}
-	}
+	counts, toRead, freshCounts, waiting, asking := fleetinventory.CollectPendingCards(
+		machine, mainMachine, mainSession, cutoffMachine, cutoffs, s.fleet.interactions,
+		cardpolicy.DirectUserInteraction,
+		func(cutoff, createdAt, receivedAt time.Time) bool {
+			return fleetstate.StaleWait(cutoff, fleetstate.EffectiveWaitAt(createdAt, receivedAt))
+		},
+		func(p *pending) (proto.Interaction, proto.Interaction, time.Time) {
+			return p.ix, p.displayInteraction(), p.receivedAt
+		},
+	)
 	seen := make(map[string]time.Time, min(len(list), len(s.fleet.seen)))
 	for _, sess := range list {
 		if t, ok := s.fleet.seen[[2]string{machine, sess.SessionID}]; ok {
@@ -735,6 +746,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	for i := range list {
 		list[i].MachineID = machine
 		list[i].PendingInteractions = counts[list[i].SessionID]
+		toRead.Lock(&list[i])
 		cutoff, supersededWait := cutoffs[[2]string{cutoffMachine, list[i].SessionID}]
 		freshCards := freshCounts[list[i].SessionID]
 		if supersededWait {
@@ -774,15 +786,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].ModelPick = v.ModelPick // what its next messages run on (model_pick.go)
 			models.FillRequestedModel(&list[i])
 			models.ReconcileFoldedEffort(&list[i])
-			// Messages from other conversations wait in the assistant while it runs: shown like typed-ahead input, after the user's own (the node's), and counted so the apps leave them alone: the assistant delivers them when the turn ends, and the queue's actions are claude's (#4342).
-			if q := v.Queued; len(q) > 0 {
-				list[i].Queued = append(slices.Clip(list[i].Queued), q...) // the node's slice is shared: never write into it
-				list[i].QueuedRelayed = uint16(min(len(q), math.MaxUint16))
-			}
-			if u := v.Undelivered; len(u) > 0 {
-				kept := slices.Clone(u) // the owner's messages that could not go in (assistant/undelivered, #10194)
-				list[i].Undelivered = &kept
-			}
+			fleetinventory.ApplyQueuedAndUndelivered(&list[i], v.Queued, v.Undelivered)
 			clearStoppedAgentFromAssistant(&list[i])
 			s.logicalHistory().ApplyRewindSwitch(context.Background(), &list[i])
 		} else if u := idleclose.HeldForSession(held, list[i]); len(u) > 0 {
@@ -806,28 +810,11 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if launcherFailure && list[i].Status == proto.StatusBlocked {
 			list[i].Status = proto.StatusDone
 		}
-		state := agentState(list[i], list[i].SeenAt)
-		staleBlockedTerminal := false
-		if supersededWait && freshCards == 0 && state == proto.StateNeedsYou {
-			// A blocked terminal the node reported after the close/release is new
-			// activity on the resumed old session, not the stale confirmation.
-			freshBlocked := list[i].Status == proto.StatusBlocked && fleetstate.FreshActivity(cutoff, list[i].UpdatedAt)
-			if !freshBlocked {
-				state = fleetstate.DowngradeState(list[i], list[i].SeenAt)
-				// The raw blocked status still feeds Work/Awaits below; mask it for
-				// that projection only so the settled terminal stops saying "wait user".
-				staleBlockedTerminal = list[i].Status == proto.StatusBlocked
-			}
-		}
-		list[i].State, list[i].BackgroundWorking = stateWithBackground(state, list[i])
-		if waiting[list[i].SessionID] && list[i].PendingInteractions == 0 && list[i].State == proto.StateNeedsYou {
-			list[i].State = proto.StateWorking
-		}
-		list[i].State = logicalhistory.LogicalDeliveryState(list[i]) // never idle while its input has not gone in (logical_undelivered.go)
-		list[i].BackgroundWaiting = backgroundWaiting(list[i])
-		if !list[i].BackgroundWorking && !stalledAfterTurn(list[i]) || backgroundIsWork(list[i]) {
-			list[i].BackgroundStalledSince = 0 // only background commands that are all there is to the work can have stalled
-		}
+		staleBlockedTerminal := fleetinventory.ApplyWaitAndBackgroundState(
+			&list[i], waiting[list[i].SessionID], supersededWait, freshCards, cutoff, agentState(list[i], list[i].SeenAt),
+			fleetstate.FreshActivity, fleetstate.DowngradeState, stateWithBackground, logicalhistory.LogicalDeliveryState,
+			backgroundWaiting, stalledAfterTurn, backgroundIsWork,
+		)
 		list[i].UnseenResult = s.pendingUnseenResult(&list[i], quiet)
 		list[i].TurnError, list[i].TurnErrorKind = turnError(list[i])
 		// A task Agent's turn with no output: interrupted or stopped, not done (silent_turns.go, #10187).
@@ -836,6 +823,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
 		fleetstate.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
+		list[i].SetUpdatesPaused(list[i].Assistant && safetyrefusal.Refused(list[i]), v.UpdatesPausedCount)
 		if staleBlockedTerminal {
 			list[i].Status = proto.StatusIdle // mask for workOf/decorateAwaits only; restored below
 		}
@@ -855,8 +843,8 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			fleetstate.ApplyStaleTurnSuppression(cutoff, &list[i], settledAt)
 		}
 		archiveread.Settle(&list[i])
-		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&
-			(list[i].UnseenResult || convattention.Candidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions)) {
+		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine && list[i].UnseenResult ||
+			convattention.Candidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions) {
 			s.conversationAttention().Apply(&list[i], mainSession, mainMachine)
 		}
 		suggestnext.Decorate(&list[i], suggested, func(t string) bool { return risky(t) })
@@ -868,13 +856,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		fleetinventory.ApplySupervisedQuietUnread(machine, list, s.supervisedSessionDigested)
 	}
 	s.schedule().ApplyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
-	for i := range list {
-		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
-			list[i].ForegroundStalledSince = 0
-		}
-		// The todos' alone, stripped before push to client (#762).
-		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
-	}
+	fleetinventory.FinishDecoratedRows(list, time.Now(), func(s *proto.Session, now time.Time) bool {
+		return taskprojection.ForegroundStallSince(s, now).IsZero()
+	})
 	if publish && publishedUnknownTags {
 		r.mu.Lock()
 		r.unknownTags.Mark(machine)
@@ -1007,7 +991,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
+	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet, s.agentPrefs().HideDispatchedAgents())
 	r.mu.RUnlock()
 }
 

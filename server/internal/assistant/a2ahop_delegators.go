@@ -85,6 +85,9 @@ func (s *Service) a2aMutate(ctx context.Context, st a2aStore, cfg assistantwire.
 func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id string, text string) (bool, error) {
 	return s.a2aHop.A2AContinueWithPlan(ctx, t, id, text)
 }
+func (s *Service) a2aContinueTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, taskID, id, text string, opts a2ahop.ContinueOpts) (*a2aTask, error) {
+	return s.a2aHop.A2AContinueTask(ctx, st, cfg, c, taskID, id, text, opts)
+}
 func (s *Service) DispatchCollabTurn(ctx context.Context, req collabwire.TurnDispatchRequest, live func(context.Context) error) (collabwire.TurnDispatchOutput, error) {
 	return s.a2aHop.DispatchCollabTurn(ctx, req, live)
 }
@@ -416,6 +419,10 @@ func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent { return a2ahop.Return(t, ev) }
 
 func a2aContinue(t *a2aTask, id, text string) (bool, error) { return a2ahop.Continue(t, id, text) }
 
+func a2aReport(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
+	return a2ahop.Report(t, sender, id, state, text)
+}
+
 func a2aCancel(t *a2aTask) (bool, error) { return a2ahop.Cancel(t) }
 
 func a2aCancelReleased(t *a2aTask) (bool, error) { return a2ahop.CancelReleased(t) }
@@ -642,8 +649,6 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		RecordSessionContentTaint: func(machine, session string, ct *proto.ContentTaint) {
 			s.autonomyEngine().SetSessionContentTaint(s.canonical(machine), session, ct, time.Now())
 		},
-		DispatchAdmitLock:     func() { s.dispatch.admit.Lock() },
-		DispatchAdmitUnlock:   func() { s.dispatch.admit.Unlock() },
 		AgentStartListTimeout: func() time.Duration { return agentStartListTimeout },
 		StartResultUnknown:    func(err error) bool { return startResultUnknown(err) },
 		SendUnknown:           func(err error) bool { return sendUnknown(err) },
@@ -652,6 +657,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		A2ACanSendMessage: func(ctx context.Context, from, to a2ahop.Ref, text string) error {
 			return s.a2aCanSendMessage(ctx, from, to, text)
 		},
+		RefusalStops: s.refusalStops,
 		OwnerTurnActive: func(sessionID string, now time.Time) bool {
 			if sessionID == "" {
 				return false
@@ -800,7 +806,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		},
 		QueuedFor: func(id string) int { return s.queuedFor(id) },
 		RelayDelivered: func(ctx context.Context, to string, m a2ahop.Conv) {
-			s.relayDelivered(ctx, to, fromHopConv(m))
+			s.relayDeliveredWithLater(ctx, to, fromHopConv(m), false)
 		},
 		QueueFind: func(id string, pred func(a2ahop.Conv) bool) (a2ahop.Conv, bool) {
 			b := &s.relays

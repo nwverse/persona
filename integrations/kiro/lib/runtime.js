@@ -138,7 +138,7 @@ export function createKiroRuntime({
     const done = rt.tools({ assistant: true }).then((tools) => {
       if (!rt.hubConnected || gates.epoch !== epoch) return null
       gates.shell = extractShellGates(tools)
-      gates.ready = true
+      gates.ready = tools.length > 0 // none while the node does not tell this runtime: asked again
       return gates.shell
     }, (error) => {
       if (gates.epoch === epoch) {
@@ -335,7 +335,7 @@ export function createKiroRuntime({
     return effectiveEffort(s.wantedModel || s.model, s.effort)
   }
 
-  function worker(cwd, s, effort = sessionEffort(s)) {
+  function worker(cwd, s, before, effort = sessionEffort(s)) {
     // A supervised conversation's worker starts on its own policy agent. The file is rewritten
     // first if it went missing (an expiry sweep) or no longer carries this policy; failing to
     // write it fails the start closed.
@@ -358,7 +358,7 @@ export function createKiroRuntime({
       }
     }
     const acp = new KiroAcp({
-      bin: executable, args: acpArgs(effort, agent), cwd, env: childEnv(s.assistant ? mergeEnv(env, s.env) : env),
+      bin: executable, args: acpArgs(effort, agent), before, cwd, env: childEnv(s.assistant ? mergeEnv(env, s.env) : env),
       onUpdate: (params) => {
         if (s.acp === acp && params?.sessionId === s.raw && params.update) onUpdate(s, params.update, params)
       },
@@ -370,7 +370,7 @@ export function createKiroRuntime({
         if (s.acp === acp) {
           keepWorker(s)
           s.acp = undefined
-          if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+          tellWorker(s, 0)
           s.turn?.abort.abort()
           if (!s.turn && !s.persisted && sessions.has(s.id)) {
             s.status = 'offline'
@@ -388,12 +388,16 @@ export function createKiroRuntime({
     acp.policyHash = s.readonlyAgent ? '' : agent ? s.policyHash : ''
     acp.agent = agent
     acp.modeVerified = !agent
-    // Only an assistant conversation's own dedicated worker is reported, never an
-    // ordinary Agent's. The node verifies it is a descendant of this runtime process.
-    if (s.assistant && s.id && Number.isSafeInteger(acp.child?.pid) && acp.child.pid > 0) {
-      rt.assistantPid(s.id, acp.child.pid)
-    }
+    tellWorker(s, acp.child?.pid)
     return acp
+  }
+
+  // Each session has a worker of its own, which the node tells its commands by (0: none any more). An assistant
+  // conversation's is reported as such too; the node verifies it is a descendant of this runtime process.
+  function tellWorker(s, pid) {
+    if (!s.id || !(pid >= 0)) return
+    rt.sessionPid(s.id, pid)
+    if (s.assistant) rt.assistantPid(s.id, pid)
   }
 
   // A read-only session keeps its agent and plan mode for its whole life. The name is checked when a
@@ -553,25 +557,28 @@ export function createKiroRuntime({
     s.idleTimer = undefined
   }
 
-  function discardWorker(s, acp) {
-    promote(acp)
+  function workerIdle(s) {
+    return !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange
+  }
+
+  function detachWorker(s, acp) {
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+      tellWorker(s, 0)
     }
-    void acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+    return acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+  }
+
+  function discardWorker(s, acp) {
+    promote(acp)
+    void detachWorker(s, acp)
   }
 
   // Like discardWorker, but waits: Kiro refuses to load a session another process still holds.
-  async function retireWorker(s, acp) {
+  function retireWorker(s, acp) {
     promote(acp)
-    if (s.acp === acp) {
-      keepWorker(s)
-      s.acp = undefined
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
-    }
-    await acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+    return detachWorker(s, acp)
   }
 
   // The worker may run a prompt only on the policy the conversation currently has, and only once
@@ -661,7 +668,11 @@ export function createKiroRuntime({
         s.policyKnown = true
         return
       }
-      while (s.loading || s.modeChange) await (s.loading || s.modeChange).catch(() => {})
+      // A policy change goes ahead of the read cap like any other non-read (loaded).
+      while (s.loading || s.modeChange) {
+        jumpRead(s)
+        await (s.loading || s.modeChange).catch(() => {})
+      }
       if (stopped) throw new Error('Kiro runtime has stopped')
       if (s.turn || s.pendingPermissions) {
         throw new RpcError('Kiro is processing a message; the supervision policy can change once it ends', 'busy', { delivered: 'none' })
@@ -749,11 +760,18 @@ export function createKiroRuntime({
 
   function loaded(s, read = false) {
     if (s.loading) {
-      // Anything but a read (a send, a start, a policy or model change) goes ahead of the read cap.
-      if (!read) jumpRead(s)
+      // Anything but a read (a send, a start, a policy or model change) goes ahead of the read cap, and the worker
+      // that load starts is kept for it rather than counted as a reading worker another read may retire.
+      if (!read) {
+        jumpRead(s)
+        s.claimed = true
+      }
       return s.loading
     }
-    if (s.acp?.writable && !s.stale) return Promise.resolve(s.acp)
+    if (s.acp?.writable && !s.stale) {
+      if (!read) promote(s.acp)
+      return Promise.resolve(s.acp)
+    }
     keepWorker(s)
     if (s.acp) discardWorker(s, s.acp)
     const wasStale = s.stale
@@ -762,10 +780,13 @@ export function createKiroRuntime({
     let token
     s.loading = (async () => {
       if (read) token = await readSlot(s)
+      // A reading worker retired to make room may still hold the session; Kiro refuses a second process.
+      if (s.evicting) await s.evicting
       if (stopped) throw new Error('Kiro runtime has stopped')
       // A supervised conversation started here moves to its policy agent before its first
       // prompt, when Kiro has its session but may not list it yet.
       const unsaved = !s.persisted && Boolean(s.raw && s.policyHash && nativeSessions.get(s.raw) === s)
+      const before = await rt.visitorRun(s.id)
       if (!s.persisted && !unsaved) await scan()
       if (stopped) throw new Error('Kiro runtime has stopped')
       if (!s.persisted && !unsaved) throw new RpcError('Kiro has no saved transcript for this session', 'not_found')
@@ -779,7 +800,7 @@ export function createKiroRuntime({
         if (saved?.startsWith(READONLY_AGENT_PREFIX)) markReadonly(s, saved)
         if (stopped) throw new Error('Kiro runtime has stopped')
       }
-      const acp = worker(s.cwd, s)
+      const acp = worker(s.cwd, s, before)
       // A worker started for a read holds one of the read slots until it runs a turn or exits.
       if (token) {
         acp.readToken = token
@@ -843,6 +864,11 @@ export function createKiroRuntime({
       }
     })().finally(() => {
       s.loading = undefined
+      // A send, start or model change waited on this load: the worker is theirs before a queued read can take it.
+      if (s.claimed) {
+        s.claimed = false
+        if (s.acp) promote(s.acp)
+      }
       if (token && s.acp?.readToken !== token) releaseRead(token)
       scheduleIdle(s)
     })
@@ -852,6 +878,7 @@ export function createKiroRuntime({
   // Reading a conversation's history starts a worker just to replay it (session/load). After a companion restart
   // the hub reads every conversation again, so at most READ_WORKERS such workers run at once: a read beyond that
   // retires the longest-idle reading worker (its content is already kept) or waits for one to finish loading.
+  // A non-read on a session whose read waits jumps the queue (jumpRead) and keeps the worker its load starts.
   const readTokens = new Set()
   const readQueue = []
   // Reading workers being stopped to make room; each keeps its slot until its process is gone.
@@ -861,21 +888,20 @@ export function createKiroRuntime({
     let oldest
     for (const s of sessions.values()) {
       const acp = s.acp
-      if (acp?.readToken && !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange &&
-          (!oldest || acp.readAt < oldest.acp.readAt)) oldest = { s, acp }
+      if (acp?.readToken && workerIdle(s) && (!oldest || acp.readAt < oldest.acp.readAt)) oldest = { s, acp }
     }
     if (!oldest) return false
     const { s, acp } = oldest
     const token = acp.readToken
     acp.readToken = undefined
-    keepWorker(s)
-    s.acp = undefined
-    if (s.assistant && s.id) rt.assistantPid(s.id, 0)
     evicting++
-    acp.stop().catch(() => log('Could not stop a retired Kiro worker')).finally(() => {
+    // The session waits for this process before another one loads it or its title is written (loaded, rename).
+    const stopping = detachWorker(s, acp).finally(() => {
       evicting--
+      if (s.evicting === stopping) s.evicting = undefined
       releaseRead(token)
     })
+    s.evicting = stopping
     return true
   }
 
@@ -1147,6 +1173,7 @@ export function createKiroRuntime({
       throw new RpcError('An existing workspace directory is required', 'invalid_params')
     }
     const cwd = resolve(params.cwd)
+    const before = await rt.visitorRun(params.session_id)
     if (stopped) throw new Error('Kiro runtime has stopped')
     const startPolicy = params.supervision_instructions
     if (startPolicy !== undefined && typeof startPolicy !== 'string') throw failClosed('The supervision policy must be a string')
@@ -1184,7 +1211,7 @@ export function createKiroRuntime({
     if (assistant) s.env = assistantEnv(params.env)
     // Resolved before the worker exists: a missing personad fails the start clearly.
     const mcpServers = mcpServersFor(s)
-    const acp = worker(cwd, s, s.effort)
+    const acp = worker(cwd, s, before, s.effort)
     s.acp = acp
     try {
       await acp.initialize()
@@ -1208,6 +1235,7 @@ export function createKiroRuntime({
       s.raw = result.sessionId
       s.id = personaId ?? `${RUNTIME}-${s.raw}`
       if (sessions.has(s.id)) throw new Error('Kiro ACP returned a conflicting session ID')
+      if (!personaId) tellWorker(s, acp.child?.pid)
       // Reserve the binding before the async write, but publish the row only after it is durable.
       s.starting = true
       nativeSessions.set(s.raw, s)
@@ -1257,7 +1285,7 @@ export function createKiroRuntime({
       const wasPublished = hadSession && !s.starting
       if (hadSession) sessions.delete(s.id)
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
-      if (s.assistant && s.id) rt.assistantPid(s.id, 0)
+      tellWorker(s, 0)
       if (wasPublished && !stopped) rt.sessionsChanged()
       if (s.raw && (s.policyHash || s.policyFailed)) removePolicyAgent({ env, rawId: s.raw })
       if (s.readonlyAgent) removeReadonlyAgent({ env, name: s.readonlyAgent })
@@ -1602,7 +1630,8 @@ export function createKiroRuntime({
     s.title = s.manualTitle = name
     s.titleUnsaved = true
     rt.sessionsChanged()
-    if (s.acp && !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange) await retireWorker(s, s.acp)
+    if (s.acp && workerIdle(s)) await retireWorker(s, s.acp)
+    if (s.evicting) await s.evicting
     await saveTitle(s)
   }
 

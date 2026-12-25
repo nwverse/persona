@@ -74,11 +74,12 @@ nonisolated struct ChatSendFeedback: Equatable, Sendable {
         return turn.users.contains { $0.userInput?.seq == echoedSequence }
     }
 
-    /// A thought or tool is progress, not completion. A reply after this request's own echo ends the fallback.
+    /// A thought or tool is progress, not completion. A reply after this request's own echo ends the fallback, also one that
+    /// is only an HTML page.
     /// Sequence order avoids comparing the phone's clock with the hub's clock.
     func answered(by item: Item) -> Bool {
         guard let echoedSequence else { return false }
-        return item.seq > echoedSequence && item.role == "assistant" && item.kind == .text
+        return item.seq > echoedSequence && item.role == "assistant" && (item.kind == .text || item.kind == .visualization)
     }
 
     func visible(now: Date) -> Phase? {

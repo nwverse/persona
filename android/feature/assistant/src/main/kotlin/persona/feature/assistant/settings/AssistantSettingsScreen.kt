@@ -105,8 +105,19 @@ private fun AssistantSettingsDetails(
     // The outbox that binds the main conversation: told when a move clears it.
     val sender by rememberUpdatedState(LocalAssistantHost.current?.mainSender)
     val controller = remember(management, conversations) {
-        AssistantSettingsState(management.settingsApi(), StoredTimezoneChoice(context), mainChanged = { sender?.mainChanged() },
-            recentTaskChatsChanged = { conversations?.recentTaskChatsUpdater() ?: { _ -> } }) { moved() }
+        AssistantSettingsState(
+            management.settingsApi(),
+            StoredTimezoneChoice(context),
+            mainChanged = { sender?.mainChanged() },
+            recentTaskChatsChanged = { conversations?.recentTaskChatsUpdater() ?: { _ -> } },
+            onMoved = { moved() },
+            conversationTitles = {
+                conversations?.assistant?.value?.conversations
+                    ?.filter { !it.deleted && !it.archived && it.title.isNotBlank() }
+                    ?.associate { it.sessionId to it.title.trim() }
+                    .orEmpty()
+            },
+        )
     }
     val state by controller.state.collectAsStateWithLifecycle()
     val capabilitiesController = remember(management, owner) {
@@ -261,6 +272,7 @@ private fun AssistantSettingsDetails(
             scope.launch { val _ = controller.setAcceptLandingGuard(guard, on, expectedOwner = owner) }
         },
         onWorkspacePreference = { pref -> scope.launch { val _ = controller.setTaskWorkspacePreference(pref) } },
+        onReplyWakeDefault = { mode -> scope.launch { val _ = controller.setAgentReplyWakeDefault(mode) } },
         onTaskLessons = { on -> scope.launch { val _ = controller.setTaskLessons(on, expectedOwner = owner) } },
         onAgentTasks = { on -> scope.launch { val _ = controller.setAgentTasks(on) } },
         onWaitUntil = { on -> scope.launch { val _ = controller.setWaitUntil(on) } },
