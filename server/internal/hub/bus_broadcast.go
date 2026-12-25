@@ -116,6 +116,13 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		return
 	case "inbox": // before the apps hear it: the list they ask for then is fetched afresh (inbox_answers.go)
 		h.inboxAnswers.changed(from)
+	case string(assistantwire.FeedItemChanged):
+		var feed assistantwire.FeedEvent
+		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&
+			strings.HasPrefix(feed.Item.ID, "assistant-reply-") {
+			// Recovery's notice does not change the node transcript. Republish the settled projection to an open chat.
+			go h.refreshSettledReplyProjection(feed.Conversation)
+		}
 	}
 	var intake uint64 // the widget revision this event carries to the open apps (widget_wake.go)
 	if (typ == "health_intake" || typ == "health_items") && h.live != nil {

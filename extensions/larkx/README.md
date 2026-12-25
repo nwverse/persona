@@ -4,7 +4,7 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
 
 ## Feed sync, knowledge-base history import, inbox settlement and search (0.5.0)
 
-- **Immediate feed sync on sign-in.** When the long connection comes up, `larkx` reads the account's Feishu feed (`feed.PullFeedCardsRequest`, including folded box chats) to populate `larkx_chats` with real chat kinds (`dm`, `group`, `bot`, `official`, `system`), mute/collapsed/done flags, read positions and unread counts, and backfills recent messages for unread direct chats and non-muted groups so existing unread DMs and `@`-mentions appear in the Persona Inbox right after QR sign-in (without firing `/agent`, guest DM or command hooks).
+- **Immediate feed sync on sign-in.** When the long connection comes up, `larkx` reads the account's Feishu feed (`feed.PullFeedCardsRequest`, including folded box chats) to populate `larkx_chats` with real chat kinds (`dm`, `group`, `bot`, `official`, `system`), mute/collapsed/done flags, read positions and unread counts, and backfills recent messages for unread direct chats and non-muted groups, and what it missed of every chat it has messages of (the newest 50 per chat, up to 100 chats per connection), so existing unread DMs and `@`-mentions appear in the Persona Inbox right after QR sign-in (without firing `/agent`, guest DM or command hooks).
 - **Full chat history import (`history` & `history_anchors`).** Declares `history` (`connector.history.chats` and `connector.archive.history`) and `history_anchors` (`connector.history.anchors`), and reports full chat flags (`kind`, `bot`, `topic`, `muted`, `collapsed`, `done`) and message signals (`mine`, `mentioned`, `mentioned_all`, `sender_type`) on both live archive batches and history pages so Persona's knowledge-base selection and history import (`kb_history_plan` / `kb_history_resume`) can pull past Feishu conversations into `~/.persona/data`.
 - **Automatic inbox settlement (`settle`) & live snapshot (`snapshot`).** `connector.inbox.settle` checks Feishu's real read position and card state (`chats.PullChatsByIdsRequest` + `feed.PullFeedCardsByIdsRequest`) so threads read or marked done in Feishu settle automatically in Persona Inbox. `connector.snapshot.get` serves current unread DMs, `@`-mentions and non-muted groups from local SQLite for the assistant's live snapshot.
 - **Message search, context window, threads, read state, docs, edit & recall (0.5.0–0.6.0).**
@@ -204,6 +204,23 @@ Owners can enable these advanced settings after updating the hub and extension. 
 - `guest_group_scope` defaults to `allowlist` with an empty `guest_groups` list. Select `all_except` to accept every group except `guest_excluded_groups`. This includes future groups. Only a real mention of the signed-in account qualifies. Everyone in the group can see the answer. It quotes a standalone request or stays in its topic. Each visitor has separate group history per chat and topic root.
 - New plain and group triggers always use isolated guests, even with full DM sessions or workspace grants enabled. Group turns omit selected DM memory and main-chat summaries. Existing review, read-only tool, quota and disclosure settings apply. Enabling group routing reserves group messages from listed visitors for the guest filter, including excluded groups. Enabling plain DMs or topic filtering similarly takes precedence over trusted commands in DMs.
 - Set `guest_topic_allow` and `guest_topic_deny` in ordinary language. In `guest_topic_overrides`, enter one `sender_id` with optional `allow` and `deny` text. Each blank field inherits its global value. Prohibitions win. The hub uses the inbox triage model for new triggers and for existing guest triggers with topic rules. With no rules, new triggers require a clear, safe request. A miss, malformed result or six-second timeout consumes one quota slot and leaves only a local audit entry. No reaction, notice or draft is sent. The classifier can make mistakes. Use narrow rules and owner confirmation for sensitive topics.
+
+### Rules by visitor and group
+
+Update the hub first. Both advanced lists start empty. Clearing both restores the original global and per-visitor topic settings. The extension uses a new descriptor version for guarded requests with scoped rules so older managers reject them. The manager reads its own settings for each incoming request.
+
+To let only one listed visitor ask ordinary questions in DMs and mention you in any group, leave global plain messages disabled and the global group allowlist empty. Enable guests, list all eligible visitors and choose `all_confirm` as the default. In `guest_sender_rules`, add one row with that visitor's `sender_id`, `dm_plain` set to `true`, `group_scope` set to `all_except` and `mode` set to `auto`. Other visitors still need an explicit DM trigger. Auto replies must pass the usual review.
+
+| Decision | Resolution |
+| --- | --- |
+| Eligibility | Guest access, a non-off global mode and exact sender membership are required. Direct chat restrictions still apply. |
+| Direct messages | Choose `inherit`, `true` or `false` for prefix-free messages. Quoted replies still require a verified chain and an explicit trigger. |
+| Group mentions | Inherit the global scope or select `off`, `allowlist` with the visitor's own `groups`, or `all_except`. Both global and personal exclusions veto access under scoped rules. A nonempty `allowed_senders` in a matching `guest_group_rules` row further restricts access. A group cannot grant access. |
+| Topics | The first nonblank permission wins in order of group, visitor, legacy visitor override, global. Matching new rules accumulate prohibitions from all four levels. The existing classifier checks prohibitions first. |
+| Reply | A visitor can override a non-off default. A group can only tighten the result. Strictest first is `off`, `shadow` (draft only), `all_confirm` (review each reply), `auto`. Personal confirmation disables workspace auto-send. |
+| Isolation | Scoped group routing reserves group messages from listed visitors. A personal rule also reserves that visitor's direct messages. Rejected requests cannot fall back to a trusted command. |
+
+Use one row per exact sender or group ID, up to 32 rows per list. Enter up to 32 comma-separated IDs in list cells. Omit a field or select `inherit` where available to keep the default. Duplicate identities or malformed rules stop guest admission until corrected.
 
 ## Allowlisted private-DM guests
 

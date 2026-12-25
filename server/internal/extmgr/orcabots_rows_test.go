@@ -17,9 +17,9 @@ import (
 func twoBots() proto.OrcaBotRoster {
 	return proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{
 		{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-home", SessionID: "persona-1", LastActiveMs: 1000,
-			Folder: "/home/example/.orca/bots/helper", NeedsYou: 1, Open: 2, State: proto.StatusIdle, LastSaid: "The fix is ready.", Ask: "Merge it?"},
+			Folder: "/home/example/.orca/bots/helper", NeedsYou: 1, Open: 2, State: proto.OrcaBotStateIdle, LastSaid: "The fix is ready.", Ask: "Merge it?"},
 		{BotID: "bot-2", Name: "Nightly", Agent: "codex", HomeSessionID: "chat-nightly", SessionID: "persona-2", LastActiveMs: 2000,
-			Folder: "/home/example/.orca/bots/nightly", State: proto.StatusWorking, LastSaid: "Looking."}}}
+			Folder: "/home/example/.orca/bots/nightly", State: proto.OrcaBotStateWorking, LastSaid: "Looking."}}}
 }
 
 func botSource(bot, name string) string {
@@ -124,7 +124,7 @@ func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 	}
 	peer.set(func(p *orcaBotsPeer) {
 		b := &p.roster.Bots[1]
-		b.State, b.LastSaid, b.LastActiveMs = proto.StatusIdle, "Nothing broke.", 3000
+		b.State, b.LastSaid, b.LastActiveMs = proto.OrcaBotStateIdle, "Nothing broke.", 3000
 	})
 	h.discoverOrcaBots(t.Context())
 	h.agents.PollOnce(t.Context())

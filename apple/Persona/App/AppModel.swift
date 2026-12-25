@@ -632,15 +632,26 @@ final class AppModel {
     /// What a chat's model last did on each Mac (`ComputerActivity`), kept by the open chat: the live screen shows it
     /// over the picture.
     var computerActivities: [MachineRef: ComputerActivity] = [:]
+    /// What was open before a side session's open was redirected to its parent (`openChat`), for the parent's own set.
+    @ObservationIgnored private var switchingFrom: SessionKey??
     var openChat: SessionKey? {
         didSet {
             // A side session lives in its parent's chat (#7944): a notification, a Needs You card or a link that names one
             // opens the parent with it shown (ChatView takes `sideLanding`).
+            var redirected = false
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
                 sideLanding = SideLanding(parent: parent, side: sideFold.chat[k] ?? k)
+                // the list re-setting the same side session (`redirectFoldedOpenChat`) counted its open already
+                switchingFrom = .some(oldValue == k ? parent : oldValue)
                 openChat = parent
+                switchingFrom = nil
+                redirected = true
             }
             if let oldValue, oldValue != openChat { releaseUnheldDetail(oldValue) }
+            // a switch counted once: the parent's own set counts a side session's, against what was open before the
+            // person's action (a side session of the chat already open is no switch, #40918)
+            let before = switchingFrom ?? oldValue
+            if !redirected, let k = openChat, k != before { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             if openChat != nil { agentsNavigationRevision += 1 }
         }
     }
@@ -955,7 +966,8 @@ final class AppModel {
             let old = currentStore
             currentStore = newValue
             if let old, newValue != old { releaseUnheldDetail(old) }
-            if newValue != old, newValue != nil {
+            if newValue != old, let k = newValue {
+                SDKOperations.chatSwitchBegan(k, kind: "assistant")
                 #if DEBUG
                 if dictationRequest != nil { ShellTrace.shared.note("dictation request cleared by a conversation") }
                 #endif
@@ -1487,6 +1499,7 @@ final class AppModel {
             #endif
         }
         link.live.onAttempt = { [weak self] config, outcome, since in self?.socketTried(group, config, outcome, since: since) }
+        link.live.onRetry = { [weak link] in link?.routeBackoff.clear() } // the person's Retry: no address waits (#41143)
         link.live.credential = { [weak self] config in DeviceCredentialTrade.current(config, traded: self?.tradedTokens ?? [:]) }
         #if DEBUG
         if let hooks = linkHooksForTests {
@@ -3128,6 +3141,7 @@ final class AppModel {
 
     /// Keep an unqualified external open provisional until a hub supplies its row (#9167).
     func openExternal(machineID: String, sessionID: String, group: String?, latestAnswer: Bool = false) {
+        TodoStore.shared.openedFromOutside() // a notification (the system's or the in-app banner) or a link (#41256)
         let key = resolve(machineID: machineID, sessionID: sessionID, group: group)
         open(key, latestAnswer: latestAnswer)
         if group.flatMap(link) == nil, latest(key) == nil, openChat == key {
@@ -4674,6 +4688,7 @@ final class AppModel {
     /// False when no page came (nothing older, already loading, or an error).
     @discardableResult
     func loadOlder(_ key: SessionKey, turns: Int = 2) async -> Bool {
+        SDKOperations.olderLoaded()
         let store = chat(key)
         if !store.hasMore, store.showingEarlierHistory {
             return await loadEarlierDirectionHistory(key, turns: turns)
@@ -5196,6 +5211,8 @@ final class AppModel {
         let pending = pendingSessions
         guard !pending.isEmpty else { return } // landed early (`landPendingSessions`)
         pendingSessions = [:]
+        let landing = SDKOperations.beginLanding("ws", "sessions")
+        defer { SDKOperations.endLanding(landing, rows: pending.values.reduce(0) { $0 + $1.count }) }
         applySessions(pending)
     }
 
@@ -5416,6 +5433,8 @@ final class AppModel {
         #if DEBUG || PERF_SIGNPOST
         PerfTrace.push(Self.perfName(ev))
         #endif
+        let landing = SDKOperations.beginLanding("ws", Self.landKind(ev))
+        defer { SDKOperations.endLanding(landing) }
         let isHub = group == hub?.group
         switch ev {
         case .hello(let hello):
@@ -5937,6 +5956,24 @@ final class AppModel {
         if let assistant, let ix = interactions[uid] { keepDelegated(ix, assistant) }
         interactions[uid] = nil
         summariesChanged()
+    }
+
+    /// A message's kind for `SDKOperations` (#40918): one of its closed set, `other` for the rest.
+    private static func landKind(_ ev: ServerEvent) -> String {
+        switch ev {
+        case .hello: "hello"
+        case .counts: "counts"
+        case .machines: "machines"
+        case .sessions, .sessionsDelta, .sessionsList: "sessions"
+        case .items: "items"
+        case .live, .delta: "live"
+        case .interaction, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered: "interaction"
+        case .inbox: "inbox"
+        case .todos: "todos"
+        case .assistantFeed: "assistant_feed"
+        case .taskPlan: "task_plan"
+        default: "other"
+        }
     }
 
     #if DEBUG || PERF_SIGNPOST

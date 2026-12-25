@@ -20,6 +20,7 @@ from .agent_trusted import (
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
+from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .real import (
     HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError, UploadError,
@@ -77,7 +78,8 @@ META_ARCHIVE_AT = "archive_seen_at"
 CATCH_UP_CHATS = 30
 CATCH_UP_MESSAGES = 50
 FEED_SYNC_LIMIT = 500
-INITIAL_UNREAD_CHATS = 30
+# Gaps closed per connection, direct chats first; what is left over is closed on the next one.
+FEED_GAP_CHATS = 100
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
@@ -421,6 +423,7 @@ class Connector:
         self.mention = True
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
+        self.guest_rules = GuestRules({})
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
@@ -748,8 +751,9 @@ class Connector:
                 self._log("catching up failed: %s" % type(e).__name__)
 
     def _sync_feed_on_connect(self):
-        """Populate known conversations from Feishu's feed and pull recent messages for unread chats so a freshly
-        signed-in account sees existing unread DMs and mentions right away without waiting for new pushes."""
+        """Populate known conversations from Feishu's feed and close the gaps it shows: chats the store has messages
+        of, muted ones included, and unread chats it has nothing of, so a freshly signed-in account sees existing unread
+        DMs and mentions right away and a reconnect also brings chats that wrote for the first time while down."""
         feed_fn = getattr(self.backend, "feed_cards", None)
         if not feed_fn or not self._signed_in:
             return
@@ -760,42 +764,43 @@ class Connector:
             return
         now = time.time()
         chats = result.get("chats") or []
-        valid_chats = []
-        unread_candidates = []
-        for item in chats:
-            if self._catch_stop.is_set():
-                return
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            valid_chats.append(item)
-            if item.get("unread", 0) > 0 and item.get("last_position", 0) > 0 and not item.get("done"):
-                if item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats:
-                    unread_candidates.append(item)
+        valid_chats = [item for item in chats if isinstance(item, dict) and item.get("id")]
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
-        for m in result.get("messages") or []:
+        behind = []
+        for item in valid_chats:
             if self._catch_stop.is_set():
                 return
-            if isinstance(m, dict) and m.get("id") and m.get("chat"):
-                self.on_message(m)
-        unread_candidates.sort(key=lambda c: (0 if c.get("kind") == "dm" else 1, -(c.get("last_at") or 0)))
-        for item in unread_candidates[:INITIAL_UNREAD_CHATS]:
-            if self._catch_stop.is_set():
-                return
-            cid = item["id"]
             last_pos = int(item.get("last_position") or 0)
-            known = self.store.newest_position(cid)
+            known = self.store.newest_position(item["id"])
             if last_pos <= known:
                 continue
-            want = min(max(int(item.get("unread") or 0), CONTEXT_LINES), CATCH_UP_MESSAGES)
-            first = max(known + 1, last_pos - want + 1)
+            unread = int(item.get("unread") or 0)
+            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
+            if known:
+                behind.append((item, known + 1, last_pos))
+            elif unread > 0 and wanted and not item.get("done"):
+                behind.append((item, last_pos - max(unread, CONTEXT_LINES) + 1, last_pos))
+        behind.sort(key=lambda gap: (0 if gap[0].get("kind") == "dm" else 1, -(gap[0].get("last_at") or 0)))
+        for item, first, last_pos in behind[:FEED_GAP_CHATS]:
+            if self._catch_stop.is_set():
+                return
+            first = max(first, last_pos - CATCH_UP_MESSAGES + 1, 1)
             try:
-                for m in self.backend.history(cid, list(range(first, last_pos + 1))):
+                for m in self.backend.history(item["id"], list(range(first, last_pos + 1))):
                     if self._catch_stop.is_set():
                         return
                     self.on_message(m)
             except Exception as e:
-                self._log("fetching initial unread failed: %s" % type(e).__name__)
+                self._log("fetching a gap failed: %s" % type(e).__name__)
+        # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
+        # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
+        gaps = {item["id"] for item, _, _ in behind}
+        for m in result.get("messages") or []:
+            if self._catch_stop.is_set():
+                return
+            if isinstance(m, dict) and m.get("id") and m.get("chat") and m["chat"] not in gaps:
+                self.on_message(m)
         if chats:
             self._dirty.set()
 
@@ -1261,6 +1266,9 @@ class Connector:
     def _guarded_guest(self, m):
         if not self.guest_dm_enabled or m.get("sender") not in self.guest_dm_allowed_senders:
             return False
+        if self.guest_rules.active and (self.guest_rules.invalid or m.get("sender") in self.guest_rules.people
+                                        or m.get("chat_kind") != "dm" or m.get("chat_kind_unknown")):
+            return True
         if m.get("chat_kind_unknown") or m.get("chat_kind") not in ("dm", "group"):
             return (self.guest_dm_plain or self.guest_topic_filter
                     or self.guest_group_scope != "allowlist" or bool(self.guest_groups))
@@ -1280,11 +1288,12 @@ class Connector:
         chat = str(m.get("chat") or "")
         if not m.get("id") or not sender or not chat or sender not in self.guest_dm_allowed_senders:
             return None
+        rules = self.guest_rules
+        if rules.mode_for(sender, chat, kind == "group") == "off":
+            return None
         if kind == "group":
-            if self.guest_group_scope == "allowlist":
-                if chat not in self.guest_groups:
-                    return None
-            elif self.guest_group_scope != "all_except" or chat in self.guest_excluded_groups:
+            if not rules.allows_group(sender, chat, self.guest_group_scope, self.guest_groups,
+                                      self.guest_excluded_groups):
                 return None
         elif self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
             return None
@@ -1338,7 +1347,7 @@ class Connector:
             if request is not None:
                 trigger = "mention"
         if trigger is None:
-            if self.guest_dm_plain and not main_stream_quote and text.strip():
+            if rules.people.get(sender, {}).get("dm_plain", self.guest_dm_plain) and not main_stream_quote and text.strip():
                 return "plain", text.strip()
             return None
         if main_stream_quote and not self._guest_quote_chain_verified(root, parent, chat):
@@ -1415,7 +1424,7 @@ class Connector:
                       "trigger": trigger, "request_id": m["id"]},
         }
         if guarded:
-            message["guest"]["version"] = 2
+            message["guest"]["version"] = 3 if self.guest_rules.active else 2
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
             message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]

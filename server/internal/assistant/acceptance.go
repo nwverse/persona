@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -108,6 +109,8 @@ type acceptAsk struct {
 	// Answer is the durable delivery receipt for a round recorded after this change. Its presence makes retries of
 	// the same round idempotent; nil on older answered rounds.
 	Answer *decisionAnswerReceipt `json:"answer_receipt,omitempty"`
+	// Unsettled are the answers of the task's ended rounds that are still on their way, as saved (acceptBook.replaced).
+	Unsettled []decisionAnswerReceipt `json:"unsettled_answers,omitempty"`
 	// Feedback is the owner feedback round currently being recovered for a user_check task. It carries the round key,
 	// text and delivery shape so a failed reopen/pipeline/feed write can resume in the same acceptance round without
 	// duplicating the rework round, feed item or Agent delivery.
@@ -196,6 +199,8 @@ type acceptBook struct {
 	asks    map[string]*acceptAsk       // by todo id
 	outside map[string]*outsideDecision // by outside decision id
 	unsent  directionwake.Said          // the pushes that did not go out, as logged
+	// replaced keeps the answers that are still on their way when their round ends.
+	replaced agentdelivery.Replaced
 }
 
 // loadAcceptLocked reads persisted asks once; failed reads stay unloaded so a later write cannot replace stored cards.
@@ -223,10 +228,15 @@ func (s *Service) loadAcceptLocked(ctx context.Context) bool {
 		}
 	}
 	for id, a := range asks {
+		if a != nil {
+			b.replaced.Loaded(id, a.Unsettled)
+		}
 		if a == nil || a.AskedAt.IsZero() {
 			s.logf("acceptance: load: task %s: dropped a claim left in flight", id)
 			delete(asks, id)
+			continue
 		}
+		b.replaced.Saving(id, a.AskedAt, a.AcceptedAt, a.Answer)
 	}
 	b.asks, b.outside, b.loaded = asks, outside, true
 	s.todos.workCache.Invalidate() // work counted before the book was read held nothing for a briefing
@@ -272,6 +282,13 @@ func (s *Service) writeOutsideLocked(ctx context.Context, decisionID string, cre
 		} else {
 			asks[id] = a
 		}
+		if a = asks[id]; a != nil {
+			cp := *a
+			asks[id], cp.Unsettled = &cp, s.accept.replaced.Saving(id, a.AskedAt, a.AcceptedAt, a.Answer)
+		}
+	}
+	for id, left := range s.accept.replaced.Dropped(func(id string) bool { return asks[id] != nil }) {
+		asks[id] = &acceptAsk{Unsettled: left, AcceptedAt: left[0].DecisionAskedAt} // no round, and nothing to accept: only the answers are read back
 	}
 	var outsideCopy map[string]*outsideDecision
 	if len(s.accept.outside) > 0 {

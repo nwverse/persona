@@ -1345,7 +1345,10 @@ export interface GatedCommandSummary {
 export interface Interaction {
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
+  /** A card to read: only the place that asked takes its answer. */
   terminal_only?: boolean;
+  /** The app that takes the answer of a `terminal_only` card ("orca"); absent, the agent's own terminal or app. */
+  answer_in?: string;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
@@ -1802,10 +1805,12 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
-  /** Unified four-tier global permission level ("default" | "acceptEdits" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  /** Unified global permission level ("default" | "acceptEdits" | "auto" | "bypassPermissions"). Omitted by older managers. */
   permission_tier?: string;
-  /** True when permission_tier has been explicitly persisted on the manager (false/omitted on unconfigured fresh installs). */
+  /** True when permission_tier has been explicitly persisted on the manager (omitted on older 3-tier managers). */
   permission_tier_explicit?: boolean;
+  /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
+  permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;

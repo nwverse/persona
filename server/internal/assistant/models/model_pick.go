@@ -665,32 +665,155 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 	return p, nil
 }
 
+type removedLauncherPruneKey struct{}
+
+func withRemovedLauncherPrune(ctx context.Context) context.Context {
+	return context.WithValue(ctx, removedLauncherPruneKey{}, true)
+}
+
+// RemovedLauncherPrune reports whether ctx is clearing a conversation's pick because its launcher was just removed or
+// disabled (pruneRemovedLauncherPicks).
+func RemovedLauncherPrune(ctx context.Context) bool {
+	v, _ := ctx.Value(removedLauncherPruneKey{}).(bool)
+	return v
+}
+
+// logicalLauncherGone reports whether curLauncher on execMachine is confirmed gone (never a still-configured managed
+// launcher, whose out-of-scope or own-service refusals must remain explicit).
+func (c *Component) logicalLauncherGone(ctx context.Context, execMachine, curLauncher string) bool {
+	if curLauncher == "" || curLauncher == "claude" || proto.IsExternalLauncher(curLauncher) {
+		return false
+	}
+	if _, managed := c.ManagedOn(ctx, execMachine, curLauncher); managed {
+		return false // still configured as a managed launcher (out-of-scope or own-service stays an explicit refusal)
+	}
+	if RemovedLauncherPrune(ctx) {
+		return true
+	}
+	fit, _ := c.MainChatFit(ctx, execMachine, curLauncher)
+	return fit == MainChatGone
+}
+
+// LogicalGoneFallback resolves the purpose default when a switched logical segment's curLauncher is confirmed gone on
+// execMachine and the default can safely continue curEngine without crossing a managed private-profile or
+// runtime-adapter boundary. The returned Default has already resolved the checked binding so Apply uses the same target.
+func (c *Component) LogicalGoneFallback(ctx context.Context, purpose, execMachine, curLauncher, curEngine, curRuntime, curChannel string, checkEngine func(string) (string, error)) (string, *Default, bool) {
+	if !c.logicalLauncherGone(ctx, execMachine, curLauncher) {
+		return "", nil, false
+	}
+	def := c.DefaultOf(purpose)
+	b, err := def.resolve(WithPoolMachine(ctx, execMachine))
+	if err != nil {
+		return "", nil, false
+	}
+	defLauncher, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || defLauncher == "" || defLauncher == curLauncher || proto.IsExternalLauncher(defLauncher) {
+		return "", nil, false
+	}
+	if c.LauncherRuntimeSource(ctx, execMachine, defLauncher) != "" {
+		return "", nil, false
+	}
+	if c.ModelPickRefusal(ctx, execMachine, defLauncher, c.host.Lang(ctx), false) != nil || checkEngine == nil {
+		return "", nil, false
+	}
+	eng, err := checkEngine(defLauncher)
+	if err != nil || eng != curEngine {
+		return "", nil, false
+	}
+	if c.LeavesPrivateProfile(ctx, ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel}, ModelPick{Launcher: defLauncher}) {
+		return "", nil, false
+	}
+	return defLauncher, def, true
+}
+
+// ApplyLogicalSegmentDefault handles an unpicked logical segment send when either the active segment's launcher is
+// confirmed gone (falling back to a safe same-engine purpose default) or the segment has no pinned model. It returns
+// done=true when p has been completely resolved for dispatch.
+func (c *Component) ApplyLogicalSegmentDefault(
+	ctx context.Context,
+	purpose, machine, sid, execMachine string,
+	curLauncher, curEngine, curRuntime, curChannel, curModel, curEffort, curPermMode string,
+	askedLauncher, askedModel string,
+	inherited bool,
+	p map[string]any,
+	checkEngine func(string) (string, error),
+) (launcher string, done bool, err error) {
+	launcher = askedLauncher
+	if launcher == "" {
+		if !inherited {
+			if defLauncher, def, ok := c.LogicalGoneFallback(ctx, purpose, execMachine, curLauncher, curEngine, curRuntime, curChannel, checkEngine); ok {
+				if askedModel == "" {
+					if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
+						p["permission_mode"] = curPermMode
+					}
+					delete(p, "launcher")
+					delete(p, "model")
+					err = PreservePermissionMode(p, func() error {
+						return def.Apply(WithPoolMachine(ctx, execMachine), p)
+					})
+					return defLauncher, true, err
+				}
+				launcher = defLauncher
+				p["launcher"] = launcher
+				return launcher, false, nil
+			}
+		}
+		launcher = curLauncher
+		p["launcher"] = launcher
+	}
+	if launcher == "" || askedModel != "" || curModel != "" || inherited || proto.IsExternalLauncher(launcher) {
+		return launcher, false, nil
+	}
+	if effort, _ := p["effort"].(string); effort == "" && curEffort != "" {
+		p["effort"] = curEffort
+	}
+	if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
+		p["permission_mode"] = curPermMode
+	}
+	delete(p, "model")
+	if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
+		return launcher, true, err
+	}
+	if askedLauncher != "" {
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, p)
+	}
+	return launcher, true, nil
+}
+
 // ResetLogicalPick builds the segment pick written when DELETE /api/v1/assistant/conversations/{id}/model clears a
 // switched conversation's (epoch >= 2) pick. For conversations that follow a configured default (main, leaders,
 // background supervisor, tasks), if the default purpose resolves to a runnable launcher on the same execution engine,
 // the segment follows that launcher with no pinned model/effort so later turns track the default instead of remaining
 // locked to the previous launcher; cross-engine defaults and non-default conversations keep the current segment's
-// launcher and route while clearing pinned model/effort.
+// launcher and route while clearing pinned model/effort, unless the current launcher is confirmed gone and the default
+// can safely continue the same engine without crossing a managed private-profile or runtime-adapter boundary.
 func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, followsDefault bool, machine, execMachine, curLauncher, curEngine, curRuntime, curChannel string, checkEngine func(string) (string, error)) ModelPick {
 	fallback := ModelPick{MachineID: machine, Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel}
+	var defLauncher string
 	if !followsDefault {
-		return fallback
-	}
-	b, err := c.ResolveModel(ctx, purpose)
-	if err != nil {
-		return fallback
-	}
-	defLauncher, ok := strings.CutPrefix(b.Provider, "launcher.")
-	if !ok || defLauncher == "" || proto.IsExternalLauncher(defLauncher) {
-		return fallback
-	}
-	if defLauncher != curLauncher {
-		if c.ModelPickRefusal(ctx, execMachine, defLauncher, c.host.Lang(ctx), false) != nil || checkEngine == nil {
+		var ok bool
+		defLauncher, _, ok = c.LogicalGoneFallback(ctx, purpose, execMachine, curLauncher, curEngine, curRuntime, curChannel, checkEngine)
+		if !ok {
 			return fallback
 		}
-		eng, err := checkEngine(defLauncher)
-		if err != nil || eng != curEngine || c.LeavesPrivateProfile(ctx, fallback, ModelPick{Launcher: defLauncher}) {
-			return fallback // another engine, or a profile the current transcript cannot be resumed out of
+	} else {
+		b, err := c.DefaultOf(purpose).resolve(WithPoolMachine(ctx, execMachine))
+		if err != nil {
+			return fallback
+		}
+		var ok bool
+		defLauncher, ok = strings.CutPrefix(b.Provider, "launcher.")
+		if !ok || defLauncher == "" || proto.IsExternalLauncher(defLauncher) {
+			return fallback
+		}
+		if defLauncher != curLauncher {
+			if c.ModelPickRefusal(ctx, execMachine, defLauncher, c.host.Lang(ctx), false) != nil || checkEngine == nil {
+				return fallback
+			}
+			eng, err := checkEngine(defLauncher)
+			if err != nil || eng != curEngine || c.LeavesPrivateProfile(ctx, fallback, ModelPick{Launcher: defLauncher}) {
+				return fallback // another engine, or a profile the current transcript cannot be resumed out of
+			}
 		}
 	}
 	out := ModelPick{MachineID: machine, Launcher: defLauncher}
@@ -1643,6 +1766,96 @@ func (c *Component) ResetConversationPick(ctx context.Context, id string) error 
 	return nil
 }
 
+// pruneConversationPick clears sid's pick (and any matching pin) only when the current persisted launcher still
+// matches match under the conversation's edit queue and pick-book write lock, so a concurrent replacement pick is
+// never overwritten.
+func (c *Component) pruneConversationPick(ctx context.Context, sid, machine string, hasLogical bool, match func(machine, launcher string) bool) (bool, error) {
+	release, err := c.modelPicks.edits.Enter(ctx, sid)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	var dropped ModelPick
+	var matched bool
+	pctx := withRemovedLauncherPrune(WithPickMachine(ctx, machine))
+	if err := c.UpdateModelPick(pctx, sid, func(cur ModelPick, has bool) (*ModelPick, bool) {
+		if !has || cur.Launcher == "" || proto.IsExternalLauncher(cur.Launcher) {
+			return nil, false
+		}
+		execMachine := cur.MachineID
+		if hasLogical {
+			execMachine = cmp.Or(c.host.LogicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
+		}
+		if !match(execMachine, cur.Launcher) {
+			return nil, false
+		}
+		dropped, matched = cur, true
+		return nil, true
+	}); err != nil {
+		return false, err
+	}
+	if !matched {
+		return false, nil
+	}
+	c.pickDroppedUnpin(ctx, sid, dropped, true)
+	return true, nil
+}
+
+// pruneRemovedLauncherPicks drops persisted conversation picks (and matching pick pins / direction pins) whose
+// launcher matches match. Called after a managed launcher or channel is deleted, or after discovered opt-in disables
+// a launcher, so existing conversations do not remain stuck on launcher_missing.
+func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(machine, launcher string) bool) int {
+	if c.host.Store() == nil || match == nil {
+		return 0
+	}
+	b := &c.modelPicks
+	b.mu.Lock()
+	if !c.modelPicksLocked(ctx) {
+		b.mu.Unlock()
+		return 0
+	}
+	picks := maps.Clone(b.m)
+	b.mu.Unlock()
+	logicalExecMachines := map[string]string{}
+	_, hasLogical := c.host.Store().(interface {
+		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
+	})
+	if hasLogical && c.host.StoreInstalled() {
+		if rows, _, err := c.host.LogicalIndex(); err == nil {
+			for _, lc := range rows {
+				if lc.Deleted {
+					continue
+				}
+				if a, ok := lc.Active(); ok && a.Ordinal > 1 {
+					route := lc.Route(a.ID)
+					picks[lc.SessionID] = ModelPick{MachineID: lc.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Source: assistantwire.ModelPickSourceSwitch, Runtime: route.Runtime, Channel: route.Channel}
+					logicalExecMachines[lc.SessionID] = cmp.Or(a.MachineID, lc.MachineID)
+				}
+			}
+		}
+	}
+	pruned := 0
+	for sid, p := range picks {
+		if p.Launcher == "" || proto.IsExternalLauncher(p.Launcher) {
+			continue
+		}
+		execMachine := cmp.Or(logicalExecMachines[sid], p.MachineID)
+		if !match(execMachine, p.Launcher) {
+			continue
+		}
+		changed, err := c.pruneConversationPick(ctx, sid, p.MachineID, hasLogical, match)
+		if err != nil {
+			c.host.Logf("prune stale model pick (%s/%s on %s): %v", p.MachineID, textfmt.Short(sid), p.Launcher, err)
+			continue
+		}
+		if changed {
+			pruned++
+		}
+	}
+	c.pruneDirectionPinsForLauncher(ctx, match)
+	return pruned
+}
+
 // editPick keeps PUT replacement semantics for old clients. A field edit may
 // include a full fallback for an older server; never replay its stale sibling.
 func (c *Component) editPick(ctx context.Context, sid, machine, change string, in proto.ModelPick, lang i18n.Lang) (ModelPick, error) {
@@ -1725,6 +1938,10 @@ func (c *Component) InheritSendModel(ctx context.Context, machine string, def *D
 	if followsSetting && !c.DefaultLeavesProfile(ctx, machine, def, row.Launcher) {
 		return "", false, nil
 	}
+	if !followsSetting && !handedOff && row.Launcher != "" && !proto.IsExternalLauncher(row.Launcher) &&
+		c.sideRowLauncherGone(ctx, machine, def, row) {
+		return "", false, nil
+	}
 	if row.Launcher != "" {
 		p["launcher"] = row.Launcher
 	} else if handedOff {
@@ -1742,6 +1959,44 @@ func (c *Component) InheritSendModel(ctx context.Context, machine string, def *D
 		}
 	}
 	return row.Launcher, false, nil
+}
+
+// sideRowLauncherGone reports whether a non-default-following side conversation's last launcher is confirmed gone
+// from machine and the purpose default can safely continue the same agent kind in place without leaving an active
+// managed private profile or crossing a runtime adapter boundary.
+func (c *Component) sideRowLauncherGone(ctx context.Context, machine string, def *Default, row proto.Session) bool {
+	if def == nil || row.Launcher == "" || row.Launcher == "claude" || proto.IsExternalLauncher(row.Launcher) {
+		return false
+	}
+	if _, managed := c.ManagedOn(ctx, machine, row.Launcher); managed {
+		return false // still configured as a managed launcher (out-of-scope or own-service stays an explicit refusal)
+	}
+	if fit, _ := c.MainChatFit(ctx, machine, row.Launcher); fit != MainChatGone {
+		return false
+	}
+	b, err := def.resolve(ctx)
+	if err != nil {
+		return false
+	}
+	target, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || target == "" || target == row.Launcher || proto.IsExternalLauncher(target) {
+		return false
+	}
+	if c.LauncherRuntimeSource(ctx, machine, target) != "" {
+		return false
+	}
+	convKind := AssistantKind(row.Agent)
+	if convKind == "" {
+		convKind = "claude"
+	}
+	targetKind := AssistantKind(c.LauncherAgent(ctx, machine, target))
+	if targetKind == "" || targetKind != convKind {
+		return false
+	}
+	if c.DefaultLeavesProfile(ctx, machine, def, row.Launcher) {
+		return false
+	}
+	return c.host.LogicalAdapterPick(ctx, machine, row, target) == nil
 }
 
 // sessionPick is the common baseline for the first field edit and a follow-up
