@@ -22,6 +22,7 @@ data class SpatialPushGradingState(
     val pushGradingEnabled: Boolean? = null,
     val heldPushesSupported: Boolean = true,
     val heldPushes: List<PushIntercept> = emptyList(),
+    val totalHeldPushes: Int = 0,
     val attentionSupported: Boolean = true,
     val attentionStatus: AttentionStatusResponse? = null,
     val urgentCallSupported: Boolean = true,
@@ -40,7 +41,7 @@ data class SpatialPushGradingState(
     override fun toString(): String =
         "SpatialPushGradingState(hubGeneration=$hubGeneration, managerScope=$managerScope, " +
             "loaded=$loaded, loading=$loading, busyCount=${busyKeys.size}, " +
-            "pushGradingEnabled=$pushGradingEnabled, heldCount=${heldPushes.size}, " +
+            "pushGradingEnabled=$pushGradingEnabled, heldCount=${heldPushes.size}, totalHeldPushes=$totalHeldPushes, " +
             "attentionMode=$activeAttentionMode, ringComputers=${urgentCallStatus?.ringComputers}, " +
             "digestWindowMinutes=$digestWindowMinutes, errorKey=$errorKey)"
 }
@@ -58,10 +59,13 @@ object SpatialPushGradingPolicy {
     const val ERROR_INVALID_MODE = "invalid_mode"
     const val ERROR_INVALID_MINUTES = "invalid_minutes"
     const val ERROR_INVALID_DIGEST = "invalid_digest"
+    const val ERROR_DIGEST_UNAVAILABLE = "digest_unavailable"
     const val ERROR_ATTENTION_UNAVAILABLE = "attention_unavailable"
     const val ERROR_ATTENTION_READ_ONLY = "attention_read_only"
     const val ERROR_URGENT_UNAVAILABLE = "urgent_unavailable"
     const val ERROR_REQUEST_FAILED = "request_failed"
+
+    const val DEFAULT_TIMED_ATTENTION_MINUTES = 60
 
     val VALID_MODES: Set<String> = AttentionMode.ORDERED.toSet()
     val VALID_DIGEST_OPTIONS: List<Int> = TodosV2AttentionPrefsPolicy.DIGEST_WINDOW_OPTIONS
@@ -73,11 +77,23 @@ object SpatialPushGradingPolicy {
     fun isValidMode(mode: String): Boolean = mode in VALID_MODES
 
     /**
-     * Validates optional duration minutes for attention mode (`null` = indefinite/default,
-     * otherwise `1..maxMinutes`).
+     * Validates duration minutes for attention mode: `normal` accepts `null` (no timer), while
+     * timed modes (`fragment`, `immersive`, `quiet`) require a positive value in `1..maxMinutes`.
      */
-    fun isValidAttentionMinutes(minutes: Int?, maxMinutes: Int): Boolean =
-        minutes == null || (maxMinutes > 0 && minutes in 1..maxMinutes)
+    fun isValidAttentionMinutes(minutes: Int?, maxMinutes: Int, mode: String = AttentionMode.IMMERSIVE): Boolean =
+        if (mode == AttentionMode.NORMAL) {
+            minutes == null
+        } else {
+            minutes != null && maxMinutes > 0 && minutes in 1..maxMinutes
+        }
+
+    /** Returns the effective duration to send to the Hub (`null` for `normal`, positive default for timed modes). */
+    fun resolveAttentionMinutes(mode: String, requestedMinutes: Int?, maxMinutes: Int): Int? =
+        if (mode == AttentionMode.NORMAL) {
+            null
+        } else {
+            requestedMinutes ?: DEFAULT_TIMED_ATTENTION_MINUTES.coerceAtMost(maxMinutes.coerceAtLeast(1))
+        }
 
     fun isValidDigestWindow(minutes: Int): Boolean = minutes in VALID_DIGEST_OPTIONS
 
@@ -135,6 +151,7 @@ object SpatialPushGradingReducer {
             pushGradingEnabled = pushGradingEnabled,
             heldPushesSupported = heldPushes != null,
             heldPushes = heldPushes?.let { SpatialPushGradingPolicy.normalizeHeldPushes(it) } ?: emptyList(),
+            totalHeldPushes = heldPushes?.size ?: 0,
             attentionSupported = attentionStatus != null,
             attentionStatus = attentionStatus,
             urgentCallSupported = urgentCallStatus != null,

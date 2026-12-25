@@ -146,31 +146,29 @@ class SpatialPushGradingCoordinator(
             recordLocalError(hubGen, scope, SpatialPushGradingPolicy.ERROR_INVALID_MODE)
             return false
         }
-        val currentStatus = synchronized(stateLock) {
+        val (currentStatus, supported) = synchronized(stateLock) {
             if (!isCurrentScope(hubGen, scope)) return false
             syncScopeLocked(hubGen, scope)
-            _state.value.attentionStatus
-        } ?: run {
-            recordLocalError(hubGen, scope, SpatialPushGradingPolicy.ERROR_ATTENTION_UNAVAILABLE)
-            return false
+            _state.value.attentionStatus to _state.value.attentionSupported
         }
-        if (!_state.value.attentionSupported || !currentStatus.canWrite) {
+        if (currentStatus == null || !supported || !currentStatus.canWrite) {
             recordLocalError(
                 hubGen,
                 scope,
-                if (!_state.value.attentionSupported) SpatialPushGradingPolicy.ERROR_ATTENTION_UNAVAILABLE
+                if (currentStatus == null || !supported) SpatialPushGradingPolicy.ERROR_ATTENTION_UNAVAILABLE
                 else SpatialPushGradingPolicy.ERROR_ATTENTION_READ_ONLY,
             )
             return false
         }
         val maxMinutes = currentStatus.maxMinutes
-        if (!SpatialPushGradingPolicy.isValidAttentionMinutes(minutes, maxMinutes)) {
+        val effectiveMinutes = SpatialPushGradingPolicy.resolveAttentionMinutes(mode, minutes, maxMinutes)
+        if (!SpatialPushGradingPolicy.isValidAttentionMinutes(effectiveMinutes, maxMinutes, mode)) {
             recordLocalError(hubGen, scope, SpatialPushGradingPolicy.ERROR_INVALID_MINUTES)
             return false
         }
         return runKeyedMutation(hubGen, scope, SpatialPushGradingPolicy.BUSY_ATTENTION) { api ->
             val updated = withContext(ioDispatcher) {
-                api.setAttentionMode(AttentionUpdateRequest(mode = mode, minutes = minutes), scope)
+                api.setAttentionMode(AttentionUpdateRequest(mode = mode, minutes = effectiveMinutes), scope)
             }
             synchronized(stateLock) {
                 if (!isCurrentScope(hubGen, scope)) return@runKeyedMutation false
@@ -238,9 +236,13 @@ class SpatialPushGradingCoordinator(
                         result.digestWindowMinutes ?: minutes,
                     )
                 } else {
-                    _state.value = _state.value.copy(
-                        busyKeys = _state.value.busyKeys - SpatialPushGradingPolicy.BUSY_DIGEST_WINDOW,
-                        workspacePrefsSupported = false,
+                    _state.value = SpatialPushGradingReducer.applyError(
+                        state = _state.value,
+                        hubGeneration = hubGen,
+                        managerScope = scope,
+                        errorKey = SpatialPushGradingPolicy.ERROR_DIGEST_UNAVAILABLE,
+                        errorDetail = null,
+                        clearingBusyKey = SpatialPushGradingPolicy.BUSY_DIGEST_WINDOW,
                     )
                 }
             }

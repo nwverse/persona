@@ -75,10 +75,13 @@ class SpaceProWave51PushGradingTest {
     fun policyValidatesModesMinutesDigestAndRedactsSecrets() {
         assertTrue(SpatialPushGradingPolicy.isValidMode(AttentionMode.QUIET))
         assertFalse(SpatialPushGradingPolicy.isValidMode("turbo"))
-        assertTrue(SpatialPushGradingPolicy.isValidAttentionMinutes(null, 1440))
-        assertTrue(SpatialPushGradingPolicy.isValidAttentionMinutes(60, 1440))
-        assertFalse(SpatialPushGradingPolicy.isValidAttentionMinutes(0, 1440))
-        assertFalse(SpatialPushGradingPolicy.isValidAttentionMinutes(2000, 1440))
+        assertTrue(SpatialPushGradingPolicy.isValidAttentionMinutes(null, 1440, AttentionMode.NORMAL))
+        assertFalse(SpatialPushGradingPolicy.isValidAttentionMinutes(null, 1440, AttentionMode.IMMERSIVE))
+        assertTrue(SpatialPushGradingPolicy.isValidAttentionMinutes(60, 1440, AttentionMode.QUIET))
+        assertFalse(SpatialPushGradingPolicy.isValidAttentionMinutes(0, 1440, AttentionMode.FRAGMENT))
+        assertFalse(SpatialPushGradingPolicy.isValidAttentionMinutes(2000, 1440, AttentionMode.IMMERSIVE))
+        assertEquals(60, SpatialPushGradingPolicy.resolveAttentionMinutes(AttentionMode.QUIET, null, 1440))
+        assertNull(SpatialPushGradingPolicy.resolveAttentionMinutes(AttentionMode.NORMAL, 30, 1440))
         assertTrue(SpatialPushGradingPolicy.isValidDigestWindow(60))
         assertFalse(SpatialPushGradingPolicy.isValidDigestWindow(45))
 
@@ -123,8 +126,32 @@ class SpaceProWave51PushGradingTest {
         assertFalse(coordinator.setAttentionMode("invalid_mode"))
         assertEquals(SpatialPushGradingPolicy.ERROR_INVALID_MODE, coordinator.state.value.errorKey)
 
-        assertTrue(coordinator.setAttentionMode(AttentionMode.IMMERSIVE, minutes = 30))
+        var lastAttentionRequest: AttentionUpdateRequest? = null
+        fake.setAttentionHandler = { req, _ ->
+            lastAttentionRequest = req
+            AttentionStatusResponse(attention = AttentionState(mode = req.mode), canWrite = true, maxMinutes = 1440)
+        }
+        assertTrue(coordinator.setAttentionMode(AttentionMode.IMMERSIVE, minutes = null))
         assertEquals(AttentionMode.IMMERSIVE, coordinator.state.value.activeAttentionMode)
+        assertEquals(SpatialPushGradingPolicy.DEFAULT_TIMED_ATTENTION_MINUTES, lastAttentionRequest?.minutes)
+        assertTrue(coordinator.setAttentionMode(AttentionMode.NORMAL, minutes = 45))
+        assertNull(lastAttentionRequest?.minutes)
+
+        // Null saveWorkspaceDigestWindow reports retryable error without hiding controls.
+        fake.savePrefsHandler = { _, _ -> null }
+        assertFalse(coordinator.saveDigestWindow(60))
+        assertTrue(coordinator.state.value.workspacePrefsSupported)
+        assertEquals(SpatialPushGradingPolicy.ERROR_DIGEST_UNAVAILABLE, coordinator.state.value.errorKey)
+
+        // Pre-cap totalHeldPushes preserves server total even when normalized list caps at 50.
+        val manyHeld = (0 until 65).map { i ->
+            PushIntercept(at = "2026-12-26T00:${(i % 60).toString().padStart(2, '0')}:00Z", level = "P2", reason = "quiet")
+        }
+        fake.heldHandler = { PushInterceptsResponse(manyHeld) }
+        fake.savePrefsHandler = { min, _ -> WorkspaceAttentionPrefsResponse(manager = "assistant", digestWindowMinutes = min) }
+        coordinator.refresh()
+        assertEquals(50, coordinator.state.value.heldPushes.size)
+        assertEquals(65, coordinator.state.value.totalHeldPushes)
 
         assertTrue(coordinator.setUrgentCallRingComputers(true))
         assertEquals(true, coordinator.state.value.urgentCallStatus?.ringComputers)

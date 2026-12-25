@@ -87,7 +87,7 @@ fun SpatialPushGradingSection(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = stringResource(R.string.spacepro_push_grading_held_count, state.heldPushes.size),
+                    text = stringResource(R.string.spacepro_push_grading_held_count, state.totalHeldPushes),
                     style = spatialMetaStyle(),
                     color = palette.secondaryInk,
                     maxLines = 1,
@@ -110,6 +110,10 @@ fun SpatialPushGradingSection(
                 val message = when (key) {
                     SpatialPushGradingPolicy.ERROR_HUB_UNAVAILABLE ->
                         stringResource(R.string.spacepro_push_grading_error_unavailable)
+                    SpatialPushGradingPolicy.ERROR_DIGEST_UNAVAILABLE ->
+                        stringResource(R.string.spacepro_push_grading_error_digest_unavailable)
+                    SpatialPushGradingPolicy.ERROR_INVALID_MINUTES ->
+                        stringResource(R.string.spacepro_push_grading_error_invalid_minutes)
                     SpatialPushGradingPolicy.ERROR_ATTENTION_UNAVAILABLE ->
                         stringResource(R.string.spacepro_push_grading_error_attention_unavailable)
                     SpatialPushGradingPolicy.ERROR_ATTENTION_READ_ONLY ->
