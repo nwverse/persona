@@ -44,8 +44,9 @@ that provider A2A tools for its own session and should stay in its MCP environme
 
 A runtime that runs each session in a process of its own, and does not isolate a
 visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
-process, and puts the answer in front of the program and its arguments. It is
-always a list: empty for a session that is not a visitor's, and on systems other
+process, and puts the answer in front of the program and its arguments. It waits
+until the node has answered `hello`, and rejects when the node cannot say: do not
+start the program then. The answer is always a list: empty for a session that is not a visitor's, and on systems other
 than Linux. There it is `personad visitor-run <session> --`: whatever leaves the
 program stays that session's for as long as it runs
 (`server/internal/node/nodekit/visitor_left.go`).
