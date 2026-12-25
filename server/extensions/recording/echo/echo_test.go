@@ -115,12 +115,19 @@ func TestSpanClosedSampleSlack(t *testing.T) {
 	}
 }
 
-// The shared hub/phone cases must agree with the extension rule. The fixture is
-// the same file the writers test reads; resolve it from this package's depth.
+// The shared hub/phone cases must agree with the extension rule. The fixture is spec/fixtures/meeting-echo/cases.json
+// at the repository's root, looked for in this package's directory and each one above it: this file sits at different
+// depths in the bundled copy (server/extensions/recording) and the standalone package (extensions/recording), and a
+// fixed relative path missed it in the standalone one. Only a checkout without the file (a published copy of the
+// extension alone) skips.
 func TestSharedMeetingEchoFixtures(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "spec", "fixtures", "meeting-echo", "cases.json"))
+	path, found := sharedEchoFixture()
+	if !found {
+		t.Skip("shared fixture not present in this checkout: spec/fixtures/meeting-echo/cases.json")
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Skipf("shared fixture not present in this checkout: %v", err)
+		t.Fatal(err)
 	}
 	var fixtures struct {
 		Version int `json:"version"`
@@ -153,5 +160,25 @@ func TestSharedMeetingEchoFixtures(t *testing.T) {
 		if got := IsEcho(l.Start, l.End, l.Text, c.Input.Spans); got != *c.Expected.Echo {
 			t.Errorf("%s: echo %v, want %v", c.Name, got, *c.Expected.Echo)
 		}
+	}
+}
+
+// sharedEchoFixture is spec/fixtures/meeting-echo/cases.json in the nearest directory, from this package's up, that
+// has one, and whether there is one.
+func sharedEchoFixture() (string, bool) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", false
+	}
+	for {
+		path := filepath.Join(dir, "spec", "fixtures", "meeting-echo", "cases.json")
+		if _, err := os.Stat(path); err == nil {
+			return path, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
 	}
 }
