@@ -23,6 +23,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
@@ -101,6 +107,22 @@ internal fun cardStopSession(
     if (!target.canInterrupt || managerOffline(target)) return null
     return target
 }
+
+/** Soft bottom fade for a scrollable read-only card body when more content remains below (#41220). */
+internal fun Modifier.cardToReadScrollFade(enabled: Boolean, ink: Color): Modifier = if (!enabled) this else this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
+        drawRect(
+            Brush.verticalGradient(
+                listOf(ink, Tokens.Android.RichText.transparent),
+                startY = fadeStart,
+                endY = size.height,
+            ),
+            blendMode = BlendMode.DstIn,
+        )
+    }
 
 /** Localized guidance saying where a `terminal_only` / `answer_in` card must be answered (#41220). */
 fun cardToReadMessage(res: Resources, interaction: Interaction): String =

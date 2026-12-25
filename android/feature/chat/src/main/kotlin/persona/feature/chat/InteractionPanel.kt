@@ -692,28 +692,9 @@ internal fun InteractionForm(
     val scrollableOptionActions = interaction.kind == "screen" && !secret && commandPair == null && options.isNotEmpty()
     Column(if (full) Modifier.fillMaxHeight() else Modifier) {
         if (largeText || effectiveReadOnly) {
-            val fadeInk = PersonaTheme.palette.ink
-            val fadeBottom = terminalOnly && !readOnly && scroll.canScrollForward
             val bodyScrollMod = Modifier
                 .weight(1f, fill = full)
-                .then(
-                    if (fadeBottom) {
-                        Modifier
-                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                            .drawWithContent {
-                                drawContent()
-                                val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
-                                drawRect(
-                                    Brush.verticalGradient(
-                                        listOf(fadeInk, Tokens.Android.RichText.transparent),
-                                        startY = fadeStart,
-                                        endY = size.height,
-                                    ),
-                                    blendMode = BlendMode.DstIn,
-                                )
-                            }
-                    } else Modifier,
-                )
+                .cardToReadScrollFade(terminalOnly && !readOnly && scroll.canScrollForward, PersonaTheme.palette.ink)
                 .verticalScroll(scroll)
                 .testTag("interaction-card-body")
             Column(bodyScrollMod) {
