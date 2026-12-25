@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -276,34 +277,34 @@ func TestDirectiveBackgroundLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		calls := 0
+		var calls atomic.Int32
 		e := &engine{cfg: config{Enabled: true, AllowWrites: true, TimeoutSeconds: 1}}
 		e.ledger = func(_ context.Context, method string, _, _ any) error {
 			if method != "assistant.rulebooks.list" {
 				t.Error(method)
 			}
-			calls++
+			calls.Add(1)
 			return errDenied
 		}
 		go e.runRuleSync(ctx)
 		synctest.Wait()
-		if calls != 0 {
+		if calls.Load() != 0 {
 			t.Fatal("callback before startup delay")
 		}
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if calls != 1 || !e.syncFailed.Load() {
+		if calls.Load() != 1 || !e.syncFailed.Load() {
 			t.Fatal("missing first attempt or failure state")
 		}
 		time.Sleep(5 * time.Minute)
 		synctest.Wait()
-		if calls != 2 {
+		if calls.Load() != 2 {
 			t.Fatal("missing retry")
 		}
 		cancel()
 		synctest.Wait()
 		time.Sleep(5 * time.Minute)
-		if calls != 2 {
+		if calls.Load() != 2 {
 			t.Fatal("callback after shutdown")
 		}
 	})
