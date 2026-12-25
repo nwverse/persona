@@ -2056,6 +2056,9 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.background_ended = s.background_ended;
       merged.subagents = s.subagents;
       merged.workflows = s.workflows;
+      // Left out once nothing is paused after a refusal. Only a complete row says so: a summary never carries them.
+      merged.updates_paused = s.updates_paused;
+      merged.updates_paused_count = s.updates_paused_count;
       syncQueuedFields(merged, s);
     } else {
       // A summary is a complete projection: omitted zero counts and a disappeared run clear the previous one.
@@ -2180,6 +2183,8 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     if (s.background_working === undefined) delete next.background_working;
     if (s.background_waiting === undefined) delete next.background_waiting;
     if (s.background_stalled_since === undefined) delete next.background_stalled_since;
+    if (s.updates_paused === undefined) delete next.updates_paused;
+    if (s.updates_paused_count === undefined) delete next.updates_paused_count;
     delete next.waiting;
     delete next.background_count;
     delete next.running_subagents;
