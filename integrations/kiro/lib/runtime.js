@@ -335,7 +335,7 @@ export function createKiroRuntime({
     return effectiveEffort(s.wantedModel || s.model, s.effort)
   }
 
-  function worker(cwd, s, effort = sessionEffort(s)) {
+  function worker(cwd, s, before, effort = sessionEffort(s)) {
     // A supervised conversation's worker starts on its own policy agent. The file is rewritten
     // first if it went missing (an expiry sweep) or no longer carries this policy; failing to
     // write it fails the start closed.
@@ -358,7 +358,7 @@ export function createKiroRuntime({
       }
     }
     const acp = new KiroAcp({
-      bin: executable, args: acpArgs(effort, agent), cwd, env: childEnv(s.assistant ? mergeEnv(env, s.env) : env),
+      bin: executable, args: acpArgs(effort, agent), before, cwd, env: childEnv(s.assistant ? mergeEnv(env, s.env) : env),
       onUpdate: (params) => {
         if (s.acp === acp && params?.sessionId === s.raw && params.update) onUpdate(s, params.update, params)
       },
@@ -395,7 +395,7 @@ export function createKiroRuntime({
   // Each session has a worker of its own, which the node tells its commands by (0: none any more). An assistant
   // conversation's is reported as such too; the node verifies it is a descendant of this runtime process.
   function tellWorker(s, pid) {
-    if (!s.id || !Number.isSafeInteger(pid)) return
+    if (!s.id || !(pid >= 0)) return
     rt.sessionPid(s.id, pid)
     if (s.assistant) rt.assistantPid(s.id, pid)
   }
@@ -786,6 +786,7 @@ export function createKiroRuntime({
       // A supervised conversation started here moves to its policy agent before its first
       // prompt, when Kiro has its session but may not list it yet.
       const unsaved = !s.persisted && Boolean(s.raw && s.policyHash && nativeSessions.get(s.raw) === s)
+      const before = await rt.visitorRun(s.id)
       if (!s.persisted && !unsaved) await scan()
       if (stopped) throw new Error('Kiro runtime has stopped')
       if (!s.persisted && !unsaved) throw new RpcError('Kiro has no saved transcript for this session', 'not_found')
@@ -799,7 +800,7 @@ export function createKiroRuntime({
         if (saved?.startsWith(READONLY_AGENT_PREFIX)) markReadonly(s, saved)
         if (stopped) throw new Error('Kiro runtime has stopped')
       }
-      const acp = worker(s.cwd, s)
+      const acp = worker(s.cwd, s, before)
       // A worker started for a read holds one of the read slots until it runs a turn or exits.
       if (token) {
         acp.readToken = token
@@ -1172,6 +1173,7 @@ export function createKiroRuntime({
       throw new RpcError('An existing workspace directory is required', 'invalid_params')
     }
     const cwd = resolve(params.cwd)
+    const before = await rt.visitorRun(params.session_id)
     if (stopped) throw new Error('Kiro runtime has stopped')
     const startPolicy = params.supervision_instructions
     if (startPolicy !== undefined && typeof startPolicy !== 'string') throw failClosed('The supervision policy must be a string')
@@ -1209,7 +1211,7 @@ export function createKiroRuntime({
     if (assistant) s.env = assistantEnv(params.env)
     // Resolved before the worker exists: a missing personad fails the start clearly.
     const mcpServers = mcpServersFor(s)
-    const acp = worker(cwd, s, s.effort)
+    const acp = worker(cwd, s, before, s.effort)
     s.acp = acp
     try {
       await acp.initialize()

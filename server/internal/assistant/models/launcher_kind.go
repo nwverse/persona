@@ -105,7 +105,7 @@ func (c *Component) readLauncherAgent(ctx context.Context, machine, name string)
 	if AssistantKind(name) != "" {
 		return name
 	}
-	if m, managed := c.ManagedNamed(ctx, name); managed {
+	if m, managed := c.ManagedOn(ctx, machine, name); managed {
 		return m.AgentType()
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -128,7 +128,7 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 	if name == "" || proto.IsExternalLauncher(name) {
 		return ""
 	}
-	if _, managed := c.ManagedNamed(ctx, name); managed {
+	if _, managed := c.ManagedOn(ctx, machine, name); managed {
 		return ""
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)

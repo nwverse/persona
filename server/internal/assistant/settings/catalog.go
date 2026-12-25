@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	UIPlacementsUsageKey         = "appearance.ui_placements_usage"
 	UIPlacementsKey              = "appearance.ui_placements"
 	AutoFreshSegmentKey          = "assistant.auto_fresh_segment"
 	ExtensionInstructionsModeKey = "assistant.extension_instructions_mode"
@@ -58,6 +59,9 @@ const (
 	// QuotaRoutingKey is the quota routing document (quotaroute.SettingKey): its mode (off, shadow, on) and the
 	// scorer's numbers. The resolved config, defaults and validation live in internal/assistant/quotaroute.
 	QuotaRoutingKey = "assistant.quota_routing"
+	// HideDispatchedAgentsKey keeps conversation-dispatched Agents attached only under their owning conversations and
+	// tasks, hiding them from the Agents list (#40686).
+	HideDispatchedAgentsKey = "agents.hide_dispatched_agents"
 	// VisualEvidenceAnyPathKey permits task_review screenshot paths anywhere on the manager host after the
 	// content/size/symlink/credential checks. Default off; the historical fixed roots stay the default.
 	VisualEvidenceAnyPathKey = "assistant.visual_evidence_any_path"
@@ -105,6 +109,11 @@ func CatalogKeys() []string {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		UIPlacementsUsageKey: {
+			Title: "Control usage counts",
+			About: "Read-only observed daily counts of accepted control activations for one owner and Web scope. Missing entries have no observations; an absent entry does not mean zero. Reading does not authorize changes.",
+			Value: `get with value {"owner":"hub_public","scope":"web:regular","window":"30d"}. Also supports assistant_private, web:compact, 7d, optional region_id and the opaque cursor from the previous page. Rows are id, direct, overflow and total.`,
+		},
 		UIPlacementsKey: {
 			Title: "Interface Layout",
 			About: "Appearance and placement of controls by screen. Get entry IDs, recommendations and legal choices.",
@@ -214,6 +223,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"shadow: runs deterministic local doc prechecks and single-pass Decision Brief generation for telemetry without modifying documents or approval cards. " +
 				"enforce: prepends a guarded Decision Brief to explicit proposal_review new/full drafts while keeping the body untouched, and shows non-blocking stale-doc hints from local write logs",
 			Value: `"off", "shadow" or "enforce" (default "off")`,
+		},
+		HideDispatchedAgentsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_hide_dispatched_agents"),
+			About: "off (the default): Agents dispatched by Persona conversations appear both under their owning conversation/task " +
+				"and in the Agents list. on: conversation-dispatched Agents stay attached under their owning conversation and task " +
+				"(directions tree, related tasks, conversation cards, and direct session links) and are hidden from the Agents list " +
+				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately",
+			Value: "true or false (default false)",
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -1448,6 +1465,7 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	UIPlacementsUsageKey:                            "title_ui_placements_usage",
 	UIPlacementsKey:                                 "title_ui_placements",
 	"web.fonts.sans":                                "title_web_sans",
 	"web.fonts.mono":                                "title_web_mono",
@@ -1533,6 +1551,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
 	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
+	HideDispatchedAgentsKey:                         "title_hide_dispatched_agents",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",

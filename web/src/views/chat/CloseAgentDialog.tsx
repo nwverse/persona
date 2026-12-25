@@ -215,7 +215,7 @@ function CloseAgentDialogView({
     : t(
         row.source_kind === "runtime"
           ? "close-agent.close_runtime_detail"
-          : row.source_kind === "claude_cli" && !row.capabilities?.terminal
+          : row.source_kind === "claude_cli"
             ? "close-agent.close_external_claude_detail"
             : "close-agent.close_agent_detail",
         { machine: machineName, title: sessionTitle(row), where: [spaceLabel(row), tabLabel(row)].filter(Boolean).join(" › ") || sessionTitle(row) },

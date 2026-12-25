@@ -1003,6 +1003,10 @@ var reasonKeys = map[string]map[string]string{
 		"shell":      "rpc-errors.codex_launch_preferences_shell",
 		"quoting":    "rpc-errors.codex_launch_preferences_quoting",
 	},
+	// a start refused for what the wrapper script behind codex does (node/codex_start.go codexWrapperRefusal, #40293)
+	"codex_launcher":       codexWrapperKeys,
+	"codex_resume":         {"wrapper_resume": "node-codex-start.wrapper_resume"},
+	"readonly_unsupported": codexWrapperKeys,
 	"not_running": {
 		"directory_gone": "rpc-errors.not_running_directory_gone",
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
@@ -1017,6 +1021,17 @@ var reasonKeys = map[string]map[string]string{
 		"inbox_launcher_unsupported":              "rpc-errors.inbox_launcher_unsupported",
 		"runtime_launcher_switch_unsupported":     "rpc-errors.runtime_launcher_switch_unsupported",
 	},
+}
+
+// codexWrapperKeys word why Codex is not started through a wrapper script, naming it (data script, "~/bin/codex:3").
+var codexWrapperKeys = map[string]string{
+	"wrapper_remote":      "node-codex-start.wrapper_remote",
+	"wrapper_arguments":   "node-codex-start.wrapper_arguments",
+	"wrapper_lookup":      "node-codex-start.wrapper_lookup",
+	"wrapper_unreadable":  "node-codex-start.wrapper_unreadable",
+	"wrapper_permissions": "node-codex-start.wrapper_permissions",
+	"wrapper_unverified":  "node-codex-start.wrapper_unverified",
+	"wrapper_hook":        "node-codex-start.wrapper_hook",
 }
 
 // reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
@@ -1038,10 +1053,10 @@ func reasonKey(code string, data map[string]any) string {
 }
 
 // reasonArgs are the arguments a refusal's data gives its words: detail (the engine's or Orca's own words), engine (its
-// name), seconds, program, max, and what a stopped Agent's terminal holds now: its title and folder.
+// name), seconds, program, max, what a stopped Agent's terminal holds now (its title and folder), and a wrapper script.
 func reasonArgs(data map[string]any) i18n.Args {
 	args := i18n.Args{}
-	for _, k := range []string{"detail", "program", "title", "folder"} {
+	for _, k := range []string{"detail", "program", "title", "folder", "script"} {
 		if s, _ := data[k].(string); s != "" {
 			args[k] = s
 		}
@@ -1481,6 +1496,11 @@ func Summary(l i18n.Lang, code string, data map[string]any) string {
 // "terminal", node/shellmiss.go) what it could not run (missing, kind), that shell (pane_shell) and the shell and rc
 // file the launchers are listed in (launcher_shell, rc_file). What a 409 says, and a session's start_error.
 func Sentence(l i18n.Lang, code string, data map[string]any) string {
+	if code == "codex_launcher" || code == "codex_resume" || code == "readonly_unsupported" {
+		if k := reasonKey(code, data); k != "" {
+			return i18n.T(l, k, reasonArgs(data))
+		}
+	}
 	switch code {
 	case "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
@@ -1570,6 +1590,9 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 			key = v
 		}
 	}
+	if arg("program") != "" && i18n.Has(key+"_program") {
+		key += "_program" // a local launcher whose program is not there or cannot be run
+	}
 	if arg("machine_name") == "" && i18n.Has(key+"_here") {
 		key += "_here" // "this computer"
 	}
@@ -1578,7 +1601,7 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		pane = i18n.T(l, "apierr-apierr.terminal_default_shell")
 	}
 	return i18n.T(l, key, i18n.Args{"machine": arg("machine_name"), "launcher": arg("launcher"), "missing": arg("missing"),
-		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file")})
+		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file"), "program": arg("program")})
 }
 
 // Reason is the failure in an error body read back from another hub or service: the original text when the summary

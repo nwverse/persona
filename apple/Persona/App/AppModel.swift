@@ -2333,6 +2333,9 @@ final class AppModel {
                 st.pinnedConversations = current.pinnedConversations
                 st.conversationPinsSupported = current.conversationPinsSupported
                 st.conversationPinsOrthogonal = current.conversationPinsOrthogonal
+                st.conversationGroups = current.conversationGroups
+                st.conversationGroupsConditional = current.conversationGroupsConditional
+                st.conversationTagFilters = current.conversationTagFilters
             }
             // Unchanged settings tell no reader (and write no snapshot): the tree's pushes used to read them again.
             if st != assistantConfig { assistantConfig = st }
@@ -8401,6 +8404,24 @@ final class AppModel {
 
     @ObservationIgnored private var deletingConversations: Set<SessionKey> = []
 
+    /// Resolves owner-scoped assistant identity (`mainID`, `backgroundSupervisor`, and active space-supervisor status)
+    /// for a conversation row so cross-manager / cross-hub views never evaluate eligibility against the wrong assistant's
+    /// main or background supervisor (`ConversationNotesProjectSection`).
+    func conversationNotesOwnerContext(for row: Session) -> (mainID: String?, backgroundSupervisor: String?, isSpaceSupervisor: Bool) {
+        let key = row.key
+        let defaultState = assistantByGroup[key.group]
+        let owner = row.manager ?? assistantItemManagers[key]
+        let ownedState = owner.flatMap { assistantByManager[Self.managerKey(key.group, $0)] }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || assistantShows(owner))
+        let settings = ownedState ?? (isShownScope ? assistantConfig : nil) ?? heldAssistant(key.group) ?? defaultState
+        let mainID = settings?.main ?? defaultState?.main
+        let backgroundID = settings?.backgroundSupervisor ?? defaultState?.backgroundSupervisor
+        let isDefaultManager = owner == nil || sameManager(owner, nil)
+        let isSpaceSup = key.group == (hub?.group ?? "") && isDefaultManager &&
+            (directionTree?.isSpaceSupervisor(key.sessionID, space: row.assistantSpace) ?? false)
+        return (mainID, backgroundID, isSpaceSup)
+    }
+
     func canDeleteAssistantConversation(_ row: Session) -> Bool {
         let key = row.key
         guard !row.isHealth || link(key.group)?.loadsHealth == true else { return false }
@@ -8411,8 +8432,25 @@ final class AppModel {
         let settings = ownedState ?? heldAssistant(key.group) ?? defaultState
         // A conversation may have moved computers since the assistant settings were read.
         guard key.sessionID != defaultState?.main, key.sessionID != defaultState?.backgroundSupervisor else { return false }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || owner == assistantManagerID)
+        var leaderIDs = Set((settings?.leaders ?? []).filter { !$0.isEmpty })
+        if isShownScope {
+            leaderIDs = Set(assistantLeaders)
+        } else if let defaultLeaders = defaultState?.leaders {
+            leaderIDs.formUnion(defaultLeaders.filter { !$0.isEmpty })
+        }
+        var pinnedIDs: Set<String>
+        if isShownScope {
+            pinnedIDs = Set(pinnedConversationIDs)
+        } else {
+            pinnedIDs = Set((settings?.pinnedConversations ?? []).map(\.conversationId).filter { !$0.isEmpty })
+            if let defaultPins = defaultState?.pinnedConversations {
+                pinnedIDs.formUnion(defaultPins.map(\.conversationId).filter { !$0.isEmpty })
+            }
+        }
         return RemovalRules.conversation(row, features: features(key.group), mainID: settings?.main,
-                                         backgroundSupervisor: settings?.backgroundSupervisor)
+                                         backgroundSupervisor: settings?.backgroundSupervisor,
+                                         pinnedIDs: pinnedIDs, leaderIDs: leaderIDs)
     }
 
     func deleteAssistantConversation(_ row: Session) async throws {
@@ -8825,7 +8863,8 @@ nonisolated struct AssistantLists: Equatable {
     init(_ sessions: [Session], group: String, shown: Shown? = nil) {
         self.group = group
         self.shown = shown
-        let all = sessions.filter { $0.assistant && $0.deleted != true && $0.group == group }
+        // A side chat is its conversation's, in no list of its own, as on the web (lib/side-chat.ts).
+        let all = sessions.filter { $0.assistant && !$0.isAsideChat && $0.deleted != true && $0.group == group }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         func owned(_ s: Session, by manager: (Shown) -> String) -> Bool { shown.map { $0.roster.owner(s.manager) == manager($0) } ?? true }
         let mine = all.filter { !$0.inSpace && owned($0, by: \.manager) }

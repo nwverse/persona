@@ -654,6 +654,7 @@ go server/internal/assistant/turnresume core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/uiplacements/uiplacementshttp core
+go server/internal/assistant/uiplacements/usage core
 go server/internal/assistant/undelivered core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/urgentcall core
@@ -802,6 +803,7 @@ go server/internal/hub/httpauth/healthstatus core
 go server/internal/hub/hubttft core
 go server/internal/hub/inboxdelta core
 go server/internal/hub/inboxdelta/deltatest core
+go server/internal/hub/jsoncut core
 go server/internal/hub/keptentry core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
@@ -830,6 +832,7 @@ go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/uiplacements/usagetest core
 go server/internal/hub/updateprogram core
 go server/internal/hub/updateprogram/upgradetest core
 go server/internal/hubcli core
@@ -962,6 +965,8 @@ go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
+go server/internal/node/assistant core
+go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistantrecovery core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
@@ -1031,7 +1036,6 @@ go server/internal/node/subagentlife/integration core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core
-go server/internal/node/tuisubmit core
 go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core

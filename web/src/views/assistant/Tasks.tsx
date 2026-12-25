@@ -6,7 +6,7 @@
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
 import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-open";
-import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
+import { assistantEntries, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
 import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
@@ -914,6 +914,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     </Suspense>
   );
   const showNextOwn = stackedAsks.length > 0 && !directWaiting;
+  const runningActive = entries.running.some((item) => isRunningItemActive(item, lookup, plans));
   const capsules = (
     <>
       {showNextOwn && (
@@ -931,11 +932,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       )}
       {entryKeys.map((key) => {
         const open = activeTray === key;
-        // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
-        // Against a hub without trays In progress has no number; it is quiet only while none of its rows is at work
-        // (#25810 D5, the owner chose B: the number goes, the mark stays).
-        const quiet = key === "running" && runningCount === undefined ? !entries.running.some((item) => item.kind === "agent" || item.status !== "not_started") : !counts[key];
-        // the summary is new while the hub says it still needs the owner's look (needs_look, #24076): a ring and a dot
+        const quiet = key === "running" && runningCount === undefined ? !runningActive : !counts[key];
         const fresh = key === "summary" && summaryIsNew(summary);
         return (
           <button
@@ -949,13 +946,10 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
             onPointerEnter={() => void LazyAssistantTray.preload().catch(() => {})}
             onFocus={() => void LazyAssistantTray.preload().catch(() => {})}
             onClick={() => setTray(open ? null : key)}
-            // the open entry is the selected segment of the site's segmented control (the raised surface and its
-            // hairline, #24551); what waits on you stands out by its mark and its count, on the same field as the rest
             className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-surface text-ink shadow-btn" : quiet ? "bg-inset/80 text-ink-3 shadow-hairline hover:bg-hover hover:text-ink-2" : key === "verify" || key === "review" || key === "parked" || key === "finished" || key === "summary" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover",
               fresh && !open && "shadow-ring-new")}
           >
-            {/* In progress is the sidebar's Working mark (shape and color), so the same state reads the same in both */}
-            {key === "running" && !quiet ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3 opacity-40" : TRAY_DOT[key])} />}
+            {key === "running" && !quiet ? (runningActive ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", TRAY_DOT[key])} />) : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3 opacity-40" : TRAY_DOT[key])} />}
             <span>{labels[key]}</span>
             {counts[key] > 0 && <span data-tray-entry-count className={cx("tabular-nums", key === "needs" ? "font-semibold text-status-needs-ink" : "text-ink-2")}>{counts[key]}</span>}
             {fresh && <span data-summary-new className="size-1.5 shrink-0 rounded-full bg-accent"><span className="sr-only">{t("assistant-tasks.summary_new")}</span></span>}
