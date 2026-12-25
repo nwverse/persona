@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -66,7 +67,7 @@ type itemsPage struct {
 // a stretch of it (a fold opened).
 func (b *Bridge) items(ctx context.Context, orca string, p orcaItemsParams) (any, error) {
 	page, err := (&chatJournal{c: b.c, orca: orca}).page(ctx, p)
-	if orcart.IsCode(err, orcart.ResetEpochChanged) { // the chat was rewound between two reads of it
+	if errors.Is(err, orcart.ResetEpochChanged) { // the chat was rewound between two reads of it
 		page, err = (&chatJournal{c: b.c, orca: orca}).page(ctx, p)
 	}
 	if err != nil {
@@ -83,22 +84,30 @@ type chatJournal struct {
 	live  int64 // the last event read about
 }
 
-// read is one read of the journal: "tail" (at is not used), "before" or "after" a place of it.
+// read is one read of the journal: "tail" (at is not used), or "before" or "after" a place of it.
 func (j *chatJournal) read(ctx context.Context, direction string, at int64, limit int) (*orcart.HistoryPage, error) {
-	var cursor *orcart.HistoryCursor
-	if direction != "tail" {
-		if j.epoch == "" { // a place only counts in its epoch
-			if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-				return nil, err
-			}
+	if direction != "tail" && j.epoch == "" { // a place only counts in its epoch
+		if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+			return nil, err
 		}
+	}
+	ask := direction
+	if direction == "before" && at > j.live {
+		ask = "tail" // Orca takes no place past the journal's end
+	}
+	var cursor *orcart.HistoryCursor
+	if ask != "tail" {
 		cursor = &orcart.HistoryCursor{Epoch: j.epoch, Sequence: at}
 	}
-	page, err := j.c.Journal(ctx, j.orca, direction, cursor, limit)
-	if err == nil {
-		j.epoch, j.live = page.Epoch, max(j.live, page.Live)
+	page, err := j.c.Journal(ctx, j.orca, ask, cursor, limit)
+	if err != nil {
+		return nil, err
 	}
-	return page, err
+	j.epoch, j.live = page.Epoch, max(j.live, page.Live)
+	if ask != direction { // what came since is not before it
+		page.Items = slices.DeleteFunc(page.Items, func(row orcart.JournalItem) bool { return row.Sequence >= at })
+	}
+	return page, nil
 }
 
 func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, error) {
@@ -169,15 +178,12 @@ func (j *chatJournal) back(ctx context.Context, before int64, turns, limit int) 
 	return out, nil
 }
 
-// firstPlace is where the page before this one ends.
+// firstPlace is where a page back begins and the one before it ends; 0 for an empty journal.
 func firstPlace(page *orcart.HistoryPage) int64 {
-	at := page.Next
-	for _, row := range page.Items {
-		if at == 0 || row.Sequence < at {
-			at = row.Sequence
-		}
+	if page.Next == 0 && len(page.Items) > 0 {
+		return slices.MinFunc(page.Items, func(a, b orcart.JournalItem) int { return cmp.Compare(a.Sequence, b.Sequence) }).Sequence
 	}
-	return at
+	return page.Next
 }
 
 // pageStart is the first of items a page of the last turns exchanges, or else of the last limit items, has. A page does
@@ -299,10 +305,10 @@ func (j *chatJournal) touched(ctx context.Context, after int64) (rows []orcart.J
 	}
 }
 
-// lostPlace: Orca no longer knows what happened since an event. It keeps a day of a journal's events and its newest
-// 4,096; the rows themselves it keeps.
+// lostPlace: Orca no longer knows what happened since an event; the rows it still has.
 func lostPlace(err error) bool {
-	return orcart.IsCode(err, orcart.ResetCompacted) || orcart.IsCode(err, orcart.ResetGap) || orcart.IsCode(err, orcart.ResetAhead)
+	var reset orcart.JournalReset
+	return errors.As(err, &reset) && reset != orcart.ResetEpochChanged
 }
 
 // writtenSince is touched for an event Orca has forgotten: the rows first written after it, with the ones before it that
@@ -416,12 +422,18 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		return nil, gone
 	}
 	j := &chatJournal{c: b.c, orca: orca}
-	page, err := j.read(ctx, "before", seq+1+journalEdge, journalNear) // with the change an edit made after it
-	if err != nil {
-		return nil, orcaWriteErr(err)
+	var rows []orcart.JournalItem
+	at := -1
+	for _, edge := range []int64{journalEdge, 0} { // with the change an edit made after it, or alone when long rows follow
+		page, err := j.read(ctx, "before", seq+1+edge, journalNear)
+		if err != nil {
+			return nil, orcaWriteErr(err)
+		}
+		rows = ownRows(page.Items)
+		if at = slices.IndexFunc(rows, func(row orcart.JournalItem) bool { return row.Sequence == seq }); at >= 0 {
+			break
+		}
 	}
-	rows := ownRows(page.Items)
-	at := slices.IndexFunc(rows, func(row orcart.JournalItem) bool { return row.Sequence == seq })
 	if at < 0 {
 		return nil, gone
 	}

@@ -16,6 +16,8 @@ import (
 //     its subagents wrote come on top, up to as many again;
 //   - an after page reads events: each row they touched once, as it is now, in the order of the rows' sequences, the
 //     ones first written before the cursor among them;
+//   - a cursor of another epoch or past the last event is refused in either direction, and an after page also from an
+//     event Orca has forgotten (reset);
 //   - an output or a patch past 16 KiB is cut on a page (truncated, and the row shortened) and whole in
 //     agentSession.item.
 //
@@ -97,26 +99,24 @@ func (j *Journal) History(params Params) Params {
 	}
 	cursor, _ := params["cursor"].(Params)
 	sequence, _ := cursor["sequence"].(float64)
-	at := int(sequence)
-	switch params["direction"] {
-	case "before":
+	at, end := int(sequence), len(j.events)+1
+	if params["direction"] == "tail" {
+		return Params{"ok": true, "page": j.backLocked(params, end, limit)}
+	}
+	reset := ""
+	switch {
+	case cursor["epoch"] != j.epoch:
+		reset = "epoch_changed"
+	case at >= end:
+		reset = "cursor_ahead"
+	case params["direction"] == "before":
 		return Params{"ok": true, "page": j.backLocked(params, at, limit)}
-	case "after":
-		reset := ""
-		switch {
-		case cursor["epoch"] != j.epoch:
-			reset = "epoch_changed"
-		case at > len(j.events):
-			reset = "cursor_ahead"
-		case at < j.forgot:
-			reset = "cursor_compacted"
-		}
-		if reset != "" {
-			return Params{"ok": false, "reset": reset, "page": j.backLocked(params, len(j.events)+1, limit)}
-		}
+	case at < j.forgot:
+		reset = "cursor_compacted"
+	default:
 		return Params{"ok": true, "page": j.afterLocked(params, at, limit)}
 	}
-	return Params{"ok": true, "page": j.backLocked(params, len(j.events)+1, limit)}
+	return Params{"ok": false, "reset": reset, "page": j.backLocked(params, end, limit)}
 }
 
 func (j *Journal) backLocked(params Params, before, limit int) Params {

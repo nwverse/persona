@@ -86,20 +86,22 @@ func historyErr(r *historyRefusal) error {
 	return fmt.Errorf("orca history: unavailable")
 }
 
-// Why an "after" page could not go on from its cursor (Error.Code of Journal). Orca keeps what happened in a journal
-// for a day and for its newest 4,096 events: an older cursor is compacted (or finds a gap), and one of another epoch,
-// or past the journal's end, is no place in this journal.
-const (
-	ResetCompacted    = "cursor_compacted"
-	ResetGap          = "journal_gap"
-	ResetAhead        = "cursor_ahead"
-	ResetEpochChanged = "epoch_changed"
-)
+// JournalReset is why Orca could not go on from a page's cursor, in its own word. ResetEpochChanged: the chat was
+// rewound or cleared, and no place of its old journal counts any more. Every other one says that the journal does not
+// know that place: past its end (cursor_ahead), or, for an "after" page, older than the events it keeps, a day's and at
+// most 4,096 (cursor_compacted, journal_gap, schema_unreadable). The rows themselves are all still there.
+type JournalReset string
+
+// ResetEpochChanged is the reset of a cursor from another epoch.
+const ResetEpochChanged JournalReset = "epoch_changed"
+
+func (r JournalReset) Error() string { return "orca history: " + string(r) }
 
 // Journal reads one page of agentSession.history: direction "tail" (the newest limit items, no cursor), "before" (the
 // items before cursor) or "after" (the items written or revised after cursor, a catch-up; each as it is now, in its
-// first place). limit is 1–200; Orca counts the rows of the chat's own agent by it, its subagents' come on top. An
-// "after" page Orca cannot give is an Error with a Reset code.
+// first place). limit is 1–200; Orca counts the rows of the chat's own agent by it, its subagents' come on top, and it
+// gives fewer when they are long. The error of a cursor Orca cannot go on from is a JournalReset; one past the journal's
+// end is refused too, so its newest rows are only in a "tail".
 func (c *Client) Journal(ctx context.Context, sessionID, direction string, cursor *HistoryCursor, limit int) (*HistoryPage, error) {
 	if sessionID == "" {
 		return nil, fmt.Errorf("orca history: session id is required")
@@ -134,7 +136,7 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 	}
 	if !res.OK {
 		if res.Reset != "" {
-			return nil, &Error{Method: "agentSession.history", Code: res.Reset}
+			return nil, JournalReset(res.Reset)
 		}
 		return nil, historyErr(res.Refusal)
 	}

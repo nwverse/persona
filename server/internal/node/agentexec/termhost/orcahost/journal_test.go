@@ -48,10 +48,10 @@ const (
 		"--- /w/app/main.go\n+++ /w/app/main.go\n" + hunk + "\n"
 )
 
-// rowsOf are the rows of a journal as a page gives them.
+// rowsOf are all the rows of a journal as a page gives them.
 func rowsOf(t *testing.T, j *orcarttest.Journal) []orcart.JournalItem {
 	t.Helper()
-	raw, err := json.Marshal(j.History(body{"direction": "tail"})["page"])
+	raw, err := json.Marshal(j.History(body{"direction": "tail", "limit": float64(1 << 20)})["page"])
 	if err != nil {
 		t.Fatal(err)
 	}
