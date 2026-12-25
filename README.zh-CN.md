@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/5ef97ffd-f6d8-4136-834c-ffcddbf56846
 
 ## 开始使用
 
-- **在 iPhone 上体验。** 安装 [TestFlight 测试版](https://testflight.apple.com/join/vsjfy3hE)，在配对页点「体验演示」。回复是模拟的，无需服务器。
+- **在 iPhone 上体验。** 安装 [TestFlight 测试版](https://testflight.apple.com/join/vsjfy3hE)，在欢迎页点「体验演示」。回复是模拟的，无需服务器。
 - **部署自己的服务器。** 在一台常开的电脑上运行[官网安装命令](https://personaside.com/#start)。按[入门指南](docs/operations/getting-started.md)用手机扫码配对，接入执行任务的电脑并选择模型。
 - **源码构建和 Docker 部署。** [配置](docs/operations/config.md) · [部署](docs/server/server.md) · [Docker](docs/operations/docker.md) · [从源码构建 HarmonyOS 7 客户端](harmony/README.md)
 

@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/1c16db32-72e3-4d74-8cbf-1976d27b0b78
 
 ## Get started
 
-- **Try it on iPhone.** Install the [TestFlight beta](https://testflight.apple.com/join/vsjfy3hE) and tap **Explore demo** on the pairing screen. Replies are simulated. No server required.
+- **Try it on iPhone.** Install the [TestFlight beta](https://testflight.apple.com/join/vsjfy3hE) and tap **Explore demo** on the welcome screen. Replies are simulated. No server required.
 - **Host Persona.** Run the [installer](https://personaside.com/#start) on an always-on computer. Follow the [setup guide](docs/operations/getting-started.md) to pair your phone by QR code, connect a computer and choose a model.
 - **Source builds and Docker.** [Configuration](docs/operations/config.md) · [Deployment](docs/server/server.md) · [Docker](docs/operations/docker.md) · [Build for HarmonyOS 7](harmony/README.md)
 
