@@ -20,7 +20,7 @@ func TestDeliveryRefreshesOnlyReplacedSource(t *testing.T) {
 			live, archived := 0, 0
 			publish := func(machine string, gen *byte, readiness sessionspatch.Readiness, rows []proto.Session, fail string) {
 				t.Helper()
-				d, ok := h.Delivery(machine, gen, readiness, nil)
+				d, ok := h.Delivery(machine, gen, readiness, nil, false)
 				if !ok {
 					return
 				}
@@ -63,10 +63,13 @@ func TestDeliveryRefreshesOnlyReplacedSource(t *testing.T) {
 			publish("B", first, sessionspatch.SourceComplete(), rows, "")
 			publish("A", first, sessionspatch.SourceComplete(), rows, "")
 			check(2, 2)
-			if _, ok := h.Delivery("A", second, sessionspatch.SourceUnready(), nil); ok {
+			if _, ok := h.Delivery("A", second, sessionspatch.SourceUnready(), nil, false); ok {
 				t.Fatal("replacement accepted an unready list")
 			}
-			d, ok := h.Delivery("A", second, sessionspatch.SourceComplete(), nil)
+			if _, ok := h.Delivery("A", second, sessionspatch.SourcePartial(), nil, false); ok {
+				t.Fatal("replacement accepted a partial list without hub capability")
+			}
+			d, ok := h.Delivery("A", second, sessionspatch.SourceComplete(), nil, false)
 			if !ok || d.Begin(third) {
 				t.Fatal("accepted a read crossing connections")
 			}
@@ -99,9 +102,12 @@ func TestDeliveryCompletesInitialPartialList(t *testing.T) {
 	msg := assistantwire.FleetSessions{MachineID: "a", Sessions: sessionRows(4)}
 	publish := func(generation *byte, readiness sessionspatch.Readiness, want string) {
 		t.Helper()
-		d, ok := h.Delivery("a", generation, readiness, nil)
+		d, ok := h.Delivery("a", generation, readiness, nil, false)
 		if !ok || !d.Begin(generation) {
 			t.Fatal("unexpectedly rejected snapshot")
+		}
+		if d.Incomplete() {
+			t.Fatal("omitted hub capability must never mark delivery incomplete")
 		}
 		event, _ := d.Prepare(msg, true)
 		if event != want {
@@ -112,8 +118,11 @@ func TestDeliveryCompletesInitialPartialList(t *testing.T) {
 		}
 	}
 	publish(first, sessionspatch.SourceUnready(), assistantwire.EventFleetSessions)
-	if _, ok := h.Delivery("a", second, sessionspatch.SourceUnready(), nil); ok {
+	if _, ok := h.Delivery("a", second, sessionspatch.SourceUnready(), nil, false); ok {
 		t.Fatal("carried an unready source across reconnect")
+	}
+	if _, ok := h.Delivery("a", second, sessionspatch.SourcePartial(), nil, false); ok {
+		t.Fatal("carried a partial source across reconnect without hub capability")
 	}
 	publish(first, sessionspatch.SourceComplete(), assistantwire.EventFleetSessions)
 	publish(first, sessionspatch.SourceComplete(), "")
@@ -131,7 +140,7 @@ func TestDeliveryRestoresReconnectedSegmentsOnLogicalRoot(t *testing.T) {
 		publish := func(segments map[string]*byte, fail bool, want int) {
 			t.Helper()
 			// Root is offline or projected only. Other segments are independent of it.
-			d, ok := h.Delivery("a", root, sessionspatch.SourceUnready(), segments)
+			d, ok := h.Delivery("a", root, sessionspatch.SourceUnready(), segments, false)
 			if !ok || !d.Begin(root) {
 				t.Fatal("unavailable root hid its active segment")
 			}

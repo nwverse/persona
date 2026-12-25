@@ -74,15 +74,15 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, role := ownerReadCloseCtx(assistantwire.WithOwnerRows(r.Context(), page.OwnerRows()), r), r.Header.Get(RoleHeader)
 	ctx = todolist.WithTaskListDigest(ctx)
-	if !page.HasSearch() {
-		ctx = records.WithHeaderOnly(ctx)
-	}
 	ext, wantCards := role == roleExtension, fullRole(r) && page.Cards()
 	var partial bool
 	moves := s.tview.moves.Load() // before the kept list is checked: a build is given the runs that the check has read
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
 		gen, writes := s.todoViewGen(), s.trevision.writes.Load()
+		if !page.HasSearch() {
+			ctx = records.WithHeaderOnly(ctx)
+		}
 		rows, p, err := s.readTaskListProjection(ctx, cfg)
 		if err != nil {
 			return routes.ListSnapshot{}, err

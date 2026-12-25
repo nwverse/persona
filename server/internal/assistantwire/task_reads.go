@@ -151,9 +151,6 @@ func (p TaskPage) Cards() bool { return p.cards }
 // OwnerRows reports whether the page explicitly opts into owner-only interaction rows.
 func (p TaskPage) OwnerRows() bool { return p.ownerRows }
 
-// HasSearch reports whether the page carries a non-empty q search filter.
-func (p TaskPage) HasSearch() bool { return p.words != "" }
-
 // HasCursor reports whether the page continues from a caller-supplied cursor.
 func (p TaskPage) HasCursor() bool { return p.after != nil }
 
@@ -197,6 +194,9 @@ func (p TaskPage) ownerKey() string {
 	}
 	return ""
 }
+
+// HasSearch reports whether the request includes a non-empty search query (?q=).
+func (p TaskPage) HasSearch() bool { return p.words != "" }
 
 type ownerRowsCtxKey struct{}
 

@@ -115,10 +115,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	if got := desktopMappingScanIDs(n.scanOffline()); !got[current] || !got[prior] {
 		t.Fatalf("after marker removal: current listed=%t, prior listed=%t; want both listed", got[current], got[prior])
 	}
-	desktop.Files.Lock()
-	_, retained := desktop.Files.Associations[marker]
-	desktop.Files.Unlock()
-	if retained {
+	if desktop.HasRetainedAssociation(marker) {
 		t.Fatal("the removed marker's retained association was not cleaned up")
 	}
 }

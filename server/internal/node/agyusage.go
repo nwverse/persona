@@ -64,10 +64,6 @@ func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
 	return transcriptindex.ProbeAgyMetaFiles(dir, conversation, preferred, agyTranscriptPath, agyFullTranscriptPath, fileChangeTime)
 }
 
-func agyOtherTranscriptPath(path string) string {
-	return transcriptindex.AgyOtherTranscriptPath(path, agyTranscriptPath, agyFullTranscriptPath)
-}
-
 type agySessionMeta struct {
 	agyTranscriptUsage
 	background   agyBackgroundTasks
@@ -79,8 +75,6 @@ type agyMetaResult struct {
 	meta     agySessionMeta
 	readable bool
 }
-
-func firstPositiveInt(vals ...int) int { return transcriptindex.FirstPositiveInt(vals...) }
 
 // extractAgyUsage forwards the pure token/usage summary to the execution domain.
 func extractAgyUsage(steps []agyStep) agyTranscriptUsage { return agytranscript.ExtractUsage(steps) }
@@ -230,15 +224,11 @@ func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bo
 	return agySessionMeta{}, false
 }
 
-func agyMetaKey(dir, conversation, rel string) string {
-	return transcriptindex.AgyMetaKey(dir, conversation, rel, agyFullTranscriptPath)
-}
-
 func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel string) (agySessionMeta, bool) {
 	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
-	key := agyMetaKey(dir, conversation, rel)
+	key := transcriptindex.AgyMetaKey(dir, conversation, rel, agyFullTranscriptPath)
 	cached := n.cachedAgyMeta(key)
 	files := probeAgyMetaFiles(dir, conversation, rel)
 	if files.ConversationMissing() {
@@ -322,7 +312,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	noticesFile, steeredFile, retriesFile := promptnotice.Stat(root), agyinput.StatSteered(root), agyinput.StatRetries(root)
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
-		rel = agyOtherTranscriptPath(rel)
+		rel = transcriptindex.AgyOtherTranscriptPath(rel, agyTranscriptPath, agyFullTranscriptPath)
 		info, err = root.Stat(rel)
 	}
 	if err != nil || !info.Mode().IsRegular() {
@@ -376,11 +366,11 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 			}
 		}
 	}
-	usage.SetTurn(summarizeAgyTurn(turnSteps))
+	usage.SetTurn(agytranscript.SummarizeTurn(turnSteps))
 	usage.SetModTime(info.ModTime().UTC())
 	usage.SetSize(info.Size())
 	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()
-	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
+	meta := agySessionMeta{agyTranscriptUsage: usage, background: agy.BackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
 	meta.ownStrings()
 	entry.meta = meta
 	n.storeAgyMeta(key, entry)
@@ -435,7 +425,7 @@ func (n *Node) setAgyTranscriptContext(s *proto.Session, u agyTranscriptUsage) {
 	switch {
 	case u.ContextTokens() > 0:
 		s.ContextTokens = proto.Tokens32(u.ContextTokens())
-		recorded := firstPositiveInt(u.ContextWindow(), int(s.ContextWindow))
+		recorded := transcriptindex.FirstPositiveInt(u.ContextWindow(), int(s.ContextWindow))
 		model := firstNonEmpty(u.Model(), s.Model)
 		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, model, recorded, u.ContextTokens()))
 	case u.Compacted():

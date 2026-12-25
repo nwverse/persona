@@ -16,6 +16,20 @@ type TodoReader interface {
 
 var _ TodoReader = (*db.DB)(nil)
 
+type headerOnlyCtxKey struct{}
+
+// WithHeaderOnly marks a read context so cold closed rows use only their in-memory
+// headers and skip TodoDetailsByID database lookups.
+func WithHeaderOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, headerOnlyCtxKey{}, true)
+}
+
+// HeaderOnly reports whether ctx skips cold closed TodoDetailsByID hydration.
+func HeaderOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(headerOnlyCtxKey{}).(bool)
+	return on
+}
+
 // TodoHistory keeps only the identifiers of closed rows whose details are
 // absent from the book. The book lock protects membership, never database I/O.
 type TodoHistory[T any] struct {
@@ -129,20 +143,6 @@ func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []stri
 		keep(row.ID, d, len(row.Notes)+len(row.Ledger))
 	}
 	return nil
-}
-
-type headerOnlyKey struct{}
-
-// WithHeaderOnly tells TodoHistory to skip cold detail loads from TodoDetailsByID
-// and let callers project older closed rows from their retained in-memory headers.
-func WithHeaderOnly(ctx context.Context) context.Context {
-	return context.WithValue(ctx, headerOnlyKey{}, true)
-}
-
-// HeaderOnly reports whether ctx opts into header-only reads for cold closed rows.
-func HeaderOnly(ctx context.Context) bool {
-	on, _ := ctx.Value(headerOnlyKey{}).(bool)
-	return on
 }
 
 // BatchLocked preselects only cold candidates. On return the caller holds

@@ -436,8 +436,13 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			}
 		}
 		if !sameStageRound(p, latest) || !delivering(latest) || latest.Current != stageIndex ||
-			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 ||
-			factsBlockAuto(taskFactsOf(h.Delivery(todoID), ctx)) {
+			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 {
+			return ErrConflict
+		}
+		// The task's facts stop the handoff; a task that cannot be read is decided below, once the recovery, delivery and
+		// session checks have had their say.
+		facts := taskFactsOf(h.Delivery(todoID), ctx)
+		if !facts.ReadFailed && factsBlockAuto(facts) {
 			return ErrConflict
 		}
 		if key != "" || pendingHotSwapKey(p, stageIndex) != "" {
@@ -474,6 +479,19 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 				}
 				return nil
 			}
+		}
+		// A task that cannot be read blocks the stage for the owner, as the dispatch plan's own failed read did before
+		// the facts check: no periodic pass retries a handoff, so returning quietly would leave the pipeline waiting with
+		// nothing started. A keyed recovery instead reports the read to the owner who asked for it and stays pending, so
+		// a passing read does not leave it stale behind a blocked stage.
+		if facts.ReadFailed {
+			err := localizedErr(ErrTaskFactsUnavailable, h.Lang(ctx), "assistant-role_pipeline.err_projection_unavailable")
+			if key == "" {
+				if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
+					h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
+				}
+			}
+			return err
 		}
 		now := time.Now()
 		plan, err := PlanStageDispatch(ctx, h, todoID, latest, stageIndex, now)

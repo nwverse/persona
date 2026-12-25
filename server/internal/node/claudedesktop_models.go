@@ -17,12 +17,6 @@ import (
 // here in the node kernel because agy/workagent/recovery use it too; its fetch
 // closure calls the sunk engines through these thin wrappers.
 
-var desktopGatewayModelsTimeout = desktop.GatewayModelsTimeout
-
-func desktopClaudeExecutable(home string) (string, error) {
-	return desktop.DesktopModelsExecutable(home, desktopExecPort{})
-}
-
 func (n *Node) claudeDesktopLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
 	cfg, fp, hasProfile := desktop.ActiveAppConfig(claudeDesktopDirs(n.home))
 	key := n.home + "\x00" + claudeDesktopLauncher + "\x00" + fp
@@ -86,7 +80,7 @@ func (d *desktopModelsDeps) GatewayClient(env map[string]string) *http.Client {
 	return gatewayClient(env)
 }
 
-func (d *desktopModelsDeps) GatewayTimeout() time.Duration { return desktopGatewayModelsTimeout }
+func (d *desktopModelsDeps) GatewayTimeout() time.Duration { return desktop.GatewayModelsTimeout }
 
 func (d *desktopModelsDeps) CLITimeout() time.Duration { return launcherModelsTimeout }
 

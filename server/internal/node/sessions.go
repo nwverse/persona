@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -437,7 +438,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		} else if a.Agent == "claude" {
 			n.claudeTerminalSpeedRow(&s, rollout)
 		}
-		if piFamily(a.Agent) {
+		if light.IsPiFamily(a.Agent) {
 			n.mergePiRow(&s) // its conversation is the extension's (pi.go)
 		}
 		switch {
@@ -569,7 +570,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 			}
 		case otherAgent(a):
-			s.ReadOnlyReason = otherNoReader(a.Agent)
+			s.ReadOnlyReason = light.OtherNoReader(a.Agent)
 		}
 		if !s.AgentIntroduced() && a.ForegroundPID > 0 && (a.Agent == "claude" || a.Agent == "codex" || a.Agent == agyAgent) {
 			ownID := id

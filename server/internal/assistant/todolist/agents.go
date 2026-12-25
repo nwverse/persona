@@ -1,57 +1,42 @@
 package todolist
 
 import (
-	"slices"
+	"sort"
 	"time"
 )
 
-// OrderAgents filters dismissed agents and orders active links newest-linked first,
-// followed by released links latest-released first.
-func OrderAgents[T any](agents []T, dismissed func(T) bool, linked func(T) time.Time, released func(T) *time.Time) []T {
+// OrderAgents filters dismissed agents and orders active agents by LinkedAt descending
+// followed by released agents by ReleasedAt descending.
+func OrderAgents[A any](agents []A, dismissed func(A) bool, linkedAt func(A) time.Time, releasedAt func(A) *time.Time) []A {
+	out := make([]A, 0, len(agents))
 	if len(agents) == 0 {
-		return []T{}
+		return out
 	}
-	var curr, past []T
+	var curr, past []A
 	for _, a := range agents {
 		if dismissed(a) {
 			continue
 		}
-		if released(a) == nil {
+		if releasedAt(a) == nil {
 			curr = append(curr, a)
 		} else {
 			past = append(past, a)
 		}
 	}
 	if len(curr) > 1 {
-		slices.SortStableFunc(curr, func(a, b T) int {
-			la, lb := linked(a), linked(b)
-			switch {
-			case la.After(lb):
-				return -1
-			case lb.After(la):
-				return 1
-			default:
-				return 0
-			}
+		sort.Slice(curr, func(i, j int) bool {
+			return linkedAt(curr[i]).After(linkedAt(curr[j]))
 		})
 	}
 	if len(past) > 1 {
-		slices.SortStableFunc(past, func(a, b T) int {
-			ra, rb := released(a), released(b)
-			if ra == nil || rb == nil {
-				return 0
+		sort.Slice(past, func(i, j int) bool {
+			ri, rj := releasedAt(past[i]), releasedAt(past[j])
+			if ri != nil && rj != nil {
+				return ri.After(*rj)
 			}
-			switch {
-			case ra.After(*rb):
-				return -1
-			case rb.After(*ra):
-				return 1
-			default:
-				return 0
-			}
+			return false
 		})
 	}
-	out := make([]T, 0, len(curr)+len(past))
 	out = append(out, curr...)
 	out = append(out, past...)
 	return out

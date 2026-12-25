@@ -20,9 +20,12 @@ const orcaStartHubID = "0d000000-0000-4000-8000-00000000c0de"
 
 type startLocal struct{ BridgeLocal }
 
-func (startLocal) StartID(id string) string               { return id }
-func (startLocal) StartPrefix() string                    { return "persona-" }
-func (startLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
+func (startLocal) BotQuestions() []orcawire.BotQuestion    { return nil }
+func (startLocal) KeepBotQuestions([]orcawire.BotQuestion) {}
+func (startLocal) StartID(id string) string                { return id }
+func (startLocal) BotsChanged()                            {}
+func (startLocal) StartPrefix() string                     { return "persona-" }
+func (startLocal) Images([]proto.Image) ([]string, error)  { return nil, nil }
 func (startLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
 	e.Persona = orcaStartHubID
 	return e
@@ -232,7 +235,9 @@ func TestOrcaBridgeActivityReadBothWays(t *testing.T) {
 		t.Fatalf("expected one pane, bounded to its completion, plus notification ack: %v", writes)
 	}
 	list("done", end+1000)
-	poll(proto.StatusDone)
+	if next := poll(proto.StatusDone); !next.RuntimeReadAt().Equal(time.UnixMilli(end)) || !manual.RuntimeReadAt().Equal(time.UnixMilli(end)) {
+		t.Fatalf("a turn not read says how far the chat was: %v, and with a reminder %v; want the reply before it", next.RuntimeReadAt(), manual.RuntimeReadAt())
+	}
 	see(manual)
 	if len(o.Fake.Params("agentActivity.setRead")) != 1 {
 		t.Fatal("previous read covered a later reply")

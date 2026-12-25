@@ -234,4 +234,44 @@ func TestTaskPlanBoundaryConstraintsFlowAndHubGate(t *testing.T) {
 	if _, hasBC := legacyStart[proto.ParamBoundaryConstraints]; hasBC {
 		t.Fatalf("legacy task without boundary_constraints should omit %s from start params: %+v", proto.ParamBoundaryConstraints, legacyStart)
 	}
+
+	// 7. Relative writable_roots (e.g. ["docs"]) resolve against the task/session cwd in the hub file_transfer gate.
+	relOut, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
+		"title": "Relative root task", "readonly": false, "role": "worker",
+		"machine": "box", "cwd": "/code/app", "workspace": "none", "permission": "bypassPermissions",
+		"why": "box has the repo", "user_requested": true,
+		"prompt":               "Fetch docs artifact.",
+		"done_when":            []string{"Artifact fetched"},
+		"boundary_constraints": map[string]any{"writable_roots": []string{"docs"}},
+	}}})
+	if err != nil {
+		t.Fatalf("relative writable_roots task_plan failed: %v (%s)", err, relOut)
+	}
+	relPlanID := cleanupPlanID.FindString(relOut)
+	if relPlanID == "" {
+		t.Fatalf("missing plan id in relative-root output: %s", relOut)
+	}
+	waitWorkspaceCond(t, "relative-root task to start", func() bool { return h.cleanupStarts() == 4 })
+	var relCard struct{ Plan assistant.TaskPlan }
+	if err := json.Unmarshal(requireCleanupHTTP(t, s, http.MethodGet, "/api/v1/task-plans/"+relPlanID, nil), &relCard); err != nil {
+		t.Fatal(err)
+	}
+	relTodoID := relCard.Plan.Tasks[0].TodoID
+	waitWorkspaceCond(t, "relative-root todo linked agent", func() bool { return len(readTodoAPI(t, s, relTodoID).Agents) > 0 })
+	relAg := readTodoAPI(t, s, relTodoID).Agents[0]
+	h.setSessions("box",
+		proto.Session{SessionID: workerSession, MachineID: "box", Status: proto.StatusIdle, Cwd: "/code/app", Launcher: "claude"},
+		proto.Session{SessionID: relAg.SessionID, MachineID: "box", Status: proto.StatusWorking, Cwd: "/code/app", Launcher: "claude"},
+	)
+	callRelWorker := func(args map[string]any) proto.ToolResult {
+		t.Helper()
+		rawArgs, _ := json.Marshal(args)
+		return callAgentTool(t, s, relAg.MachineID, relAg.SessionID, "file_transfer", rawArgs)
+	}
+	if tr := callRelWorker(map[string]any{"direction": "fetch", "machine": "server", "path": "/tmp/a.txt", "dest": "/code/app/src/main.go"}); !tr.IsError || !strings.Contains(toolText(tr), "writable_roots") {
+		t.Fatalf("relative writable_roots should deny out-of-root file_transfer, got isError=%v text=%q", tr.IsError, toolText(tr))
+	}
+	if tr := callRelWorker(map[string]any{"direction": "fetch", "machine": "server", "path": "/tmp/a.txt", "dest": "/code/app/docs/report.md"}); strings.Contains(toolText(tr), "boundary_constraints") {
+		t.Fatalf("relative writable_roots should allow sessionCwd/docs file_transfer, got %q", toolText(tr))
+	}
 }

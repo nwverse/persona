@@ -191,6 +191,7 @@ internal fun ChatMessageActions(
                     repository = repository,
                     resources = resources,
                     personaName = personaName,
+                    timeline = timeline,
                 )
             },
             photos = photoReader,
@@ -198,10 +199,14 @@ internal fun ChatMessageActions(
             onDismiss = pick::dismissExport,
         )
     }
+    val currentTimeline by rememberUpdatedState(timeline)
     val targets = pick.sheet ?: return
     if (forwarding == null) return
     val drafts = remember(targets, key, session, machine, renderStyle, forwarding, imageLimits) {
-        targets.map { forwardDraftOf(it, key, session, machine, renderStyle, forwarding, maxPhotos = imageLimits.perMessage) }
+        targets.map { target ->
+            forwardDraftOf(target, key, session, machine, renderStyle, forwarding, maxPhotos = imageLimits.perMessage,
+                said = { words -> withPageNames(words, target.starItem, currentTimeline, resources) })
+        }
     }
     ForwardSheet(drafts, forwarding,
         complete = {
@@ -209,7 +214,7 @@ internal fun ChatMessageActions(
             // Read all clipped text before staging any photos: a failed read leaves the picker ready to retry.
             val refs = drafts.map { draft ->
                 val raw = draft.cut?.let { repository.fullText(key, it) } ?: draft.raw
-                ForwardMessage.ref(raw, draft.source, resources, limit = limit)
+                ForwardMessage.ref(draft.said(raw), draft.source, resources, limit = limit)
             }
             val completed = mutableListOf<ForwardPlacement>()
             try {
@@ -245,7 +250,10 @@ internal fun ChatMessageActions(
         })
 }
 
-/** Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. */
+/**
+ * Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. The pages a
+ * reply shows ([timeline]'s `visualization` items) are named after its words.
+ */
 internal suspend fun resolveExportMessages(
     targets: List<MessageTarget>,
     key: SessionKey,
@@ -255,8 +263,9 @@ internal suspend fun resolveExportMessages(
     repository: ChatRepository,
     resources: Resources,
     personaName: String,
+    timeline: List<Item>,
 ): List<ExportMessage> = targets.map { target ->
-    val raw = target.cut?.let { repository.fullText(key, it) } ?: target.raw
+    val raw = withPageNames(target.cut?.let { repository.fullText(key, it) } ?: target.raw, target.starItem, timeline, resources)
     exportMessageOf(
         target = target,
         raw = raw,

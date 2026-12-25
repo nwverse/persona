@@ -81,14 +81,6 @@ func (n *Node) cursorStored(method, id string) bool {
 	return n.cursor.history.Handles(n.home, id)
 }
 
-func (n *Node) cursorItems(id string, raw json.RawMessage) (map[string]any, error) {
-	s, err := n.cursorSnapshot(id)
-	if err != nil {
-		return nil, err
-	}
-	return cursor.ItemsOf(s, raw), nil
-}
-
 func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params json.RawMessage) (any, error) {
 	snap := func() (*cursor.Snapshot, error) { return n.cursorSnapshot(id) }
 	info := func() (any, error) { return n.cursor.history.InfoLookup(n.home, id, n.cursor.on.Load()) }

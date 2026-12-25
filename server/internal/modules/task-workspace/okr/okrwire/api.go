@@ -244,6 +244,9 @@ type Board struct {
 	Cycle             *CycleSnapshot         `json:"cycle,omitempty"`
 	Metrics           []MetricBoard          `json:"metrics"`
 	RecentChanges     []AttributionEntry     `json:"recent_changes,omitempty"`
+	// Presentation is populated only by the explicitly opt-in board read (presentation=view). The default board
+	// and guidance context never include it, so raw fact rows never leave through the compact response.
+	Presentation *PresentationView `json:"presentation,omitempty"`
 }
 
 // DirectionQuery identifies one direction and, optionally, one of its tenures. Empty TenureID resolves the current
