@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
@@ -216,6 +217,7 @@ type assistantProc struct {
 	// runs claude -p although interactive was asked for (the bridge fell back, or a recent fallback holds new starts
 	// off); "" when it runs as asked.
 	tui           bool
+	inputJournal  string // where its bridge tracks the owner's messages; "": it tracks none
 	tuiNote       string
 	stderrTail    []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
 	claudeVersion string   // the Claude Code its system/init named (claude_code_version), "" before it
@@ -2092,6 +2094,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var stoppedNote string
 	commit := func() {}
 	if hasInput {
+		n.passTUIInputs(ctx, p)
 		answer := <-snapc
 		timing.Mark("context_received", true)
 		if n.contextOlder(id, answer) { // an overlapping send went first with a newer read (assistant_context.go)
@@ -2189,6 +2192,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
+	in.recoverID = n.tuiOwnerInput(ctx, p, text)
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born
@@ -2312,6 +2316,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		timing.Mark("start_attempt_failed", false)
 		n.stopAssistantProcess(id)
+		tuisubmit.ReleaseOwner(p.inputJournal, in.recoverID) // written again below, or refused
 		if round.rewind {
 			// Fail closed: never silently fall back to plain --resume <id>, which would expose truncated history (#18238).
 			n.logf("assistant %s: rewind resume at anchor %s failed (%v); refusing without fallback", short(id), round.anchor, werr)
@@ -2502,6 +2507,8 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			// the bridge's notice that it runs claude -p instead (assistant_tui_bridge.go fallback) is no start: the
 			// print-mode command's own first line is, and one that exits before printing any fails the start as it
 			// would without the bridge
+		case ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
+			// Recovery can speak before the interactive or print-mode process starts.
 		default:
 			p.started()
 		}
@@ -2592,6 +2599,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			}
 		case "control_response":
 			p.controlResponse(ev.Response)
+		case "persona_input_delivery":
+			n.scheduleTUIInputReports(p.id)
+		case "persona_input_recovery_warning":
+			n.warnTUIInputRecovery(p.id, p)
 		case "command_lifecycle":
 			if ev.State == "started" {
 				n.ttft.arm(p.id, time.Now(), ev.Command)

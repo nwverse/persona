@@ -610,9 +610,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if sp := p.SourcePermission(); sp.Matches(p.SessionID(), p.Name(), p.Args()) {
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
-		p = p.WithName(name)
-		if p.CodeWriteHash() != "" && !s.codeWriteAllowed(ctx, machine, p) {
-			return proto.ErrorResult("write_not_allowed", "This tool is unavailable for Code Mode writes in this conversation.", 0), true, nil
+		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		if p.CodeWriteHash() != "" {
+			if reason := s.codeWriteDenialReason(ctx, machine, p); reason != "" {
+				return proto.ErrorResult("write_not_allowed", reason, 0), true, nil
+			}
 		}
 		// Check the attested role before consulting receipts. A former main
 		// conversation cannot replay its board after the owner switches chats.

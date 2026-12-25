@@ -1561,6 +1561,28 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 
 - Local storage is shared across tabs (#2792). Restoring accepted messages on every conversation visit is safe, but unconfirmed or failed entries need the original once-per-page, per-conversation guard: an entry written after this page opened may still be sending in another tab. Test both the initial restoration and later transcript updates, and reset the guard only when simulating a fresh page.
 
+## A delivered message must not depend on finding its copy
+
+A sent bubble goes once the transcript shows its copy, but the copy can be on a page that is not loaded, or written
+differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
+back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
+drawn as finished (`outgoing > 0`).
+
+Delivered is not read. The receipt says the computer took the message, and it can still be lost in the runtime's queue when
+the process ends, so neither the receipt nor a later message lets the bubble go: only its copy, or the hub's word that the
+model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receipts.ts`; no field means unconfirmed). What keeps it
+from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
+`created_at`, one clock at the hub, and it no longer counts as on its way.
+
+An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
+`Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
+
+- A send the reload cut off has no answer, which is no failure. It says "Checking whether it was delivered" until the hub's
+  receipt answers; only "no such operation" or a failed one brings the failure and Retry, under the same id. Until its delivery
+  is known, equal words do not settle it: the copy may be of another message that said the same.
+- When the turn ends, a receipt read while it ran may be out of date. Resend waits for a read that began after the end
+  (`OutboxEntry.asked`), or it shows for a moment next to a message the model already has.
+
 ## Composer cleared only after delivery (#1176)
 
 - Chat first shows a Sending bubble, then waits for `POST …/messages` (hub delivers to the Agent on that computer; cold start takes seconds). Previously the composer cleared only on success, leaving the same text in bubble and composer, looking unsent.
@@ -2546,3 +2568,13 @@ worker protocol plain structured-clone data (a compact HAST render IR, token IR,
 as page override rehype plugins stay on the main thread and run on the returned tree. Tests without `Worker` take the
 synchronous same-pipeline fallback; test the worker protocol with a fake `Worker` and the service directly
 (`createMarkdownWorkerService`), never by moving Mermaid into the worker — it needs layout in its isolated iframe.
+
+## A saved chat page must accept items it does not know
+
+The browser's copies of a chat (IndexedDB, and `localStorage` for the main chat) were checked item by item against a closed
+list of kinds, and one unknown item refused the whole page without a word. `turn_duration`, which ends every finished turn,
+was not on the list, so the copy stayed at the moment before a turn ended, and each reload opened on it. Check the types of
+the fields the chat reads, and leave kinds and optional fields open: the live chat already draws such items. A page the
+conversation has long moved past (`feedCacheOutdated`) also waits for the newest one, up to 5 seconds, instead of being
+painted first. Whenever it is shown, offline too, it says when it is from, until the newest page is read or a catch-up's last
+frame (no `more_after`, no `batch_more`, no hole) has joined on.

@@ -1520,33 +1520,28 @@ test("R4/R5: route history, candidate plans, zoom steps and shell projections st
 });
 
 // ---------------------------------------------------------------------------
-// Pinned production defects (repro tests; flip with the separate production fix)
+// Hardened U1 regression coverage (formerly repro pins; flipped with the production fixes)
 // ---------------------------------------------------------------------------
 
-test("U1 repro pin: setup IPC currently accepts a detached or null main frame on privileged actions", async (t) => {
-  // Confirmed Desktop production defect (U1). desktop/src/setup-ipc.ts:54-55 defines fromSetup as:
-  //   !window.isDestroyed() && sender === window.webContents && !sender.isDestroyed() &&
-  //   frame === sender.mainFrame && sender.getURL() === SETUP_URL
-  // It never requires a live frame or rejects a detached one, unlike desktop/src/ipc.ts:86-90 which
-  // checks `!event.senderFrame || event.senderFrame.detached` before authorizing hub IPC.
-  // During frame destruction/navigation races (sender.mainFrame null or a detached WebFrameMain whose
-  // last URL is still setup), setup handlers accept privileged mutations (shortcut set, login item, hub
-  // connect). This pin asserts today's accepted behavior; flip both expectations to fail-closed
-  // (throw / unauthorized fallback) together with the production fix in a separate PR. It fails closed
-  // as soon as the handler changes.
+test("U1: setup IPC rejects missing or detached main frames on privileged actions and accepts a live main frame", async (t) => {
+  // Desktop setup IPC guard (desktop/src/setup-ipc.ts): fromSetup requires a live main frame matching the
+  // sender's mainFrame and rejects null/undefined and detached frames, aligned with desktop/src/ipc.ts and
+  // desktop/src/island.ts. During frame destruction/navigation races setup handlers must fail closed
+  // instead of accepting privileged mutations (shortcut set, login item, hub connect).
   const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
   const ipcMain = {
     handle(channel: string, fn: (event: unknown, ...args: unknown[]) => Promise<unknown>) { handlers.set(channel, fn); },
     removeHandler(channel: string) { handlers.delete(channel); },
   };
   const key = "__personaDesktopUxInvariantsSetupStub";
+  let loginWrites = 0;
   const state = {
     ipcMain,
     app: {
       isPackaged: true,
       getLocale: () => "en-US",
       getLoginItemSettings: () => ({ openAtLogin: true, status: "enabled" }),
-      setLoginItemSettings: () => {},
+      setLoginItemSettings: () => { loginWrites += 1; },
     },
   };
   (globalThis as Record<string, unknown>)[key] = state;
@@ -1602,18 +1597,35 @@ export const shell = { openExternal: async () => {} };`,
   };
   const setShortcut = handlers.get("desktop:setup-shortcut-set")!;
   const loginGet = handlers.get("desktop:setup-login-get")!;
+  const loginSet = handlers.get("desktop:setup-login-set")!;
 
-  // Null main frame (frame already destroyed): current production accepts the privileged shortcut write.
-  await setShortcut({ sender: webContents, senderFrame: null }, "trayCall", true);
-  assert.equal(entries.enabled("trayCall"), true, "repro pin: a null setup main frame is currently authorized to change shortcuts");
-  assert.deepEqual(changed, ["tray"], "repro pin: the change callback currently fires");
-  assert.equal(await setShortcut({ sender: webContents, senderFrame: null }, "locateInSidebar", true).then(() => "accepted", () => "rejected"), "accepted");
+  // Null or undefined main frame while the frame is being destroyed: every privileged setup channel fails closed.
+  for (const missingFrame of [null, undefined] as const) {
+    await assert.rejects(setShortcut({ sender: webContents, senderFrame: missingFrame }, "trayCall", true), /Invalid setup window/);
+    assert.deepEqual(await loginGet({ sender: webContents, senderFrame: missingFrame }), { enabled: false });
+    assert.deepEqual(await loginSet({ sender: webContents, senderFrame: missingFrame }, true), { enabled: false });
+  }
+  assert.equal(entries.enabled("trayCall"), false, "a missing setup main frame cannot change shortcuts");
+  assert.deepEqual(changed, [], "the shortcut change callback never fires for a missing main frame");
+  assert.equal(loginWrites, 0, "a missing setup main frame cannot write the login item");
 
-  // Detached main frame whose last URL is the setup page: current production also accepts privileged reads/writes.
+  // Detached main frame whose last URL is still the setup page: also rejected without mutating state.
   const detachedFrame = { id: 7, detached: true };
   webContents.mainFrame = detachedFrame;
-  assert.deepEqual(await loginGet({ sender: webContents, senderFrame: detachedFrame }), { enabled: true, requiresApproval: false },
-    "repro pin: a detached setup main frame is currently authorized to read login state");
-  await setShortcut({ sender: webContents, senderFrame: detachedFrame }, "fileMenu", true);
-  assert.equal(entries.enabled("fileMenu"), true, "repro pin: a detached setup main frame is currently authorized to change shortcuts");
+  await assert.rejects(setShortcut({ sender: webContents, senderFrame: detachedFrame }, "fileMenu", true), /Invalid setup window/);
+  assert.deepEqual(await loginGet({ sender: webContents, senderFrame: detachedFrame }), { enabled: false });
+  assert.deepEqual(await loginSet({ sender: webContents, senderFrame: detachedFrame }, true), { enabled: false });
+  assert.equal(entries.enabled("fileMenu"), false, "a detached setup main frame cannot change shortcuts");
+  assert.deepEqual(changed, [], "the shortcut change callback never fires for a detached main frame");
+  assert.equal(loginWrites, 0, "a detached setup main frame cannot write the login item");
+
+  // A genuine live main frame continues to pass privileged reads and writes.
+  const liveFrame = { id: 8, detached: false };
+  webContents.mainFrame = liveFrame;
+  await setShortcut({ sender: webContents, senderFrame: liveFrame }, "trayCall", true);
+  assert.equal(entries.enabled("trayCall"), true, "a live setup main frame can change shortcuts");
+  assert.deepEqual(changed, ["tray"]);
+  assert.deepEqual(await loginGet({ sender: webContents, senderFrame: liveFrame }), { enabled: true, requiresApproval: false });
+  assert.deepEqual(await loginSet({ sender: webContents, senderFrame: liveFrame }, true), { enabled: true, requiresApproval: false });
+  assert.equal(loginWrites, 1, "a live setup main frame can write the login item");
 });

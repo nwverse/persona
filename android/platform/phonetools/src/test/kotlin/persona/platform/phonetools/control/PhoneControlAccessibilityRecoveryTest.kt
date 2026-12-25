@@ -9,6 +9,7 @@ import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -16,6 +17,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import persona.core.contracts.HubScope
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -386,5 +388,187 @@ class PhoneControlAccessibilityRecoveryTest {
             own,
         )
         assertEquals("$thirdParty:$own", merged)
+    }
+
+    // ---- pairing teardown (review of #40470) ----
+
+    @Test
+    fun unpairingScopeClearsItsMirrorAndIntentAndStopsRecovery() {
+        grantWriteSecureSettings()
+        val scope = HubScope("hub-a", "gen-1")
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope)
+        setMaster(true)
+        markWanted()
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, thirdParty)
+
+        // Disconnecting the only pairing takes the "all pairings erased" path (ConnectionRuntime.cleanupLocked).
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(context))
+        val outcome = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = true)
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.NotWanted, outcome)
+        assertFalse(enabledList().split(':').contains(own))
+    }
+
+    @Test
+    fun deletingTheActiveGroupWhileAnotherPairingRemainsClearsMasterButKeepsDeviceIntent() {
+        val active = HubScope("hub-a", "gen-1")
+        val other = HubScope("hub-b", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, active)
+        setMaster(true)
+        markWanted()
+
+        // The active group's scope is erased while another pairing stays paired.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, active)
+        PhoneControlAccessibilityRecovery.bindPairing(context, other)
+
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        // The surviving pairing's runtime has not read its own switch yet: no restore or reminder.
+        assertEquals(
+            PhoneControlAccessibilityRecovery.Outcome.MasterUnknown,
+            PhoneControlAccessibilityRecovery.recover(context),
+        )
+        assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(context))
+    }
+
+    @Test
+    fun closingAnotherPairingDoesNotClearActivePairingMirror() {
+        val active = HubScope("hub-a", "gen-1")
+        val other = HubScope("hub-b", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, active)
+        setMaster(true)
+        markWanted()
+
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, other)
+
+        assertEquals(true, PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+    }
+
+    @Test
+    fun staleRuntimeWriteAfterUnpairIsIgnoredAndCannotRestore() {
+        grantWriteSecureSettings()
+        val scope = HubScope("hub-a", "gen-1")
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope)
+        setMaster(true)
+        markWanted()
+        // Disconnecting the only pairing goes through the all-pairings-erased path.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+
+        // The pairing-scoped settings DataStore can still emit a late write while its runtime is closing.
+        PhoneControlAccessibilityRecovery.setMasterSwitch(context, true, owner = scope)
+
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, thirdParty)
+        PhoneControlAccessibilityRecovery.recover(context, masterEnabled = true, owner = scope)
+        assertFalse(enabledList().split(':').contains(own))
+    }
+
+    @Test
+    fun mirrorSurvivesRuntimeCloseWithoutScopeErasure() {
+        val scope = HubScope("hub-a", "gen-1")
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope)
+        setMaster(true)
+        markWanted()
+
+        // No scope erasure happened (hub switch, process death, update): the mirror stays for update recovery.
+        PhoneControlAccessibilityRecovery.stopWatching(context)
+
+        assertEquals(true, PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+    }
+
+    @Test
+    fun sameHubNewGenerationDropsOldIntentUntilNewRuntimeReadsSwitch() {
+        val old = HubScope("hub-a", "gen-1")
+        val fresh = HubScope("hub-a", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, old)
+        setMaster(true)
+        markWanted()
+
+        // Replacing the only pairing runs the all-pairings cleanup path and erases the old scope.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+        PhoneControlAccessibilityRecovery.bindPairing(context, fresh)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(
+            PhoneControlAccessibilityRecovery.Outcome.MasterUnknown,
+            PhoneControlAccessibilityRecovery.recover(context),
+        )
+    }
+
+    @Test
+    fun switchingBetweenPairedGroupsKeepsDeviceIntentButReplacesMasterMirror() {
+        val groupA = HubScope("hub-a", "gen-1")
+        val groupB = HubScope("hub-b", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, groupA)
+        setMaster(true)
+        markWanted()
+
+        // Group switch closes runtimes without erasing any pairing; the device grant/intent survives.
+        PhoneControlAccessibilityRecovery.bindPairing(context, groupB)
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+    }
+
+    @Test
+    fun repairingWithServiceStillEnabledRebuildsIntentSoUpdateCanRecoverIt() {
+        grantWriteSecureSettings()
+        val old = HubScope("hub-a", "gen-1")
+        val fresh = HubScope("hub-a", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, old)
+        setMaster(true)
+        markWanted()
+        // Unpair while the system accessibility grant stays enabled.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            own,
+        )
+
+        // Re-pair, reopen the master switch; the system service was never switched off.
+        PhoneControlAccessibilityRecovery.bindPairing(context, fresh)
+        PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = true,
+            legacyMasterEnabled = true,
+            owner = fresh,
+        )
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+
+        // An update/OEM reset drops the component within the recovery window: it must be written back.
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+        assertTrue(enabledList().split(':').contains(own))
+    }
+
+    @Test
+    fun rebindingAfterUnpairFollowsNewPairingSwitch() {
+        val old = HubScope("hub-a", "gen-1")
+        val fresh = HubScope("hub-a", "gen-2")
+        PhoneControlAccessibilityRecovery.bindPairing(context, old)
+        setMaster(true)
+        markWanted()
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, old)
+
+        PhoneControlAccessibilityRecovery.bindPairing(context, fresh)
+        PhoneControlAccessibilityRecovery.setMasterSwitch(context, false, owner = fresh)
+
+        assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(
+            PhoneControlAccessibilityRecovery.Outcome.MasterDisabled,
+            PhoneControlAccessibilityRecovery.recover(context, masterEnabled = false),
+        )
     }
 }

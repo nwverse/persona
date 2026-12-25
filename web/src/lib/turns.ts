@@ -786,6 +786,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   let cur: Segment | null = null;
   let lastUserEntry = "";
   const tools = new Map<string, Extract<Step, { kind: "tool" }>>();
+  let gids: string[] | undefined;
+  let gstart = 0;
 
   const open = (id: string): Segment => {
     const s: Segment = { id, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
@@ -799,6 +801,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     const entry = it.id.split("#")[0];
     if (viewFeedbackOnly(it)) continue;
     if (isUserMessage(it)) {
+      if (!it.queued && entry !== lastUserEntry) { gids = [it.id]; gstart = out.length; }
+      else if (gids && !gids.includes(it.id)) gids.push(it.id);
       const injected = injectedOf(it);
       const itemSource = sourceOf(it, injected);
       const isClientOwnerSend = it.kind === "image"
@@ -859,7 +863,14 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur = open(`seg:${it.id}`);
       cur.start = it.ts;
     }
-    if (isWake(it) || isInterruptNotice(it) || (it.kind as string) === "turn_duration") cur.foregroundBoundary = it;
+    if (isWake(it)) {
+      if (!it.queued) { gids = [it.id]; gstart = out.length - 1; cur.foregroundBoundary = it; }
+    } else if (isInterruptNotice(it)) {
+      cur.foregroundBoundary = it;
+    } else if ((it.kind as string) === "turn_duration") {
+      const uid = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
+      if (!uid || !gids || gids.includes(uid)) for (let i = gstart; i < out.length; i++) out[i].foregroundBoundary = it;
+    }
     if (attachedNotice) continue; // chatLines counts this notice with its launching tool
     if (it.ts) cur.end = it.ts;
     countUsage(cur, it);
@@ -2039,6 +2050,11 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const continuesOwner = b.kind === "turn" && ownerTurn !== undefined && continuesOwnerTurn(ownerTurn, b.turn.ordered, pairedByUseId, ambiguousUseIds);
     if (b.kind === "turn" && b.turn.users.length) {
       flush(b.turn.users[0]?.ts);
+      // A restart cut the turn before off and this one carries it on: it was not left without an answer.
+      if (injectedOf(b.turn.users[0])?.state === "restart_continued") {
+        const cutOff = out.findLast((line) => line.kind === "segment");
+        if (cutOff) delete cutOff.seg.emptyResponse;
+      }
       turnHasOwner = detachMain && b.turn.users.some((it) => {
         if (it.kind === "image") return Boolean(it.client_msg_id);
         if (it.kind !== "text" || it.from) return false;

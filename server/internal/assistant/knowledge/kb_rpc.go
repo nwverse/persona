@@ -484,6 +484,28 @@ func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams,
 	})
 }
 
+// kbSearchRPCStopError maps a normalized search stop to the RPC failure that must accompany it. Only a completed scan
+// and a completed scan with a result cap are successful; every other value fails closed.
+func kbSearchRPCStopError(reason, cause string) error {
+	switch reason {
+	case kbwire.SearchStopComplete, kbwire.SearchStopResultLimit:
+		return nil
+	case kbwire.SearchStopQueueTimeout:
+		return errKBSearchQueue
+	case kbwire.SearchStopScanTruncated, kbwire.SearchStopPartialResults:
+		if cause == kbwire.SearchCauseDeadline {
+			return errKBSearchBudget
+		}
+		return errKBSearchIncomplete
+	case kbwire.SearchStopCanceled:
+		return context.Canceled
+	case kbwire.SearchStopIncomplete:
+		return errKBSearchIncomplete
+	default:
+		return errKBSearchIncomplete
+	}
+}
+
 func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSearchParams) (*assistantwire.KBSearchResult, error) {
 	const method = assistantwire.MethodKBSearch
 	if strings.TrimSpace(assistantwire.EntriesReader(ctx)) == "" {
@@ -520,16 +542,9 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 			return nil, kbRPCError(searchErr)
 		}
 		stopReason = kbwire.NormalizeSearchStop(stopReason)
-		switch stopReason {
-		case kbwire.SearchStopScanTruncated, kbwire.SearchStopPartialResults:
-			if stopCause == kbwire.SearchCauseDeadline {
-				return nil, kbRPCError(errKBSearchBudget)
-			}
-			return nil, kbRPCError(errKBSearchIncomplete)
-		case kbwire.SearchStopIncomplete:
-			return nil, kbRPCError(errKBSearchIncomplete)
-		case kbwire.SearchStopCanceled:
-			return nil, kbRPCError(context.Canceled)
+		stopCause = kbwire.NormalizeSearchCause(stopCause)
+		if stopErr := kbSearchRPCStopError(stopReason, stopCause); stopErr != nil {
+			return nil, kbRPCError(stopErr)
 		}
 		if hits == nil {
 			hits = []kb.Hit{}

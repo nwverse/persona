@@ -904,6 +904,10 @@ test('an autonomous wake with a policy refusal follow-up keeps the owner until t
   await until('policy follow-up prompt dispatched', () =>
     fx.calls().filter((c) => c.method === 'session/prompt').length >= 2, SLOW)
   assert.match(ownerMark(fx), /^p:\d+:\d+$/, 'follow-up turn must not lose the live owner marker')
+  // The follow-up prompt must select the second plan entry, not the empty slot the wake-permission
+  // sequence used to consume via the shared prompt counter.
+  const followUpPrompt = fx.calls().filter((c) => c.method === 'session/prompt').at(-1)
+  assert.match(followUpPrompt.params.prompt[0].text, /没有执行|saved report|blocked|compliance|alternative/i)
   // The follow-up is a normal user turn: its own completion settles the marker (step mark if native stays RUNNING).
   await until('follow-up turn finished', () => fx.runtime.idle(), SLOW)
   assert.doesNotMatch(ownerMark(fx), /^p:\d+:\d+$/, 'finished follow-up leaves no owner residue')
@@ -929,4 +933,43 @@ test('a failed autonomous refusal follow-up clears the owner when no new turn st
   syncPolicy(fx.policyRoot, RAW, 'Changed after the wake turn.')
   fx.setSummary('CASCADE_RUN_STATUS_IDLE', 9)
   await until('failed follow-up releases the owner marker', () => ownerMark(fx) === '', SLOW)
+})
+
+test('a refusal follow-up that only queues behind a recovered head releases the wake owner', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ holdForCancel: true, export: true, stopReason: 'cancelled' }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  fx.node.resolve = () => ({ allow: false, message: 'Use the saved report instead.', reason: 'readonly_write', answered_by: 'assistant' })
+
+  // One held foreground prompt; queue a message behind it and restart so the head restores as a
+  // recovered entry that the FIFO pump does not auto-drain.
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go', assistant: true })
+  await until('foreground prompt held', () => fx.calls().some((c) => c.method === 'session/prompt'), SLOW)
+  assert.equal((await fx.node.peer.call('session.send', {
+    session_id: SESSION, text: 'Queued hold', client_msg_id: 'q1', assistant: true,
+  }))?.queued, true)
+  await until('queued message visible', () => fx.row()?.queued?.[0] === 'Queued hold', SLOW)
+
+  // The restarted fake emits an autonomous wake on its first warm-load resume.
+  const trajectoryPath = join(fx.home, 'trajectory.json')
+  const trajectory = JSON.parse(readFileSync(trajectoryPath, 'utf8'))
+  trajectory.wakeOnResume = true
+  trajectory.wakeOnResumePlan = { wakeAskPermission: true, wakeExport: true, wakeReply: 'Wake answer.' }
+  writeFileSync(trajectoryPath, JSON.stringify(trajectory))
+
+  await fx.runtime.stop()
+  await fx.restart()
+  await until('recovered queue head visible', () => fx.row()?.queued?.[0] === 'Queued hold', SLOW)
+  // Warm-load the session so the fake receives session/resume and emits the wake update.
+  await fx.node.peer.call('session.modes', { session_id: SESSION, model: 'test-model' })
+
+  // The resume wake is denied; its automatic refusal follow-up can only append behind the recovered
+  // head, so sendTurn resolves with a queued receipt and no turn owns the marker.
+  await until('resume wake permission reached the hub', () => fx.node.asked.length > 0, SLOW)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 20)
+  await until('queued-only follow-up releases the owner marker and row settles',
+    () => ownerMark(fx) === '' && fx.row()?.status !== 'working', SLOW)
 })

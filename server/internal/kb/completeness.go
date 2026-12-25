@@ -115,9 +115,37 @@ type searchCoverage struct {
 
 const maxBodylessIDs = 50
 
+// hitJSON is the one decode shared by the untitled-stub check, source recency and bodyless-ID coverage for a matched
+// file. It is local to one scanText call and therefore needs no synchronization. Malformed JSON leaves ok false; the
+// recency and stub checks retain their original narrow fallback decodes so an unrelated field with a bad type does
+// not change their previous behavior.
+type hitJSON struct {
+	done    bool
+	ok      bool
+	decodes int
+	item    Item
+}
+
+func (j *hitJSON) decode(raw string) (*Item, bool) {
+	if !j.done {
+		j.done = true
+		j.decodes++
+		j.ok = json.Unmarshal([]byte(raw), &j.item) == nil
+	}
+	if !j.ok {
+		return nil, false
+	}
+	return &j.item, true
+}
+
 func (c *searchCoverage) full() bool { return c != nil && c.total >= c.maxCount }
 
 func (c *searchCoverage) match(rel, raw string) {
+	c.matchDecoded(rel, raw, nil)
+}
+
+// matchDecoded is match with the file's already-decoded entity snapshot.
+func (c *searchCoverage) matchDecoded(rel, raw string, decoded *hitJSON) {
 	if c == nil {
 		return
 	}
@@ -138,7 +166,13 @@ func (c *searchCoverage) match(rel, raw string) {
 	// Use the same snapshot that matched. Reopening by ID could observe a
 	// later version, and would perform a second disk read for every hit.
 	var it Item
-	if json.Unmarshal([]byte(raw), &it) != nil {
+	if decoded != nil {
+		decodedItem, decodedOK := decoded.decode(raw)
+		if !decodedOK {
+			return
+		}
+		it = *decodedItem
+	} else if json.Unmarshal([]byte(raw), &it) != nil {
 		return
 	}
 	it.Kind = kind
@@ -189,7 +223,7 @@ func (e *Engine) SearchCoverageContextOutcome(ctx context.Context, query, kind s
 	reason, cause := classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(report.Hits), truncated)
 	partial := reason == kbwire.SearchStopScanTruncated || reason == kbwire.SearchStopPartialResults ||
 		reason == kbwire.SearchStopCanceled || reason == kbwire.SearchStopIncomplete
-	e.logSlowSearch(stats, len(report.Hits), c.total, reason, cause)
+	e.logSlowSearch(stats, len(report.Hits), int(stats.matched.Load()), reason, cause)
 	return formatScopedSearch(report, kind), c.total, len(report.Hits), c.ids, truncated, report.AliasExpanded, partial, reason, cause, nil
 }
 
@@ -225,6 +259,6 @@ func (e *Engine) SearchCoverageScopedContextOutcome(ctx context.Context, query, 
 	reason, cause := classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(report.Hits), truncated)
 	partial := reason == kbwire.SearchStopScanTruncated || reason == kbwire.SearchStopPartialResults ||
 		reason == kbwire.SearchStopCanceled || reason == kbwire.SearchStopIncomplete
-	e.logSlowSearch(stats, len(report.Hits), c.total, reason, cause)
+	e.logSlowSearch(stats, len(report.Hits), int(stats.matched.Load()), reason, cause)
 	return formatScopedSearch(report, kind), c.total, len(report.Hits), c.ids, truncated, report.AliasExpanded, partial, reason, cause, nil
 }

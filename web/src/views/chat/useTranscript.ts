@@ -14,7 +14,7 @@ import { sameValue } from "../../lib/stable-lines";
 import { buildTaskIndex, terminalCalls } from "../../lib/tasks";
 import { isEcho, type Sent } from "../../lib/echo";
 import { chosenManager } from "../../lib/manager-choice";
-import { discardFeedCache, discardMemoryPage, FEED_CACHE_MAX_SESSION_ITEMS, feedCacheAfterClear, feedCacheRunner, feedCacheScope, feedCacheStale, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache, type FeedCacheLive } from "../../lib/feed-cache";
+import { discardFeedCache, discardMemoryPage, FEED_CACHE_MAX_SESSION_ITEMS, feedCacheAfterClear, feedCacheOutdated, feedCacheRunner, feedCacheScope, feedCacheStale, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache, type FeedCacheLive } from "../../lib/feed-cache";
 import type { CachedDeltaVerdict } from "../../lib/feed-cache-sync";
 import type { BranchSummary, Item, ItemsPage } from "../../lib/types";
 import { createTextThrottle, type TextThrottle } from "../../ui/stream/throttle";
@@ -63,6 +63,8 @@ const EARLIER_RETRY_MS = 3000;
 const EARLIER_RETRY_MAX_MS = 30_000;
 /** Coalesce live push cache writes so WS bursts do not serialize the main-chat cache on every frame. */
 export const FEED_CACHE_SAVE_MS = 1000;
+/** How long an outdated cached page waits for the newest one before it is shown, marked with its time. */
+export const OUTDATED_CACHE_WAIT_MS = 5000;
 /** Batches at or above this size commit in a React transition so large backlog frames do not block input. */
 const LARGE_ITEMS_BATCH_THRESHOLD = 100;
 const MAX_OVERLAP_FRAMES = 64;
@@ -360,6 +362,9 @@ export interface Transcript {
   tailBranches?: BranchSummary[];
   /** Cached items are older than the session list's rev/updated_at and the background sync has not settled yet. */
   cacheRefreshing?: boolean;
+  /** The items are an outdated saved page, shown because the newest one is slow or cannot be read: when it was saved (ms).
+   *  Gone once the newest page is read or live items have caught the saved one up without a hole. */
+  savedCopyAt?: number;
   reload: () => void;
   /** Silent background page read (no spinner or WS resubscribe unless history changed). Resolves true only when a fresh non-fallback page committed. */
   refresh?: () => Promise<boolean | void> | void;
@@ -419,6 +424,10 @@ function liveSessionMeta(mid: string, sid: string, opts: { rev?: number; updated
   return { rev: opts.rev ?? row?.rev, updatedAt: opts.updatedAt ?? row?.updated_at, clearFloorSeq: opts.clearFloorSeq ?? row?.clear_floor_seq };
 }
 
+/** An outdated cached page waits for the newest one, unless this browser knows it is offline. */
+const waitsForNewest = (page: FeedCache, live: FeedCacheLive) =>
+  feedCacheOutdated(page, live.updatedAt) && (typeof navigator === "undefined" || navigator.onLine !== false);
+
 /** `updatedAt` and `rev`: the session's `updated_at` and `rev` from the list (a subagent's `updated_at` from its parent's;
  *  it has no rev), what the stale-page check compares; the hub's `revs` event moves the rev too.
  *  `assistant`: a Persona conversation hands the preview over to the latest saved reply. An Agent's transcript
@@ -451,7 +460,9 @@ export function useTranscript(mid: string, sid: string, opts: {
   const foldKey = transcriptFoldKey(foldBackground, opts.timeline);
   const [initialState] = useState(() => {
     const raw = compatibleFoldCache(cachedPage(mid, sid, opts.cache), foldBackground, foldKey);
-    const page = raw ? feedCacheAfterClear(raw, liveSessionMeta(mid, sid, opts).clearFloorSeq) : null;
+    const live = liveSessionMeta(mid, sid, opts);
+    const current = raw ? feedCacheAfterClear(raw, live.clearFloorSeq) : null;
+    const page = current && !waitsForNewest(current, live) ? current : null;
     return { page, raw: page ? raw : null };
   });
   const initial = initialState.page;
@@ -462,6 +473,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   const [onFirstVisibleItems, setOnFirstVisibleItems] = useState<() => void>();
   const pendingFirstItemsRead = useRef<() => void>(undefined);
   const [partial, setPartial] = useState(false);
+  const [savedCopyAt, setSavedCopyAt] = useState<number>();
   const [error, setError] = useState("");
   const [pageError, setPageError] = useState("");
   const [pageErrorKind, setPageErrorKind] = useState<ItemsErrorKind | undefined>(undefined);
@@ -493,6 +505,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   const [retiredPreviews, setRetiredPreviews] = useState<Record<string, string>>();
   const [streamEndedThrough, setStreamEndedThrough] = useState<number>();
   const settleIdlePreview = useRef<((preview: string) => void) | undefined>(undefined);
+  const recheckOutdated = useRef<() => void>(() => {});
   const reread = useRef<(silent?: boolean) => Promise<boolean>>(() => Promise.resolve(false));
   const catchUp = useRef<Transcript["catchUp"]>(undefined);
   const replacing = useRef(false);
@@ -795,8 +808,19 @@ export function useTranscript(mid: string, sid: string, opts: {
     const rawCachedAny = cacheScope && kept?.scope === cacheScope && kept.page.machineID === mid && kept.page.sessionID === sid && (kept.page.manager ?? "") === cacheManager
       ? kept.page : cachedPage(mid, sid, opts.cache);
     const rawCached = compatibleFoldCache(rawCachedAny, foldBackgroundRef.current, foldKey);
-    const cached = rawCached ? feedCacheAfterClear(rawCached, live.clearFloorSeq) : null;
+    let cached = rawCached ? feedCacheAfterClear(rawCached, live.clearFloorSeq) : null;
     if (rawCached && !cached && !readOnly && !skipCacheSaveRef.current) dropCachedPage();
+    // An outdated page kept back until the newest one is in, or cannot be had.
+    let outdated: FeedCache | null = null;
+    let outdatedTimer: number | undefined;
+    const holdOutdated = (page: FeedCache) => {
+      outdated = page;
+      outdatedTimer = window.setTimeout(() => showOutdated(), OUTDATED_CACHE_WAIT_MS);
+    };
+    if (cached && waitsForNewest(cached, live)) {
+      holdOutdated(cached);
+      cached = null;
+    }
     hydratedRaw.current = cached ? rawCached : null;
     const sessionKey = `${cacheScope ?? memoryScope ?? feedCacheScope() ?? ""}\0${cacheManager}\0${mid}\0${sid}`;
     const sameSessionRaw = activeSessionKey.current === sessionKey && preservedSameSession.current?.key === sessionKey
@@ -813,6 +837,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       clearFloorSeq: sameSession.clearFloor,
       cut: sameSession.cut,
     } : null;
+    if (preserved) outdated = null; // this chat is on screen already
     const seed = preserved ?? cached;
     let seedPage: FeedCache | null = cached;
     let seedItems: Item[] = seed?.items ?? [];
@@ -823,6 +848,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     setFirstRead(false);
     setOnFirstVisibleItems(undefined);
     setPartial(false);
+    setSavedCopyAt(undefined);
     setPageEpoch(0);
     setReconcileEpoch(0);
     setLiveUpdatedAfterPage(false);
@@ -884,6 +910,36 @@ export function useTranscript(mid: string, sid: string, opts: {
     const pullKey = `${mid}/${sid}`;
     let latest = seedItems;
     let latestMore = seed?.hasMore ?? false;
+    const seedFrom = (page: FeedCache) => {
+      seedPage = page; seedItems = latest = page.items; latestMore = page.hasMore;
+      setItems(seedItems); setLoading(false); updateHasMore(latestMore);
+      history.current = page.history ?? ""; clearFloor.current = page.clearFloorSeq; covered.current = page.coveredSeq ?? 0;
+    };
+    // The newest page is slow or cannot be read: the saved one, with its time, is better than nothing. `current`: the
+    // session list says it is the newest after all.
+    let dated = false; // the items on screen carry the time of a saved page
+    const dateSavedCopy = (page: FeedCache, known?: string) => {
+      if (!feedCacheOutdated(page, known)) return;
+      dated = true;
+      setSavedCopyAt(page.updatedAt);
+    };
+    // Offline an outdated copy is not kept back, and says when it is from all the same.
+    if (cached && !preserved) dateSavedCopy(cached, live.updatedAt);
+    const showOutdated = (current = false) => {
+      const page = outdated;
+      outdated = null;
+      clearTimeout(outdatedTimer);
+      if (!page || dead || authoritative || latest.length || itemsRef.current.length || replacing.current) return;
+      seedFrom(page);
+      if (!current) {
+        dated = true;
+        setSavedCopyAt(page.updatedAt);
+      }
+    };
+    recheckOutdated.current = () => {
+      const { updatedAt: known } = liveSessionMeta(mid, sid, { updatedAt: updatedAt.current });
+      if (outdated && known && !feedCacheOutdated(outdated, known)) showOutdated(true);
+    };
     const forgetCachedPage = () => {
       dropCachedPage();
     };
@@ -1749,6 +1805,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       const canAdvanceCovered = authoritative || covered.current > 0 || e.has_more !== undefined || (e.from_seq === 0 && !e.more_after);
       if (!gap && e.to_seq && (ready || authoritative) && canAdvanceCovered) {
         covered.current = Math.max(replacedCache ? 0 : covered.current, e.to_seq);
+        // The last frame of a catch-up that joins on, with nothing beyond a hole still waiting: no longer an old copy.
+        if (dated && ready && e.from_seq !== undefined && !e.more_after && !e.batch_more && !e.partial && !e.stale && !e.fallback
+          && !partialPage && (latest.at(-1)?.seq ?? 0) <= covered.current) {
+          dated = false;
+          itemCoalescer.flush(); // the time goes with the items that end it, not before them
+          setSavedCopyAt(undefined);
+        }
       }
       if (gap || e.more_after || (e.fallback && covered.current > 0)) queueGapFill();
     };
@@ -2244,6 +2307,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           throw e; // The automatic read gate backs off without replacing the transcript with a refresh error.
         } else if (ticket > pageHub.invalidThrough && !pageReadSuperseded(pageReadHubKey, ticket)) {
           if (opts.starting) recovered();
+          showOutdated();
           // A subscribe may already have supplied the page while the HTTP read was pending.
           if (replacing.current && replacementReplay) {
             commitPage(replacementReplay, true);
@@ -2364,7 +2428,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     };
     const idbScope = cacheScope ?? memoryScope;
     const fromMemory = Boolean(idbScope && readMemoryPage(idbScope, mid, sid));
-    if ((seed as FeedCache | null)?.coveredSeq === undefined && idbScope && feedCacheIDBSupported()) {
+    if (!outdated && (seed as FeedCache | null)?.coveredSeq === undefined && idbScope && feedCacheIDBSupported()) {
       const hydrationFoldKey = foldKey;
       const hydrationPageRequest = pageRequest;
       void (feedCacheRunner.run!(5, idbScope, mid, sid, cacheManager ?? "", foldKey, foldBackground) as Promise<FeedCache | null>).then((page) => {
@@ -2375,10 +2439,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         const afterClear = page ? feedCacheAfterClear(page, resolvedLive.clearFloorSeq) : null;
         if (page && !afterClear && !readOnly && !skipCacheSaveRef.current) dropCachedPage();
         const livePage = compatibleFoldCache(afterClear, foldBackgroundRef.current, hydrationFoldKey);
-        if (page && livePage) {
-          seedPage = livePage; seedItems = latest = livePage.items ?? []; latestMore = livePage.hasMore ?? false;
-          setItems(seedItems); setLoading(false); updateHasMore(latestMore);
-          history.current = livePage.history ?? ""; clearFloor.current = livePage.clearFloorSeq; covered.current = livePage.coveredSeq ?? 0;
+        if (livePage && !seed && waitsForNewest(livePage, resolvedLive)) holdOutdated(livePage);
+        else if (page && livePage) {
+          seedFrom(livePage);
+          dateSavedCopy(livePage, resolvedLive.updatedAt);
           hydratedRaw.current = page;
         }
         void readPage();
@@ -2425,6 +2489,8 @@ export function useTranscript(mid: string, sid: string, opts: {
       } : null;
       trimmedSequence.current = undefined;
       dead = true;
+      clearTimeout(outdatedTimer);
+      recheckOutdated.current = () => {};
       pendingFirstItemsRead.current = undefined;
       stopAutoRetry(true);
       clearTimeout(emptyConfirmTimer);
@@ -2713,8 +2779,11 @@ export function useTranscript(mid: string, sid: string, opts: {
     }
   }, [items, anchored, isReplacing, readFold]);
 
+  // After a reload the session list comes in after the saved page was looked at.
+  useEffect(() => recheckOutdated.current(), [mid, sid, opts.updatedAt]);
+
   const cacheRefreshing = hydratedRaw.current !== null && feedCacheStale(hydratedRaw.current, liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq }));
   return { items, history: history.current, clearFloorSeq: clearFloor.current, beforeClear, applyClear, replaceEpoch, reconcileEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, onFirstVisibleItems, partial, error, pageError, pageErrorKind, anchored, retrying, autoRetryPending, hasMore, loadingEarlier, earlierPage,
-    loadEarlier, expandFold, expandBackgroundFold, expandBackgroundInnerFold, backgroundFoldCache, streaming, streamingInput, retiredPreviews, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, cacheRefreshing,
+    loadEarlier, expandFold, expandBackgroundFold, expandBackgroundInnerFold, backgroundFoldCache, streaming, streamingInput, retiredPreviews, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, cacheRefreshing, savedCopyAt: anchored ? undefined : savedCopyAt,
     reload: () => { void reread.current(false); }, refresh: () => reread.current(true), catchUp: catchUp.current };
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,9 +45,10 @@ type assistantInput struct {
 	skillOwner  string // whose skills text picks from (withSkillOwner), "" when it picks none
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
-	urgent bool
-	back   bool                    // taken back before it started (stopForRewind)
-	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	urgent    bool
+	back      bool                    // taken back before it started (stopForRewind)
+	turn      runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	recoverID string                  // the app's original delivery ID for an ordinary TUI input
 }
 
 // assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
@@ -63,8 +65,16 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 			return err
 		}
 	}
-	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": in.id,
-		"message": map[string]any{"role": "user", "content": in.content}})
+	message := map[string]any{"type": "user", "uuid": in.id,
+		"message": map[string]any{"role": "user", "content": in.content}}
+	line, _ := json.Marshal(message)
+	if p.inputJournal != "" && in.recoverID != "" {
+		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+		owned, _ := json.Marshal(message)
+		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
+			line = owned
+		} // else it goes in untracked, and its receipt stays unconfirmed
+	}
 	p.mu.Lock()
 	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > assistantInputKeep })
 	p.written = append(p.written, in)
@@ -73,6 +83,7 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 		p.mu.Lock()
 		p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return w.id == in.id })
 		p.mu.Unlock()
+		tuisubmit.ReleaseInput(p.inputJournal, line)
 		return err
 	}
 	return nil

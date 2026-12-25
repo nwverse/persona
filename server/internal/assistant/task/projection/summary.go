@@ -300,7 +300,7 @@ func waitOf(wait *assistantwire.TodoWait, gate bool) *assistantwire.CoreTaskWait
 		kind = assistantwire.TaskWaitKindExternal
 	}
 	return &assistantwire.CoreTaskWait{
-		Kind: kind, Reason: assistantwire.TaskWaitReason(wait.Reason), WakeAt: wait.WakeAt, Until: wait.Until,
+		Kind: kind, Reason: assistantwire.TaskWaitReason(wait.Reason), WakeAt: utcTime(wait.WakeAt), Until: utcTime(wait.Until), Since: utcTime(wait.Since),
 	}
 }
 

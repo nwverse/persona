@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Regression test for PR #12547 review comment 4654593168:
 // One-click /compact from ChatView's Session Insights popover must align with composer preconditions
-// (hidden when task route is active or setup gate is blocked) and keep the popover open + toast when send fails.
+// (kept visible as disabled with a clear reason when task route is active or setup gate is blocked) and keep the
+// popover open + toast when send fails.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -141,7 +142,7 @@ async function waitForSelector<T extends Element>(selector: string, container: P
 }
 
 describe("ChatView one-click /compact preconditions", () => {
-  it("withholds /compact while a task route is active or setup gate is blocked", async () => {
+  it("disables /compact with a clear reason while a task route is active or setup gate is blocked", async () => {
     setRoute("c1", "todo-1");
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" />);
@@ -151,15 +152,30 @@ describe("ChatView one-click /compact preconditions", () => {
       meter.click();
     });
     const dialog = await waitForSelector<HTMLElement>("[data-session-insights]");
-    expect(dialog.querySelector("[data-insights-compact]")).toBeNull();
+    const routedBtn = dialog.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(routedBtn).not.toBeNull();
+    expect(routedBtn.disabled).toBe(true);
+    expect(routedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("routed");
+    expect(dialog.querySelector("[data-insights-compact-reason]")?.textContent).toBeTruthy();
+    await act(async () => {
+      routedBtn.click();
+    });
+    expect(mocks.apiOp).not.toHaveBeenCalled();
 
-    // Clear route, enable setup gate block -> still withheld
+    // Clear route, enable setup gate block -> stays visible and disabled with blocked reason
     setRoute("c1", null);
     mocks.blocked = { label: "Finish setup", onClick: vi.fn() };
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" />);
     });
-    expect(document.querySelector("[data-insights-compact]")).toBeNull();
+    const blockedBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(blockedBtn).not.toBeNull();
+    expect(blockedBtn.disabled).toBe(true);
+    expect(blockedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("blocked");
+    await act(async () => {
+      blockedBtn.click();
+    });
+    expect(mocks.apiOp).not.toHaveBeenCalled();
   });
 
   it("keeps popover open and surfaces failure toast when send resolves false at click time", async () => {
@@ -208,7 +224,7 @@ describe("ChatView one-click /compact preconditions", () => {
       json: { machine_id: "hub" },
     });
 
-    // Agent chat with offlineLine still withholds /compact
+    // Agent chat with offlineLine keeps /compact visible in disabled state and does not send
     mocks.session = { ...mocks.session, assistant: false };
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" offline="Computer offline" />);
@@ -218,7 +234,14 @@ describe("ChatView one-click /compact preconditions", () => {
       agentMeter.click();
     });
     const agentDialog = await waitForSelector<HTMLElement>("[data-session-insights]");
-    expect(agentDialog.querySelector("[data-insights-compact]")).toBeNull();
+    const offlineBtn = agentDialog.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(offlineBtn).not.toBeNull();
+    expect(offlineBtn.disabled).toBe(true);
+    expect(offlineBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("blocked");
+    await act(async () => {
+      offlineBtn.click();
+    });
+    expect(mocks.apiOp).not.toHaveBeenCalled();
   });
 
   it("uses assistant_compact instead of agent /compact when session.assistant is true on a generic ChatView without the assistant prop", async () => {

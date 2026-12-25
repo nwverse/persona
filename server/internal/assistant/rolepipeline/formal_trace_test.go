@@ -20,6 +20,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1404,19 +1405,18 @@ func formalTraceAssertCoverage(t *testing.T, cov *formalTraceCoverage) {
 	}
 }
 
-// TestFormalTraceReproCompletedCancelledAbsorption pins a discovered terminal
-// absorption edge in SyncTaskReviewWithRequest.
+// TestFormalTraceReproCompletedCancelledAbsorption guards terminal absorption
+// for a completed pipeline against the cancelled task_review verdict.
 //
 // CloseForTask, Decide, ClaimDelivery and PrepareResume treat a completed
 // pipeline as terminal: CloseForTask returns false, Decide and PrepareResume
-// return ErrInvalid, and ClaimDelivery returns ErrConflict. The "cancelled"
-// verdict in SyncTaskReviewWithRequest, however, bypasses CloseForTask and
-// directly overwrites p.State = cancelled, so a completed pipeline becomes
-// cancelled with ClosedReason task_cancelled and EffectiveState projects closed
-// instead of completed. This pin records the current behavior so the defect
-// stays visible; if production routes "cancelled" through CloseForTask or adds
-// an explicit completed guard, this test fails closed and must be flipped to
-// assert that completed stays completed.
+// return ErrInvalid, and ClaimDelivery returns ErrConflict. This test began as
+// a repro pin when SyncTaskReviewWithRequest's "cancelled" arm bypassed
+// CloseForTask and overwrote a completed pipeline to cancelled; production now
+// routes that arm through CloseForTask, so the test asserts that the cancelled
+// verdict leaves the completed document, its closed reason and EffectiveState
+// unchanged. PlanTaskReview must likewise plan no transition, while a
+// supervisor rework still reopens the completed pipeline as before.
 func TestFormalTraceReproCompletedCancelledAbsorption(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	p := formalTraceInitialPipeline(t, now)
@@ -1450,14 +1450,36 @@ func TestFormalTraceReproCompletedCancelledAbsorption(t *testing.T) {
 	if got := EffectiveState(p, TaskFacts{}, ""); got != assistantwire.RolePipelineEffectiveStateCompleted {
 		t.Fatalf("completed effective state = %s, want completed", got)
 	}
-	// Repro pin: the "cancelled" verdict still mutates the completed document.
+	// Terminal absorption: the cancelled verdict must leave a completed pipeline unchanged.
+	before := Clone(p)
 	res := SyncTaskReviewDetailed(p, "cancelled", "", now)
-	if !res.Changed || p.State != assistantwire.RolePipelineCancelled ||
-		p.ClosedReason != assistantwire.RolePipelineClosedTaskCancelled {
-		t.Fatalf("completed pipeline was no longer cancelled by SyncTaskReviewDetailed; flip this pin: res=%+v state=%s reason=%q",
-			res, p.State, p.ClosedReason)
+	if res.Changed || res.Dispatch || res.Rerouted || res.ReadOnlyBlocked || res.BudgetExhausted {
+		t.Fatalf("completed pipeline changed on cancelled review: res=%+v", res)
 	}
-	if got := EffectiveState(p, TaskFacts{}, ""); got != assistantwire.RolePipelineEffectiveStateClosed {
-		t.Fatalf("mutated cancelled effective state = %s, want closed", got)
+	if !reflect.DeepEqual(Clone(p), before) {
+		t.Fatalf("cancelled review mutated completed pipeline: before=%+v after=%+v", before, p)
+	}
+	if p.State != assistantwire.RolePipelineCompleted || p.ClosedReason != "" || !p.ClosedAt.IsZero() {
+		t.Fatalf("completed pipeline terminal fields changed: state=%s reason=%q closed_at=%v",
+			p.State, p.ClosedReason, p.ClosedAt)
+	}
+	if got := EffectiveState(p, TaskFacts{}, ""); got != assistantwire.RolePipelineEffectiveStateCompleted {
+		t.Fatalf("completed effective state after cancelled review = %s, want completed", got)
+	}
+	plan := PlanTaskReview(p, "cancelled", "", nil, "", now)
+	if plan.Refusal != "" || plan.Next != nil || plan.Sync.Changed || plan.Sync.Dispatch ||
+		plan.Sync.Rerouted || plan.Expected != 0 {
+		t.Fatalf("PlanTaskReview(cancelled) on completed = %+v", plan)
+	}
+	if !reflect.DeepEqual(Clone(p), before) {
+		t.Fatalf("PlanTaskReview(cancelled) mutated completed pipeline: before=%+v after=%+v", before, p)
+	}
+	// Supervisor rework reopening a completed pipeline remains allowed.
+	rework := Clone(p)
+	res = SyncTaskReviewDetailed(rework, "rework", "send it back", now)
+	if !res.Changed || !res.Dispatch || !res.Rerouted || rework.State != assistantwire.RolePipelineStateRework ||
+		rework.Current != 0 || rework.ReworkRounds != 1 {
+		t.Fatalf("rework on completed pipeline = res=%+v state=%s current=%d rounds=%d",
+			res, rework.State, rework.Current, rework.ReworkRounds)
 	}
 }

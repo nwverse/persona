@@ -107,8 +107,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, nodekit.ErrVisitorMismatch
 	}
 	visitorIsolated := visitor && n.runtimeSupportsGuest(h)
-	if !visitorIsolated && (nodekit.VisitorBinding(ctx) != "" || visitor && h.agent() == agyAgent) {
-		return nil, nil, nodekit.ErrVisitorMismatch
+	if err := nodekit.VisitorRefused(ctx, visitor, visitorIsolated, h.agent() == agyAgent, p.Resume != "" || piStart); err != nil {
+		return nil, nil, err
 	}
 	before := n.sessionsBefore(visitor)
 	if visitorIsolated {
