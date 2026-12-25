@@ -160,6 +160,7 @@
   "session_speed_unsupported": "此会话不提供所选速度。",
   "session_speed_refused": "智能体拒绝了这次调速。请在终端中查看原因。",
   "session_speed_unconfirmed": "终端尚未确认速度已更改。重试前请先在终端中确认。",
+  "assistant_held_ahead": "回退后，这个对话还有更早的消息没发出去。这条会排在它们后面，目前还没有发送。",
   "assistant_supervision_busy": "这个对话的任务跟进职责变了。请等它当前的工作结束后再试，这次没有发送。",
   "assistant_supervision_background_tasks_one": "这个对话的任务跟进职责变了，还有 {count} 个后台任务在跑（{tasks}），结束后会发送。这次没有发送。",
   "assistant_supervision_background_tasks_other": "这个对话的任务跟进职责变了，还有 {count} 个后台任务在跑（{tasks}），结束后会发送。这次没有发送。",

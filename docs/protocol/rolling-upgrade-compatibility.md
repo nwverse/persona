@@ -426,6 +426,18 @@ Registration and historical recognition are separate: transcript readers, task c
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
 
+### Rewinds stored with the session (#40310)
+
+The session-state row gains `pending_rewind_anchor`, `pending_rewind_cut_uuid`, `pending_rewind_reset`, `pending_rewind_cut`, `rewind_cuts`
+and `rewind_held`, kept in the session's existing settings value: no table changes. A manager that stores them answers `state.load` with
+`keeps_rewinds: true`.
+
+| Mix | What happens |
+|---|---|
+| New node, older manager | The manager drops the fields, so a restarted node would show the rewound turns again and lose the messages that wait to go in again. The node therefore does not offer `rewind_any_point`, refuses the preview, takes only the owner's own messages as a target and does not stop a running turn. A pending rewind to one's own message is still forgotten when the node restarts before the next message, as before. |
+| Older node, new manager | The manager stores the fields the node sends. An older node that knows none of them leaves them out, which clears them: it cannot apply them, and a stale rewind must not come back later. |
+| Manager upgraded while the node stays connected | The node asks for `state.load` on the new connection and offers `rewind_any_point` from then on; what it still holds in memory is stored with its next `state.put`. |
+
 ### Agent third-party MCP exposure rollout (#29958)
 
 The Agent MCP exposure policy is node-local: it adds no session-start field, node capability or hub feature, so an old hub with a new Node and a new hub with an old Node keep their existing RPC contract. A new Node enforces the configured policy only on native Claude Code terminal starts. An old Node ignores the policy file and continues inheriting user/project MCP registrations; a new Node talking to an old hub still protects a newly started session because the decision needs no hub data.

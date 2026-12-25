@@ -1580,7 +1580,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		if slErr != nil {
 			return nil, slErr
 		}
-		answer := map[string]any{"sessions": out, "stop_loss": slSnap}
+		answer := map[string]any{"sessions": out, "stop_loss": slSnap, "keeps_rewinds": true}
 		var request struct {
 			AgyIdleQuotas bool `json:"agy_idle_quotas"`
 		}

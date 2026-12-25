@@ -253,6 +253,20 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 		}
 	}
 
+	moved := false
+	if isAssistant && req.TargetItemID != "" && req.Reason != proto.RewindReasonEdit {
+		cut, err := s.actualCut(ctx, machine, call, req, logicalConv)
+		if err != nil {
+			return nil, err
+		}
+		if moved = itemLineKey(cut) != itemLineKey(req.TargetItemID); moved {
+			req.TargetItemID = cut
+			if call.Params, err = withField(call.Params, "target_item_id", cut); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Snapshot the active branch tail BEFORE mutating on the node.
 	var pendingBranchID proto.BranchID
 	var pendingGroupID proto.BranchGroupID
@@ -338,7 +352,48 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	if pendingBranchID != "" {
 		out = attachBranchReplyFields(out, pendingBranchID, pendingGroupID)
 	}
+	if moved { // the computer was asked for the point it would have moved to, so it does not say so
+		if out, err = withField(out, "moved", true); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+// actualCut is the item from which on a rewind to req's target takes everything away. A computer cuts only where the
+// conversation can go on, which may be earlier than asked: the branch, the quotes and the cards go by what really goes. One that
+// answers no preview, or not for this conversation, cuts at the item itself.
+func (s *Component) actualCut(ctx context.Context, machine string, call devicewire.NodeCall, req rewindCallParams, logicalConv *db.LogicalConversation) (proto.ItemID, error) {
+	params, err := json.Marshal(map[string]any{"session_id": req.SessionID, "target_item_id": req.TargetItemID})
+	if err != nil {
+		return "", err
+	}
+	call.Method, call.Params = assistantwire.DeviceSessionRewindPreview, params
+	raw, err := s.dispatchSessionRewind(ctx, machine, call, logicalConv)
+	var refused *rpc.Error
+	if errors.As(err, &refused) && (refused.Code == "rewind_unsupported" || strings.HasPrefix(refused.Message, "unknown method")) {
+		return req.TargetItemID, nil
+	} else if err != nil {
+		return "", err
+	}
+	var preview assistantwire.RewindPreview
+	if err := json.Unmarshal(raw, &preview); err != nil {
+		return "", err
+	}
+	return cmp.Or(preview.TargetItemID, req.TargetItemID), nil
+}
+
+// withField is the JSON object raw with key set to value.
+func withField(raw json.RawMessage, key string, value any) (json.RawMessage, error) {
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	var err error
+	if doc[key], err = json.Marshal(value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(doc)
 }
 
 // PublicRewindPreview is a preview as the conversation shows it: the computer names the item by the id of its own transcript, the

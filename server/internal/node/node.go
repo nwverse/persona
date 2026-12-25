@@ -1132,11 +1132,13 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		OlderStarts   []string                  `json:"older_persona_starts"`
 		AgyIdleQuotas *devicewire.AgyIdleQuotas `json:"agy_idle_quotas"`
 		StopLoss      *proto.StopLossSnapshot   `json:"stop_loss"`
+		KeepsRewinds  bool                      `json:"keeps_rewinds"`
 	}
 	if err := n.peer.Call(loadCtx, "state.load", map[string]any{"agy_idle_quotas": true}, &res); err != nil {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
+	n.execution().NoteKeepsRewinds(res.KeepsRewinds)
 	n.agyQuota.Restore(res.AgyIdleQuotas, n.peer, n.logger)
 	n.restoreBackendOrcaStarts(res.Sessions)
 	n.state.persistMu.Lock()

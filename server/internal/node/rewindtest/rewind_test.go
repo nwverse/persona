@@ -4,16 +4,19 @@ package rewindtest_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // sourced is a conversation of four turns: the owner's, a task supervision message's, another conversation's and a schedule's.
@@ -173,7 +176,11 @@ func TestRewindOutOfARefusedFirstTurn(t *testing.T) {
 // running is sourced's conversation with a turn that does not end, and messages that wait behind it.
 func running(t *testing.T, waiting ...string) *computer {
 	t.Helper()
-	c := newComputer(t, sourced())
+	return runningOn(newComputer(t, sourced()), waiting...)
+}
+
+func runningOn(c *computer, waiting ...string) *computer {
+	c.t.Helper()
 	c.put("hold", "")
 	c.send("the running question")
 	c.until("the running turn", func() bool { return len(c.taken()) == 1 })
@@ -582,4 +589,107 @@ func TestRewindPreviewChangesNothing(t *testing.T) {
 		t.Fatalf("an unknown item: %v", err)
 	}
 	c.until("the row to say that any point can be chosen", func() bool { caps := c.row().Capabilities; return caps != nil && caps.RewindAnyPoint })
+}
+
+// stuck is running's conversation after a rewind, with two messages held: the first names a file that is gone, which the
+// conversation refuses for good, and the manager does not take it either, so for now neither goes in.
+func stuck(t *testing.T) *computer {
+	t.Helper()
+	c := running(t)
+	notes := c.sendNamingFile()
+	c.send("the second one")
+	c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
+	if err := os.Remove(notes); err != nil {
+		t.Fatal(err)
+	}
+	c.setDeaf(true)
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (c *computer) setDeaf(deaf bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deaf = deaf
+}
+
+// While the held messages do not go in, a newer one does not go ahead of them: it is refused as busy with nothing sent, which the
+// manager keeps and sends again, and then it goes in behind them.
+func TestANewerMessageDoesNotPassAHeldOne(t *testing.T) {
+	c := stuck(t)
+	err := c.try("assistant.send", newer, nil)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "busy" || !strings.Contains(string(re.Data), `"delivered":"none"`) || len(c.taken()) != 1 || len(c.last().Held) != 2 {
+		t.Fatalf("the newer one: %v; the model got %v, held %+v", err, c.taken(), c.last().Held)
+	}
+	c.setDeaf(false)
+	c.call("assistant.send", newer, nil)
+	c.got("the running question", "the second one", "a newer one")
+}
+
+// A message that arrives while the turn is being stopped waits for its turn before anything is held. It goes in behind what is then.
+func TestAMessageSentDuringTheStopStaysBehind(t *testing.T) {
+	c := running(t, "the first one", "the second one")
+	boundary := c.preview("sch").Boundary
+	c.put("deaf", "1") // Claude Code answers no cancel, so stopping it takes a while
+	rewound := make(chan error, 1)
+	go func() { _, err := c.rewind("sch", true, boundary); rewound <- err }()
+	c.until("the stop to begin", func() bool { _, err := os.Stat(filepath.Join(c.home, "cancelling")); return err == nil })
+	c.call("assistant.send", newer, nil)
+	if err := <-rewound; err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "the first one", "the second one", "a newer one")
+}
+
+// One that fails for a while for a reason that could pass is given to the manager too, so it never holds up the others for good.
+func TestAHeldMessageIsGivenUpAfterAWhile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		since time.Duration
+		gone  bool
+	}{{"a moment", time.Minute, false}, {"a while", time.Hour, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newComputer(t, sourced())
+			c.stop()
+			c.noLauncher = true // what it runs is not known, and the stored state does not say either: a manager that is not ready
+			c.stored[conversation] = json.RawMessage(fmt.Sprintf(`{"launcher":"claude","cwd":%q,"rewind_held":[{"text":"the first one","client_msg_id":"m1","failed_at":%d}]}`,
+				identity.AssistantDir(c.home), time.Now().Add(-tc.since).Unix()))
+			c.start()
+			err := c.try("assistant.send", newer, nil)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if gone, behind := len(c.kept) == 1, codeOf(err) == "busy"; gone != tc.gone || behind == tc.gone {
+				t.Fatalf("the newer one: %v; the manager was given %+v", err, c.kept)
+			}
+		})
+	}
+}
+
+// With a manager that would not store what a rewind leaves, nothing is offered that a restart would lose: only the owner's own
+// messages can be rewound to, and a running turn is not stopped, as before any point could be chosen.
+func TestAnOlderManagerIsOfferedOnlyWhatItKeeps(t *testing.T) {
+	c := running(t)
+	c.mu.Lock()
+	c.old = true
+	c.mu.Unlock()
+	c.restart()
+	c.until("the row without any point", func() bool {
+		caps := c.row().Capabilities
+		return caps != nil && caps.Rewind != nil && *caps.Rewind && !caps.RewindAnyPoint
+	})
+	if err := c.try("session.rewind_preview", map[string]any{"session_id": conversation, "target_item_id": "sup#0"}, nil); codeOf(err) != "rewind_unsupported" {
+		t.Fatalf("a preview: %v", err)
+	}
+	if _, err := c.rewind("sup", false, ""); err == nil {
+		t.Fatal("it went back to a message nobody typed")
+	}
+	c.put("hold", "")
+	c.send("the next question")
+	c.until("the running turn", func() bool { return len(c.taken()) == 2 })
+	if _, err := c.rewind("own", true, ""); codeOf(err) != "rewind_busy" {
+		t.Fatalf("a running turn: %v", err)
+	}
 }

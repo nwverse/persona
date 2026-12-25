@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,7 @@ type branchTestNode struct {
 	rawNodeSubtree  json.RawMessage
 	branchCallCount int
 	sessions        map[string]proto.Session
+	movedCut        map[string]string // a rewind to the item goes back to an earlier one, as after a refused turn
 }
 
 func newBranchTestNode() *branchTestNode {
@@ -118,16 +120,9 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 			return nil, n.rewindErr
 		}
 		targetID, _ := p["target_item_id"].(string)
+		targetID = cmp.Or(n.movedCut[targetID], targetID)
 		cur := n.items[sid]
-		cut := -1
-		if targetID != "" {
-			for i, it := range cur {
-				if it.ID == targetID {
-					cut = i
-					break
-				}
-			}
-		}
+		cut := slices.IndexFunc(cur, func(it proto.Item) bool { return targetID != "" && it.ID == targetID })
 		if cut < 0 {
 			prompt, _ := p["prompt"].(string)
 			for i := len(cur) - 1; i >= 0; i-- {
@@ -149,11 +144,12 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 			"code_restored": false,
 			"input_cleared": true,
 			"history":       n.history[sid],
-			"first_message": cut == 0,
+			"first_message": cut == 0, "target_item_id": cur[cut].ID,
 		})
 
 	case assistantwire.DeviceSessionRewindPreview:
-		return json.Marshal(map[string]any{"target_item_id": p["target_item_id"], "turns": 1})
+		targetID, _ := p["target_item_id"].(string)
+		return json.Marshal(map[string]any{"target_item_id": cmp.Or(n.movedCut[targetID], targetID), "turns": 1})
 
 	case assistantwire.DeviceSessionBranches:
 		n.branchCallCount++
@@ -221,23 +217,9 @@ func newBranchTestHarness(t *testing.T, database *db.DB) (*Service, *fakeHub, *B
 		MachineID: "server", SessionID: "agent-1", Assistant: false, PaneID: "p1", Status: proto.StatusIdle, Rev: 100,
 		Capabilities: &proto.SessionCapabilities{Rewind: proto.Bool(true), EditInPlace: true},
 	}
-	for _, method := range []string{
-		DeviceSessionItems,
-		assistantwire.DeviceSessionItem,
-		assistantwire.DeviceSessionRewind,
-		assistantwire.DeviceSessionBranches,
-		assistantwire.DeviceSessionBranchSubtree,
-		DeviceSessionSend,
-		DeviceAssistantSend,
-	} {
-		m := method
-		f.answerNode(m, func(_ string, raw json.RawMessage) (any, error) {
-			out, err := node.dispatch(m, raw)
-			if err != nil {
-				return nil, err
-			}
-			return out, nil
-		})
+	for _, method := range []string{DeviceSessionItems, assistantwire.DeviceSessionItem, assistantwire.DeviceSessionRewind,
+		assistantwire.DeviceSessionBranches, assistantwire.DeviceSessionBranchSubtree, DeviceSessionSend, DeviceAssistantSend} {
+		f.answerNode(method, func(_ string, raw json.RawMessage) (any, error) { return node.dispatch(method, raw) })
 	}
 	bh := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: node})
 	bh.helloOnce.Do(func() { close(bh.helloed) })
@@ -968,6 +950,24 @@ func TestConversationBranchesLogicalRetiredSegmentAndBusyGuardsPostgres(t *testi
 	if len(page.Items) != 4 || page.Items[2].BranchGroup == nil || page.Items[2].BranchGroup.Total != 2 ||
 		page.Items[2].BranchGroup.Versions[0].BranchID != rewRes.BranchID {
 		t.Fatalf("expected deduplicated 2/2 branch_group on logical segment 2, got %+v", page.Items)
+	}
+
+	// The computer moves a rewind to an earlier item of its own: the conversation archives from that item on, by its public id.
+	node.items["seg-two"] = append(node.items["seg-two"],
+		proto.Item{ID: "u3#0", Seq: 5, Role: "user", Kind: proto.KindText, Text: "After a refused turn"},
+		proto.Item{ID: "a3#0", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Refused too"})
+	node.movedCut = map[string]string{"u3#0": "u2_v2#1"}
+	node.bumpRev("server/seg-two")
+	rewRaw, err = busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{
+		"session_id": "main-chat", "target_item_id": proto.SegmentItemID("seg2", "u3#0"), "restore": "conversation", "reason": "rewind", "expected_boundary": "a3",
+	})
+	if err != nil || !strings.Contains(string(rewRaw), `"moved":true`) || node.rewindCalls[1]["target_item_id"] != "u2_v2#1" {
+		t.Fatalf("a moved rewind: %s, %v; asked %v", rewRaw, err, node.rewindCalls)
+	}
+	_ = json.Unmarshal(rewRaw, &rewRes)
+	br, stored, err = database.GetCommittedBranch(ctx, "server", "main-chat", rewRes.BranchID)
+	if err != nil || br == nil || br.AnchorItemID != "a1#0" || br.ReplacedItemID != proto.ItemID(proto.SegmentItemID("seg2", "u2_v2#1")) || len(stored) != 4 {
+		t.Fatalf("branch of a moved rewind: br=%+v len=%d err=%v", br, len(stored), err)
 	}
 }
 

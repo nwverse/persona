@@ -160,6 +160,7 @@
   "session_speed_unsupported": "このセッションでは選択した速度を利用できません。",
   "session_speed_refused": "エージェントが速度の変更を拒否しました。理由はターミナルで確認できます。",
   "session_speed_unconfirmed": "ターミナルで速度の変更を確認できませんでした。再試行する前にターミナルを確認してください。",
+  "assistant_held_ahead": "巻き戻しのあと、この会話にはまだ送信待ちの以前のメッセージがあります。このメッセージはその後ろに続きます。まだ何も送信されていません。",
   "assistant_supervision_busy": "この会話のタスク管理の役割が変わりました。現在の作業が終わってから、もう一度お試しください。何も送信していません。",
   "assistant_supervision_background_tasks_one": "この会話のタスク管理の役割が変わり、バックグラウンドタスクが {count} 件まだ実行中です（{tasks}）。終了後に送信されます。今回は送信していません。",
   "assistant_supervision_background_tasks_other": "この会話のタスク管理の役割が変わり、バックグラウンドタスクが {count} 件まだ実行中です（{tasks}）。終了後に送信されます。今回は送信していません。",

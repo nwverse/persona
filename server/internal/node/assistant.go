@@ -675,7 +675,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return "", err
 		}
-		n.sendHeld(ctx, id)
 	}
 	strictRuntime := n.strictRuntimeSession(id, executionOption(options).Strict)
 	if id != "" && !validID(id) && !n.runtimeAssistant(id) && !strictRuntime {
@@ -697,7 +696,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	var previousStopAt int64
 	if id != "" {
-		release, err := n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
+		release, err := n.beginInput(ctx, id)
 		if err != nil {
 			return "", err
 		}

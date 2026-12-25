@@ -165,6 +165,15 @@ type NodeSession struct {
 	// writes, and none may take it back. VisitorProcess is the process the session last ran in (nodekit.VisitorProcessRunning).
 	Visitor        bool   `json:"visitor,omitempty"`
 	VisitorProcess string `json:"visitor_process,omitempty"`
+	// What an assistant conversation's rewinds left (node/session_state.go): the one its next message goes on from, the
+	// cuts its transcript does not show by itself, and the messages that go in again. Node-owned, the cuts and messages
+	// opaque here. Every put carries the whole record, so the newest wins and an omission clears.
+	PendingRewindAnchor  string          `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string          `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool            `json:"pending_rewind_reset,omitempty"`
+	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut,omitempty"`
+	RewindCuts           json.RawMessage `json:"rewind_cuts,omitempty"`
+	RewindHeld           json.RawMessage `json:"rewind_held,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -217,7 +226,9 @@ const putNodeSessionSQL = `WITH saved AS (
 				'compact_profile', $65::text, 'compact_instructions', $66::text, 'discussion_ledger', NULLIF($67::text, ''),
 				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb, 'reclaimed_herdr', $72::boolean,
 				'session_profile', $73::text, 'system_prompt', $74::text, 'router_preassigned_id', $75::text)
-			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text), now() FROM saved
+			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text)
+			|| jsonb_build_object('pending_rewind_anchor', $78::text, 'pending_rewind_cut_uuid', $79::text, 'pending_rewind_reset', $80::boolean,
+				'pending_rewind_cut', $81::jsonb, 'rewind_cuts', $82::jsonb, 'rewind_held', $83::jsonb), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -351,6 +362,10 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			return err
 		}
 	}
+	rewindHeld, err := sanitizeSettingJSONB("node_model", jsonOrNil(s.RewindHeld)) // messages as they were typed
+	if err != nil {
+		return err
+	}
 	_, err = d.pool.Exec(ctx, putNodeSessionSQL,
 		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
@@ -360,7 +375,8 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
 		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "",
-		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess)
+		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess,
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld))
 	return err
 }
 
@@ -467,6 +483,13 @@ type nodeModel struct {
 	RouterPreassignedID string              `json:"router_preassigned_id"`
 	Visitor             bool                `json:"visitor"`
 	VisitorProcess      string              `json:"visitor_process"`
+
+	PendingRewindAnchor  string          `json:"pending_rewind_anchor"`
+	PendingRewindCutUUID string          `json:"pending_rewind_cut_uuid"`
+	PendingRewindReset   bool            `json:"pending_rewind_reset"`
+	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut"`
+	RewindCuts           json.RawMessage `json:"rewind_cuts"`
+	RewindHeld           json.RawMessage `json:"rewind_held"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -538,6 +561,8 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
 		s.ContentTaint = m.ContentTaint.Clone()
 		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID = m.SessionProfile, m.SystemPrompt, m.RouterPreassignedID
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset = m.PendingRewindAnchor, m.PendingRewindCutUUID, m.PendingRewindReset
+		s.PendingRewindCut, s.RewindCuts, s.RewindHeld = jsonOrNil(m.PendingRewindCut), jsonOrNil(m.RewindCuts), jsonOrNil(m.RewindHeld)
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
 		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""

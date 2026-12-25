@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -138,6 +139,7 @@ func fakeClaude(home string, argv []string) int {
 		case "control_request":
 			cancel := m.Request.Subtype == "cancel_async_message"
 			if cancel && knob("deaf") != "" {
+				_ = os.WriteFile(filepath.Join(home, "cancelling"), nil, 0o600)
 				continue
 			}
 			cancelled := cancel && m.Request.Message != running
@@ -226,12 +228,24 @@ type computer struct {
 	puts   []storedRewind
 	kept   []keptMessage // the messages the node said the conversation refused
 	deaf   bool          // the manager keeps none of them
+	old    bool          // the manager is one from before it stored rewinds
+	// noLauncher: the manager does not say what the conversation runs.
+	noLauncher bool
 
-	peer *rpc.Peer
+	store *db.DB // when set, the hub is the real manager on this store (manager_test.go)
+
+	remote interface {
+		Call(ctx context.Context, method string, params, out any) error
+	}
 	stop func()
 }
 
 func newComputer(t *testing.T, lines []any) *computer {
+	t.Helper()
+	return newComputerOn(t, nil, lines)
+}
+
+func newComputerOn(t *testing.T, store *db.DB, lines []any) *computer {
 	t.Helper()
 	home, err := os.MkdirTemp("", "rw") // short: the runner's sockets live under it
 	if err != nil {
@@ -258,14 +272,85 @@ func newComputer(t *testing.T, lines []any) *computer {
 	t.Setenv("PERSONA_SKILLS_DIR", filepath.Join(home, "skills"))
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 	state, _ := json.Marshal(map[string]any{"launcher": "claude", "cwd": cwd, "origin_known": true})
-	c := &computer{t: t, home: home, stored: map[string]json.RawMessage{conversation: state}, rows: map[string]proto.Session{}}
+	c := &computer{t: t, home: home, store: store, stored: map[string]json.RawMessage{conversation: state}, rows: map[string]proto.Session{}}
 	t.Cleanup(func() { c.stop() })
 	c.start()
 	return c
 }
 
+// answer is what the hub says to a node's request.
+func (c *computer) answer(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "state.load":
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		sessions := map[string]json.RawMessage{}
+		for id, st := range c.stored {
+			sessions[id] = st
+		}
+		return map[string]any{"sessions": sessions, "keeps_rewinds": !c.old}, nil
+	case "assistant.model":
+		c.mu.Lock()
+		gate, unready := c.gate, c.noLauncher
+		c.mu.Unlock()
+		if unready {
+			return nil, errors.New("not ready")
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
+	case "assistant.held_refused":
+		var q keptMessage
+		_ = json.Unmarshal(params, &q)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.deaf {
+			return nil, errors.New("not now")
+		}
+		c.kept = append(c.kept, q)
+		return struct{}{}, nil
+	case "assistant.context":
+		return map[string]any{"context": ""}, nil
+	}
+	return map[string]any{"ok": true, "tools": []any{}}, nil
+}
+
+// saw is an event of the node's.
+func (c *computer) saw(method string, params json.RawMessage) {
+	var p struct {
+		SessionID string          `json:"session_id"`
+		State     json.RawMessage `json:"state"`
+		Sessions  []proto.Session `json:"sessions"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch method {
+	case "state.put":
+		c.stored[p.SessionID] = p.State
+		var st storedRewind
+		_ = json.Unmarshal(p.State, &st)
+		c.puts = append(c.puts, st)
+	case "sessions.changed":
+		for _, s := range p.Sessions {
+			c.rows[s.SessionID] = s
+		}
+	}
+}
+
 func (c *computer) start() {
 	c.t.Helper()
+	if c.store != nil {
+		c.startManaged()
+		return
+	}
 	n, err := node.New("test")
 	if err != nil {
 		c.t.Fatal(err)
@@ -274,71 +359,18 @@ func (c *computer) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	loaded := make(chan struct{})
 	var once sync.Once
-	c.peer = rpc.New("hub", cHub)
-	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		switch method {
-		case "state.load":
+	peer := rpc.New("hub", cHub)
+	c.remote = peer
+	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "state.load" {
 			defer once.Do(func() { close(loaded) })
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			sessions := map[string]json.RawMessage{}
-			for id, st := range c.stored {
-				sessions[id] = st
-			}
-			return map[string]any{"sessions": sessions}, nil
-		case "assistant.model":
-			c.mu.Lock()
-			gate := c.gate
-			c.mu.Unlock()
-			if gate != nil {
-				select {
-				case <-gate:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}
-			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
-		case "assistant.held_refused":
-			var q keptMessage
-			_ = json.Unmarshal(params, &q)
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.deaf {
-				return nil, errors.New("not now")
-			}
-			c.kept = append(c.kept, q)
-			return struct{}{}, nil
-		case "assistant.context":
-			return map[string]any{"context": ""}, nil
 		}
-		return map[string]any{"ok": true, "tools": []any{}}, nil
+		return c.answer(ctx, method, params)
 	}
-	c.peer.OnEvent = func(method string, params json.RawMessage) {
-		var p struct {
-			SessionID string          `json:"session_id"`
-			State     json.RawMessage `json:"state"`
-			Sessions  []proto.Session `json:"sessions"`
-		}
-		if json.Unmarshal(params, &p) != nil {
-			return
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		switch method {
-		case "state.put":
-			c.stored[p.SessionID] = p.State
-			var st storedRewind
-			_ = json.Unmarshal(p.State, &st)
-			c.puts = append(c.puts, st)
-		case "sessions.changed":
-			for _, s := range p.Sessions {
-				c.rows[s.SessionID] = s
-			}
-		}
-	}
+	peer.OnEvent = c.saw
 	served, hubDone := make(chan struct{}), make(chan struct{})
 	go func() { defer close(served); _ = n.Serve(ctx, cNode, cNode, nil) }()
-	go func() { defer close(hubDone); _ = c.peer.Serve(ctx, cHub) }()
+	go func() { defer close(hubDone); _ = peer.Serve(ctx, cHub) }()
 	var stopped sync.Once
 	c.stop = func() {
 		stopped.Do(func() { cancel(); _ = cHub.Close(); _ = cNode.Close(); <-served; <-hubDone })
@@ -361,7 +393,7 @@ func (c *computer) restart() {
 func (c *computer) try(method string, params, out any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return c.peer.Call(ctx, method, params, out)
+	return c.remote.Call(ctx, method, params, out)
 }
 
 func (c *computer) call(method string, params, out any) {

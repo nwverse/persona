@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -158,6 +159,9 @@ func (n *Node) assistantConversationAgent(ctx context.Context, id string, st ses
 }
 
 func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
+	if n.execution().LosesRewinds() { // as before any point could be chosen: a cut or a held message would not outlive this node
+		o.Reason, o.Stop, o.ExpectedBoundary = proto.RewindReasonEdit, false, ""
+	}
 	defer n.assistantExec().Life().Take(id)()
 
 	n.mu.Lock()
@@ -498,7 +502,7 @@ func (n *Node) assistantRewindCaps(s *proto.Session, st sessionState, pass *code
 	}
 	s.Capabilities.Rewind = proto.Bool(supported)
 	s.Capabilities.EditInPlace = supported
-	s.Capabilities.RewindAnyPoint = supported && agent == "claude"
+	s.Capabilities.RewindAnyPoint = supported && agent == "claude" && !n.execution().LosesRewinds()
 }
 
 // runtimeRewindCaps narrows rewind capabilities on runtime rows in sessions.go so listed capabilities
@@ -507,11 +511,6 @@ func (n *Node) runtimeRewindCaps(s *proto.Session, st sessionState, isAssistant 
 	if s == nil || s.Capabilities == nil {
 		return
 	}
-	if s.Capabilities.RewindAnyPoint { // the node's own word for Claude Code conversations, never a runtime's
-		cp := *s.Capabilities
-		cp.RewindAnyPoint = false
-		s.Capabilities = &cp
-	}
 	assistantRow := isAssistant || (st.RuntimeAssistant && st.Pane == "") || (identity.IsAssistantDir(s.Cwd) && !s.IsAssistantSubagent())
 	disableRewind := false
 	if assistantRow {
@@ -519,20 +518,7 @@ func (n *Node) runtimeRewindCaps(s *proto.Session, st sessionState, isAssistant 
 	} else {
 		disableRewind = n.guestRewindForbidden(s.SessionID, s.Cwd, st, pass)
 	}
-	needClearRewind := disableRewind && (s.Capabilities.Rewind == nil || *s.Capabilities.Rewind || s.Capabilities.EditInPlace)
-	needClearCode := (disableRewind || assistantRow) && (s.Capabilities.RewindCode == nil || *s.Capabilities.RewindCode)
-	if !needClearRewind && !needClearCode {
-		return
-	}
-	cp := *s.Capabilities
-	if disableRewind {
-		cp.Rewind = proto.Bool(false)
-		cp.EditInPlace = false
-	}
-	if disableRewind || assistantRow {
-		cp.RewindCode = proto.Bool(false)
-	}
-	s.Capabilities = &cp
+	s.Capabilities = runtimeextras.NarrowRewind(s.Capabilities, disableRewind, assistantRow)
 }
 
 // sessionBranches returns read-only Claude JSONL branch summaries for session id (session.branches RPC).
@@ -651,11 +637,10 @@ func (st *sessionState) hold(held []assistantInput) bool {
 
 // sendHeld gives conversation id the messages a rewind took back, in order: the first starts it again from the rewind point, the
 // others wait in Claude Code's queue as before. Every send comes through here first (assistantSend), so a newer message waits for
-// them. It ends with n's connection, whatever ctx is; one that does not go in stays for the next send or connection.
-func (n *Node) sendHeld(ctx context.Context, id string) {
-	next := func() []assistantwire.RewindHeld { st, _ := n.state.get(id); return st.RewindHeld }
-	if len(next()) == 0 || runtimeextras.SendingHeld(ctx) {
-		return
+// them. It ends with n's connection, whatever ctx is; one that does not go in stays for the next send or connection, and err says so.
+func (n *Node) sendHeld(ctx context.Context, id string) error {
+	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
+		return nil
 	}
 	defer n.execution().Held().Take(id)()
 	send := func(ctx context.Context, m assistantwire.RewindHeld) error {
@@ -670,12 +655,23 @@ func (n *Node) sendHeld(ctx context.Context, id string) {
 		_, err = n.assistantSend(withSkillOwner(ctx, m.SkillOwner), id, "", launcher, m.Text, m.Images, "", "", execution)
 		return err
 	}
-	drop := func() {
-		n.state.update(id, func(st *sessionState) bool { return runtimeextras.PopHeld(&st.RewindHeld) })
+	err := runtimeextras.SendHeld(n.serveCtx, n.peer, id, func(change func(*[]assistantwire.RewindHeld) bool) {
+		n.state.update(id, func(st *sessionState) bool { return change(&st.RewindHeld) })
+	}, send)
+	if err != nil {
+		n.logf("assistant %s: messages held for a rewind did not go in again yet: %v", short(id), err)
 	}
-	if err := runtimeextras.SendHeld(n.serveCtx, n.peer, id, next, send, drop); err != nil {
-		n.logf("assistant %s: %d message(s) held for a rewind did not go in again yet: %v", short(id), len(next()), err)
-	}
+	return err
+}
+
+// beginInput is a message's turn at conversation id's input, behind the held ones (sendHeld).
+func (n *Node) beginInput(ctx context.Context, id string) (func(), error) {
+	return runtimeextras.BeginBehindHeld(func() bool {
+		st, _ := n.state.get(id)
+		return len(st.RewindHeld) > 0 && !st.SegmentRetired && !runtimeextras.SendingHeld(ctx) && !n.execution().LosesRewinds()
+	}, func() error { return n.sendHeld(ctx, id) }, func() (func(), error) {
+		return n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
+	}, i18n.From(ctx))
 }
 
 // previewRewind answers session.rewind_preview. It is a method of its own, not a flag of session.rewind, so that a node
@@ -688,7 +684,7 @@ func (n *Node) previewRewind(ctx context.Context, id, target string) (assistantw
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
-	if !n.isAssistantSession(id) || n.runtimeAssistant(id) || n.isVisitorSession(id) || st.Visitor ||
+	if n.execution().LosesRewinds() || !n.isAssistantSession(id) || n.runtimeAssistant(id) || n.isVisitorSession(id) || st.Visitor ||
 		n.assistantRewindForbidden(id, st.Cwd, st, nil) || n.assistantConversationAgent(ctx, id, st) != "claude" {
 		return assistantwire.RewindPreview{}, rewindError(rewindUnsupported, "This conversation does not support rewinding to this point.")
 	}

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type Directory struct {
 	writes     Queue
 	recovery   Queue
 	held       Queue
+	forgetful  atomic.Bool
 	deliveries Deliveries
 	order      Queue
 	output     Output
@@ -45,7 +47,13 @@ func (d *Directory) Writes() *Queue     { return &d.writes }
 func (d *Directory) Recovery() *Queue   { return &d.recovery }
 
 // Held sends the messages a rewind took back, one at a time.
-func (d *Directory) Held() *Queue            { return &d.held }
+func (d *Directory) Held() *Queue { return &d.held }
+
+// NoteKeepsRewinds takes the manager's word that it stores what a rewind leaves (state.load, keeps_rewinds); one from before it
+// says nothing. LosesRewinds then says that a held message or a cut would not outlive this process.
+func (d *Directory) NoteKeepsRewinds(keeps bool) { d.forgetful.Store(!keeps) }
+func (d *Directory) LosesRewinds() bool          { return d.forgetful.Load() }
+
 func (d *Directory) Deliveries() *Deliveries { return &d.deliveries }
 func (d *Directory) Output() *Output         { return &d.output }
 

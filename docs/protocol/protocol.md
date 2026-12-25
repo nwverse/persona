@@ -5904,6 +5904,9 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   `retryable: false`) does not hold up the ones behind it. The node hands it to the manager with `assistant.held_refused`
   (`{session_id, message, reason}`) and forgets it once the manager has it. The manager lists it in the conversation's `undelivered` as
   failed ([assistant.md](../assistant/assistant.md) "Messages that could not go in"). Any other failure keeps it for the next send or connection.
+  Until it went in, a newer message is refused with `busy` and `delivered: "none"`, so the manager keeps that one and sends it again
+  later, behind it. A held message that still fails 5 minutes after its first failure (`failed_at`) is handed to the manager like a
+  refused one, so it never blocks the conversation for good.
 - In a logical conversation, inputs that only wait (`queued`) stay behind the rewind, with or without `stop`, while one that is on its way
   or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
 - `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.
@@ -5917,11 +5920,17 @@ the record of a refusal to the start of the refused turn; so does a refusal with
 `--resume` joins that message's lines again and the removed calls return. A point before the last `compact_boundary` cannot be
 resumed at all (`No message found with message.uuid`), so it stays `rewind_before_compact`, and clients offer a branch instead.
 
+**What is archived**: before the rewind the manager asks the computer (`session.rewind_preview`) where it really cuts, and saves the branch,
+marks the quotes and archives the cards from there on. The answer's `moved` says that this is earlier than the item asked for.
+
 **What the node remembers**: the pending rewind (`pending_rewind_cut`: its first and last line) until the next message resumed at the anchor,
 and after that (`rewind_cuts`) the cuts a later reader could not see in the file: a turn the owner did not type, a point inside a turn,
 supervision rounds. A second rewind before that message keeps the first one's cut too. A line copied further down with the same uuid
 neither opens a cut again nor ends it early: the first one counts. A file cut short by the pruning of a refused turn keeps what is left of them. While a rewind is pending that
 pruning does not run: the refused turn is already left out, and the resume point may lie inside it.
+The manager stores all of it with the session (`state.put` / `state.load`, `db.NodeSession`), and says so with `keeps_rewinds: true` in the
+answer to `state.load`. Without that word the node does not offer `rewind_any_point` and does not stop a turn to rewind
+([rolling-upgrade-compatibility.md](rolling-upgrade-compatibility.md)).
 
 **Delivered messages**: a supervision or relayed message counts as delivered when its send was accepted and its line was seen. Rewinding its
 turn away changes no delivery record: it is not delivered again and nothing waits for it. A task signal it carried is not raised

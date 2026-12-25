@@ -160,6 +160,7 @@
   "session_speed_unsupported": "This session does not offer the selected speed.",
   "session_speed_refused": "The agent refused the speed change. Check the terminal for details.",
   "session_speed_unconfirmed": "The terminal did not confirm the speed change. Check it before trying again.",
+  "assistant_held_ahead": "An earlier message to this conversation is still waiting to go in after a rewind. This one goes in behind it. Nothing was sent.",
   "assistant_supervision_busy": "This conversation's task-follow-up role changed. Wait for its current work to finish, then try again. Nothing was sent.",
   "assistant_supervision_background_tasks_one": "This conversation's task-follow-up role changed, and {count} background task is still running ({tasks}). Your message will be sent once it ends. Nothing was sent.",
   "assistant_supervision_background_tasks_other": "This conversation's task-follow-up role changed, and {count} background tasks are still running ({tasks}). Your message will be sent once they end. Nothing was sent.",

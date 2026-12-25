@@ -88,6 +88,8 @@ type RewindHeld struct {
 	OnceID      RelayOnceID         `json:"once_id,omitempty"`
 	// SkillOwner: whose skills Text picks from. The manager says it with a send, and a picked skill is not found without it.
 	SkillOwner string `json:"skill_owner,omitempty"`
+	// FailedAt is when it first did not go in (Unix seconds), 0 before that.
+	FailedAt int64 `json:"failed_at,omitempty"`
 }
 
 // NodeHeldRefused: HeldRefused → {}. A node's word that a conversation refuses for good a message a rewind took back; the manager
