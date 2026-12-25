@@ -5,14 +5,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
-
-// ReceiptNudgeMax bounds the automatic reminders for one stage round that stopped without a receipt.
-const ReceiptNudgeMax = 2
 
 // applyAttention fills the authoritative display and attention fields of a projected summary: whether the task dock
 // should show it, whether the owner must act, who is handling it, the plain-language reason, the recovery actions
@@ -82,6 +80,28 @@ func attentionOf(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	}
 }
 
+// SupervisorHandoffSignal builds the idempotent supervision signal key and agent-facing detail for a handoff. The
+// key depends only on the task and the stable recovery operation key, never on the mutable document revision, so a
+// retried handoff (including after a restart) addresses the same supervision signal.
+func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipeline, title, lang string) (string, string) {
+	stage := p.Stages[p.Current]
+	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
+		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
+		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
+	})
+	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
+}
+
+const supervisorHandoffPrefix = "role-pipeline-handoff:"
+
+// SupervisorHandoffReceiptKey requires a transcript receipt for this exact wake.
+func SupervisorHandoffReceiptKey(wake string) string {
+	if strings.HasPrefix(wake, supervisorHandoffPrefix) {
+		return wake
+	}
+	return ""
+}
+
 func ownerHandler() *assistantwire.RolePipelineHandler {
 	return &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindOwner}
 }
@@ -146,73 +166,11 @@ func suggestedActions(p *assistantwire.RolePipeline, facts TaskFacts, effective 
 	}
 	var out []assistantwire.RolePipelineRecoveryAction
 	for _, action := range order {
-		if suggestedActionAllowed(p, action, facts) {
+		if recoveryActionAllowed(p, action, facts, "") == nil {
 			out = append(out, action)
 		}
 	}
 	return out
-}
-
-// suggestedActionAllowed mirrors the recovery endpoint's eligibility rules for the actions a projection recommends.
-func suggestedActionAllowed(p *assistantwire.RolePipeline, action assistantwire.RolePipelineRecoveryAction, facts TaskFacts) bool {
-	if p == nil || !action.Valid() || facts.ReadFailed {
-		return false
-	}
-	if action == assistantwire.RolePipelineRecoveryActionArchive {
-		return true
-	}
-	if !p.ArchivedAt.IsZero() || taskFactsClosed(facts) || isTerminalState(p) {
-		return false
-	}
-	if action != assistantwire.RolePipelineRecoveryActionHandoffSupervisor &&
-		(facts.Waiting || facts.OwnerHeld || facts.DecisionOpen) {
-		return false
-	}
-	if action == assistantwire.RolePipelineRecoveryActionSkipReview {
-		return p.State == assistantwire.RolePipelinePendingReview
-	}
-	if action == assistantwire.RolePipelineRecoveryActionRetryStart {
-		return facts.StartFailed && !facts.StartFailedAt.IsZero() && p.Current == 0 && p.PersonalTurn == nil && p.Delivery == nil &&
-			!facts.SessionActive && p.State != assistantwire.RolePipelinePendingReview
-	}
-	if facts.StartFailed || p.Delivery != nil || p.State == assistantwire.RolePipelinePendingReview {
-		return false
-	}
-	if p.Current < 0 || p.Current >= len(p.Stages) {
-		return false
-	}
-	switch action {
-	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
-		if facts.SupervisorSession == "" {
-			return false
-		}
-		return p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework ||
-			p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady
-	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock,
-		assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-	default:
-		return false
-	}
-	if facts.DecisionOpen {
-		return false
-	}
-	if action == assistantwire.RolePipelineRecoveryActionNudgeReceipt {
-		if !currentBoundStage(p) && !parallelStageOf(p) {
-			return false
-		}
-		return !pendingAutomaticNudge(p) && manualNudgeAllowed(p, facts)
-	}
-	if action == assistantwire.RolePipelineRecoveryActionUnblock {
-		n := currentNudge(p)
-		if p.State != assistantwire.RolePipelineNeedsUser && !(n != nil && n.Escalated) && !handoffClaimed(p) {
-			return false
-		}
-	}
-	if (action == assistantwire.RolePipelineRecoveryActionRetryStage || action == assistantwire.RolePipelineRecoveryActionUnblock) &&
-		p.Stages[p.Current].PersonalAgent != nil && !p.Stages[p.Current].PersonalAgent.Background {
-		return false
-	}
-	return true
 }
 
 func stageName(p *assistantwire.RolePipeline) (string, string) {
@@ -229,6 +187,9 @@ func stageName(p *assistantwire.RolePipeline) (string, string) {
 func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assistantwire.RolePipelineEffectiveState) string {
 	lang := i18n.Lang(facts.Lang)
 	stage, role := stageName(p)
+	if role == "" {
+		role = i18n.T(lang, "assistant-role_pipeline.role_agent")
+	}
 	args := func(extra ...string) i18n.Args {
 		a := i18n.Args{"stage": stage, "role": role}
 		for i := 0; i+1 < len(extra); i += 2 {
@@ -245,10 +206,27 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	if facts.OwnerHeld && effective == assistantwire.RolePipelineEffectiveStateBlocked {
 		return i18n.T(lang, "assistant-role_pipeline.reason_owner_held")
 	}
-	if p.HandedOffToSupervisor && !handedOffActive(p) {
-		return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor_pending")
+	// Terminal, failed-start and task-waiting facts keep their own reason even when a stale supervisor handoff
+	// remains on the document; the effective state takes precedence over the handoff claim.
+	switch effective {
+	case assistantwire.RolePipelineEffectiveStateCompleted:
+		return i18n.T(lang, "assistant-role_pipeline.reason_completed")
+	case assistantwire.RolePipelineEffectiveStateCancelled:
+		return i18n.T(lang, "assistant-role_pipeline.reason_cancelled")
+	case assistantwire.RolePipelineEffectiveStateClosed:
+		return i18n.T(lang, "assistant-role_pipeline.reason_closed")
+	case assistantwire.RolePipelineEffectiveStateFailed:
+		return i18n.T(lang, "assistant-role_pipeline.reason_failed")
+	case assistantwire.RolePipelineEffectiveStateTaskWaiting:
+		return i18n.T(lang, "assistant-role_pipeline.reason_task_waiting")
 	}
-	if handedOffActive(p) {
+	if p.HandedOffToSupervisor {
+		if p.Supervisor == "" {
+			return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor_missing")
+		}
+		if !handedOffActive(p) {
+			return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor_pending")
+		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor")
 	}
 	switch effective {
@@ -277,12 +255,7 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		if n := currentNudge(p); n != nil && n.Escalated {
 			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", args("max", fmt.Sprintf("%d", n.Max)))
 		}
-		if p.HandedOffToSupervisor && p.Supervisor == "" {
-			return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor_missing")
-		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_blocked", args())
-	case assistantwire.RolePipelineEffectiveStateFailed:
-		return i18n.T(lang, "assistant-role_pipeline.reason_failed")
 	case assistantwire.RolePipelineEffectiveStateInterrupted:
 		return i18n.T(lang, "assistant-role_pipeline.reason_interrupted", args())
 	case assistantwire.RolePipelineEffectiveStateUsageLimit:
@@ -292,14 +265,6 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 			return i18n.T(lang, "assistant-role_pipeline.reason_pending_review_unconfirmed")
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_pending_review")
-	case assistantwire.RolePipelineEffectiveStateTaskWaiting:
-		return i18n.T(lang, "assistant-role_pipeline.reason_task_waiting")
-	case assistantwire.RolePipelineEffectiveStateCompleted:
-		return i18n.T(lang, "assistant-role_pipeline.reason_completed")
-	case assistantwire.RolePipelineEffectiveStateCancelled:
-		return i18n.T(lang, "assistant-role_pipeline.reason_cancelled")
-	case assistantwire.RolePipelineEffectiveStateClosed:
-		return i18n.T(lang, "assistant-role_pipeline.reason_closed")
 	default:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
 	}
@@ -359,99 +324,40 @@ func currentNudge(p *assistantwire.RolePipeline) *assistantwire.RolePipelineRece
 	return n
 }
 
-func factsBlockAuto(f TaskFacts) bool {
-	return f.ReadFailed || f.Done || f.Cancelled || f.TakenOver || f.Superseded || f.Closed || f.StartFailed ||
-		f.Waiting || f.DecisionOpen || f.OwnerHeld
-}
-
-func stageActiveState(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {
-	if p != nil && len(p.Reworks) > 0 && p.Reworks[len(p.Reworks)-1].ToStage == p.Current && p.ReworkRounds > 0 {
-		return assistantwire.RolePipelineStateRework
-	}
-	return assistantwire.RolePipelineRunning
-}
-
-func activeStateOf(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {
-	if p.HandoffPriorState == assistantwire.RolePipelineRunning || p.HandoffPriorState == assistantwire.RolePipelineStateRework {
-		return p.HandoffPriorState
-	}
-	return stageActiveState(p)
-}
-
-func isTerminalState(p *assistantwire.RolePipeline) bool {
-	return p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled
-}
-
-func taskFactsClosed(f TaskFacts) bool {
-	return f.Done || f.Cancelled || f.TakenOver || f.Superseded || f.Closed
-}
-
-func parallelStageOf(p *assistantwire.RolePipeline) bool {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+// NeedsReceiptWatch reports whether p is an active single stage with a bound session whose normal stop without a
+// receipt must be watched by the periodic self-heal sweep.
+func NeedsReceiptWatch(p *assistantwire.RolePipeline) bool {
+	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || pendingManualNudge(p) {
 		return false
 	}
-	st := p.Stages[p.Current]
-	return len(st.ParallelRoles) > 0 || len(st.VerifySeats) > 0
-}
-
-func currentBoundStage(p *assistantwire.RolePipeline) bool {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+		return false
+	}
+	if p.Current < 0 || p.Current >= len(p.Stages) {
+		return false
+	}
+	if len(p.Stages[p.Current].ParallelRoles) > 0 || len(p.Stages[p.Current].VerifySeats) > 0 {
 		return false
 	}
 	ss, ok := StageSessionFor(p, p.Current)
-	return ok && ss.SessionID != "" && ss.MachineID != ""
+	return ok && ss.SessionID != ""
 }
 
-func pendingAutomaticNudge(p *assistantwire.RolePipeline) bool {
-	n := currentNudge(p)
-	return n != nil && !n.Escalated && n.SentAt.IsZero() && n.LastKey != "" &&
-		(n.Delivery.AwaitingReceipt() || n.Delivery == "")
-}
-
-func manualNudgeStage(p *assistantwire.RolePipeline) bool {
-	if !currentBoundStage(p) || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || parallelStageOf(p) {
-		return false
-	}
-	if p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework {
-		return true
+// nextReceiptNudgeAt is the next moment the missing-receipt timer should fire when a persisted reminder needs a
+// retry or its escalation deadline is due. A brand-new stage without a nudge relies on the periodic sweep instead.
+func nextReceiptNudgeAt(p *assistantwire.RolePipeline, now time.Time) (time.Time, bool) {
+	if !NeedsReceiptWatch(p) && !automaticNudgeNeedsProbe(p) {
+		return time.Time{}, false
 	}
 	n := currentNudge(p)
-	ss, _ := StageSessionFor(p, p.Current)
-	return p.State == assistantwire.RolePipelineNeedsUser && n != nil && n.Escalated &&
-		(n.MachineID == "" || n.MachineID == ss.MachineID) && (n.SessionID == "" || n.SessionID == ss.SessionID)
-}
-
-func manualNudgeState(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {
-	if p.State != assistantwire.RolePipelineNeedsUser {
-		return p.State
+	if !nudgeScheduled(n) {
+		return time.Time{}, false
 	}
-	if n := currentNudge(p); n != nil && (n.PriorState == assistantwire.RolePipelineRunning || n.PriorState == assistantwire.RolePipelineStateRework) {
-		return n.PriorState
+	if n.NextAt.IsZero() {
+		return now, true
 	}
-	return activeStateOf(p)
-}
-
-func manualNudgeAllowed(p *assistantwire.RolePipeline, facts TaskFacts) bool {
-	return manualNudgeStage(p) && !pendingAutomaticNudge(p) && !factsBlockAuto(facts) && !facts.SessionActive && facts.ReceiptMissing
-}
-
-func (facts *taskFacts) observeReceipt(p *assistantwire.RolePipeline, sessions []proto.Session, now time.Time) {
-	facts.ReceiptMissing, facts.receiptUnknown = false, false
-	if !manualNudgeStage(p) {
-		return
+	if !n.NextAt.After(now) {
+		return now, true
 	}
-	// An escalation is still a block until the device acknowledges a reminder. Only the observation sees the prior
-	// active state.
-	active := *p
-	active.State = manualNudgeState(p)
-	facts.receiptUnknown = len(matchedStageSessions(&active, sessions)) == 0
-	facts.ReceiptMissing = ObserveSessions(&active, sessions, now) == assistantwire.RolePipelineEffectiveStateReceiptMissing
-}
-
-// SameLifecycleTimes compares task occurrences across a close and a reopen.
-func SameLifecycleTimes(done, expectedDone, reopened, expectedReopened *time.Time) bool {
-	equal := func(a, b *time.Time) bool {
-		return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
-	}
-	return equal(done, expectedDone) && equal(reopened, expectedReopened)
+	return n.NextAt, true
 }
