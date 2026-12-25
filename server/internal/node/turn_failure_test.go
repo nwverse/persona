@@ -43,20 +43,6 @@ func writeLines(t *testing.T, path string, lines []string) os.FileInfo {
 	return writeBody(t, path, strings.Join(lines, "\n")+"\n")
 }
 
-func TestQuickLineLargeHumanPromptResetsUpstreamStreak(t *testing.T) {
-	var tm transcript.Meta
-	tm.UpstreamErrorStreak = 2
-	line := []byte(`{"type":"user","uuid":"u-large","message":{"role":"user","content":"` +
-		strings.Repeat("pasted text ", 800) + ` auto-continue"}}`)
-	if len(line) <= 8<<10 {
-		t.Fatalf("test line is %d bytes, want over 8 KiB", len(line))
-	}
-	quickLine(line, &tm, nil)
-	if tm.UpstreamErrorStreak != 0 {
-		t.Fatalf("a human paste mentioning auto-continue kept the streak at %d", tm.UpstreamErrorStreak)
-	}
-}
-
 // The quick read carries Claude Code's limit with its reset and promise. A prompt line too big to parse (a long task
 // notification, a long paste) still starts a turn: a wake keeps the promise, a message takes it back.
 func TestQuickMetaClaudeUsageLimit(t *testing.T) {

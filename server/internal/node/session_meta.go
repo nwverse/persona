@@ -361,12 +361,12 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 			if len(line) == 0 {
 				continue
 			}
-			ts := lineTime(line)
+			ts := transcripttail.LineTime(line)
 			if ts.After(m.contentAt) {
 				m.contentAt = ts
 			}
 			prevOpen, prevClosed := tm.TurnOpen, tm.TurnClosed
-			quickLine(line, &tm, &tail)
+			transcripttail.Line(line, &tm, &tail)
 			tm.ObserveSpeed(line)
 			tm.ObserveClaudeModelSet(line)
 			if tm.Codex {
@@ -675,51 +675,6 @@ func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, age
 	return head, start, agentIntroduced
 }
 
-// quickLine reads one line of a transcript's end into tm, as the quick read does: tail is the tree the line takes its
-// place in (nil when the lines are not followed in one: lookBack).
-func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
-	// Skip parsing big tool results; they still count as activity (a turn that ended on one would otherwise look
-	// finished earlier, and a look at it in the app in between would count as having seen the end). Not a compaction
-	// summary or a meta line: no prompt (Claude Code compacts on its own while idle, and its 17 KB summary read as one
-	// left the session working for hours, #5967); the parser reads them as what they are. Nor a prompt of an Orca chat:
-	// most are that long, and who wrote one is in what Orca put in front.
-	if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.OrcaPrompt(line) {
-		tm.ObserveSkippedUserLine(line)
-		ts := lineTime(line)
-		if ts.After(tm.LastActivity) {
-			tm.LastActivity = ts
-		}
-		if mode, modeTS, ok := transcript.TopLevelPermissionMode(line); ok {
-			tm.PermissionMode = mode
-			if !modeTS.IsZero() {
-				tm.ModeAt = modeTS
-			} else if !ts.IsZero() {
-				tm.ModeAt = ts
-			} else {
-				tm.ModeAt = tm.Updated
-			}
-		}
-		if !bytes.Contains(line, []byte(`"tool_result"`)) {
-			tm.LastTool = nil // a long prompt: a new turn
-			if !tm.Codex {
-				tm.TurnOpen, tm.TurnClosed = true, false
-				tm.ClaudeTurnStartedFromLine(bytes.Contains(line, []byte(`<task-notification>`)), line) // the last turn's error is over
-			}
-			if !bytes.Contains(line, []byte(`"isMeta":true`)) && ts.After(tm.LastPromptAt) {
-				tm.LastPromptAt = ts
-			}
-		}
-		if !tm.Codex && tail != nil {
-			tail.Skipped(line) // its place in the tree: a rewound turn with it in is still found, and hidden whole
-		}
-		return
-	}
-	items := transcript.ParseLine(0, line, tm)
-	if tail != nil {
-		tail.Line(tm, items)
-	}
-}
-
 // lookBackReach: how far before the tail lookBack reads.
 const lookBackReach = transcripttail.Reach
 
@@ -746,7 +701,7 @@ func lookBack(f *os.File, end int64, from transcript.Meta, words, exchange, turn
 		tm := from
 		for _, line := range lines {
 			if len(line) > 0 {
-				quickLine(line, &tm, nil)
+				transcripttail.Line(line, &tm, nil)
 			}
 		}
 		b = quickMeta{lastText: tm.LastText, lastTextAt: tm.LastTextAt, activity: tm.LastActivity, lastPromptAt: tm.LastPromptAt,
@@ -787,28 +742,6 @@ func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bo
 		return false
 	}
 	return n.meta(p, st).turnClosed && now.Sub(st.ModTime()) > codexStaleWorking
-}
-
-// lineTime reads a transcript line's own "timestamp" without decoding it (Claude Code writes it after the message, so
-// the last one; quotes inside the message are escaped and do not match).
-// notAPrompt: a user line that is not a message to the agent whatever its size: a compaction's summary or a meta line.
-func notAPrompt(line []byte) bool {
-	return bytes.Contains(line, []byte(`"isCompactSummary":true`)) || bytes.Contains(line, []byte(`"isMeta":true`))
-}
-
-func lineTime(line []byte) time.Time {
-	key := []byte(`"timestamp":"`)
-	i := bytes.LastIndex(line, key)
-	if i < 0 {
-		return time.Time{}
-	}
-	rest := line[i+len(key):]
-	j := bytes.IndexByte(rest, '"')
-	if j < 0 {
-		return time.Time{}
-	}
-	t, _ := time.Parse(time.RFC3339Nano, string(rest[:j]))
-	return t
 }
 
 // putActivity puts the session's activity on s for the list: what its latest tool call does, since when, and the

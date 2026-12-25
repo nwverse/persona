@@ -47,8 +47,29 @@ func Exchange(items []proto.Item) (ask, answer string) {
 	return ask, ReplyText(reply.Text, reply.FullSize > 0)
 }
 
-// ReplyItem is the last nonempty assistant text item.
+// ReplyItem is a turn's answer: its last nonempty assistant text item. A turn that ended with nothing to say (Quiet)
+// has none, whatever the agent wrote on the way.
 func ReplyItem(items []proto.Item) proto.Item {
+	if it := lastText(items); !it.CodexHeartbeatQuiet {
+		return it
+	}
+	return proto.Item{}
+}
+
+// Quiet reports that a turn ended with nothing to say (proto.Item.CodexHeartbeatQuiet: a quiet Codex heartbeat, a bot's
+// NO_REPLY in Orca). What the agent answered before it stands.
+func Quiet(items []proto.Item) bool { return lastText(items).CodexHeartbeatQuiet }
+
+// Answering are a session's last two turns as its answer is read from them: a latest one that was quiet is passed over
+// for the one before.
+func Answering(earlier, last []proto.Item) (before, turn []proto.Item) {
+	if Quiet(last) && len(earlier) > 0 {
+		return nil, earlier
+	}
+	return earlier, last
+}
+
+func lastText(items []proto.Item) proto.Item {
 	for i := len(items) - 1; i >= 0; i-- {
 		if it := items[i]; it.Kind == proto.KindText && it.Role == "assistant" && strings.TrimSpace(it.Text) != "" {
 			return it

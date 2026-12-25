@@ -180,7 +180,7 @@ type SessionHierarchy struct {
 	RuntimeFollowup bool `json:"runtime_followup,omitempty"`
 	// QuietEnd: the agent's latest turn ended with nothing to say (a bot's NO_REPLY in Orca, #41190), so its end is
 	// nothing to read. SaidAt is when the agent last said something before that turn, zero when that is not known: only
-	// words from then that nobody has seen leave the session unread. Set by the node. Use Session.QuietEnd / SetQuietEnd.
+	// words from then that nobody has seen leave the session unread. Set by the node, through Session.SetQuietEnd.
 	QuietEnd bool      `json:"quiet_end,omitempty"`
 	SaidAt   time.Time `json:"said_at,omitzero"`
 	// BackgroundUnread is the manager's list projection for selective Unread (#34961).
@@ -408,13 +408,15 @@ func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
 	s.setHierarchy(h)
 }
 
-// QuietEnd reports that the agent's latest turn ended with nothing to say, and when it last said something before that
-// turn (zero: not known).
-func (s *Session) QuietEnd() (saidAt time.Time, quiet bool) {
-	if s.Hierarchy == nil || !s.Hierarchy.QuietEnd {
-		return time.Time{}, false
+// QuietEnd reports that the agent's latest turn ended with nothing to say.
+func (s *Session) QuietEnd() bool { return s.Hierarchy != nil && s.Hierarchy.QuietEnd }
+
+// SaidAt is when the agent last said something before a quiet end; zero when that is not known.
+func (s *Session) SaidAt() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
 	}
-	return s.Hierarchy.SaidAt, true
+	return s.Hierarchy.SaidAt
 }
 
 // SetQuietEnd records or clears a quiet end without changing other copies of the row.
@@ -422,7 +424,7 @@ func (s *Session) SetQuietEnd(quiet bool, saidAt time.Time) {
 	if !quiet {
 		saidAt = time.Time{}
 	}
-	if at, now := s.QuietEnd(); now == quiet && at.Equal(saidAt) {
+	if s.QuietEnd() == quiet && s.SaidAt().Equal(saidAt) {
 		return
 	}
 	h := s.hierarchy()

@@ -22,8 +22,7 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateWorking
 	case proto.StatusDone:
 		// Archived sessions are at least read: never surface an archived turn as unread.
-		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if sess.Archived || SeenFinishedTurn(sess.UpdatedAt, seenAt) {
+		if sess.Archived || ResultSeen(&sess, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -47,6 +46,16 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateOffline
 	}
 	return proto.StateUnknown
+}
+
+// ResultSeen reports whether the app has seen what a finished session has to show: its last turn's end, which is its
+// updated_at (the transcript stops changing when the turn ends). A turn that ended with nothing to say (QuietEnd) shows
+// nothing: what counts then is what the agent said before it, and there is nothing to see when that is not known.
+func ResultSeen(sess *proto.Session, seenAt time.Time) bool {
+	if !sess.QuietEnd() {
+		return SeenFinishedTurn(sess.UpdatedAt, seenAt)
+	}
+	return sess.SaidAt().IsZero() || SeenFinishedTurn(sess.SaidAt(), seenAt)
 }
 
 // SeenFinishedTurn reports whether the app has seen the turn, allowing for timestamp skew.

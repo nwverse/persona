@@ -11,6 +11,14 @@ import (
 
 func TestAgentState(t *testing.T) {
 	now := time.Now()
+	quiet := func(said time.Duration) proto.Session { // its last turn ended now with nothing to say; 0: nothing known from before
+		s := proto.Session{Status: proto.StatusDone, UpdatedAt: now}
+		s.SetQuietEnd(true, now.Add(said))
+		if said == 0 {
+			s.SetQuietEnd(true, time.Time{})
+		}
+		return s
+	}
 	cases := []struct {
 		s    proto.Session
 		seen time.Time
@@ -23,6 +31,10 @@ func TestAgentState(t *testing.T) {
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(-time.Minute), proto.StateUnread},
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(time.Second), proto.StateIdle},
 		{proto.Session{Status: proto.StatusDone, Archived: true, UpdatedAt: now}, time.Time{}, proto.StateIdle},
+		{quiet(0), time.Time{}, proto.StateIdle},
+		{quiet(-time.Hour), time.Time{}, proto.StateUnread},
+		{quiet(-time.Hour), now.Add(-2 * time.Hour), proto.StateUnread},
+		{quiet(-time.Hour), now.Add(-time.Hour), proto.StateIdle}, // what stands was read, though the turn ended since
 		{proto.Session{Status: proto.StatusIdle, UpdatedAt: now}, time.Time{}, proto.StateIdle},
 		{proto.Session{Status: proto.StatusOffline}, time.Time{}, proto.StateOffline},
 		{proto.Session{Status: proto.StatusUnknown}, time.Time{}, proto.StateUnknown},
