@@ -623,12 +623,10 @@ type Service struct {
 	askRetryHook func(id string)
 	// sessionsSeen, when set, sees every machine's list SessionsChanged is handed (tests).
 	sessionsSeen func(DeviceSessions)
-	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
-	// the meeting.answer model in tests (nil: the configured one).
-	rec          recordingLayer
+	// meetingModel stands in for the meeting.answer model in tests (nil: the configured one).
 	healthMod    healthhost.Layer     // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer   // the execution pools module, nil without it (execpool_layer.go)
-	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into the module
+	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into meetingSession tests
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
 	// can change it.

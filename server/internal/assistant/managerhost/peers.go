@@ -22,7 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 type LocalBus interface {
@@ -43,7 +43,7 @@ type SecretFill interface {
 
 type Recording interface {
 	ServeSocket(http.ResponseWriter, *http.Request)
-	RecordingCapture() recordinghost.Capture
+	RecordingCapture() recordingwire.Capture
 }
 
 type Assistant interface {

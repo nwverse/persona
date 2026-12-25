@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/audioport"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/capturelive"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
-	"github.com/nwverse/persona/sdk/go/kbdoc"
 )
 
 const (
@@ -681,6 +681,13 @@ func (app *runtimeApp) stopPhoneAudio(id, code string) {
 		}
 	}
 	unlock()
+	if app.capture != nil {
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = app.capture.CloseLiveTranscription(closeCtx, id)
+		}()
+	}
 	if p != nil {
 		go p.fail(code)
 	}
@@ -1016,6 +1023,11 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			_ = p.writeJSON(map[string]any{"type": "ack", "at": at})
+			if a.app.capture != nil {
+				closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = a.app.capture.CloseLiveTranscription(closeCtx, id)
+				closeCancel()
+			}
 			a.app.kickFinal(ctx, id)
 			p.closeWith(websocket.StatusNormalClosure)
 			return
@@ -1043,6 +1055,12 @@ func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
 		// the old peer draining its error frame.
 		go old.fail("replaced")
 	}
+}
+
+func (app *runtimeApp) hasAttachedPhone(id string) bool {
+	app.phoneMu.Lock()
+	defer app.phoneMu.Unlock()
+	return app.phones[id] != nil
 }
 
 func (a *recordingAPI) detachPhone(id string, p *phoneAudioSocket) {

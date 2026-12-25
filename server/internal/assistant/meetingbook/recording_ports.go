@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
@@ -137,7 +136,7 @@ func (p *Ports) HostTranscriptionTarget(ctx context.Context) (ref, pinnedInstall
 }
 
 type captureWithPorts struct {
-	recordinghost.Capture
+	recordingwire.Capture
 	*Ports
 }
 
@@ -175,7 +174,7 @@ func (c *captureAskMark) MarkCaptureOwnerAsked(ctx context.Context, id string, a
 
 // wrapRecordingCapture adds bridge providers without hiding optional Lark capabilities. A capability is exposed only when inner
 // implements it, preserving ProjectCapture's truthful method set.
-func wrapRecordingCapture(inner recordinghost.Capture, ports *Ports) recordinghost.Capture {
+func wrapRecordingCapture(inner recordingwire.Capture, ports *Ports) recordingwire.Capture {
 	if inner == nil {
 		return nil
 	}
