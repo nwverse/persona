@@ -359,15 +359,10 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
   onRegister?: (l: LauncherView) => void;
 }) {
   const machines = useStore((s) => s.machines);
-  const unifiedTier = useStore((s) => {
-    const a = s.assistant;
-    if (!a?.permission_tier) return undefined;
-    // New 4-tier managers send permission_tiers + permission_tier_explicit (false on unpersisted fresh installs).
-    // Older 3-tier managers omit permission_tiers and permission_tier_explicit; treat their configured tier as authoritative.
-    if (a.permission_tiers?.length && !a.permission_tier_explicit) return undefined;
-    return a.permission_tier;
-  });
+  const assistantTier = useStore((s) => s.assistant?.permission_tier);
+  const assistantTierExplicit = useStore((s) => s.assistant?.permission_tier_explicit);
   const unifiedManager = useStore((s) => s.assistant?.manager);
+  const [persistedModelTier, setPersistedModelTier] = useState<string | undefined>(undefined);
   const more = useMenu();
   const [l, setL] = useState<LauncherView | null>(null);
   const [error, setError] = useState("");
@@ -401,18 +396,35 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
     setRefreshingModels(false);
     setModelRefreshFailed(false);
     setSavingDefaultMode(false);
+    setPersistedModelTier(undefined);
     more.close();
     if (!name) return;
     let live = true;
     api<{ launcher: LauncherView }>(`${enLauncher(name)}${machine ? `?machine=${enc(machine)}` : ""}`)
-      .then((r) => live && setL(r.launcher))
+      .then((r) => {
+        if (!live) return;
+        setL(r.launcher);
+        if (r.launcher.agent === "cursor" && !assistantTierExplicit && assistantTier) {
+          // Older 3-tier managers omit permission_tier_explicit on /assistant; /model-config only projects
+          // permission_tier when explicitly persisted, distinguishing configured vs unconfigured managers.
+          api<{ permission_tier?: string }>("/model-config")
+            .then((mc) => {
+              if (live && typeof mc.permission_tier === "string" && mc.permission_tier !== "") {
+                setPersistedModelTier(mc.permission_tier);
+              }
+            })
+            .catch(() => {});
+        }
+      })
       .catch((e) => live && setError(errorText(e)));
     return () => {
       live = false;
       modelRefresh.current?.abort();
       modelRefresh.current = null;
     };
-  }, [name, machine]);
+  }, [name, machine, assistantTier, assistantTierExplicit]);
+
+  const unifiedTier = assistantTierExplicit ? assistantTier : persistedModelTier;
 
   const refreshModels = async () => {
     if (!l?.model_sync || modelRefresh.current) return;

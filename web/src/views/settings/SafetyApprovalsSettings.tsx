@@ -68,6 +68,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const assistantPermissionTiers = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tiers : undefined));
   const [assistantTierLoaded, setAssistantTierLoaded] = useState<string | undefined>(undefined);
   const [assistantTierExplicitLoaded, setAssistantTierExplicitLoaded] = useState<boolean | undefined>(undefined);
+  const [assistantHasExplicitFieldLoaded, setAssistantHasExplicitFieldLoaded] = useState(false);
   const [assistantTiersLoaded, setAssistantTiersLoaded] = useState<string[] | undefined>(undefined);
   const loads = useRef(0);
   const current = () => credentialOwner() === owner && profileContext() === context;
@@ -89,10 +90,12 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       if (profile && profile.manager === manager && typeof profile.permission_tier === "string" && profile.permission_tier !== "") {
         setAssistantTierLoaded(profile.permission_tier);
         setAssistantTierExplicitLoaded(profile.permission_tier_explicit === true || (typeof next.permission_tier === "string" && next.permission_tier !== ""));
+        setAssistantHasExplicitFieldLoaded(typeof profile.permission_tier_explicit === "boolean");
         setAssistantTiersLoaded(Array.isArray(profile.permission_tiers) && profile.permission_tiers.length > 0 ? profile.permission_tiers : undefined);
       } else {
         setAssistantTierLoaded(undefined);
         setAssistantTierExplicitLoaded(undefined);
+        setAssistantHasExplicitFieldLoaded(false);
         setAssistantTiersLoaded(undefined);
       }
       setError("");
@@ -206,7 +209,11 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const unifiedTierSupported = Boolean(rawPermissionTier);
   const unifiedTierExplicit = modelConfigHasTier || assistantTierExplicitLoaded === true || assistantPermissionTierExplicit === true;
   const unifiedTier = normalizePermissionTier(rawPermissionTier);
-  const unifiedTiers = selectablePermissionTiers(assistantTiersLoaded ?? assistantPermissionTiers);
+  const hasExplicitField = assistantHasExplicitFieldLoaded || typeof assistantPermissionTierExplicit === "boolean";
+  const unifiedTiers = selectablePermissionTiers(assistantTiersLoaded ?? assistantPermissionTiers, {
+    currentTier: unifiedTier,
+    hasExplicitField,
+  });
   const saveCodingDefault = async (purpose: ModelPurpose, mode: string) => {
     if (codingBusy || !manager || !current()) return;
     setCodingBusy(true);

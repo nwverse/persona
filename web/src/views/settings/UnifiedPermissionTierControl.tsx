@@ -8,11 +8,22 @@ export const UNIFIED_PERMISSION_TIERS = ["default", "acceptEdits", "auto", BYPAS
 export const LEGACY_THREE_TIERS: readonly UnifiedPermissionTier[] = ["default", "auto", BYPASS_MODE];
 export type UnifiedPermissionTier = (typeof UNIFIED_PERMISSION_TIERS)[number];
 
-/** Filter the selectable tiers to those the manager advertises; older 3-tier managers omit permission_tiers. */
-export function selectablePermissionTiers(advertised?: readonly string[]): readonly UnifiedPermissionTier[] {
-  if (!advertised || advertised.length === 0) return LEGACY_THREE_TIERS;
-  const filtered = UNIFIED_PERMISSION_TIERS.filter((tier) => advertised.includes(tier));
-  return filtered.length > 0 ? filtered : LEGACY_THREE_TIERS;
+/** Filter selectable tiers to those the manager supports:
+ * - Current managers advertise `permission_tiers` explicitly.
+ * - Intermediate 4-tier managers emit `permission_tier_explicit` without `permission_tiers`.
+ * - Older 3-tier managers emit neither, so they show the 3 tiers they accept unless the current tier is already `acceptEdits`. */
+export function selectablePermissionTiers(
+  advertised?: readonly string[],
+  opts?: { currentTier?: UnifiedPermissionTier; hasExplicitField?: boolean },
+): readonly UnifiedPermissionTier[] {
+  if (advertised && advertised.length > 0) {
+    const filtered = UNIFIED_PERMISSION_TIERS.filter((tier) => advertised.includes(tier));
+    if (filtered.length > 0) return filtered;
+  }
+  if (opts?.hasExplicitField || opts?.currentTier === "acceptEdits") {
+    return UNIFIED_PERMISSION_TIERS;
+  }
+  return LEGACY_THREE_TIERS;
 }
 
 const DETAIL_KEYS: Record<UnifiedPermissionTier, string> = {

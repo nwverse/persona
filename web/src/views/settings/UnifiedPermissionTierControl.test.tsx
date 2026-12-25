@@ -260,4 +260,45 @@ describe("Unified three-tier permission configuration (SafetyApprovalsSettings)"
     expect(host.querySelector('[data-testid="unified-permission-tier-auto"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="unified-permission-tier-bypassPermissions"]')).not.toBeNull();
   });
+
+  it("keeps acceptEdits selectable on intermediate four-tier managers that emit permission_tier_explicit without permission_tiers", async () => {
+    Object.assign(getState(), {
+      features: ["model_roles"],
+      assistant: {
+        manager: "assistant",
+        collaboration_roles: true,
+        permission_tier: "acceptEdits",
+        permission_tier_explicit: true,
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/model-config") {
+        return json({
+          permission_tier: "acceptEdits",
+          default_permission_mode: "acceptEdits",
+          providers: [{ id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude" }],
+          purposes: [],
+        });
+      }
+      if (path === "/api/v1/assistant") {
+        return json({
+          manager: "assistant",
+          permission_tier: "acceptEdits",
+          permission_tier_explicit: true,
+          default_permission_mode: "acceptEdits",
+          orchestration_policy: "guided",
+          approval_plain_explain: false,
+        });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+
+    await act(async () => root.render(<SafetyApprovalsSettings manager="assistant" />));
+    await flush();
+
+    const editsRadio = host.querySelector<HTMLInputElement>('[data-testid="unified-permission-tier-acceptEdits"] input[type="radio"]');
+    expect(editsRadio).not.toBeNull();
+    expect(editsRadio!.checked).toBe(true);
+  });
 });
