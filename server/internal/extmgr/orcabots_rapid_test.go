@@ -56,7 +56,14 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 	h, peer := orcaBotsManager(t, true)
 	h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "mine", Provider: "orca", Title: "Mine", MachineID: "machine-b", BotID: "bot-1"}}
 	h.initAgents()
-	ctx, m, seen := t.Context(), h.machineByID("machine-b"), 0
+	ctx, m, hub := t.Context(), h.machineByID("machine-b"), hubOf(h)
+	told := func() []map[string]any { // what the apps were told since the last call
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		events := slices.DeleteFunc(hub.broadcasts, func(e map[string]any) bool { return e["type"] != "agents" })
+		hub.broadcasts = nil
+		return events
+	}
 	row := func(rt *rapid.T, s agents.Session, err error) string {
 		if err != nil {
 			rt.Fatal(err)
@@ -92,13 +99,13 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 		// Every check starts with a computer nobody has read.
 		online(true)
 		m.listed.Store(nil)
-		peer.set(func(p *orcaBotsPeer) { p.fail, p.roster = false, proto.OrcaBotRoster{Running: true} })
+		peer.set(func(p *orcaBotsPeer) { p.calls, p.fail, p.roster = nil, false, proto.OrcaBotRoster{Running: true} })
 		h.orcaBots.mu.Lock()
 		h.orcaBots.held = nil
 		h.orcaBots.mu.Unlock()
 		h.discoverOrcaBots(ctx)
 		h.agents.Updated("bot_mine", []string{agents.BotSessionKey})
-		seen = len(hubOf(h).broadcastsOf("agents"))
+		told()
 		app := pull(rt)
 		for range rapid.IntRange(1, 30).Draw(rt, "steps") {
 			before := said(rt)
@@ -132,8 +139,7 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 				h.agents.PollOnce(ctx)
 			}
 			now := said(rt)
-			events := hubOf(h).broadcastsOf("agents")
-			for _, e := range events[seen:] {
+			for _, e := range told() {
 				ids := e["session_ids"].([]any)
 				if len(ids) == 0 { // the list itself: a bot came, went or has another name
 					if maps.Equal(before, now) {
@@ -154,7 +160,6 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 					app[id] = row(rt, s, err)
 				}
 			}
-			seen = len(events)
 			if !maps.Equal(app, now) {
 				rt.Fatalf("%s: the app shows\n%v\nbut the rows say\n%v", step, app, now)
 			}
