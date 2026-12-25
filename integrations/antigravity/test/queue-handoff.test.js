@@ -4654,6 +4654,32 @@ test('a permission change that puts the own model back ends the borrowing', asyn
   workGoesOn()
 })
 
+test('a message with another model joins only a request on its own account', async t => {
+  const channel = { id: 'other-account', auth_mode: 'gemini-api-key', env: { GEMINI_API_KEY: 'other' } }
+  const { send, answered, written, workGoesOn } = await heldByWork(t, { options: { ...OWN_MODEL, channel }, runtime: { modelYieldMs: 0 } })
+  // Naming no account is naming the default one: the conversation went back to it while the work ran.
+  await assert.rejects(send('How is it going?', 'own', { model: 'other-model', channel: undefined }), BACKGROUND_BUSY)
+  await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup', { ...OTHER_MODEL, channel: undefined }), BACKGROUND_BUSY)
+  await Promise.all([send('How is it going?', 'again', { model: 'other-model' }), written(3)])
+  await answered('How is it going?', 'again', 'Well.')
+  workGoesOn()
+})
+
+test('no message with another model joins while a permission change is on its way', async t => {
+  const { fx, call, send, answered, written, workGoesOn } = await heldByWork(t, { options: OWN_MODEL, runtime: { modelYieldMs: 0 } })
+  const modeCalls = () => fx.calls().filter(call => call.method === 'session/set_mode').length
+  const before = modeCalls()
+  fx.setControl({ setModeDelayMs: 400 })
+  const change = call('session.modes', { permission_mode: 'bypassPermissions' })
+  await until('the change is on its way', () => modeCalls() > before, SLOW)
+  await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup', { ...OTHER_MODEL, mode: 'default' }), BACKGROUND_BUSY)
+  await change
+  await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup-2', { ...OTHER_MODEL, mode: 'default' }), BACKGROUND_BUSY)
+  await Promise.all([send(SUPERVISION + 'The report is in.', 'sup-3', { ...OTHER_MODEL, mode: 'bypassPermissions' }), written(3)])
+  await answered(SUPERVISION + 'The report is in.', 'sup-3', 'Noted.')
+  workGoesOn()
+})
+
 test('a message queued while the turn was busy goes in by itself once its model has waited long enough', async t => {
   const { history, written, fx, workGoesOn } = await heldByWork(t, {
     options: OWN_MODEL, runtime: { modelYieldMs: 900 },

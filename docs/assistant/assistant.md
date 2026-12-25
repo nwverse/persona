@@ -866,8 +866,9 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   first try after the request has been held for 5 minutes (`modelYieldMs`). If that one was
   borrowed by a supervision turn, a context resource beside the message (`BORROWED_MODEL_CONTEXT`) says so in the
   transcript, so that it never counts as the conversation's own, whatever is restarted, rewound or branched later. The
-  message's own text does not change. Permission mode, guest and inbox scope, account, environment, rules and
-  orchestrator never yield.
+  message's own text does not change. Permission mode, guest and inbox scope, account, environment and rules never yield.
+  A message that names no account is for the default one, and nothing goes in this way while a permission change is on
+  its way. An orchestrator the message names never yields either; one that names none goes in under the request's roles.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
