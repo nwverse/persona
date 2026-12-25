@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -154,6 +155,18 @@ class ReplyPageCardTest {
         there = true
         spinner().assertExists()
         assertEquals(height, rule.onNodeWithTag(REPLY_PAGE_TAG).fetchSemanticsNode().size.height)
+    }
+
+    /** A long chat full of pages reads the ones on screen (and what the list prepares next to them), not all of them. */
+    @Test fun onlyThePagesNearTheScreenAreRead() {
+        val asked = mutableSetOf<String>()
+        rule.setContent {
+            LazyColumn(Modifier.height(800.dp)) {
+                items(60) { n -> Card(page.copy(id = "a$n#1")) { asked += it.id; "<h1>$n</h1>" } }
+            }
+        }
+        rule.waitForIdle()
+        assertTrue("$asked", asked.size in 3..8)
     }
 
     @Test fun aSharedPictureNamesThePageAndRunsNothing() {
