@@ -537,13 +537,43 @@ func (w *waClient) canonicalize(cli *whatsmeow.Client, j types.JID) string {
 	return CanonicalizeChatJID(s, w.store)
 }
 
+type expectedAccountCtxKey struct{}
+
+func withExpectedAccount(ctx context.Context, accountJID string) context.Context {
+	accountJID = NormalizeJID(accountJID)
+	if accountJID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedAccountCtxKey{}, accountJID)
+}
+
+func expectedAccountFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(expectedAccountCtxKey{}).(string)
+	return v
+}
+
 func (w *waClient) activeClient() (*whatsmeow.Client, error) {
+	return w.activeClientFor(context.Background())
+}
+
+func (w *waClient) activeClientFor(ctx context.Context) (*whatsmeow.Client, error) {
+	expected := NormalizeJID(expectedAccountFromContext(ctx))
 	w.mu.Lock()
 	cli := w.cli
 	ok := cli != nil && w.connected && cli.IsConnected() && cli.IsLoggedIn()
+	var cur string
+	if ok {
+		cur = CanonicalJIDFromTypes(cli.Store.GetJID())
+	}
 	w.mu.Unlock()
 	if !ok {
 		return nil, errNotConnected
+	}
+	if expected != "" && NormalizeJID(cur) != expected {
+		return nil, errRunInvalidated
 	}
 	return cli, nil
 }
@@ -605,7 +635,7 @@ func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *
 }
 
 func (w *waClient) SendTextWithID(ctx context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error) {
-	cli, err := w.activeClient()
+	cli, err := w.activeClientFor(ctx)
 	if err != nil {
 		return SendReceipt{}, err
 	}
@@ -635,7 +665,7 @@ func (w *waClient) SendTextWithID(ctx context.Context, chatJID, messageID, text 
 }
 
 func (w *waClient) EditText(ctx context.Context, chatJID, messageID, text string) error {
-	cli, err := w.activeClient()
+	cli, err := w.activeClientFor(ctx)
 	if err != nil {
 		return err
 	}

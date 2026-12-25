@@ -228,13 +228,16 @@ type Head struct {
 	// Working: a turn is running; Prompts are the ids of the approvals and questions waiting for an answer.
 	Working bool
 	Prompts []string
-	// Epoch is the journal's incarnation (a rewind starts a new one); history cursors name it.
+	// Epoch is the journal's incarnation (a rewind starts a new one); history cursors name it. Live is its last event.
 	Epoch string
+	Live  int64
 	// Queue are the messages people typed that wait in the chat (ItemID names one, Body holds it), in the order Orca
 	// sends them. Taken are those on their way to the agent, which has not answered to them yet, by id: true while only
-	// Orca's journal can have one, false once the agent starts a turn with it (queue.go).
+	// Orca's journal can have one, false once the agent starts a turn with it (queue.go). Held are those of them Orca
+	// still holds, which no page of the journal shows either (held.go).
 	Queue []JournalItem
 	Taken map[string]bool
+	Held  map[string]bool
 }
 
 // Head reads the newest page of a session's history (the smallest one Orca gives).
@@ -246,10 +249,11 @@ func (c *Client) Head(ctx context.Context, sessionID string) (*Head, error) {
 		OK      bool            `json:"ok"`
 		Refusal *historyRefusal `json:"refusal"`
 		Page    struct {
-			Epoch               string   `json:"epoch"`
-			Fence               int64    `json:"fence"`
-			Working             bool     `json:"working"`
-			ActionablePromptIDs []string `json:"actionablePromptIds"`
+			Epoch               string        `json:"epoch"`
+			Fence               int64         `json:"fence"`
+			Working             bool          `json:"working"`
+			ActionablePromptIDs []string      `json:"actionablePromptIds"`
+			LiveCursor          HistoryCursor `json:"liveCursor"`
 			queuePage
 		} `json:"page"`
 		ProviderSession *struct {
@@ -265,7 +269,8 @@ func (c *Client) Head(ctx context.Context, sessionID string) (*Head, error) {
 		return nil, historyErr(res.Refusal)
 	}
 	h := &Head{Fence: res.Page.Fence, Working: res.Page.Working, Prompts: res.Page.ActionablePromptIDs, Epoch: res.Page.Epoch,
-		Queue: res.Page.waiting(), Taken: res.Page.taken()}
+		Live: res.Page.LiveCursor.Sequence, Queue: res.Page.waiting()}
+	h.Taken, h.Held = res.Page.taken()
 	if res.ProviderSession != nil {
 		h.Provider = res.ProviderSession.ID
 	}

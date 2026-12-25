@@ -137,3 +137,46 @@ func TestWithdrawalClearsActiveCardBeforeRPCReturns(t *testing.T) {
 		t.Fatal("late completion changed replacement card")
 	}
 }
+
+func TestAuthorizeWaitingCallbackReportsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		noHub    bool
+		reply    proto.Resolution
+		wantUp   bool
+		wantAns  bool
+		wantDisc bool
+	}{
+		{"answered", false, proto.Resolution{Allow: proto.Bool(true)}, true, true, false},
+		{"dismissed", false, proto.Resolution{Dismiss: true}, true, false, false},
+		{"disconnected without hub", true, proto.Resolution{}, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var peer *rpc.Peer
+			if !tc.noHub {
+				hubEnd, nodeEnd := net.Pipe()
+				hub, node := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
+				hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+					return tc.reply, nil
+				}
+				go func() { _ = hub.Serve(t.Context(), hubEnd) }()
+				go func() { _ = node.Serve(t.Context(), nodeEnd) }()
+				t.Cleanup(func() { _ = hubEnd.Close(); _ = nodeEnd.Close() })
+				peer = node
+			}
+			var gotUp, gotOver, gotAns bool
+			var gotErr error
+			ctx := WithWaiting(t.Context(), func() { gotUp = true }, func(answered bool, err error) {
+				gotOver, gotAns, gotErr = true, answered, err
+			})
+			_, _, _ = (&Authorizer{}).Authorize(ctx, peer, proto.Interaction{
+				ID:        "ix-wait",
+				Resumable: true,
+				ExpiresAt: time.Now().Add(time.Hour),
+			}, "")
+			if gotUp != tc.wantUp || !gotOver || gotAns != tc.wantAns || errors.Is(gotErr, ErrDisconnected) != tc.wantDisc {
+				t.Fatalf("callbacks: up=%v over=%v ans=%v err=%v", gotUp, gotOver, gotAns, gotErr)
+			}
+		})
+	}
+}

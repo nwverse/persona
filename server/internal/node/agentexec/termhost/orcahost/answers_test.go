@@ -400,7 +400,7 @@ func TestOrcaCardToReadKeepsChatAndBotWaitingUntilAnsweredInOrca(t *testing.T) {
 	if err != nil || len(got.Bots) != 1 {
 		t.Fatalf("blocked roster = %+v, %v", got, err)
 	}
-	if st := botStatus(got.Bots[0]); got.Bots[0].State != proto.StatusBlocked || st != proto.BotNeedsYou {
+	if st := botStatus(got.Bots[0]); got.Bots[0].State != proto.OrcaBotStateBlocked || st != proto.BotNeedsYou {
 		t.Fatalf("blocked bot row: state=%q botStatus=%q, want needs_you", got.Bots[0].State, st)
 	}
 

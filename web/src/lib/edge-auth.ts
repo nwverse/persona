@@ -278,20 +278,24 @@ function jsonContentType(headers: Headers | undefined): boolean {
   return ct === "application/json" || ct.endsWith("+json");
 }
 
-/** Statuses a front sign-in layer commonly uses; the API confirms the body is not JSON before reloading. */
+/** Statuses a front sign-in layer commonly uses; the API also checks the parsed body. */
 export function edgeAuthStatus(status: number): boolean {
   return EDGE_AUTH_STATUSES.has(status);
 }
 
 /** True for what an intercepting layer answers with instead of the hub: a (manual-mode) redirect, a followed redirect,
- *  status 0, an HTML page where the hub only speaks JSON, or a non-JSON auth refusal (a plain "denied", an empty body)
+ *  status 0, an HTML page where the hub only speaks JSON, an explicit challenge, or a non-JSON auth refusal
  *  at a status a sign-in layer uses. A Hub-marked 401, or an auth-status response carrying the Hub's request id (which
  *  covers non-JSON errors relayed by the Hub itself), is never the edge. */
-export function intercepted(r: Pick<Response, "type" | "redirected" | "status" | "headers">): boolean {
+export function intercepted(r: Pick<Response, "type" | "redirected" | "status" | "headers">, jsonBody = false): boolean {
   if (hubAuthRejected(r)) return false;
   if (r.type === "opaqueredirect" || r.redirected || r.status === 0 || (r.status >= 300 && r.status < 400)) return true;
   if (r.status === 200) return responseContentType(r.headers) === "text/html";
-  return EDGE_AUTH_STATUSES.has(r.status) && !hubRequestId(r) && !jsonContentType(r.headers);
+  if (!edgeAuthStatus(r.status) || hubRequestId(r)) return false;
+  // An edge can return the same JSON error shape as a legacy Hub, but only the edge challenges the browser.
+  if (r.status === 401 && r.headers?.get("WWW-Authenticate")?.trim()) return true;
+  if (r.status === 407 && r.headers?.get("Proxy-Authenticate")?.trim()) return true;
+  return !jsonBody && !jsonContentType(r.headers);
 }
 
 /** Reloads the page once (within the guard window and cross-tab single-flight lease) so the layer in front can

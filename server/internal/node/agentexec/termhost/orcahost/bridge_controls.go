@@ -339,7 +339,7 @@ func (b *Bridge) rewindTarget(ctx context.Context, orca string, p orcaControlPar
 // history it saw it in, each when it is one of the journal's (bridge_items.go). A Claude chat's are its transcript's, and
 // an older app names none.
 func orcaShows(item, history string, row orcart.JournalItem, epoch string) bool {
-	if in, ok := strings.CutPrefix(history, orcaHistory); ok && in != epoch {
+	if strings.HasPrefix(history, orcaHistory) && history != journalHistory(epoch) {
 		return false
 	}
 	place, nth, _ := strings.Cut(item, "#")

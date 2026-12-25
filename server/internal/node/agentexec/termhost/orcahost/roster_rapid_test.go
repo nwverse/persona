@@ -353,9 +353,12 @@ func (m *modelOrca) agree(t *rapid.T, roster []proto.OrcaBot, sessions map[strin
 				does[c.state]++
 			}
 		}
+		if !got.State.Valid() {
+			t.Fatalf("invalid bot state %q", got.State)
+		}
 		stopped, works := does["blocked"]+does["waiting"] > 0, does["working"] > 0
-		for state, holds := range map[string]bool{proto.StatusBlocked: stopped, proto.StatusWorking: works && !stopped,
-			proto.StatusIdle: len(does) > 0 && !works && !stopped, "": len(does) == 0} {
+		for state, holds := range map[proto.OrcaBotState]bool{proto.OrcaBotStateBlocked: stopped, proto.OrcaBotStateWorking: works && !stopped,
+			proto.OrcaBotStateIdle: len(does) > 0 && !works && !stopped, proto.OrcaBotStateUnknown: len(does) == 0} {
 			if (got.State == state) != holds {
 				t.Fatalf("it is %q while its chats are %v", got.State, does)
 			}

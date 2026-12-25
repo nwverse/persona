@@ -112,7 +112,7 @@ func BuildCompactionSettings(d CompactionSettingsDeps, id, cwd, settings string,
 		// The refresh replays only requests that declare a one-hour cache (cachewarm.Replay). Claude Code declares
 		// one only for a subscriber or with this switch; on an API key or a gateway it sends a bare five-minute
 		// ephemeral marker, so nothing was ever retained to refresh.
-		doc.SetEnv(promptCaching1hEnv, "1")
+		doc.SetEnv(PromptCaching1hEnv, "1")
 		upper, lower := c.cacheProxyNoProxyUpper, c.noProxyLower
 		if upper == "" && lower == "" {
 			upper, lower = d.AddNoProxy(loopbackNoProxyBase, func(k string) string {
