@@ -2647,4 +2647,23 @@
     <string name="spacepro_board_error_read_only">このボードは読み取り専用です。</string>
     <string name="spacepro_board_error_unavailable">ボードを表示する前に Hub に接続してください。</string>
     <string name="spacepro_board_error_failed">ボード操作に失敗しました: %1$s</string>
+    <string name="spacepro_artifacts_title">公開アーティファクト</string>
+    <string name="spacepro_artifacts_count">%1$d 件のアーティファクト</string>
+    <string name="spacepro_artifacts_expand">表示</string>
+    <string name="spacepro_artifacts_collapse">閉じる</string>
+    <string name="spacepro_artifacts_refresh">更新</string>
+    <string name="spacepro_artifacts_dismiss">閉じる</string>
+    <string name="spacepro_artifacts_cancel">キャンセル</string>
+    <string name="spacepro_artifacts_unloaded">更新してこの Hub の公開アーティファクトを読み込んでください。</string>
+    <string name="spacepro_artifacts_unsupported">この Hub は公開アーティファクトに対応していません。</string>
+    <string name="spacepro_artifacts_empty">公開アーティファクトはまだありません。</string>
+    <string name="spacepro_artifacts_revoke">取り消し</string>
+    <string name="spacepro_artifacts_republish">再公開</string>
+    <string name="spacepro_artifacts_delete">削除</string>
+    <string name="spacepro_artifacts_delete_confirm">%1$s を完全に削除しますか？</string>
+    <string name="spacepro_artifacts_error_conflict">アーティファクトが別の場所で変更されました。更新して再試行してください。</string>
+    <string name="spacepro_artifacts_error_invalid_origin">パスやクエリのない https:// または localhost http:// オリジンを入力してください。</string>
+    <string name="spacepro_artifacts_error_read_only">共有サイトアドレスは読み取り専用です。</string>
+    <string name="spacepro_artifacts_error_unavailable">アーティファクトを管理する前に Hub に接続してください。</string>
+    <string name="spacepro_artifacts_error_failed">アーティファクト操作に失敗しました: %1$s</string>
 </resources>

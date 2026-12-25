@@ -145,7 +145,7 @@ fun SpatialWorkspaceBoardSection(
                     style = spatialMetaStyle(),
                     color = palette.secondaryInk,
                 )
-            } else if (!state.supported) {
+            } else if (!state.supported || !state.isBoardEnabled) {
                 Text(
                     text = stringResource(R.string.spacepro_board_unsupported),
                     style = spatialMetaStyle(),

@@ -77,7 +77,13 @@ class SpatialWorkspaceBoardCoordinator(
         }
         try {
             val settings = withContext(ioDispatcher) { api.readSettings() }
-            val board = withContext(ioDispatcher) { api.readBoard() }
+            val board = when {
+                settings is WorkspaceBoardSettingResult.Loaded && !settings.settings.enabled ->
+                    persona.core.contracts.api.WorkspaceBoardReadResult.Loaded(
+                        persona.core.contracts.WorkspaceBoardState(revision = 0L, canWrite = false),
+                    )
+                else -> withContext(ioDispatcher) { api.readBoard() }
+            }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider() || seq != refreshSeq || startCommitSeq != mutationCommitSeq) {
                     if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
