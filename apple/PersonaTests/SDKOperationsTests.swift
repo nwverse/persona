@@ -101,4 +101,13 @@ struct SDKOperationsTests {
         #expect(d["changed.todos"] as? Bool == true && d["changed.views"] as? Bool == true && d["changed.sessions"] as? Bool == false)
         #expect(d["kinds"] as? Int == 3 && d["rows_bucket"] as? String == "2-10" && d["main_ms"] as? Double == 9)
     }
+
+    /// MetricKit gives the scroll hitch time as a dimensionless ratio; `scroll_hitch_ms_per_s` is milliseconds a second,
+    /// kept to one decimal by the sanitizer (a raw 0.0123 would have become 0.0).
+    @Test func theScrollHitchRatioIsSentAsMillisecondsASecond() throws {
+        #expect(SDKOperations.hitchMSPerS(0.01) == 10)
+        let out = SDKOperations.sanitized("metrickit.daily", ["scroll_hitch_ms_per_s": SDKOperations.hitchMSPerS(0.0123)])
+        let value = try #require(out["scroll_hitch_ms_per_s"] as? Double)
+        #expect(abs(value - 12.3) < 0.001)
+    }
 }

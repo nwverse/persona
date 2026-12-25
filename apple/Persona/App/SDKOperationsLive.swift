@@ -468,7 +468,7 @@ extension SDKOperations {
         /// second), the launch's time to first draw and the resume time.
         nonisolated static func daily(_ p: MXMetricPayload) -> [String: Any] {
             var d: [String: Any] = ["days": p.timeStampEnd.timeIntervalSince(p.timeStampBegin) / 86_400]
-            if let ratio = p.animationMetrics?.scrollHitchTimeRatio { d["scroll_hitch_ms_per_s"] = ratio.value }
+            if let ratio = p.animationMetrics?.scrollHitchTimeRatio { d["scroll_hitch_ms_per_s"] = SDKOperations.hitchMSPerS(ratio.value) }
             if let hangs = p.applicationResponsivenessMetrics?.histogrammedApplicationHangTime {
                 let b = buckets(hangs)
                 d["hangs"] = b.reduce(0) { $0 + $1.count }

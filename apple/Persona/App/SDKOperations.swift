@@ -91,6 +91,10 @@ nonisolated enum SDKOperations {
     static let lengthEdges = [20, 100, 500, 2000]
 
     /// `n` as a bucket of `edges` (each edge the top of a bucket): `0`, `1-5`, …, `>100`.
+    /// MetricKit's scroll hitch time ratio is dimensionless (time hitching over time scrolling); per second of scrolling
+    /// that is this many milliseconds (1% is 10 ms/s, as Xcode's Organizer shows it).
+    static func hitchMSPerS(_ ratio: Double) -> Double { ratio * 1000 }
+
     static func bucket(_ n: Int, _ edges: [Int]) -> String {
         if n <= 0 { return "0" }
         var low = 1
