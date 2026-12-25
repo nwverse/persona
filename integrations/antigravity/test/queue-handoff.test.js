@@ -7669,6 +7669,49 @@ test('a joined turn goes on while agy waits for a permission', async t => {
   assert.equal(one.fx.row().status, 'blocked')
 })
 
+// Once the foreground has settled behind a background command, the runtime waits for no answer of the turn any more.
+// An error in the work that follows ends at the limit of the foreground, as in a turn that no message joined.
+for (const [what, answered] of [['both requests', [0, 1]], ['no request', []]]) {
+  test(`a joined turn that fails after a background command ends at the limit when agy answers ${what}`, async t => {
+    const task = `${SESSION}/task-1`
+    const one = await failedJoinedTurn(t, { error: '', options: { foregroundLimitMs: 2_000 }, before: ({ step }) => {
+      step({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 60' } }] })
+      step({ type: 'GENERIC', source: 'SYSTEM', status: 'RUNNING',
+        content: `Created At: ${new Date().toISOString()}\nTool is running as a background task with task id: ${task}\nTask Description: Tests` })
+    } })
+    const say = (text, more) => {
+      one.step({ type: 'PLANNER_RESPONSE', content: text, ...more })
+      one.fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+    }
+    say('The tests are running.')
+    await until('the reply settles behind the command', () => one.fx.row()?.status === 'done' && one.fx.row().background?.length === 1, SLOW)
+    const at = new Date().toISOString()
+    one.step({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at} sender=${task} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task}" finished with result: OK\n</SYSTEM_MESSAGE>` })
+    say('The tests ended. Reading the log.', { tool_calls: [{ name: 'view_file', args: {} }] })
+    await until('the end of the command wakes agy', () => one.fx.row()?.status === 'working', SLOW)
+    one.step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: STREAM_ERROR, error: STREAM_ERROR, error_code: 2 })
+    one.summary()
+    for (const index of answered) one.history.respond(index)
+    await until('the limit ends the turn', () => one.fx.row()?.status === 'idle' && one.fx.row().turn_error, SLOW)
+    assert.equal(one.ended(), 0)
+    await one.call('session.send', { assistant: true, text: 'Continue', client_msg_id: 'go-on' })
+    await until('the next message reaches agy', () => one.history.prompts().length === 3, SLOW)
+    assert.equal(one.history.prompts()[2], 'Continue')
+  })
+}
+
+test('an error that agy records after the limit of a joined turn is not looked at on every poll', async t => {
+  const one = await failedJoinedTurn(t, { error: '', native: { status: 'CASCADE_RUN_STATUS_RUNNING' }, options: { foregroundLimitMs: 700 } })
+  const unconfirmed = () => one.fx.row()?.turn_error_code === 'foreground_unconfirmed'
+  await until('the limit ends the turn', unconfirmed, SLOW)
+  one.step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: STREAM_ERROR, error: STREAM_ERROR, error_code: 2 })
+  one.summary()
+  await new Promise(r => setTimeout(r, 900))
+  assert.equal(one.ended(), 0)
+  assert.ok(unconfirmed())
+})
+
 test('stopping a joined turn that failed stays a stop', async t => {
   const one = await failedJoinedTurn(t, { native: { status: 'CASCADE_RUN_STATUS_RUNNING' } })
   one.history.respond(0)

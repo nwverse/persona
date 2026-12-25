@@ -156,9 +156,10 @@ test('finishing a turn also gives up the open request of the turn before it', as
   const session = new PromptSession(acp, 's1')
   const options = { cancelled: () => false, continuing: false, stopSteering: () => {}, drain: () => false }
   const first = session.run([{ type: 'text', text: 'one' }], options)
+  assert.equal(session.canFinish, true)
   session.settle() // its work goes on in the background
   assert.deepEqual(await first, { semantic: true })
-  assert.equal(session.open, true)
+  assert.deepEqual([session.open, session.canFinish], [true, false], 'nobody waits for an answer, though a request is open')
   const second = session.run([{ type: 'text', text: 'two' }], { ...options, continuing: true })
   session.finish()
   assert.deepEqual(await second, { result: { stopReason: 'end_turn' } })
@@ -166,7 +167,7 @@ test('finishing a turn also gives up the open request of the turn before it', as
   assert.deepEqual(requests.map(request => request.signal.aborted), [true, true])
 })
 
-test('a finished session counts its open requests as answered and tells when a message is still on its way', async () => {
+test('a finished session counts its open requests as answered and cannot finish while a message is on its way', async () => {
   const requests = []
   const acp = { proc: {}, prompt: (_id, _blocks, options) => new Promise(resolve => requests.push({ ...options, resolve })) }
   const session = new PromptSession(acp, 's1')
@@ -175,17 +176,18 @@ test('a finished session counts its open requests as answered and tells when a m
     cancelled: () => false, continuing: false, stopSteering: () => {}, startSteering: send => { steer = send },
     drain: () => assert.fail('nothing is left to wait for'),
   })
+  assert.equal(session.canFinish, false, 'agy has not got the first message yet')
   requests[0].onSent()
-  assert.equal(session.sending, false)
+  assert.equal(session.canFinish, true)
   const sent = []
   steer([{ type: 'text', text: 'more' }], { onSent: () => sent.push('more') })
-  assert.equal(session.sending, true, 'agy has not got the message yet')
+  assert.equal(session.canFinish, false, 'agy has not got the message yet')
   requests[1].onSent()
-  assert.equal(session.sending, false)
+  assert.equal(session.canFinish, true)
   session.finish()
   assert.deepEqual(await run, { result: { stopReason: 'end_turn' } })
   assert.deepEqual(requests.map(request => [request.detached(), request.signal.aborted]), [[true, true], [true, true]])
   requests[1].resolve({ stopReason: 'cancelled' }) // too late to change anything
-  assert.deepEqual([session.open, session.sending, sent], [false, false, ['more']])
+  assert.deepEqual([session.open, session.canFinish, sent], [false, false, ['more']])
   session.finish()
 })

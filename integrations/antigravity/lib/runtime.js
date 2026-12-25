@@ -2031,7 +2031,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   function joinedTurnFailed(rawId, turn, exported, now) {
     const native = joinedTurnFailure(turn, exported) && readConversationStates().get(rawId), last = maxStepIndex(exported.steps);
     if (native?.status !== "CASCADE_RUN_STATUS_IDLE" || native.killed || native.not_fully_idle || !(native.step_count > last) ||
-        permissionAsks.get(rawId)?.size || activeTurns.get(toPersonaId(rawId))?.nativePrompt?.sending) {
+        permissionAsks.get(rawId)?.size || !activeTurns.get(toPersonaId(rawId))?.nativePrompt?.canFinish) {
       turn.joinedFailure = undefined;
       return false;
     }

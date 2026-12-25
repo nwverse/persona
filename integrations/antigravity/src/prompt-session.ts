@@ -43,7 +43,7 @@ export class PromptSession {
   #wake?: () => void;
   #settle?: (observe: boolean) => void;
   #finish?: () => void;
-  #sending?: () => boolean;
+  #waiting?: () => boolean;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -55,9 +55,10 @@ export class PromptSession {
     return !!this.#observer && this.acp.proc === this.#child;
   }
 
-  /** A message is on its way into the turn: agy has not got its request yet. */
-  get sending() {
-    return !!this.#sending?.();
+  /** The turn waits for an answer of agy, which has got every message of it. Not once its foreground has settled, also
+   *  when the turn itself goes on behind a background command: finish() has nothing to end then. */
+  get canFinish() {
+    return !!this.#waiting?.();
   }
 
   wake() {
@@ -132,7 +133,7 @@ export class PromptSession {
         onSent: () => { request.sent = true; latest = request; steer?.onSent(); },
       }).then(reply => completed(reply), failure => completed(undefined, failure));
     };
-    this.#sending = () => [...pending].some(request => !request.sent);
+    this.#waiting = () => [...pending].every(request => request.sent);
     this.#finish = () => {
       this.#observer?.controller.abort();
       this.#observer = undefined;
@@ -161,7 +162,7 @@ export class PromptSession {
       outcome = await promise;
       return outcome;
     } finally {
-      this.#settle = this.#finish = this.#sending = undefined;
+      this.#settle = this.#finish = this.#waiting = undefined;
       options.stopSteering();
       // A cancelled turn owes its remaining prompts nothing: they belong to the turn that is over. Abort them at once
       // instead of draining them, which used to hold a Stop for up to 2 s after the reply had already ended.
