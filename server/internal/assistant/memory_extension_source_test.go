@@ -812,7 +812,7 @@ func TestMemoryStandingOutwardSkipsSource(t *testing.T) {
 }
 
 func TestLongContextOffAndSharedDeadline(t *testing.T) {
-	s, _, _, _ := memoryAssembleService(t)
+	s, _, st, _ := memoryAssembleService(t)
 	s.memoryEntries = &memEntrySource{}
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.Leaders = []string{"qa-lead"} })
 	ctx := t.Context()
@@ -823,7 +823,7 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 		}
 		return string(data)
 	}
-	before := tools()
+	before, puts := tools(), st.Puts()
 	r := &kbtoolstest.TurnReader{}
 	s.ext = r
 	s.setMemorySources(r)
@@ -837,11 +837,13 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 	if got, _ := s.handOffMemoryContext(ctx, task, "qa-machine"); got != "" {
 		t.Fatal(got)
 	}
-	if tools() != before {
-		t.Fatal("disabled engine changed tool discovery")
+	if tools() != before || st.Puts() != puts {
+		t.Fatal("disabled engine changed tool discovery or wrote settings")
 	}
+	r.Configured = true
+	s.handOffMemory(ctx, task, "other-machine")
 	if len(r.Asked)+r.Primary != 0 {
-		t.Fatal("disabled engine called")
+		t.Fatal("disabled or unauthorized engine called")
 	}
 	kbtoolstest.AssertTurnDeadline(t, r, func() string { return turn("qa-main", false) })
 }
