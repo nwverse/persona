@@ -1174,7 +1174,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, t, last.MachineID, last.SessionID, text) }) // verified, by the supervising assistant or the user (acceptance.go)
 	}
 	s.taskReport(t, reportDone, name, [2]string{last.MachineID, last.SessionID}, text, nil)
-	s.autoFinishTask(t, since, worked) // the work may be finished: then the todo is done (done.go)
+	s.autoFinishTaskMode(ctx, t, since, worked, true, nil) // the work may be finished: then the todo is done (done.go)
 	return settleTaken
 }
 

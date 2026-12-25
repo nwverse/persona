@@ -549,15 +549,14 @@ func TestTurnSweepReadsAreBounded(t *testing.T) {
 func TestTaskReceiptReservationIsReleased(t *testing.T) {
 	for _, how := range []string{"told again", "by itself"} {
 		t.Run(how, func(t *testing.T) {
-			reachA, reachB, reachM, retry := agentReachAttempts, agentReachBackoff, agentReachMax, receiptRetryAfter
-			agentReachAttempts, agentReachBackoff, agentReachMax, receiptRetryAfter = 2, time.Millisecond, 200*time.Millisecond, time.Hour
+			retry := receiptRetryAfter
+			receiptRetryAfter = time.Hour
 			if how == "by itself" {
 				receiptRetryAfter = 30 * time.Millisecond
 			}
-			t.Cleanup(func() {
-				agentReachAttempts, agentReachBackoff, agentReachMax, receiptRetryAfter = reachA, reachB, reachM, retry
-			})
+			t.Cleanup(func() { receiptRetryAfter = retry })
 			s, f := newTaskService(t) // no main conversation: the task is not supervised, so no sweep looks at it
+			shortAgentReach(s)
 			f.judge = `{"verdict":"done","reason":"修好了"}`
 			todo := startedTask(t, s, f)
 			if todo.Supervision != nil {
@@ -583,8 +582,8 @@ func TestTaskReceiptReservationIsReleased(t *testing.T) {
 				return reserved
 			}
 			s.taskTurnEnded(context.WithValue(ctx, sessionListOfflineForTest{}, offline), "box", "s1")
-			if got := failures.Load(); int(got) != agentReachAttempts {
-				t.Fatalf("the reserved turn met %d offline reads, want %d", got, agentReachAttempts)
+			if got := failures.Load(); int(got) != s.tasks.reachAttempts {
+				t.Fatalf("the reserved turn met %d offline reads, want %d", got, s.tasks.reachAttempts)
 			}
 			if how == "told again" {
 				if got := len(recoveryReceipts(t, s, todo.ID)); got != 0 {

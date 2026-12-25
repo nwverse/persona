@@ -147,7 +147,20 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     var terminalOpen by rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
     // Resume in Terminal (#5565): the cover resumes the stopped Agent as it comes up.
     var resumeOnOpen by rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
-    val resumer = remember(session) { SessionTerminalResumer({ session.sessions.sessions.value }, { session.agentsWiring.state.value.creation }, { session.sessions.machines.value }) }
+    val latestWorktrees by rememberUpdatedState(wiring?.worktrees)
+    val stoppedResumeCoordinator = remember(session) {
+        persona.core.domain.sort.StoppedAgentResumeCoordinator(
+            creation = { latestWorktrees?.invoke() ?: session.agentsWiring.state.value.creation },
+        )
+    }
+    val resumer = remember(session, stoppedResumeCoordinator) {
+        SessionTerminalResumer(
+            { session.sessions.sessions.value },
+            { latestWorktrees?.invoke() ?: session.agentsWiring.state.value.creation },
+            { session.sessions.machines.value },
+            coordinator = stoppedResumeCoordinator,
+        )
+    }
     var insertionFocused by remember { mutableStateOf(false) }
     var git by remember { mutableStateOf<persona.core.contracts.api.SessionGitStatus?>(null) }
     val cwd = metadata?.cwd.orEmpty()
@@ -218,6 +231,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     childSessionId = home.childSessionId.takeIf { landedSide == null },
                     lookupRows = home.rows,
                     worktrees = wiring?.worktrees,
+                    stoppedResume = stoppedResumeCoordinator.takeIf { session.demo == null },
                     assistantManagement = assistantManagement,
                     collaborationRolesEnabled = collaborationRoles,
                     execution = executionConfig,

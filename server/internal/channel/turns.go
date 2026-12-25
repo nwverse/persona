@@ -146,10 +146,19 @@ func (m Message) PluginRunExt(v View) map[string]string {
 	}
 	if v.Capabilities.Threads {
 		thread := strings.TrimSpace(m.Thread)
+		chatID := ext["chat_id"]
+		topicID := ext["topic_id"]
+		kind := m.ChatKind.Known()
 		switch {
+		case chatID != "" && topicID == "" && (kind == ChatKindGroup || kind == ChatKindDirect) &&
+			(thread == "" || m.ID != "" && thread == chatID+":"+m.ID):
+			// Top-level messages in a structured group or direct chat share one chat destination even when a
+			// thread-capable plugin also sends a per-message legacy thread key (<chat_id>:<msg_id>). Different
+			// sessions still never fold because Foldable checks SessionID.
+			ext["reply_scope"] = "chat:" + string(kind)
 		case thread != "":
 			ext["reply_scope"] = "thread:" + thread
-		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+		case chatID != "" && topicID != "" && kind != ChatKindDirect:
 			ext["reply_scope"] = "topic"
 		default:
 			ext["reply_scope"] = "message:" + m.ID

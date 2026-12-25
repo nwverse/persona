@@ -52,8 +52,8 @@ func GuestEntryFromLedger(ctx context.Context, ledger GuestLedger, id string) (G
 	if err != nil || !ok {
 		return GuestSessionEntry{}, false
 	}
-	return GuestSessionEntry{MachineID: string(rec.MachineID), Kind: string(rec.Kind), LarkxDM: rec.LarkxDM,
-		RuntimeSession: rec.RuntimeSession, Tools: rec.Tools}, true
+	return NewGuestSessionEntry(string(rec.MachineID), string(rec.Kind), rec.LarkxDM,
+		rec.RuntimeSession, rec.Tools), true
 }
 
 // GuestLookup adapts one ledger to the component's GuestSessionLookup; the root keeps no larkx-specific projection.

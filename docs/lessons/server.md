@@ -1,5 +1,15 @@
 # Lessons: hub / node and networking
 
+## Every build that starts counts the guards an earlier start left (2026-12-25, #40946)
+
+A manager installs the Health authority triggers as it starts and then counts them by a name pattern; any other number stops
+it. A new guarded table got two triggers under the same pattern, so the database a newer build had started on once held 28
+where the build before wants 26: after a way back the assistant exited at every start. The migration check says nothing, the
+migrations were expand-only; what a program writes at startup is part of the contract too. The guards of a table a released
+build does not know have names that build does not count (`healthLaterTables` in `server/internal/db/health_authority.go`),
+and the test runs the released build's own count, word for word. Before a deploy, start the live build once more on a database
+the candidate has started on.
+
 ## A write to a long-closed to-do must name it (#39374)
 
 The superseded cutoffs (`server/internal/assistant/fleetstate/cutoff_index.go`) are kept between changes of the to-do

@@ -64,10 +64,10 @@ func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 		st.value, st.known = categoriesValue(*cats)
 	}
 	n.mu.Lock()
-	if n.assistantCategories == nil {
-		n.assistantCategories = map[string]sessionCategoriesState{}
+	if n.assistantState.assistantCategories == nil {
+		n.assistantState.assistantCategories = map[string]sessionCategoriesState{}
 	}
-	n.assistantCategories[id] = st
+	n.assistantState.assistantCategories[id] = st
 	n.mu.Unlock()
 }
 
@@ -75,7 +75,7 @@ func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 func (n *Node) processCategoriesLocked(cwd, session string) sessionCategoriesState {
 	key := assistantPrepareDir(cwd)
 	if session != "" {
-		if st, ok := n.assistantCategories[session]; ok {
+		if st, ok := n.assistantState.assistantCategories[session]; ok {
 			return st
 		}
 	}

@@ -13,8 +13,8 @@ type RowMenu = { s: Session; anchor: HTMLElement; at?: MenuAt; main?: boolean; s
 const groupWrites = () => import("../lib/conversation-groups-save");
 const say = (hold: GroupHold) => void groupWrites().then(m => m.sayGroupHold(hold));
 
-/** `inNoGroup`: a chat the lists leave out of every group (a scheduled task's, drawn only while it is open). */
-export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly ConversationGroup[], chats: readonly Session[], onChoose?: () => void, inNoGroup?: (s: Session) => boolean) {
+/** `inNoGroup`: why a chat stays outside every sidebar tag group (a scheduled task's or a displayed pinned chat). */
+export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly ConversationGroup[], chats: readonly Session[], onChoose?: () => void, inNoGroup?: (s: Session) => GroupHold | undefined) {
   const [convMenu, setConvMenu] = useState<RowMenu | null>(null);
   const [editor, setEditor] = useState<GroupEditorSource | null>(null);
   // Memoized rows keep their menu callback. Read the committed render synchronously at the event, never at selection or release.
@@ -40,10 +40,17 @@ export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly
    *  opened on, for the same login and assistant only; the check before the write is the same either way. */
   const rowGroups = (menu: RowMenu): RowGroups | undefined => {
     if (menu.main || !menu.scope || !groupsSupported(profile)) return;
-    if (menu.action && !groupHold(profile) && groupWriteCurrent(menu.action)) return { action: menu.action, chat: menu.s };
+    // The profile-level holds apply to every row and outrank a row-specific reason: a restored snapshot still shows
+    // pinned chats but has no live profile (hence no working Unpin action), and a stale login/assistant scope must
+    // keep saying the groups changed (#41146 review P2, #39427).
+    const profileHold = groupHold(profile);
+    if (profileHold) return { hold: profileHold, groups, chat: menu.s };
+    if (!scopeCurrent(menu.scope)) return { hold: "changed", groups, chat: menu.s };
+    const structuralHold = inNoGroup?.(menu.s);
+    if (structuralHold) return { hold: structuralHold, groups, chat: menu.s };
+    if (menu.action && groupWriteCurrent(menu.action)) return { action: menu.action, chat: menu.s };
     const chat = chats.find(c => c.session_id === menu.s.session_id && c.machine_id === menu.s.machine_id);
-    if (!chat) return inNoGroup?.(menu.s) ? { hold: "task", groups, chat: menu.s } : undefined;
-    if (!scopeCurrent(menu.scope)) return { hold: "changed", groups, chat };
+    if (!chat) return;
     const action = captureGroupWrite(profile, groups, menu.scope);
     return action ? { action, chat } : { hold: groupHold(profile) ?? "changed", groups, chat };
   };

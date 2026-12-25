@@ -83,13 +83,7 @@ func (n *Node) pluginCompactionLive(id string, now time.Time) *proto.SessionLive
 		n.ccPlugins.endCompaction(id, c.Pid)
 		return nil
 	}
-	elapsed := int(now.Sub(c.Started) / time.Second)
-	every := max(1, ccPluginCompactionEveryS)
-	if elapsed < every {
-		elapsed = 1
-	} else {
-		elapsed -= elapsed % every
-	}
+	elapsed := claude.CompactionElapsedSeconds(now, c.Started, ccPluginCompactionEveryS)
 	return &proto.SessionLive{
 		Verb:     "Compacting conversation",
 		ElapsedS: elapsed,

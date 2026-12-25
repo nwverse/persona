@@ -67,10 +67,10 @@ func TestGuestEntryFromLedgerProjectsRecord(t *testing.T) {
 		MachineID: "mac", Kind: meetingsessionwire.GuestKindLarkXDM, LarkxDM: "u/oc",
 		RuntimeSession: "rt-1", Tools: []string{ReplyTool}}}
 	e, ok := GuestEntryFromLedger(context.Background(), l, "sid")
-	if !ok || e.Kind != GuestKind || e.LarkxDM != "u/oc" || e.RuntimeSession != "rt-1" || e.MachineID != "mac" {
+	if !ok || e.kind != GuestKind || e.larkxDM != "u/oc" || e.runtimeSession != "rt-1" || e.machineID != "mac" {
 		t.Fatalf("unexpected entry ok=%v entry=%+v", ok, e)
 	}
-	if len(e.Tools) != 1 || e.Tools[0] != ReplyTool {
+	if len(e.tools) != 1 || e.tools[0] != ReplyTool {
 		t.Fatalf("tools=%v", e.Tools)
 	}
 }

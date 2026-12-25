@@ -1126,6 +1126,14 @@ data class RunResolution(
     @SerialName("minority_objections") val minorityObjections: List<String>? = null,
     @SerialName("linked_todo_ids") val linkedTodoIds: List<TodoID>? = null,
     @SerialName("decision_card_ref") val decisionCardRef: String? = null,
+    /**
+     * Todos the chair suggests linking. A suggestion only: the owner confirms it into linked_todo_ids.
+     */
+    @SerialName("proposed_todo_ids") val proposedTodoIds: List<TodoID>? = null,
+    /**
+     * Decision card the chair suggests linking. A suggestion only: the owner confirms it into decision_card_ref.
+     */
+    @SerialName("proposed_card_ref") val proposedCardRef: String? = null,
     @SerialName("created_at") val createdAt: String = "",
 )
 

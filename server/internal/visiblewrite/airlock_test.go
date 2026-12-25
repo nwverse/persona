@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/entityref"
+	"pgregory.net/rapid"
 )
 
 type fixtureFile struct {
@@ -212,9 +213,16 @@ func TestAirlockClosedEnumsAndLengthBudget(t *testing.T) {
 			t.Fatalf("ParsePrivacyScope(%q) = (%v, %v)", ps.String(), got, ok)
 		}
 	}
+	if len(AllAudienceRegisters()) != 5 {
+		t.Fatalf("AllAudienceRegisters() len = %d, want 5", len(AllAudienceRegisters()))
+	}
 	for _, ar := range AllAudienceRegisters() {
 		if got, ok := ParseAudienceRegister(ar.String()); !ok || got != ar {
 			t.Fatalf("ParseAudienceRegister(%q) = (%v, %v)", ar.String(), got, ok)
+		}
+		wantOmit := ar != RegisterEngineer
+		if ar.AllowsOmittingInternalSymbols() != wantOmit {
+			t.Fatalf("%s.AllowsOmittingInternalSymbols() = %v, want %v", ar, ar.AllowsOmittingInternalSymbols(), wantOmit)
 		}
 		raw, err := json.Marshal(ar)
 		if err != nil {
@@ -224,6 +232,17 @@ func TestAirlockClosedEnumsAndLengthBudget(t *testing.T) {
 		if err := json.Unmarshal(raw, &dec); err != nil || dec != ar {
 			t.Fatalf("AudienceRegister JSON roundtrip failed: %v %v", dec, err)
 		}
+	}
+	var zeroReg AudienceRegister
+	if zeroReg.Valid() || zeroReg.AllowsOmittingInternalSymbols() || zeroReg.String() != "" {
+		t.Fatalf("zero AudienceRegister must be invalid: valid=%v omit=%v str=%q", zeroReg.Valid(), zeroReg.AllowsOmittingInternalSymbols(), zeroReg.String())
+	}
+	if _, ok := ParseAudienceRegister("unknown_tier"); ok {
+		t.Fatal("ParseAudienceRegister accepted unknown register")
+	}
+	var badReg AudienceRegister
+	if err := json.Unmarshal([]byte(`"unknown_tier"`), &badReg); err == nil {
+		t.Fatal("AudienceRegister.UnmarshalJSON accepted unknown register")
 	}
 	for _, sl := range AllSlotKinds() {
 		if got, ok := ParseSlotKind(sl.String()); !ok || got != sl {
@@ -902,5 +921,122 @@ func TestListOrdinalMarkerRejectsNumericBypassesAndAllowsStructuredLists(t *test
 				t.Fatalf("ValidateComposedOutput(%q) failed unexpectedly: %+v", tc.out, res.Diagnostics())
 			}
 		})
+	}
+}
+
+func TestAudienceRegisterSymbolOmissionAndSubsetGuard(t *testing.T) {
+	draft := "Release summary for 2026-12-24: latency dropped to 42ms and success rate reached 99.2% after enabling EXP_42_STEP_A and daily_zero_guard."
+	omittedInternal := "Release summary for 2026-12-24: latency dropped to 42ms and success rate reached 99.2%."
+	fabricatedSym := "Release summary for 2026-12-24: latency dropped to 42ms and success rate reached 99.2% via retry_cap_v2."
+	mutatedMetric := "Release summary for 2026-12-24: latency dropped to 42ms and success rate reached 99.9%."
+	mutatedDate := "Release summary for 2026-12-25: latency dropped to 42ms and success rate reached 99.2%."
+	fabricatedURL := "Release summary for 2026-12-24: latency dropped to 42ms (see https://fabricated.example.com/report)."
+
+	for _, reg := range append(AllAudienceRegisters(), AudienceRegister{}) {
+		t.Run("register_"+reg.String(), func(t *testing.T) {
+			omitRes := ValidateComposedOutput(SlotTable{}, draft, omittedInternal, reg, nil, FormatMarkdown)
+			if reg.AllowsOmittingInternalSymbols() {
+				if !omitRes.Valid() {
+					t.Fatalf("%s must allow omitting internal codes: %+v", reg, omitRes.Diagnostics())
+				}
+			} else {
+				if omitRes.Valid() || !slices.Contains(omitRes.DroppedSymbols(), "EXP_42_STEP_A") {
+					t.Fatalf("%s must reject dropped internal code EXP_42_STEP_A: valid=%v dropped=%v", reg, omitRes.Valid(), omitRes.DroppedSymbols())
+				}
+			}
+
+			// ASCII subset guard and URL guard MUST stay 100% locked on EVERY register.
+			for label, bad := range map[string]string{
+				"fabricated_symbol": fabricatedSym,
+				"mutated_metric":    mutatedMetric,
+				"mutated_date":      mutatedDate,
+				"fabricated_url":    fabricatedURL,
+			} {
+				res := ValidateComposedOutput(SlotTable{}, draft, bad, reg, nil, FormatMarkdown)
+				if res.Valid() {
+					t.Fatalf("%s unexpectedly accepted %s: %q", reg, label, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestAudienceRegisterSymbolGuardRegressions(t *testing.T) {
+	draft := "Canary update 2026-12-24: error rate fell to 0.3% under STEP_A1 and EXP_99."
+	// Regression 1: cross_team allows dropping internal codes while keeping metrics.
+	if res := ValidateComposedOutput(SlotTable{}, draft, "Canary update 2026-12-24: error rate fell to 0.3%.", RegisterCrossTeam, nil, FormatMarkdown); !res.Valid() {
+		t.Fatalf("cross_team rejected valid internal-code omission: %+v", res.Diagnostics())
+	}
+	// Regression 2: external still rejects mutated metric 0.3% -> 0.1%.
+	if res := ValidateComposedOutput(SlotTable{}, draft, "Canary update 2026-12-24: error rate fell to 0.1%.", RegisterExternal, nil, FormatMarkdown); res.Valid() {
+		t.Fatal("external accepted mutated metric 0.1%")
+	}
+	// Regression 3: general still rejects fabricated ASCII code NEW_CODE_7.
+	if res := ValidateComposedOutput(SlotTable{}, draft, "Canary update 2026-12-24: error rate fell to 0.3% with NEW_CODE_7.", RegisterGeneral, nil, FormatMarkdown); res.Valid() {
+		t.Fatal("general accepted fabricated ASCII symbol NEW_CODE_7")
+	}
+	// Regression 4: zero/invalid AudienceRegister fails closed as RegisterEngineer.
+	if res := ValidateComposedOutput(SlotTable{}, draft, "Canary update 2026-12-24: error rate fell to 0.3%.", AudienceRegister{}, nil, FormatMarkdown); res.Valid() {
+		t.Fatal("zero AudienceRegister allowed dropping internal symbols")
+	}
+}
+
+func TestAudienceRegisterSymbolGuardRapid(t *testing.T) {
+	registers := append(AllAudienceRegisters(), AudienceRegister{})
+	internalPool := []string{"STEP_A1", "EXP_99", "daily_zero_guard", "canary_v3"}
+	metricPool := []string{"98.5%", "42ms", "2026-12-24", "120req/s"}
+	fabricatedPool := []string{"INVENTED_X9", "fake_flag_v2", "99.9%", "2027-01-01"}
+	badURLPool := []string{"https://fabricated.example.com/a", "http://unapproved.example.org/b"}
+
+	regHits := make(map[AudienceRegister]int, len(registers))
+	var omitAllowed, omitRejected, fabricatedRejected, urlRejected int
+
+	rapid.Check(t, func(rt *rapid.T) {
+		reg := rapid.SampledFrom(registers).Draw(rt, "register")
+		internal := rapid.SampledFrom(internalPool).Draw(rt, "internal")
+		metric := rapid.SampledFrom(metricPool).Draw(rt, "metric")
+		fabricated := rapid.SampledFrom(fabricatedPool).Draw(rt, "fabricated")
+		badURL := rapid.SampledFrom(badURLPool).Draw(rt, "badURL")
+
+		regHits[reg]++
+
+		draft := "Summary metric " + metric + " tracked under internal code " + internal + "."
+		kept := "Summary metric " + metric + " with " + internal + "."
+		omitted := "Summary metric " + metric + "."
+		invented := "Summary metric " + metric + " with " + fabricated + "."
+		mintedURL := "Summary metric " + metric + " (" + badURL + ")."
+
+		if res := ValidateComposedOutput(SlotTable{}, draft, kept, reg, nil, FormatMarkdown); !res.Valid() {
+			rt.Fatalf("register=%s rejected symbol-preserving output: %+v", reg, res.Diagnostics())
+		}
+		omitRes := ValidateComposedOutput(SlotTable{}, draft, omitted, reg, nil, FormatMarkdown)
+		if omitRes.Valid() != reg.AllowsOmittingInternalSymbols() {
+			rt.Fatalf("register=%s omit valid=%v, want %v (dropped=%v)", reg, omitRes.Valid(), reg.AllowsOmittingInternalSymbols(), omitRes.DroppedSymbols())
+		}
+		if omitRes.Valid() {
+			omitAllowed++
+		} else {
+			omitRejected++
+		}
+		if invRes := ValidateComposedOutput(SlotTable{}, draft, invented, reg, nil, FormatMarkdown); invRes.Valid() {
+			rt.Fatalf("register=%s accepted fabricated symbol %q", reg, fabricated)
+		} else {
+			fabricatedRejected++
+		}
+		if urlRes := ValidateComposedOutput(SlotTable{}, draft, mintedURL, reg, nil, FormatMarkdown); urlRes.Valid() {
+			rt.Fatalf("register=%s accepted fabricated URL %q", reg, badURL)
+		} else {
+			urlRejected++
+		}
+	})
+
+	for _, reg := range registers {
+		if regHits[reg] == 0 {
+			t.Fatalf("rapid coverage gap: register %q hit 0 times", reg.String())
+		}
+	}
+	if omitAllowed == 0 || omitRejected == 0 || fabricatedRejected == 0 || urlRejected == 0 {
+		t.Fatalf("rapid coverage gap: omitAllowed=%d omitRejected=%d fab=%d url=%d",
+			omitAllowed, omitRejected, fabricatedRejected, urlRejected)
 	}
 }

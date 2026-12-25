@@ -92,7 +92,7 @@ func SensitiveKey(key string) bool {
 // Keep automatic approval explicit even when the shared UI catalog grows.
 func displaySetting(key string) bool {
 	switch key {
-	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
+	case UIPlacementsKey, HideDispatchedAgentsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
 		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",

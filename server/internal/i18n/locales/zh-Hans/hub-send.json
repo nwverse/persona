@@ -1,4 +1,6 @@
 {
+  "model_input_unconfirmed": "尚未确认这条消息进入对话。请查看对话，需要时重发。",
+  "model_input_recovery_unavailable": "部分排队消息的送达状态未确认。请查看对话，需要时重发。",
   "guard_need_id": "发送到这个会话必须带消息标识，避免断线后重复发送",
   "guard_no_record": "无法记录消息标识，没有向这个会话发送",
   "invalid_steer": "steer 必须为 true 或 false。",

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -49,16 +50,7 @@ func (n *Node) cursorACPEnabled() bool {
 	if n.cursorACPOff.Load() {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PERSONA_CURSOR_ACP"))) {
-	case "0", "false", "no", "off":
-		return false
-	}
-	if n.dir != "" {
-		if _, err := os.Stat(filepath.Join(n.dir, "cursor-acp.off")); err == nil {
-			return false
-		}
-	}
-	return true
+	return cursor.ACPEnabled(n.dir)
 }
 
 func (n *Node) isCursorACPSession(id string) bool {
@@ -420,7 +412,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if err != nil {
 		return "", err
 	}
-	live = joinInstructionRemainderAndPolicy(remainder, live)
+	live = joinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 	if startedNew || st.AwaitingFirstMessage {
 		if inst := n.runtimeInstructionsWithTools(cwd, n.memoryForUse(cwd), false); inst != "" {
 			live = strings.TrimSpace(inst + "\n" + live)

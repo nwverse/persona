@@ -21,13 +21,18 @@ func FetchLastTurns(ctx context.Context, base platform.Base, machine, sid string
 		HasMore    bool         `json:"has_more"`
 		MoreBefore bool         `json:"more_before"`
 		More       bool         `json:"more"`
+		Partial    bool         `json:"partial"`
+		Fallback   bool         `json:"fallback"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := base.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": turns}, &res); err != nil {
 		return nil, nil, err
 	}
-	items := ResolveNeutralServerRestart(cctx, base, machine, sid, nil, res.Items, res.HasMore || res.MoreBefore || res.More, res.History)
+	items := res.Items
+	if !res.Partial && !res.Fallback {
+		items = ResolveNeutralServerRestart(cctx, base, machine, sid, nil, res.Items, res.HasMore || res.MoreBefore || res.More, res.History)
+	}
 	earlier, last := SplitLastTurn(items)
 	return earlier, last, nil
 }
@@ -53,14 +58,15 @@ func ResolveNeutralServerRestart(ctx context.Context, base platform.Base, machin
 			MoreBefore bool         `json:"more_before"`
 			More       bool         `json:"more"`
 			Partial    bool         `json:"partial"`
+			Fallback   bool         `json:"fallback"`
 		}
 		if err := base.Call(bctx, machine, assistantwire.DeviceSessionItems, map[string]any{
 			"session_id": sid, "turns": 10, "before_seq": beforeSeq, "lazy_images": true,
 		}, &earlier); err != nil {
 			return nil, false, "", err
 		}
-		if earlier.Partial {
-			return nil, false, "", errors.New("partial earlier transcript page")
+		if earlier.Partial || earlier.Fallback {
+			return nil, false, "", errors.New("partial or fallback earlier transcript page")
 		}
 		return earlier.Items, earlier.HasMore || earlier.MoreBefore || earlier.More, earlier.History, nil
 	})

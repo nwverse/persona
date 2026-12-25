@@ -43,8 +43,8 @@ type MigrationInstallationInspector interface {
 	InspectHealthMigrationTarget(context.Context) (MigrationInstallation, error)
 }
 
-// MigrationWaterInspector is extmgr's view of whether the optional legacy water provider is installed and enabled.
-// A nil extension means absent. It performs no migration writes.
+// MigrationWaterInspector is the optional read-only Water provider view used by migration reports. A nil extension
+// means absent. It performs no migration writes.
 type MigrationWaterInspector interface {
 	WaterExtension(context.Context, bool) (*assistantwire.WaterExtension, error)
 }
@@ -128,9 +128,11 @@ func NewMigrationService(managerID string, store *db.DB, installations Migration
 	}
 	cfg := migrationConfig{managerID: managerID, store: store, installations: installations,
 		converter: converter, drain: drain, drainTimeout: 45 * time.Second}
+	// Prefer an explicit Water read model, then adapt the generic extension data seam, so production composition
+	// cannot silently drop pending-water evidence by forgetting a separate option.
 	if water, ok := installations.(MigrationWaterInspector); ok {
-		// extmgr's installation inspector also owns the Water registry view, so future production composition cannot
-		// silently drop pending-water evidence by forgetting a separate option.
+		cfg.water = water
+	} else if water := NewWaterExtensions(installations); water != nil {
 		cfg.water = water
 	}
 	for _, option := range opts {

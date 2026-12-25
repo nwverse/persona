@@ -49,6 +49,19 @@ func TestReadDeadlineArguments(t *testing.T) {
 	}
 }
 
+// A card whose recommended option grants execution is never answered by default, as an earlier server saved it too.
+func TestDeadlineOfAGrantOnlyReminds(t *testing.T) {
+	card := func(recommend string) proto.Interaction {
+		return proto.Interaction{ToolName: "ask_user", ToolInput: json.RawMessage(`{"deadline":"2026-11-10T09:30:00Z","reversible":true,` +
+			`"questions":[{"question":"Q","recommend":"` + recommend + `","options":[{"label":"Let it run","grants_execute":true},{"label":"Keep reading"}]}]}`)}
+	}
+	for recommend, reversible := range map[string]bool{"Let it run": false, "Keep reading": true} {
+		if d, ok := askround.DeadlineOf(card(recommend)); !ok || d.At.IsZero() || d.Reversible != reversible {
+			t.Errorf("recommend %q: deadline %+v %v, want reversible %v", recommend, d, ok, reversible)
+		}
+	}
+}
+
 func TestMarkRecommended(t *testing.T) {
 	qs := []proto.Question{{Question: "Q", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B", Description: "slower"}}}}
 	at := time.Date(2026, 11, 10, 9, 30, 0, 0, time.UTC)

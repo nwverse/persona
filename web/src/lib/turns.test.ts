@@ -248,6 +248,17 @@ describe("chatLines", () => {
     expect(unanswered[0].kind === "segment" && unanswered[0].seg.emptyResponse).toBe(true);
   });
 
+  it("carries a turn cut off by a restart on under one line, without calling it unanswered", () => {
+    const resumed = u(4, "<persona-answer-again />\nContinue.", { client_msg_id: "turn-resume:token",
+      injected: { kind: "system", state: "restart_continued", line: "Continued automatically after a restart" } });
+    const lines = chatLines([u(1, "Check the logs"), tool(2, "x"), res(3, "x"), resumed, a(5, "All clear")]);
+    const segs = lines.flatMap((line) => line.kind === "segment" ? [line.seg] : []);
+    expect(segs).toHaveLength(2);
+    expect(segs[0].emptyResponse).toBeUndefined();
+    expect(segs[1].user?.text).toBe("Continued automatically after a restart");
+    expect(segs[1].user?.injected?.state).toBe("restart_continued");
+  });
+
   it("does not mark a successful silent review tool as emptyResponse (no No-response/Retry)", () => {
     for (const toolName of ["interaction_answer", "task_review", "supervision_finish"]) {
       const use: Item = { id: "tu2#0", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "c1", tool_name: `mcp__persona__${toolName}`, tool_input: {} };

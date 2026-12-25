@@ -31,7 +31,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -307,6 +306,107 @@ private fun CockpitContent(
                     expectedFeedbackToken = feedbackToken,
                     expectedHubGen = hubGen,
                 )
+            },
+        )
+    }
+    val computerPairingCallbacks = remember(controller, hubGen) {
+        ComputerPairingCallbacks(
+            onToggleAddPanel = { controller.toggleAddComputerPanel(expectedHubGen = hubGen) },
+            onOpenConfirmPanel = { machineId ->
+                controller.openConfirmComputerPanel(machineId, expectedHubGen = hubGen)
+            },
+            onClosePanel = { controller.closeComputerPairingPanel(expectedHubGen = hubGen) },
+            onSetOs = { os -> controller.setComputerPairingOs(os, expectedHubGen = hubGen) },
+            onSelectManager = { mgr -> controller.selectComputerPairingManager(mgr, expectedHubGen = hubGen) },
+            onRetryLoadRoster = { controller.retryLoadComputerPairingRoster(expectedHubGen = hubGen) },
+            onUpdateName = { name -> controller.updateComputerPairingName(name, expectedHubGen = hubGen) },
+            onSubmitAdd = { sessionToken ->
+                controller.submitAddComputer(expectedSessionToken = sessionToken, expectedHubGen = hubGen)
+            },
+            onRequestNewLink = { machineId, sessionToken, incarnation ->
+                controller.requestNewComputerPairingLink(
+                    expectedMachineId = machineId,
+                    expectedSessionToken = sessionToken,
+                    expectedHubGen = hubGen,
+                    expectedIncarnation = incarnation,
+                )
+            },
+            onAnswerPanel = { machineId, sessionToken, confirm, incarnation ->
+                controller.answerComputerPairing(
+                    confirm = confirm,
+                    expectedMachineId = machineId,
+                    expectedSessionToken = sessionToken,
+                    expectedHubGen = hubGen,
+                    expectedIncarnation = incarnation,
+                )
+            },
+            onRemoveBlockingPending = { machineId, sessionToken, incarnation ->
+                controller.removeBlockingPendingComputer(
+                    machineId = machineId,
+                    expectedSessionToken = sessionToken,
+                    expectedHubGen = hubGen,
+                    expectedIncarnation = incarnation,
+                )
+            },
+            onAnswerInlinePending = { machineId, confirm, incarnation ->
+                controller.answerInlinePendingComputer(
+                    machineId = machineId,
+                    confirm = confirm,
+                    expectedHubGen = hubGen,
+                    expectedIncarnation = incarnation,
+                )
+            },
+            onSimulateDemoJoined = { controller.simulateDemoComputerJoined(expectedHubGen = hubGen) },
+            onRefreshPairingStatus = { controller.refreshComputerPairingStatus(expectedHubGen = hubGen) },
+            onDismissBlockingFailure = { opId ->
+                controller.dismissBlockingRemovalFailure(opId, expectedHubGen = hubGen)
+            },
+        )
+    }
+    val portPreviewCallbacks = remember(controller, hubGen) {
+        PortPreviewCallbacks(
+            onOpenPort = { machineId, port, path, secure, listed, title, configEpoch ->
+                controller.openPortPreview(
+                    machineId = machineId,
+                    port = port,
+                    path = path,
+                    secure = secure,
+                    listed = listed,
+                    title = title,
+                    expectedHubGen = hubGen,
+                    expectedConfigEpoch = configEpoch,
+                )
+            },
+            onProbePort = { machineId, port, configEpoch ->
+                controller.probePort(
+                    machineId = machineId,
+                    port = port,
+                    expectedHubGen = hubGen,
+                    expectedConfigEpoch = configEpoch,
+                )
+            },
+            onUpdateCustomPort = { machineId, rawPort, configEpoch ->
+                controller.updateCustomPortDraft(machineId, rawPort, expectedHubGen = hubGen, expectedConfigEpoch = configEpoch)
+            },
+            onUpdateCustomPath = { machineId, rawPath, configEpoch ->
+                controller.updateCustomPathDraft(machineId, rawPath, expectedHubGen = hubGen, expectedConfigEpoch = configEpoch)
+            },
+            onSetCustomSecure = { machineId, secure, configEpoch ->
+                controller.setCustomPortSecure(machineId, secure, expectedHubGen = hubGen, expectedConfigEpoch = configEpoch)
+            },
+            onProbeCustomPort = { machineId, configEpoch ->
+                controller.probeCustomPort(machineId, expectedHubGen = hubGen, expectedConfigEpoch = configEpoch)
+            },
+            onOpenCustomPort = { machineId, configEpoch ->
+                controller.openCustomPort(machineId, expectedHubGen = hubGen, expectedConfigEpoch = configEpoch)
+            },
+            onReloadPreview = { token -> controller.reloadActivePortPreview(expectedPreviewToken = token, expectedHubGen = hubGen) },
+            onClosePreview = { token -> controller.closeActivePortPreview(expectedPreviewToken = token, expectedHubGen = hubGen) },
+            onWebError = { token, detail ->
+                controller.reportActivePortPreviewWebError(token, detail, expectedHubGen = hubGen)
+            },
+            onIsolationUnsupported = { token ->
+                controller.reportActivePortPreviewIsolationUnsupported(token, expectedHubGen = hubGen)
             },
         )
     }
@@ -1325,6 +1425,8 @@ private fun CockpitContent(
                                         terminalPaneCallbacks = terminalPaneCallbacks,
                                         worktreeCallbacks = worktreeCallbacks,
                                         machineManagementCallbacks = machineManagementCallbacks,
+                                        computerPairingCallbacks = computerPairingCallbacks,
+                                        portPreviewCallbacks = portPreviewCallbacks,
                                         knowledgeCallbacks = knowledgeCallbacks,
                                         extensionsCallbacks = extensionsCallbacks,
                                         extensionMarketsCallbacks = extensionMarketsCallbacks,
@@ -2061,7 +2163,7 @@ private fun CockpitContextPane(
                                 }
                                 SpatialSecondaryIconButton(
                                     onClick = { onOpenRemoteScreen(machine) },
-                                    enabled = machine.online || state.workspaceMode == WorkspaceMode.Demo,
+                                    enabled = !machine.pending && (machine.online || state.workspaceMode == WorkspaceMode.Demo),
                                     modifier = Modifier.spatialCompactHitTarget(),
                                 ) {
                                     Icon(

@@ -13,6 +13,7 @@ import { ApiError } from "../../../lib/api";
 import { oauthRedirectURI } from "../../../lib/lark-sync";
 import { getState } from "../../../lib/store";
 import type { MeetingBooking, MeetingOccurrence, MeetingsUpcoming } from "../../../lib/meetings-wire";
+import { acceptCandidate } from "../../../test/ime";
 
 type Route = (body: Record<string, unknown> | undefined, query: URLSearchParams) => unknown;
 type Call = { method: string; path: string; query: URLSearchParams; body?: Record<string, unknown> };
@@ -468,6 +469,21 @@ describe("a pasted meeting", () => {
     expect(calls("POST", "/meetings/join")[0].body).toEqual({ input: "not a meeting" });
     expect(q('[data-testid="meetings-paste"] [role="alert"]')?.textContent).toBe(t("recording.meetings_input_invalid"));
     expect(q('[data-testid="meeting-join"]')).toBeNull();
+  });
+
+  it("joins on Enter, but not on the Enter that accepts an input method's candidate", async () => {
+    answer("POST /meetings/join", refusal(400, "invalid_request"));
+    await open();
+    await type('[data-testid="meetings-input"]', "周会");
+    const input = q('[data-testid="meetings-input"]')!;
+    await acceptCandidate(input);
+    await flush();
+    expect(calls("POST", "/meetings/join")).toHaveLength(0);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(calls("POST", "/meetings/join")).toHaveLength(1);
   });
 
   it("books it for the time typed beside it, with its passcode", async () => {

@@ -9,16 +9,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ---- the brief of a task_plan task (#3822) ----
-
-// briefRequiredForPolicy refuses a plan's task without done_when (writable) or goal (read-only); continuations keep
-// their brief.
 func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
 	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
 }
@@ -82,12 +80,7 @@ func (s *Service) openSuccessor(id string) (Todo, bool) {
 	return Todo{}, false
 }
 
-// errContinued refuses a task that continues prev when to-do succ already does.
-func errContinued(prev string, succ Todo) error {
-	return fmt.Errorf("continues: %s is already carried on by to-do %s (%q), which is still open. Do not open a second "+
-		"to-do for the same work: plan the task with todo_id %s (it runs on that to-do), or send its agent what is new "+
-		"(agent_send)", prev, succ.ID, succ.Title, succ.ID)
-}
+func errContinued(prev string, succ Todo) error { return gates.ErrContinued(prev, succ.ID, succ.Title) }
 
 // takeOver binds a continuation to its original to-do, without stopping Agents or reopening it before Start.
 // An unsafe or unauthorized handoff is refused, never replaced with a second to-do.
@@ -244,6 +237,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 				t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, t.EstimateSource)
 			}
 			t.DoneWhen = brief.Criteria
+			t.BoundaryConstraints = proto.MergeBoundaryConstraints(brief.BoundaryConstraints, t.BoundaryConstraints)
 			t.Brief = &brief
 			continue
 		}
@@ -273,7 +267,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 		rec.EstimateEvidence = t.EstimateEvidence
 		rec.DistinctFrom = slices.Clone(t.DistinctFrom)
 		rec.RepositoryDuplicateWarnings = slices.Clone(t.RepositoryDuplicateWarnings)
-		rec.Goal, rec.DoneWhen, rec.ExpectMinutes, rec.EstimateSource, rec.OutOfBounds = firstNonEmpty(t.Goal, t.Title), t.DoneWhen, t.ExpectMinutes, t.EstimateSource, t.OutOfBounds
+		rec.Goal, rec.DoneWhen, rec.ExpectMinutes, rec.EstimateSource, rec.OutOfBounds, rec.BoundaryConstraints = firstNonEmpty(t.Goal, t.Title), t.DoneWhen, t.ExpectMinutes, t.EstimateSource, t.OutOfBounds, t.BoundaryConstraints.Clone()
 		if rec.StartedBy != briefByOwner {
 			rec.Reason = t.StartedWhy
 		}
@@ -304,9 +298,7 @@ func (s *Service) checkContinuationScope(t *PlanTask) error {
 	return nil
 }
 
-func continuationScopeChanged(todoID string) error {
-	return fmt.Errorf("the scope of %s changed or is unavailable; read its brief and plan the continuation again", todoID)
-}
+func continuationScopeChanged(todoID string) error { return gates.ErrContinuationScopeChanged(todoID) }
 
 // briefStarted keeps the brief of plan p's task t and appends one dispatch round: the card's brief, dated from the
 // start for new work, or the brief it continues. Every task_plan dispatch, including reuse of a manual/legacy to-do,
@@ -338,7 +330,7 @@ func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, to
 	if briefID == "" {
 		rec := briefRecord{StartedBy: briefByUnknown, Conversation: p.Conversation, Goal: firstNonEmpty(t.Goal, t.Title),
 			DoneWhen: t.DoneWhen, ExpectMinutes: t.ExpectMinutes, EstimateSource: t.EstimateSource,
-			EstimateEvidence: t.EstimateEvidence, OutOfBounds: t.OutOfBounds, DistinctFrom: slices.Clone(t.DistinctFrom), RepositoryDuplicateWarnings: slices.Clone(t.RepositoryDuplicateWarnings)}
+			EstimateEvidence: t.EstimateEvidence, OutOfBounds: t.OutOfBounds, BoundaryConstraints: t.BoundaryConstraints.Clone(), DistinctFrom: slices.Clone(t.DistinctFrom), RepositoryDuplicateWarnings: slices.Clone(t.RepositoryDuplicateWarnings)}
 		if t.Brief != nil && !t.Brief.Reconstructed && t.Continues == "" {
 			rec = t.Brief.briefRecord
 		}

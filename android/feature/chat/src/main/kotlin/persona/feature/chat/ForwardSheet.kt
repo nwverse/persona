@@ -72,7 +72,8 @@ internal fun ForwardSheet(
         val assistant = forwarding.assistant.value
         ForwardHeld(
             agents = forwarding.agents.value,
-            conversations = if (persona) assistant.conversations.filterNot { it.archived } else emptyList(),
+            // A side chat (`origin: "aside"`) is in no conversation list, this one included (#40584).
+            conversations = if (persona) assistant.conversations.filterNot { it.archived || it.origin == "aside" } else emptyList(),
             machines = forwarding.machines.value,
             main = assistant.mainSession?.takeIf { persona },
             persona = persona,

@@ -1104,7 +1104,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if strengthAtlasChanged {
 		s.healthStrengthAtlasChanged(ctx)
 	}
-	if in.OutboundVoiceGate != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
+	if in.OutboundVoiceGate != nil || in.OutboundDocBriefMode != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
+		s.mcpChanges.Notify()
 		_, _ = s.invalidateAssistantLark(ctx)
 	}
 	if leadersReordered {

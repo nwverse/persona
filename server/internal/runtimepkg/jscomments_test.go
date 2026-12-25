@@ -124,12 +124,13 @@ func TestPackedRuntimeIndentation(t *testing.T) {
 		"antigravity/lib/runtime.js", "antigravity/lib/map.js", "antigravity/mcp-proxy.mjs",
 		"opencode/lib/companion.js", "paseo/lib/bridge.js", "pi/lib/pi.js", "kiro/lib/runtime.js",
 		"runtime-sdk/lib/runtime.js", "runtime-sdk/lib/shell-gates.js", "runtime-sdk/lib/package.js", "runtime-sdk/lib/queue-journal.js",
+		"runtime-sdk/lib/other.js", "dsh/lib/other.js",
 	} {
 		if got := packedJS(rel, src); string(got) != want {
 			t.Fatalf("packed %s = %q, want %q", rel, got, want)
 		}
 	}
-	for _, rel := range []string{"antigravity/lib/other.js", "antigravity/other.mjs", "runtime-sdk/lib/other.js", "other/lib/runtime.js", "pi/index.js", "opencode/companion.mjs", "kiro/lib/not-js.mjs"} {
+	for _, rel := range []string{"antigravity/lib/other.js", "antigravity/other.mjs", "runtime-sdk/index.js", "other/lib/runtime.js", "pi/index.js", "opencode/companion.mjs", "kiro/lib/not-js.mjs"} {
 		if got := packedJS(rel, src); !bytes.Contains(got, []byte("\n  const value")) {
 			t.Fatalf("another script %s lost its indentation: %q", rel, got)
 		}
