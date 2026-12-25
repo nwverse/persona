@@ -1,5 +1,46 @@
 import Foundation
 import PersonaWire
+import UIKit
+
+/// Pure recoverable-draft merging helper used when an async send (such as stopped-Agent auto-resume) fails after the
+/// composer bar cleared the original draft.
+nonisolated enum StoppedAgentDraftRecovery {
+    /// Restores `unsent` into `current` without losing edits typed while the send was in flight.
+    static func restoring(unsent: String, into current: String) -> String {
+        guard !unsent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return current
+        }
+        guard !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return unsent
+        }
+        if current == unsent {
+            return current
+        }
+        return "\(unsent)\n\(current)"
+    }
+}
+
+/// Exact snapshot of composer inputs captured before sending, so an async send (such as stopped-Agent auto-resume)
+/// consumes only what was actually dispatched and preserves concurrent edits or additions made while waiting.
+@MainActor
+struct ComposerSendSnapshot {
+    let rawText: String
+    let draftClearedBeforeSend: Bool
+    let draftGeneration: UInt64
+    let images: [UIImage]
+    let imagePayloads: [ImagePayload]
+    let videoIDs: Set<UUID>
+    let fileIDs: Set<UUID>
+    let attachedFiles: [AttachedFile]
+    let contexts: [ContextRef]
+    let contextIDs: Set<UUID>
+    let comments: [MessageComment]
+    let commentIDs: Set<UUID>
+
+    var hasAttachments: Bool {
+        !images.isEmpty || !attachedFiles.isEmpty || !contexts.isEmpty || !comments.isEmpty
+    }
+}
 
 /// Outcome of attempting to send a message that may transparently resume a stopped Agent first (#40706).
 nonisolated enum StoppedAgentSendResult: Equatable, Sendable {
@@ -43,16 +84,29 @@ extension AppModel {
         return stoppedAgentResumeErrors[key]
     }
 
+    private nonisolated static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     /// Builds the existing `POST /api/v1/sessions` resume request for a stopped Agent, preserving its working directory,
-    /// launcher and any pending mode/effort/model selection.
+    /// launcher, and any pending mode, effort, or model selection.
     nonisolated static func stoppedResumeStartRequest(for session: Session) -> APIClient.StartRequest {
-        let permissionMode = session.bypassPending ? "bypassPermissions" : session.permissionMode
-        let effort = session.pendingEffort ?? session.effort
-        let model = session.pendingModel?.model ?? session.pendingSwitch?.model
+        let permissionMode = session.bypassPending
+            ? "bypassPermissions"
+            : nonEmpty(session.pendingPermissionMode) ?? nonEmpty(session.permissionMode)
+        let effort = nonEmpty(session.pendingEffort)
+            ?? nonEmpty(session.pendingModel?.effort)
+            ?? nonEmpty(session.pendingSwitch?.effort)
+            ?? nonEmpty(session.effort)
+        let model = nonEmpty(session.pendingModel?.model)
+            ?? nonEmpty(session.pendingSwitch?.model)
         return APIClient.StartRequest(
             machineID: session.machineID,
             cwd: session.cwd,
-            launcher: session.launcher ?? "",
+            launcher: nonEmpty(session.launcher) ?? "",
             prompt: nil,
             resumeSessionID: session.sessionID,
             workspaceID: nil,
@@ -60,6 +114,74 @@ extension AppModel {
             effort: effort,
             model: model
         )
+    }
+
+    /// Captures the exact draft generation, photos, ready uploads, quotes, and comments participating in a send.
+    func captureComposerSendSnapshot(
+        for key: SessionKey,
+        rawText: String,
+        draftClearedBeforeSend: Bool = false
+    ) -> ComposerSendSnapshot {
+        let draft = draftState(key)
+        let held = composerAttachments(key)
+        let capturedImages = held.images
+        let readyVideos = held.videos.readyItems
+        let readyFiles = held.files.readyItems
+        let capturedContexts = composerContexts[key] ?? []
+        let capturedComments = composerComments[key] ?? []
+        return ComposerSendSnapshot(
+            rawText: rawText,
+            draftClearedBeforeSend: draftClearedBeforeSend,
+            draftGeneration: draft.editGeneration,
+            images: capturedImages.map(\.0),
+            imagePayloads: capturedImages.map(\.1),
+            videoIDs: Set(readyVideos.map(\.id)),
+            fileIDs: Set(readyFiles.map(\.id)),
+            attachedFiles: readyVideos.map(\.file) + readyFiles.map(\.file),
+            contexts: capturedContexts,
+            contextIDs: Set(capturedContexts.map(\.id)),
+            comments: capturedComments,
+            commentIDs: Set(capturedComments.map(\.id))
+        )
+    }
+
+    /// Removes only the draft text, photos, ready uploads, quotes, and comments captured in `snapshot`.
+    /// Returns `true` when the stored text draft was cleared so the caller can also clear its local selection.
+    @discardableResult
+    func consumeSentComposerSnapshot(_ snapshot: ComposerSendSnapshot, for key: SessionKey) -> Bool {
+        var clearedDraft = false
+        if !snapshot.draftClearedBeforeSend {
+            let draft = draftState(key)
+            if draft.editGeneration == snapshot.draftGeneration && draft.text == snapshot.rawText {
+                setDraft("", for: key)
+                clearedDraft = true
+            }
+        }
+        composerAttachments(key).consumeSent(
+            images: snapshot.images,
+            videoIDs: snapshot.videoIDs,
+            fileIDs: snapshot.fileIDs
+        )
+        if !snapshot.contextIDs.isEmpty, var remaining = composerContexts[key] {
+            remaining.removeAll { snapshot.contextIDs.contains($0.id) }
+            composerContexts[key] = remaining.isEmpty ? nil : remaining
+        }
+        if !snapshot.commentIDs.isEmpty, var remaining = composerComments[key] {
+            remaining.removeAll { snapshot.commentIDs.contains($0.id) }
+            composerComments[key] = remaining.isEmpty ? nil : remaining
+        }
+        return clearedDraft
+    }
+
+    /// Restores `unsent` into `key`'s composer draft without overwriting edits typed while a send or resume was in flight.
+    /// Returns `true` when the stored draft changed.
+    @discardableResult
+    func restoreUnsentDraft(_ unsent: String, for key: SessionKey) -> Bool {
+        let current = draftState(key).text
+        let restored = StoppedAgentDraftRecovery.restoring(unsent: unsent, into: current)
+        guard restored != current else { return false }
+        setDraft(restored, for: key)
+        return true
     }
 
     /// Upserts a refreshed or resumed session row into `sessionsByMachine`, replacing an existing stopped row in place.

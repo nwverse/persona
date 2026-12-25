@@ -3684,12 +3684,14 @@ pieces as the computer page's install guides (`.card()`, `.themedButton(prominen
 - **The page the user comes back to** is the same page: its switches (turning it off there), a way to try it, and at
   most one optional switch.
 
-**A setup offered where it is needed** (#23457, the speech setup): when something the user starts needs a service that
-is not set up, the place they start it shows the hub's offer inline, not a banner: an icon tile, the offer's title and one
-sentence, at most five numbered steps (a step done on a provider's site links to that page, beside the words on a wide
+**A setup offered where it is needed**: when something the user starts needs a service that
+is not set up, the place they start it shows the setup inline, not a banner: an icon tile, the
+title and one sentence, at most five numbered steps (a step done on a provider's site links to that page, beside the words on a wide
 screen and under them on a phone), and one primary button that finishes it in Persona (a key asked for in a dialog with
-the note on where data goes). The start itself stays visible, not primary, until the hub says it can. Web:
-`components/SpeechSetupOffer.tsx`; iPhone: the same words from the same hub answer.
+the note on where data goes). The start itself stays visible, not primary, until the service says it can. Such an offer
+is owned by the extension that provides the service, never hardcoded by Core: the earlier Core-owned speech-service
+offer (`components/SpeechSetupOffer.tsx`, the iPhone's matching sheet, #23457) was removed with #41174, and the
+extension's own settings page carries its setup.
 
 ### 4.9 Sharing a conversation publicly
 
