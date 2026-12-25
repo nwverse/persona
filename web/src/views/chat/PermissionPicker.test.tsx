@@ -139,8 +139,8 @@ describe("the chip (#5324)", () => {
       expect(html).toContain(`title="${label(mode)}`);
       if (mode === "bypassPermissions") {
         expect(html).toContain(drawn("warning"));
-        expect(html).toContain("bg-orange-tint");
-        expect(html).toContain("text-orange");
+        expect(html).toContain("bg-field");
+        expect(html).not.toContain("orange");
         expect(html).toContain(t("lib-session-actions.bypass_warning"));
       }
     }
@@ -154,12 +154,12 @@ describe("the chip (#5324)", () => {
     expect(pendingCompact).toContain("bg-danger-wash");
     expect(pendingCompact).toContain("text-red");
 
-    // Default label variant degrades Full access too at narrow composer width, with warning tint surface
+    // Default label variant degrades Full access too at narrow composer width, as calm as with its words
     const bypassLabel = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: "bypassPermissions" }} assistant />);
     expect(bypassLabel).toContain("@max-[600px]/composer:hidden");
     expect(bypassLabel).toContain("@max-[600px]/composer:aspect-square");
-    expect(bypassLabel).toContain("@max-[600px]/composer:bg-orange-tint");
-    expect(bypassLabel).toContain("@max-[600px]/composer:text-orange");
+    expect(bypassLabel).toContain("bg-field");
+    expect(bypassLabel).not.toContain("orange");
   });
 
   it("shows Plan mode while the session plans, which has no row of its own", () => {

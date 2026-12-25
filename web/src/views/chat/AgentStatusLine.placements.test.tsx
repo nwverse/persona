@@ -199,8 +199,8 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     const bypassBtn = host.querySelector<HTMLElement>('[data-mode="bypassPermissions"]')!;
     expect(Boolean(bypassBtn.textContent)).toBe(variants[5] === "label");
     if (variants[5] === "compact") {
-      expect(bypassBtn.className).toContain("bg-orange-tint");
-      expect(bypassBtn.className).toContain("text-orange");
+      expect(bypassBtn.className).toContain("bg-field");
+      expect(bypassBtn.className).not.toContain("orange");
     }
   });
 

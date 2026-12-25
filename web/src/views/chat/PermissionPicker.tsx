@@ -166,9 +166,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
           look.tone === "danger"
             ? cx("text-red", compact && "bg-danger-wash")
             : bypass
-              ? compact
-                ? "border-orange/40 bg-orange-tint text-orange"
-                : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
+              ? "border-line/60 bg-field text-ink-2 hover:text-ink"
               : look.tone === "accent"
                 ? "text-mode-acts"
                 : "text-ink",
