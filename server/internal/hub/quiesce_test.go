@@ -438,11 +438,9 @@ func TestDevelopmentPauseDefersTimedBackgroundWriters(t *testing.T) {
 		waitFor(t, "deferred live activity hold and save flushed after resume", func() bool {
 			return store.laHolds.Load() >= 1 && store.laSaves.Load() >= 1
 		})
-		la.mu.Lock()
-		repair := la.repair
-		la.mu.Unlock()
+		repair := la.RepairPending()
 		select {
-		case <-la.signal:
+		case <-la.Signal():
 		default:
 			if !repair {
 				t.Fatal("live activity loop was not woken after deferred claimStart")
@@ -1394,7 +1392,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 			newerDone <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "new-tok" })
 		}()
 		waitFor(t, "newer Live Activity update queued", func() bool {
-			return la.saves.Generation("dev1") >= 2
+			return la.SaveGeneration("dev1") >= 2
 		})
 		close(releaseOld)
 		select {
@@ -1427,7 +1425,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 		if err := la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "old-tok" }); err != nil {
 			t.Fatal(err)
 		}
-		devMu := la.saves.DeviceLock("dev1")
+		devMu := la.SaveDeviceLock("dev1")
 
 		devMu.Lock()
 		h.resumeDevelopmentWriters()
@@ -1436,7 +1434,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 			newerDone <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "new-tok" })
 		}()
 		waitFor(t, "newer Live Activity update queued", func() bool {
-			return la.saves.Generation("dev1") >= 2
+			return la.SaveGeneration("dev1") >= 2
 		})
 		devMu.Unlock()
 		select {
@@ -1600,7 +1598,7 @@ func TestLiveActivityResumeReplaysDeferredHoldBeforeStartClaim(t *testing.T) {
 	}
 	h.store = store
 	la := h.live
-	la.now = func() time.Time { return afterSnapshot }
+	la.SetClock(func() time.Time { return afterSnapshot })
 	row := db.LiveActivity{DeviceID: "dev1", PushToStartToken: "start-tok"}
 
 	ctx := context.Background()
@@ -1628,14 +1626,11 @@ func TestLiveActivityResumeReplaysDeferredHoldBeforeStartClaim(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("deferred hold replay did not start on resume")
 	}
-	la.mu.Lock()
-	repairBeforeHold := la.repair
-	la.mu.Unlock()
-	if repairBeforeHold {
+	if la.RepairPending() {
 		t.Fatal("la.repair was set before deferred holds persisted")
 	}
 	select {
-	case <-la.signal:
+	case <-la.Signal():
 		t.Fatal("la.signal woke repair flush before deferred holds persisted")
 	case <-time.After(25 * time.Millisecond):
 	}
@@ -1665,14 +1660,11 @@ func TestLiveActivityResumeReplaysDeferredHoldBeforeStartClaim(t *testing.T) {
 	h.nodeWorkers.Wait()
 
 	// Repair wake is delivered once the hold replay finishes.
-	la.mu.Lock()
-	repairAfterHold := la.repair
-	la.mu.Unlock()
-	if !repairAfterHold {
+	if !la.RepairPending() {
 		t.Fatal("la.repair was not set after deferred holds persisted")
 	}
 	select {
-	case <-la.signal:
+	case <-la.Signal():
 	default:
 		t.Fatal("la.signal was not signaled after deferred holds persisted")
 	}
@@ -2336,10 +2328,7 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 			v.PushToken, v.ActivityID = "", ""
 			return true
 		})
-		h.live.mu.Lock()
-		_, resurrected := h.live.rows["dev1"]
-		h.live.mu.Unlock()
-		if resurrected {
+		if _, resurrected := h.live.Row("dev1"); resurrected {
 			t.Fatal("late callback resurrected revoked Live Activity row")
 		}
 	})
@@ -2400,13 +2389,13 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 			t.Fatalf("stale cred-old save resurrected after repair: %v", seqAfterResume)
 		}
 		// Concurrent cred-new save racing with late endCredential("cred-old") must persist fresh-tok.
-		devMu := h.live.saves.DeviceLock("dev1")
+		devMu := h.live.SaveDeviceLock("dev1")
 		devMu.Lock()
 		saveDone := make(chan error, 1)
 		go func() {
 			saveDone <- h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "fresh-tok" })
 		}()
-		waitFor(t, "cred-new save enqueued", func() bool { return h.live.saves.Generation("dev1") >= 2 })
+		waitFor(t, "cred-new save enqueued", func() bool { return h.live.SaveGeneration("dev1") >= 2 })
 		h.live.endCredential("cred-old")
 		devMu.Unlock()
 		awaitErr(t, saveDone, 2*time.Second, "cred-new updateContext did not finish")
@@ -2416,11 +2405,8 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		if !slices.Equal(gotSeq, []string{"fresh-tok"}) || gotLast != "fresh-tok" {
 			t.Fatalf("persisted seq=%v last=%q, want [fresh-tok]", gotSeq, gotLast)
 		}
-		h.live.mu.Lock()
-		gotRow := h.live.rows["dev1"].PushToken
-		h.live.mu.Unlock()
-		if gotRow != "fresh-tok" {
-			t.Fatalf("in-memory row token = %q, want fresh-tok", gotRow)
+		if row, _ := h.live.Row("dev1"); row.PushToken != "fresh-tok" {
+			t.Fatalf("in-memory row token = %q, want fresh-tok", row.PushToken)
 		}
 	})
 
@@ -2458,11 +2444,8 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		dev.Credential, dev.CredentialID, dev.RelayGrant = "cred-new", "cred-new", "g2"
 		must(t, h.push.register(dev))
 		h.revokePushCredential("cred-old")
-		h.live.mu.Lock()
-		gotRow := h.live.rows["dev1"].PushToken
-		h.live.mu.Unlock()
-		if gotRow != "tok-active" {
-			t.Fatalf("transferred device row after cred-old revoke = %q, want tok-active", gotRow)
+		if row, _ := h.live.Row("dev1"); row.PushToken != "tok-active" {
+			t.Fatalf("transferred device row after cred-old revoke = %q, want tok-active", row.PushToken)
 		}
 		// Subsequent updates still push to the transferred device, while cred-old's paused save is rejected.
 		h.live.flush(FleetState{Phase: "working", Working: 1}, true, false)
@@ -2493,10 +2476,8 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		case <-time.After(2 * time.Second):
 			t.Fatal("cred-new revoke did not end transferred Live Activity")
 		}
-		h.live.mu.Lock()
-		_, hasRow := h.live.rows["dev1"]
-		_, hasReg := h.live.rowRegs["dev1"]
-		h.live.mu.Unlock()
+		_, hasRow := h.live.Row("dev1")
+		hasReg := h.live.HasRowReg("dev1")
 		if hasRow || hasReg {
 			t.Fatalf("cred-new revoke left row=%v reg=%v", hasRow, hasReg)
 		}
@@ -2509,10 +2490,8 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		must(t, h.live.updateContext(context.Background(), "dev-orphan", func(v *db.LiveActivity) { v.PushToken = "orphan-tok" }))
 		h.push.forget(dev)
 		h.live.endCredential("cred-old")
-		h.live.mu.Lock()
-		_, hasRow := h.live.rows["dev-orphan"]
-		_, hasReg := h.live.rowRegs["dev-orphan"]
-		h.live.mu.Unlock()
+		_, hasRow := h.live.Row("dev-orphan")
+		hasReg := h.live.HasRowReg("dev-orphan")
 		if hasRow || hasReg {
 			t.Fatalf("orphan row not cleaned up: row=%v reg=%v", hasRow, hasReg)
 		}

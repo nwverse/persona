@@ -2317,6 +2317,40 @@ test('hello advertises guest_isolation only with assistant and attestGuest calls
   assert.equal(noAsstNode.hello.caps.guest_isolation, undefined)
 })
 
+test('what goes in front of a program is known once the node has answered hello, or not at all', { timeout: 30_000 }, async (t) => {
+  const n = await startFakeNode(t, { features: ['visitor_run'] }), asked = []
+  n.visitorRun = (id) => { asked.push(id); return ['front', id] }
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  const again = async () => {
+    const hello = Promise.withResolvers(), { hellos } = n
+    n.holdHello = hello.promise
+    for (const p of n.peers) p.close()
+    await until('its hello', () => n.hellos > hellos)
+    return hello
+  }
+  const refused = { code: 'closed', data: { delivered: 'none' } }
+  await assert.rejects(rt.visitorRun('s1'), refused)
+  await rt.start()
+  await n.ready
+  const held = await again(), front = rt.visitorRun('s1')
+  assert.deepEqual(await rt.visitorRun(undefined), [])
+  assert.deepEqual(asked, [])
+  held.resolve()
+  assert.deepEqual(await front, ['front', 's1'])
+
+  const gone = await again(), lost = assert.rejects(rt.visitorRun('s2'), refused)
+  for (const p of n.peers) p.close()
+  await lost
+  gone.resolve()
+
+  await again() // never answered
+  const since = Date.now()
+  await assert.rejects(rt.visitorRun('s3'), refused)
+  assert.ok(Date.now() - since < 15_000)
+  assert.deepEqual(asked, ['s1'])
+})
+
 test('append reports whether items were accepted and unwatched append does not postpone urgent session pushes', async (t) => {
   const n = await startFakeNode(t)
   let releaseCatchup

@@ -41,6 +41,12 @@ nonisolated enum WatchText {
         ]
     }
 
+    /// An HTML page a reply shows, by its name.
+    static func page(_ page: ReplyPage) -> String {
+        let name = page.name.isEmpty ? String(localized: "Page [Reply Page]") : page.name
+        return String(localized: "[Page: \(name)]", comment: "Watch: stands in for an HTML page a reply shows; its title")
+    }
+
     static func shown(_ raw: String) -> String {
         // The assistant's cards first: their words, not their JSON (the fence rule below would leave the JSON).
         let text = AssistantCardText.replacingCards(AssistantActionSource.stripping(MessageSource.strippingMetadata(raw)))
@@ -92,13 +98,14 @@ nonisolated struct WatchMessage: Identifiable, Equatable, Sendable {
     var source: MessageSource? = nil
 
     /// The newest messages of a page that have words to show, oldest first; the agent's work is left out, and so is a
-    /// message Claude took back unanswered (`Item.withdrawn`, #24231).
+    /// message Claude took back unanswered (`Item.withdrawn`, #24231). An HTML page a reply shows is its name (#41217): the
+    /// watch cannot run one, and a hub from before the `visualizations` feature sends it the page itself.
     static func latest(_ page: [Item]) -> [WatchMessage] {
         var out: [WatchMessage] = []
-        for item in page.reversed() where item.kind == .text && !item.isWithdrawn {
+        for item in page.reversed() where (item.kind == .text || item.kind == .visualization) && !item.isWithdrawn {
             let raw = item.text ?? ""
             let source = MessageSource.of(item)
-            let text = WatchText.shown(source == nil ? raw : MessageSource.body(item))
+            let text = item.visualization.map { WatchText.page($0) } ?? WatchText.shown(source == nil ? raw : MessageSource.body(item))
             guard !text.isEmpty else { continue }
             out.append(WatchMessage(id: item.id, ts: item.ts, role: item.role, text: text, from: item.from,
                                     clientMsgID: item.clientMsgID, injected: Injected.of(item),

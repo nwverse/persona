@@ -12,8 +12,8 @@ type syncReader interface {
 	KBSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error)
 }
 
-func NewWithSync(h Host, backend any) *Component {
-	c := New(h)
+func NewWithSync(h Host, backend any, opts ...Option) *Component {
+	c := New(h, opts...)
 	c.syncSource, _ = backend.(syncReader)
 	return c
 }

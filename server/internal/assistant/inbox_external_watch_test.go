@@ -197,14 +197,13 @@ func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *te
 	if c := cardsToday(t, f.Service)[cardExternalWatch]; c.Category != cardCatSubscribed || c.N != 4 {
 		t.Fatalf("card ledger for %s = %+v, want category=%d n=4", cardExternalWatch, c, cardCatSubscribed)
 	}
-	f.Service.notifs.mu.Lock()
+	items, _ := f.Service.notifyLog().View()
 	var watchNotifs int
-	for _, rec := range f.Service.notifs.items {
+	for _, rec := range items {
 		if rec.Source == cardExternalWatch {
 			watchNotifs++
 		}
 	}
-	f.Service.notifs.mu.Unlock()
 	if watchNotifs != 4 {
 		t.Fatalf("recorded %d watch notifications in assistant.notifications, want 4", watchNotifs)
 	}

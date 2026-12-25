@@ -852,7 +852,9 @@ func TestDistBudget(t *testing.T) {
 	// setup-failure rollback, and definite non-delivery channel_mismatch receipts (`integrations/antigravity/{src,lib}/pool.js`,
 	// `lib/runtime.js`, #36259) adds 420 B packed over main at ff58105f3e (570,029 B -> 570,449 B, measured on
 	// Linux with Go 1.27.3).
-	const budget = 570_449
+	// The parts are zstd instead of gzip (#41626): 566,409 B at 005e33a6db become 520,321 B. Lower the ceiling to 535,000 B,
+	// which leaves about 14 KB, so that a fix of a few hundred bytes needs no other change first. It only goes down.
+	const budget = 535_000
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
