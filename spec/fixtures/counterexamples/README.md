@@ -69,13 +69,23 @@ generated and shrunk minimal sequence (every step and row payload) and the commi
 removing any single step no longer fails. A negative self-check mutates committed row payloads and requires that
 provenance assertion to fail closed.
 
-Both this provenance test and the zero-dependency validator `scripts/test/test_counterexample_fixtures.py` compare
-every security-relevant `TaskPermissionPreview` wire field that `permconfirm.samePreviewSlice` compares (`requested`,
-`effective`, `source`, `reason`, `revision`, `allowed_modes`, `machine`, `role_id`, `role`, `workspace`, `launcher`,
-`host`, `agent`, and `model`), normalizing only the derived `owner_confirmable` and `unverified_cause` notes; a refresh
-that keeps `revision` while changing `allowed_modes` or `effective` is detected as preview drift and fails closed. The
-validator also checks the schema, row fields, counts, provenance fields, 1-minimality against the recorded mutation,
-and that every consumer path named below exists.
+Both this provenance test and the zero-dependency validator `scripts/test/test_counterexample_fixtures.py` mirror
+`permconfirm.samePreviewSlice`: they compare every security-relevant `TaskPermissionPreview` wire field that
+`samePreviewSlice` compares (`requested`, `effective`, `source`, `reason`, `revision`, `allowed_modes`, `machine`,
+`role_id`, `role`, `workspace`, `launcher`, `host`, `agent`, and `model`), drop the derived `owner_confirmable` and
+`unverified_cause` notes, treat empty `allowed_modes` as no modes, and normalize `source` only when
+`permconfirm.ownerConfirms` holds for the submitted and fresh rows: the submitted row carries
+`source: "owner_confirmed"`, the fresh row still satisfies `OwnerConfirmable`, and both rows have the same
+`revision`. In every other case `source` is compared strictly, so a reverse change (`launcher` to
+`owner_confirmed`), an unrelated source change, a fresh row that is no longer owner-confirmable, or a changed
+revision is detected as preview drift and fails closed; a refresh that keeps `revision` while changing
+`allowed_modes` or `effective` is likewise detected as preview drift and fails closed. Owner confirmability
+mirrors `permconfirm.OwnerConfirmable`, including the `proto.NodeAbs` workspace rule: a POSIX path starting
+with `/`, a Windows drive path of one ASCII letter followed by `:` and `\` or `/`, or a UNC path starting with
+`\\` whose server (before the first `\` or `/`) is non-empty and neither `.` nor `..` and whose share (between
+that separator and the next `\`, `/`, or end) is non-empty and neither `.` nor `..`. The validator also checks the
+schema, row fields, counts, provenance fields, 1-minimality against the recorded mutation, and that every consumer
+path named below exists.
 
 ## Consumers
 
