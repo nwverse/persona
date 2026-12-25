@@ -180,7 +180,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			if entry.ID == "core/navigation.conversation-row-direction-badge" {
 				want = append(want, "android", "harmony", "ios", "macos")
 			} else if entry.ID == "core/conversation.prompt-cache-notice" {
-				want = append(want, "harmony")
+				want = append(want, "harmony", "ios", "macos")
 			}
 			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, want) {
 				t.Errorf("%s binding = %+v, want hosts %v", entry.ID, entry.Binding, want)

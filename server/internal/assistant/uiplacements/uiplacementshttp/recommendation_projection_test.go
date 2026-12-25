@@ -409,7 +409,12 @@ func TestPromptCacheNoticeDefaultsHiddenAndPinsPerScope(t *testing.T) {
 		chromeRegion assistantwire.UIPlacementRegionID = "core/conversation.chrome"
 		cacheNotice  assistantwire.UIPlacementID       = "core/conversation.prompt-cache-notice"
 	)
-	hostedScopes := []assistantwire.UIPlacementScope{"web:compact", "web:regular", "harmony:compact", "harmony:regular"}
+	hostedScopes := []assistantwire.UIPlacementScope{
+		"web:compact", "web:regular",
+		"harmony:compact", "harmony:regular",
+		"ios:compact", "ios:regular",
+		"macos:regular",
+	}
 	fresh := composerFixture(t).get(t, presentationPath)
 	for _, scope := range publicScopes {
 		got := composerEntry(composerBucket(fresh.Effective, scope, chromeRegion), cacheNotice)
@@ -456,6 +461,42 @@ func TestPromptCacheNoticeDefaultsHiddenAndPinsPerScope(t *testing.T) {
 		}
 		if got := placementsOn(after.Effective, "harmony:compact", chromeRegion, "harmony"); len(got) != 0 {
 			t.Errorf("%s harmony:compact leaked web:regular adoption: %v", path, got)
+		}
+		if got := placementsOn(after.Effective, "ios:compact", chromeRegion, "ios"); len(got) != 0 {
+			t.Errorf("%s ios:compact leaked web:regular adoption: %v", path, got)
+		}
+		if got := placementsOn(after.Effective, "ios:regular", chromeRegion, "ios"); len(got) != 0 {
+			t.Errorf("%s ios:regular leaked web:regular adoption: %v", path, got)
+		}
+		if got := placementsOn(after.Effective, "macos:regular", chromeRegion, "macos"); len(got) != 0 {
+			t.Errorf("%s macos:regular leaked web:regular adoption: %v", path, got)
+		}
+	}
+
+	// Adopting and pinning on ios:compact stays isolated from ios:regular and macos:regular.
+	mid := client.get(t, presentationPath)
+	iosTarget := assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: chromeRegion, ID: cacheNotice}
+	adoptIOS := assistantwire.UIPlacementOp{
+		Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+		Revision:             mid.Layout.Revision,
+		RecommendationDigest: mid.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: iosTarget, Leaf: assistantwire.UIPlacementLeafBinding},
+		},
+	}
+	pinIOS := assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpSetVisibility, Target: &iosTarget, Visibility: pinned}
+	client.patch(t, presentationPath, mid.Layout.Revision, http.StatusOK, adoptIOS, pinIOS)
+
+	for _, path := range []string{presentationPath, legacyPath} {
+		after := client.get(t, path)
+		if got := placementsOn(after.Effective, "ios:compact", chromeRegion, "ios"); !slices.Equal(got, []string{cacheNotice.String() + "=pinned"}) {
+			t.Errorf("%s ios:compact = %v, want pinned %s", path, got, cacheNotice)
+		}
+		if got := placementsOn(after.Effective, "ios:regular", chromeRegion, "ios"); len(got) != 0 {
+			t.Errorf("%s ios:regular leaked ios:compact adoption: %v", path, got)
+		}
+		if got := placementsOn(after.Effective, "macos:regular", chromeRegion, "macos"); len(got) != 0 {
+			t.Errorf("%s macos:regular leaked ios:compact adoption: %v", path, got)
 		}
 	}
 }

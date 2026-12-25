@@ -59,7 +59,8 @@ final class AppController {
 
     private lazy var uiPlacements: UIPlacementReader = {
         let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region,
-                                       additionalRegions: [MessageProcessBlock.registration(on: .mac)]
+                                       additionalRegions: [MessageProcessBlock.registration(on: .mac),
+                                                           ConversationChromePlacement.region]
                                            + SecondaryPlacementRegion.registrations(on: .mac))
         reader.onProjectionChanged = { [weak self] in
             guard let self else { return }
@@ -83,6 +84,7 @@ final class AppController {
         AppleShellPlacements(
             scope: .mac,
             header: uiPlacements.projection,
+            chrome: uiPlacements.currentProjection(in: ConversationChromePlacement.region.id),
             sidebar: uiPlacements.currentProjection(in: SidebarConversationPlacement.region.id)
         )
     }
@@ -581,11 +583,27 @@ final class AppController {
     }
 
     func secondaryEditorValue() -> Value {
+        let chromeRegion = ConversationChromePlacement.region.id
+        var chromeGroup = placementEditorValue(uiPlacements.editor(in: chromeRegion), fallback: .hidden)
+        chromeGroup["id"] = .string(chromeRegion.rawValue)
+        chromeGroup["title"] = .string("Layout.ConversationBanners")
+        chromeGroup["available"] = .bool(true)
+        chromeGroup["actions"] = .list(ConversationChromePlacement.allCases.map { item in
+            let editor = uiPlacements.editor(for: item.id, in: chromeRegion)
+            var row = placementEditorValue(editor, fallback: item.defaultVisibility)
+            row["id"] = .string(item.rawValue)
+            row["visibility"] = .string(item.shows(in: shellPlacements.chrome) ? "pinned" : "hidden")
+            row["allowsMore"] = .bool(false)
+            row["available"] = .bool(true)
+            row["unavailableReason"] = .string("")
+            return .record(row)
+        })
+
         let groups: [(SecondaryPlacementRegion, String)] = [
             (.sidebarConversations, "Layout.ConversationRows"), (.inboxList, "Nav.Inbox"), (.agentDirectory, "Nav.Agents"),
         ]
         let orthogonalAvailable = supportsOrthogonalConversationPins
-        return .list(groups.map { region, title in
+        return .list([.record(chromeGroup)] + groups.map { region, title in
             var group = placementEditorValue(uiPlacements.editor(in: region.id), fallback: .pinned)
             group["id"] = .string(region.rawValue)
             group["title"] = .string(title)
@@ -611,6 +629,19 @@ final class AppController {
     }
 
     func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        if key == ConversationChromePlacement.region.id.rawValue {
+            let regionId = ConversationChromePlacement.region.id
+            switch choice {
+            case "retry": uiPlacements.retry()
+            case "restore": await uiPlacements.restoreDefaults(in: regionId)
+            default:
+                guard let item = ConversationChromePlacement(rawValue: id) else { return }
+                let visibility = UIPlacementVisibility(rawValue: choice)
+                guard visibility == .pinned || visibility == .hidden else { return }
+                await uiPlacements.edit(.setVisibility(visibility), entry: item.id, in: regionId)
+            }
+            return
+        }
         guard let region = SecondaryPlacementRegion(rawValue: key) else { return }
         let actions = region.actions(on: .mac)
         guard !actions.isEmpty else { return }
@@ -678,6 +709,7 @@ final class AppController {
 
     private func recommendationRegionTitle(_ id: UIPlacementRegionID) -> String {
         if id == ConversationHeaderPlacement.region.id { return l10n("Layout.Header") }
+        if id == ConversationChromePlacement.region.id { return l10n("Layout.ConversationBanners") }
         if id == MessageProcessBlock.regionID { return l10n("Layout.MessageBlocks") }
         switch id.rawValue {
         case SecondaryPlacementRegion.sidebarConversations.id.rawValue: return l10n("Layout.ConversationRows")
@@ -690,6 +722,9 @@ final class AppController {
     private func recommendationEntryTitle(_ id: UIPlacementID, in regionId: UIPlacementRegionID) -> String {
         if regionId == ConversationHeaderPlacement.region.id, id == ConversationHeaderPlacement.terminal.id {
             return l10n("Layout.Terminal")
+        }
+        if regionId == ConversationChromePlacement.region.id, id == ConversationChromePlacement.promptCacheNotice.id {
+            return l10n("Layout.Secondary.core/conversation.prompt-cache-notice")
         }
         if regionId == MessageProcessBlock.regionID {
             if id == MessageProcessBlock.answer.id { return l10n("Layout.AssistantReply") }

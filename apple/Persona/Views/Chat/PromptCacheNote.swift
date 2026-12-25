@@ -1,3 +1,4 @@
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 
@@ -25,6 +26,12 @@ struct PromptCacheNote: View {
     /// The expiry the clock has reached; the line shows only while it is the cache's current expiry.
     @State private var reached: Date?
     @State private var starting = false
+
+    /// Governed by `core/conversation.chrome` -> `core/conversation.prompt-cache-notice`: hidden by default,
+    /// shown only when explicitly pinned in the active projection.
+    static func isAllowed(by projection: UIPlacementProjection?) -> Bool {
+        ConversationChromePlacement.promptCacheNotice.shows(in: projection)
+    }
 
     init(key: SessionKey, cache: PromptCache, modelID: String?, compact: (() -> Bool)?, opened: @escaping (SessionKey) -> Void,
          catalog: @escaping @MainActor ([String]) async throws -> [String: ModelPrice?]) {
