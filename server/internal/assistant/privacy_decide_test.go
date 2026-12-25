@@ -34,15 +34,13 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.infoTagFails = true
 	f.mu.Unlock()
 	checks := platformtest.OutboundChecks{
-		Confirm:  s.confirmOutboundTo,
-		Mutate:   s.confirmCrossSpaceMutation,
-		Send:     s.toolConversationSend,
-		Action:   s.Action,
-		Pending:  s.pendingQuestions,
-		TagCalls: f.infoTagCalls,
-		Await:    func() (proto.Interaction, bool) { return awaitCard(s) },
-		Kept:     func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) },
-		Main:     func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
+		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, RunTool: s.runTool, Action: s.Action,
+		PlanConfirm: func(ctx context.Context, m, caller, tm, title, prompt string) bool {
+			p, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: "/code/gateway", Prompt: prompt}})
+			return p.ConfirmOutbound
+		},
+		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
+		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) }, Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
 	}
 	checks.CheckTagTimeout(t, ctx)
 
@@ -53,19 +51,19 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.mu.Unlock()
 	checks.CheckDescendant(t, ctx)
 	checks.CheckLocalTask(t, ctx, s.confirmOutbound, store.AddInfoCategories)
-	for slug, want := range map[string]TrackPolicy{"confirm": {ConfirmOutbound: true}, "redact": {Redact: true}, "restricted": {DenyMainRead: true}} {
-		if got := s.trackPolicy(ctx, slug); got != want {
-			t.Fatalf("track %s has unexpected policy %+v", slug, got)
-		}
-	}
+	checks.CheckTrackPolicies(t, func(slug string) (bool, bool, bool) {
+		p := s.trackPolicy(ctx, slug)
+		return p.ConfirmOutbound, p.Redact, p.DenyMainRead
+	})
 	platformtest.RegisterRelayReaders(t, ctx, s.guestSet, s.originSet, OriginExtension)
 	s.noteConversationSpaces(ctx, platformtest.RelayNotes())
-	checks.CheckHandoffs(t, ctx)
-	checks.CheckRelays(t, ctx)
-	checks.CheckOutwardContext(t, withOutwardReader(ctx))
+	checks.CheckHandoffsAndRelays(t, ctx, withOutwardReader(ctx))
 	stale := callerSpaceSnapshot{machine: "qa-machine", session: "qa-health-1", known: true, row: proto.Session{Space: "qa-plain"}}
 	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
 	checks.CheckPrivate(t, ctx, needsRecordingModule, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow)
+	checks.CheckInternalTaskWrites(t, ctx, withOutwardReader(ctx), func(id, origin, sup, sp, agM, agS string) {
+		putTodo(s, Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
+	})
 	checks.CheckTaskRelays(t, ctx, func(machine, sid, space, origin string) bool {
 		link := TodoSpace{MachineID: machine, Space: space}
 		putTodo(s, Todo{ID: sid, Origin: origin, Spaces: []TodoSpace{link}, Agents: []TodoAgent{{MachineID: machine, SessionID: sid}}})

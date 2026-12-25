@@ -10,10 +10,28 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const relayText = "Placeholder ID TEST-0001"
+const (
+	relayText    = "Placeholder ID TEST-0001"
+	opsKeyPrompt = "Ops cleanup: revoke the deprecated gateway api_key (redacted ***) in the password vault and remove the obsolete secret config."
+)
+
+func cardDest(target string) string {
+	return i18n.T(i18n.Default, "assistant-health.outbound_destination", i18n.Args{"target": target})
+}
+func cardContent(content string) string {
+	return i18n.T(i18n.Default, "assistant-health.outbound_content", i18n.Args{"content": content})
+}
+func cardTarget(key, name string) string {
+	return i18n.T(i18n.Default, "assistant-health.outbound_target_"+key, i18n.Args{"name": name})
+}
+func cardReasonPrefix() string {
+	return i18n.T(i18n.Default, "assistant-health.outbound_reason", i18n.Args{"reason": ""})
+}
+func cardCat(cat string) string { return i18n.T(i18n.Default, "assistant-health.outbound_cat_"+cat) }
 
 func RelayTracks() []db.Track {
 	return []db.Track{
@@ -120,15 +138,17 @@ func RelayLogicalIndex() map[[2]string]*db.LogicalConversation {
 // OutboundChecks exercises the real conversation tool and the gate behind its destination lookup.
 // The gate can see a stale destination even when a fresh tool lookup would refuse it earlier.
 type OutboundChecks struct {
-	Confirm  func(context.Context, string, string, string, string, bool, string, string, string, json.RawMessage) (bool, string, error)
-	Mutate   func(context.Context, string, proto.Session, string, string, string, json.RawMessage, string) error
-	Send     func(context.Context, string, json.RawMessage) (string, error)
-	Await    func() (proto.Interaction, bool)
-	Action   func(context.Context, assistantwire.Action) (assistantwire.ActionResult, error)
-	Kept     func(target, source, text string) bool
-	Main     func(*testing.T, string)
-	Pending  func() []proto.Interaction
-	TagCalls func() int
+	Confirm     func(context.Context, string, string, string, string, bool, string, string, string, json.RawMessage) (bool, string, error)
+	Mutate      func(context.Context, string, proto.Session, string, string, string, json.RawMessage, string) error
+	Send        func(context.Context, string, json.RawMessage) (string, error)
+	RunTool     func(context.Context, string, string, string, json.RawMessage) (string, error)
+	PlanConfirm func(context.Context, string, string, string, string, string) bool
+	Await       func() (proto.Interaction, bool)
+	Action      func(context.Context, assistantwire.Action) (assistantwire.ActionResult, error)
+	Kept        func(target, source, text string) bool
+	Main        func(*testing.T, string)
+	Pending     func() []proto.Interaction
+	TagCalls    func() int
 }
 
 func (c OutboundChecks) answer(t *testing.T, ctx context.Context, source, tool string, expired bool) {
@@ -179,30 +199,247 @@ func (c OutboundChecks) CheckLocalTask(t *testing.T, ctx context.Context,
 	if ok, _, err := confirm(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
 		t.Fatalf("local task: allowed=%v err=%v", ok, err)
 	}
-	if err := add(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
+	if err := add(ctx, db.InfoCategoryConversation, "qa-main", []string{"health", "finance", "legal_id"}, db.InfoCategoryByUser, ""); err != nil {
 		t.Fatal(err)
 	}
 }
 
+func (c OutboundChecks) CheckTrackPolicies(t *testing.T, policy func(string) (confirm, redact, denyMain bool)) {
+	t.Helper()
+	for slug, want := range map[string][3]bool{"confirm": {true, false, false}, "redact": {false, true, false}, "restricted": {false, false, true}} {
+		cf, rd, dm := policy(slug)
+		if [3]bool{cf, rd, dm} != want {
+			t.Fatalf("track %s policy = (%v,%v,%v), want %v", slug, cf, rd, dm, want)
+		}
+	}
+}
+
+func (c OutboundChecks) CheckHandoffsAndRelays(t *testing.T, ctx, outwardCtx context.Context) {
+	t.Helper()
+	c.CheckHandoffs(t, ctx)
+	c.CheckRelays(t, ctx)
+	c.CheckOutwardContext(t, outwardCtx)
+}
+
 func (c OutboundChecks) CheckHandoffs(t *testing.T, ctx context.Context) {
 	t.Helper()
-	for _, tc := range []struct{ source, machine, target, tool, text string }{
-		{"qa-main", "", "", "task_create", relayText},
-		{"qa-plain-1", "box", "stranger-agent", "agent_send", relayText},
-		{"qa-health-1", "box", "child-health", "agent_send", "Sleep duration 7h"},
-		{"qa-health-1", "", "", "task_create", "Sleep duration 7h"},
-		{"qa-main", "qa-machine", "qa-health-1", "a2a_send", relayText},
-		{"qa-main", "", "", "message_send", relayText},
+	destPrefix := cardDest("")
+	contentPrefix := cardContent("")
+	reasonPrefix := cardReasonPrefix()
+	legalCat := cardCat("legal_id")
+	for _, tc := range []struct {
+		source, machine, target, tool, text string
+		wantCard                            []string
+	}{
+		{"qa-main", "", "", "agent_start", relayText, []string{destPrefix, contentPrefix, relayText, reasonPrefix, legalCat}},
+		{"qa-plain-1", "box", "stranger-agent", "agent_send", relayText, []string{destPrefix, "stranger-agent", contentPrefix, relayText, reasonPrefix, legalCat}},
+		{"qa-health-1", "box", "child-health", "agent_send", "Sleep duration 7h", []string{destPrefix, "child-health", contentPrefix, "Sleep duration 7h", reasonPrefix, "health"}},
+		{"qa-health-1", "", "", "task_create", "Sleep duration 7h", []string{cardDest(cardTarget("todo", "summary")), contentPrefix, "Sleep duration 7h", reasonPrefix, "health"}},
+		{"qa-main", "qa-machine", "qa-health-1", "a2a_send", relayText, []string{destPrefix, "qa-health-1", contentPrefix, relayText, reasonPrefix, legalCat}},
+		{"qa-main", "", "", "message_send", opsKeyPrompt, []string{cardDest(i18n.T(i18n.Default, "assistant-health.outbound_target_message")), contentPrefix, opsKeyPrompt, reasonPrefix, legalCat}},
+		{"qa-main", "", "", "web_publish", opsKeyPrompt, []string{cardDest(cardTarget("web_publish", "summary")), contentPrefix, opsKeyPrompt, reasonPrefix, legalCat}},
+		{"qa-main", "", "", "page", relayText, []string{cardDest(cardTarget("page", "summary")), contentPrefix, relayText, reasonPrefix, legalCat}},
 	} {
 		done := make(chan bool, 1)
 		go func() {
 			allowed, outcome, err := c.Confirm(ctx, "qa-machine", tc.source, tc.machine, tc.target, false, tc.tool, tc.text, "summary", nil)
 			done <- !allowed && err == nil && outcome == proto.OutcomeDeclined
 		}()
-		c.answer(t, ctx, tc.source, tc.tool, false)
+		c.answerWith(t, ctx, tc.source, tc.tool, false, tc.wantCard...)
 		if !<-done {
 			t.Fatalf("expected a declined transfer for %+v", tc)
 		}
+	}
+}
+
+func (c OutboundChecks) answerWith(t *testing.T, ctx context.Context, source, tool string, expired bool, wants ...string) {
+	t.Helper()
+	card, got := c.Await()
+	if !got || !card.OwnerProposal || card.ToolName != tool || card.SessionID != source || card.ExpiresAt.Sub(card.CreatedAt) != 15*time.Minute {
+		t.Fatalf("expected a 15 minute owner proposal for %s from %s, got %+v", tool, source, card)
+	}
+	for _, want := range wants {
+		if !strings.Contains(card.Summary, want) {
+			t.Fatalf("card for %s from %s missing %q:\n%s", tool, source, want, card.Summary)
+		}
+	}
+	if !strings.Contains(card.Reason, "(") || strings.Contains(card.Reason, relayText) {
+		t.Fatalf("card reason for %s from %s must carry non-sensitive enum token without body text: %q", tool, source, card.Reason)
+	}
+	answer := json.RawMessage(`{"allow":false}`)
+	if expired {
+		answer, _ = json.Marshal(proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired})
+	}
+	if _, err := c.Action(ctx, assistantwire.Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// CheckInternalTaskWrites verifies that owned internal task/to-do mutations stay inside the privacy
+// boundary across non-isolated spaces while isolated spaces, guests, outward readers, private turns,
+// cross-supervisor/cross-manager tasks, and supervision transfers still require owner confirmation.
+func (c OutboundChecks) CheckInternalTaskWrites(t *testing.T, ctx context.Context, outwardCtx context.Context,
+	seed func(id, origin, supervisor, space, agentMachine, agentSession string)) {
+	t.Helper()
+	c.Main(t, "qa-main") // CheckRelays tests temporary Main overrides; restore main before internal-write checks.
+	seed("todo-main-owned", "qa-main", "", "", "", "")
+	seed("todo-main-supervised", "other", "qa-main", "", "", "")
+	seed("todo-plain-owned", "qa-plain-1", "", "", "", "")
+	seed("todo-other-owned", "other", "", "", "", "")
+	seed("todo-other-supervised", "qa-main", "other", "", "", "")
+	seed("todo-health-owned", "qa-health-1", "", "health", "", "")
+	seed("todo-restricted-owned", "restricted", "", "restricted", "", "")
+	seed("todo-unowned", "", "", "", "", "")
+	seed("todo-foreign-agent", "qa-main", "", "", "qa-machine", "foreign")
+
+	// 1. Owned/supervised internal task create & writes in main (even with accumulated legal_id) and plain space pass without cards or model calls.
+	for _, tc := range []struct {
+		caller, targetMachine, tool, todoID string
+		args                                map[string]any
+	}{
+		{"qa-main", "", "task_create", "", map[string]any{"title": "Follow up", "notes": relayText}},
+		{"qa-plain-1", "", "task_create", "", map[string]any{"title": "Space note", "notes": relayText}},
+		{"qa-main", "", "todo_create", "", map[string]any{"title": "Own todo", "direction_id": "qa-main", "notes": relayText}},
+		{"qa-main", "qa-machine", "agent_start", "", map[string]any{"prompt": opsKeyPrompt}},
+		{"qa-main", "box", "agent_start", "", map[string]any{"prompt": opsKeyPrompt}},
+		{"qa-plain-1", "box", "agent_start", "", map[string]any{"prompt": opsKeyPrompt}},
+		{"qa-main", "", "task_update", "todo-main-owned", map[string]any{"id": "todo-main-owned", "notes": relayText, "waiting_on": "review"}},
+		{"qa-main", "", "task_update", "todo-main-supervised", map[string]any{"id": "todo-main-supervised", "notes": relayText}},
+		{"qa-plain-1", "", "task_update", "todo-plain-owned", map[string]any{"id": "todo-plain-owned", "notes": relayText}},
+		{"qa-main", "", "task_gates", "todo-main-owned", map[string]any{"id": "todo-main-owned", "action": "add", "target": relayText}},
+		{"qa-main", "", "task_links", "todo-main-owned", map[string]any{"id": "todo-main-owned", "action": "add", "link": map[string]any{"url": "https://example.com/1", "title": relayText}}},
+		{"qa-main", "", "task_decisions", "todo-main-owned", map[string]any{"id": "todo-main-owned", "action": "record", "question": "Q", "choice": relayText}},
+		{"qa-main", "", "task_external_run", "todo-main-owned", map[string]any{"id": "todo-main-owned", "action": "link", "run": map[string]any{"summary": relayText}}},
+		{"qa-main", "", "todo_update", "todo-main-owned", map[string]any{"id": "todo-main-owned", "notes": relayText}},
+		{"qa-main", "", "todo_complete", "todo-main-owned", map[string]any{"id": "todo-main-owned"}},
+		{"qa-main", "", "todo_reopen", "todo-main-owned", map[string]any{"id": "todo-main-owned"}},
+		{"qa-main", "", "todo_workspace", "todo-main-owned", map[string]any{"id": "todo-main-owned", "action": "prepare"}},
+		{"qa-main", "", "todo_repositories_set", "todo-main-owned", map[string]any{"id": "todo-main-owned"}},
+		{"qa-main", "", "todo_repository_links_set", "todo-main-owned", map[string]any{"id": "todo-main-owned"}},
+		{"qa-main", "", "todo_repository_links_add", "todo-main-owned", map[string]any{"id": "todo-main-owned"}},
+	} {
+		t.Run("allow_"+tc.caller+"_"+tc.tool+"_"+tc.todoID, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.args)
+			before := c.TagCalls()
+			ok, outcome, err := c.Confirm(ctx, "qa-machine", tc.caller, tc.targetMachine, "", false, tc.tool, string(raw), "Owned task", raw)
+			if err != nil || !ok || outcome != "" || c.TagCalls() != before || len(c.Pending()) != 0 {
+				t.Fatalf("internal %s from %s on %s: ok=%v outcome=%q err=%v tagDelta=%d pending=%d",
+					tc.tool, tc.caller, tc.todoID, ok, outcome, err, c.TagCalls()-before, len(c.Pending()))
+			}
+		})
+	}
+	t.Run("allow_main_same_space_conversation_send_with_categories", func(t *testing.T) {
+		raw, _ := json.Marshal(map[string]any{"id": "other", "text": relayText, "wake": false})
+		before := c.TagCalls()
+		out, err := c.Send(ctx, "qa-main", raw)
+		if err != nil || !strings.Contains(out, "without waking it") || c.TagCalls() != before || len(c.Pending()) != 0 || !c.Kept("other", "qa-main", relayText) {
+			t.Fatalf("same-space main conversation_send with accumulated categories: out=%q err=%v tagDelta=%d pending=%d", out, err, c.TagCalls()-before, len(c.Pending()))
+		}
+	})
+	// Own-computer task_plan, agent_start, and agent_send from a long main conversation with accumulated categories
+	// (len(cats) > 0) dispatching ops key-revocation text must never raise privacy cards or invoke the tagging model.
+	t.Run("allow_own_computer_agent_dispatch_with_categories", func(t *testing.T) {
+		for _, tc := range []struct{ caller, machine string }{
+			{"qa-main", "qa-machine"},
+			{"qa-main", "box"},
+			{"qa-plain-1", "box"},
+		} {
+			before := c.TagCalls()
+			if c.PlanConfirm(ctx, "qa-machine", tc.caller, tc.machine, "Revoke deprecated key", opsKeyPrompt) || c.TagCalls() != before || len(c.Pending()) != 0 {
+				t.Fatalf("task_plan from %s to own machine %s should not require privacy confirm (tagDelta=%d pending=%d)", tc.caller, tc.machine, c.TagCalls()-before, len(c.Pending()))
+			}
+		}
+		for _, targetMachine := range []string{"qa-machine", "box"} {
+			startArgs, _ := json.Marshal(map[string]any{"machine": targetMachine, "cwd": "/code/gateway", "prompt": opsKeyPrompt})
+			before := c.TagCalls()
+			if out, err := c.RunTool(ctx, "qa-machine", "qa-main", "agent_start", startArgs); err != nil || strings.Contains(out, "declined") || c.TagCalls() != before || len(c.Pending()) != 0 {
+				t.Fatalf("agent_start from main with categories to own machine %s: out=%q err=%v tagDelta=%d pending=%d", targetMachine, out, err, c.TagCalls()-before, len(c.Pending()))
+			}
+		}
+		sendArgs, _ := json.Marshal(map[string]any{"machine": "box", "session_id": "stranger-agent", "text": opsKeyPrompt})
+		before := c.TagCalls()
+		if out, err := c.RunTool(ctx, "qa-machine", "qa-main", "agent_send", sendArgs); err != nil || strings.Contains(out, "declined") || c.TagCalls() != before || len(c.Pending()) != 0 {
+			t.Fatalf("agent_send from main with categories to own machine worker: out=%q err=%v tagDelta=%d pending=%d", out, err, c.TagCalls()-before, len(c.Pending()))
+		}
+	})
+	t.Run("block_isolated_and_guest_task_plan", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, caller, target string
+			callCtx              context.Context
+		}{
+			{"health", "qa-health-1", "box", ctx},
+			{"confirm", "confirm", "box", ctx},
+			{"unregistered", "unregistered", "box", ctx},
+			{"guest", "guest", "box", ctx},
+			{"outward_session", "outward", "box", ctx},
+			{"outward_ctx", "qa-main", "box", outwardCtx},
+			{"private_just_me", "private", "box", ctx},
+		} {
+			if !c.PlanConfirm(tc.callCtx, "qa-machine", tc.caller, tc.target, "Revoke deprecated key", opsKeyPrompt) {
+				t.Fatalf("task_plan for %s must stay privacy-gated", tc.name)
+			}
+		}
+	})
+
+	// 2. Protected boundaries MUST still raise an OwnerProposal card with destination, content, and privacy reason.
+	todoDest := cardDest(cardTarget("todo", "Protected task"))
+	agentDestPrefix := cardDest(cardTarget("agent", ""))
+	contentPrefix := cardContent("")
+	reasonPrefix := cardReasonPrefix()
+	legalCat := cardCat("legal_id")
+	unknownReason := i18n.T(i18n.Default, "assistant-health.outbound_reason_unknown_space")
+	for _, tc := range []struct {
+		name, machine, caller, tool string
+		callCtx                     context.Context
+		args                        map[string]any
+		wants                       []string
+	}{
+		{"health_own_task_update", "qa-machine", "qa-health-1", "task_update", ctx, map[string]any{"id": "todo-health-owned", "notes": "Checkup prep"}, []string{todoDest, cardContent("notes: Checkup prep"), reasonPrefix, "health"}},
+		{"confirm_space_task_create", "qa-machine", "confirm", "task_create", ctx, map[string]any{"title": "Confirm task", "notes": "Note"}, []string{todoDest, contentPrefix, reasonPrefix, "confirm"}},
+		{"unregistered_space_task_create", "qa-machine", "unregistered", "task_create", ctx, map[string]any{"title": "Unknown", "notes": "Note"}, []string{todoDest, reasonPrefix, unknownReason}},
+		{"main_edits_health_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-health-owned", "notes": relayText}, []string{todoDest, cardContent("notes: " + relayText), reasonPrefix, legalCat}},
+		{"main_edits_restricted_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-restricted-owned", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"main_edits_other_owned_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-other-owned", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"main_edits_other_supervised_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-other-supervised", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"main_edits_unowned_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-unowned", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"main_edits_foreign_manager_agent_task", "qa-machine", "qa-main", "task_update", ctx, map[string]any{"id": "todo-foreign-agent", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"guest_task_create", "qa-machine", "guest", "task_create", ctx, map[string]any{"title": "Guest", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"outward_session_task_create", "qa-machine", "outward", "task_create", ctx, map[string]any{"title": "Outward", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"outward_ctx_task_update", "qa-machine", "qa-main", "task_update", outwardCtx, map[string]any{"id": "todo-main-owned", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"private_just_me_task_create", "qa-machine", "private", "task_create", ctx, map[string]any{"title": "Private", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"foreign_manager_task_create", "qa-machine", "foreign", "task_create", ctx, map[string]any{"title": "Foreign", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"spoofed_machine_task_update", "rogue-box", "qa-main", "task_update", ctx, map[string]any{"id": "todo-main-owned", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"lark_topic_todo_create", "qa-machine", "qa-main", "todo_create", ctx, map[string]any{"title": "Topic", "topic_message_id": "om_1", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"cross_direction_todo_create", "qa-machine", "qa-main", "todo_create", ctx, map[string]any{"title": "Other dir", "direction_id": "other", "notes": relayText}, []string{todoDest, reasonPrefix, legalCat}},
+		{"transfer_supervision_todo_update", "qa-machine", "qa-main", "todo_update", ctx, map[string]any{"id": "todo-main-owned", "direction_id": "other", "transfer_supervision": true, "notes": relayText}, []string{todoDest, contentPrefix, relayText, reasonPrefix, legalCat}},
+		{"health_local_agent_start", "qa-machine", "qa-health-1", "agent_start", ctx, map[string]any{"prompt": "Checkup summary"}, []string{agentDestPrefix, reasonPrefix, "health"}},
+		{"guest_local_agent_start", "qa-machine", "guest", "agent_start", ctx, map[string]any{"prompt": opsKeyPrompt}, []string{agentDestPrefix, reasonPrefix, legalCat}},
+		{"unknown_machine_agent_start", "qa-machine", "qa-main", "agent_start", ctx, map[string]any{"prompt": opsKeyPrompt, "target_machine": "member-hub"}, []string{agentDestPrefix, reasonPrefix, legalCat}},
+	} {
+		t.Run("block_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.args)
+			text := relayText
+			targetMachine := ""
+			if tc.tool == "task_update" {
+				text = string(raw)
+			} else if tc.tool == "todo_update" {
+				text = ""
+			} else if tc.tool == "agent_start" {
+				targetMachine = tc.machine
+				if tm, ok := tc.args["target_machine"].(string); ok {
+					targetMachine = tm
+				}
+			}
+			done := make(chan bool, 1)
+			go func() {
+				allowed, outcome, err := c.Confirm(tc.callCtx, tc.machine, tc.caller, targetMachine, "", false, tc.tool, text, "Protected task", raw)
+				done <- !allowed && err == nil && outcome == proto.OutcomeDeclined
+			}()
+			c.answerWith(t, ctx, tc.caller, tc.tool, false, tc.wants...)
+			if !<-done {
+				t.Fatalf("expected declined confirmation for %s", tc.name)
+			}
+		})
 	}
 }
 

@@ -290,7 +290,25 @@ func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t T
 	})
 }
 func liveAssistant(row proto.Session, manager string) bool {
-	return row.Assistant && !row.IsDeleted() && !row.HiddenByDirectory() && (row.Manager == "" || row.Manager == manager)
+	return outboundonce.LiveAssistant(row, manager)
+}
+
+func (s *Service) callerPorts(ctx context.Context, machine, self string, useDirection bool) outboundonce.CallerPorts {
+	cfg := s.settings(ctx)
+	home := cfg.MachineID
+	if useDirection {
+		home = cmp.Or(s.directionMachine(ctx, cfg, self), home)
+	}
+	if s.isMain(ctx, self) {
+		home = cfg.mainRouteMachine()
+	}
+	return outboundonce.NewCallerPorts(s.id, home, machine, self, isOutwardReader(ctx), s.canonical,
+		func(h, sid string) bool { return s.outwardReader(ctx, h, sid) },
+		func(h, sid string) (proto.Session, bool) { return s.session(ctx, h, sid) },
+		func(h, sid string) bool {
+			_, g, err := s.guestOf(ctx, h, sid)
+			return err != nil || g || s.meetingHooks().JustMeNow(h, sid)
+		})
 }
 
 // internalAgentSendSafe enforces the shared hard safety preconditions required before ANY agent_send or
@@ -301,80 +319,20 @@ func liveAssistant(row proto.Session, manager string) bool {
 //   - caller and target share the same non-isolated, non-redacting space (checked via live session, selfPolicy,
 //     noted conversation spaces, and any open task's todoPolicy)
 func (s *Service) internalAgentSendSafe(ctx context.Context, machine, self string, target Device, agent proto.Session) (proto.Session, bool) {
-	if !s.supervises(ctx, self) || target.ID == "" || agent.SessionID == "" {
-		return proto.Session{}, false
-	}
-	cfg := s.settings(ctx)
-	home := cfg.MachineID
-	if s.isMain(ctx, self) {
-		home = cfg.mainRouteMachine()
-	}
-	home = s.canonical(home)
-	if home == "" || machine != "" && s.canonical(machine) != home {
-		return proto.Session{}, false
-	}
-	if isOutwardReader(ctx) || s.outwardReader(ctx, home, self) {
-		return proto.Session{}, false
-	}
-	source, known := s.session(ctx, home, self)
-	if !known || !liveAssistant(source, s.id) {
-		return proto.Session{}, false
-	}
-	if _, guest, err := s.guestOf(ctx, home, self); err != nil || guest || s.meetingHooks().JustMeNow(home, self) {
-		return proto.Session{}, false
-	}
-	targetID := s.canonical(target.ID)
-	if targetID == "" {
-		return proto.Session{}, false
-	}
-	if _, ok := s.device(ctx, targetID); !ok {
-		return proto.Session{}, false
-	}
-	liveTarget, targetKnown := s.session(ctx, targetID, agent.SessionID)
-	if !targetKnown || liveTarget.Assistant || liveTarget.IsDeleted() || liveTarget.HiddenByDirectory() {
-		return proto.Session{}, false
-	}
-	if liveTarget.Manager != "" && liveTarget.Manager != s.id {
-		return proto.Session{}, false
-	}
-	if liveTarget.SourceKind == proto.SourceRuntime && !liveTarget.StartedByPersona {
-		return proto.Session{}, false
-	}
-	if _, guest, err := s.guestOf(ctx, targetID, liveTarget.SessionID); err != nil || guest || s.meetingHooks().JustMeNow(targetID, liveTarget.SessionID) {
-		return proto.Session{}, false
-	}
-	sourceSpace := runSpace(source)
-	targetSpace := runSpace(liveTarget)
-	if sourceSpace != targetSpace || spaceOf(source) != spaceOf(liveTarget) {
-		return proto.Session{}, false
-	}
-	if policy := s.trackPolicy(ctx, sourceSpace); policy.ConfirmOutbound || policy.Redact {
-		return proto.Session{}, false
-	}
-	if selfPol := s.selfPolicy(ctx, self); selfPol.ConfirmOutbound || selfPol.Redact {
-		return proto.Session{}, false
-	}
-	noted, err := s.readNotedSpaces(ctx, []string{self, liveTarget.SessionID})
-	if err != nil {
-		return proto.Session{}, false
-	}
-	for _, sid := range []string{self, liveTarget.SessionID} {
-		if pol := s.trackPolicy(ctx, noted[sid]); pol.ConfirmOutbound || pol.Redact {
-			return proto.Session{}, false
-		}
-	}
-	if s.ensureTodosLoaded(ctx) != nil {
-		return proto.Session{}, false
-	}
-	if task, open := s.openTodoOfAgent(targetID, liveTarget.SessionID); open && s.todoPolicyBlocked(ctx, home, task) {
-		return proto.Session{}, false
-	}
-	if target.ID != targetID {
-		if task, open := s.openTodoOfAgent(target.ID, liveTarget.SessionID); open && s.todoPolicyBlocked(ctx, home, task) {
-			return proto.Session{}, false
-		}
-	}
-	return liveTarget, true
+	return outboundonce.CheckInternalAgentSend(outboundonce.NewAgentSendPorts(
+		s.callerPorts(ctx, machine, self, true), s.supervises(ctx, self), target.ID, agent.SessionID,
+		func(id string) bool { d, ok := s.device(ctx, id); return ok && d.Kind != "hub" },
+		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmOutbound || p.Redact },
+		func() bool { p := s.selfPolicy(ctx, self); return p.ConfirmOutbound || p.Redact },
+		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
+		func(home, m, sid string) bool {
+			if s.ensureTodosLoaded(ctx) != nil {
+				return true
+			}
+			task, open := s.openTodoOfAgent(m, sid)
+			return open && s.todoPolicyBlocked(ctx, home, task)
+		},
+	))
 }
 
 // ownedAgentFollowUp relies on the active task and live source, not the proposed message or a caller snapshot.
@@ -508,72 +466,93 @@ func (s *Service) confirmOutbound(ctx context.Context, machine, self, tool, text
 func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, summary string, input json.RawMessage) (allowed bool, outcome string, err error) {
 	return s.confirmOutboundHandoff(ctx, machine, self, targetMachine, targetSession, newDescendant, nil, tool, text, summary, input)
 }
-func (s *Service) outboundAllowed(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, space string, known bool) bool {
-	boundary := privacy.BoundaryOutside()
-	// Empty targets are outside by default. Only local task storage and a verified
-	// managed workspace have an implicit destination on the same machine.
-	local := (tool == "task_create" && targetMachine == "" || (tool == "agent_start" || tool == "todo_create") && targetMachine == machine) && targetSession == "" && space == "" && known && machine != "" && s.isAssistantConversation(ctx, machine, self)
-	if tool == "a2a_send" && targetMachine != "" && targetSession != "" && !newDescendant {
-		local = s.sameOwnerInternalAgentSend(ctx, machine, self, Device{ID: targetMachine}, proto.Session{SessionID: targetSession})
-	}
-	if local && !s.sessionSpacePolicyBlocked(ctx, machine, self) && s.custodyBoundaryInside(ctx, machine, self, "", "", true, tool) {
-		cats, _, ok := infoTagOf(s).CategoryStateIn(ctx, self, space, known)
-		if ok && len(cats) == 0 && !s.infoTagWaiting.Has(self) {
-			boundary = privacy.BoundaryInside()
+
+// internalTodoCallerSafe verifies that conversation self is a live same-manager non-isolated caller.
+func (s *Service) internalTodoCallerSafe(ctx context.Context, machine, self, space string, known bool) (string, bool) {
+	return outboundonce.VerifyTodoCaller(outboundonce.NewTodoCallerPorts(
+		s.callerPorts(ctx, machine, self, true), space, known,
+		func(home string) bool { return s.sessionSpacePolicyBlocked(ctx, home, self) },
+		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmOutbound || p.Redact },
+		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer() },
+	))
+}
+
+// internalTodoOwned verifies that taskID exists, is non-isolated under this manager, and is owned or supervised by self.
+func (s *Service) internalTodoOwned(ctx context.Context, home, self, space, taskID string) bool {
+	t, found, err := s.todo(ctx, taskID)
+	toMain := space == ""
+	var snap outboundonce.TodoTargetSnapshot
+	if taskID != "" && err == nil && found {
+		agents := make([][2]string, len(t.Agents))
+		for i, ag := range t.Agents {
+			agents[i] = [2]string{ag.MachineID, ag.SessionID}
 		}
+		snap = outboundonce.NewTodoTargetSnapshot(true, s.todoPolicyBlocked(ctx, home, t, toMain), t.Origin, supervisorOf(t), t.DirectionID, t.ConversationID, s.governsSpaceTask(ctx, self, t), agents)
 	}
-	if s.custodyBoundaryInside(ctx, machine, self, targetMachine, targetSession, newDescendant, tool) {
+	return outboundonce.VerifyTodoOwned(outboundonce.NewTodoOwnedPorts(
+		s.id, home, self, toMain, snap, s.canonical,
+		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
+		func(h, sid string, tm bool) bool { return s.sessionSpacePolicyBlocked(ctx, h, sid, tm) },
+		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
+		func(sp string, tm bool) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(tm) },
+	))
+}
+
+// outboundVerdict classifies the call boundary through outboundonce.BoundaryInside and preserves matched categories.
+func (s *Service) outboundVerdict(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, space string, known bool, input json.RawMessage) outboundonce.PrivacyOutcome {
+	boundary := privacy.BoundaryOutside()
+	var home string
+	var callerChecked, callerSafe bool
+	checkCaller := func() bool {
+		if !callerChecked {
+			home, callerSafe = s.internalTodoCallerSafe(ctx, machine, self, space, known)
+			callerChecked = true
+		}
+		return callerSafe
+	}
+	in := outboundonce.NewBoundaryInput(machine, self, targetMachine, targetSession, newDescendant, tool, space, known, input)
+	if outboundonce.BoundaryInside(in, outboundonce.NewBoundaryPorts(
+		checkCaller,
+		func(id string) bool { return checkCaller() && s.internalTodoOwned(ctx, home, self, space, id) },
+		func(id string) bool { d, ok := s.device(ctx, s.canonical(id)); return ok && d.Kind != "hub" },
+		func() bool {
+			return s.sameOwnerInternalAgentSend(ctx, machine, self, Device{ID: targetMachine}, proto.Session{SessionID: targetSession})
+		},
+		func() bool {
+			return s.custodyBoundaryInside(ctx, machine, self, targetMachine, targetSession, newDescendant, tool)
+		},
+	)) {
 		boundary = privacy.BoundaryInside()
 	}
-	verdict, _ := s.privacyDecide(ctx, text, self, space, boundary)
+	verdict, info := s.privacyDecide(ctx, text, self, space, boundary)
 	unverifiedMainRelay := !known && tool == "conversation_send" && s.isMain(ctx, targetSession)
-	return verdict.Allows() && !unverifiedMainRelay
+	return outboundonce.NewPrivacyOutcome(verdict.Allows() && !unverifiedMainRelay, info.Categories, info.Known)
 }
 
 // A new desktop assignment needs the owner's decision even for ordinary text. Use the same
 // card, exact-proposal cache and live source checks when privacy also requires confirmation.
 func (s *Service) confirmOutboundHandoff(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, desktop *proto.Session, tool, text, summary string, input json.RawMessage) (allowed bool, outcome string, err error) {
-	space, known := s.selfSpace(ctx, self)
-	if _, ok := ctx.Value(ownerConfirmedKey{}).(bool); ok && desktop == nil && known && !s.trackPolicy(ctx, space).ConfirmOutbound {
-		return true, "", nil // fresh confirmation covers these words, never an isolated track boundary
-	}
-	if desktop == nil && s.outboundAllowed(ctx, machine, self, targetMachine, targetSession, newDescendant, tool, text, space, known) {
-		return true, "", nil
-	}
-	home := machine
-	if home == "" && self != "" {
-		home = s.directionMachine(ctx, s.settings(ctx), self)
-	}
-	wasPresent := false
-	if self != "" && home != "" {
-		_, wasPresent = s.session(ctx, home, self)
-	}
-	proposal := outboundonce.NewProposal(self, tool, text, summary, input, desktop)
-	return s.outbound.ConfirmProposal(ctx, proposal, space, cardSecretForm, targetMachine, targetSession, func() (bool, string, error) {
-		l := s.lang(ctx)
-		ix := proposal.Permission("ix_"+randomHex(6), home, l, s.outboundSummary(ctx, l, space, summary), desktop != nil && (!known || s.trackPolicy(ctx, space).ConfirmOutbound))
-		if c, ok := s.session(ctx, home, self); ok {
-			ix.Cwd = c.Cwd
-		}
-		r, err := s.ask(withCard(ctx, cardSecretForm), ix)
-		if err != nil {
-			return false, "", err
-		}
-		if !validInternalAnswer(ix, r) {
-			return false, r.Outcome(), nil
-		}
-		if self != "" && home != "" {
-			// Re-check live source membership before caching the approval, not a caller snapshot captured before the wait.
-			if row, present := s.session(ctx, home, self); present {
-				if spaceOf(row) != space {
-					return false, proto.OutcomeUnanswered, nil
-				}
-			} else if wasPresent || known {
-				return false, proto.OutcomeUnanswered, nil
-			}
-		}
-		return true, r.Outcome(), nil
-	})
+	ownerOK, _ := ctx.Value(ownerConfirmedKey{}).(bool)
+	req := outboundonce.NewHandoffRequest(machine, self, targetMachine, targetSession, newDescendant, desktop, tool, text, summary, input, ownerOK, cardSecretForm)
+	return s.outbound.ConfirmHandoff(ctx, req, outboundonce.NewHandoffPorts(
+		func() (string, bool) { return s.selfSpace(ctx, self) },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).ConfirmOutbound },
+		func(sp string) ([]string, bool) { return s.trackFloor(ctx, sp) },
+		func() string { return s.directionMachine(ctx, s.settings(ctx), self) },
+		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
+		func(tm, ts string) string {
+			return outboundonce.ResolveTargetLabel(tm, ts, s.canonical, func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) }, func(m string) string { d, _ := s.device(ctx, m); return d.Name })
+		},
+		func(nt, sp string, kn bool) outboundonce.PrivacyOutcome {
+			return s.outboundVerdict(ctx, machine, self, targetMachine, targetSession, newDescendant, tool, nt, sp, kn, input)
+		},
+		func() i18n.Lang { return s.lang(ctx) },
+		func() string { return "ix_" + randomHex(6) },
+		func(ix proto.Interaction) (proto.Resolution, error) { return s.ask(withCard(ctx, cardSecretForm), ix) },
+		validInternalAnswer,
+		s.logf,
+	))
 }
 
 // outboundNotDone is what a tool tells the model when confirmOutbound did not let it go (outcome: how its card ended):
@@ -594,15 +573,6 @@ type ownerConfirmedKey struct{}
 // ownerConfirmed is ctx for a tool call whose words the owner just confirmed.
 func ownerConfirmed(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownerConfirmedKey{}, true)
-}
-
-// outboundSummary is what the phone is asked before a hand-off of what (said as summary) from track space: as the
-// health space always asked for a track whose default categories carry health, else as for any sensitive content.
-func (s *Service) outboundSummary(ctx context.Context, l i18n.Lang, space, what string) string {
-	if floor, _ := s.trackFloor(ctx, space); slices.Contains(floor, categoryHealth) {
-		return i18n.T(l, "assistant-health.outbound", i18n.Args{"what": what})
-	}
-	return i18n.T(l, "assistant-health.sensitive_outbound", i18n.Args{"what": what})
 }
 
 func (s *Service) Claimed(ctx context.Context) bool { return s.healthClaimed(ctx) }

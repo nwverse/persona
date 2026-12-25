@@ -967,9 +967,18 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for _, t := range tasks {
 		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
 	}
-	space, _ := s.selfSpace(ctx, sessionID)
+	space, known := s.selfSpace(ctx, sessionID)
 	boundary := privacy.BoundaryOutside()
-	if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
+	ownTargets := true
+	for _, t := range tasks {
+		if t.Machine != "" {
+			if d, ok := s.machineByName(ctx, t.Machine); ok && d.Kind == "hub" {
+				ownTargets = false
+				break
+			}
+		}
+	}
+	if known && ownTargets && !s.sessionSpacePolicyBlocked(ctx, machine, sessionID) && s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
