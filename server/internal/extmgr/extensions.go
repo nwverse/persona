@@ -752,6 +752,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
+	h.reconcileClaimedModuleEvidenceAfterLoad(ctx)
 	// Adopt the host and proxy before either program can ask for a credential.
 	h.migrateGitHubConfig(ctx)
 	reg.OnChange = ps.changed
@@ -1069,6 +1070,9 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.forgetWriteApproval(ctx, c.Old.Record.StorageKey())
 		ps.h.extensionUpgrades().forget(ctx, c.Old.Record.StorageKey()) // installed again later, it starts afresh (extension_autoupgrade.go)
+	}
+	if c.Kind == "upgraded" && ps.h != nil && p != nil {
+		ps.h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, c.Actor)
 	}
 	if (c.Kind == "upgraded" || c.Kind == "renamed") && c.Old != nil && p != nil && p.Record.Source == extension.SourceInstalled {
 		from, to := c.Old.Record.Version, p.Record.Version

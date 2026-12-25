@@ -51,7 +51,7 @@ val Session.isStoppedAgent: Boolean
 
 /** Whether the chat's ⋯ offers to bring [session] back in a terminal on [machine]. */
 fun terminalResume(session: Session?, machine: Machine?): TerminalResume {
-    if (session == null || session.assistant || session.starting) return TerminalResume.Hidden
+    if (session == null || session.unlisted || session.assistant || session.starting) return TerminalResume.Hidden
     if (session.status != "offline" && session.status != "interrupted") return TerminalResume.Hidden
     val agentRow = (session.sourceKind.isNullOrEmpty() || session.sourceKind == "codex_history") &&
         (session.agent.isNullOrEmpty() || session.agent == "claude" || session.agent == "codex" || session.agent == "traex")
@@ -109,13 +109,16 @@ fun canComposeSession(
 }
 
 /**
- * Builds the `POST /api/v1/sessions` resume request for a stopped Agent (#40706), forwarding any stopped-Claude
- * permission mode, requested model, or effort changes saved before resume.
+ * Builds the `POST /api/v1/sessions` resume request for a stopped Agent (#40706), prioritizing any queued
+ * `pending_permission_mode` over legacy `bypassPending` and stale effective `permissionMode`
+ * (docs/protocol/protocol.md "Session mode changes"), alongside saved model or effort changes.
  */
 fun stoppedResumeStartRequest(session: Session): AgentStartRequest {
+    val pendingPermissionMode = session.pendingPermissionMode?.trim()?.takeIf(String::isNotBlank)
     val permissionMode = when {
+        pendingPermissionMode != null -> pendingPermissionMode
         session.bypassPending -> "bypassPermissions"
-        else -> session.permissionMode?.takeIf(String::isNotBlank)
+        else -> session.permissionMode?.trim()?.takeIf(String::isNotBlank)
     }
     val model = session.pendingSwitch?.model?.takeIf(String::isNotBlank)
         ?: session.requestedModel?.takeIf(String::isNotBlank)

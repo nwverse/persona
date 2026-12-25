@@ -709,13 +709,9 @@ func (h *Hub) proxy(method string, params func(*http.Request) any) http.HandlerF
 	})
 }
 
-func (h *Hub) formatHTTPItems(r *http.Request, m *Machine, rows []proto.Item, latestPage bool) []proto.Item {
+func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	lang := h.requestLang(r)
-	if latestPage {
-		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows)
-	}
-	return clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout),
-		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
+	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
 // markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
@@ -814,6 +810,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	defer h.enterForegroundRead(m)()
+	sid := r.PathValue("sid")
+	key, session := m.cacheSession(sid)
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
@@ -831,12 +829,10 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		telemetry.ItemsRead(r.Context(), "user_inputs", sessioncache.AnswerNotCacheable.String())
+		telemetry.ItemsRead(r.Context(), "user_inputs", h.sessionCache.ObserveIndexHistory(key, session, index.History).String())
 		writeJSON(w, index)
 		return
 	}
-	sid := r.PathValue("sid")
-	key, session := m.cacheSession(sid)
 	cacheQuery := sessioncache.QueryFrom(q)
 	res, cached := h.sessionCache.Answer(key, session, cacheQuery, !m.reachable())
 	if !cached.Served() {
@@ -863,7 +859,11 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), hasNewer)
 	}
 	latestPage := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
-	res.SetItems(h.formatHTTPItems(r, m, res.Items(), latestPage))
+	rows := res.Items()
+	if latestPage {
+		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows)
+	}
+	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
 	allowBind := latestPage && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
 	h.ttft.Annotate(m.cfg.ID, sid, res.Items(), allowBind)
@@ -952,7 +952,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	// MarkItem reads the node's unlocalized page. Run the client projection once over the final item so a settled
 	// Chinese notice is translated and compatibility rewriting still applies.
-	full.Item = h.formatHTTPItems(r, m, []proto.Item{it}, false)[0]
+	full.Item = h.formatHTTPItems(r, []proto.Item{it})[0]
 	writeItemsJSON(w, full)
 }
 
@@ -2281,11 +2281,9 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
 	type form struct {
-		lang             i18n.Lang
-		lazy             bool
-		markdownCloseout bool
-		ring             bool // draws ```persona-card rings (card_compat.go)
-		toolViews        bool // draws Item.ToolViews / Fold.ToolViews (proto.FeatureToolViews)
+		lang  i18n.Lang
+		lazy  bool
+		draws transcripttext.Draws
 	}
 	// Serialize item batches while their frames are built outside the registry lock.
 	key := [2]string{machineID, sessionID}
@@ -2299,9 +2297,8 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 		canonical bool
 	}
 	variantLocked := func(c *client) variant {
-		features := c.meta.features
-		return variant{form{lang: c.frameLangLocked(), lazy: c.lazy, ring: features[featureCardRing],
-			markdownCloseout: features[featureMarkdownCloseout], toolViews: features[proto.FeatureToolViews]}, c.canonical()}
+		draws := transcripttext.DrawsOf(c.meta.Platform, func(f string) bool { return c.meta.features[f] })
+		return variant{form{lang: c.frameLangLocked(), lazy: c.lazy, draws: draws}, c.canonical()}
 	}
 	type target struct {
 		client     *client
@@ -2324,7 +2321,7 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	framesFor := func(v variant) [][]byte {
 		frames, ok := msgs[v.form]
 		if !ok {
-			its := clientItemsCompat(v.lang, v.ring, v.markdownCloseout, v.toolViews, transcripttext.Items(v.lang, items))
+			its := transcripttext.ClientItems(v.lang, v.draws, transcripttext.Items(v.lang, items))
 			if v.lazy {
 				its = proto.WithoutImageData(its)
 			}
@@ -2828,7 +2825,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	defer cancel()
 	defer h.enterForegroundRead(m)()
 	c.mu.Lock()
-	lazy, fold := c.lazy, c.fold
+	lazy, fold, platform := c.lazy, c.fold, c.meta.Platform
 	c.mu.Unlock()
 	key, session := m.cacheSession(sid)
 	after := since
@@ -2852,7 +2849,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		if latestPage {
 			items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
 		}
-		items = clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), transcripttext.Items(c.lang(), h.withInjected(items)))
+		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {
 			items = proto.WithoutImageData(items)
 		}

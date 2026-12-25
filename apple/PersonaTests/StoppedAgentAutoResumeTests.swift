@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import Persona
 import PersonaWire
 
@@ -156,6 +157,137 @@ struct StoppedAgentAutoResumeTests {
 
         let bypass = try session(extra: stoppedCaps + #","bypass_pending":true"#)
         #expect(AppModel.stoppedResumeStartRequest(for: bypass).permissionMode == "bypassPermissions")
+    }
+
+    @Test func pendingPermissionModeDecodesEncodesAndMergesSafely() throws {
+        let downgraded = try session(
+            extra: stoppedCaps + #","permission_mode":"bypassPermissions","pending_permission_mode":"default""#
+        )
+        #expect(downgraded.permissionMode == "bypassPermissions")
+        #expect(downgraded.pendingPermissionMode == "default")
+
+        let trimmed = try session(extra: stoppedCaps + #","pending_permission_mode":"  plan  ""#)
+        #expect(trimmed.pendingPermissionMode == "plan")
+
+        let empty = try session(extra: stoppedCaps + #","pending_permission_mode":"""#)
+        let blank = try session(extra: stoppedCaps + #","pending_permission_mode":"   \n\t ""#)
+        let malformed = try session(extra: stoppedCaps + #","pending_permission_mode":123"#)
+        #expect(empty.pendingPermissionMode == nil)
+        #expect(blank.pendingPermissionMode == nil)
+        #expect(malformed.pendingPermissionMode == nil)
+
+        // Round-trip encoding preserves `pending_permission_mode` when set and omits it when nil.
+        let encodedDowngraded = try JSON.encoder.encode(downgraded)
+        let downgradedObject = try #require(try JSONSerialization.jsonObject(with: encodedDowngraded) as? [String: Any])
+        #expect(downgradedObject["pending_permission_mode"] as? String == "default")
+        let decodedBack = try JSON.decoder.decode(Session.self, from: encodedDowngraded)
+        #expect(decodedBack.pendingPermissionMode == "default")
+
+        let encodedEmpty = try JSON.encoder.encode(empty)
+        let emptyObject = try #require(try JSONSerialization.jsonObject(with: encodedEmpty) as? [String: Any])
+        #expect(emptyObject["pending_permission_mode"] == nil)
+
+        // Summary merges keep fresh pending_permission_mode, clear it when omitted, and let fresh permission_mode win.
+        let summaryKeepingPending = try session(
+            extra: #","waiting":true,"permission_mode":"bypassPermissions","pending_permission_mode":"default""#
+        ).preservingDetails(from: downgraded)
+        #expect(summaryKeepingPending.permissionMode == "bypassPermissions")
+        #expect(summaryKeepingPending.pendingPermissionMode == "default")
+
+        let summaryClearedPending = try session(
+            extra: #","waiting":true,"permission_mode":"default""#
+        ).preservingDetails(from: downgraded)
+        #expect(summaryClearedPending.permissionMode == "default")
+        #expect(summaryClearedPending.pendingPermissionMode == nil)
+
+        let legacySummaryOmittingPermission = try session(
+            extra: #","waiting":true"#
+        ).preservingDetails(from: downgraded)
+        #expect(legacySummaryOmittingPermission.permissionMode == "bypassPermissions")
+        #expect(legacySummaryOmittingPermission.pendingPermissionMode == nil)
+    }
+
+    @Test func resumeStartRequestPrefersQueuedPermissionDowngradeAndQueuedEffort() throws {
+        // Queued downgrade from bypassPermissions -> default must win over the previous bypass mode.
+        let downgraded = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","permission_mode":"bypassPermissions","pending_permission_mode":"default""#
+        )
+        let downgradedReq = AppModel.stoppedResumeStartRequest(for: downgraded)
+        #expect(downgradedReq.permissionMode == "default")
+
+        // Blank pending_permission_mode falls back to session.permission_mode; blank permission_mode omits the field.
+        let blankPendingMode = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","permission_mode":"plan","pending_permission_mode":"   ""#
+        )
+        #expect(AppModel.stoppedResumeStartRequest(for: blankPendingMode).permissionMode == "plan")
+        let blankBothModes = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","permission_mode":"   ","pending_permission_mode":"""#
+        )
+        #expect(AppModel.stoppedResumeStartRequest(for: blankBothModes).permissionMode == nil)
+
+        // Effort precedence: pending_effort > pending_model.effort > pending_switch.effort > effort.
+        let allPendingEfforts = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","effort":"high","pending_effort":"max","pending_model":{"model":"opus","effort":"low"},"pending_switch":{"launcher":"work","model":"sonnet","effort":"medium","at":"2026-11-12T10:00:00Z"}"#
+        )
+        let allReq = AppModel.stoppedResumeStartRequest(for: allPendingEfforts)
+        #expect(allReq.effort == "max")
+        #expect(allReq.model == "opus")
+        #expect(allReq.launcher == "claude")
+
+        // Blank pending_effort falls through to pending_model.effort before session.effort.
+        let modelEffort = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","effort":"high","pending_effort":"  ","pending_model":{"model":"opus","effort":"low"},"pending_switch":{"launcher":"work","model":"sonnet","effort":"medium","at":"2026-11-12T10:00:00Z"}"#
+        )
+        let modelReq = AppModel.stoppedResumeStartRequest(for: modelEffort)
+        #expect(modelReq.model == "opus")
+        #expect(modelReq.effort == "low")
+
+        // Blank pending_model.effort falls through to pending_switch.effort before session.effort.
+        let switchEffort = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","effort":"high","pending_model":{"model":"opus","effort":"   "},"pending_switch":{"launcher":"work","model":"sonnet","effort":"medium","at":"2026-11-12T10:00:00Z"}"#
+        )
+        let switchReq = AppModel.stoppedResumeStartRequest(for: switchEffort)
+        #expect(switchReq.model == "opus")
+        #expect(switchReq.effort == "medium")
+        #expect(switchReq.launcher == "claude")
+
+        // Blank pending_switch.effort and blank model fall back to session.effort and nil model.
+        let fallbackEffort = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","effort":"high","pending_switch":{"launcher":"work","model":"  ","effort":"  ","at":"2026-11-12T10:00:00Z"}"#
+        )
+        let fallbackReq = AppModel.stoppedResumeStartRequest(for: fallbackEffort)
+        #expect(fallbackReq.model == nil)
+        #expect(fallbackReq.effort == "high")
+    }
+
+    @Test func sendOnStoppedAgentSendsQueuedPermissionDowngradeAndEffortOnWire() async throws {
+        let hub = FakeHub()
+        let liveJSON = #"{"session":{"machine_id":"m","session_id":"s1","title":"Tidy the notes","cwd":"/tmp/p","launcher":"claude","status":"idle","state":"idle","agent":"claude","permission_mode":"default","effort":"low","capabilities":{"read":true,"send":true,"terminal":true}}}"#
+        hub.on("POST", "/api/v1/sessions", json: liveJSON)
+        hub.on("POST", "/api/v1/sessions/m/s1/messages", json: "{}")
+
+        let downgraded = try session(
+            agent: "claude",
+            extra: stoppedCaps + #","permission_mode":"bypassPermissions","pending_permission_mode":"default","effort":"high","pending_model":{"model":"opus","effort":"low"}"#
+        )
+        let (model, _) = try connectedApp(hub: hub, machines: [try machine()], sessions: [downgraded])
+
+        let result = await model.sendWithAutoResumeIfNeeded(key, text: "Apply queued downgrade", isOwnerComposer: true)
+        #expect(result == .sent(key))
+
+        let startBody = try #require(hub.sent("POST", "/api/v1/sessions").first?.body)
+        let startFields = try #require(try JSONSerialization.jsonObject(with: startBody) as? [String: Any])
+        #expect(startFields["permission_mode"] as? String == "default")
+        #expect(startFields["effort"] as? String == "low")
+        #expect(startFields["model"] as? String == "opus")
+        #expect(startFields["model_aliases"] == nil)
     }
 
     // MARK: - Auto-resume + send delivery pipeline
@@ -381,5 +513,211 @@ struct StoppedAgentAutoResumeTests {
             #expect(hub.sent("POST", "/api/v1/sessions").isEmpty, "\(label) must not call /sessions")
             #expect(hub.sent("POST", "/api/v1/sessions/m/s1/messages").isEmpty, "\(label) must not call /messages")
         }
+    }
+
+    // MARK: - Concurrent edits and recoverable drafts while resume is in flight
+
+    @Test func draftRecoveryPreservesOriginalAndReplacementDraftsWithoutLoss() {
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "Original", into: "") == "Original")
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "Original", into: "   \n\t ") == "Original")
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "Original", into: "Replacement") == "Original\nReplacement")
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "Original", into: "Original") == "Original")
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "", into: "Replacement") == "Replacement")
+        #expect(StoppedAgentDraftRecovery.restoring(unsent: "   ", into: "Replacement") == "Replacement")
+    }
+
+    @Test func promptBarResumeSuccessConsumesOnlySentSnapshotAndPreservesInFlightAdditions() async throws {
+        let hub = FakeHub()
+        var resumeContinuation: CheckedContinuation<Data, Error>?
+        var startReached = false
+        hub.onAsync("POST", "/api/v1/sessions") { _ in
+            startReached = true
+            return try await withCheckedThrowingContinuation { continuation in
+                resumeContinuation = continuation
+            }
+        }
+        hub.on("POST", "/api/v1/sessions/m/s1/messages", json: "{}")
+
+        let (model, _) = try connectedApp(hub: hub, machines: [try machine()], sessions: [try session(extra: stoppedCaps)])
+        let held = model.composerAttachments(key)
+
+        // Seed initial composer state before tapping Send in PromptComposer.
+        let originalText = "Original message"
+        let photoA = UIImage()
+        let photoToEdit = UIImage()
+        let samePayload = ImagePayload(mime: "image/jpeg", data: "AAAA")
+        held.images = [(photoA, samePayload), (photoToEdit, ImagePayload(mime: "image/jpeg", data: "BBBB"))]
+        let videoA = AttachedFile(kind: "video", path: "/tmp/a.mp4", name: "a.mp4", size: 120, duration: 3)
+        let fileA = AttachedFile(kind: "file", path: "/tmp/a.txt", name: "a.txt", size: 42, duration: nil)
+        held.videos.restore([videoA])
+        held.files.restore([fileA])
+        let quoteA = ContextRef(kind: "context", title: "Doc A", url: "https://example.com/a", text: "Excerpt A")
+        let commentA = MessageComment(quoted: "line A", note: "note A")
+        model.composerContexts[key] = [quoteA]
+        model.composerComments[key] = [commentA]
+        model.setDraft(originalText, for: key)
+
+        // PromptBar clears the text field synchronously on Send, then sendText captures the exact snapshot before awaiting.
+        model.setDraft("", for: key)
+        let snapshot = model.captureComposerSendSnapshot(for: key, rawText: originalText, draftClearedBeforeSend: true)
+
+        let sendTask = Task {
+            let outcome = await model.sendWithAutoResumeIfNeeded(
+                key,
+                text: originalText,
+                images: snapshot.imagePayloads,
+                isOwnerComposer: true
+            )
+            guard case .sent = outcome else { return false }
+            model.consumeSentComposerSnapshot(snapshot, for: key)
+            return true
+        }
+
+        let entered = await eventually { startReached }
+        #expect(entered)
+
+        // While resume is in flight, the user types a new draft, edits one photo, and attaches a second photo, video,
+        // ready file, quote, and comment.
+        model.setDraft("Replacement draft while waiting", for: key)
+        let editedPhoto = UIImage()
+        held.images[1] = (editedPhoto, ImagePayload(mime: "image/jpeg", data: "BBBB-EDITED"))
+        let photoB = UIImage()
+        held.images.append((photoB, samePayload))
+        let videoB = AttachedFile(kind: "video", path: "/tmp/b.mp4", name: "b.mp4", size: 240, duration: 5)
+        let fileB = AttachedFile(kind: "file", path: "/tmp/b.txt", name: "b.txt", size: 84, duration: nil)
+        held.videos.restore([videoB])
+        held.files.restore([fileB])
+        let quoteB = ContextRef(kind: "context", title: "Doc B", url: "https://example.com/b", text: "Excerpt B")
+        let commentB = MessageComment(quoted: "line B", note: "note B")
+        model.composerContexts[key, default: []].append(quoteB)
+        model.composerComments[key, default: []].append(commentB)
+
+        let liveJSON = #"{"session":{"machine_id":"m","session_id":"s1","title":"Tidy the notes","cwd":"/tmp/p","launcher":"claude","status":"idle","state":"idle","agent":"claude","capabilities":{"read":true,"send":true,"terminal":true}}}"#
+        resumeContinuation?.resume(returning: Data(liveJSON.utf8))
+
+        let accepted = await sendTask.value
+        #expect(accepted)
+
+        // Only snapshot-consumed items were removed; every concurrent edit and addition stays intact.
+        #expect(model.draftState(key).text == "Replacement draft while waiting")
+        #expect(held.images.count == 2)
+        #expect(held.images.contains { $0.0 === editedPhoto })
+        #expect(held.images.contains { $0.0 === photoB })
+        #expect(!held.images.contains { $0.0 === photoA })
+        #expect(held.videos.ready == [videoB])
+        #expect(held.files.ready == [fileB])
+        #expect(model.composerContexts[key]?.map(\.id) == [quoteB.id])
+        #expect(model.composerComments[key]?.map(\.id) == [commentB.id])
+    }
+
+    @Test func promptBarResumeFailureRecoversOriginalDraftAlongsideReplacementDraftAndAttachments() async throws {
+        let hub = FakeHub()
+        var resumeContinuation: CheckedContinuation<Data, Error>?
+        var startReached = false
+        hub.onAsync("POST", "/api/v1/sessions") { _ in
+            startReached = true
+            return try await withCheckedThrowingContinuation { continuation in
+                resumeContinuation = continuation
+            }
+        }
+        hub.on("POST", "/api/v1/sessions/m/s1/messages", json: "{}")
+
+        let (model, _) = try connectedApp(hub: hub, machines: [try machine()], sessions: [try session(extra: stoppedCaps)])
+        let held = model.composerAttachments(key)
+
+        let originalText = "Original unsent message"
+        let photoA = UIImage()
+        held.images = [(photoA, ImagePayload(mime: "image/jpeg", data: "AAAA"))]
+        let videoA = AttachedFile(kind: "video", path: "/tmp/a.mp4", name: "a.mp4", size: 120, duration: 3)
+        let fileA = AttachedFile(kind: "file", path: "/tmp/a.txt", name: "a.txt", size: 42, duration: nil)
+        held.videos.restore([videoA])
+        held.files.restore([fileA])
+        let quoteA = ContextRef(kind: "context", title: "Doc A", url: "https://example.com/a", text: "Excerpt A")
+        let commentA = MessageComment(quoted: "line A", note: "note A")
+        model.composerContexts[key] = [quoteA]
+        model.composerComments[key] = [commentA]
+        model.setDraft(originalText, for: key)
+
+        // PromptBar clears the text field before the async resume runs.
+        model.setDraft("", for: key)
+        let snapshot = model.captureComposerSendSnapshot(for: key, rawText: originalText, draftClearedBeforeSend: true)
+
+        let sendTask = Task {
+            let outcome = await model.sendWithAutoResumeIfNeeded(
+                key,
+                text: originalText,
+                images: snapshot.imagePayloads,
+                isOwnerComposer: true
+            )
+            if case .sent = outcome {
+                model.consumeSentComposerSnapshot(snapshot, for: key)
+                return true
+            }
+            model.restoreUnsentDraft(originalText, for: key)
+            return false
+        }
+
+        let entered = await eventually { startReached }
+        #expect(entered)
+
+        // User starts typing a replacement draft and adds new attachments while waiting.
+        model.setDraft("Replacement draft typed mid-resume", for: key)
+        let photoB = UIImage()
+        held.images.append((photoB, ImagePayload(mime: "image/jpeg", data: "BBBB")))
+        let fileB = AttachedFile(kind: "file", path: "/tmp/b.txt", name: "b.txt", size: 84, duration: nil)
+        held.files.restore([fileB])
+        let quoteB = ContextRef(kind: "context", title: "Doc B", url: "https://example.com/b", text: "Excerpt B")
+        let commentB = MessageComment(quoted: "line B", note: "note B")
+        model.composerContexts[key, default: []].append(quoteB)
+        model.composerComments[key, default: []].append(commentB)
+
+        resumeContinuation?.resume(throwing: APIError(status: 502, message: "resume request failed"))
+
+        let accepted = await sendTask.value
+        #expect(!accepted)
+
+        // Original unsent text is restored ahead of the replacement draft, and every attachment stays intact.
+        #expect(model.draftState(key).text == "Original unsent message\nReplacement draft typed mid-resume")
+        #expect(held.images.count == 2)
+        #expect(held.images.contains { $0.0 === photoA })
+        #expect(held.images.contains { $0.0 === photoB })
+        #expect(held.videos.ready == [videoA])
+        #expect(held.files.ready == [fileA, fileB])
+        #expect(model.composerContexts[key]?.map(\.id) == [quoteA.id, quoteB.id])
+        #expect(model.composerComments[key]?.map(\.id) == [commentA.id, commentB.id])
+        #expect(hub.sent("POST", "/api/v1/sessions/m/s1/messages").isEmpty)
+    }
+
+    @Test func draftGenerationProtectsConcurrentTextEditsIncludingRetypedIdenticalText() throws {
+        let hub = FakeHub()
+        let (model, _) = try connectedApp(hub: hub, machines: [try machine()], sessions: [try session(extra: stoppedCaps)])
+
+        // Shell composer (bar did not clear text): untouched draft clears on consume.
+        model.setDraft("Keep or clear", for: key)
+        let untouched = model.captureComposerSendSnapshot(for: key, rawText: "Keep or clear", draftClearedBeforeSend: false)
+        #expect(model.consumeSentComposerSnapshot(untouched, for: key))
+        #expect(model.draftState(key).text.isEmpty)
+
+        // Shell composer: text edited to a replacement draft stays intact on consume.
+        model.setDraft("First draft", for: key)
+        let editedSnapshot = model.captureComposerSendSnapshot(for: key, rawText: "First draft", draftClearedBeforeSend: false)
+        model.setDraft("Second draft", for: key)
+        #expect(!model.consumeSentComposerSnapshot(editedSnapshot, for: key))
+        #expect(model.draftState(key).text == "Second draft")
+
+        // Shell composer: text deleted and re-typed with identical words advances editGeneration and stays intact.
+        model.setDraft("Same words", for: key)
+        let retypedSnapshot = model.captureComposerSendSnapshot(for: key, rawText: "Same words", draftClearedBeforeSend: false)
+        model.setDraft("", for: key)
+        model.setDraft("Same words", for: key)
+        #expect(!model.consumeSentComposerSnapshot(retypedSnapshot, for: key))
+        #expect(model.draftState(key).text == "Same words")
+
+        // PromptComposer (bar cleared text before send): even re-typing the exact same text stays intact on consume.
+        model.setDraft("", for: key)
+        let clearedSnapshot = model.captureComposerSendSnapshot(for: key, rawText: "Same words", draftClearedBeforeSend: true)
+        model.setDraft("Same words", for: key)
+        #expect(!model.consumeSentComposerSnapshot(clearedSnapshot, for: key))
+        #expect(model.draftState(key).text == "Same words")
     }
 }

@@ -303,7 +303,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		case !proto.SilentTurnKind(end.TurnErrorKind) && boundary.MatchesOwnerFailure(end.TurnError):
 			// The session's error must belong to this owner turn.
-			c.finish(ctx, t, db.TurnNeedsManual, "runtime turn failed before restart")
+			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
 		}
 		return
 	}
@@ -313,6 +313,12 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	}
 	if reason == transcript.TurnResumeEligible && transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) {
 		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
+		return
+	}
+	if reason == transcript.TurnResumeEligible && boundary.FailedAfterAnswer() {
+		// The answer and the error are both in the chat. A continuation has every tool and would
+		// answer again, so this settles as an end event settles a failed turn.
+		c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
 		return
 	}
 	// Judge the interruption by the turn's own last activity: a long turn can have been
@@ -471,6 +477,9 @@ func (c *Component) abandoned(ctx context.Context, t db.TurnExecution, lastActiv
 
 // inputMissing marks a turn whose accepted input the transcript does not show yet.
 const inputMissing = "waiting for the input to reach the transcript"
+
+// failedTurn settles a turn that ended in an error of its own. The chat already shows the error.
+const failedTurn = "runtime turn failed before restart"
 
 // idleTurn settles a turn that did nothing for turnResumeMaxIdle before the restart. The
 // owner may have moved on, so it is never continued, only reported.

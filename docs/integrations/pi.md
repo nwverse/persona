@@ -327,8 +327,6 @@ limits:
 
 - A command left running after pi-web stops listing the visitor's session is
   treated as the owner's, like any other command there.
-- On Windows the node cannot yet tell which process is calling (#40033), so
-  commands in a visitor's session there are treated as the owner's.
 
 Persona restricts its own tools and omits owner memory, but Pi retains its local
 file and shell permissions: a visitor on a launcher without isolation can act as

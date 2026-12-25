@@ -8,12 +8,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 func TestLinkProposals(t *testing.T) {
 	for name, c := range map[string]struct {
-		text, summary, card string
-		todos               []wireids.TodoID
+		text, summary string
+		card          wireids.InteractionID
+		todos         []wireids.TodoID
 	}{
 		"none":            {"Two weeks.", "Two weeks.", "", nil},
 		"both":            {"Two weeks.\n\nLink todo: todo_1\nLink todo: todo_2\nLink card: ix_9\n", "Two weeks.", "ix_9", []wireids.TodoID{"todo_1", "todo_2"}},
@@ -42,11 +44,88 @@ func TestLinkProposals(t *testing.T) {
 	}
 }
 
+// Whatever the chair writes, its answer comes apart into its words and its proposals, and nothing gets lost: the summary
+// is the start of the answer, and every line taken off is blank or proposes something that was kept.
+func TestLinkProposalsKeepsEveryWord(t *testing.T) {
+	line := rapid.OneOf(
+		rapid.SampledFrom([]string{"", " ", "Two weeks.", "Link todo:", "Link card: two ids", "- **Link todo:** `todo_1`", "link CARD\uff1a<ix_1>.", "Link todo: todo_1\r", "\u00a0"}),
+		rapid.StringMatching(`Link (todo|card): [a-c]{1,2}`),
+		rapid.StringMatching(`Link (todo|card): [a-z]{198,202}`),
+		rapid.String(),
+	)
+	rapid.Check(t, func(rt *rapid.T) {
+		checkLinkProposals(rt, strings.Join(rapid.SliceOfN(line, 0, 40).Draw(rt, "lines"), "\n"))
+	})
+}
+
+func checkLinkProposals(t rapid.TB, text string) {
+	t.Helper()
+	whole := strings.TrimSpace(text)
+	summary, todos, card := linkProposals(text)
+	rest, ok := strings.CutPrefix(whole, summary)
+	if !ok || (summary == "") != (whole == "") {
+		t.Fatalf("%q became %q", text, summary)
+	}
+	var wantTodos []wireids.TodoID
+	var wantCard wireids.InteractionID
+	for _, l := range strings.Split(rest, "\n") {
+		if l = strings.TrimSpace(l); l == "" {
+			continue
+		}
+		m := proposalLine.FindStringSubmatch(l)
+		if m == nil {
+			t.Fatalf("%q lost the line %q", text, l)
+		}
+		switch id := wireids.TodoID(m[2]); {
+		case strings.EqualFold(m[1], "card"):
+			if wantCard != "" && string(wantCard) != m[2] {
+				t.Fatalf("%q lost a second card", text)
+			}
+			wantCard = wireids.InteractionID(m[2])
+		case !slices.Contains(wantTodos, id):
+			wantTodos = append(wantTodos, id)
+		}
+	}
+	if card != wantCard || len(todos) != len(wantTodos) || len(todos) > collabwire.MaxProposedTodos {
+		t.Fatalf("%q proposes %v and %q, want %v and %q", text, todos, card, wantTodos, wantCard)
+	}
+	for _, id := range todos {
+		if !slices.Contains(wantTodos, id) || len(id) > collabwire.MaxCardRefRunes {
+			t.Fatalf("%q proposes %q", text, id)
+		}
+	}
+	if len(card) > collabwire.MaxCardRefRunes {
+		t.Fatalf("%q proposes a card of %d characters", text, len(card))
+	}
+}
+
+// Proposals written after a summary come back exactly.
+func TestLinkProposalsReadsBackWhatWasWritten(t *testing.T) {
+	id := rapid.StringMatching(`[A-Za-z0-9][A-Za-z0-9_-]{0,199}`)
+	rapid.Check(t, func(rt *rapid.T) {
+		summary := strings.TrimSpace(rapid.String().Draw(rt, "words") + ".")
+		ids := rapid.SliceOfNDistinct(id, 0, collabwire.MaxProposedTodos, rapid.ID[string]).Draw(rt, "todos")
+		card := wireids.InteractionID(rapid.OneOf(rapid.Just(""), id).Draw(rt, "card"))
+		text, want := summary, []wireids.TodoID(nil)
+		for _, x := range ids {
+			text += "\nLink todo: " + x
+			want = append(want, wireids.TodoID(x))
+		}
+		if card != "" {
+			text += "\nLink card: " + string(card)
+		}
+		gotSummary, gotTodos, gotCard := linkProposals(text)
+		if gotSummary != summary || !slices.Equal(gotTodos, want) || gotCard != card {
+			rt.Fatalf("%q came back as %q, %v, %q", text, gotSummary, gotTodos, gotCard)
+		}
+	})
+}
+
 // The chair proposes and the owner links. Nothing links by itself, and links move neither the run nor anyone in it.
 func TestOnlyTheOwnerLinksAResolution(t *testing.T) {
 	ctx := t.Context()
 	eng, tr, x, run := newWaitingTable(t)
-	link := func(actor collabwire.ParticipantID, card string, todos ...wireids.TodoID) (collabwire.GroupRun, error) {
+	link := func(actor collabwire.ParticipantID, card wireids.InteractionID, todos ...wireids.TodoID) (collabwire.GroupRun, error) {
 		return eng.LinkResolution(ctx, collabwire.LinkResolutionRequest{GroupID: run.GroupID, RunID: run.ID, ActorID: actor, TodoIDs: todos, DecisionCardRef: card})
 	}
 	if _, err := link("owner", "", "todo_1"); !errors.Is(err, ErrInvalidTransition) {

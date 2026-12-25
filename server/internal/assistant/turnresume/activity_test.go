@@ -123,6 +123,44 @@ func TestSweepSettlesTurnThatReachedOwner(t *testing.T) {
 	h.expect(t, db.TurnResuming, 1, 0)
 }
 
+// An answer the owner already has is not given again because a later request of the turn failed. The
+// end of the turn can be missed, or carry no error or another one.
+func TestSweepDoesNotAnswerAgainAfterAFailedRound(t *testing.T) {
+	started := time.Now()
+	turn := func(failure string, between ...proto.Item) *resumeHarness {
+		h := longTurn(started, 5*time.Minute, time.Minute)
+		at := started.Add(-30 * time.Second)
+		h.fh.items = append(h.fh.items, proto.Item{ID: "a#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "The logs are clean.", TS: at})
+		h.fh.items = append(h.fh.items, between...)
+		h.fh.items = append(h.fh.items, proto.Item{ID: "e#0", Seq: 16, Role: "assistant", Kind: proto.KindText, Text: failure, TS: at})
+		return h
+	}
+	const refused = "API Error: 503 Service Unavailable"
+	ended := proto.Item{ID: "d#0", Seq: 14, Role: "system", Kind: "turn_duration"}
+	note := proto.Item{ID: "n#0", Seq: 15, Role: "system", Kind: proto.KindNotice, Text: "Background command completed", Wake: true}
+	for name, end := range map[string]*proto.Session{
+		"end missed":      nil,
+		"no error":        {SessionID: "s1"},
+		"another error":   {SessionID: "s1", TurnError: "upstream unavailable", TurnErrorKind: proto.TurnErrorTransient},
+		"restart":         {SessionID: "s1", TurnError: refused, Capabilities: &proto.SessionCapabilities{StopCause: proto.StopRestart}},
+		"settled by then": {SessionID: "s1", TurnError: refused, TurnErrorKind: proto.TurnErrorTransient},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := turn(refused, ended, note)
+			if end != nil {
+				h.comp.SettleLedger(t.Context(), "m1", *end)
+			}
+			h.sweepTwice(t, started)
+			h.expect(t, db.TurnNeedsManual, 0, 0)
+		})
+	}
+	t.Run("the answer itself broke off", func(t *testing.T) {
+		h := turn("API Error: Connection lost mid-response. The response above may be incomplete.")
+		h.sweepTwice(t, started)
+		h.expect(t, db.TurnResuming, 1, 0)
+	})
+}
+
 // Rows the sweep cannot judge stay open. They must not keep later rows out of the batch.
 func TestSweepReachesRowsBehindAFullUnreadableBatch(t *testing.T) {
 	started := time.Now()

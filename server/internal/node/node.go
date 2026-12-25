@@ -33,11 +33,13 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
@@ -71,6 +73,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/sysmon"
@@ -358,7 +361,7 @@ type Node struct {
 	resumeWait       sync.WaitGroup             // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
 	lostFirst        lostPrompts                // session id -> why its first message did not go in (firstprompt.go)
 	workSent         workSent                   // Cursor / agy pane -> when a message last went in (worksent.go)
-	agyQueues        agyQueues                  // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
+	agyQueues        agy.QueueBook              // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
 	events           *herdrEvents               // herdr's event stream (herdrevents.go)
 	hostSig          map[string]*watcherSignals // change signals of the registered watcher hosts, by host kind (herdrevents.go)
 	cdirs            *claudeDirs                // Claude Code config directories in use (claudedirs.go)
@@ -1495,6 +1498,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		BoundDirectories        []string                       `json:"bound_directories"`
 		ContentTaint            *proto.ContentTaint            `json:"content_taint,omitzero"`
 		ClearContentTaint       bool                           `json:"clear_content_taint,omitempty"`
+		BoundaryConstraints     *proto.BoundaryConstraints     `json:"boundary_constraints,omitempty"`
 		// HTTP is a quota plugin's request to send to a launcher's gateway (launchers.http); nil asks for the gateway.
 		HTTP             *quota.Request                `json:"http,omitempty"`
 		Async            bool                          `json:"async"`
@@ -2773,33 +2777,37 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}
 		}
+		if p.BoundaryConstraints != nil {
+			normBC, err := p.BoundaryConstraints.Normalize()
+			if err != nil {
+				return nil, refusal("invalid_params", err.Error(), nil)
+			}
+			if normBC.Active() {
+				n.applySessionBoundaryConstraints(cmp.Or(p.SessionID, p.ResumeSessionID), normBC)
+				defer func() {
+					if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+						n.applySessionBoundaryConstraints(sess.SessionID, normBC)
+					}
+				}()
+			}
+		}
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
 			if pre := cmp.Or(p.SessionID, p.ResumeSessionID); pre != "" {
 				n.applySessionContentTaint(pre, ct, clr)
 			}
 			defer func() {
-				if resultErr == nil {
-					if out, ok := result.(map[string]any); ok {
-						if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-							n.applySessionContentTaint(sess.SessionID, ct, clr)
-						}
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.applySessionContentTaint(sess.SessionID, ct, clr)
 				}
 			}()
 		}
 		if subagentStart {
-			parentSID := strings.TrimSpace(p.ParentSessionID)
-			parentMID := strings.TrimSpace(p.ParentMachineID)
+			parentSID, parentMID := strings.TrimSpace(p.ParentSessionID), strings.TrimSpace(p.ParentMachineID)
 			origin := cmp.Or(strings.TrimSpace(p.SubagentOrigin), proto.SubagentOriginDispatch)
 			defer func() {
-				if resultErr != nil {
-					return
-				}
-				if out, ok := result.(map[string]any); ok {
-					if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-						n.recordStartSubagent(sess, parentSID, parentMID, origin)
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.recordStartSubagent(sess, parentSID, parentMID, origin)
 				}
 			}()
 		}
@@ -3213,7 +3221,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if !isSyntheticSegmentMsgID(opts.ClientMsgID) {
 			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
-		sctx = runtimeextras.WithOnceID(sctx, opts.OnceID)
+		sctx = runtimeextras.WithAgyMigrateAuthMode(runtimeextras.WithOnceID(sctx, opts.OnceID), params)
 		sctx = nodekit.WithStartOpID(withSupervisionDelivery(sctx, p.MessageSource), p.OpID)
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
@@ -3459,8 +3467,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
-					msgCtx = compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull)
+					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
 					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					return err
+				}
+				if err := runtimeextras.ApplyAgyNativeMigrateFromContext(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
@@ -3895,11 +3906,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ItemID string `json:"item_id"`
 		}
 		_ = json.Unmarshal(params, &a)
-		html, err := n.visualizationHTML(p.SessionID, a.ItemID)
-		if err != nil {
-			return nil, err
-		}
-		return html, nil
+		return n.visualizationHTML(ctx, p.SessionID, a.ItemID)
 	case "session.item": // one item whole: the text a page cut (full_size)
 		var a struct {
 			ItemID string `json:"item_id"`
@@ -4370,9 +4377,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// conversations' Read and Edit are denied, each with its track's slug (nodeproto.DenyDirs, healthdeny.go);
 			// nil from a manager that does not send them: the list kept stays.
 			DenyDirs []denyDir `json:"deny_dirs"`
-			// Space names a track's own directory (nodeproto.TrackSpaces, assistant_space.go); nil for the
+			// Space names a track's own directory (nodeproto.TrackSpaces, node/assistant/space.go); nil for the
 			// assistant's and the health space's.
-			Space *spacePrepare `json:"space"`
+			Space *nodeassistant.SpacePrepare `json:"space"`
 			// TrackKind is the kind of the directory's track (orchestration for the assistant's own), which its
 			// processes get as PERSONA_TRACK_KIND (track_kind_env.go); "" from a manager that does not say it.
 			TrackKind string `json:"track_kind"`
@@ -4478,17 +4485,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		if a.Space != nil {
-			spaceMD, err := prepareSpaceDir(dir, *a.Space)
+			spaceMD, err := nodeassistant.PrepareSpaceDir(dir, *a.Space)
 			if err != nil {
 				return nil, err
 			}
-			md := []byte(spaceInstructions(a.ClaudeMD, spaceMD))
+			md := []byte(nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD))
 			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				if err := writeIfChanged(filepath.Join(dir, name), md); err != nil {
+				if err := nodeassistant.WriteIfChanged(filepath.Join(dir, name), md); err != nil {
 					return nil, err
 				}
 			}
-			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": digestOf(spaceMD)}, nil
+			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": spacedocadapt.Read(spaceMD).Digest}, nil
 		}
 		// Keep the complete source beside compact instructions. A later per-send skill sync can revoke readiness;
 		// assistantRuntimeSkills restores these bytes instead of leaving a compact prompt with a personal guide.
@@ -4798,6 +4805,22 @@ func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {
 }
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
+func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
+	if n == nil || n.state == nil {
+		return nil
+	}
+	return n.state.boundaryConstraints(n.canonicalAssistantSession(id))
+}
+func (n *Node) hasSessionBoundaryConstraints(id string) bool {
+	return n.sessionBoundaryConstraints(id).Active()
+}
+func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
+	if n != nil && n.state != nil && bc.Active() {
+		if sid := n.canonicalAssistantSession(id); sid != "" {
+			n.state.setBoundaryConstraints(sid, bc)
+		}
+	}
+}
 func (n *Node) sessionContentTaint(id string) *proto.ContentTaint {
 	if n == nil || n.state == nil {
 		return nil

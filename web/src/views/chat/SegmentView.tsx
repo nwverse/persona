@@ -204,13 +204,13 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
   // A transcript echo confirms delivery. A short-lived send receipt cannot tell how long this turn is running.
   const waiting = confirmed && turnLive && msg.queued;
-  const delivery = waiting && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
+  const { opening, inQueue } = useChatContext();
+  const delivery = waiting && !inQueue?.includes(msg.id) && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
   const pinned = useIsLatestMessage(msg.ts) && !local && !waiting;
   const editNode = confirmed && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;
   const switcher = confirmed && !editNode ? chat?.branchSwitchers?.[msg.id] : undefined;
   // the message an extension opened the conversation with (#3758)
-  const { opening } = useChatContext();
   const openedBy = opening && opening.id === msg.id ? opening : undefined;
   const botmuxDecoded = Boolean(msg.botmux) && useBotmuxMode() !== "all";
   const rawTexts = useMemo(() => msg.rawInput?.filter((item) => item.kind === "text") ?? [], [msg.rawInput]);

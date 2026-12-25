@@ -175,28 +175,34 @@ fun JManagerAvatar(
     /** Something waits for the user at another assistant: the needs-you dot at the top corner. */
     alert: Boolean = false,
 ) {
-    val palette = PersonaTheme.palette
-    val hue = managerHue(manager.id, isDefault)
-    val fill = hue?.let { palette.hue(it).dot } ?: palette.ai
-    val ink = hue?.let { palette.hue(it).onDot } ?: ExtensionThemeColors.on(fill)
     val dot = if (presence) managerPresenceColor(manager) else null
     androidx.compose.foundation.layout.Box(modifier.size(size).clearAndSetSemantics {}) {
         androidx.compose.foundation.layout.Box(
             Modifier.fillMaxSize().avatarPresenceCutout(dot, size),
         ) {
-            androidx.compose.foundation.layout.Box(
-                Modifier.fillMaxSize().clip(androidx.compose.foundation.shape.CircleShape).background(fill),
-                contentAlignment = Alignment.Center,
-            ) {
-                // Sized by the circle, not by the system's text size: the letter is part of the mark (at 200 % text it
-                // would outgrow the circle and cover the presence dot).
-                val initial = with(androidx.compose.ui.platform.LocalDensity.current) { (size * HomeTokens.assistantInitialShare).toSp() }
-                Text(managerInitial(manager.shownName), style = PersonaTheme.type.label.copy(fontSize = initial,
-                    lineHeight = androidx.compose.ui.unit.TextUnit.Unspecified, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
-                    color = ink, maxLines = 1)
-            }
+            LetterDisc(manager.shownName, managerHue(manager.id, isDefault), size)
         }
         if (alert) JStatusDot(Status.NeedsYou, Modifier.align(Alignment.TopEnd), breathes = false) // still, as iOS's `AssistantWaitingDot`
+    }
+}
+
+/**
+ * The first character of [name] on [hue] (null: the AI purple) in a circle: an assistant's monogram, a bot's ([AgentBotRow]).
+ * The letter is sized by the circle, not by the system's text size: it is part of the mark (at 200 % text it would outgrow
+ * the circle and cover the marks at its corners).
+ */
+@Composable
+internal fun LetterDisc(name: String, hue: JHue?, size: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier) {
+    val palette = PersonaTheme.palette
+    val fill = hue?.let { palette.hue(it).dot } ?: palette.ai
+    val ink = hue?.let { palette.hue(it).onDot } ?: ExtensionThemeColors.on(fill)
+    val initial = with(androidx.compose.ui.platform.LocalDensity.current) { (size * HomeTokens.assistantInitialShare).toSp() }
+    androidx.compose.foundation.layout.Box(
+        modifier.size(size).clip(androidx.compose.foundation.shape.CircleShape).background(fill), contentAlignment = Alignment.Center,
+    ) {
+        Text(managerInitial(name), style = PersonaTheme.type.label.copy(fontSize = initial,
+            lineHeight = androidx.compose.ui.unit.TextUnit.Unspecified, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+            color = ink, maxLines = 1)
     }
 }
 

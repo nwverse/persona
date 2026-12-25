@@ -36,6 +36,9 @@ extension AppModel {
         model pickedModel: String?,
         effort: String?
     ) async -> AgentSwitchStore.PickOutcome {
+        guard !session.unlisted, latest(key)?.unlisted != true else {
+            return .refused(String(localized: "This session is view-only"))
+        }
         guard let api = api(key.group) else {
             return .refused(String(localized: "Can't reach the hub"))
         }
@@ -259,7 +262,9 @@ extension AppModel {
 
         if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) {
             chat(key).pending[i].switchDispatched = true
-            saveOutbox()
+            chat(key).pending[i].dispatched = true
+            writeOutbox() // before the request leaves, as `pendingDelivery` does
+            await CacheWrites.drain()
         }
 
         let socket = socket(key.group)

@@ -1510,6 +1510,21 @@ nonisolated enum SessionStatus: String, Codable, Sendable {
 /// New sources opt in to every operation; a partial capability object never grants missing permissions.
 /// `modes` alone is optional: an older hub omits it and the client keeps its agent-based fallback.
 nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
+    static let history = SessionCapabilities()
+    private init() {
+        read = true
+        modes = false
+        close = false
+        rename = false
+        model = false
+        rewind = false
+        rewindCode = false
+        editInPlace = false
+        queueSendNow = false
+        queueEdit = false
+        modelQueue = false
+    }
+
     var read = false
     var send = false
     var interrupt = false
@@ -1879,6 +1894,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Claude Code's permission mode and effort level right now (`SessionModes`); nil while unknown and for Codex
     /// (a Codex thread the hub drives through its app-server has an effort, never a mode).
     var permissionMode: String? = nil
+    /// Queued permission mode waiting to take effect on the next restart or resume (`pending_permission_mode`).
+    var pendingPermissionMode: String? = nil
     /// This Claude Code can be switched to bypassPermissions (Allow Everything) while it runs: its claude was started with
     /// a flag that puts that mode in its shift+tab cycle (`bypass_available`, #1379, read off the process by the node).
     /// False while unknown and from older hubs; then Allow Everything is only a start's choice.
@@ -2240,6 +2257,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canRead: Bool { !hasSource || capabilities?.read == true }
     // An Agent's own row with capabilities is one the node says what it can do (a stopped Agent: read and terminal only,
     // #4754); without them it can do everything, as before.
+    /// Local provenance, never read from the hub or encoded into a list snapshot.
+    var unlisted = false
     var isArchivedAgent: Bool { !assistant && archived == true }
     var canSend: Bool { !isArchivedAgent && (capabilities.map(\.send) ?? !hasSource) }
     var canInterrupt: Bool { capabilities.map(\.interrupt) ?? !hasSource }
@@ -2250,22 +2269,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canClose: Bool { capabilities?.close ?? canTerminal }
     /// Rename it: the node's `capabilities.rename` where it says, else a terminal's (its tab and Claude's /rename).
     var canRename: Bool { capabilities?.rename ?? canTerminal }
-    /// Its model can be switched while it runs (#3119; the web's `canSwitchModel`): where the node says so
-    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), else Claude Code in a
-    /// terminal pane, which takes `/model`. Never an assistant conversation (its own chip) or one that cannot send.
+    /// Its model can be switched (#3119; the web's `canSwitchModel`): where the node says so
+    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), for a stopped Claude
+    /// Code terminal session whose pick is saved for next start (#28681), or for live Claude Code in a terminal pane.
+    /// Never an assistant conversation (its own chip) or an uneditable read-only session.
     var switchesModel: Bool {
-        guard !assistant, canSend else { return false }
+        guard !assistant else { return false }
+        if canEditStoppedClaudeModel { return true }
+        guard canSend else { return false }
         if let said = capabilities?.model { return said }
         return canTerminal && paneID != nil && isClaude && !isTraex
     }
     /// A model pick goes through POST …/modes rather than a typed `/model` (#6294): the node said it takes one. Such a
     /// session's menus offer its launcher's list only, never Claude Code's fixed aliases.
     var picksModelByModes: Bool { capabilities?.model == true }
-    /// `/model` typed as a message switches its model: Claude Code in a terminal pane, which reads the command itself
+    /// Whether picking a model from the menu must call `POST …/modes` instead of sending `/model <id>` as a chat message.
+    var sendsModelViaModes: Bool { picksModelByModes || canEditStoppedClaudeModel }
+    /// `/model` typed as a message switches its model: live Claude Code in a terminal pane, which reads the command itself
     /// (the web's `paneClaude && canSwitchModel`). Only such a session gets `/model` in the composer's "/" list. A
-    /// runtime's session (Paseo's Grok, #8144) would get the words as a plain message; its model menus switch it
-    /// through POST …/modes instead.
-    var takesModelCommand: Bool { switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
+    /// runtime's session (Paseo's Grok, #8144) or a stopped session uses `POST …/modes` instead.
+    var takesModelCommand: Bool { canSend && status.isLive && switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
     /// Rewind Code and Chat is offered as well (the web's `rewind_code ?? !rewind`): the node's `rewind_code` where it
     /// declares rewind (#6294); a Claude terminal, which declares nothing, keeps both choices.
     var rewindsCode: Bool { capabilities?.rewindCode ?? (capabilities?.rewind != true) }
@@ -2282,12 +2305,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var isStopped: Bool {
         // "interrupted" (cut off by a restart) reads as unknown here; only the node's stopped rows carry capabilities.
         guard !assistant, let c = capabilities, !c.send, status == .offline || status == .unknown else { return false }
-        return !hasSource || (sourceKind == "codex_history" && c.terminal)
+        return c.terminal && (!hasSource || sourceKind == "codex_history")
     }
     var canAttach: Bool { hasSource && capabilities?.attach == true && attached != true }
     /// Delete Chat (docs/protocol/protocol.md `DELETE /sessions`) only for one that is not running: offline, finished (seen or not) or unknown,
     /// not still starting, and not the assistant's (those archive). What the hub hides once deleted (`stillDeleted`).
-    var canDelete: Bool { !assistant && starting != true && (status == .offline || status == .done || status == .idle || status == .unknown) }
+    var canDelete: Bool { !unlisted && !assistant && starting != true && (status == .offline || status == .done || status == .idle || status == .unknown) }
     var sourceLabel: String? {
         switch sourceKind {
         case "codex_app_server": String(localized: "Codex live")
@@ -2424,9 +2447,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if let declared = capabilities?.queueEdit { return declared }
         return assistant || (isClaude && !hasSource && paneID != nil)
     }
+    /// Whether this session is a stopped Claude Code terminal session whose permission mode, model,
+    /// and effort can be persisted now to take effect on its next start (#28681).
+    var stoppedClaudeModes: Bool {
+        guard isStopped, isClaude, !hasSource, canTerminal,
+              !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true,
+              starting != true, agentSurface != "desktop",
+              !(takeoverCapability?.isExecutable ?? false) else { return false }
+        return capabilities?.modes != false || capabilities?.model != false
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode or effort for its next start.
+    var canEditStoppedClaudeModes: Bool { stoppedClaudeModes && capabilities?.modes != false }
+    /// Whether this stopped Claude Code terminal session can save a model choice for its next start.
+    var canEditStoppedClaudeModel: Bool { stoppedClaudeModes && capabilities?.model != false }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
-    /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
-    var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+    /// As on the web, a live non-assistant or an assistant can edit modes, and a stopped Claude terminal session persists
+    /// them for its next start (#28681).
+    var canChangeModes: Bool {
+        if canSend { return (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+        return canEditStoppedClaudeModes
+    }
     /// The permission modes an agent that is not Claude Code's switches between (#8261, `capabilities.permission_modes`:
     /// Paseo's Grok, OpenCode or Codex): its own approval and Allow Everything. Only with two or more, never for a
     /// Persona conversation, nor where Claude Code's modes stand (`capabilities.modes`, or a Claude Code row from a node
@@ -2506,7 +2546,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Resume in Terminal (#5521): whether the chat's ⋯ offers to bring it back in a terminal on its computer
     /// (`TerminalResume`); `machine` is its computer.
     func terminalResume(on machine: Machine?) -> TerminalResume {
-        guard !assistant, starting != true, status == .offline || status == .unknown else { return .hidden }
+        guard !unlisted, !assistant, starting != true, status == .offline || status == .unknown else { return .hidden }
         let agentRow = (!hasSource || sourceKind == "codex_history") && (isClaude || isCodex || isTraex)
         if agentRow && agentSurface != "desktop" && machine?.engineHosts?.isEmpty == true { return .noEngine }
         return isStopped ? .available : .hidden
@@ -2520,6 +2560,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
         guard agentSurface != "desktop" else { return false }
         guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode, model, or effort on `machine`
+    /// for its next start (#28681). Mirrors `canAutoResumeOnSend`'s host, trust, terminal-engine, and read-only gates.
+    func canEditStoppedModes(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard stoppedClaudeModes, !managerOffline, !readOnly else { return false }
         guard let machine, machine.online, machine.trust != "pending" else { return false }
         return terminalResume(on: machine) == .available
     }
@@ -2566,7 +2613,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case codexRoute = "codex_route", codexRouteNote = "codex_route_note"
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
-        case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
+        case permissionMode = "permission_mode", pendingPermissionMode = "pending_permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
         case contextTokens = "context_tokens", contextWindow = "context_window"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
@@ -2639,6 +2686,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         // Another type reads as absent and never drops the session; "" stays: it names the launcher's default.
         requestedModel = (try? c.decodeIfPresent(String.self, forKey: .requestedModel)).flatMap { $0 }
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
+        pendingPermissionMode = Self.lenientText(c, .pendingPermissionMode)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         bypassAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .bypassAvailable)).flatMap { $0 } ?? false
         bypassPending = (try? c.decodeIfPresent(Bool.self, forKey: .bypassPending)).flatMap { $0 } ?? false
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
@@ -3533,7 +3583,7 @@ nonisolated extension Session {
     /// subagents, background tasks, workflows, queued messages, loop prompt, modes) stay intact from an earlier full
     /// row instead of being wiped when a summary list or child-list refresh lands.
     func preservingDetails(from old: Session?) -> Session {
-        guard listWaiting != nil, let old else { return self }
+        guard listWaiting != nil, let old, !old.unlisted else { return self }
         var row = self
         row.background = old.background
         row.subagents = old.subagents
@@ -3550,7 +3600,7 @@ nonisolated extension Session {
             row.loop = loop
         }
         row.ports = old.ports
-        row.permissionMode = old.permissionMode
+        if row.permissionMode == nil { row.permissionMode = old.permissionMode }
         row.bypassAvailable = old.bypassAvailable
         // The pending choice and the confirmed effort come from the same session snapshot.
         if row.pendingEffort == nil && old.pendingEffort == nil, row.effort == nil { row.effort = old.effort }
@@ -3576,7 +3626,7 @@ nonisolated extension Session {
     }
 
     /// True when the row is a complete snapshot rather than a `summary=1` list summary.
-    nonisolated var isCompleteRow: Bool { listWaiting == nil }
+    nonisolated var isCompleteRow: Bool { !unlisted && listWaiting == nil }
 
     /// Projection of this row onto the wire contract consumed by `PersonaAgentSwitch`.
     nonisolated var agentSwitchFields: AgentSwitchSessionFields {

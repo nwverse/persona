@@ -47,10 +47,12 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.copy-session-id=more core/conversation.delete=more
 			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden core/conversation.rewind-list=hidden`},
 		{"core/conversation.rewind", "core/conversation.rewind-turn=hidden"},
+		{"core/conversation.compact-window", "core/conversation.compact-window-override=hidden core/conversation.compact-window-apply-global=hidden"},
 		{"core/conversation.chrome", `
 			core/conversation.nav-rail=pinned core/conversation.relation-bar=pinned core/conversation.topics-bar=pinned
 			core/conversation.pinned-anchor-bar=pinned core/conversation.goal-bar=pinned
-			core/conversation.running-status-bar=pinned core/conversation.queue-strip=pinned`},
+			core/conversation.running-status-bar=pinned core/conversation.queue-strip=pinned
+			core/conversation.question-outline=hidden`},
 		{"core/conversation.task-tray", `
 			core/conversation.task-tray-bar=pinned core/conversation.task-tray-needs=pinned core/conversation.task-tray-running=pinned
 			core/conversation.task-tray-verify=pinned core/conversation.task-tray-parked=pinned core/conversation.task-tray-review=pinned

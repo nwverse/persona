@@ -136,7 +136,10 @@ func (e *Engine) dropAdvice(ctx context.Context, permit collabwire.TurnPermit, r
 			return err
 		}
 		if reason == collabwire.RunStopReasonDispatchDenied {
-			return nil // the owner declined it: they know
+			// The owner declined it: they know, so nothing is said. Their other clients still wait for the chair.
+			e.emit(collabwire.CollabEvent{Kind: collabwire.CollabEventKindPhaseChanged, GroupID: permit.GroupID, RunID: permit.RunID,
+				TurnID: permit.TurnID, Epoch: permit.Epoch, Detail: "chair suggestion declined", At: e.now()})
+			return nil
 		}
 		return e.postAdviceLocked(ctx, permit, collabwire.GroupMessage{SenderID: "system", SenderName: "Collab Guardrail",
 			SenderKind: collabwire.ParticipantKindPersonaAgent, Kind: collabwire.GroupMessageKindSystem,

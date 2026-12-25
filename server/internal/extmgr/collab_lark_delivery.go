@@ -121,6 +121,9 @@ func (h *Manager) collabLarkEvent(ev collabwire.CollabEvent) {
 		return
 	}
 	out.status, out.message = status, message
+	if status == collabLarkFeedback {
+		out.ended = ev.MessageID
+	}
 	st, err := h.collabLarkLoad(context.Background())
 	if err != nil || !st.Enabled {
 		return
@@ -204,8 +207,18 @@ func (h *Manager) collabLarkRelay(out collabLarkOut) {
 		key = "hub-collab.lark_opened"
 	case collabLarkFeedback:
 		key = "hub-collab.lark_feedback"
-		if run, err := eng.GetRun(ctx, b.RunID); err == nil && run.CurrentRound > 1 {
-			round = run.CurrentRound
+		// Not the run's current round: by now the owner may have opened the next one.
+		round = out.round
+		if out.ended != "" {
+			m, err := eng.Message(ctx, b.GroupID, out.ended)
+			if err != nil {
+				h.logf("collab: reading which round of run %s ended: %v", b.RunID, err)
+				return
+			}
+			round = m.Round
+		}
+		if round <= 1 {
+			round = 0 // the cursor and the reply key of a first round
 		}
 	case collabLarkFinished:
 		id := b.RunID
@@ -275,7 +288,7 @@ func (h *Manager) collabLarkReconcile(eng collabport.Engine, bindings []collabLa
 		}
 		status := collabport.LarkReconcileReceiptStatus(run.Status, run.RoundtablePhase)
 		if status > b.Status || status == collabLarkFeedback && status == b.Status && run.CurrentRound > max(1, b.Round) {
-			h.collabLarkQueueOut(collabLarkOut{binding: b, status: status})
+			h.collabLarkQueueOut(collabLarkOut{binding: b, status: status, round: run.CurrentRound})
 		}
 		msgs, _, _, _ := eng.ListGroupMessages(ctx, b.GroupID, 0, 0, collabDetailMessages)
 		for i := len(msgs) - 1; i >= 0; i-- {

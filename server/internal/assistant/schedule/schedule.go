@@ -2778,7 +2778,7 @@ func (c *Component) updateRunResult(ctx context.Context, r ScheduleRun, status, 
 	if r.Of.IsZero() {
 		r.Of = previous.Of
 	}
-	wasOK := previous.Status == RunOK && !previous.Phase.Unresolved()
+	wasOK := previous.Status == RunOK && Counted(previous)
 	if j := sc.IndexLocked(r.RefID); j >= 0 && (r.Of.IsZero() || !sc.Tasks[j].LastRun.After(r.Of)) {
 		task := &sc.Tasks[j]
 		switch {

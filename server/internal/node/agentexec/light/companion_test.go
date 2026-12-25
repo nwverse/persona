@@ -80,7 +80,7 @@ func TestHeadersParse(t *testing.T) {
 }
 
 func TestModelIDStripsBracketSuffix(t *testing.T) {
-	if ModelID("claude-opus[1m]") != "claude-opus" {
+	if modelID("claude-opus[1m]") != "claude-opus" {
 		t.Fatal("bracket suffix not stripped")
 	}
 }

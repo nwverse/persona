@@ -111,13 +111,6 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.Remote == nil &&
 			p.Record.UsesPublicRuntime() && h.claimedModuleContributes(p.Record.ID)
 	}
-	// hostContributionEnabled mirrors the effective manifest: a contribution
-	// switched off in the extension details must remove its host offer too, even
-	// though the host declaration is not read from that manifest.
-	hostContributionEnabled := func(p *extension.Extension, name string) bool {
-		return p != nil && !slices.Contains(p.Record.DisabledContributions,
-			extension.ContributionKey(mcpToolsPoint, name))
-	}
 	// MCPToolOffers (not List) yields enabled, problem-free, memory-free entries as Records snapshotted under the
 	// registry lock that share the immutable effective Manifest, so a concurrent contribution switch (SetContribution
 	// writes the record and replaces Manifest under that lock) cannot race this walk's reads. The snapshots and items are
@@ -185,6 +178,21 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		}
 	}
 	return out
+}
+
+// hostContributionEnabled mirrors the effective manifest for a host-managed offer: a contribution switched off in the
+// extension details must remove its host offer too, even though the host declaration is not read from that manifest.
+// A stored disable key applies only while the installed full manifest still declares the item; a key left behind by an
+// upgrade that removed the item has no effect (docs/extensions/extensions.md "Turning contributions on and off").
+func hostContributionEnabled(p *extension.Extension, name string) bool {
+	if p == nil {
+		return false
+	}
+	if p.Full == nil || !slices.Contains(p.Full.Items(mcpToolsPoint), name) {
+		return true
+	}
+	return !slices.Contains(p.Record.DisabledContributions,
+		extension.ContributionKey(mcpToolsPoint, name))
 }
 
 // hostManagedToolName reports whether extensionID's HostTools declaration owns name. It is the same domain-neutral

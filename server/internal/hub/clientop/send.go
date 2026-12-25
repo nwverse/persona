@@ -36,6 +36,41 @@ func StripReservedSendFields(p map[string]any) {
 	}
 }
 
+// ValidateSendControls validates optional client-supplied control fields on a hub send request (`steer`,
+// `migrate_auth_mode`), canonicalizing valid values in place and returning (status, code, i18nKey) on failure.
+// Explicit native sign-in migration (`migrate_auth_mode`) is only permitted for owner full-device sends (#36259).
+func ValidateSendControls(p map[string]any, allowMigrate bool) (status int, code, i18nKey string) {
+	if raw, present := p["steer"]; present {
+		if _, ok := raw.(bool); !ok {
+			return http.StatusBadRequest, "invalid_steer", "hub-send.invalid_steer"
+		}
+	}
+	if raw, present := p["migrate_auth_mode"]; present {
+		if raw == nil {
+			delete(p, "migrate_auth_mode")
+			return 0, "", ""
+		}
+		mode, ok := raw.(string)
+		if !ok {
+			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
+		}
+		trimmed := strings.TrimSpace(mode)
+		if trimmed == "" {
+			delete(p, "migrate_auth_mode")
+			return 0, "", ""
+		}
+		canonical, valid := proto.CanonicalAgyNativeAuthMode(trimmed)
+		if !valid {
+			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
+		}
+		if !allowMigrate {
+			return http.StatusForbidden, "forbidden", "hub-send.migrate_forbidden"
+		}
+		p["migrate_auth_mode"] = canonical
+	}
+	return 0, "", ""
+}
+
 // KeepableConflictCode reports whether a 409 send refusal should be handed to assistant.keep_undelivered so the
 // owner's message is retained safely rather than dropped on the floor (busy, compacting, or Antigravity sign-in
 // required; #10194, #33481).
@@ -197,6 +232,11 @@ func KeepableMessage(p map[string]any) map[string]any {
 	for _, k := range []string{"text", "images", "launcher", "model", "effort", "client_msg_id"} {
 		if v, ok := p[k]; ok {
 			out[k] = v
+		}
+	}
+	if raw, ok := p["migrate_auth_mode"].(string); ok {
+		if mode, valid := proto.CanonicalAgyNativeAuthMode(raw); valid {
+			out["migrate_auth_mode"] = mode
 		}
 	}
 	return out

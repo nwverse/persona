@@ -700,6 +700,157 @@ describe("strict /tasks backbone owner_rows and closed cursors (#34745 review re
   });
 });
 
+describe("the closed window is read together with the open list", () => {
+  const roster = (...ids: string[]) => setRoster({ default: ids[0], managers: ids.map((id) => ({ id, name: id, online: true, tasks_contracts_v1: true })) });
+  const row = (id: string, manager: string, phase = "idle") => ({
+    id, manager, title: id, phase, created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z",
+  });
+  type Lists = Record<string, { open: string[]; closed: string[] }>;
+  /** A hub whose managers hold lists. Every read answers what they hold when it arrives; an open one waits for its turn. */
+  function hub(lists: Lists, limit = 200) {
+    const sent: string[] = [], turns: ((failed: boolean) => void)[] = [], away = new Set<string>(), unlisted = new Set<string>();
+    const counts = (ids: string[]) => ({
+      open: ids.reduce((n, id) => n + (lists[id]?.open.length ?? 0), 0), closed: ids.reduce((n, id) => n + (lists[id]?.closed.length ?? 0), 0), needs_you: 0,
+    });
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(String(input), "http://hub"), filter = u.searchParams.get("filter");
+      if (!u.pathname.endsWith("/tasks") || !filter) return Response.json({});
+      const manager = new Headers(init?.headers).get("X-Persona-Manager") ?? "";
+      sent.push(filter === "active" ? "open" : `closed ${manager}`);
+      if (filter === "active") {
+        if (await new Promise<boolean>((turn) => turns.push(turn))) return Response.json({ error: "failed" }, { status: 502 });
+        const ids = Object.keys(lists).filter((id) => !away.has(id) && !unlisted.has(id)), from = Number(u.searchParams.get("cursor") ?? 0);
+        const open = ids.flatMap((id) => lists[id].open.map((t) => row(t, id)));
+        return Response.json({ tasks: open.slice(from, from + limit), counts: counts(ids), ...(open.length > from + limit ? { next_cursor: String(from + limit) } : {}) },
+          { headers: { "X-Persona-Tasks-Owner-Rows": "1" } });
+      }
+      if (away.has(manager)) return Response.json({ error: "away" }, { status: 502 });
+      return Response.json({ tasks: (lists[manager]?.closed ?? []).map((t) => row(t, manager, "done")), next_cursor: `older-${manager}`, counts: counts([manager]) },
+        { headers: { "X-Persona-Tasks-Owner-Rows": "1" } });
+    }));
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    return {
+      sent, away, unlisted,
+      /** One refresh: what is sent before the open list answers, and what after. meanwhile happens before its page of that
+       *  number answers. */
+      async read(meanwhile = () => {}, page = 0, failed = false) {
+        sent.length = 0;
+        const done = refreshTodos();
+        let before: string[] = [];
+        for (let i = 0; ; i += 1) {
+          await settle();
+          if (i === 0) before = [...sent];
+          const turn = turns.shift();
+          if (!turn) break;
+          if (i === page) meanwhile();
+          turn(failed);
+        }
+        await done;
+        return { before: before.sort(), after: sent.slice(before.length).sort() };
+      },
+    };
+  }
+  const shown = () => getState().todos.map((t) => t.id).sort();
+
+  beforeEach(() => {
+    reset();
+    resetRoster();
+    getState().features = ["tasks_contracts_v1"];
+    roster("assistant");
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetRoster();
+    reset();
+  });
+
+  it("waits for the open list the first time, and asks for both at once from then on", async () => {
+    const h = hub({ assistant: { open: ["t1"], closed: ["t0"] } });
+    expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant"] });
+    expect(await h.read()).toEqual({ before: ["closed assistant", "open"], after: [] });
+    expect(shown()).toEqual(["t0", "t1"]);
+    expect(getState().closedCursors.assistant).toEqual({ next_cursor: "older-assistant", has_more: true });
+  });
+
+  it("waits again when the roster has changed", async () => {
+    const lists: Lists = { assistant: { open: ["t1"], closed: [] } };
+    const h = hub(lists);
+    await h.read();
+    lists.worker = { open: ["t2"], closed: ["t3"] };
+    roster("assistant", "worker");
+    expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant", "closed worker"] });
+    expect(await h.read()).toEqual({ before: ["closed assistant", "closed worker", "open"], after: [] });
+    expect(shown()).toEqual(["t1", "t2", "t3"]);
+  });
+
+  it("reads after the open list what a manager that only its rows name has closed", async () => {
+    const lists: Lists = { assistant: { open: ["t1"], closed: [] } };
+    const h = hub(lists);
+    await h.read();
+    lists.worker = { open: ["t2"], closed: ["t3"] };
+    expect(await h.read()).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant", "closed worker"] });
+    expect(shown()).toEqual(["t1", "t2", "t3"]);
+  });
+
+  it.each<[string, Lists["a"]]>([
+    ["closes", { open: ["t1"], closed: ["t2", "t0"] }],
+    ["closes and another is made", { open: ["t1", "t3"], closed: ["t2", "t0"] }],
+    ["closes and a closed one is deleted", { open: ["t1"], closed: ["t2"] }],
+  ])("reads again when, between the two answers, a task %s", async (_, then) => {
+    const lists: Lists = { assistant: { open: ["t1", "t2"], closed: ["t0"] } };
+    const h = hub(lists);
+    await h.read();
+    expect(await h.read(() => { lists.assistant = then; })).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant"] });
+    expect(shown()).toEqual([...then.open, ...then.closed].sort());
+    expect(getState().todos.find((t) => t.id === "t2")?.phase).toBe("done");
+  });
+
+  it("reads again when a task closes while the open list is read page by page", async () => {
+    const lists: Lists = { assistant: { open: ["t1", "t2", "t3"], closed: [] } };
+    const h = hub(lists, 2);
+    await h.read();
+    expect(await h.read()).toEqual({ before: ["closed assistant", "open"], after: ["open"] });
+    expect(await h.read(() => { lists.assistant = { open: ["t1", "t2"], closed: ["t3"] }; }, 1)).toEqual({ before: ["closed assistant", "open"], after: ["closed assistant", "open"] });
+    expect(shown()).toEqual(["t1", "t2", "t3"]);
+  });
+
+  it("asks for the open list alone after one that failed", async () => {
+    const h = hub({ assistant: { open: ["t1"], closed: ["t0"] } });
+    await h.read();
+    await h.read(undefined, 0, true).catch(() => {});
+    expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant"] });
+    expect(shown()).toEqual(["t0", "t1"]);
+  });
+
+  it("asks a manager that does not answer once a refresh, after the open list, until it is back", async () => {
+    roster("assistant", "worker");
+    const h = hub({ assistant: { open: ["t1"], closed: ["t0"] }, worker: { open: [], closed: ["t3"] } });
+    h.away.add("worker");
+    for (let i = 0; i < 2; i += 1) expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant", "closed worker"] });
+    expect(shown()).toEqual(["t0", "t1"]);
+    h.away.clear();
+    await h.read();
+    expect(await h.read()).toEqual({ before: ["closed assistant", "closed worker", "open"], after: [] });
+    expect(shown()).toEqual(["t0", "t1", "t3"]);
+  });
+
+  it("keeps to one after the other while the open list leaves a manager of the roster out", async () => {
+    roster("assistant", "worker");
+    const h = hub({ assistant: { open: ["t1"], closed: ["t0"] }, worker: { open: ["t2"], closed: ["t3"] } });
+    h.unlisted.add("worker");
+    for (let i = 0; i < 3; i += 1) expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant", "closed worker"] });
+    expect(shown()).toEqual(["t0", "t1", "t3"]);
+  });
+
+  it("forgets the managers with the login", async () => {
+    const h = hub({ assistant: { open: ["t1"], closed: [] } });
+    await h.read();
+    reset();
+    getState().features = ["tasks_contracts_v1"];
+    expect(await h.read()).toEqual({ before: ["open"], after: ["closed assistant"] });
+  });
+});
+
 describe("applyMachine (PUT …/engine answers the machine)", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
