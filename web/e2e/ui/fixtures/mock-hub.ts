@@ -108,10 +108,14 @@ export interface OpenAppOptions {
 export type OpenAppFn = (options?: OpenAppOptions) => Promise<Page>;
 
 export const test = base.extend<{ openApp: OpenAppFn }>({
-  openApp: async ({ page, baseURL }, use, testInfo) => {
+  openApp: async ({ page, baseURL, browserName }, use, testInfo) => {
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(String(err)));
+    page.on("pageerror", (err) => {
+      // WebKit reports a size change seen while sizes are being handed out, which it hands out in the next frame.
+      if (browserName === "webkit" && err.message.startsWith("ResizeObserver loop")) return;
+      pageErrors.push(String(err));
+    });
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
       // Negative / compatibility API tests may expect a mocked 404 or 502. Keep all other console failures actionable.
