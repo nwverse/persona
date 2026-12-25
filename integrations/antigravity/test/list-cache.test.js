@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs, { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
@@ -7,8 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { setRacyWindowMs } from '../lib/map.js'
 
 const IDS = [
   '11111111-1111-4111-8111-111111111111',
@@ -189,17 +188,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     fs.promises.stat = originalStatAsync
     syncBuiltinESMExports()
   })
-  const { createAgyRuntime } = await import('../lib/runtime.js')
+  const { createAgyRuntime } = await import('./fast-timing.mjs')
   const node = await startFakeNode(t)
   const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, listDays: 14, maxSessions: 3, log: () => {} })
   t.after(async () => {
     await runtime.stop()
     rmSync(home, { recursive: true, force: true })
   })
-  // ctime, like mtime, must be outside the same-size rewrite detection window. The test owns the clock window:
-  // the filesystem's ctime cannot be backdated, so disable the production age gate instead of waiting a second.
-  setRacyWindowMs(0)
-  t.after(() => setRacyWindowMs(null))
+  // ctime, like mtime, must be outside the same-size rewrite detection window.
+  await delay(1100)
   runtime.start()
   await node.ready
   await until('all transcript sources listed', () => {
@@ -274,6 +271,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const { readTranscript, rememberObservedWake, transcriptVersion } = await import('../lib/map.js')
   const brainDir = join(brain, IDS[0])
   const fullFile = join(brainDir, '.system_generated', 'logs', 'transcript_full.jsonl')
+  await delay(1100)
   setStepCounts([2, 1, 1])
   await refresh('settled-for-revision', () => {
     const row = node.last('runtime.sessions')?.sessions.find((row) => row.session_id === `agy-${IDS[0]}`)
@@ -398,15 +396,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     fs.promises.readFile = originalReadFileAsync
     syncBuiltinESMExports()
   })
-  const { createAgyRuntime } = await import('../lib/runtime.js')
+  const { createAgyRuntime } = await import('./fast-timing.mjs')
   const node = await startFakeNode(t)
   const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, listDays: 14, maxSessions: 300, log: () => {} })
   t.after(async () => {
     await runtime.stop()
     rmSync(home, { recursive: true, force: true })
   })
-  setRacyWindowMs(0)
-  t.after(() => setRacyWindowMs(null))
+  await delay(1100)
   runtime.start()
   await node.ready
   await until('all selected sessions listed', () => {
@@ -513,7 +510,7 @@ async function setupBehindListCache(t) {
   })
 
   const mapLib = await import('../lib/map.js')
-  const { createAgyRuntime } = await import('../lib/runtime.js')
+  const { createAgyRuntime } = await import('./fast-timing.mjs')
   const node = await startFakeNode(t)
   const runtime = createAgyRuntime({
     home, agyDir, agyBin: process.execPath, agyArgs: [agyBinScript, home],
@@ -524,6 +521,7 @@ async function setupBehindListCache(t) {
     try { db.close() } catch {}
     rmSync(home, { recursive: true, force: true })
   })
+  await delay(1100) // transcript must be older than the 1s settled window
   runtime.start()
   await node.ready
   await until('behind fixture listed', () =>

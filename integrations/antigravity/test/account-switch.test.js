@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 // A new agy sign-in reaches every resident agy acp process: agy keeps the account a process read at startup and writes it
 // back at its hourly refresh, so a process started before the sign-in has to go (#10368, #17860).
 import assert from 'node:assert/strict'
@@ -10,7 +9,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { AgyAcpClient } from '../lib/acp.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { legacyDaemonBinOption } from '../lib/compat.js'
 import { credentialStampReader, keychainStamp } from '../lib/sign-in.js'
 
