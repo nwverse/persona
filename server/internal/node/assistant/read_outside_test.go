@@ -1,6 +1,4 @@
-//go:build !node_shard || node_assistant
-
-package node
+package assistant
 
 import (
 	"os"
@@ -74,7 +72,7 @@ func TestReadOutsideTheWorkspace(t *testing.T) {
 		{"Edit", filepath.Join(home, "proj", "README.md"), false},
 		{"Read", "proj/README.md", false},
 	} {
-		if got := readOutsideAllowed(c.tool, c.path, cwd, home, states); got != c.want {
+		if got := ReadOutsideAllowed(c.tool, c.path, cwd, home, states); got != c.want {
 			t.Errorf("%s %s = %v, want %v", c.tool, c.path, got, c.want)
 		}
 	}
@@ -88,10 +86,10 @@ func TestReadOutsideFromASpace(t *testing.T) {
 	touchFile(t, filepath.Join(health, "a.md"))
 	touchFile(t, filepath.Join(state, "tracks", "family", "notes.md"))
 	touchFile(t, filepath.Join(home, "docs", "plan.md"))
-	if !readOutsideAllowed("Read", filepath.Join(home, "docs", "plan.md"), health, home, []string{state}) {
+	if !ReadOutsideAllowed("Read", filepath.Join(home, "docs", "plan.md"), health, home, []string{state}) {
 		t.Error("the health space's conversation cannot read an ordinary file")
 	}
-	if readOutsideAllowed("Read", filepath.Join(state, "tracks", "family", "notes.md"), health, home, []string{state}) {
+	if ReadOutsideAllowed("Read", filepath.Join(state, "tracks", "family", "notes.md"), health, home, []string{state}) {
 		t.Error("the health space's conversation read another space")
 	}
 }

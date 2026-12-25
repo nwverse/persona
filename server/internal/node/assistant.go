@@ -3041,7 +3041,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if path := n.transcriptPathIn(p.id, pass); path != "" {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
-				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
+				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
 				s.Goal = m.goal
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
@@ -3208,14 +3208,6 @@ func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 	n.revsChanged(list)
 	n.mu.Unlock()
 	n.sendSessions(list, incomplete, false, 0)
-}
-
-// assistantAnswer is what a conversation's row says it last said: its latest turn's answer from the first words on
-// (transcript.Meta.TurnAnswer), the push body when the turn ends, so a report written before a tool call is not left
-// out for the line after it. Its last words when those are an error notice (the push marks the turn cut off by
-// their start, assistantwire.CutOff) or the tail read held none of the turn's words.
-func assistantAnswer(m quickMeta) string {
-	return nodeassistant.AnswerText(m.answer, m.lastText)
 }
 
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }

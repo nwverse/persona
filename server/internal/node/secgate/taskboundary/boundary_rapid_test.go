@@ -196,7 +196,8 @@ func TestBoundaryShellHardeningProperty(t *testing.T) {
 
 		prNum := rapid.IntRange(1, 99999).Draw(t, "pr_num")
 		forge := rapid.SampledFrom([]string{"gh", "ghx"}).Draw(t, "forge")
-		apiCmd := forge + " api -X" + method + " repos/o/r/pulls/" + filepath.Base(filepath.Join("p", string(rune('1'+prNum%9)))) + "/merge"
+		mergeAction := rapid.SampledFrom([]string{"merge", "update-branch"}).Draw(t, "merge_action")
+		apiCmd := forge + " api -X" + method + " repos/o/r/pulls/" + filepath.Base(filepath.Join("p", string(rune('1'+prNum%9)))) + "/" + mergeAction
 		rawAPI, _ := json.Marshal(map[string]any{"command": apiCmd})
 		if dec := taskboundary.Evaluate(&proto.BoundaryConstraints{NoGitPushMerge: true}, home, cwd, cwd, "Bash", "", rawAPI, nil, nil); !dec.Denied() {
 			t.Fatalf("direct forge merge API %q must be denied under no_git_push_merge", apiCmd)
@@ -205,11 +206,15 @@ func TestBoundaryShellHardeningProperty(t *testing.T) {
 		outName := rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}\.txt`).Draw(t, "out_name")
 		outOutside := filepath.Join(outside, outName)
 		outInside := filepath.Join(allowed, outName)
+		outOpt := rapid.SampledFrom([]string{"--o", "--ou", "--out", "--outp", "--outpu", "--output"}).Draw(t, "sort_out_opt")
+		unknownOpt := "--zz" + rapid.StringMatching(`[a-z]{2,8}`).Draw(t, "unknown_opt")
 		rootBC := &proto.BoundaryConstraints{WritableRoots: []string{allowed}}
 		for _, bad := range []string{
 			"sort -o " + outOutside + " " + inFile,
 			"sort -o" + outOutside + " " + inFile,
-			"sort --output=" + outOutside + " " + inFile,
+			"sort " + outOpt + " " + outOutside + " " + inFile,
+			"sort " + outOpt + "=" + outOutside + " " + inFile,
+			"sort " + unknownOpt + " " + inFile,
 			"uniq " + inFile + " " + outOutside,
 		} {
 			rawBad, _ := json.Marshal(map[string]any{"command": bad})
@@ -219,6 +224,8 @@ func TestBoundaryShellHardeningProperty(t *testing.T) {
 		}
 		for _, good := range []string{
 			"sort -o " + outInside + " " + inFile,
+			"sort " + outOpt + " " + outInside + " " + inFile,
+			"sort " + outOpt + "=" + outInside + " " + inFile,
 			"uniq " + inFile + " " + outInside,
 		} {
 			rawGood, _ := json.Marshal(map[string]any{"command": good})

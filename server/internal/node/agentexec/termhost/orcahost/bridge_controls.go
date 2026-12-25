@@ -201,6 +201,7 @@ func (b *Bridge) rename(ctx context.Context, orca, title string) error {
 	b.tabCustomTitles = next
 	b.mu.Unlock()
 	b.bots.noteRename(orca, trimmed)
+	b.local.NameChat(orca, trimmed)
 	return nil
 }
 

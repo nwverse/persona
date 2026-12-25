@@ -262,7 +262,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		allow = append(allow, "Read")
 		allow = append(allow, n.inboxReadRules()...) // inbox_policy.go
 	}
-	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
+	allow = append(allow, nodeassistant.HealthReportRules(cwd)...)
 	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
 	if toolSet != "" {
 		toolFlags = append(toolFlags, "--strict-mcp-config")

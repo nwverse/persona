@@ -20,6 +20,7 @@ import {
   uIPlacementID, uIPlacementManagerID, uIPlacementPresetID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
   uIPlacementSlotID, uIPlacementVariantID,
   type UIPlacementBucket, type UIPlacementEntry, type UIPlacementID, type UIPlacementLayout, type UIPlacementOp, type UIPlacementPreset, type UIPlacementRegionID, type UIPlacementScope,
+  type UIPlacementVisibility,
 } from "./ui-placements-wire";
 
 const region_id = uIPlacementRegionID("core/composer.actions");
@@ -598,6 +599,152 @@ describe("single-region grouped recommendation adoption planner (#35732)", () =>
         op: "adopt_recommendation",
         confirmed: [{ target: { region_id: sidebarRegion, id: create }, leaf: "binding" }],
       });
+    });
+
+    function stackedHiddenSnapshot(ancestorVisibilities: ReadonlyArray<[UIPlacementScope, UIPlacementVisibility]>) {
+      // Start from a global hidden override, then rewrite/push ancestor layers in inheritance order and add an
+      // exact-scope hidden override, so clearing the exact layer leaves the listed ancestor values behind.
+      const snap = legacyHiddenSnapshot(globalScope);
+      snap.layout.overrides = ancestorVisibilities.map(([scope, visibility]) => ({
+        region_id: sidebarRegion,
+        scope,
+        entries: [{ id: create, visibility }],
+      }));
+      snap.layout.overrides.push({
+        region_id: sidebarRegion,
+        scope: from,
+        entries: [{ id: create, visibility: "hidden" }],
+      });
+      return snap;
+    }
+
+    it("does not write a selected-scope override when the surviving ancestor value already matches the recommendation", () => {
+      // Exact hidden masks an ancestor pinned value that already equals the recommendation. Clearing the exact
+      // override restores that pinned value, so a durable selected-scope pinned write would be redundant and would
+      // keep suppressing later recommendation visibility updates.
+      const snap = stackedHiddenSnapshot([[globalScope, "pinned"]]);
+
+      const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+      const change = plan.changes[0]!;
+      expect(change).toMatchObject({
+        currentValue: "hidden",
+        recommendedValue: "pinned",
+        overwritesUserOverride: true,
+        defaultSelected: false,
+        selectedScopeVisibility: undefined,
+      });
+
+      const { batch, scoped } = scopedPayload(plan, change.key);
+      expect(batch.clearOverrideCount).toBe(1);
+      expect(batch.operations).toEqual([
+        {
+          op: "adopt_recommendation",
+          revision: "rev-legacy-1",
+          recommendation_digest: "digest-legacy",
+          confirmed: [
+            { target: { region_id: sidebarRegion, id: create }, leaf: "binding" },
+            { target: { region_id: sidebarRegion, id: create }, leaf: "visibility" },
+          ],
+        },
+        { op: "clear_override", target: { region_id: sidebarRegion, id: create }, leaf: "visibility" },
+      ]);
+      expect(scoped.some((op) => op.op === "set_visibility")).toBe(false);
+
+      const restored = applyGroupedAdoption(snap.layout, scoped);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+      const exactBucket = restored.overrides.find(
+        (bucket) => bucket.scope === from && bucket.region_id === sidebarRegion,
+      );
+      expect(exactBucket?.entries ?? []).toEqual([]);
+      const ancestor = restored.overrides.find(
+        (bucket) => bucket.scope === globalScope && bucket.region_id === sidebarRegion,
+      );
+      expect(ancestor?.entries?.find((entry) => entry.id === create)?.visibility).toBe("pinned");
+    });
+
+    it("still writes the selected-scope value when the surviving ancestor value conflicts with the recommendation", () => {
+      const snap = stackedHiddenSnapshot([[globalScope, "more"]]);
+
+      const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+      const change = plan.changes[0]!;
+      expect(change.selectedScopeVisibility).toBe("pinned");
+
+      const { batch, scoped } = scopedPayload(plan, change.key);
+      expect(batch.clearOverrideCount).toBe(1);
+      expect(batch.operations).toEqual([
+        {
+          op: "adopt_recommendation",
+          revision: "rev-legacy-1",
+          recommendation_digest: "digest-legacy",
+          confirmed: [
+            { target: { region_id: sidebarRegion, id: create }, leaf: "binding" },
+            { target: { region_id: sidebarRegion, id: create }, leaf: "visibility" },
+          ],
+        },
+        { op: "clear_override", target: { region_id: sidebarRegion, id: create }, leaf: "visibility" },
+        {
+          op: "set_visibility",
+          target: { region_id: sidebarRegion, id: create },
+          visibility: "pinned",
+        },
+      ]);
+
+      const restored = applyGroupedAdoption(snap.layout, scoped);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+      // The conflicting ancestor layer is shared and must remain untouched; the selected-scope write masks it.
+      const ancestor = restored.overrides.find(
+        (bucket) => bucket.scope === globalScope && bucket.region_id === sidebarRegion,
+      );
+      expect(ancestor?.entries?.find((entry) => entry.id === create)?.visibility).toBe("more");
+    });
+
+    it.each([
+      {
+        // The narrower `regular` ancestor wins over global; it matches the recommendation, so no write is needed
+        // even though the broader global layer still says `more`.
+        layers: [[globalScope, "more"], [familyScope, "pinned"]] as ReadonlyArray<[UIPlacementScope, UIPlacementVisibility]>,
+        expectedWrite: undefined,
+      },
+      {
+        // The narrower `regular` ancestor conflicts and must drive the selected-scope write despite a matching
+        // global layer.
+        layers: [[globalScope, "pinned"], [familyScope, "hidden"]] as ReadonlyArray<[UIPlacementScope, UIPlacementVisibility]>,
+        expectedWrite: "pinned" as const,
+      },
+    ])("resolves stacked ancestor overrides by the narrowest surviving layer ($#)", ({ layers, expectedWrite }) => {
+      const snap = stackedHiddenSnapshot(layers);
+      const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+      expect(plan.changes[0]!.selectedScopeVisibility).toBe(expectedWrite);
+
+      const { scoped } = scopedPayload(plan, plan.changes[0]!.key);
+      expect(scoped.filter((op) => op.op === "set_visibility").map((op) => op.visibility)).toEqual(
+        expectedWrite ? [expectedWrite] : [],
+      );
+
+      const restored = applyGroupedAdoption(snap.layout, scoped);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+    });
+
+    it("does not add a selected-scope write for a matching ancestor when the selected baseline itself is stale", () => {
+      // The selected baseline can carry a legacy value (`more`) without a binding. The exact-scope visibility
+      // confirmation rewrites that baseline during adoption, while the matching ancestor layer already agrees, so
+      // no extra durable selected-scope override is required.
+      const snap = legacyHiddenSnapshot(globalScope, "more");
+      snap.layout.overrides[0]!.entries = [{ id: create, visibility: "pinned" }];
+      snap.layout.overrides.push({
+        region_id: sidebarRegion,
+        scope: from,
+        entries: [{ id: create, visibility: "hidden" }],
+      });
+
+      const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+      expect(plan.changes[0]!.selectedScopeVisibility).toBeUndefined();
+
+      const { scoped } = scopedPayload(plan, plan.changes[0]!.key);
+      expect(scoped.some((op) => op.op === "set_visibility")).toBe(false);
+
+      const restored = applyGroupedAdoption(snap.layout, scoped);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
     });
   });
 
