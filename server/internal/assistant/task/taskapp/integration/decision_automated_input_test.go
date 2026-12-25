@@ -280,43 +280,76 @@ func TestAutomatedInputTurnEndDoesNotWithdrawDecision(t *testing.T) {
 
 func checkDecisionTurn(t *testing.T, text string) {
 	t.Helper()
-	for _, tc := range []struct {
-		name, input string
-		owner       bool
-	}{
-		{"automated", text, false},
-		{"owner", "Please limit the rollout.", true},
+	t.Run("automated", func(t *testing.T) { checkDecisionTurnInput(t, proto.Item{Text: text}, false) })
+	t.Run("owner", func(t *testing.T) { checkDecisionTurnInput(t, proto.Item{Text: "Please limit the rollout."}, true) })
+}
+
+// checkDecisionTurnInput ends a turn that input opened with a done closeout: only the owner's own words withdraw the
+// decision. input carries what the transcript line adds to the text, such as the send's client_msg_id.
+func checkDecisionTurnInput(t *testing.T, input proto.Item, owner bool) {
+	t.Helper()
+	e := newDecisionEnv(t)
+	ref := assistant.SessionRef{MachineID: "box", SessionID: e.session}
+	e.svc.TurnStarted(t.Context(), ref)
+	now := time.Now().UTC()
+	answer := "<closeout status=\"done\">\nverified: Saved the draft.\n</closeout>"
+	e.hub.setSessions("box", proto.Session{
+		SessionID: e.session, MachineID: "box", Agent: "claude", Launcher: "claude",
+		Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now, LastText: answer,
+	})
+	input.ID, input.Role, input.Kind, input.TS = "m", "user", proto.KindText, now
+	e.hub.setItems(e.session,
+		input,
+		proto.Item{ID: "a", Role: "assistant", Kind: proto.KindText, TS: now.Add(time.Nanosecond), Text: answer},
+		proto.Item{ID: "end", Kind: "turn_duration", TS: now.Add(2 * time.Nanosecond)},
+	)
+	before := len(readTodoReceipts(t, e.db, e.todoID))
+	e.svc.TurnEnded(t.Context(), ref)
+	// The task writes its receipt after decisionReplyTurnEnded, including
+	// when the input was ignored. This also waits out the settle timer.
+	waitSettleUntil(t, "new turn receipt", 5*time.Second, func() bool {
+		return len(readTodoReceipts(t, e.db, e.todoID)) > before
+	})
+	if owner {
+		got := e.ledger(t)
+		if got.AgentReply == nil || !got.AgentReply.Handled || got.AcceptedAt.IsZero() {
+			t.Fatalf("owner closeout did not withdraw decision: %+v", got)
+		}
+		return
+	}
+	waitDecisionStaysOpen(t, e, 500*time.Millisecond)
+}
+
+const (
+	appSendID = "7d5b0b0e-5c0f-4f3e-9a55-2f1f3c9b7a10" // the random UUID an app gives the owner's message
+	hubSendID = "7d5b0b0e-5c0f-5f3e-9a55-2f1f3c9b7a10" // the name-derived UUID the manager gives its own notice
+)
+
+// The apps' sends to a task's Agent reach the transcript with their client_msg_id and without the author=user mark, which
+// only the assistant's own conversations add.
+func TestOwnerQuotedNoticeTurnEndWithdrawsDecision(t *testing.T) {
+	checkDecisionTurnInput(t, proto.Item{Text: forwardedEnvelope(), ClientMsgID: appSendID}, true)
+}
+
+func TestOwnerQuotedNoticeHookPausesDecision(t *testing.T) {
+	e := newDecisionEnv(t)
+	e.hub.setItems(e.session, proto.Item{ID: "m", Seq: 1, Role: "user", Kind: proto.KindText, TS: time.Now(),
+		Text: forwardedEnvelope(), ClientMsgID: appSendID})
+	raw, _ := json.Marshal(map[string]any{"session_id": e.session, "event": "UserPromptSubmit", "prompt_source": "user"})
+	if !e.svc.NodeEvent("box", "hook.event", raw) {
+		t.Fatal("hook event rejected")
+	}
+	e.waitPaused(t)
+}
+
+// A notice an older manager sent has its id and no recorded source.
+func TestLegacyNoticeWithIDDoesNotWithdrawDecision(t *testing.T) {
+	for _, tc := range []struct{ name, id, text string }{
+		{"inbox", hubSendID, forwardedEnvelope()},
+		{"wait", taskapp.AgentWaitMessageID("todo", time.Now(), "wait"), taskapp.AgentWaitWakeText("check", "hit", "")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newDecisionEnv(t)
-			ref := assistant.SessionRef{MachineID: "box", SessionID: e.session}
-			e.svc.TurnStarted(t.Context(), ref)
-			now := time.Now().UTC()
-			answer := "<closeout status=\"done\">\nverified: Saved the draft.\n</closeout>"
-			e.hub.setSessions("box", proto.Session{
-				SessionID: e.session, MachineID: "box", Agent: "claude", Launcher: "claude",
-				Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now, LastText: answer,
-			})
-			e.hub.setItems(e.session,
-				proto.Item{ID: "m", Role: "user", Kind: proto.KindText, TS: now, Text: tc.input},
-				proto.Item{ID: "a", Role: "assistant", Kind: proto.KindText, TS: now.Add(time.Nanosecond), Text: answer},
-				proto.Item{ID: "end", Kind: "turn_duration", TS: now.Add(2 * time.Nanosecond)},
-			)
-			before := len(readTodoReceipts(t, e.db, e.todoID))
-			e.svc.TurnEnded(t.Context(), ref)
-			// The task writes its receipt after decisionReplyTurnEnded, including
-			// when the input was ignored. This also waits out the settle timer.
-			waitSettleUntil(t, "new turn receipt", 5*time.Second, func() bool {
-				return len(readTodoReceipts(t, e.db, e.todoID)) > before
-			})
-			if tc.owner {
-				got := e.ledger(t)
-				if got.AgentReply == nil || !got.AgentReply.Handled || got.AcceptedAt.IsZero() {
-					t.Fatalf("owner closeout did not withdraw decision: %+v", got)
-				}
-				return
-			}
-			waitDecisionStaysOpen(t, e, 500*time.Millisecond)
+			checkDecisionTurnInput(t, proto.Item{Text: tc.text, ClientMsgID: tc.id}, false)
 		})
 	}
 }

@@ -17,7 +17,7 @@ import (
 
 // A chat's controls (#17046, docs/integrations/orca.md "Structured sessions"): its permission mode, plan mode
 // (Orca's interactionMode), effort and model (agentSession.setOption), its name (agentSession.rename), a rewind
-// (agentSession.rewind) and its read mark (agentSession.acknowledgeAttention). An Orca without the method a control
+// (agentSession.rewind) and its read mark (bridge_read.go). An Orca without the method a control
 // needs (status.get's capabilities) refuses it, and says so in the user's words.
 
 // orcaStatusMaxAge: the runtime's status (which controls its chats take) is read again at most this often.
@@ -293,19 +293,6 @@ func orcaUserText(body orcart.JournalBody) string {
 // Codex's words) and as Orca's journal keeps it compare alike.
 func orcaSquash(text string) string {
 	return strings.Join(strings.Fields(text), " ")
-}
-
-// seen is session.seen: Orca clears the chat's unread mark up to its journal's end (agentSession.acknowledgeAttention),
-// on an Orca that has it; nothing on one that does not.
-func (b *Bridge) seen(ctx context.Context, orca string) error {
-	if !b.status(ctx).Has(orcart.CapAttentionAck) {
-		return nil
-	}
-	page, err := b.c.Journal(ctx, orca, "tail", nil, 1)
-	if err != nil {
-		return err
-	}
-	return b.c.Seen(ctx, orca, page.Epoch, page.Live)
 }
 
 // orcaControlParams are the params of the calls about a chat's controls.

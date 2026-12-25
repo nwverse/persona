@@ -28,9 +28,7 @@ func (s *Service) noteAlreadyHandled(c context.Context, m string, l i18n.Lang, i
 	}
 }
 
-// conclusionQuestion handles discussion on a conclusion. A displayed option or bare confirmation continues through
-// the reply path, as do answers in the owner's own words to a recurring check. Discussion goes to the supervisor
-// and leaves the card, its deadline and the task's decisions untouched.
+// conclusionQuestion handles discussion on a conclusion. A displayed option or bare confirmation continues through the reply path, as do answers in the owner's own words to a recurring check. Discussion goes to the supervisor and leaves the card, its deadline and the task's decisions untouched.
 func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEvent, content *botcard.Content, features FeishuFeatures) bool {
 	msg := ev.Message
 	id, earlier := s.acceptFor(msg.ParentID, msg.RootID)
@@ -87,10 +85,7 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 	return true
 }
 
-// acceptReply answers a reply to a "Please verify" card or a conclusion's (true: it was one): "Pass" marks it verified (a
-// decision: takes the option recommended), anything else is the user's change (a decision: their choice), written into the
-// todo's decisions. A recurring check's answer goes to the supervisor. Other replies go to the task's Agent.
-// When the reply also carried pictures or files, only the words go on and the note says so (#5107).
+// acceptReply answers a reply to a "Please verify" card or a conclusion's (true: it was one): "Pass" marks it verified (a decision: takes the option recommended), anything else is the user's change (a decision: their choice), written into the todo's decisions. A recurring check's answer goes to the supervisor. Other replies go to the task's Agent. When the reply also carried pictures or files, only the words go on and the note says so (#5107).
 func (s *Service) acceptReply(ctx context.Context, messageID, text string, media bool, ids ...string) bool {
 	// This is an explicit owner reply to a card, including OK/pass words and option text. Mark every branch once;
 	// automatic deadline/default paths never call acceptReply (#24559).
@@ -345,8 +340,7 @@ func (s *Service) beginUserCheckFeedbackRound(ctx context.Context, id string, as
 	return &out, nil
 }
 
-// resumeUserCheckFeedbackRound recovers one persisted owner feedback round: reopen the task, apply the pipeline
-// rework under the round's operation key (or recognize it already applied), then append its feed item once.
+// resumeUserCheckFeedbackRound recovers one persisted owner feedback round: reopen the task, apply the pipeline rework under the round's operation key (or recognize it already applied), then append its feed item once.
 func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conversation string, round acceptFeedbackRound) (FeedItem, error) {
 	key := acceptfeedback.Key(t.ID, round.AskedAt)
 	rerouted, err := s.preflightUserCheckFeedbackPipelineRequest(ctx, t, round.Text, key, round.At)
@@ -373,8 +367,7 @@ func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conv
 	return s.appendUserCheckFeedbackFeedOnce(ctx, conversation, t.ID, round, key)
 }
 
-// finishUserCheckFeedbackRound clears the persisted feedback marker once the round's pipeline rework, feed and
-// delivery completed, so the reopened task's old verification card becomes stale again.
+// finishUserCheckFeedbackRound clears the persisted feedback marker once the round's pipeline rework, feed and delivery completed, so the reopened task's old verification card becomes stale again.
 func (s *Service) finishUserCheckFeedbackRound(ctx context.Context, id string, askedAt time.Time) error {
 	b := &s.accept
 	b.mu.Lock()
@@ -411,8 +404,7 @@ func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversat
 	return FeedItem{ID: id, Conversation: conversation, At: round.At.UTC(), Kind: feedRouted, Ref: todoID, Body: raw}, nil
 }
 
-// answeredInWordsErr is answeredInWords returning a failed acceptance save, restoring the ask in memory so the same
-// round can retry. It clears the round's feedback marker together with the ask.
+// answeredInWordsErr is answeredInWords returning a failed acceptance save, restoring the ask in memory so the same round can retry. It clears the round's feedback marker together with the ask.
 func (s *Service) answeredInWordsErr(ctx context.Context, id string, askedAt time.Time) error {
 	b := &s.accept
 	b.mu.Lock()
@@ -457,8 +449,7 @@ type acceptResult struct {
 
 func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
 
-// decisionNotDelivered finishes a recorded decision whose Agent could not take it. The supervisor gets one handoff per
-// ask round; the hub does not resend it. The caller owns the decision row and the ask's answered marker.
+// decisionNotDelivered finishes a recorded decision whose Agent could not take it. The supervisor gets one handoff per ask round; the hub does not resend it. The caller owns the decision row and the ask's answered marker.
 func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt time.Time, choice string, cause error) (acceptResult, error) {
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
@@ -505,20 +496,12 @@ func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal
 	return err == nil && ok && history[key].Key == "" && history[key].Hash == hash
 }
 
-// acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
-// card-less ask (NoCard) can be accepted too, from the web app. card is the message pressed ("" from a reply, which
-// acceptFor already matched, from the web app, or when Feishu does not say): a card that is not this round's (an
-// earlier round's, once the next one has its own) accepts nothing (#4853). A decision (a conclusion that needs the
-// owner) is accepted by taking the option it recommends, which goes to the task's agent (takeRecommendation); one with
-// nothing recommended, or no longer waiting, takes nothing. The error is a decision's whose recommendation did not
-// reach the task's agent, or errAcceptStore when the asks cannot be read or the acceptance cannot be saved: either way
-// nothing was taken, the ask still waits, and the owner can try again.
+// acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest card-less ask (NoCard) can be accepted too, from the web app. card is the message pressed ("" from a reply, which acceptFor already matched, from the web app, or when Feishu does not say): a card that is not this round's (an earlier round's, once the next one has its own) accepts nothing (#4853). A decision (a conclusion that needs the owner) is accepted by taking the option it recommends, which goes to the task's agent (takeRecommendation); one with nothing recommended, or no longer waiting, takes nothing. The error is a decision's whose recommendation did not reach the task's agent, or errAcceptStore when the asks cannot be read or the acceptance cannot be saved: either way nothing was taken, the ask still waits, and the owner can try again.
 func (s *Service) acceptTry(ctx context.Context, id, card string) (acceptResult, error) {
 	return s.acceptTryAs(ctx, id, card, false)
 }
 
-// acceptTryAs is acceptTry; byDefault: nobody answered decision id by its deadline and the hub takes its recommendation
-// (sweepTaskDeadlines), which only a reversible decision past its deadline allows.
+// acceptTryAs is acceptTry; byDefault: nobody answered decision id by its deadline and the hub takes its recommendation (sweepTaskDeadlines), which only a reversible decision past its deadline allows.
 func (s *Service) acceptTryAs(ctx context.Context, id, card string, byDefault bool) (acceptResult, error) {
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
@@ -838,9 +821,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	return result, nil
 }
 
-// syncOwnerPassPipeline completes an owner Pass's collaboration pipeline and returns any save failure, so the owner
-// is never told the Pass succeeded before the pipeline accepted it. A retry of the same acceptance round reruns this
-// idempotently.
+// syncOwnerPassPipeline completes an owner Pass's collaboration pipeline and returns any save failure, so the owner is never told the Pass succeeded before the pipeline accepted it. A retry of the same acceptance round reruns this idempotently.
 func (s *Service) syncOwnerPassPipeline(ctx context.Context, t Todo) error {
 	if !s.rolePipelineOn(ctx) {
 		return nil
@@ -849,8 +830,7 @@ func (s *Service) syncOwnerPassPipeline(ctx context.Context, t Todo) error {
 	return err
 }
 
-// taskVerified is what follows deployed task id's "Please verify" a passed (by the owner or its supervisor): the task is
-// verified, its todo's chat thread and where the request came from hear it, and its cards say so.
+// taskVerified is what follows deployed task id's "Please verify" a passed (by the owner or its supervisor): the task is verified, its todo's chat thread and where the request came from hear it, and its cards say so.
 func (s *Service) taskVerified(ctx context.Context, id string, a acceptAsk) {
 	s.setTaskStageKind(ctx, id, "verify", "", "", true)
 	s.postThreadEvent(ctx, id, "", "", larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
@@ -858,15 +838,18 @@ func (s *Service) taskVerified(ctx context.Context, id string, a acceptAsk) {
 	s.updateAskCards(ctx, id, a)
 }
 
-// updateAskCards redraws every card of task id's ask a as it is now.
-func (s *Service) updateAskCards(ctx context.Context, id string, a acceptAsk) {
+// updateAskCards redraws every card of task id's ask a as it is now and reports any failed update.
+func (s *Service) updateAskCards(ctx context.Context, id string, a acceptAsk) error {
 	t, ok := s.todoNow(id)
 	if !ok {
-		return
+		return db.ErrTodoNotFound
 	}
+	var errs []error
 	for _, mid := range a.Messages {
 		if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, a, false)); err != nil {
 			s.logf("task %s: acceptance card: %v", id, err)
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }

@@ -828,6 +828,8 @@ agents.read          GET /api/v1/ws
 -                    GET {base}/market-settings
 -                    GET {base}/markets
 -                    GET {base}/markets/{mid}/keys
+-                    GET {base}/preflight
+-                    GET {base}/recovery
 -                    GET {bus.Path}
 -                    GET {devicewire.DevelopmentPackagesPath}/{commit}/{version}/{file}
 -                    GET {devicewire.RelayPath}
@@ -1500,6 +1502,8 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/weekly-reviews/{id}/meeting
 -                    POST /api/v1/workspace-board
 -                    POST {adminUploadPath}
+-                    POST {base}
+-                    POST {base}/abort
 -                    POST {base}/bindings/{key}/run
 -                    POST {base}/bots
 -                    POST {base}/bots/{bot}/authorize
