@@ -1,13 +1,9 @@
-// Pure turn-lifecycle state machine for the Antigravity runtime.
+// Pure turn-lifecycle transitions for the Antigravity runtime: the steer that joins a turn, its activity, and the
+// send-now escape. This module performs no IO, reads no clock and owns no randomness: the runtime executor supplies
+// evidence (transcript alignment, active work, timings) and applies the returned effect directives.
 //
-// This module is the single deterministic owner of the foreground / background /
-// yielded lifecycle transitions for one agy turn cycle. It performs no IO, reads no
-// clock and owns no randomness: the runtime executor supplies evidence (transcript
-// alignment, active work, timings) and applies the returned effect directives.
-//
-// The same transition functions are driven by the deterministic property suite in
-// test/turn-machine-property.test.js, so the invariants verified there are the ones
-// production relies on.
+// The property suite in test/turn-machine-property.test.js drives these same functions inside the model in
+// test/turn-machine-model.js. When a foreground settles is decided by src/turn-lifecycle.ts.
 
 export const BG_WAIT_GRACE_MS = 5_000;
 
@@ -181,4 +177,3 @@ export function decideSendNowEscape(input: SendNowEscapeInput): SendNowEscape {
   }
   return { op: "wake" };
 }
-
