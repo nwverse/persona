@@ -33,6 +33,7 @@ items:
         - server/internal/agents/bot_row.go
         - server/internal/extmgr/orcabots_rows.go
         - server/internal/node/agentexec/termhost/orcahost/roster.go
+        - spec/fixtures/agent-bots/rows.json
   - id: rewind-any-point
     title: Rewind a Persona conversation to any turn or reply
     priority: P2

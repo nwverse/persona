@@ -114,7 +114,7 @@
 5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
 6. **Evidence**:
    - Issues: [#41188](https://github.com/nwverse/persona/issues/41188)
-   - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`
+   - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`, `spec/fixtures/agent-bots/rows.json`
 
 ### rewind-any-point
 

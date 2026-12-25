@@ -3,7 +3,11 @@ package agents
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -62,16 +66,50 @@ func TestBotRowShape(t *testing.T) {
 	}
 }
 
-// What is not known is left out, not sent empty; the counts and the status always go.
-func TestBotRowLeavesOutWhatIsNotKnown(t *testing.T) {
-	src, _ := lastRead(t, proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-home"}, "", true)
-	list, _ := src.Sessions(t.Context())
-	raw, _ := json.Marshal(list[0].Bot)
-	if want := `{"machineId":"studio","agent":"claude","status":"idle","needsYou":0,"openItems":0}`; string(raw) != want {
-		t.Errorf("bot %s, want %s", raw, want)
+// The cases every client decodes (spec/fixtures/agent-bots): a bot as its computer's roster has it, and what its row
+// says. What is not known is left out, not sent empty; the counts and the status always go. Every status has a case.
+func TestBotRowFixtures(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "fixtures", "agent-bots", "rows.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if list[0].CanSend || list[0].PreviewText != "" {
-		t.Errorf("a Home Chat no workspace lists: %+v", list[0])
+	var cases []struct {
+		Name     string `json:"name"`
+		Computer struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Reachable bool   `json:"reachable"`
+		} `json:"computer"`
+		Roster proto.OrcaBot  `json:"roster"`
+		Row    map[string]any `json:"row"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	statuses := map[proto.BotStatus]bool{}
+	for _, c := range cases {
+		src, _ := lastRead(t, c.Roster, c.Computer.Name, c.Computer.Reachable)
+		list, err := src.Sessions(t.Context())
+		if err != nil || len(list) != 1 || c.Computer.ID != "studio" {
+			t.Fatalf("%s: %+v %v", c.Name, list, err)
+		}
+		statuses[list[0].Bot.Status] = true
+		var row map[string]any
+		raw, _ := json.Marshal(list[0])
+		if err := json.Unmarshal(raw, &row); err != nil {
+			t.Fatal(err)
+		}
+		maps.DeleteFunc(row, func(k string, _ any) bool {
+			return !slices.Contains([]string{"title", "previewText", "canSend", "rankTimeMs", "bot"}, k)
+		})
+		if !reflect.DeepEqual(row, c.Row) {
+			got, _ := json.Marshal(row)
+			want, _ := json.Marshal(c.Row)
+			t.Errorf("%s:\n%s\nwant\n%s", c.Name, got, want)
+		}
+	}
+	if len(statuses) != 5 {
+		t.Errorf("cases for %v, want every status", statuses)
 	}
 }
 
