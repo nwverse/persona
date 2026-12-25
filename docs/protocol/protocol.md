@@ -9497,7 +9497,7 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 
 ### An Orca bot's row
 
-`GET /api/v1/agents/sessions` (both forms), `GET /api/v1/agents/sessions/{id}` and the `session` of a messages page carry `bot` on a row whose source is an Orca bot (#41188). `title` is the bot's name, `previewText` its Home Chat's newest reply as one plain line, `rankTimeMs` its last turn's time:
+`GET /api/v1/agents/sessions` (both forms), `GET /api/v1/agents/sessions/{id}` and the `session` of a messages page carry `bot` on a row whose source is an Orca bot (#41188). `title` is the bot's name, `previewText` the newest words of its Home Chat as one plain line (a reply of just Orca's `NO_REPLY` is none, the words before it stay), `rankTimeMs` its last turn's time:
 
 ```json
 "bot": {
