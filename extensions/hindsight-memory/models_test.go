@@ -192,3 +192,12 @@ func TestManagedModelMemoryDispatch(t *testing.T) {
 		t.Fatalf("refresh route: %v %v", result, err)
 	}
 }
+
+func TestManagedModelCannotEditRules(t *testing.T) {
+	_, e := newFake(t)
+	for _, method := range []string{"directives.create", "rules.apply", "rules.preview"} {
+		if _, err := e.handleMemory(t.Context(), method, json.RawMessage(`{"contribution":"memory","contract_version":2}`)); err == nil {
+			t.Fatal(method)
+		}
+	}
+}
