@@ -131,7 +131,7 @@ type Bridge struct {
 	logf               func(format string, args ...any)
 	local              BridgeLocal
 	tabsPoll, botsPoll time.Duration
-	now                func() time.Time // the clock of the bots' questions (bots.go)
+	now                func() time.Time // clock (default time.Now; bots.go, bridge_queue.go)
 
 	mu              sync.Mutex
 	treesID         string
@@ -147,6 +147,7 @@ type Bridge struct {
 	asks            map[string]*orcaAsk   // by orcaPromptKey
 	sends           map[string]orcaSend   // client_msg_id → how it was first sent (a retry replays that operation)
 	queues          map[string]*orcaQueue // by Orca session id (bridge_queue.go)
+	queueGone       map[string]time.Time  // when a chat with a shown queue left open (guards stale edits across restart)
 	wake            chan struct{}         // asks for a refresh now
 	pushed          string                // the rows last pushed
 	tabs            []orcart.Worktree     // the chats among the tabs last read (orcaTabsPoll), by worktree
@@ -204,7 +205,15 @@ type orcaAsk struct {
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
 	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
 		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
-		wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
+		queueGone: map[string]time.Time{}, wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
+}
+
+// clock returns the bridge's current time, falling back to time.Now when no test clock is set.
+func (b *Bridge) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
 }
 
 // Run says hello and keeps the list current until the connection or ctx ends.
@@ -354,10 +363,29 @@ func (b *Bridge) refresh(ctx context.Context) {
 		}
 		b.local.PublishChats(chats)
 	}
+	nowQueue := b.clock()
 	b.mu.Lock()
 	b.orcaOf, b.closed, b.readTargets = orcaOf, closed, targets
 	b.readSnapshot = snapshot
-	maps.DeleteFunc(b.queues, func(orca string, _ *orcaQueue) bool { return !open[orca] })
+	for orca, q := range b.queues {
+		if !open[orca] {
+			at := q.shiftedAt
+			if len(q.shown) > 0 {
+				at = nowQueue
+			} else if q.grewAt.After(at) {
+				at = q.grewAt
+			}
+			if !at.IsZero() && nowQueue.Sub(at) < orcaQueueSettle {
+				b.queueGone[orca] = at
+			}
+			delete(b.queues, orca)
+		}
+	}
+	for orca, at := range b.queueGone {
+		if b.queues[orca] != nil || nowQueue.Sub(at) >= orcaQueueSettle {
+			delete(b.queueGone, orca)
+		}
+	}
 	if b.repush {
 		b.pushed, b.repush = "", false
 	}
@@ -510,7 +538,7 @@ func (b *Bridge) head(ctx context.Context, orca string, rev int64, fresh bool) *
 		return nil
 	}
 	if read {
-		asked := time.Now()
+		asked := b.clock()
 		hd, err := b.c.Head(ctx, orca)
 		b.noteQueue(orca, hd, asked)
 		switch {
