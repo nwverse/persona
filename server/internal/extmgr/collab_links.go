@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabport"
@@ -30,8 +31,8 @@ const (
 // deleted since, and stays until the owner takes it off.
 func (h *Manager) linkCollabResolution(w http.ResponseWriter, r *http.Request, eng collabport.Engine) {
 	var in struct {
-		TodoIDs []wireids.TodoID `json:"todo_ids"`
-		CardRef string           `json:"decision_card_ref"`
+		TodoIDs []wireids.TodoID      `json:"todo_ids"`
+		CardRef wireids.InteractionID `json:"decision_card_ref"`
 	}
 	if !decodeCollabBody(w, r, &in) {
 		return
@@ -119,18 +120,25 @@ func (h *Manager) collabTodoExists(ctx context.Context, id wireids.TodoID) error
 
 // collabCardExists looks for the question card in the manager's own records, open or answered. Permissions, a group's
 // own send approvals, other private cards, and cards that were withdrawn or expired are not decisions to link to.
-func (h *Manager) collabCardExists(ctx context.Context, id string) error {
+// An open card past its time is expired, though the sweep that records it may not have run yet.
+func (h *Manager) collabCardExists(ctx context.Context, id wireids.InteractionID) error {
 	store, ok := h.store.(nodeSentInteractionStore)
 	if !ok {
 		return errors.New("no interaction records in this store")
 	}
-	rec, err := store.InteractionRecord(ctx, id)
+	rec, err := store.InteractionRecord(ctx, string(id))
 	if err != nil {
 		return err
 	}
-	if rec == nil || rec.Interaction.Kind != proto.IxQuestion || rec.Interaction.Private ||
-		rec.Status != interactionPending && rec.Status != interactionResolved {
+	if rec == nil || rec.Interaction.Kind != proto.IxQuestion || rec.Interaction.Private {
 		return errCollabLinkMissing
 	}
-	return nil
+	switch due := rec.Interaction.ExpiresAt; {
+	case rec.Status == interactionResolved:
+		return nil
+	case rec.Status == interactionPending && (due.IsZero() || time.Now().Before(due)):
+		return nil
+	default:
+		return errCollabLinkMissing
+	}
 }

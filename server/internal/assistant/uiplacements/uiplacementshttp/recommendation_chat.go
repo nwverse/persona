@@ -140,6 +140,9 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
+				// The question outline pinned above the main and direction conversations (#38708): opt-in, and drawn
+				// only while the browser's Labs switch is on too, so an upgrade shows nothing new.
+				web("core/conversation.question-outline", hidden),
 			},
 		},
 		{
