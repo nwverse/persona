@@ -313,14 +313,14 @@ Not known yet: how App Review in China treats a SiriKit call extension (it is In
 
 The Home tools (`docs/apple/phone-tools.md`, "iPhone system integrations") ship only in a build signed with `com.apple.developer.homekit`, which needs HomeKit on the iPhone App ID. The switch is config.json `app.homekit`; the hosted release jobs (`ios-release.yml`, `release-pr.yml`) set it from the GitHub Actions variable `PERSONA_HOMEKIT`. Only `YES` turns it on, unset or `NO` leaves the generated configuration exactly as it was, and any other value stops the configuration step.
 
-With the switch on, `asc_signing.py` (with or without `--check`) first reads the App ID's capabilities and stops, in English and Chinese, if HomeKit is missing. It does this before it registers, enables or rebuilds anything, and `release.sh` runs `--check` before the archive when the API key is there. HomeKit is the one capability the script doesn't turn on: that stays a decision for the account.
+With the switch on, `asc_signing.py` (with or without `--check`) first reads the App ID's capabilities and stops, in English and Chinese, if HomeKit is missing. It does this before it revokes, registers, enables or rebuilds anything (the certificate prune included), and `release.sh` runs `--check` before the archive when the API key is there. HomeKit is the one capability the script doesn't turn on: that stays a decision for the account.
 
 Enabling it, once, in this order:
 
 1. The **Account Holder or an Admin** signs in to developer.apple.com › Certificates, Identifiers & Profiles › Identifiers, opens `<bundle_id>`, ticks **HomeKit** and saves.
-2. **Saving invalidates the App ID's existing provisioning profiles**, so releases are blocked until they are rebuilt, with the switch off too. Run `python3 scripts/release/asc_signing.py --only <bundle_id>` (with `--dev` if you sign development builds). `ios-release.yml` rebuilds the profiles itself; `release-pr.yml` installs the copies stored in `persona-release`, so replace the app's `PERSONA_APPLE_PROFILE_<n>_BASE64` with the new profile.
-3. Set `app.homekit` to `true` in the release config, or `PERSONA_HOMEKIT` to `YES` for the hosted jobs. `asc_signing.py --check` must pass.
-4. After the export, `entitlements.py check` fails if the app lacks the entitlement. From TestFlight, turn on Home in Persona on a phone and check that a change shows in Apple's Home app.
+2. **Saving invalidates the App ID's existing provisioning profiles**, so releases are blocked until they are rebuilt, with the switch off too. Run `python3 scripts/release/asc_signing.py --only <bundle_id>` (with `--dev` if you sign development builds). `ios-release.yml` rebuilds the profiles itself; `release-pr.yml` installs the copies stored in `persona-release`, so replace the app's `PERSONA_APPLE_PROFILE_<n>_BASE64` with the new profile. With the switch on, `check_homekit_profile.py` stops that job before the archive while the stored copy lacks HomeKit, and names the secret.
+3. Set `app.homekit` to `true` in the release config, or `PERSONA_HOMEKIT` to `YES` for the hosted jobs. `asc_signing.py --check` must pass. **The branch or commit being released must contain this switch**: an older one ignores `PERSONA_HOMEKIT` without a word and ships without the Home tools.
+4. `release.sh` runs `entitlements.py check` on the archive in both jobs. It checks the exported app too only when it exports an ipa first (`UPLOADER=asc` or `NO_UPLOAD=1`), as `ios-release.yml` does; `release-pr.yml` exports and uploads in one step, so its exported signature is not checked. From TestFlight, turn on Home in Persona on a phone and check that a change shows in Apple's Home app.
 
 To turn it off again, unset the switch; HomeKit can stay on the App ID.
 

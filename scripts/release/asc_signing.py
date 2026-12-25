@@ -119,7 +119,7 @@ App ID {app} 尚未开通 HomeKit，但本次构建打开了 app.homekit（CI �
 
 def require_homekit():
     """Stops unless the iPhone App ID already has HomeKit. Only reads the account, and runs before anything is
-    registered, enabled or rebuilt: otherwise a missing capability shows up at the archive or the export."""
+    revoked, registered, enabled or rebuilt: otherwise a missing capability shows up at the archive or the export."""
     found = registered(APP)
     if not found or "HOMEKIT" not in enabled_capabilities(found[0]["id"]):
         sys.exit(HOMEKIT_MISSING.format(app=APP))
@@ -258,6 +258,9 @@ def main():
         if idx + 1 >= len(sys.argv) or not sys.argv[idx + 1] or sys.argv[idx + 1].startswith("-"):
             sys.exit("--only requires a bundle identifier")
         only = sys.argv[idx + 1]
+    # Before the prune too: ios-release.yml prunes first, and a release that cannot go on must not revoke anything.
+    if HOMEKIT and only in (None, APP):
+        require_homekit()
     if "--prune-ci-dev-certificates" in sys.argv:
         keep = KEEP_CI_DEVELOPMENT_CERTIFICATES
         if "--prune-keep" in sys.argv:
@@ -274,8 +277,6 @@ def main():
         # The prune is a standalone maintenance action; do not also rebuild profiles unless asked.
         if "--profiles" not in sys.argv:
             return
-    if HOMEKIT and only in (None, APP):
-        require_homekit()
     cert = certificate("dist")
     print("distribution certificate", cert)
     ids = {}

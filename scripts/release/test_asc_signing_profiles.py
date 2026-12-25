@@ -312,6 +312,26 @@ class HomeKitSigningTests(unittest.TestCase):
         self.assertEqual(calls, [('GET', '/v1/bundleIds'), ('GET', '/v1/bundleIds/app/bundleIdCapabilities')])
         self.assertEqual((bundle.call_count, profile.call_count), (6, 6))
 
+    def test_the_prune_waits_for_the_check(self):
+        # ios-release.yml's first call: without HomeKit it must stop before it lists or revokes a certificate.
+        error, calls, steps = self.run_main(True, ['HEALTHKIT'], ['--prune-ci-dev-certificates'])
+        self.assertIn('HomeKit is not enabled', error)
+        self.assertEqual(calls, [('GET', '/v1/bundleIds'), ('GET', '/v1/bundleIds/app/bundleIdCapabilities')])
+
+    def test_the_prune_with_homekit_off_or_enabled(self):
+        for homekit, order in ((None, ['prune']), (False, ['prune']), (True, ['check', 'prune'])):
+            with self.subTest(homekit=homekit):
+                signing, _, _ = SigningProfileTests.signing(self, {'app': {'bundle_id': self.bid, 'homekit': homekit}})
+                done = []
+                with patch.object(signing, 'require_homekit', side_effect=lambda: done.append('check')), \
+                        patch.object(signing, 'prune_ci_development_certificates',
+                                     side_effect=lambda **_: done.append('prune')) as prune, \
+                        patch.object(signing, 'certificate', side_effect=AssertionError('the prune runs alone')), \
+                        patch.object(sys, 'argv', ['asc_signing.py', '--prune-ci-dev-certificates']):
+                    signing.main()
+                self.assertEqual(done, order)
+                prune.assert_called_once_with(keep=signing.KEEP_CI_DEVELOPMENT_CERTIFICATES, check_only=False)
+
     def test_another_target_alone_does_not_need_it(self):
         error, calls, (_, bundle, _, _) = self.run_main(True, [], ['--check', '--only', self.bid + '.share'])
         self.assertIsNone(error)
