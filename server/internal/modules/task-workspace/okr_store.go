@@ -49,6 +49,7 @@ type okrStore struct {
 	records            modapi.RecordsPort
 	directions         okrDirectionReader
 	directionLister    okrDirectionLister
+	delivery           mergeDeliveryPort
 	schedules          modapi.OwnedScheduleReader
 	owned              modapi.SchedulePort
 	lead               modapi.WorkspaceLeadAuthority
@@ -61,6 +62,14 @@ type okrStore struct {
 // collection reconciler can retire bindings whose tenure ended.
 type okrDirectionLister interface {
 	Directions(context.Context) ([]modapi.WorkspaceDirection, error)
+}
+
+// mergeDeliveryPort is the narrow manager-scoped delivery adapter the event
+// path consumes: a fresh post-commit proof read plus authoritative lineage.
+// The root workspace config port satisfies it structurally; the frozen
+// WorkspaceConfigPort contract does not grow with this event feature.
+type mergeDeliveryPort interface {
+	ConfirmWorkspaceMerge(context.Context, modapi.WorkspaceTaskID, modapi.WorkspaceMergeProof) (modapi.WorkspaceMergeDelivery, bool, error)
 }
 
 func newOKRStore(records modapi.RecordsPort) *okrStore {

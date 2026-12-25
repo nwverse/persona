@@ -23,7 +23,7 @@ export type SendFeedback = "sending" | "processing" | "unknown" | "";
 type Phase = "sending" | "processing" | "delivered" | "failed" | "unknown";
 interface Flight {
   mid: string; sid: string; id: string; scope: string; phase: Phase; feedback: SendFeedback;
-  at?: string; echoed?: boolean; tied?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
+  at?: string; echoed?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
   since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; timer?: ReturnType<typeof setTimeout>;
 }
 const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean; wentIn?: boolean }>();
@@ -110,9 +110,6 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
   return {
     current: isCurrent,
     echoed: () => Boolean(e.echoed),
-    /** The transcript has it under its own id, whatever the answer says. A copy with only the same words may be another's. */
-    tied: () => Boolean(e.tied),
-    queued: () => Boolean(e.queuedAccepted),
     accepted: () => Boolean(e.echoed || e.queuedAccepted),
     request: { token: getToken(), tokenOwner: credentialOwner(), isAuthContextCurrent: isCurrent, headers: manager ? { [MANAGER_HEADER]: manager, ...SEND_HEADERS } : SEND_HEADERS },
     finish(phase?: "delivered" | "queued" | "failed" | "unknown") {
@@ -198,12 +195,10 @@ export function resumeMessageHandoff(mid: string, sid: string, id: string, text?
   }
   return () => Boolean(e.echoed);
 }
-/** `byWords`: the copy was found by its words alone. */
-export function settleMessageEcho(mid: string, sid: string, id: string, queued = false, byWords = false) {
+export function settleMessageEcho(mid: string, sid: string, id: string, queued = false) {
   const e = requests.get(key(mid, sid, id)) ?? flights.get(key(mid, sid, id));
   if (!e || !owned(e)) return;
   e.echoed = true;
-  e.tied ||= !byWords;
   e.handoff = false;
   if (!current(e)) return;
   if (queued) e.settled = true;
@@ -228,7 +223,7 @@ export function settleMessageWithdrawn(mid: string, sid: string, ids: readonly s
   const settle = (e: Flight) => {
     if (e.mid !== mid || e.sid !== sid || !owned(e) || !wanted.has(e.id.toLowerCase())) return;
     if (e.settled && e.stopped && !e.feedback && !e.handoff) return;
-    e.echoed = e.tied = true;
+    e.echoed = true;
     e.handoff = false;
     e.stopped = true;
     e.settled = true;
@@ -392,7 +387,7 @@ function handoffAuthority() {
     const row = deps.getSession(e.mid, e.sid);
     if (!row) continue;
     if (row.withdrawn_queued_ids?.some((id) => id.trim().toLowerCase() === e.id.toLowerCase())) {
-      e.echoed = e.tied = true;
+      e.echoed = true;
       e.handoff = false;
       e.stopped = true;
       e.settled = true;

@@ -326,7 +326,7 @@ func (s *okrStore) ingestArtifact(ctx context.Context, in okrwire.ArtifactIngest
 	return s.ingestArtifactWithAdmission(ctx, in, nil, nil)
 }
 
-func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, manual *boundRequestCommit) (okrwire.ArtifactIngestResult, error) {
+func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, admission *boundAdmissionCommit) (okrwire.ArtifactIngestResult, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.ArtifactIngestResult{}, err
 	}
@@ -587,22 +587,14 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 				return okrwire.ArtifactIngestResult{}, errOKRForbidden
 			}
 			ops = append(ops, okrStateCheck(okrActiveKey(direction, tenure), ticket.pointerRev), okrStateCheck(collectionKey(direction, tenure), ticket.bindingRev))
-			if manual != nil {
-				committed := manual.request
-				committed.State = modapi.ManualStateCommitted
-				committed.Reason = ""
-				committed.UpdatedAt = now
-				requestData, encodeErr := okrEncode(committed)
-				if encodeErr != nil {
-					return okrwire.ArtifactIngestResult{}, encodeErr
-				}
+			if admission != nil {
 				ops = append(ops, modapi.RecordOperation{
 					Op:         modapi.RecordOpPut,
 					Collection: modapi.RecordCollection(okrStateCollection),
-					Key:        okrKey(manual.key),
-					Expected:   manual.rev,
-					SortKey:    okrManualSortKey(ticket.binding.Direction, ticket.binding.Tenure, manual.request.RequestID, committed.UpdatedAt),
-					Data:       requestData,
+					Key:        okrKey(admission.key),
+					Expected:   admission.rev,
+					SortKey:    admission.sortKey,
+					Data:       admission.data,
 				})
 			}
 			protectionOp, enableProtection, err := s.protectionEnableOp(ctx, direction, tenure, cycleID)

@@ -13,6 +13,7 @@ import {
   type UIPlacementRevision, type UIPlacementScope, type UIPlacementSetTimelinePosition,
   type UIPlacementSetTimelineScene, type UIPlacementTarget, type UIPlacementTimelineBucket,
   type UIPlacementTimelineClassID, type UIPlacementTimelineLeaf, type UIPlacementUndoGroupedAdoption,
+  type UIPlacementVisibility,
 } from "./ui-placements-wire";
 
 type LocalTarget = Omit<UIPlacementTarget, "scope"> & { scope?: UIPlacementScope };
@@ -406,6 +407,12 @@ export interface RegionAdoptionChange {
   overwritesUserOverride: boolean;
   /** Default checkbox selection: true only for non-overriding changes so user customizations stay protected. */
   defaultSelected: boolean;
+  /**
+   * Recommended visibility written as a `set_visibility` override at the selected scope when a conflicting
+   * ancestor-scope override would mask the adopted baseline. The op stays on the selected scope so shared
+   * global/form-factor layers (and other clients inheriting them) are never modified.
+   */
+  selectedScopeVisibility?: UIPlacementVisibility;
 }
 
 export interface RegionAdoptionPlan {
@@ -778,17 +785,14 @@ export function planRegionGroupedAdopt(
       const visibilityConflict = overrideVis !== undefined && overrideVis !== recEntry.visibility;
 
       const confirmations: RegionAdoptionConfirmation[] = [{ target: { region_id: regionId, id }, leaf: "binding" }];
-      if (visibilityConflict) {
-        // Every layer carrying an explicit visibility override must be adopted and cleared; removing only the
-        // highest-precedence record would let a lower-priority hidden record keep masking the entry.
-        for (const overrideScope of overrideScopes) {
-          const target: LocalTarget = { region_id: regionId, id };
-          if (overrideScope !== scope) {
-            target.scope = overrideScope;
-            confirmations.push({ target: { ...target }, leaf: "binding" });
-          }
-          confirmations.push({ target, leaf: "visibility" });
-        }
+      // Only the selected scope's own override can be cleared through this adoption. Confirming binding/visibility
+      // at an ancestor (global or the shared form-factor scope) would persist the recommendation host and value in
+      // a shared baseline, exposing the entry to compact/native clients that inherit that layer. An ancestor hide is
+      // instead masked by a selected-scope visibility override, whose layer wins during combine.
+      const hasAncestorVisibilityConflict =
+        visibilityConflict && overrideScopes.some((overrideScope) => overrideScope !== scope);
+      if (visibilityConflict && overrideScopes.includes(scope)) {
+        confirmations.push({ target: { region_id: regionId, id }, leaf: "visibility" });
       }
       if (unified && recEntry.slot && choices?.slots?.includes(recEntry.slot)) {
         confirmations.push({ target: { region_id: regionId, id }, leaf: "slot" });
@@ -805,6 +809,7 @@ export function planRegionGroupedAdopt(
         currentValue: overrideVis,
         recommendedValue: visibilityConflict ? recEntry.visibility! : seededVis,
         overwritesUserOverride: visibilityConflict,
+        selectedScopeVisibility: hasAncestorVisibilityConflict ? recEntry.visibility! : undefined,
       });
       continue;
     }
@@ -1061,21 +1066,35 @@ function buildAdoptOperationsFromChanges(
   const confirmed: RegionAdoptionConfirmation[] = [];
   const clearOps: UIPlacementEdit[] = [];
   const seenClear = new Set<string>();
+  const visibilityOps: UIPlacementEdit[] = [];
+  const seenVisibility = new Set<string>();
 
   for (const change of changes) {
     if (!selectedKeys.has(change.key)) continue;
     confirmed.push(...change.confirmations);
-    if (!change.overwritesUserOverride) continue;
-    for (const conf of change.confirmations) {
-      // `binding` is never a clear_override leaf; only clear concrete override leaves at the exact scope.
-      if (conf.leaf === "binding") continue;
-      const dedupeKey = `${conf.target.scope ?? ""}\u001f${conf.target.region_id}\u001f${conf.target.id ?? ""}\u001f${conf.leaf}`;
-      if (seenClear.has(dedupeKey)) continue;
-      seenClear.add(dedupeKey);
-      clearOps.push({
-        op: "clear_override",
-        target: conf.target,
-        leaf: conf.leaf,
+    if (change.overwritesUserOverride) {
+      for (const conf of change.confirmations) {
+        // `binding` is never a clear_override leaf; only clear concrete override leaves at the exact scope.
+        if (conf.leaf === "binding") continue;
+        const dedupeKey = `${conf.target.scope ?? ""}\u001f${conf.target.region_id}\u001f${conf.target.id ?? ""}\u001f${conf.leaf}`;
+        if (seenClear.has(dedupeKey)) continue;
+        seenClear.add(dedupeKey);
+        clearOps.push({
+          op: "clear_override",
+          target: conf.target,
+          leaf: conf.leaf,
+        });
+      }
+    }
+    // Ancestor conflicts are neutralized by a selected-scope override, never by writes to shared layers.
+    if (change.selectedScopeVisibility && change.entryId) {
+      const dedupeKey = `${change.regionId}\u001f${change.entryId}\u001f${change.selectedScopeVisibility}`;
+      if (seenVisibility.has(dedupeKey)) continue;
+      seenVisibility.add(dedupeKey);
+      visibilityOps.push({
+        op: "set_visibility",
+        target: { region_id: change.regionId, id: change.entryId },
+        visibility: change.selectedScopeVisibility,
       });
     }
   }
@@ -1097,6 +1116,7 @@ function buildAdoptOperationsFromChanges(
       confirmed,
     },
     ...clearOps,
+    ...visibilityOps,
   ];
 
   const limitReason =
