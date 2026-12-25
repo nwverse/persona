@@ -660,14 +660,15 @@ final class TodoStore {
         var fresh: Duration = .seconds(30)
         /// How long after a notification, a widget or the lock screen brought the person in an opening still reads.
         var outside: Duration = .seconds(10)
-        /// The hub-level event socket's connection while it is connected (its generation); nil while it is not.
+        /// The hub-level event socket's connection while it is connected and not stalled (its generation); nil otherwise.
         var connection: @MainActor () -> Int? = { nil }
 
         /// The app's.
         static var live: OpenReads {
             .init(connection: {
                 let model = AppModel.shared
-                guard let live = model.link(model.hub?.group ?? "")?.live, live.state == .connected else { return nil }
+                // A stalled socket (a ping unanswered) is not one: its pushes are not arriving, and the title says Connecting….
+                guard let live = model.link(model.hub?.group ?? "")?.live, live.state == .connected, !live.stalled else { return nil }
                 return live.generation
             })
         }
