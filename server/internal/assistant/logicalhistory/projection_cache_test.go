@@ -25,6 +25,7 @@ type projCacheDevices struct {
 	ver         atomic.Uint64
 	versioned   bool
 	snapshotOps atomic.Int64
+	onSnapshot  func(m string)
 }
 
 func (d *projCacheDevices) Canonical(m string) string { return m }
@@ -76,6 +77,9 @@ func (d *projCacheDevices) Session(m, id string) (proto.Session, bool) {
 
 func (d *projCacheDevices) AtomicSessionsSnapshot(dst []proto.Session, m string) ([]proto.Session, bool, bool) {
 	d.snapshotOps.Add(1)
+	if d.onSnapshot != nil {
+		d.onSnapshot(m)
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	rows, ok := d.byMachine[m]
@@ -254,6 +258,41 @@ func TestProjectionCacheCoalescesAndInvalidates(t *testing.T) {
 	afterForget, _, _, _, err := ld.ReadSessionsSnapshot(nil, "box-a", false, nil)
 	if err != nil || len(afterForget) != 18 {
 		t.Fatalf("after ForgetRecentStart len=%d, want 18 (err=%v)", len(afterForget), err)
+	}
+}
+
+func TestProjectionCacheSkipsPutOnConcurrentRecentStartMutation(t *testing.T) {
+	ld, c, devs, _ := newProjCacheFixture(t, true, 4)
+
+	// Simulate a recentStarts mutation occurring mid-projection (after cacheKey was
+	// captured, before projCache.put). The stale projection must not be cached under
+	// the old recentVer.
+	var injected atomic.Bool
+	devs.onSnapshot = func(m string) {
+		if m == "box-a" && injected.CompareAndSwap(false, true) {
+			c.logical.recentStarts.Record("box-a", proto.Session{
+				SessionID: "concurrent-recent",
+				Assistant: true,
+				Title:     "Concurrent start",
+				UpdatedAt: time.Now(),
+			}, time.Now())
+		}
+	}
+	_, _, _, _, err := ld.ReadSessionsSnapshot(nil, "box-a", false, nil)
+	if err != nil {
+		t.Fatalf("first read err=%v", err)
+	}
+	devs.onSnapshot = nil
+	opsBefore := devs.snapshotOps.Load()
+	got, _, _, _, err := ld.ReadSessionsSnapshot(nil, "box-a", false, nil)
+	if err != nil {
+		t.Fatalf("second read err=%v", err)
+	}
+	if devs.snapshotOps.Load() == opsBefore {
+		t.Fatal("stale projection was cached across concurrent recentStarts mutation")
+	}
+	if !slices.ContainsFunc(got, func(s proto.Session) bool { return s.SessionID == "concurrent-recent" }) {
+		t.Fatal("second read missing concurrent recent start")
 	}
 }
 

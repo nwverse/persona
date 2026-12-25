@@ -71,6 +71,46 @@ func TestSessionChangeFilterSuppressesNonTreeChurn(t *testing.T) {
 
 func TestSessionChangeFilterInvalidatesOnTreeChanges(t *testing.T) {
 	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	seedRich := func(base []proto.Session) []proto.Session {
+		out := slices.Clone(base)
+		out[0].Subagents = []proto.Subagent{{
+			ID:          "sub-1",
+			ParentID:    "parent-0",
+			SessionID:   "sess-000@sub-1",
+			Description: "Initial subagent",
+			Type:        "explore",
+			Running:     false,
+		}}
+		out[0].Work = &proto.WorkState{
+			Phase:         proto.WorkWorking,
+			On:            proto.WaitUser,
+			Wait:          "initial",
+			InteractionID: "int-0",
+			Agent: &proto.WorkAgent{
+				MachineID: "box-a",
+				SessionID: "sess-a",
+				Label:     "agent-a",
+			},
+			Closeout: &proto.Closeout{Status: proto.CloseoutNotDone},
+			TurnAt:   t0,
+			ResetsAt: t0.Add(time.Minute),
+			WakeAt:   t0.Add(2 * time.Minute),
+		}
+		out[0].Workflows = []proto.Workflow{{RunID: "wf_1", Running: false}}
+		return out
+	}
+	cloneRich := func(l []proto.Session) []proto.Session {
+		out := slices.Clone(l)
+		out[0].Subagents = slices.Clone(out[0].Subagents)
+		out[0].Workflows = slices.Clone(out[0].Workflows)
+		w := *out[0].Work
+		a := *w.Agent
+		c := *w.Closeout
+		w.Agent = &a
+		w.Closeout = &c
+		out[0].Work = &w
+		return out
+	}
 	cases := []struct {
 		name   string
 		mutate func([]proto.Session) []proto.Session
@@ -82,10 +122,37 @@ func TestSessionChangeFilterInvalidatesOnTreeChanges(t *testing.T) {
 		{"space change", func(l []proto.Session) []proto.Session { l[1].Space = "health"; return l }},
 		{"archived change", func(l []proto.Session) []proto.Session { l[1].Archived = true; return l }},
 		{"deleted tombstone", func(l []proto.Session) []proto.Session { l[1].SetDeleted(true); return l }},
-		{"subagent running", func(l []proto.Session) []proto.Session {
-			l[0].Subagents = []proto.Subagent{{ID: "sub-1", Running: true}}
+		{"subagent running", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Running = true; return l }},
+		{"subagent parent_id", func(l []proto.Session) []proto.Session { l[0].Subagents[0].ParentID = "parent-next"; return l }},
+		{"subagent session_id", func(l []proto.Session) []proto.Session { l[0].Subagents[0].SessionID = "sess-000@sub-2"; return l }},
+		{"subagent description", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Description = "Updated description"; return l }},
+		{"subagent type", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Type = "research"; return l }},
+		{"work phase", func(l []proto.Session) []proto.Session { l[0].Work.Phase = proto.WorkBlocked; return l }},
+		{"work on", func(l []proto.Session) []proto.Session { l[0].Work.On = proto.WaitAgent; return l }},
+		{"work deferred", func(l []proto.Session) []proto.Session { l[0].Work.Deferred = true; return l }},
+		{"work wait", func(l []proto.Session) []proto.Session { l[0].Work.Wait = "approval"; return l }},
+		{"work agent machine", func(l []proto.Session) []proto.Session { l[0].Work.Agent.MachineID = "box-b"; return l }},
+		{"work agent session", func(l []proto.Session) []proto.Session { l[0].Work.Agent.SessionID = "sess-b"; return l }},
+		{"work agent label", func(l []proto.Session) []proto.Session { l[0].Work.Agent.Label = "agent-b"; return l }},
+		{"work interaction_id", func(l []proto.Session) []proto.Session { l[0].Work.InteractionID = "int-1"; return l }},
+		{"work closeout status", func(l []proto.Session) []proto.Session { l[0].Work.Closeout.Status = proto.CloseoutDone; return l }},
+		{"work turn_at", func(l []proto.Session) []proto.Session { l[0].Work.TurnAt = t0.Add(30 * time.Second); return l }},
+		{"work resets_at", func(l []proto.Session) []proto.Session { l[0].Work.ResetsAt = t0.Add(5 * time.Minute); return l }},
+		{"work wake_at", func(l []proto.Session) []proto.Session { l[0].Work.WakeAt = t0.Add(6 * time.Minute); return l }},
+		{"pending interactions", func(l []proto.Session) []proto.Session { l[0].PendingInteractions = 1; return l }},
+		{"blocking background task", func(l []proto.Session) []proto.Session { l[0].Background = []proto.BackgroundTask{{ID: "bg-1"}}; return l }},
+		{"workflow running", func(l []proto.Session) []proto.Session { l[0].Workflows[0].Running = true; return l }},
+		{"children working", func(l []proto.Session) []proto.Session {
+			l[0].Hierarchy = &proto.SessionHierarchy{Children: &proto.SessionChildren{Total: 1, Working: 1}}
 			return l
 		}},
+		{"turn_error_resets_at", func(l []proto.Session) []proto.Session {
+			ts := t0.Add(5 * time.Minute)
+			l[0].TurnErrorResetsAt = &ts
+			return l
+		}},
+		{"start_error", func(l []proto.Session) []proto.Session { l[0].StartError = "launch failed"; return l }},
+		{"aliases", func(l []proto.Session) []proto.Session { l[0].SetAliases([]string{"alias-1"}); return l }},
 		{"idle updated_at moves", func(l []proto.Session) []proto.Session { l[1].UpdatedAt = t0.Add(10 * time.Minute); return l }},
 		{"session removed", func(l []proto.Session) []proto.Session { return l[:len(l)-1] }},
 		{"empty list clears digest", func([]proto.Session) []proto.Session { return nil }},
@@ -93,11 +160,11 @@ func TestSessionChangeFilterInvalidatesOnTreeChanges(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var f SessionChangeFilter
-			base := syntheticTreeSessions(4, t0)
+			base := seedRich(syntheticTreeSessions(4, t0))
 			if !f.Changed("box-a", base) {
 				t.Fatal("initial snapshot must report changed")
 			}
-			next := tc.mutate(slices.Clone(base))
+			next := tc.mutate(cloneRich(base))
 			if !f.Changed("box-a", next) {
 				t.Fatalf("%s must invalidate direction tree", tc.name)
 			}

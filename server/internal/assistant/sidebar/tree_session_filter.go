@@ -2,6 +2,7 @@ package sidebar
 
 import (
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -90,6 +91,8 @@ func hashTreeSession(s *proto.Session) uint64 {
 	h = fnvStr(h, s.TurnError)
 	h = fnvStr(h, s.TurnErrorKind)
 	h = fnvStr(h, s.TurnErrorCode)
+	h = fnvStr(h, s.StartError)
+	h = fnvStr(h, s.StartErrorCode)
 	h = fnvStr(h, s.Asks)
 	h = fnvBool(h, s.Assistant)
 	h = fnvBool(h, s.Archived)
@@ -102,13 +105,61 @@ func hashTreeSession(s *proto.Session) uint64 {
 	h = fnvBool(h, s.AwaitsReply)
 	h = fnvBool(h, s.UnseenResult)
 	h = fnvBool(h, s.LogicalPlaceholder)
-	if !s.StateSince.IsZero() {
-		h = fnvU64(h, uint64(s.StateSince.UnixNano()))
+	h = fnvU64(h, uint64(s.PendingInteractions))
+	h = fnvU64(h, uint64(s.BlockingBackgroundCount()))
+	h = fnvTime(h, s.StateSince)
+	h = fnvBool(h, s.TurnErrorResetsAt != nil)
+	if s.TurnErrorResetsAt != nil {
+		h = fnvTime(h, *s.TurnErrorResetsAt)
+	}
+	ch := s.Children()
+	h = fnvU64(h, uint64(ch.Total))
+	h = fnvU64(h, uint64(ch.Working))
+	h = fnvU64(h, uint64(ch.NeedsYou))
+	aliases := s.Aliases()
+	h = fnvU64(h, uint64(len(aliases)))
+	for i := range aliases {
+		h = fnvStr(h, aliases[i])
+	}
+	h = fnvU64(h, uint64(len(s.Workflows)))
+	for i := range s.Workflows {
+		h = fnvBool(h, s.Workflows[i].Running)
+		h = fnvStr(h, string(s.Workflows[i].Status))
 	}
 	h = fnvU64(h, uint64(len(s.Subagents)))
 	for i := range s.Subagents {
 		h = fnvStr(h, s.Subagents[i].ID)
+		h = fnvStr(h, s.Subagents[i].ParentID)
+		h = fnvStr(h, s.Subagents[i].SessionID)
+		h = fnvStr(h, s.Subagents[i].Description)
+		h = fnvStr(h, s.Subagents[i].Type)
 		h = fnvBool(h, s.Subagents[i].Running)
+	}
+	h = fnvBool(h, s.Work != nil)
+	if w := s.Work; w != nil {
+		h = fnvStr(h, string(w.Phase))
+		h = fnvStr(h, w.On)
+		h = fnvBool(h, w.Deferred)
+		h = fnvStr(h, w.Wait)
+		h = fnvStr(h, string(w.InteractionID))
+		h = fnvU64(h, uint64(w.Running))
+		h = fnvU64(h, uint64(w.NeedsYou))
+		h = fnvU64(h, uint64(w.Failed))
+		h = fnvU64(h, uint64(w.DoneRecent))
+		h = fnvBool(h, w.JustFinished)
+		h = fnvBool(h, w.Agent != nil)
+		if w.Agent != nil {
+			h = fnvStr(h, string(w.Agent.MachineID))
+			h = fnvStr(h, string(w.Agent.SessionID))
+			h = fnvStr(h, w.Agent.Label)
+		}
+		h = fnvBool(h, w.Closeout != nil)
+		if w.Closeout != nil {
+			h = fnvStr(h, string(w.Closeout.Status))
+		}
+		h = fnvTime(h, w.TurnAt)
+		h = fnvTime(h, w.ResetsAt)
+		h = fnvTime(h, w.WakeAt)
 	}
 	// Working sessions advance UpdatedAt on streaming output without altering tree
 	// placement or stuck deadlines; non-working sessions include UpdatedAt (second
@@ -123,6 +174,14 @@ func hashTreeSession(s *proto.Session) uint64 {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	return h
+}
+
+func fnvTime(h uint64, t time.Time) uint64 {
+	if t.IsZero() {
+		return fnvBool(h, false)
+	}
+	h = fnvBool(h, true)
+	return fnvU64(h, uint64(t.UnixNano()))
 }
 
 func fnvStr(h uint64, s string) uint64 {

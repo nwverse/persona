@@ -294,10 +294,10 @@ func (s *SentList) flushIncomplete(seq uint64) {
 	s.incPending = nil
 	s.incPeer = nil
 	s.incEpoch = 0
-	if s.peer != peer || s.epoch.Load() != epoch || s.pending.Load() != 0 {
+	if s.peer != peer || s.epoch.Load() != epoch {
 		return
 	}
-	if !s.revs && bytes.Equal(s.last, b) {
+	if s.pending.Load() == 0 && !s.revs && bytes.Equal(s.last, b) {
 		return
 	}
 	if err := peer.Notify("sessions.changed", rpc.Marshaled(b)); err != nil {

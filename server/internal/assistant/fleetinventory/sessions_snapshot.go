@@ -53,10 +53,8 @@ func FleetSessionsVersion(devs SessionListSource) uint64 {
 // cloning machine's session slice when devs is a concrete *devices.Devices.
 func DeviceSessionsComplete(devs SessionListSource, machine string) (found, ready bool) {
 	if real, ok := devs.(*devices.Devices); ok {
-		if !real.Has(machine) {
-			return false, true
-		}
-		return true, real.CurrentConnectionListComplete(machine)
+		found, _, complete := real.CurrentConnectionState(machine)
+		return found, !found || complete
 	}
 	if snap, ok := devs.(AtomicSessionSnapshotter); ok {
 		_, found, complete := snap.AtomicSessionsSnapshot(nil, machine)
@@ -74,10 +72,8 @@ func DeviceSessionsComplete(devs SessionListSource, machine string) (found, read
 // cloning machine's session slice when devs is a concrete *devices.Devices.
 func DeviceSessionsState(devs SessionListSource, machine string) (found, listed, ready bool) {
 	if real, ok := devs.(*devices.Devices); ok {
-		if !real.Has(machine) {
-			return false, true, true
-		}
-		return true, real.CurrentConnectionListed(machine), real.CurrentConnectionListComplete(machine)
+		found, listed, complete := real.CurrentConnectionState(machine)
+		return found, !found || listed, !found || complete
 	}
 	_, found, listed, ready = SnapshotDeviceSessionsState(devs, nil, machine)
 	return found, listed, ready

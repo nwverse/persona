@@ -129,6 +129,10 @@ func TestSnapshotDeviceSessions(t *testing.T) {
 	if found || !complete {
 		t.Fatalf("DeviceSessionsComplete(real missing) = (%v, %v), want (false, true)", found, complete)
 	}
+	found, listed, ready := fleetinventory.DeviceSessionsState(devices.New(devices.Options{}), "missing")
+	if found || !listed || !ready {
+		t.Fatalf("DeviceSessionsState(real missing) = (%v, %v, %v), want (false, true, true)", found, listed, ready)
+	}
 }
 
 type atomicStateSource struct {

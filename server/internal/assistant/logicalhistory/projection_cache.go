@@ -36,10 +36,11 @@ type projectionCacheEntry struct {
 // projectionCache coalesces repeated logicalDevices.projectSessions calls that
 // observe the exact same (machine, fleetVer, indexVer, recentVer) snapshot.
 type projectionCache struct {
-	mu           sync.Mutex
-	lastFleetVer uint64
-	lastIndexVer uint64
-	entries      map[projectionCacheKey]projectionCacheEntry
+	mu            sync.Mutex
+	lastFleetVer  uint64
+	lastIndexVer  uint64
+	lastRecentVer uint64
+	entries       map[projectionCacheKey]projectionCacheEntry
 }
 
 func (c *projectionCache) get(key projectionCacheKey, needSegments bool, now time.Time) (projectionCacheEntry, bool) {
@@ -64,10 +65,11 @@ func (c *projectionCache) put(key projectionCacheKey, entry projectionCacheEntry
 	if c.entries == nil {
 		c.entries = make(map[projectionCacheKey]projectionCacheEntry, 8)
 	}
-	if c.lastFleetVer != key.fleetVer || c.lastIndexVer != key.indexVer || len(c.entries) >= projectionCacheMaxEntries {
+	if c.lastFleetVer != key.fleetVer || c.lastIndexVer != key.indexVer || c.lastRecentVer != key.recentVer || len(c.entries) >= projectionCacheMaxEntries {
 		clear(c.entries)
 		c.lastFleetVer = key.fleetVer
 		c.lastIndexVer = key.indexVer
+		c.lastRecentVer = key.recentVer
 	}
 	entry.list = slices.Clone(entry.list)
 	if entry.segments != nil {

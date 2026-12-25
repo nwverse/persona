@@ -2,6 +2,7 @@ package nodekit
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"slices"
 	"sync"
@@ -189,6 +190,41 @@ func TestSentListIncompleteResetForgetAndPeerChange(t *testing.T) {
 	if len(w2.changed()) != 1 {
 		t.Fatalf("on new peer expected immediate send, got %d", len(w2.changed()))
 	}
+}
+
+func TestSentListIncompleteTrailingFlushDuringAnswering(t *testing.T) {
+	clk := newFakeIncompleteClock(sentListT0)
+	var s SentList
+	s.SetIncompleteThrottle(5*time.Second, 30*time.Second, clk.Now, clk.After)
+	w := &sentWireRec{}
+	peer := rpc.New("n", w)
+	list := sentTestRows(3)
+
+	// 1. Send initial incomplete snapshot, then queue a deferred incomplete update.
+	s.Send(peer, list, true, true, false, nil, 0)
+	queued := slices.Clone(list)
+	queued[0].Title = "Queued before answering"
+	s.Send(peer, queued, true, true, false, nil, 0)
+	if len(w.changed()) != 1 {
+		t.Fatalf("expected 1 event before trailing flush, got %d", len(w.changed()))
+	}
+
+	// 2. Start an in-flight sessions.list answer (s.pending > 0, epoch unchanged)
+	// and fire the trailing flush timer while Answering is still in flight.
+	// The trailing snapshot must NOT be dropped.
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Answering(ctx)
+	clk.Advance(5 * time.Second)
+	got := w.changed()
+	if len(got) != 2 {
+		cancel()
+		t.Fatalf("trailing flush dropped while Answering in flight: wrote %d events, want 2", len(got))
+	}
+	if !bytes.Contains(got[1], []byte("Queued before answering")) {
+		cancel()
+		t.Fatalf("trailing flush during Answering missing latest payload: %s", got[1])
+	}
+	cancel()
 }
 
 func TestSentListIncompleteConcurrentRace(t *testing.T) {

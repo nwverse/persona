@@ -469,7 +469,6 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	launchersReady, listed, now := make(chan struct{}), make(chan struct{}), time.Now().UTC()
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen, m.connectedAt = c.peer, c.info, true, "", now, now
-	m.d.bumpSessionsSeq()
 	m.listBase.attached()
 	m.sessionGeneration = new(byte)
 	m.launchersReady, m.sessionsListed, m.initialListDone, m.sessionsComplete, m.sessionsReady = launchersReady, false, false, false, listed
@@ -494,6 +493,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		}
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	c.routeMu.Unlock()
 	m.fenceCapabilityManifest(!nodeHas(c.info, nodeproto.MachineCapabilityManifest))
 	if via == "ssh" && p.src != nil && p.src != m {

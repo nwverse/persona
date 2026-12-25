@@ -596,6 +596,9 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	if len(started) > 0 || len(gone) > 0 || len(replaced) > 0 {
+		d.bumpSessionsSeq()
+	}
 	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
@@ -1352,6 +1355,21 @@ func (d *Devices) CurrentConnectionListComplete(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.currentConnectionListCompleteLocked(time.Now())
+}
+
+// CurrentConnectionState reports whether id exists in d, whether its current live
+// connection outside warm/reload grace has completed at least one sessions.list, and
+// whether its latest accepted session list is complete, using one lock acquisition
+// without cloning sessions.
+func (d *Devices) CurrentConnectionState(id string) (found, listed, complete bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return false, false, false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return true, m.currentConnectionListedLocked(now), m.currentConnectionListCompleteLocked(now)
 }
 
 // Has reports whether id is one of the machines (an entry another one absorbed included).

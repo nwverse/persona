@@ -770,7 +770,8 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 	}
 	if cacheKey.indexVer != 0 && !hasPlaceholderSpace &&
 		fleetinventory.FleetSessionsVersion(d.Devices) == cacheKey.fleetVer &&
-		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer {
+		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer &&
+		d.s.logical.recentStarts.Version() == cacheKey.recentVer {
 		ttl := projectionCacheCompleteTTL
 		if !complete || !sourceListed || !sourceComplete {
 			ttl = projectionCacheIncompleteTTL
