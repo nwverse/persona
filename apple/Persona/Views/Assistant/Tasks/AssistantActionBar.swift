@@ -871,10 +871,7 @@ struct AssistantActionBar: View {
         .onDisappear { bar.disappeared() }
         // The bar moved to another scope in place: another conversation, or the same one on another computer or hub group
         // (#41247 review). The one it left stops counting it shown; the one it shows now starts.
-        .onChange(of: barScope) { old, _ in
-            ActionBarModel.existing(old)?.disappeared()
-            ActionBarModel.model(conversation, key: key).appeared()
-        }
+        .onChange(of: barScope) { old, _ in ActionBarModel.moved(from: old, to: conversation, key: key) }
         .onChange(of: conversation) {
             open = nil; wrapUpOpen = false; pipelineOpen = false; pipelineSelectedID = nil
             pipelineLingerDeadlines = [:]; pipelineSeenActive = []; pipelinePrevStages = [:]; pipelineHandoffFlash = nil
