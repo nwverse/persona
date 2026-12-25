@@ -270,3 +270,172 @@ func TestSplitStoreKBProjectsMissingCorruptTruncatedNoExtraOverwrite(t *testing.
 		})
 	}
 }
+
+// TestSplitStoreKBProjectsRuntimeMissingCorruptTruncated verifies runtime
+// UpdateKBProjectsFile behavior on a real lazy split store when
+// ledger/kb-projects.json goes missing, becomes corrupt, or is truncated.
+func TestSplitStoreKBProjectsRuntimeMissingCorruptTruncated(t *testing.T) {
+	wantProjects := []entry.KBProject{
+		{ID: "proj-1", Name: "Synthetic Alpha", Aliases: []string{"alpha"}, Dirs: []string{"/work/alpha"}},
+		{ID: "proj-2", Name: "Synthetic Beta", Aliases: []string{"beta"}, Dirs: []string{"/work/beta"}},
+	}
+	cache := kbTestCache("runtime", "2026-12-25T05:00:00Z", "2026-12-25T05:00:01Z")
+
+	t.Run("missing_restores_in_memory_projects", func(t *testing.T) {
+		dir := buildSplitStoreWithProjects(t, wantProjects)
+		st, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		path := kbLedgerPath(t, dir)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := st.UpdateKBProjectsFile(nil, cache)
+		if err != nil || !changed {
+			t.Fatalf("UpdateKBProjectsFile on missing file: changed=%v err=%v, want true, nil", changed, err)
+		}
+		if got := st.KBProjectsWriteCount(); got != 1 {
+			t.Fatalf("KBProjectsWriteCount = %d, want 1", got)
+		}
+
+		loaded, err := LoadKBProjectsFile(dir)
+		if err != nil {
+			t.Fatalf("LoadKBProjectsFile after missing recovery: %v", err)
+		}
+		if len(loaded.Projects) != 2 || loaded.Projects[0].ID != "proj-1" || loaded.Projects[1].ID != "proj-2" {
+			t.Fatalf("restored projects = %+v, want %+v", loaded.Projects, wantProjects)
+		}
+		if loaded.Cache == nil || len(loaded.Cache.Entries) != 1 || loaded.Cache.Entries[0].Name != "Synthetic runtime" {
+			t.Fatalf("restored cache = %+v", loaded.Cache)
+		}
+
+		man, err := ReadSplitManifest(dir)
+		if err != nil {
+			t.Fatalf("ReadSplitManifest: %v", err)
+		}
+		row, ok := man.Files[LedgerKBProjectsFile]
+		if !ok || row.Records != 2 {
+			t.Fatalf("manifest kb-projects row = %+v (ok=%v), want records=2", row, ok)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := splitSHA256Hex(raw); got != row.SHA256 {
+			t.Fatalf("manifest sha256 = %s, disk = %s", row.SHA256, got)
+		}
+		if _, err := verifySplitStateStreaming(dir, filepath.Join(dir, "state.json"), st.Now()); err != nil {
+			t.Fatalf("verifySplitStateStreaming after missing recovery: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
+		if err != nil {
+			t.Fatalf("reopen after missing recovery: %v", err)
+		}
+		defer reopened.Close()
+		if len(reopened.S.Exits.Projects) != 2 || reopened.S.Exits.Projects[1].Name != "Synthetic Beta" {
+			t.Fatalf("reopened projects = %+v, want %+v", reopened.S.Exits.Projects, wantProjects)
+		}
+	})
+
+	t.Run("missing_unloaded_store_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		unloaded := &Store{Dir: dir}
+		changed, err := unloaded.UpdateKBProjectsFile(nil, cache)
+		if err == nil || changed {
+			t.Fatalf("UpdateKBProjectsFile on unloaded store with missing file: changed=%v err=%v, want false, error", changed, err)
+		}
+		if _, statErr := os.Stat(kbLedgerPath(t, dir)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unloaded store created missing file: %v", statErr)
+		}
+	})
+
+	badCases := []struct {
+		name   string
+		mutate func(t *testing.T, path string)
+	}{
+		{
+			name: "corrupt",
+			mutate: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("not valid json !!!"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "truncated_half",
+			mutate: func(t *testing.T, path string) {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, raw[:len(raw)/2], 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "truncated_empty",
+			mutate: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := buildSplitStoreWithProjects(t, wantProjects)
+			st, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			path := kbLedgerPath(t, dir)
+			manPath := filepath.Join(dir, SplitManifestName)
+			manBefore, err := os.ReadFile(manPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, path)
+			fileBefore, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			changed, err := st.UpdateKBProjectsFile(nil, cache)
+			if err == nil {
+				t.Fatalf("UpdateKBProjectsFile succeeded on %s file, want error", tc.name)
+			}
+			if changed {
+				t.Fatalf("UpdateKBProjectsFile reported changed=true on %s file", tc.name)
+			}
+			if got := st.KBProjectsWriteCount(); got != 0 {
+				t.Fatalf("KBProjectsWriteCount = %d on %s file, want 0", got, tc.name)
+			}
+
+			fileAfter, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(fileBefore, fileAfter) {
+				t.Fatalf("file overwritten on %s update: before=%q after=%q", tc.name, fileBefore, fileAfter)
+			}
+			manAfter, err := os.ReadFile(manPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(manBefore, manAfter) {
+				t.Fatalf("split manifest updated on %s failure", tc.name)
+			}
+		})
+	}
+}

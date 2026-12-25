@@ -329,7 +329,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		recResolutions    []recordingDirtyResolution
 		err               error
 		restoredDecisions []triage.Decision
-		recheck           dailyResumeRecheck
 	)
 	if frozen != nil {
 		units = frozen.admittedUnits()
@@ -337,9 +336,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		refusedSkipped = frozen.RefusedSkipped
 		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
 		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
-		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
-		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
-			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
 	} else {
 		var frameRefs map[string]int
 		if cp != nil {
@@ -476,6 +472,12 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		releaseLedgersOnce()
 		c.St.Unlock()
 	}()
+	if frozen != nil {
+		var recheck dailyResumeRecheck
+		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
+		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
+			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
+	}
 	var preclean PrecleanStats
 	if !resumedS1 {
 		units, preclean = PrecleanUnits(units, c.St.S)
