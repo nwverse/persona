@@ -118,7 +118,7 @@ struct EchoedSendFailureTests {
         gate.open = true
         try await until { !hub.sent("GET", op(sent.id)).isEmpty && model.chat(key).pending.allSatisfy { $0.state == .failed } }
         #expect(hub.sent("GET", op(sent.id)).count == 1, "nobody asked the hub what became of it")
-        #expect(model.chat(key).echoed.isEmpty)
+        #expect(model.echoed.isEmpty)
         #expect(model.chat(key).pending.map(\.state) == (receipt == "done" ? [] : [.failed]))
         #expect(hub.sent("POST", messages).count == 1, "typed a second time")
     }
@@ -131,8 +131,8 @@ struct EchoedSendFailureTests {
         let sent = try await sendBehind(model, socket, hub, gate)
         gate.error = Self.unknown
         gate.open = true
-        try await until { model.chat(key).echoed.isEmpty }
-        #expect(model.chat(key).echoed.isEmpty && model.chat(key).pending.isEmpty)
+        try await until { model.echoed.isEmpty }
+        #expect(model.echoed.isEmpty && model.chat(key).pending.isEmpty)
         #expect(hub.sent("GET", op(sent.id)).isEmpty && hub.sent("POST", messages).count == 1)
     }
 

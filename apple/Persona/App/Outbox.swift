@@ -86,6 +86,44 @@ extension AppModel {
         return wait.outcome
     }
 
+    /// Changes a message on its way, also one whose bubble went meanwhile: why its send failed is still said.
+    func changeSending(_ key: SessionKey, _ id: UUID, _ edit: (inout PendingMessage) -> Void) {
+        let store = chat(key)
+        if let i = store.pending.firstIndex(where: { $0.id == id }) {
+            edit(&store.pending[i])
+        } else if let i = echoed[key]?.firstIndex(where: { $0.id == id }) {
+            edit(&echoed[key]![i])
+        }
+    }
+
+    @discardableResult func forgetEchoed(_ key: SessionKey, _ id: UUID) -> PendingMessage? {
+        guard let i = echoed[key]?.firstIndex(where: { $0.id == id }) else { return nil }
+        let message = echoed[key]!.remove(at: i)
+        if echoed[key]!.isEmpty { echoed[key] = nil }
+        return message
+    }
+
+    /// Their own copies came after all.
+    func forgetEchoed(_ key: SessionKey, copies ids: [String]) {
+        guard let messages = echoed[key] else { return }
+        for message in messages where ids.contains(where: { $0.caseInsensitiveCompare(message.id.uuidString) == .orderedSame }) { forgetEchoed(key, message.id) }
+    }
+
+    /// Before what was written after it, or in the same second: what waits behind a message was written later.
+    private static func place(of message: PendingMessage, in list: [PendingMessage]) -> Int {
+        message.createdAt.flatMap { written in list.firstIndex { $0.createdAt.map { $0 >= written } == true } } ?? list.endIndex
+    }
+
+    /// What the outbox keeps of a chat, in the order it was written. Killed before the send of an echoed one ends, the next
+    /// launch finds a waiting message that the hub is asked about first.
+    private func outboxMessages(_ key: SessionKey) -> [PendingMessage] {
+        (echoed[key] ?? []).reduce(into: chats[key]?.pending ?? []) { list, message in
+            var message = message
+            message.wordsSeen = true
+            list.insert(message, at: Self.place(of: message, in: list))
+        }
+    }
+
     /// Whether the group's hub is known to keep no operation receipts. Not before its first hello of this run: asked then.
     func hubKeepsNoReceipts(_ group: String) -> Bool {
         let offers = features(group)
@@ -118,7 +156,7 @@ extension AppModel {
             saveOutbox()
             return true
         }
-        store.change(id) {
+        changeSending(key, id) {
             $0.wordsSeen = nil
             $0.state = .failed
             if state == "failed" {
@@ -135,26 +173,27 @@ extension AppModel {
     }
 
     /// How the send of a message ended whose bubble a line with its words had taken while its request was out
-    /// (`ChatStore.echoed`). It went: that line, or its copy when it comes, is the message. It surely did not: the bubble is
+    /// (`echoed`). It went: that line, or its copy when it comes, is the message. It surely did not: the bubble is
     /// back, with the reason and its Retry. Nobody knows: the bubble is back too, waiting, and the hub is asked before
     /// anything goes. A hub that keeps no receipts cannot say: the words settle it there.
     private func settleEchoed(_ key: SessionKey, _ id: UUID, _ outcome: SendOutcome) -> SendOutcome? {
         let store = chat(key)
-        guard let message = store.echoed.first(where: { $0.id == id }) else { return nil }
+        guard let message = echoed[key]?.first(where: { $0.id == id }) else { return nil }
         defer { saveOutbox() }
         let unknown = outcome == .waiting || outcome == .failed && message.mayHaveArrived == true
         if outcome == .sent || outcome == .kept || unknown && hubKeepsNoReceipts(key.group) {
-            store.forgetEchoed(id)
+            forgetEchoed(key, id)
             return nil
         }
-        store.bringBackEchoed(id) {
-            $0.state = unknown ? .waiting : outcome.state
-            $0.stalledSince = nil
-            if unknown {
-                $0.wordsSeen = true
-                $0.failure = nil
-            }
+        var back = forgetEchoed(key, id) ?? message
+        back.state = unknown ? .waiting : outcome.state
+        back.stalledSince = nil
+        if unknown {
+            back.wordsSeen = true
+            back.failure = nil
         }
+        store.forgetWritten(id)
+        store.pending.insert(back, at: Self.place(of: back, in: store.pending))
         if unknown {
             flushOutbox() // asks at once when it can; a pass already running takes it, or tries again shortly
             return nil
@@ -347,9 +386,7 @@ extension AppModel {
 
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
     func writeOutbox() {
-        let list = chats.flatMap { key, store in
-            store.pendingWithEchoed.map { OutboxEntry(key: key, message: $0) }
-        }
+        let list = Set(chats.keys).union(echoed.keys).flatMap { key in outboxMessages(key).map { OutboxEntry(key: key, message: $0) } }
         StateCache.saveIfChanged(Self.outboxName, list, in: stateFolder)
     }
 

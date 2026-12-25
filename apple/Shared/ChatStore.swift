@@ -746,8 +746,9 @@ final class ChatStore {
         onArrivedMessages?([p])
         return p
     }
-    /// See `ChatStore+Echoed.swift`. Not drawn; in the outbox while the request is out.
-    @ObservationIgnored var echoed: [PendingMessage] = []
+    /// A line with its words and no `client_msg_id` took the bubble of a message whose request was still out: how the send ends
+    /// says whether that was its copy (`AppModel.echoed`).
+    @ObservationIgnored var onEchoed: ((PendingMessage) -> Void)?
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
     /// Pending messages removed because their transcript copy arrived (for outbox receipt reconciliation, and the app's
@@ -1623,7 +1624,7 @@ final class ChatStore {
                     }
                     let p = pending.remove(at: i)
                     arrived.append(p)
-                    if p.state == .sending, it.clientMsgID == nil { echoed.append(p) }
+                    if p.state == .sending, it.clientMsgID == nil { onEchoed?(p) }
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
@@ -1644,7 +1645,6 @@ final class ChatStore {
             if pending.count != before || saysSeen { onArrived?() }
             if pending.count != before { onArrivedMessages?(arrived) }
         }
-        if !echoed.isEmpty { echoed.removeAll { p in added.contains { PendingMessage.tied($0, to: p.id) == true } } } // its own copy after all
         let echoedClientIDs = added.compactMap(\.clientMsgID)
         if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
         if var feedback = sendFeedback, feedback.phase != .finished {

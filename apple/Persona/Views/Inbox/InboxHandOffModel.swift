@@ -725,7 +725,7 @@ extension AppModel {
                 case .failed: return .failed(current.failure)
                 case .sending, .waiting: break
                 }
-            } else if chat(key).echoed.contains(where: { $0.id == tracked.id }) {
+            } else if echoed[key]?.contains(where: { $0.id == tracked.id }) == true {
                 // the chat has its words and its request is still out: how that ends says whether it went
             } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)

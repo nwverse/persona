@@ -704,7 +704,7 @@ Chat page:
   A line of the chat with no `client_msg_id` settles a waiting message by its words only when a request with that message has left the phone (`PendingMessage.dispatched`, on disk before the first request goes): the same words typed on the computer
   while the phone was offline are another message, and the one written on the phone still goes out. `UnsentMessageTests`.
   One that left and whose end is not known is not settled by such a line at once: its bubble stays, waiting, and the hub is asked for its receipt before anything goes (`GET /api/v1/ops/{id}`, `AppModel.askAboutSeen`), also after a relaunch.
-  The hub has it: the bubble goes. It never saw it: it goes under the same id. It cannot say: the bubble says that it may have gone. A send that is refused after such a line took its bubble brings the bubble back with the reason (`ChatStore.echoed`).
+  The hub has it: the bubble goes. It never saw it: it goes under the same id. It cannot say: the bubble says that it may have gone. A send that is refused after such a line took its bubble brings the bubble back with the reason (`AppModel.echoed`).
   A hub without `client_ops` settles by the words. `EchoedSendFailureTests`.
   - Rewind here (#2915, web #2436, `Rewind.swift`): Claude Agent own transcript message action adds Rewind,
     chooses Chat only / Code and chat, latter confirms files too. Idle only; working/waiting/not running/non-Claude explains why;

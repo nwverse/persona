@@ -1043,6 +1043,10 @@ final class AppModel {
     }
     /// Per group: the one retry of its waiting messages due in a few seconds (`retryOutboxSoon`).
     @ObservationIgnored var outboxRetry: [String: Task<Void, Never>] = [:]
+    /// Messages whose bubble a line of the chat with their words, and no `client_msg_id`, took while their request was still
+    /// out. It may be their copy, or the same words from a little earlier that the app had not read yet: how the send ends
+    /// says which (`settleEchoed`). Not drawn; in the outbox like the others.
+    @ObservationIgnored var echoed: [SessionKey: [PendingMessage]] = [:]
     /// One selective shell-question resend per conversation; ordinary outbox flushing remains independent.
     @ObservationIgnored var resendingShellStarts = Set<SessionKey>()
     #if DEBUG
@@ -1957,6 +1961,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
+        echoed = [:]
         assistantCurrent = DemoHub.shared.mainConversation // Persona opens on a conversation, not a blank new one
         UserDefaults.standard.set(true, forKey: Self.demoKey)
         let demo = makeLink("", .demo)
@@ -2008,6 +2013,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
+        echoed = [:]
         subscribers = [:]
         shown = []
         machines = []
@@ -2111,6 +2117,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         OutboundSendersCache.shared.reset()
         chats = [:]
+        echoed = [:]
         subscribers = [:]
         shown = []
         // What was picked for a next message goes with the hubs it was for (#2626), Health's reports too (#2836).
@@ -3334,6 +3341,7 @@ final class AppModel {
         ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
         #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
+        c.onEchoed = { [weak self] message in self?.echoed[key, default: []].append(message) }
         c.hubKeepsReceipts = { [weak self] in self?.hubKeepsNoReceipts(key.group) == false }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
@@ -3341,6 +3349,7 @@ final class AppModel {
         }
         c.onEchoClientMsgIDs = { [weak self] ids in
             self?.agentSwitch.noteTranscriptClientMessageIDs(key, ids: ids)
+            self?.forgetEchoed(key, copies: ids)
         }
         c.onWithdrawn = { [weak self] ids in self?.messagesWithdrawn(key, ids: ids) }
         if let current = session(key), current.assistant == true {
@@ -3359,6 +3368,7 @@ final class AppModel {
 
     /// Forgets a chat held in memory (its group went away).
     func dropChat(_ key: SessionKey) {
+        echoed[key] = nil
         chats[key]?.stopCaching()
         AgentSync.stopDiskPull(key)
         #if DEBUG && os(iOS)
@@ -3381,8 +3391,7 @@ final class AppModel {
     private func evictChats() {
         // A chat with messages still going out stays (its pending list is the outbox).
         let idle = chats.keys.filter { k in
-            subscribers[k] == nil && !shown.contains { $0.key == k } && k != visibleSession
-                && chats[k]?.pending.isEmpty != false && chats[k]?.echoed.isEmpty != false
+            subscribers[k] == nil && !shown.contains { $0.key == k } && k != visibleSession && chats[k]?.pending.isEmpty != false
         }
         guard idle.count > Self.keptChats else { return }
         for k in idle.sorted(by: { chatUse[$0, default: 0] < chatUse[$1, default: 0] }).prefix(idle.count - Self.keptChats) {

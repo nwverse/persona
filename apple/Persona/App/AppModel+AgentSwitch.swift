@@ -246,7 +246,7 @@ extension AppModel {
             if msg.switchDispatched == true {
                 let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
                 noteFailure(key, msg.id, reason)
-                chat(key).change(msg.id) { $0.mayHaveArrived = true }
+                changeSending(key, msg.id) { $0.mayHaveArrived = true }
                 saveOutbox()
                 return .failed
             }
@@ -331,7 +331,7 @@ extension AppModel {
                     let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
                     noteFailure(key, msg.id, reason)
                     toast = Toast(reason, style: .error)
-                    chat(key).change(msg.id) { $0.mayHaveArrived = true }
+                    changeSending(key, msg.id) { $0.mayHaveArrived = true }
                     saveOutbox()
                     return .failed
                 }
@@ -347,7 +347,7 @@ extension AppModel {
             let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
             noteFailure(key, msg.id, reason)
             toast = Toast(reason, style: .error)
-            chat(key).change(msg.id) { $0.mayHaveArrived = true }
+            changeSending(key, msg.id) { $0.mayHaveArrived = true }
             saveOutbox()
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
@@ -365,7 +365,7 @@ extension AppModel {
                 let epoch = agentSwitch.currentEpoch(for: rk)
                 Task { await self.refreshSwitchSessionRow(rk, expectedEpoch: epoch) }
             }
-            chat(key).change(msg.id) { $0.mayHaveArrived = true }
+            changeSending(key, msg.id) { $0.mayHaveArrived = true }
             saveOutbox()
             noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
             show(error)
@@ -379,7 +379,7 @@ extension AppModel {
         let store = chat(key)
         store.settleSendFeedback(msg.id, state: .failed)
         store.pending.removeAll { $0.id == msg.id }
-        store.forgetEchoed(msg.id)
+        forgetEchoed(key, msg.id)
         saveOutbox()
         _ = await restoreQueued(key, QueuedDraft(msg.text, photoCount: msg.images.count), sent: msg.images, preservePayloads: true)
         toast = Toast(reason, style: .error)
@@ -393,7 +393,7 @@ extension AppModel {
         reason: String
     ) {
         let fields = APIError.fields(in: data)
-        chat(key).change(msg.id) {
+        changeSending(key, msg.id) {
             $0.refused = true
             $0.failureCode = failure.code
         }
