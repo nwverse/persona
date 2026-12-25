@@ -191,6 +191,8 @@ enum SDKLink {
             "path_updates": c.updates, "path_unchanged": c.unchanged, "route_rechecks": c.rechecks,
             "route_probes": c.probes, "route_waited": c.waited,
         ])
+        #else
+        _ = c
         #endif
     }
 

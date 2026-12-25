@@ -759,7 +759,7 @@ extension AppModel {
     }
 
     /// A new network invalidates any in-flight samples and starts a fresh streak on the new transport; every address is
-    /// asked again (a wait from the old network does not hold on this one, #41143). Also the person's Retry.
+    /// asked again (a wait from the old network does not hold on this one, #41143).
     func recheckRoutes() {
         for link in links where !link.isDemo {
             link.stopRouteRechecks()
