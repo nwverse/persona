@@ -47,8 +47,7 @@ type orcaBridgeState struct {
 	// instance is the runtime.hello instance of the bridge's current connection ("" between connections): the update
 	// inventory tells the built-in bridge from any other runtime by it (orcaBridgeInstance).
 	instance string
-	// roster answers agentbot.roster, with or without a bridge; it has its own lock.
-	roster orcahost.BotRoster
+	roster   orcahost.BotRoster // answers agentbot.roster, with or without a bridge; it has its own lock
 }
 
 // orcaBridgeInstance is the hello instance of the built-in Orca bridge's current connection, "" when none runs.
@@ -166,6 +165,7 @@ func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 	local.runtime.setOrcaBotHomes(homes)
 }
 func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
+func (local orcaBridgeLocal) Roster() *orcahost.BotRoster             { return &local.runtime.orca().roster }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {

@@ -94,8 +94,9 @@ type BridgeLocal interface {
 	ForgetChat(string)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
-	// BotsChanged tells the manager that what BotRoster answers changed.
+	// BotsChanged tells the manager that what BotRoster answers changed. Roster is this computer's.
 	BotsChanged()
+	Roster() *BotRoster
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
 	ToolSummary(string, json.RawMessage) string

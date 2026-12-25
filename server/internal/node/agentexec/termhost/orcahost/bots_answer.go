@@ -46,8 +46,12 @@ func (b *Bridge) answerItem(ctx context.Context, key string, a *orcaItemAsk, it 
 		// The card's id is the request's: an answer the manager hands again (the bridge asked again after a restart)
 		// lands once in Orca.
 		err := b.c.AnswerBotItem(ctx, it.ItemID, it.Question.EventID, answer, card)
-		if !orcaOwnerItemWriteRefused(err) {
-			if err != nil && ctx.Err() == nil {
+		switch {
+		case err == nil:
+			b.itemAnswered(key, a)
+			return
+		case !orcaOwnerItemWriteRefused(err):
+			if ctx.Err() == nil {
 				b.logf("orca bridge: answering item %s: %v (offered again while it waits on the question)", it.ItemID, err)
 			}
 			b.settleItem(key, a, orcaItemFailure(m.lang, err))
@@ -78,7 +82,7 @@ func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk
 	}
 	switch {
 	case err == nil:
-		b.settleItem(key, a, "")
+		b.itemAnswered(key, a)
 	case orcart.IsCode(err, "agent_session_operation_conflict"):
 		// An earlier life of the bridge sent this card's answer, into another chat or in other words: whether that one
 		// arrived is not known, and this one was not sent.
@@ -140,6 +144,14 @@ func (b *Bridge) noteNoComment() {
 	b.bots.mu.Lock()
 	defer b.bots.mu.Unlock()
 	b.bots.noComment = id
+}
+
+// itemAnswered settles a, whose answer reached the bot. Orca lists the question until the bot has recorded the answer on
+// its item, a turn later or never; for the owner it is answered, on the bot's row too (BotRoster.Answered).
+func (b *Bridge) itemAnswered(key string, a *orcaItemAsk) {
+	b.local.Roster().Answered(proto.OrcaRef(a.bot), key)
+	b.settleItem(key, a, "")
+	b.local.BotsChanged()
 }
 
 // settleItem ends the answer to a: delivered (failed ""), its question is not offered again while the item waits on it;
