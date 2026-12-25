@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The HTML pages an agent shows in an Orca chat (docs/integrations/orca.md "Inline visuals"). A reply names one by its
@@ -29,8 +28,6 @@ const (
 	visualPicturesMost = 32
 	visualSourceMost   = 8 << 20
 	visualSourcesMost  = 16 << 20
-	// visualRows are read back from an item's place in the journal to find it: rows written together share a sequence.
-	visualRows = 20
 )
 
 // orcaTheme gives the variables Orca offers its pages (--background, --chart-1…) Persona's values. Every client hands a
@@ -65,8 +62,8 @@ var (
 
 // ReadVisual is the page named file of Orca's chat, ready for a client's HTML sandbox: Persona's theme given to Orca's
 // variables, and the pictures of the chat's folder in the page. smaller draws a picture that is too large for that at a
-// given size. chat is "" for a session no Orca chat is behind. An error is an *rpc.Error: not_found, unsupported (an
-// Orca without the method), runtime_away (Orca is not running).
+// given size. chat is "" for a session no Orca chat is behind. A page there is none of is an *rpc.Error: not_found,
+// unsupported (an Orca without the method) or runtime_away (Orca is not running).
 func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func(*proto.Image, int) (*proto.Image, error)) (string, error) {
 	if chat == "" {
 		return "", visualGone("no Orca chat of this computer is behind the session")
@@ -76,8 +73,8 @@ func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func
 	switch {
 	case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
 		return "", orcaUnsupported("agentSession.readVisual")
-	case errors.Is(err, orcart.ErrNotRunning):
-		return "", visualErr(err)
+	case errors.Is(err, orcart.ErrNotRunning): // a reason of its own: nothing was meant to be sent
+		return "", orcaChatErr("runtime_away", "orca_away_page", nil, "")
 	case errors.As(err, &refused):
 		return "", visualGone("Orca has no page " + strconv.Quote(file) + " in the chat: " + refused.Code)
 	case err != nil:
@@ -91,14 +88,6 @@ func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func
 }
 
 func visualGone(why string) error { return &rpc.Error{Code: "not_found", Message: why} }
-
-// visualErr is a failed read in the user's words. Orca not running is its own reason: nothing was meant to be sent.
-func visualErr(err error) error {
-	if errors.Is(err, orcart.ErrNotRunning) {
-		return orcaChatErr("runtime_away", "orca_away_page", nil, "")
-	}
-	return orcaWriteErr(err)
-}
 
 // visualPictures fills the pictures of one page in.
 type visualPictures struct {
@@ -160,30 +149,4 @@ func (p *visualPictures) read(ctx context.Context, src string) string {
 		}
 	}
 	return ""
-}
-
-// visualization answers session.visualization for an item read from the chat's journal: the page that item names.
-func (b *Bridge) visualization(ctx context.Context, orca, itemID string) (string, error) {
-	seq, _, _ := strings.Cut(itemID, "#")
-	n, err := strconv.ParseInt(seq, 10, 64)
-	if err != nil || n < 0 {
-		return "", visualGone("no visualization " + itemID)
-	}
-	head, err := b.c.Journal(ctx, orca, "tail", nil, 1)
-	if err != nil {
-		return "", visualErr(err)
-	}
-	page, err := b.c.Journal(ctx, orca, "before", &orcart.HistoryCursor{Epoch: head.Epoch, Sequence: n + 1}, visualRows)
-	if err != nil {
-		return "", visualErr(err)
-	}
-	for _, it := range orcaItems(page.Items) {
-		if it.ID != itemID || it.Visualization == nil {
-			continue
-		}
-		if file, ok := transcript.OrcaVisualFile(it.Visualization.Path); ok {
-			return ReadVisual(ctx, b.c, orca, file, b.local.PicturePreview)
-		}
-	}
-	return "", visualGone("no visualization " + itemID)
 }

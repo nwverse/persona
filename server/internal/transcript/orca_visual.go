@@ -36,11 +36,6 @@ var (
 	windowsDeviceRe = lazyre.New(`(?i)^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$`)
 )
 
-// SplitOrcaVisualizations is SplitVisualizations for a reply written in an Orca chat: Orca's inline visuals too.
-func SplitOrcaVisualizations(text string) (string, []VisualizationRef) {
-	return splitVisualizations(text, true)
-}
-
 // OrcaVisualFile is a visualization's path when it is the name of a page in an Orca chat's folder. Every other
 // visualization has an absolute path.
 func OrcaVisualFile(path string) (file string, ok bool) {

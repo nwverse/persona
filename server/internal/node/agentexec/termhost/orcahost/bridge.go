@@ -99,8 +99,6 @@ type BridgeLocal interface {
 	ToolSummary(string, json.RawMessage) string
 	ReadonlyStartUnsupported() error
 	RealPath(string) string
-	// PicturePreview is a picture drawn again with its long side at most size (session.image's previews).
-	PicturePreview(img *proto.Image, size int) (*proto.Image, error)
 	LauncherModelLimit() int
 	StartPrefix() string
 	StartID(string) string
@@ -910,7 +908,6 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		ClientMsgID    string        `json:"client_msg_id"`
 		PermissionMode string        `json:"permission_mode"`
 		Effort         string        `json:"effort"`
-		ItemID         string        `json:"item_id"`
 		orcaItemsParams
 		orcaControlParams
 	}
@@ -935,8 +932,6 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	switch method {
 	case "session.items": // a chat whose content is not a transcript here, or a Claude chat's before its file is written
 		return b.items(ctx, orca, p.orcaItemsParams)
-	case "session.visualization": // a page a reply of the journal names; one of a transcript the node asks for (ReadVisual)
-		return b.visualization(ctx, orca, p.ItemID)
 	case "session.send":
 		if closed { // closed in Orca: opened there again first, so the message goes to the chat and not to a terminal
 			if err = b.reopen(ctx, orca); err != nil {

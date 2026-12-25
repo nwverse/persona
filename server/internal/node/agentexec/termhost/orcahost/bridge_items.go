@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // A chat's content when it is not a Claude transcript on this machine (a Codex chat, another provider's, a Claude chat
@@ -118,13 +117,7 @@ func orcaItems(rows []orcart.JournalItem) []proto.Item {
 				case "user":
 					add(proto.Item{Role: "user", Kind: "text", Text: block.Text})
 				case "assistant":
-					words, visuals := transcript.SplitOrcaVisualizations(block.Text)
-					if words != "" || len(visuals) == 0 {
-						add(proto.Item{Role: "assistant", Kind: "text", Text: words})
-					}
-					for _, v := range visuals {
-						add(proto.Item{Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: v.Path, Title: v.Title}})
-					}
+					add(proto.Item{Role: "assistant", Kind: "text", Text: block.Text})
 				case "reasoning":
 					add(proto.Item{Role: "assistant", Kind: "thinking", Text: block.Text})
 				}

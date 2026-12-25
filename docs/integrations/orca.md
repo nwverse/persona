@@ -313,7 +313,8 @@ the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 
   stays in the text as it was written.
 - **In which chats.** In a Claude transcript only on lines written in an Orca chat (Claude Code records `"entrypoint":"orca"` on each); elsewhere the text is about the
   feature and stays. A Codex rollout names its client once, at its start, which a read of its end does not see, so Codex replies are read the same whoever ran them.
-  Orca's journal (`orcaItems`) is always read so. Transcripts of other agents are not.
+  Transcripts of other agents keep the line. So does a chat whose content is Orca's journal (`orcaItems`): its pages come with the rest of what the journal
+  has (#41189).
 - **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
   Persona opens no path itself. The chat is the one Orca lists for the session or, once it is closed, the one the bridge's book has, so a closed chat's pages can be read
   for as long as Orca keeps them.

@@ -2,7 +2,6 @@ package orcahost
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -202,61 +201,10 @@ func TestReadVisualSaysWhyThereIsNone(t *testing.T) {
 		t.Errorf("an Orca without the method: %s", got)
 	}
 	fake.Stop()
-	if _, err := readVisual(t, fake, orcaisotest.ChatID, "a.html"); !orcaAwayPage(err) {
-		t.Errorf("Orca not running: %v", err)
-	}
-}
-
-// orcaAwayPage: the reader is told that Orca is not running where the page is (rpc-errors.orca_away_page).
-func orcaAwayPage(err error) bool {
-	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == "runtime_away" && string(re.Data) == `{"reason":"orca_away_page"}`
-}
-
-// A chat read from Orca's journal: the bridge finds the page the item names, in a chat closed in Orca too.
-func TestOrcaBridgeServesAJournalVisual(t *testing.T) {
-	o := orcaisotest.NewChats(t)
-	o.Fake.SetVisual(orcaisotest.CodexID, "latency.html", "<h1>Latency</h1>")
-	o.Journal = []any{map[string]any{"itemId": "it-2", "revision": 1, "sequence": 2, "observedAt": 1790000001000,
-		"body": map[string]any{"kind": "message", "role": "assistant", "blocks": []any{
-			map[string]any{"type": "text", "text": "Slow in Europe:\n\n::orca-visual{file=\"latency.html\" title=\"Latency\"}"}}}}}
-	b := NewBridge(&Runtime{MetaPath: o.Fake.MetaPath}, nil, startLocal{}, t.Logf)
-	b.orcaOf["persona-codex"], b.closed["persona-codex"] = orcaisotest.CodexID, true
-	call := func(method string, params map[string]any) (any, error) {
-		params["session_id"] = "persona-codex"
-		raw, _ := json.Marshal(params)
-		return b.request(t.Context(), method, raw)
-	}
-	res, err := call("session.items", map[string]any{"limit": 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var visual proto.Item
-	for _, it := range res.(itemsPage).Items {
-		if strings.Contains(it.Text, "::orca-visual") {
-			t.Errorf("the line is still in %q", it.Text)
-		}
-		if it.Kind == proto.KindVisualization {
-			visual = it
-		}
-	}
-	if visual.Visualization == nil || *visual.Visualization != (proto.Visualization{Path: "latency.html", Title: "Latency"}) {
-		t.Fatalf("items %+v", res)
-	}
-	page, err := call("session.visualization", map[string]any{"item_id": visual.ID})
-	if html, _ := page.(string); err != nil || !strings.HasSuffix(html, "<h1>Latency</h1>") {
-		t.Fatalf("page %v, %v", page, err)
-	}
-	for _, id := range []string{"2#0", "9#0", "latency.html", ""} {
-		if _, err := call("session.visualization", map[string]any{"item_id": id}); refusalCode(err) != "not_found" {
-			t.Errorf("item %q: %v", id, err)
-		}
-	}
-	if bad := o.Fake.Invalid(); len(bad) > 0 {
-		t.Fatalf("Orca's schema refused %v", bad)
-	}
-	o.Fake.Stop()
-	if _, err := call("session.visualization", map[string]any{"item_id": visual.ID}); !orcaAwayPage(err) {
+	// The reader is told that Orca is not running where the page is (rpc-errors.orca_away_page).
+	var away *rpc.Error
+	if _, err := readVisual(t, fake, orcaisotest.ChatID, "a.html"); !errors.As(err, &away) || away.Code != "runtime_away" ||
+		string(away.Data) != `{"reason":"orca_away_page"}` {
 		t.Errorf("Orca not running: %v", err)
 	}
 }

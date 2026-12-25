@@ -97,7 +97,7 @@ func TestSplitOrcaVisualizations(t *testing.T) {
 		{"beside Persona's own", "::persona-visual{file=\"/tmp/p.html\"}\n::orca-visual{file=\"a.html\"}", "", []VisualizationRef{{Path: "/tmp/p.html"}, {Path: "a.html"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prose, refs := SplitOrcaVisualizations(tc.in)
+			prose, refs := splitVisualizations(tc.in, true)
 			if prose != tc.prose || !slices.Equal(refs, tc.refs) {
 				t.Fatalf("prose %q\nrefs  %+v\nwant  %q\n      %+v", prose, refs, tc.prose, tc.refs)
 			}
@@ -134,13 +134,13 @@ func TestSplitOrcaVisualizationsKeepsWhatIsNotOne(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := "Look:\n\n\n" + line + "\n\n\nDone."
-			if prose, refs := SplitOrcaVisualizations(in); refs != nil || prose != in {
+			if prose, refs := splitVisualizations(in, true); refs != nil || prose != in {
 				t.Fatalf("prose %q, refs %+v", prose, refs)
 			}
 		})
 	}
 	longest := `::orca-visual{file="` + strings.Repeat("a", 123) + `.html" title="` + strings.Repeat("b", 120) + `"}`
-	if _, refs := SplitOrcaVisualizations(longest); len(refs) != 1 {
+	if _, refs := splitVisualizations(longest, true); len(refs) != 1 {
 		t.Errorf("the longest name and title Orca takes: %+v", refs)
 	}
 }
@@ -151,7 +151,7 @@ func TestSplitOrcaVisualizationsStopsAtEight(t *testing.T) {
 	for i := range 10 {
 		lines = append(lines, `::orca-visual{file="p`+strconv.Itoa(i)+`.html"}`)
 	}
-	prose, refs := SplitOrcaVisualizations(strings.Join(lines, "\n"))
+	prose, refs := splitVisualizations(strings.Join(lines, "\n"), true)
 	if len(refs) != 8 || refs[7].Path != "p7.html" || prose != strings.Join(lines[8:], "\n") {
 		t.Fatalf("prose %q, %d refs", prose, len(refs))
 	}
