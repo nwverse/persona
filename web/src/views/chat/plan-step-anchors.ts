@@ -211,7 +211,9 @@ export function planLandingTarget(anchor: PlanStepAnchor, origin: HTMLElement | 
 
 /** Focuses a focusable landing target once the jump has rendered it; otherwise leaves focus on the trigger. */
 export function restorePlanFocus(anchor: PlanStepAnchor, origin: HTMLElement | null): void {
-  const started = typeof performance !== "undefined" ? performance.now() : Date.now();
+  // One clock for the whole deadline: mixing performance.now() (time origin) with Date.now() (epoch) makes the
+  // deadline look long expired in real browsers. Date.now is also the clock Vitest's fake timers advance.
+  const started = Date.now();
   let attempts = 0;
   const tick = () => {
     const target = planLandingTarget(anchor, origin);
