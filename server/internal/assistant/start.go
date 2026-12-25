@@ -54,11 +54,7 @@ import (
 var errNoAssistantMachine error = &rpc.Error{Code: proto.CodeNoMachine, Message: "assistant machine is not configured",
 	Data: json.RawMessage(`{"delivered":"none"}`)}
 
-// missingAssistantMachine distinguishes a computer awaiting confirmation from having no computer to use.
-
-// firstReplySendID is the internal ledger key for the first input, which the hub's start request can vouch for
-// even though the node intentionally assigns it no client message ID.
-const firstReplySendID = assistantwire.FirstMessageIDPrefix + "answer-again"
+const firstReplySendID = assistantwire.FirstReplyAnswerAgainID // ledger key for the first owner input the start request vouches for (#7891)
 
 func (s *Service) missingAssistantMachine(ctx context.Context) error {
 	if d, ok := s.pendingAssistantMachine(ctx); ok {
@@ -873,7 +869,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else if p.GuestLarkxDM != "" {
-			err = guestSetLarkxDM(s, ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
+			err = larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, guestID, p.GuestLarkxDM, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}

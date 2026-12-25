@@ -1,7 +1,6 @@
 package orca
 
 import (
-	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
@@ -14,9 +13,9 @@ import (
 func ClosedRow(e Entry) *orcawire.SessionRow {
 	updated := time.UnixMilli(max(e.Updated, e.Seen)).UTC()
 	no := false
-	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: firstOf(e.Title, filepath.Base(e.Cwd)), Cwd: e.Cwd,
+	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: orcahost.ChatTitle(e), Cwd: e.Cwd,
 		Status: proto.StatusOffline, UpdatedAt: updated, Rev: max(e.Updated, e.Seen), SpaceID: orcawire.SpaceID(e.Space),
-		SpaceName:    SpaceLabel(e.Branch, e.Cwd),
+		SpaceName:    firstOf(e.SpaceName, SpaceLabel(e.Branch, e.Cwd)),
 		Capabilities: &orcawire.SessionCaps{Modes: &no, Model: &no, Rewind: false}}
 	orcahost.AgentFields(row, e.Agent, e.Provider)
 	if e.Parent != "" {

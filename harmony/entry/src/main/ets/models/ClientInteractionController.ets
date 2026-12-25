@@ -19,11 +19,18 @@ const SETTLED_DECISION_STATUSES: ReadonlySet<string> = new Set<string>([
   'resolved', 'pending', 'closed', 'dismissed', 'expired', 'cancelled', 'ended',
 ]);
 
-// Server settlement fields that sit beside the interaction payload itself.
+// Outcome-only settlement metadata that sits beside the interaction payload itself: the fields an
+// InteractionRecord (server/internal/db/interactions.go) adds once a card settles, plus the history
+// record's derived reanswerable flag and flat answered_by. A delayed snapshot of the same occurrence
+// and revision may omit or alter any of them, and that must not make a settled card actionable again.
+const SETTLEMENT_METADATA_FIELDS: ReadonlySet<string> = new Set<string>([
+  'status', 'resolution', 'resolved_at', 'ended_by', 'answered_via', 'reanswerable', 'answered_by',
+]);
+
 function withoutSettlementFields(record: Record<string, Object>): Record<string, Object> {
   const next: Record<string, Object> = {};
   for (const key of Object.keys(record)) {
-    if (key !== 'status' && key !== 'resolution') next[key] = record[key];
+    if (!SETTLEMENT_METADATA_FIELDS.has(key)) next[key] = record[key];
   }
   return next;
 }
@@ -54,7 +61,8 @@ function canonicalJson(value: Object | null | undefined): string {
   return '{' + parts.join(',') + '}';
 }
 
-// Same interaction payload with only the server settlement fields changed (for example expired -> open).
+// Same interaction payload with only the server settlement metadata changed (for example
+// expired -> open, or resolved_at/ended_by/answered_via added or altered at settlement).
 function sameDecisionRequest(leftRaw: string, rightRaw: string): boolean {
   if (leftRaw === rightRaw) return true;
   try {

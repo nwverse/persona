@@ -87,7 +87,10 @@ type rewindReply struct {
 }
 
 type BridgeLocal interface {
-	NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (session, savedTitle string, revision int64)
+	// NoteChat records an open chat in the book and answers its entry: the Persona session it has, or gets now.
+	NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry
+	// NameChat records the name somebody gave a chat in Persona.
+	NameChat(orca, name string)
 	AppendClosed([]*orcawire.SessionRow, map[string]bool, map[string]string, map[string]bool, time.Time) []*orcawire.SessionRow
 	ChatAgent(string) string
 	Flush()
@@ -125,8 +128,13 @@ type Bridge struct {
 	mu              sync.Mutex
 	treesID         string
 	trees           []orcart.Worktree
-	orcaOf          map[string]string    // Persona session id → Orca's session id, of every chat listed (closed ones too)
-	closed          map[string]bool      // Persona session ids of the chats listed closed (from the book)
+	orcaOf          map[string]string     // Persona session id → Orca's session id, of every chat listed (closed ones too)
+	closed          map[string]bool       // Persona session ids of the chats listed closed (from the book)
+	readTargets     map[string]readTarget // completed turns by Orca chat id, published alongside orcaOf
+	readSnapshot    string                // worktree snapshot the published read targets came from
+	activity        orcart.ActivityMarks  // owned by the poller
+	activityHost    string
+	readChanged     chan struct{}
 	heads           map[string]*orcaHead // by Orca session id
 	asks            map[string]*orcaAsk  // by orcaPromptKey
 	sends           map[string]time.Time // client_msg_id → when it was first sent (its operation id's time: a retry replays)
@@ -179,7 +187,7 @@ type orcaAsk struct {
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
 	return &Bridge{c: c, conn: conn, logf: logf, local: local, orcaOf: map[string]string{}, closed: map[string]bool{},
-		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]time.Time{}}
+		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]time.Time{}, readChanged: make(chan struct{}, 1)}
 }
 
 // Run says hello and keeps the list current until the connection or ctx ends.
@@ -213,6 +221,7 @@ func (b *Bridge) Run(ctx context.Context, version, instance string, poll, tabsPo
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
+		case <-b.readChanged:
 		}
 	}
 }
@@ -237,16 +246,26 @@ func (b *Bridge) refresh(ctx context.Context) {
 		b.trees, b.treesID = trees, id
 	}
 	trees = b.trees
+	snapshot := b.treesID
 	b.mu.Unlock()
 	tabs, tabTitles, tabCustomTitles := b.chatTabs(ctx, running)
 	chats := orcaOpenChats(trees, tabs)
-	botMeta := b.bots.botMeta()
+	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
 	if running {
 		st = b.status(ctx)
 		agents = b.installed(ctx)
 	}
+	// Reading in Orca can change marks without changing the worktree snapshot or the transcript.
+	host := b.c.RuntimeID()
+	if !running || host != b.activityHost {
+		b.activityHost, b.activity = host, orcart.ActivityMarks{}
+	}
+	if err == nil && len(chats) > 0 && st.Has(orcart.CapActivityMarks) {
+		_ = b.activity.Refresh(ctx, b.c) // best effort, as for the chat tabs
+	}
+	targets := make(map[string]readTarget)
 	agents = b.chatsOffered(running, agents, chats) // the providers it starts chats of: not one whose chat runtime it lacks
 	launches := st.Has(orcart.CapChatLaunch)
 
@@ -262,11 +281,19 @@ func (b *Bridge) refresh(ctx context.Context) {
 		if h == nil {
 			continue
 		}
-		persona, title, updated := b.local.NoteChat(c.orca, c.agent, h.provider, resolveChatTitle(c, tabTitles[c.orca], tabCustomTitles[c.orca], botMeta), c.tree, c.rev, now)
+		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
+		entry.Title, entry.Named, entry.Bot, entry.Home = name.title, name.named, name.bot, name.home
+		entry = b.local.NoteChat(entry, now)
+		persona := entry.Persona
 		if orcaOf[persona] != "" {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
-		row := b.orcaRow(c, h, persona, title, updated)
+		row := b.orcaRow(c, h, entry)
+		if st.Has(orcart.CapActivityMarks) {
+			if target, ok := b.projectRead(c, row); ok {
+				targets[c.orca] = target
+			}
+		}
 		orcaControls(row, c.agent, h.opts, st)
 		if launches && slices.Contains(agents, c.agent) && slices.Contains(orcaChatProviders, c.agent) {
 			row.Launcher = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
@@ -287,8 +314,9 @@ func (b *Bridge) refresh(ctx context.Context) {
 		orcaOf[string(row.SessionID)] = startedOrca[i]
 	}
 	b.pushLaunchers(orcaLaunchers(agents, st, opts, b.local.LauncherModelLimit()))
-	closed := map[string]bool{}
+	closed, stillOpen := map[string]bool{}, len(rows)
 	rows = b.local.AppendClosed(rows, open, orcaOf, closed, now)
+	nameSpaces(rows[stillOpen:], trees)
 	b.mu.Lock()
 	changed := !maps.Equal(b.orcaOf, orcaOf)
 	b.mu.Unlock()
@@ -300,7 +328,8 @@ func (b *Bridge) refresh(ctx context.Context) {
 		b.local.PublishChats(chats)
 	}
 	b.mu.Lock()
-	b.orcaOf, b.closed = orcaOf, closed
+	b.orcaOf, b.closed, b.readTargets = orcaOf, closed, targets
+	b.readSnapshot = snapshot
 	if b.repush {
 		b.pushed, b.repush = "", false
 	}
@@ -406,7 +435,7 @@ func resolveChatTitle(c orcaChat, tabTitle, tabCustomTitle string, meta *botChat
 	wtTitle := strings.TrimSpace(c.title())
 	custom := strings.TrimSpace(tabCustomTitle)
 	tTitle := strings.TrimSpace(tabTitle)
-	botName, isBotChat := meta.botNameFor(c.orca)
+	botName, isBotChat := c.bot(meta)
 	if !isBotChat {
 		if custom != "" {
 			return custom
@@ -511,20 +540,20 @@ func AgentFields(row *orcawire.SessionRow, agent, provider string) {
 	}
 }
 
-// orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md).
-func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revision int64) *orcawire.SessionRow {
+// orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md), e its entry in the book.
+func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawire.SessionRow {
 	rev := c.rev
 	if rev <= 0 {
-		rev = revision // a chat with no turn yet: when the bridge first saw it
+		rev = e.Updated // a chat with no turn yet: when the bridge first saw it
 	}
 	updated := time.UnixMilli(rev).UTC()
 	status := proto.StatusIdle
 	if c.row != nil {
 		status = orcaChatStatus(*c.row)
 	}
-	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(persona), Title: firstOf(title, filepath.Base(c.tree.Path)), Cwd: c.tree.Path,
+	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: ChatTitle(e), Cwd: c.tree.Path,
 		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
-		SpaceName: SpaceLabel(c.tree.Branch, c.tree.Path)}
+		SpaceName: SpaceName(c.tree)}
 	AgentFields(row, c.agent, h.provider)
 	if parent := Parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); parent != "" {
 		row.ParentSpaceID = orcawire.SpaceID(parent) // folds under its parent worktree like the terminals' sessions (#2073)
@@ -902,12 +931,13 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		return map[string]bool{"idle": b.checkIdle(ctx) && ctx.Err() == nil}, nil
 	}
 	var p struct {
-		SessionID      string        `json:"session_id"`
-		Text           string        `json:"text"`
-		Images         []proto.Image `json:"images"`
-		ClientMsgID    string        `json:"client_msg_id"`
-		PermissionMode string        `json:"permission_mode"`
-		Effort         string        `json:"effort"`
+		SessionID       string        `json:"session_id"`
+		RuntimeReadTurn string        `json:"runtime_read_turn"`
+		Text            string        `json:"text"`
+		Images          []proto.Image `json:"images"`
+		ClientMsgID     string        `json:"client_msg_id"`
+		PermissionMode  string        `json:"permission_mode"`
+		Effort          string        `json:"effort"`
 		orcaItemsParams
 		orcaControlParams
 	}
@@ -977,10 +1007,9 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		if closed {
 			return ok, nil
 		}
-		err = b.seen(ctx, orca)
+		err = b.seen(ctx, orca, p.RuntimeReadTurn)
 	default:
-		// The words stay what they were; the hub words it by its reason (apierr's bridgeReasonKeys, #17057).
-		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
+		return nil, orcaUnsupported(method)
 	}
 	if err != nil {
 		return nil, orcaWriteErr(err)
@@ -1032,6 +1061,12 @@ func orcaChatErr(code, reason string, data *chatErrorData, detail string) *rpc.E
 		args["program"] = data.Program // the provider its words name (orca_chat_runtime_missing), as the hub's do
 	}
 	return &rpc.Error{Code: code, Message: i18n.T(i18n.Default, "rpc-errors."+reason, args), Data: raw}
+}
+
+// orcaUnsupported refuses what Orca, or this Orca, has no method for. The words stay what they were; the hub words it by
+// its reason (apierr's bridgeReasonKeys, #17057).
+func orcaUnsupported(method string) error {
+	return &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
 }
 
 // orcaWriteErr is a failed write in the user's words: Orca is not running, turned it down (nothing happened), or it is

@@ -31,6 +31,10 @@ type FeedNoticeBody struct {
 	Cause string `json:"cause,omitempty"`
 
 	Text string `json:"text"`
+	// EmptyNudgeExhausted marks the bounded automatic empty-reply follow-ups for one owner turn as spent. Clients use
+	// it together with FeedItem.Ref (the original owner item id) to re-anchor the manual Retry action to that owner
+	// segment even though later injected nudge segments are the transcript's last lines.
+	EmptyNudgeExhausted bool `json:"empty_nudge_exhausted,omitempty"`
 }
 
 // NoticeCauseRestart is FeedNoticeBody.Cause for a turn interrupted by a restart.

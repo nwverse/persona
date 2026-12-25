@@ -834,6 +834,17 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 			}},
 		})
 	}
+	if report := a.unfinishedCheckpointReport(); report.Count > 0 && report.Level != curate.UnfinishedCheckpointLevelOK {
+		tone := wire.ToneDanger
+		if report.Level == curate.UnfinishedCheckpointLevelWarn {
+			tone = wire.ToneCaution
+		}
+		v.Sections = append(v.Sections, wire.Section{
+			Title:  "Unfinished daily checkpoints",
+			Footer: "Unfinished checkpoints are never deleted by age-based cleanup. They resume oldest first when background work is allowed; explicit cleanup remains a user or operator decision.",
+			Items:  []wire.Component{{Type: wire.ComponentText, Text: report.Summary(), Tone: tone}},
+		})
+	}
 	v.Sections = append(v.Sections, runtimeHealthSection(a.runtimeHealth()))
 	snap := c.Live.Snapshot()
 	if snap != nil && snap.State != nil && snap.State.SourceClean != nil {

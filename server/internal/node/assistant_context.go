@@ -153,7 +153,7 @@ func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) str
 	added, gone := mcpcatalog.SwapTools(&n.assistantState.ctxTools, id, tools)
 	n.mu.Unlock()
 	if len(added)+len(gone) > 0 {
-		n.logger.Printf("assistant %s: tools changed since its last start (+%v -%v): its prompt cache starts over", short(id), added, gone)
+		n.logger.Printf("assistant %s: tool catalog attribution event=catalog_change added_count=%d gone_count=%d added=%v gone=%v: its prompt cache starts over", short(id), len(added), len(gone), added, gone)
 	}
 	return notice
 }

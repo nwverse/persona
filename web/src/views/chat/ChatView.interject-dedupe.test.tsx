@@ -5,14 +5,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item } from "../../lib/types";
 import { FakeSocket, SyncHub, type SyncCase } from "./sync/fake-hub";
 
-vi.hoisted(() => {
+const placements = vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = (q: string) => ({ matches: /pointer: *fine|hover: *hover/.test(q), addEventListener() {}, removeEventListener() {} });
   g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
+  return { hideQueue: false };
 });
 
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
+vi.mock("./conversation-chrome-placements", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./conversation-chrome-placements")>();
+  return {
+    ...real,
+    projectConversationChrome: (...args: Parameters<typeof real.projectConversationChrome>) => {
+      const chrome = real.projectConversationChrome(...args);
+      return placements.hideQueue ? { ...chrome, showQueueStrip: false } : chrome;
+    },
+  };
+});
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("../assistant/AssistantChat", () => ({
   AssistantFace: () => null,
@@ -50,6 +61,7 @@ const QUEUE_TEXT = "插话：结束时回复 done2";
 const question: Item = { id: "u#0", seq: 10, role: "user", kind: "text", text: "Run a long foreground command.", ts: "2026-01-02T03:00:00Z" };
 const thinking: Item = { id: "p#thinking", seq: 11, role: "assistant", kind: "thinking", text: "Working...", ts: "2026-01-02T03:00:01Z" };
 const interject: Item = { id: "q#0", seq: 12, role: "user", kind: "text", text: QUEUE_TEXT, queued: true, ts: "2026-01-02T03:00:02Z" };
+const again: Item = { ...interject, id: "r#0", seq: 13, ts: "2026-01-02T03:00:03Z" };
 
 let host: HTMLDivElement;
 let root: Root;
@@ -76,6 +88,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   localStorage.clear();
+  placements.hideQueue = false;
 });
 
 async function settle(ms = 0) {
@@ -170,5 +183,37 @@ describe("interjection delivery note", () => {
     expect(queueRows()).toHaveLength(count);
     expect(host.textContent!.split(QUEUE_TEXT)).toHaveLength(count + 2);
     expect(host.textContent!.includes(note())).toBe(count === 0);
+  });
+
+  it("keeps the note when the queue strip is hidden", async () => {
+    placements.hideQueue = true;
+    await mount([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(0);
+    expect(host.textContent).toContain(note());
+  });
+
+  it("keeps the note when a read-only footer leaves no place for the strip", async () => {
+    await mount([QUEUE_TEXT]);
+    expect(host.textContent).not.toContain(note());
+    await act(async () => store.applyCompleteSessions([currentSession()], [], { readOnlySession: true }));
+    await settle(50);
+    expect(queueRows()).toHaveLength(0);
+    expect(host.textContent).toContain(note());
+  });
+
+  it("leaves the note off only the newest bubbles, one per remaining row", async () => {
+    await mount([QUEUE_TEXT, QUEUE_TEXT]);
+    await act(async () => {
+      hub.push({ type: "items", machine_id: MID, session_id: SID, items: [again], history: "h1", from_seq: 12, to_seq: 13 });
+    });
+    await settle(150);
+    const bubbleNotes = () => ["q#0", "r#0"].map((id) => host.querySelector(`[data-items~="${id}"]`)!.textContent!.includes(note()));
+    expect(queueRows()).toHaveLength(2);
+    expect(bubbleNotes()).toEqual([false, false]);
+    await pushQueue([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(1);
+    expect(bubbleNotes()).toEqual([true, false]);
+    await pushQueue([]);
+    expect(bubbleNotes()).toEqual([true, true]);
   });
 });

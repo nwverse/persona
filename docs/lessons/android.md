@@ -1278,3 +1278,19 @@ visible peers only. Test both window sizes and a menu with an unranked navigatio
   result with `aapt2 dump badging` (`uses-feature-not-required`) and `build/outputs/logs/manifest-merger-*-report.txt`.
 - **`:spacepro` treats a dropped must-use result as a compile error** (`configureReturnValueChecks()`): a `runCatching { … }`
   statement or `list.add(x)` at the end of a `Unit` lambda fails the build; write `val _ = …`.
+
+## A row keeps its height only if its lines do, in every script (#41195)
+
+A row whose second line goes from a state's word to a message in another language grows or shrinks by a few dp, and
+everything under it moves: a single line takes the height of the fonts it falls back to, about 1.17 times the text size for
+Latin and 1.45 for Chinese and Japanese. A `lineHeight` below that does not hold it, not even with
+`LineHeightStyle.Trim.None`: Compose pads the first and last line back to the font's own height so that nothing is cut. Give
+the line its place in layout instead (`Modifier.evenLine` in `AgentBots.kt`: measure the text freely, report a height taken
+from its size, center it). Test it under `@GraphicsMode(NATIVE)` by the place of what comes after the rows, with words in
+Latin, Chinese and Japanese, and none.
+
+## `JsonCodec` parses an HTML page (#41195)
+
+The app's codec is lenient, so `parseToJsonElement("<html>…")` is a string, not an error, and `as? JsonObject` makes it look
+like an answer without the list: a proxy's sign-in page answered with 200 would empty a page. Where an empty list
+replaces rows, throw unless the body is a JSON object (`AgentBot.decodeList`), so the caller keeps what it had.

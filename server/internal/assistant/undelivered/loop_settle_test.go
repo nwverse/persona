@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -568,3 +569,49 @@ var errSyntheticSaveFailure = errSynthetic("synthetic settings write failure")
 type errSynthetic string
 
 func (e errSynthetic) Error() string { return string(e) }
+
+func TestLoopDeadlineExpiresDuringAnotherSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, h := newBook(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for _, id := range []string{"slow", "waiting"} {
+			if _, err := c.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
+				MachineID: "server", SessionID: id, Human: true,
+				Params: map[string]any{"text": id, "client_msg_id": id},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b := &c.undelivered
+		now := time.Now()
+		b.st["slow"][0].NextAt = now
+		b.st["waiting"][0].NextAt = now.Add(time.Second)
+		// Start with no queued wake so only the loop timer can trigger the retry.
+		b.wake = nil
+
+		var finished time.Time
+		retried := make(chan time.Time, 1)
+		h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+			if method == assistantwire.DeviceSessionSend {
+				switch params.(map[string]any)["client_msg_id"] {
+				case "slow":
+					<-time.After(2 * time.Second)
+					finished = time.Now()
+				case "waiting":
+					retried <- time.Now()
+				}
+			}
+			return nil, nil
+		})
+		go c.Loop(ctx)
+		select {
+		case at := <-retried:
+			if gap := at.Sub(finished); gap != undeliveredLoopMinWait {
+				t.Fatalf("retry after slow send took %v, want %v", gap, undeliveredLoopMinWait)
+			}
+		case <-time.After(2 * undeliveredTick):
+			t.Fatal("no retry after slow send")
+		}
+	})
+}
