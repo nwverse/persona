@@ -35,7 +35,7 @@ type Host interface {
 	ChannelsCopied(machine string, session string, title string, body string)
 	// ChannelsPushed forwards a call notification to chat channels.
 	ChannelsPushed(machine string, session string, title string, body string)
-	// ExitRedacts restricts outgoing text to a notice that there is news (Service.exitPolicy).
+	// ExitRedacts reports whether the caller must replace outgoing text with a generic notice (Service.exitPolicy).
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
 	JustMeNow(machine string, session string) bool
 	// MainConversation is the assistant's machine and main conversation (Service.settings), which a test call rings
@@ -57,7 +57,7 @@ type Host interface {
 	// ToolsChanged tells the hub the assistant's tools changed (urgent_call comes with the switch): it asks for them
 	// again, and conversations the node starts from then on list them.
 	ToolsChanged()
-	// TrackRedacts applies the space policy regardless of the outgoing text (Service.trackPolicy).
+	// TrackRedacts reports whether the space requires redaction regardless of the text (Service.trackPolicy).
 	TrackRedacts(ctx context.Context, space string) bool
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
 }
