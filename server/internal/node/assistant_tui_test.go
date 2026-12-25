@@ -115,9 +115,9 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 	t.Run("accepted before the send is answered, not after it was given up on", func(t *testing.T) {
 		n, s, submit := setup(t)
 		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
-		write := func(id string, content ...map[string]any) error { return p.writeInput(assistantInput{recoverID: id, content: content}) }
-		tuisubmittest.CheckAccepted(t, p.inputJournal, &p.stdin, write)
-		s.CheckAbandonedResend(&p.stdin, write, func() { _ = n.assistantInterrupt(sidA) }, submit)
+		s.CheckNodeWrites(&p.stdin, func(id string, content ...map[string]any) error {
+			return p.writeInput(assistantInput{recoverID: id, content: content})
+		}, func() { _ = n.assistantInterrupt(sidA) }, submit)
 	})
 }
 

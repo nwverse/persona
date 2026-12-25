@@ -209,9 +209,16 @@ func (s *Session) CheckFailedReplay(submit func(context.Context, *Bridge)) {
 	s.want(strings.Join(got, ", "), "read third, unconfirmed first, unconfirmed second")
 }
 
-// CheckAbandonedResend: a message was typed and stopped, and the owner's second send of it waits behind one that does not
+// CheckNodeWrites: a message the node writes is on disk first, and goes in once although a second send was given up on.
+func (s *Session) CheckNodeWrites(stdin *io.WriteCloser, write func(id string, content ...map[string]any) error, stop func(), submit func(context.Context, *Bridge)) {
+	s.t.Helper()
+	checkAccepted(s.t, s.journal, stdin, write)
+	s.checkAbandonedResend(stdin, write, stop, submit)
+}
+
+// checkAbandonedResend: a message was typed and stopped, and the owner's second send of it waits behind one that does not
 // go in. The owner is told and writes the words again, so they go in once. write makes the node write a message.
-func (s *Session) CheckAbandonedResend(stdin *io.WriteCloser, write func(id string, content ...map[string]any) error, stop func(), submit func(context.Context, *Bridge)) {
+func (s *Session) checkAbandonedResend(stdin *io.WriteCloser, write func(id string, content ...map[string]any) error, stop func(), submit func(context.Context, *Bridge)) {
 	s.t.Helper()
 	send := func(id, words string) []byte {
 		out := &written{}
@@ -336,8 +343,8 @@ func (w *nodeStdin) Write(line []byte) (int, error) {
 
 func (w *nodeStdin) Close() error { return nil }
 
-// CheckAccepted: the message is on disk before the process gets it, and only while it can still go in.
-func CheckAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write func(id string, content ...map[string]any) error) {
+// checkAccepted: the message is on disk before the process gets it, and only while it can still go in.
+func checkAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write func(id string, content ...map[string]any) error) {
 	t.Helper()
 	for _, fail := range []error{errors.New("the process is gone"), nil} {
 		got := &nodeStdin{journal: journal, fail: fail}
