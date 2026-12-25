@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/tdewolff/parse/v2"
+	"github.com/tdewolff/parse/v2/js"
 )
 
 func TestStripJSComments(t *testing.T) {
@@ -119,7 +124,7 @@ func TestRuntimePackagesStripCleanly(t *testing.T) {
 
 func TestPackedRuntimeIndentation(t *testing.T) {
 	src := []byte("#!/usr/bin/env node\n/*! keep */\n  const value = `a\n  b`\n\tread(value) // drop\n")
-	want := "#!/usr/bin/env node\n/*! keep */\nconst value = `a\n  b`\nread(value)\n"
+	want := "#!/usr/bin/env node\n/*! keep */\nconst value=`a\n  b`\nread(value)\n"
 	for _, rel := range []string{
 		"antigravity/lib/runtime.js", "antigravity/lib/map.js", "antigravity/mcp-proxy.mjs",
 		"opencode/lib/companion.js", "paseo/lib/bridge.js", "pi/lib/pi.js", "kiro/lib/runtime.js",
@@ -134,6 +139,69 @@ func TestPackedRuntimeIndentation(t *testing.T) {
 		if got := packedJS(rel, src); !bytes.Contains(got, []byte("\n  const value")) {
 			t.Fatalf("another script %s lost its indentation: %q", rel, got)
 		}
+	}
+}
+
+func TestPackedRuntimeSpacing(t *testing.T) {
+	cases := []struct{ name, src, want string }{
+		{"operators and blocks", "if (a && b !== 1) { c = d ? e : f } else { g += 2 }\n", "if(a&&b!==1){c=d?e:f}else{g+=2}\n"},
+		{"words stay apart", "export async function f() { return await new X(typeof a) }\n", "export async function f(){return await new X(typeof a)}\n"},
+		{"strings and templates need no space", "f = 'a' in b ? typeof 'c' : `d ${ e } f` in g\n", "f='a'in b?typeof'c':`d ${e} f`in g\n"},
+		{"text in literals stays", "f('a  =  b', `c  +  ${d + 1}  e`)\n", "f('a  =  b',`c  +  ${d+1}  e`)\n"},
+		{"signs that would join", "x = a + +b - -c + ++d - --e\n", "x=a+ +b- -c+ ++d- --e\n"},
+		{"a regular expression's flags", "x = /a/ in b\ny = /a/g in b\n", "x= /a/ in b\ny= /a/g in b\n"},
+		{"division by a regular expression", "x = a / /b/.c\n", "x=a/ /b/.c\n"},
+		{"comment look-alikes", "x = a < ! --b\ny = a-- > b\n", "x=a< ! --b\ny=a-- >b\n"},
+		{"a number before a dot", "x = 1 .toFixed()\ny = a ? .5 : b\n", "x=1 .toFixed()\ny=a? .5:b\n"},
+		{"private names", "class A { static #a = 1; b(c) { return #a in c } }\n", "class A{static #a=1;b(c){return #a in c}}\n"},
+		{"names outside ASCII", "let \u00e9 = \u00fc in x\n", "let \u00e9=\u00fc in x\n"},
+		{"line breaks stay", "let a = b\n  ++c\n", "let a=b\n++c\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := packedJS("antigravity/lib/runtime.js", []byte(tc.src)); string(got) != tc.want {
+				t.Fatalf("packed %q = %q, want %q", tc.src, got, tc.want)
+			}
+		})
+	}
+}
+
+// Whatever two tokens meet, the space between them only goes when a reader still finds the same two.
+func TestPackedRuntimeSpacingKeepsTokensApart(t *testing.T) {
+	tokens := strings.Fields("a $b _c #d \u00e9 in of return 1 .5 1.5 0x1f 1n 's' \"s\" `t` { } ( ) [ ] ; , : ? ?. ?? ... . " +
+		"+ - * / % ** ++ -- += -= *= /= < > <= >= << >> >>> == != === !== & | ^ ! ~ && || &&= ||= ??= = =>")
+	read := func(src []byte) (found []string) {
+		for l := js.NewLexer(parse.NewInputBytes(append([]byte(nil), src...))); ; {
+			tt, text := l.Next()
+			if tt == js.ErrorToken {
+				return append(found, l.Err().Error())
+			}
+			if tt != js.WhitespaceToken {
+				found = append(found, tt.String()+" "+string(text))
+			}
+		}
+	}
+	dropped := 0
+	for _, a := range tokens {
+		for _, b := range tokens {
+			if strings.HasPrefix(a, "/") || strings.HasPrefix(b, "/") {
+				continue // read by what comes before it: see the cases above and TestRuntimePackagesStripCleanly
+			}
+			src := []byte("x\n" + a + " " + b + "\n")
+			out, _, ok := withoutComments(src, true)
+			if !ok {
+				t.Fatalf("%q does not lex", src)
+			}
+			if want, got := read(src), read(out); !slices.Equal(want, got) {
+				t.Errorf("%q packed as %q reads %q, want %q", src, out, got, want)
+			}
+			if len(out) < len(src) {
+				dropped++
+			}
+		}
+	}
+	if dropped < len(tokens) {
+		t.Fatalf("only %d of the pairs lost their space", dropped)
 	}
 }
 
