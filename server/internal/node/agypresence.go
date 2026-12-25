@@ -471,19 +471,19 @@ func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
 	return e.IsActive(h.serial, now, agyExportSettleWindow)
 }
 
-// agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
-// session.seen and session.echo_status are neither: the node answers them itself (node.go) without driving agy (#22517).
-func agyDrives(method string) bool {
-	return !awayReads[method] && method != "session.unwatch" && method != "session.seen" && method != proto.MethodSessionEchoStatus
-}
-
 // codeAgyInTerminal refuses a call that would drive a conversation an agy in a terminal has open.
 const codeAgyInTerminal = "agy_in_terminal"
 
-// agyOpenCall is agyOpenIn for a call that drives the session, with the agy processes' open files read afresh; reads
-// stay the companion's.
+// agyOpenCall is agyOpenIn for a call that drives the session, with open files read afresh.
 func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held bool) {
-	if !agyDrives(method) {
+	if !panebind.OpenCallNeedsPresence(method, awayReads[method], func() bool {
+		if h, _, _, _ := n.runtimes.belongsGen(id); h != nil {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.hello.Caps.Archive
+		}
+		return false
+	}) {
 		return "", host.Agent{}, false
 	}
 	if _, ok := agyConversationID(id); ok {
