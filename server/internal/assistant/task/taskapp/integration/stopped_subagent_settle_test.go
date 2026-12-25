@@ -257,6 +257,23 @@ func (d *settleIntegrationDevices) Call(ctx context.Context, id, method string, 
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: id, Method: method, Params: raw})
 }
 
+// isolatedTemplate names the migrated, empty database the tests' own databases are copied from. Migrating one takes most
+// of a second, copying it a few hundredths, and this package makes several hundred.
+var isolatedTemplate = sync.OnceValues(func() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	own, err := dbtest.Template(ctx, os.Getenv(dbtest.Env))
+	if err != nil {
+		return "", err
+	}
+	database, err := db.Open(ctx, own, db.ManagerSet)
+	if err != nil {
+		return "", err
+	}
+	database.Close()
+	return db.DatabaseName(own), nil
+})
+
 func openIsolatedManagerDBWithURL(t *testing.T) (*db.DB, string) {
 	t.Helper()
 	base := os.Getenv(dbtest.Env)
@@ -264,11 +281,21 @@ func openIsolatedManagerDBWithURL(t *testing.T) (*db.DB, string) {
 		t.Skip(dbtest.Env + " not set")
 	}
 	ctx := t.Context()
-	own, done, err := dbtest.Own(ctx, base)
+	template, err := isolatedTemplate()
 	if err != nil {
-		t.Fatalf("dbtest.Own: %v", err)
+		t.Fatalf("migrate the template database: %v", err)
 	}
-	t.Cleanup(done)
+	own, err := dbtest.Copy(ctx, base, template)
+	if err != nil {
+		t.Fatalf("dbtest.Copy: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := dbtest.Return(dbtest.ForTest(ctx, t.Name()), base, own); err != nil {
+			t.Logf("return the test's database: %v", err)
+		}
+	})
 	database, err := db.Open(ctx, own, db.ManagerSet)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)

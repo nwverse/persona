@@ -971,9 +971,10 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 				Recommend: r.Recommend}
 		}
 		if v.Progress != nil {
-			f.Supervision.Progress = &projection.Progress{At: v.Progress.At}
+			f.Supervision.Progress = &projection.Progress{Kind: v.Progress.Kind, At: v.Progress.At}
 		}
 	}
+	f.Check = t.Check
 	if p := t.PRStatus; p != nil {
 		f.PRStatus = &projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
 			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt}

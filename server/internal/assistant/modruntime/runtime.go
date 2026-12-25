@@ -107,6 +107,16 @@ func (r *Runtime) OwnedScheduleConsumer(id, slot string) (modapi.ScheduleConsume
 	return s.Kernel().ScheduleConsumer(id, slot)
 }
 
+// EventConsumer returns the live consumer registered for an internal event
+// name in the current generation. It is absent while the module is unloaded.
+func (r *Runtime) EventConsumer(name string) (modapi.EventConsumer, bool) {
+	s := r.Current()
+	if s == nil || s.Kernel() == nil {
+		return nil, false
+	}
+	return s.Kernel().EventConsumer(name)
+}
+
 // RemovedModules returns module ids present in before but absent from after,
 // i.e. modules withdrawn by a hot switch.
 func RemovedModules(before, after *Snapshot) []string {

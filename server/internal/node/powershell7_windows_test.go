@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"io"
 	"os"
@@ -218,7 +219,7 @@ func TestPowerShell7ModelRunClaudePreservesPromptAndIsolation(t *testing.T) {
 		t.Fatalf("model argument changed: %v", got.Args)
 	}
 	settings := readSettings(t, settingsArg(got.Args))
-	if settings["disableAllHooks"] != true || settings["env"].(map[string]any)[claudePowerShellToolEnv] != "1" {
+	if settings["disableAllHooks"] != true || settings["env"].(map[string]any)[claude.PowerShellToolEnv] != "1" {
 		t.Fatal("the actual child argv did not receive the model-run and PowerShell policies together")
 	}
 }

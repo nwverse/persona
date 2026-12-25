@@ -81,7 +81,7 @@ func (f *DesktopModelsFlow) ProfileModels(ctx context.Context, cfg AppConfig) []
 	if models := f.QueryGatewayModels(ctx, cfg); len(models) > 0 {
 		return models
 	}
-	return StaticProfileModels(cfg)
+	return staticProfileModels(cfg)
 }
 
 // QueryGatewayModels asks the profile's inference gateway for /v1/models and
