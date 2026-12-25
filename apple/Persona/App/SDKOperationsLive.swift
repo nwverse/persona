@@ -428,8 +428,10 @@ extension SDKOperations {
             if let window = collector.close(at: .now) { send(window) }
         }
 
-        /// The window as one `app.data` transaction made after the fact (so it does not keep the profiler running), with
-        /// its landings as child spans: built off the main thread.
+        /// The window as one `app.data` transaction made after the fact, with its landings as child spans: built off the
+        /// main thread. It holds no transaction open meanwhile, but like every root transaction (the request batches,
+        /// every 20 s while requests go, too) it starts the SDK's continuous profiler (lifecycle `trace`) for the rest of
+        /// its 60 s chunk; the measured cost, with and without the recording, includes that.
         private func send(_ window: Collected) {
             DispatchQueue.global(qos: .utility).async { Self.transmit(window) }
         }

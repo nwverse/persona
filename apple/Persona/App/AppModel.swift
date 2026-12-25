@@ -632,6 +632,8 @@ final class AppModel {
     /// What a chat's model last did on each Mac (`ComputerActivity`), kept by the open chat: the live screen shows it
     /// over the picture.
     var computerActivities: [MachineRef: ComputerActivity] = [:]
+    /// What was open before a side session's open was redirected to its parent (`openChat`), for the parent's own set.
+    @ObservationIgnored private var switchingFrom: SessionKey??
     var openChat: SessionKey? {
         didSet {
             // A side session lives in its parent's chat (#7944): a notification, a Needs You card or a link that names one
@@ -639,12 +641,16 @@ final class AppModel {
             var redirected = false
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
                 sideLanding = SideLanding(parent: parent, side: sideFold.chat[k] ?? k)
+                switchingFrom = .some(oldValue)
                 openChat = parent
+                switchingFrom = nil
                 redirected = true
             }
             if let oldValue, oldValue != openChat { releaseUnheldDetail(oldValue) }
-            // a switch counted once: the parent's own set counts a side session's (#40918)
-            if !redirected, let k = openChat, k != oldValue { SDKOperations.chatSwitchBegan(k, kind: "agent") }
+            // a switch counted once: the parent's own set counts a side session's, against what was open before the
+            // person's action (a side session of the chat already open is no switch, #40918)
+            let before = switchingFrom ?? oldValue
+            if !redirected, let k = openChat, k != before { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             if openChat != nil { agentsNavigationRevision += 1 }
         }
     }
