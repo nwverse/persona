@@ -289,11 +289,15 @@ class Report:
                 if e.get("type") != "assistant":
                     continue
                 msg = object_or_empty(e.get("message"))
+                # Match tokenuse.ClaudeTokens before recording the first usage for an ID.
+                # An error or zero placeholder can precede real usage across the --since cutoff.
+                if e.get("isApiErrorMessage") is True or msg.get("model") == "<synthetic>":
+                    continue
                 usage = object_or_empty(msg.get("usage"))
                 if not usage:
                     continue
                 counts = {key: 0 if usage.get(key) is None else token_count(usage[key]) for key in USAGE_FIELDS}
-                if any(value is None for value in counts.values()):
+                if any(value is None for value in counts.values()) or not any(counts.values()):
                     continue
                 # A line without a message id is a response of its own: gateways can leave the id empty, and one
                 # requestId can then cover several responses (transcript.RequestUsage counts them the same way).
