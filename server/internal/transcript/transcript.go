@@ -1197,7 +1197,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return nil
 		}
 		model := e.Message.Model
-		if model == "<synthetic>" { // Claude Code's own lines (an API error, an interruption): no model wrote them
+		runtimePlaceholder := model == "<synthetic>"
+		if runtimePlaceholder { // Claude Code's own lines (an API error, an interruption): no model wrote them
 			model = ""
 		}
 		if model != "" {
@@ -1291,6 +1292,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				out[i].AssistantRound = round
 			}
 			out[i].Model = model
+			out[i].RuntimePlaceholder = runtimePlaceholder
 		}
 		if len(out) > 0 {
 			meta.replyUsage(&e, &out[0])
