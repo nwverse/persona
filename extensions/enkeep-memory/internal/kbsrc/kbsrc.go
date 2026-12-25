@@ -174,7 +174,7 @@ func (h Hub) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry
 // WithObservedUntil: a daily pass lists chats open-ended (a chat is read by day, whenever it was active since the
 // day began) but must list what the hub took in only up to the end of its day.
 func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
-	out, err := h.recentPaged(ctx, recentParams{KBRecentParams: recentBase(since, until, kinds)})
+	out, err := h.recentPaged(ctx, recentBase(since, until, kinds))
 	if err != nil {
 		return out, err
 	}
@@ -209,14 +209,6 @@ func ObservedUntil(ctx context.Context) (time.Time, bool) {
 	return t, ok
 }
 
-// recentParams is kb.recent's parameters with by_observed, which the SDK's wire type does not carry yet.
-type recentParams struct {
-	wire.KBRecentParams
-	// ByObserved: filter and sort by when the hub first stored an entry or last fetched its body (the later of that and
-	// its own time) instead of its own time. A hub before the field refuses it as an unknown parameter.
-	ByObserved bool `json:"by_observed,omitempty"`
-}
-
 func recentBase(since, until time.Time, kinds []string) wire.KBRecentParams {
 	p := wire.KBRecentParams{Since: since.UTC().Format(time.RFC3339), Kinds: kinds, Limit: 200}
 	if !until.IsZero() {
@@ -225,11 +217,10 @@ func recentBase(since, until time.Time, kinds []string) wire.KBRecentParams {
 	return p
 }
 
-func (h Hub) recentPaged(ctx context.Context, p recentParams) ([]wire.KBEntry, error) {
+func (h Hub) recentPaged(ctx context.Context, p wire.KBRecentParams) ([]wire.KBEntry, error) {
 	var out []wire.KBEntry
 	for {
-		var r wire.KBRecentResult
-		err := h.H.Call(ctx, "kb.recent", p, &r)
+		r, err := h.H.KBRecent(ctx, p)
 		if err != nil {
 			return out, mapErr(err)
 		}
@@ -291,7 +282,8 @@ func observedRefused(h *ext.Hub) bool {
 // what base, the plain kb.recent answer, already has. A refusal of that too (a hub even older) adds nothing.
 func (h Hub) recentObserved(ctx context.Context, since, until time.Time, kinds []string, base []wire.KBEntry) ([]wire.KBEntry, error) {
 	if !observedRefused(h.H) {
-		p := recentParams{KBRecentParams: recentBase(since, until, kinds), ByObserved: true}
+		p := recentBase(since, until, kinds)
+		p.ByObserved = true
 		items, err := h.recentPaged(ctx, p)
 		if err == nil {
 			return items, nil

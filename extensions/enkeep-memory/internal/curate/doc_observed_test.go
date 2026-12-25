@@ -2,6 +2,7 @@ package curate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -490,5 +491,53 @@ func TestAuthoredDocWholeBodyQuotedIsNotTierOwn(t *testing.T) {
 	u := authoredContentUnit(t, "> Quoted handbook paragraph one.\n> Quoted handbook paragraph two.")
 	if d := decideUnit(u); d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore {
 		t.Errorf("tier %q score %v", d.Tier, d.Score)
+	}
+}
+
+// Stopping after Stage 1 writes the frozen S1 snapshot without committing docobs; resuming from the frozen snapshot
+// skips the KB read, preserves ObsFP/ObsHash on admitted document units, commits docobs at S5, and prevents the next
+// day from re-reading the unchanged pickup.
+func TestFrozenSnapshotResumeCommitsDocObserved(t *testing.T) {
+	spec := docSpec{id: "late-resume-doc", updated: obsOld, seen: obsDay1.Add(9 * time.Hour), fetched: obsDay1.Add(9 * time.Hour), revision: 1,
+		content: "Notes on the greenhouse vents and the cold frame schedule."}
+	c := obsCurator(t, docKB(spec))
+	c.Model = &stub.Model{}
+	c.Cfg.Mode = "shadow"
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	c.DailyStageHook = func(stage string) {
+		if stage == DailyStageS1 {
+			cancel1()
+		}
+	}
+	if _, err := c.RunDaily(ctx1, "2026-03-10", false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run err = %v, want context.Canceled", err)
+	}
+	if got := c.St.S.Cursors[docObsKey("docs/late-resume-doc")]; got != "" {
+		t.Fatalf("uncommitted pass wrote docobs cursor %q", got)
+	}
+
+	// Resume on the same store and checkpoint: S1 must come from the frozen snapshot (0 KB calls) and still commit docobs.
+	counter := &countingDailySource{Source: c.Src}
+	c.Src = counter
+	c.DailyStageHook = nil
+	if _, err := c.RunDaily(context.Background(), "2026-03-10", false); err != nil {
+		t.Fatalf("resumed run: %v", err)
+	}
+	for method, n := range counter.counts() {
+		t.Errorf("resumed run called KB %s %d time(s), want 0", method, n)
+	}
+	if got := c.St.S.Cursors[docObsKey("docs/late-resume-doc")]; got == "" {
+		t.Fatalf("resumed pass did not commit docobs cursor: %v", c.St.S.Cursors)
+	}
+
+	// The next day must see the committed docobs cursor and skip the unchanged pickup.
+	spec.fetched = obsDay2.Add(8 * time.Hour)
+	c.Src = docKB(spec)
+	if _, err := c.RunDaily(context.Background(), "2026-03-11", false); err != nil {
+		t.Fatalf("next day run: %v", err)
+	}
+	if got := c.St.S.Funnel["2026-03-11"].Chats[triage.DDoc+funnelSep+triage.Include]; got != 0 {
+		t.Errorf("day two read the resumed pickup again (funnel %v)", c.St.S.Funnel["2026-03-11"].Chats)
 	}
 }
