@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { Item } from "../../src/lib/types";
-import { AT, MACHINE, MAIN_ID, expect, test, type OpenAppFn } from "./fixtures/mock-hub";
+import { AGENT_ID, AT, MACHINE, MAIN_ID, expect, test, type OpenAppFn } from "./fixtures/mock-hub";
 
 // A chat's rows are drawn whole up to 23 of them and as a window from 24 on. Someone reading further up keeps their
 // place when that changes. Safari's engine, on a computer that has it:
@@ -9,34 +9,16 @@ import { AT, MACHINE, MAIN_ID, expect, test, type OpenAppFn } from "./fixtures/m
 type Row = Item & { ts: string };
 const TURNS = 60, READ = 45; // the newest page and two older ones: turns 39 to 60, 22 rows
 
-const items = (turns: number): Row[] => Array.from({ length: turns }, (_, index): Row[] => {
+const items = (turns: number, chat = ""): Row[] => Array.from({ length: turns }, (_, index): Row[] => {
   const turn = index + 1, at = (second: number) => new Date(Date.parse(AT) + (turn * 60 + second) * 1000).toISOString();
   return [
-    { id: `u${turn}#0`, seq: index * 2 + 1, ts: at(0), role: "user", kind: "text", text: `Question ${turn}: what does this step do?` },
-    { id: `a${turn}#0`, seq: index * 2 + 2, ts: at(20), role: "assistant", kind: "text", text: `Answer ${turn}. ${"It explains the step in a few plain sentences. ".repeat(6)}` },
+    { id: `${chat}u${turn}#0`, seq: index * 2 + 1, ts: at(0), role: "user", kind: "text", text: `Question ${turn}: what does this step do?` },
+    { id: `${chat}a${turn}#0`, seq: index * 2 + 2, ts: at(20), role: "assistant", kind: "text", text: `Answer ${turn}. ${"It explains the step in a few plain sentences. ".repeat(6)}` },
   ];
 }).flat();
 
-/** Opens the chat and reads up to `READ`, 120 px under the view's top. The newest page is two turns, older ones ten. */
-async function openReading(openApp: OpenAppFn) {
-  const hub = { all: items(TURNS), older: 0 };
-  let send: ((message: Record<string, unknown>) => void) | undefined;
-  const page = await openApp({
-    path: `/persona/${MAIN_ID}`, viewport: { width: 1000, height: 760 },
-    onSocketMessage: (_, reply) => { send = reply; },
-    api: ({ path, search }) => {
-      const query = new URLSearchParams(search);
-      if (path !== `/sessions/${MACHINE.id}/${MAIN_ID}/items` || query.get("user_inputs") === "1") return undefined;
-      const before = Number(query.get("before_seq") ?? Infinity), older = Number.isFinite(before);
-      if (older) hub.older++;
-      const range = hub.all.filter((item) => item.seq < before);
-      const first = range.filter((item) => item.role === "user").at(older ? -10 : -2)?.seq ?? 1;
-      const shown = range.filter((item) => item.seq >= first);
-      return { body: { items: shown, history: "one", from_seq: first - 1, to_seq: shown.at(-1)?.seq ?? 0, has_more: shown.length < range.length } };
-    },
-  });
-  await expect(page.locator("[data-chat-scroll]")).toContainText(`Answer ${TURNS}.`);
-  await expect.poll(() => Boolean(send)).toBe(true);
+/** Brings a question 120 px under the view's top, paging up until it is there. */
+async function readUpTo(page: Page, turn: number) {
   await expect.poll(() => page.evaluate((question) => {
     const view = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
     const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.textContent?.includes(question));
@@ -44,8 +26,40 @@ async function openReading(openApp: OpenAppFn) {
     if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - 120;
     else view.scrollTop = Math.max(0, view.scrollTop - 500);
     return row ? Math.round(row.getBoundingClientRect().top - view.getBoundingClientRect().top) : null;
-  }, `Question ${READ}:`), { intervals: [80], timeout: 20_000 }).toBe(120);
+  }, `Question ${turn}:`), { intervals: [80], timeout: 20_000 }).toBe(120);
   await page.waitForTimeout(500);
+}
+
+/** Opens the chat and reads up to `READ`. The newest page is two turns, older ones ten. `warm`: another chat was a window
+ *  before, so the window's code is there and takes over at once, with no rows drawn whole while it loads. */
+async function openReading(openApp: OpenAppFn, warm = false) {
+  const hub = { all: items(TURNS), older: 0 }, other = items(TURNS, "other-");
+  let send: ((message: Record<string, unknown>) => void) | undefined;
+  const chat = `/persona/${MAIN_ID}`;
+  const page = await openApp({
+    path: warm ? `/s/${MACHINE.id}/${AGENT_ID}` : chat, viewport: { width: 1000, height: 760 },
+    onSocketMessage: (_, reply) => { send = reply; },
+    api: ({ path, search }) => {
+      const query = new URLSearchParams(search), main = path === `/sessions/${MACHINE.id}/${MAIN_ID}/items`;
+      if (!main && path !== `/sessions/${MACHINE.id}/${AGENT_ID}/items` || query.get("user_inputs") === "1") return undefined;
+      const before = Number(query.get("before_seq") ?? Infinity), older = Number.isFinite(before);
+      if (older) hub.older++;
+      const range = (main ? hub.all : other).filter((item) => item.seq < before);
+      const first = range.filter((item) => item.role === "user").at(older ? -10 : -2)?.seq ?? 1;
+      const shown = range.filter((item) => item.seq >= first);
+      return { body: { items: shown, history: main ? "one" : "other", from_seq: first - 1, to_seq: shown.at(-1)?.seq ?? 0, has_more: shown.length < range.length } };
+    },
+  });
+  await expect(page.locator("[data-chat-scroll]")).toContainText(`Answer ${TURNS}.`);
+  await expect.poll(() => Boolean(send)).toBe(true);
+  if (warm) {
+    await readUpTo(page, 30);
+    await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
+    await page.evaluate((to) => { history.pushState(null, "", to); dispatchEvent(new PopStateEvent("popstate")); }, chat);
+    await expect(page.locator("[data-virtual-transcript]")).toHaveCount(0);
+    await expect(page.locator("[data-chat-scroll]")).toContainText(`Answer ${TURNS}.`);
+  }
+  await readUpTo(page, READ);
   await expect(page.locator("[data-virtual-transcript]")).toHaveCount(0);
   /** One more message at the end, told by the socket. */
   const say = (role: Item["role"], text: string) => {
@@ -77,8 +91,8 @@ test("new questions at the end", async ({ openApp }) => {
   expect(Math.abs(await place(page) - before)).toBeLessThanOrEqual(2);
 });
 
-test("an older page while reading up", async ({ openApp }) => {
-  const { page, hub } = await openReading(openApp), before = await place(page), asked = hub.older;
+for (const warm of [false, true]) test(`an older page while reading up${warm ? ", with the window's code loaded before" : ""}`, async ({ openApp }) => {
+  const { page, hub } = await openReading(openApp, warm), before = await place(page), asked = hub.older;
   const up = await page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop) - 200; // near the top, not at it
   await page.mouse.move(500, 300);
   await page.mouse.wheel(0, -up);
