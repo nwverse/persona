@@ -287,7 +287,7 @@ func (n *Node) registerCodex(home, thread, path string) string {
 func (n *Node) registerCodexAssistant(home, thread, path string) string {
 	home = stripWinExtendedPath(home)
 	path = stripWinExtendedPath(path)
-	if !rolloutUUID(thread) || path != "" && !codexAssistantRolloutIn(home, path) {
+	if !rolloutUUID(thread) || path != "" && !codexhome.AssistantRolloutIn(home, path) {
 		return ""
 	}
 	id := n.registerCanonicalCodex(home, thread, path)
