@@ -33,9 +33,8 @@ public nonisolated enum LineStartSpaces {
     /// Lines of words with none between them that is not. False: tags opened there go on past them.
     private static func mend(_ lines: inout [Substring], _ block: Range<Int>) -> Bool {
         // Six spaces in, in a list, may be code in it; four or five go on with an item (outside a list, `prose` has taken them for code).
-        // In a quote, four may be too.
-        var (quotes, indent) = place(lines[block.lowerBound])
-        guard indent < (quotes > 0 ? 4 : 6) else { return true }
+        let indent = SingleTildeEscape.leadingIndent(lines[block.lowerBound])
+        guard indent < 6 else { return true }
         let text = lines[block].joined(separator: "\n")
         guard !text.utf8.contains(UInt8(ascii: "\\")) || !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return true }
         let code = text.utf8.contains(UInt8(ascii: "`")) ? PathMarkdown.codeSpans(Array(text.utf16)).map(\.whole) : []
@@ -47,10 +46,7 @@ public nonisolated enum LineStartSpaces {
             return span < code.count && NSLocationInRange(at, code[span])
         }
         for i in block {
-            let line = lines[i], end = at + line.utf16.count, before = quotes
-            (quotes, indent) = place(line)
-            if quotes != before { (inList, afterWords) = (false, false) }
-            let deep = indent >= 4
+            let line = lines[i], end = at + line.utf16.count, deep = SingleTildeEscape.leadingIndent(line) >= 4
             defer { at = end + 1 }
             let words = words(line)
             if isTags(words) { // drawn as written, up to a blank line or the tag's end
@@ -63,6 +59,11 @@ public nonisolated enum LineStartSpaces {
                 afterWords = !words.hasPrefix("#") && !words.utf8.contains(UInt8(ascii: "|")) && !words.utf8.allSatisfy("-*_= \t".utf8.contains)
             }
             if deep, !inList, !afterWords { continue } // code under a heading, a rule or a table
+            let quoted = line[..<words.startIndex].split(separator: ">", omittingEmptySubsequences: false).dropFirst()
+            if quoted.contains(where: { SingleTildeEscape.leadingIndent($0) > 4 }) { // may be code in its quote, and so may what is under it
+                (inList, afterWords) = (false, false)
+                continue
+            }
             if line.utf8.contains(UInt8(ascii: "<")) { lines[i] = spaced(line) { inCode(at + $0) } }
             if i + 1 < block.upperBound, startsFormatted(self.words(lines[i + 1])), !line.hasSuffix("  "),
                line.utf8.reversed().prefix(while: { $0 == UInt8(ascii: "\\") }).count.isMultiple(of: 2), !inCode(end) {
@@ -97,12 +98,6 @@ public nonisolated enum LineStartSpaces {
     /// A line past its indent and quote marks.
     private static func words(_ line: Substring) -> Substring {
         line[line.utf8.drop { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\t") || $0 == UInt8(ascii: ">") }.startIndex...]
-    }
-
-    /// How many quotes a line is in, and how far in its words are there: the first space behind a mark is the mark's.
-    private static func place(_ line: Substring) -> (quotes: Int, indent: Int) {
-        let parts = line[..<words(line).startIndex].split(separator: ">", omittingEmptySubsequences: false).map(SingleTildeEscape.leadingIndent)
-        return (parts.count - 1, max(parts[0], (parts.dropFirst().max() ?? 0) - 1))
     }
 
     /// Whether a line may start with something formatted (the parser says): a hard break before another line is drawn the same,
