@@ -56,6 +56,7 @@ var (
 	agentNotDeliveredGrace = 10 * time.Minute
 
 	errReadsAsRequest = errors.New("refused: reply text matches a configured trigger prefix or command")
+	errRunInvalidated = errors.New("agent run invalidated by account change")
 
 	leadingMentionsRe = regexp.MustCompile(`^(?:@\S+\s+)+`)
 )
@@ -127,6 +128,11 @@ type AgentRun struct {
 	RouteEffort          string           `json:"route_effort,omitempty"`
 	RouteCandidateKey    string           `json:"route_candidate_key,omitempty"`
 	MainSession          bool             `json:"main_session,omitempty"`
+	StopPending          bool             `json:"stop_pending,omitempty"`
+
+	// Runtime-only account generation guard; never persisted across restarts.
+	accountGen  uint64
+	invalidated bool
 }
 
 func (r AgentRun) isOpen() bool { return r.State == "running" || r.State == "waiting" }
@@ -176,6 +182,7 @@ type agentRunner struct {
 	todoReadAt time.Time
 
 	mu             sync.Mutex
+	accountGen     uint64
 	runs           []*AgentRun
 	sentIDs        map[string]time.Time
 	handledIDs     map[string]time.Time
@@ -265,6 +272,7 @@ func (a *agentRunner) load() {
 		if r == nil {
 			continue
 		}
+		r.accountGen = a.accountGen
 		for _, id := range r.PendingChunkIDs {
 			if id != "" {
 				a.sentIDs[a.msgKey(r.ChatJID, id)] = now
@@ -298,7 +306,7 @@ func (a *agentRunner) saveChecked() error {
 		if r == nil {
 			continue
 		}
-		if r.isOpen() || r.PendingFallbackBody != "" || r.StartedAt.After(cut) {
+		if r.isOpen() || r.StopPending || r.PendingFallbackBody != "" || r.StartedAt.After(cut) {
 			kept = append(kept, r)
 		}
 	}
@@ -342,15 +350,42 @@ func (a *agentRunner) saveChecked() error {
 	return nil
 }
 
+func (a *agentRunner) runActiveLocked(r *AgentRun) bool {
+	return r != nil && !r.invalidated && r.accountGen == a.accountGen
+}
+
+func (a *agentRunner) isAccountGenLocked(gen uint64) bool {
+	return gen == a.accountGen
+}
+
 func (a *agentRunner) resetForAccountChange() {
 	a.mu.Lock()
+	a.accountGen++
+	for _, r := range a.runs {
+		if r == nil {
+			continue
+		}
+		r.invalidated = true
+		r.State = "failed"
+		r.Error = "account changed"
+		r.StopPending = false
+		r.PendingFallbackBody, r.PendingFallbackError = "", ""
+		r.PostRetryAt = nil
+		r.ProgressRetryAt = nil
+	}
 	a.runs = nil
 	a.sentIDs = map[string]time.Time{}
 	a.handledIDs = map[string]time.Time{}
+	a.routeCooldowns = nil
+	a.routeQueries = nil
+	a.todoCache = nil
+	a.todoReadAt = time.Time{}
 	a.mu.Unlock()
+	a.persist.Lock()
 	if a.file != "" {
 		_ = os.Remove(a.file)
 	}
+	a.persist.Unlock()
 }
 
 // Wait blocks until all in-flight goroutines spawned by the runner finish (used in tests).
@@ -683,6 +718,7 @@ func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time
 		EphemeralExpiration: m.EphemeralExpiration,
 		State:               "running",
 		StartedAt:           now.UTC(),
+		accountGen:          a.accountGen,
 	})
 	return true
 }
@@ -757,7 +793,14 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 	chatTitle, contextText := a.chatContext(cctx, chatJID, m)
 
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	stopped := run.State == "stopped"
+	if stopped {
+		run.StopPending = false
+	}
 	if chatTitle != "" {
 		run.Chat = chatTitle
 	}
@@ -963,6 +1006,10 @@ func (a *agentRunner) replacementLocked(prev *AgentRun, ok func(*AgentRun) bool)
 
 func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat string, s agentStarted, err error, beforeRename func()) {
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if chat != "" {
 		run.Chat = chat
 	}
@@ -971,6 +1018,8 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 	if err != nil {
 		if !stopped {
 			run.State = "failed"
+		} else {
+			run.StopPending = false
 		}
 		run.Error = safeHubMessage(err)
 		if !stopped && run.ChatJID != "" && run.SessionID == "" && run.Replies == 0 {
@@ -991,18 +1040,37 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		run.PendingFallbackBody = ""
 		run.PendingFallbackError = ""
 	}
-	var others []*AgentRun
-	if stopped && err == nil && run.EndedAt != nil {
-		others = a.stopOthersLocked(run, *run.EndedAt)
-	}
 	a.mu.Unlock()
 	a.save()
 
 	if stopped {
+		var others []*AgentRun
 		if err == nil {
 			if _, serr := a.stopAtHub(ctx, s.machineID, s.sessionID); serr != nil {
 				a.logf("whatsapp agent: stop %s once started: %s", run.MessageID, safeHubMessage(serr))
+				a.mu.Lock()
+				if a.runActiveLocked(run) {
+					run.State = "running"
+					run.EndedAt = nil
+					run.StopPending = true
+				}
+				a.mu.Unlock()
+				a.save()
+				return
 			}
+			a.mu.Lock()
+			if !a.runActiveLocked(run) {
+				a.mu.Unlock()
+				return
+			}
+			run.StopPending = false
+			cut := a.now().UTC()
+			if run.EndedAt != nil {
+				cut = *run.EndedAt
+			}
+			others = a.stopOthersLocked(run, cut)
+			a.mu.Unlock()
+			a.save()
 		}
 		a.retireLiveProgress(ctx, run)
 		for _, r := range others {
@@ -1215,6 +1283,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	defer a.sendMu.Unlock()
 
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return errRunInvalidated
+	}
 	if observed != nil && (!run.isOpen() || run.State != observed.state || run.Replies != observed.replies) {
 		a.mu.Unlock()
 		return nil
@@ -1240,6 +1312,12 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	var sentIDs []string
 	reusedLive := false
 	if len(chunks) == 1 && liveID != "" && canEditLive && a.conn != nil && a.conn.backend != nil && a.conn.backend.IsConnected() {
+		a.mu.Lock()
+		active := a.runActiveLocked(run)
+		a.mu.Unlock()
+		if !active {
+			return errRunInvalidated
+		}
 		editCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		editErr := a.conn.backend.EditText(editCtx, chatJID, liveID, chunks[0])
 		cancel()
@@ -1247,7 +1325,12 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			reusedLive = true
 			sentIDs = []string{liveID}
 			if a.conn.store != nil {
-				_ = a.conn.store.ApplyEdit(chatJID, liveID, chunks[0])
+				a.mu.Lock()
+				stillActive := a.runActiveLocked(run)
+				a.mu.Unlock()
+				if stillActive {
+					_ = a.conn.store.ApplyEdit(chatJID, liveID, chunks[0])
+				}
 			}
 		} else if !liveEditCanFallback(editErr) {
 			return editErr
@@ -1258,6 +1341,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	if !reusedLive {
 		now := a.now()
 		a.mu.Lock()
+		if !a.runActiveLocked(run) {
+			a.mu.Unlock()
+			return errRunInvalidated
+		}
 		// An automatic failure notice cannot replace an answer that may already have been accepted.
 		if observed != nil && finalState == "failed" && len(run.PendingChunkIDs) > 0 && run.PendingBodyDigest != bodyDigest {
 			a.mu.Unlock()
@@ -1296,12 +1383,23 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			}
 			msgID := chunkIDs[i]
 			a.mu.Lock()
+			if !a.runActiveLocked(run) {
+				a.mu.Unlock()
+				return errRunInvalidated
+			}
 			a.recordSentIDLocked(chatJID, msgID, a.now())
 			a.mu.Unlock()
 			// Persist the stable stanza ID before WhatsApp can accept the message, so any retry
 			// after a timeout, disconnect, or process restart reuses the exact same ID.
 			if err := a.saveChecked(); err != nil {
 				return fmt.Errorf("persisting the reply identity before sending: %w", err)
+			}
+			// Re-verify account validity immediately before sending over the network.
+			a.mu.Lock()
+			active := a.runActiveLocked(run)
+			a.mu.Unlock()
+			if !active {
+				return errRunInvalidated
 			}
 
 			rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunks[i], &quote)
@@ -1311,8 +1409,11 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			if rec.ID == "" {
 				rec.ID = msgID
 			}
-			a.recordLocalSent(chatJID, rec, chunks[i], &quote)
 			a.mu.Lock()
+			if !a.runActiveLocked(run) {
+				a.mu.Unlock()
+				return errRunInvalidated
+			}
 			a.recordSentIDLocked(chatJID, rec.ID, a.now())
 			run.PendingSentChunks = i + 1
 			if run.ReplyID == "" {
@@ -1322,6 +1423,7 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 				run.ReplyIDs = append(run.ReplyIDs, rec.ID)
 			}
 			a.mu.Unlock()
+			a.recordLocalSent(chatJID, rec, chunks[i], &quote)
 			if err := a.saveChecked(); err != nil {
 				a.logf("whatsapp agent: persist chunk progress for %s: %v", run.MessageID, err)
 			}
@@ -1331,6 +1433,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 
 	nowUTC := a.now().UTC()
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return errRunInvalidated
+	}
 	if reusedLive {
 		run.LiveMessageID, run.LiveCreatedAt, run.LiveDigest, run.LiveUpdatedAt, run.LiveEdits = "", nil, "", nil, 0
 	}
@@ -1417,30 +1523,52 @@ func (a *agentRunner) sendRawQuotedChunksWithIDs(ctx context.Context, run *Agent
 	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
 		return nil, errNotConnected
 	}
+	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return nil, errRunInvalidated
+	}
 	quote := run.quoteMessage()
+	chatJID := run.ChatJID
+	msgIDRef := run.MessageID
+	ephemeral := run.EphemeralExpiration
+	a.mu.Unlock()
+
 	if a.conn.store != nil {
-		if m, ok, err := a.conn.store.GetMessage(run.ChatJID, run.MessageID); err == nil && ok {
+		if m, ok, err := a.conn.store.GetMessage(chatJID, msgIDRef); err == nil && ok {
 			if m.EphemeralExpiration == 0 {
-				m.EphemeralExpiration = run.EphemeralExpiration
+				m.EphemeralExpiration = ephemeral
 			}
 			quote = m
 		}
 	}
 	out := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
+		a.mu.Lock()
+		active := a.runActiveLocked(run)
+		a.mu.Unlock()
+		if !active {
+			return out, errRunInvalidated
+		}
 		msgID := ""
 		if i < len(ids) {
 			msgID = ids[i]
 		}
-		rec, err := a.conn.backend.SendTextWithID(ctx, run.ChatJID, msgID, chunk, &quote)
+		rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunk, &quote)
 		if err != nil {
 			return out, err
 		}
 		if rec.ID == "" {
 			rec.ID = msgID
 		}
-		a.recordSentID(run.ChatJID, rec.ID)
-		a.recordLocalSent(run.ChatJID, rec, chunk, &quote)
+		a.mu.Lock()
+		stillActive := a.runActiveLocked(run)
+		a.mu.Unlock()
+		if !stillActive {
+			return out, errRunInvalidated
+		}
+		a.recordSentID(chatJID, rec.ID)
+		a.recordLocalSent(chatJID, rec, chunk, &quote)
 		out = append(out, rec.ID)
 	}
 	return out, nil
@@ -1473,6 +1601,10 @@ func (a *agentRunner) recordLocalSent(chatJID string, receipt SendReceipt, text 
 
 func (a *agentRunner) postPendingFallback(ctx context.Context, r *AgentRun, now time.Time) {
 	a.mu.Lock()
+	if !a.runActiveLocked(r) {
+		a.mu.Unlock()
+		return
+	}
 	body := r.PendingFallbackBody
 	finalErr := r.PendingFallbackError
 	if body == "" || (r.PostRetryAt != nil && now.Before(*r.PostRetryAt)) {
@@ -1496,7 +1628,14 @@ func agentPostWait(tries int) time.Duration {
 }
 
 func (a *agentRunner) postFailed(ctx context.Context, run *AgentRun, err error, now time.Time) {
+	if errors.Is(err, errRunInvalidated) {
+		return
+	}
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if errors.Is(err, errNotConnected) && run.isOpen() {
 		wait := agentPostWait(max(run.PostTries, 1))
 		at := now.Add(wait).UTC()
@@ -1542,7 +1681,7 @@ func (a *agentRunner) working(ctx context.Context, run *AgentRun, now time.Time,
 	}
 	defer a.sendMu.Unlock()
 	a.mu.Lock()
-	if !run.isOpen() || run.Working || run.Replies != 0 || run.LiveMessageID != "" ||
+	if !a.runActiveLocked(run) || !run.isOpen() || run.Working || run.Replies != 0 || run.LiveMessageID != "" ||
 		len(run.PendingChunkIDs) > 0 || run.ProgressTries >= agentPostTries ||
 		(run.ProgressRetryAt != nil && now.Before(*run.ProgressRetryAt)) ||
 		a.supersededByNewerRunLocked(run) {
@@ -1574,7 +1713,14 @@ func (a *agentRunner) working(ctx context.Context, run *AgentRun, now time.Time,
 	defer cancel()
 	body := whatsappAgentReply(text, a.cfg().agentReplySuffix())
 	ids, err := a.sendRawQuotedChunksWithIDs(cctx, run, []string{body}, []string{sendID})
+	if errors.Is(err, errRunInvalidated) {
+		return
+	}
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if err == nil {
 		run.Working = true
 		run.ProgressRetryAt = nil

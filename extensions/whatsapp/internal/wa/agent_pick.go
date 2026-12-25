@@ -2,6 +2,7 @@ package wa
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -82,7 +83,7 @@ func (a *agentRunner) tellLauncher(ctx context.Context, run *AgentRun, named, ra
 func (a *agentRunner) postAgentNote(ctx context.Context, run *AgentRun, text, logDesc string) {
 	a.sendMu.Lock()
 	a.mu.Lock()
-	gone := run.State == "stopped" || run.State == "failed" || run.State == "replied"
+	gone := !a.runActiveLocked(run) || run.State == "stopped" || run.State == "failed" || run.State == "replied"
 	a.mu.Unlock()
 	if gone {
 		a.sendMu.Unlock()
@@ -91,13 +92,19 @@ func (a *agentRunner) postAgentNote(ctx context.Context, run *AgentRun, text, lo
 	ids, err := a.replyInChat(ctx, run, text, a.cfg().agentReplySuffix())
 	a.sendMu.Unlock()
 	if err != nil {
-		a.logf("whatsapp agent: %s: %v", logDesc, err)
+		if !errors.Is(err, errRunInvalidated) {
+			a.logf("whatsapp agent: %s: %v", logDesc, err)
+		}
 		return
 	}
 	if len(ids) == 0 {
 		return
 	}
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	for _, id := range ids {
 		if id != "" && !slices.Contains(run.ReplyIDs, id) {
 			run.ReplyIDs = append(run.ReplyIDs, id)

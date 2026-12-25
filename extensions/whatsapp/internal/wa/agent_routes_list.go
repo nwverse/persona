@@ -74,6 +74,7 @@ func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepte
 	}
 	a.mu.Lock()
 	seen := a.recordRouteQueryLocked(a.msgKey(chatJID, m.ID), now)
+	gen := a.accountGen
 	a.mu.Unlock()
 	if seen {
 		return true, nil
@@ -85,7 +86,7 @@ func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepte
 			defer a.wg.Done()
 			ctx, cancel := context.WithTimeout(a.bgCtx(), 15*time.Second)
 			defer cancel()
-			a.answerStop(ctx, m, text)
+			a.answerStopForGen(ctx, gen, m, text)
 		}()
 	}
 }

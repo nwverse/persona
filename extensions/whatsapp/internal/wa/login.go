@@ -310,6 +310,9 @@ func (c *Conn) Logout(ctx context.Context) error {
 		_ = c.store.Wipe()
 	}
 	c.clearSessionCaches()
+	if c.agent != nil {
+		c.agent.resetForAccountChange()
+	}
 	c.mu.Lock()
 	c.selfJID, c.selfLID = "", ""
 	c.lastSync = time.Time{}

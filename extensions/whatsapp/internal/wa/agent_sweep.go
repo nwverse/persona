@@ -1326,7 +1326,7 @@ func (a *agentRunner) supersededSameChatLocked(r *AgentRun) (hasNewer, settled, 
 // without emitting a separate chat reply or failure notice.
 func (a *agentRunner) settleMergedRun(ctx context.Context, r *AgentRun, expectedState string, expectedReplies int, answered bool, mergedInto string, now time.Time) {
 	a.mu.Lock()
-	still := r.State == expectedState && r.Replies == expectedReplies
+	still := a.runActiveLocked(r) && r.State == expectedState && r.Replies == expectedReplies
 	if still {
 		end := now.UTC()
 		if answered {
@@ -1393,6 +1393,10 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 	allowed := running[:0]
 	for _, r := range running {
 		a.mu.Lock()
+		if !a.runActiveLocked(r) {
+			a.mu.Unlock()
+			continue
+		}
 		age := now.Sub(r.StartedAt)
 		hasFallback := r.PendingFallbackBody != ""
 		if age > agentKeep {
@@ -1498,7 +1502,7 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 
 	for _, r := range running {
 		a.mu.Lock()
-		if !r.isOpen() {
+		if !a.runActiveLocked(r) || !r.isOpen() {
 			a.mu.Unlock()
 			continue
 		}
@@ -1895,7 +1899,7 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 		}
 
 		a.mu.Lock()
-		still := r.State == state && r.Replies == replies && (tr.anchored || !a.supersededByNewerRunLocked(r))
+		still := a.runActiveLocked(r) && r.State == state && r.Replies == replies && (tr.anchored || !a.supersededByNewerRunLocked(r))
 		if still {
 			r.EmptySince = nil
 			r.BackgroundWaitSince = nil
