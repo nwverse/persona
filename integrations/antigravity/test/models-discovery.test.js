@@ -823,3 +823,111 @@ test('account switch during fallback proxy check or after unavailable stamp neve
   stamp = 'account:alpha'
   await assert.rejects(f.list(), /EOF|sign-in/i, 'none 401 or unreadable keychain date stamp must not clear signedOut for same account')
 })
+
+
+test('eligibility failure on refresh preserves same-stamp ACP catalog only after clean idle retirement', { timeout: 5000 }, async (t) => {
+  let stamp = 'account:alpha'
+  let proxyOk = true
+  const nativeProxy = {
+    check() {
+      if (!proxyOk) throw new Error('The configured native AGY proxy is unavailable.')
+    },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    nativeProxy,
+    sharedAcpIdleMs: 40,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  const acp = f.runtime._debugAcp()
+  assert.ok(acp.proc, 'expected live ACP worker after session.start')
+
+  // Wait for the real idle reaper (retireShared with reason='idle') to retire the worker cleanly.
+  await until('clean idle retirement', () => acp.proc === null && !acp.recycling)
+
+  // Both normal and refresh calls still return the cached same-stamp ACP catalog under eligibility failure.
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+  assert.deepEqual((await f.list({ refresh: true })).models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+
+  // Non-eligibility failures (such as EOF) must remain observable on explicit refresh when worker is idle.
+  f.mode('eof')
+  await assert.rejects(f.list({ refresh: true }), /EOF/, 'idle ACP fallback must not mask unrelated EOF discovery failures')
+  f.mode('eligibility')
+
+  // Required native proxy check is still enforced.
+  proxyOk = false
+  await assert.rejects(f.list({ refresh: true }), /configured native AGY proxy is unavailable/)
+  proxyOk = true
+
+  // Stale/superseded/troubled idle worker must not be reused.
+  const origTroubled = acp.troubled
+  acp.troubled = acp.sequence
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.troubled = origTroubled
+
+  const origGen = acp.binaryGen
+  acp.binaryGen = origGen - 1
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.binaryGen = origGen
+
+  // Auth-generation supersession on the pool rejects the idle worker even if the stamp matches.
+  const origAuthGen = acp.authGen
+  acp.authGen = origAuthGen - 1
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.authGen = origAuthGen
+
+  // Account switch invalidates the idle ACP catalog immediately.
+  stamp = 'account:beta'
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
+
+test('unexpected worker exit and non-idle recycle do not qualify for idle ACP refresh fallback', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  const acp = f.runtime._debugAcp()
+  assert.ok(acp.proc, 'expected live ACP worker after session.start')
+
+  // Unexpected crash (SIGKILL) clears proc without clean-idle provenance -> refresh must reject.
+  acp.proc.kill('SIGKILL')
+  await until('unexpected exit', () => acp.proc === null)
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/, 'unexpected crash must not trigger idle ACP fallback')
+
+  // Start fresh worker, then perform a non-idle recycle -> refresh must also reject.
+  await f.peer.call('session.start', { cwd: f.dir })
+  assert.ok(acp.proc)
+  await acp.recycle('stale:sign_in', false, 'stale:sign_in')
+  assert.equal(acp.proc, null)
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/, 'non-idle recycle must not trigger idle ACP fallback')
+})
+
+
+test('crashed assistant worker later reaped on idle timeout does not qualify for idle ACP refresh fallback', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    assistantAcpIdleMs: 40,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  const started = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const rawId = started.session.session_id.replace(/^agy-/, '')
+  const asst = f.runtime._debugAcp(rawId)
+  assert.ok(asst && asst.isAsst && asst.proc, 'expected live assistant ACP worker after assistant session.start')
+
+  // Unexpected crash clears proc immediately; wait through the assistant idle-reaper cycle so
+  // retireAssistantAcp(..., "idle") runs while proc is null.
+  asst.proc.kill('SIGKILL')
+  await until('assistant worker process exit', () => asst.proc === null)
+  await until('assistant worker reaped by idle timer', () => asst.closed)
+
+  // Explicit refresh must still reject: crashing before idle retirement must never gain idle provenance.
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
