@@ -16,11 +16,93 @@
 package modelswitch
 
 import (
+	"cmp"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// ResolveDiscoveredClaudeEnv merges a probed launcher's inherited shell
+// environment (minus unset variables), launcher exports, profile settings.json
+// env, and optional explicit --settings env. It returns (nil, false) when the
+// inherited shell environment is unknown, CLAUDE_CONFIG_DIR cannot be resolved,
+// or a settings file fails to read.
+func ResolveDiscoveredClaudeEnv(
+	shell, probeEnv map[string]string,
+	unset []string,
+	home, ownSettings string,
+	absDir func(value, home string) (string, bool),
+	readEnv func(path string) (map[string]string, error),
+) (map[string]string, bool) {
+	if shell == nil {
+		return nil, false
+	}
+	env := maps.Clone(shell)
+	for _, key := range unset {
+		delete(env, key)
+	}
+	maps.Copy(env, probeEnv)
+	dir := filepath.Join(home, ".claude")
+	if value := env["CLAUDE_CONFIG_DIR"]; value != "" {
+		var known bool
+		dir, known = absDir(value, home)
+		if !known {
+			return nil, false
+		}
+	}
+	userEnv, err := readEnv(filepath.Join(dir, "settings.json"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, false
+	}
+	maps.Copy(env, userEnv)
+	if ownSettings != "" {
+		ownEnv, err := readEnv(ownSettings)
+		if err != nil {
+			return nil, false
+		}
+		maps.Copy(env, ownEnv)
+	}
+	return env, true
+}
+
+// ResolveAndFilterDiscoveredGatewayTiers builds the discovered launcher's
+// effective environment (returning models unchanged if the environment cannot
+// be determined) and filters unconfigured built-in Claude tier fallback rows.
+func ResolveAndFilterDiscoveredGatewayTiers(
+	shell, probeEnv map[string]string,
+	unset []string,
+	home, ownSettings string,
+	absDir func(value, home string) (string, bool),
+	readEnv func(path string) (map[string]string, error),
+	models []proto.AgentModel,
+) []proto.AgentModel {
+	env, known := ResolveDiscoveredClaudeEnv(shell, probeEnv, unset, home, ownSettings, absDir, readEnv)
+	if !known {
+		return models
+	}
+	return FilterDiscoveredGatewayTiers(env, models)
+}
+
+// PickOwnSettings returns the explicit --settings path from probeArgs if set,
+// otherwise the discovered own settings path.
+func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
+	var arg string
+	for i := 0; i < len(probeArgs); i++ {
+		if probeArgs[i] == "--" {
+			break
+		}
+		if probeArgs[i] == "--settings" && i+1 < len(probeArgs) {
+			arg = probeArgs[i+1]
+		} else if v, ok := strings.CutPrefix(probeArgs[i], "--settings="); ok {
+			arg = v
+		}
+	}
+	return cmp.Or(arg, discoveredOwn)
+}
 
 // FilterDiscoveredGatewayTiers removes unconfigured built-in Claude Code tier
 // alias rows that fell back to an undeclared claude-* default model ID on a

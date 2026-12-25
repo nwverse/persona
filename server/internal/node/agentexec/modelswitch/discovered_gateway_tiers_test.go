@@ -1,11 +1,73 @@
 package modelswitch
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestResolveDiscoveredClaudeEnv(t *testing.T) {
+	home := t.TempDir()
+	profile := filepath.Join(home, "profile")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	absDir := func(value, h string) (string, bool) {
+		if filepath.IsAbs(value) {
+			return value, true
+		}
+		return "", false
+	}
+	settings := map[string]map[string]string{
+		filepath.Join(profile, "settings.json"): {"CLAUDE_CODE_EFFORT_LEVEL": "low"},
+		filepath.Join(home, "own.json"):         {"ANTHROPIC_DEFAULT_FABLE_MODEL": "custom-fable"},
+	}
+	readEnv := func(path string) (map[string]string, error) {
+		if m, ok := settings[path]; ok {
+			return m, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	shell := map[string]string{"CLAUDE_CONFIG_DIR": profile, "CLAUDE_CODE_EFFORT_LEVEL": "max", "ANTHROPIC_MODEL": "removed"}
+	probeEnv := map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "high"}
+	env, known := ResolveDiscoveredClaudeEnv(shell, probeEnv, []string{"ANTHROPIC_MODEL"}, home, "", absDir, readEnv)
+	if !known || env["CLAUDE_CODE_EFFORT_LEVEL"] != "low" || env["ANTHROPIC_MODEL"] != "" {
+		t.Fatalf("effective profile env: %v (known %v)", env, known)
+	}
+	if shell["ANTHROPIC_MODEL"] != "removed" || probeEnv["CLAUDE_CODE_EFFORT_LEVEL"] != "high" {
+		t.Fatal("mutated caller maps")
+	}
+	got, _ := ConfiguredClaudeModelDefault(ClaudeDefaultSettingsFromMap(map[string]any{"model": "chosen", "env": map[string]any{"CLAUDE_CODE_EFFORT_LEVEL": "max"}}),
+		env, nil, []proto.AgentModel{{ID: "chosen", Efforts: []string{"low", "max"}}})
+	if got[0].DefaultEffort != "max" {
+		t.Fatalf("explicit settings env lost precedence: %+v", got)
+	}
+	if env, known := ResolveDiscoveredClaudeEnv(shell, probeEnv, []string{"ANTHROPIC_MODEL", "CLAUDE_CONFIG_DIR"}, home, "", absDir, readEnv); !known || env["CLAUDE_CODE_EFFORT_LEVEL"] != "high" {
+		t.Fatalf("unset config dir read another profile: %v (known %v)", env, known)
+	}
+	if _, known := ResolveDiscoveredClaudeEnv(nil, probeEnv, nil, home, "", absDir, readEnv); known {
+		t.Fatal("nil shell env treated as complete")
+	}
+	if _, known := ResolveDiscoveredClaudeEnv(shell, map[string]string{"CLAUDE_CONFIG_DIR": "relative-profile"}, nil, home, "", absDir, readEnv); known {
+		t.Fatal("relative config dir treated as complete")
+	}
+	if _, known := ResolveDiscoveredClaudeEnv(shell, probeEnv, nil, home, filepath.Join(home, "missing.json"), absDir, readEnv); known {
+		t.Fatal("unreadable explicit settings treated as complete")
+	}
+	ownEnv, known := ResolveDiscoveredClaudeEnv(shell, probeEnv, nil, home, filepath.Join(home, "own.json"), absDir, readEnv)
+	if !known || ownEnv["ANTHROPIC_DEFAULT_FABLE_MODEL"] != "custom-fable" {
+		t.Fatalf("explicit own settings not merged: %v (known %v)", ownEnv, known)
+	}
+	if picked := PickOwnSettings([]string{"--settings", "/a.json", "--settings=/b.json", "--", "--settings", "/c.json"}, "/d.json"); picked != "/b.json" {
+		t.Fatalf("PickOwnSettings = %q, want /b.json", picked)
+	}
+	if picked := PickOwnSettings(nil, "/d.json"); picked != "/d.json" {
+		t.Fatalf("PickOwnSettings fallback = %q, want /d.json", picked)
+	}
+}
 
 func tierRowIDs(models []proto.AgentModel) []string {
 	ids := make([]string, 0, len(models))

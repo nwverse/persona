@@ -65,17 +65,12 @@ func (n *Node) launcherSettingsModelDefault(ctx context.Context, launcher, cwd s
 	return models, local
 }
 
-// filterDiscoveredGatewayTiers prunes unconfigured built-in Claude Code tier
-// fallback rows (for example `fable` falling back to `claude-fable-5-2` when
-// `ANTHROPIC_DEFAULT_FABLE_MODEL` is unset) from a discovered shell/PATH
-// launcher targeting a custom non-Anthropic gateway. Managed launchers already
-// populate every tier variable in providerEnv; official Anthropic API launchers
-// and passthrough relays without explicit model vars are untouched.
+// filterDiscoveredGatewayTiers prunes unconfigured built-in Claude Code tier fallbacks on custom gateways.
 func (n *Node) filterDiscoveredGatewayTiers(ctx context.Context, launcher, cwd string, models []proto.AgentModel) []proto.AgentModel {
-	if len(models) == 0 || launcher == "" || launcher == "claude" || nativeHerdrCoreHost(n.startKind(ctx)) {
+	if len(models) == 0 || launcher == "" || launcher == "claude" || nativeHerdrCoreHost(n.startKind(ctx)) || n.localLauncher(launcher) {
 		return models
 	}
-	if _, managed := n.managedLauncher(launcher); managed || n.localLauncher(launcher) {
+	if _, managed := n.managedLauncher(launcher); managed {
 		return models
 	}
 	p, err := n.keptProbe(ctx, launcher)
@@ -89,80 +84,32 @@ func (n *Node) filterDiscoveredGatewayTiers(ctx context.Context, launcher, cwd s
 		}
 		p.Shell = shell.Shell
 	}
-	env, known := n.launcherModelEnvironment(p, cwd)
-	if !known {
-		return models
-	}
-	if own := cmp.Or(settingsArg(p.Args), n.launcherOwnSettings(ctx, launcher)); own != "" {
-		ownSettings, err := readLauncherSettings(own, cwd, n.home)
-		if err != nil {
-			return models
-		}
-		maps.Copy(env, settingsEnv(ownSettings))
-	}
-	return modelswitch.FilterDiscoveredGatewayTiers(env, models)
+	own := modelswitch.PickOwnSettings(p.Args, n.launcherOwnSettings(ctx, launcher))
+	return modelswitch.ResolveAndFilterDiscoveredGatewayTiers(p.Shell, p.Env, p.Unset, n.home, own, absConfigDir,
+		func(path string) (map[string]string, error) {
+			s, err := readLauncherSettings(path, cwd, n.home)
+			if err != nil {
+				return nil, err
+			}
+			return settingsEnv(s), nil
+		}, models)
 }
 
 // launcherModelEnvironment includes the shell's inherited variables, the launcher's changes and its profile's
 // settings env. The explicit --settings env is applied last by configuredClaudeModelDefault.
 func (n *Node) launcherModelEnvironment(p Probe, cwd string) (map[string]string, bool) {
-	if p.Shell == nil {
-		return nil, false
-	}
-	env := maps.Clone(p.Shell)
-	for _, key := range p.Unset {
-		delete(env, key)
-	}
-	maps.Copy(env, p.Env)
-	dir := filepath.Join(n.home, ".claude")
-	if value := env["CLAUDE_CONFIG_DIR"]; value != "" {
-		var known bool
-		dir, known = absConfigDir(value, n.home)
-		if !known {
-			return nil, false
-		}
-	}
-	user, err := readLauncherSettings(filepath.Join(dir, "settings.json"), cwd, n.home)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, false
-	}
-	maps.Copy(env, settingsEnv(user))
-	return env, true
+	return modelswitch.ResolveDiscoveredClaudeEnv(p.Shell, p.Env, p.Unset, n.home, "", absConfigDir,
+		func(path string) (map[string]string, error) {
+			s, err := readLauncherSettings(path, cwd, n.home)
+			if err != nil {
+				return nil, err
+			}
+			return settingsEnv(s), nil
+		})
 }
 
-// configuredClaudeModelDefault is the root map-shaped adapter for the strongly
-// typed modelswitch rule: production callers still pass the parsed
-// settings.json map, and the white-box tests keep their original fixture.
 func configuredClaudeModelDefault(settings map[string]any, inherited map[string]string, args []string, models []proto.AgentModel) ([]proto.AgentModel, int) {
-	return modelswitch.ConfiguredClaudeModelDefault(claudeDefaultSettingsFromMap(settings), inherited, args, models)
-}
-
-// claudeDefaultSettingsFromMap projects a parsed settings.json document into
-// the typed port. Non-string env values are ignored exactly as SettingsEnv
-// does; a present non-object modelSettings is flagged malformed.
-func claudeDefaultSettingsFromMap(raw map[string]any) modelswitch.ClaudeDefaultSettings {
-	var s modelswitch.ClaudeDefaultSettings
-	s.Model, _ = raw["model"].(string)
-	if env, ok := raw["env"].(map[string]any); ok {
-		s.Env = map[string]string{}
-		for k, v := range env {
-			if sv, ok := v.(string); ok {
-				s.Env[k] = sv
-			}
-		}
-	}
-	s.EffortLevel, _ = raw["effortLevel"].(string)
-	if value, present := raw["modelSettings"]; present {
-		if perModel, ok := value.(map[string]any); ok {
-			s.ModelSettings = make(map[string]struct{}, len(perModel))
-			for k := range perModel {
-				s.ModelSettings[k] = struct{}{}
-			}
-		} else {
-			s.ModelSettingsMalformed = true
-		}
-	}
-	return s
+	return modelswitch.ConfiguredClaudeModelDefault(modelswitch.ClaudeDefaultSettingsFromMap(settings), inherited, args, models)
 }
 
 // claudeSettingsModel finds a default declared by an explicit settings file, including env-only profiles.
