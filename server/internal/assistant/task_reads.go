@@ -80,7 +80,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
 		gen, writes := s.todoViewGen(), s.trevision.writes.Load()
-		if !page.HasSearch() {
+		if !page.NeedsColdDetails() {
 			ctx = records.WithHeaderOnly(ctx)
 		}
 		rows, p, err := s.readTaskListProjection(ctx, cfg)
@@ -111,7 +111,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		hasCold := s.todos.history.HasCold()
 		s.todos.mu.RUnlock()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
-		return routes.BuildSnapshot(rows, revision, page.HasSearch() || !hasCold, fullRole(r), wantCards,
+		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, fullRole(r), wantCards,
 			func(row listedTodo) bool { return related == nil || related[row.ID] },
 			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
 				return shown(*row.taskSummary), row.Title, row.Notes
@@ -126,7 +126,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		snapshot, err = build(ctx)
 	} else {
 		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, s.todoListSource(ctx), page.CursorSnapshot(), page.BaseCacheKey(),
-			func(snap routes.ListSnapshot) bool { return !page.HasSearch() || snap.HasFullNotes() },
+			func(snap routes.ListSnapshot) bool { return !page.NeedsColdDetails() || snap.HasFullNotes() },
 			routes.ListSnapshot.DedupKey, routes.ListSnapshot.SizeBytes, build)
 	}
 	if err != nil {

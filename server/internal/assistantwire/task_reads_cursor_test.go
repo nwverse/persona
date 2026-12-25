@@ -23,6 +23,13 @@ func TestTaskPageCursorSnapshotAndSearchCacheKey(t *testing.T) {
 	if plain.HasSearch() || !search.HasSearch() {
 		t.Fatalf("HasSearch mismatch: plain=%v search=%v", plain.HasSearch(), search.HasSearch())
 	}
+	activeSearch, err := assistantwire.ReadTaskPage(url.Values{"filter": {"active"}, "q": {"needle"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.NeedsColdDetails() || !search.NeedsColdDetails() || activeSearch.NeedsColdDetails() {
+		t.Fatalf("NeedsColdDetails mismatch: plain=%v search=%v activeSearch=%v", plain.NeedsColdDetails(), search.NeedsColdDetails(), activeSearch.NeedsColdDetails())
+	}
 	if plain.CacheKey() == search.CacheKey() {
 		t.Fatalf("search page must not share CacheKey with non-search page: both %q", plain.CacheKey())
 	}

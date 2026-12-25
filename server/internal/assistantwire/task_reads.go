@@ -208,6 +208,12 @@ func (p TaskPage) ownerKey() string {
 // HasSearch reports whether the request includes a non-empty search query (?q=).
 func (p TaskPage) HasSearch() bool { return p.words != "" }
 
+// NeedsColdDetails reports whether a search query can return closed tasks and therefore
+// requires cold closed task notes to be hydrated from TodoDetailsByID.
+func (p TaskPage) NeedsColdDetails() bool {
+	return p.words != "" && (p.Matches(CoreTaskPhaseDone) || p.Matches(CoreTaskPhaseCancelled))
+}
+
 type ownerRowsCtxKey struct{}
 
 // WithOwnerRows carries the include=owner_rows opt-in into the read projection,
