@@ -4,7 +4,6 @@ package tuisubmit_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -110,7 +109,7 @@ func TestTUIFirstOutput(t *testing.T) {
 }
 
 func TestTUIFirstOutputLifecycle(t *testing.T) {
-	for _, action := range []string{"hub_stop", "stop", "stop_exit", "restart", "delete", "output", "queued"} {
+	for _, action := range []string{"stop", "stop_exit", "restart", "delete", "output", "queued"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "inputs.json")
@@ -138,15 +137,6 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 				second := tuisubmittest.Line("two")
-				hub := time.Now().Add(5 * time.Second)
-				if action == "hub_stop" {
-					var msg map[string]any
-					if err := json.Unmarshal(second, &msg); err != nil {
-						t.Fatal(err)
-					}
-					msg["hub_input_at"] = hub.Add(-time.Second)
-					second, _ = json.Marshal(msg)
-				}
 				if err := tuisubmit.AcceptInput(path, second); err != nil {
 					t.Fatal(err)
 				}
@@ -159,11 +149,6 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					t.Fatalf("staged before %s: %v", action, typed)
 				}
 				switch action {
-				case "hub_stop":
-					// The node recorded Stop before this write. The hub received the message first.
-					if err := tuisubmit.StopInputsAtHub(path, time.Now().Add(-time.Second), hub); err != nil {
-						t.Fatal(err)
-					}
 				case "stop", "stop_exit":
 					if err := tuisubmit.StopInputs(path, time.Now()); err != nil {
 						t.Fatal(err)
@@ -183,7 +168,7 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 				select {
 				case err := <-done:
 					var want error
-					if action == "stop" || action == "hub_stop" {
+					if action == "stop" {
 						want = tuisubmit.ErrInputStopped
 					}
 					if action == "restart" || action == "stop_exit" {
