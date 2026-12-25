@@ -9067,6 +9067,7 @@ Every `message` and `error` is in the language of the request's `Accept-Language
   | 121014 | `not_started` | (waits) | none |
   | 121015 | `security_blocked` | no | none |
   | 121016 | `agents_not_allowed` (the host must turn on AI Summary and Allow agents to join meetings; other words when the owner organizes the event) | yes | none |
+  | 121027 | `ai_summary_off` (AI Summary is off in the meeting; the host can turn it on during it; other words when the owner organizes the event) | yes | none |
   | others | `join_failed` | yes | none |
 
   A wait that gives up ends `not_started_timeout` (not retryable).
@@ -9077,7 +9078,8 @@ two devices) share one wait. While the bot is in that meeting, the answer is its
 
 **Waiting.** A meeting that has not started is tried again every minute. Each time Feishu asks to slow down the wait
 doubles, up to 16 minutes. It goes on until the event ends, or for 2 hours for a typed number. It ends `failed` on any
-refusal Feishu names for good, on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
+other refusal the table above names (also one the host can lift during the meeting, such as 121016 or 121027: the owner
+is told what to ask for and sends the join again), on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
 row that fail for no named reason. The wait is kept in the manager's settings (`bots.feishu.meeting_joins`, its
 password sealed with the manager's key, which a key rotation re-seals), with the owner who asked, and goes on after a
 restart. It is dropped without a word to anyone:

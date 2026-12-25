@@ -198,7 +198,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if _, handoff, err := s.handoffOf(ctx, machine, session); guest && err == nil && handoff {
 		return exttools.GuestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
-	if key, dm, err := larkxDMGuestOf(s, ctx, machine, session); guest && err == nil && dm {
+	if key, dm, err := larkxdm.GuestKey(ctx, s.meetingSession(), machine, session); guest && err == nil && dm {
 		return exttools.GuestTools(larkxComponent(s).WorkspaceTools(ctx, key, session), allowed), nil
 	}
 	// A group guest lists the reply tool, owner-listed connector tools, and (when scoped) read-only KB tools.
@@ -836,27 +836,60 @@ func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (st
 	return entry.Title, ok
 }
 
-func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
-	r, ok := s.resolvedLaunchFor(ctx, machine, session)
-	if !ok {
+func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *proto.BoundaryConstraints {
+	var cBC, bBC *proto.BoundaryConstraints
+	if confirmed != nil {
+		cBC = confirmed.BoundaryConstraints
+	}
+	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+		bBC = brief.BoundaryConstraints
+	}
+	return gates.ResolveSessionBoundary(cBC, bBC)
+}
+
+func (s *Service) requireNodeBoundary(m Device, bc *proto.BoundaryConstraints) error {
+	if !bc.Active() {
 		return nil
 	}
-	var briefBC *proto.BoundaryConstraints
-	if r.Todo != "" {
-		if brief, ok := s.briefOfTodo(r.Todo); ok {
-			briefBC = brief.BoundaryConstraints
-		}
+	return gates.CheckNodeBoundarySupport(m.ID, m.Name, s.supportsBoundaryConstraints(m))
+}
+
+func (s *Service) enforceStartBoundarySupport(ctx context.Context, mid string, r *assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	bc := proto.MergeBoundaryConstraints(r.BoundaryConstraints, gates.BoundaryConstraintsFromParams(params))
+	if !bc.Active() {
+		return nil
 	}
-	return gates.ResolveSessionBoundary(r.BoundaryConstraints, briefBC)
+	m, ok := s.machineByName(ctx, mid)
+	if !ok {
+		return gates.CheckNodeBoundarySupport(mid, mid, false)
+	}
+	if err := s.requireNodeBoundary(m, bc); err != nil {
+		return err
+	}
+	r.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
+	return nil
+}
+
+func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
+	var launchBC *proto.BoundaryConstraints
+	todoID := ""
+	if r, ok := s.resolvedLaunchFor(ctx, machine, session); ok {
+		launchBC, todoID = r.BoundaryConstraints, r.Todo
+	}
+	if t, ok := s.taskOfAny(ctx, machine, session); todoID == "" && ok {
+		todoID = t.ID
+	}
+	return proto.MergeBoundaryConstraints(launchBC, s.todoBoundaryConstraints(todoID, nil))
 }
 
 func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool) {
 	var isConn, known, readOnly bool
 	if s.ext != nil {
-		isConn, known, readOnly = s.ext.ConnectorTool(name), false, false
+		isConn = s.ext.ConnectorTool(name)
 		known, readOnly = s.ext.ToolAccess(name)
 	}
-	if reason, refused := gates.RefuseHubTool(s.sessionBoundaryConstraints(ctx, machine, session), name, args, isConn, known, readOnly); refused {
+	m, _ := s.fleetMachine(machine)
+	if reason, refused := gates.RefuseHubTool(s.sessionBoundaryConstraints(ctx, machine, session), m.Home, name, args, isConn, known, readOnly); refused {
 		return proto.TextResult(reason, true), true
 	}
 	return proto.ToolResult{}, false

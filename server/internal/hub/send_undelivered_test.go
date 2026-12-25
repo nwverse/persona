@@ -23,7 +23,7 @@ import (
 type keepManager struct {
 	mu             sync.Mutex
 	kept           []assistantwire.KeepUndeliveredParams
-	ahead          bool
+	ahead          atomic.Bool
 	noKeep         bool
 	keepReply      json.RawMessage
 	approvalTarget string
@@ -59,7 +59,7 @@ func undeliveredHub(t *testing.T, send func(context.Context) error) (*Hub, *Mach
 		defer k.mu.Unlock()
 		switch method {
 		case assistantwire.MethodSendParams:
-			if k.ahead {
+			if k.ahead.Load() {
 				return nil, &rpc.Error{Code: assistantwire.CodeUndeliveredAhead, Message: "older ones wait"}
 			}
 			var p assistantwire.SendParams
@@ -88,8 +88,11 @@ func undeliveredHub(t *testing.T, send func(context.Context) error) (*Hub, *Mach
 	return h, m, k
 }
 
-func sendAs(h *Hub, m *Machine, body string) *httptest.ResponseRecorder {
+func sendAs(h *Hub, m *Machine, body string, who ...principal) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, sendPath, strings.NewReader(body))
+	if len(who) > 0 {
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, who[0]))
+	}
 	r.SetPathValue("sid", "s1")
 	w := httptest.NewRecorder()
 	h.sendMessage(w, r, m)
@@ -193,20 +196,15 @@ func TestSendToUnreadableConversationIsNotKept(t *testing.T) {
 	clientoptest.CheckSendToUnreadableConversationIsNotKept(t, openSendRefusal)
 }
 
-// Older owner messages to the conversation are kept: the manager refuses to prepare a newer one, and the hub keeps it
-// behind them without typing anything.
 func TestSendBehindKeptMessagesIsKeptToo(t *testing.T) {
-	var tries atomic.Int32
-	h, m, k := undeliveredHub(t, func(context.Context) error { tries.Add(1); return nil })
-	k.mu.Lock()
-	k.ahead = true
-	k.mu.Unlock()
-	if w := sendAs(h, m, `{"text":"second","client_msg_id":"keep-2"}`); w.Code != http.StatusAccepted {
-		t.Fatalf("answer: %d %s", w.Code, w.Body)
-	}
-	if kept := k.keeps(); len(kept) != 1 || kept[0].Code != assistantwire.CodeUndeliveredAhead || tries.Load() != 0 {
-		t.Fatalf("kept %+v, tries %d", kept, tries.Load())
-	}
+	clientoptest.CheckSendBehindAndMigrateKept(t, func(t *testing.T, ahead bool, refusal error) (clientoptest.SendAsPrincipal, func() []assistantwire.KeepUndeliveredParams, func() int32) {
+		var tries atomic.Int32
+		h, m, k := undeliveredHub(t, func(context.Context) error { tries.Add(1); return refusal })
+		k.ahead.Store(ahead)
+		return func(dev, ext, body string) *httptest.ResponseRecorder {
+			return sendAs(h, m, body, principal{ID: dev, Role: roleFull, Extension: ext})
+		}, k.keeps, tries.Load
+	})
 }
 
 func TestKeepUndeliveredCarriesAuthenticatedDeviceCredential(t *testing.T) {
@@ -271,9 +269,7 @@ func TestSendRefusedCompactingIsKeptWithAttachmentsAndFIFO(t *testing.T) {
 		t.Fatalf("first answer: %d %s, want 202 delivered:later", w1.Code, w1.Body)
 	}
 	// Once the first message is kept, manager reports undelivered_ahead for subsequent messages.
-	k.mu.Lock()
-	k.ahead = true
-	k.mu.Unlock()
+	k.ahead.Store(true)
 	w2 := sendAs(h, m, `{"text":"follow-up during compaction","client_msg_id":"compact-2"}`)
 	if w2.Code != http.StatusAccepted || !strings.Contains(w2.Body.String(), `"delivered":"later"`) {
 		t.Fatalf("second answer: %d %s, want 202 delivered:later", w2.Code, w2.Body)
