@@ -116,7 +116,7 @@ struct EchoedSendFailureTests {
         if let receipt { hub.on("GET", op(sent.id), json: #"{"state":"\#(receipt)"}"#) }
         gate.error = Self.unknown
         gate.open = true
-        try await until { !hub.sent("GET", op(sent.id)).isEmpty && model.chat(key).echoed.isEmpty }
+        try await until { !hub.sent("GET", op(sent.id)).isEmpty && model.chat(key).pending.allSatisfy { $0.state == .failed } }
         #expect(hub.sent("GET", op(sent.id)).count == 1, "nobody asked the hub what became of it")
         #expect(model.chat(key).echoed.isEmpty)
         #expect(model.chat(key).pending.map(\.state) == (receipt == "done" ? [] : [.failed]))
@@ -136,27 +136,63 @@ struct EchoedSendFailureTests {
         #expect(hub.sent("GET", op(sent.id)).isEmpty && hub.sent("POST", messages).count == 1)
     }
 
-    /// The app is killed before the hub could be asked: the next one asks, and says what it learned.
-    @Test func itIsStillCheckedAfterTheAppWasKilled() async throws {
+    /// The hub cannot be asked, whether the words came in while the request was out or later while the message waited: the
+    /// bubble stays, waiting, and nothing is shown as being worked on. The app is killed and started again: the bubble is
+    /// there, and the hub is asked once it can be.
+    @Test(arguments: [true, false]) func outOfReachTheBubbleStaysAndIsAskedAboutAfterARelaunch(whileOut: Bool) async throws {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
-        let sent = try await sendBehind(model, socket, hub, gate)
+        var sent = PendingMessage(text: "继续", images: [])
         hub.on("GET", op(sent.id)) { _ in throw URLError(.notConnectedToInternet) }
-        gate.error = Self.unknown
-        gate.open = true
+        if whileOut {
+            sent = try await sendBehind(model, socket, hub, gate)
+            hub.on("GET", op(sent.id)) { _ in throw URLError(.notConnectedToInternet) }
+            gate.error = Self.unknown
+            gate.open = true
+        } else {
+            sent.dispatched = true
+            sent.state = .waiting
+            model.chat(key).pending = [sent]
+            try await line(1, model, socket, gate)
+            model.flushOutbox()
+        }
+        let posts = hub.sent("POST", messages).count
         try await until { !hub.sent("GET", op(sent.id)).isEmpty }
-        #expect(model.chat(key).pending.isEmpty, "said before anybody knows")
+        #expect(!hub.sent("GET", op(sent.id)).isEmpty, "nobody asked the hub")
+        #expect(model.chat(key).pending.map(\.id) == [sent.id] && model.chat(key).pending.first?.state == .waiting)
+        #expect(model.chat(key).sendFeedback.map { $0.phase == .finished } ?? true, "still shown as being worked on")
         model.writeOutbox()
         await CacheWrites.drain()
         finish(model)
 
+        gate.error = nil
+        gate.open = true
         hub.on("GET", op(sent.id), json: #"{"state":"unknown"}"#)
+        let before = hub.sent("GET", op(sent.id)).count
         let (next, _) = try await connected(hub, gate, folder: model.stateFolder)
         defer { finish(next) }
         next.flushOutbox()
         try await until { next.chat(key).pending.first?.state == .failed }
+        #expect(hub.sent("GET", op(sent.id)).count > before, "the next launch did not ask")
         #expect(next.chat(key).pending.map(\.id) == [sent.id] && next.chat(key).pending.first?.mayHaveArrived == true)
-        #expect(hub.sent("POST", messages).count == 1, "typed a second time")
+        #expect(hub.sent("POST", messages).count == posts, "typed a second time")
+    }
+
+    /// Killed while the request was out and its words had come in: the bubble is back, and the hub is asked first.
+    @Test func aRequestOutWhenTheAppWasKilledIsAskedAbout() async throws {
+        let hub = FakeHub(), gate = Gate()
+        let (model, socket) = try await connected(hub, gate)
+        let sent = try await sendBehind(model, socket, hub, gate)
+        #expect(model.chat(key).pending.isEmpty)
+        model.writeOutbox()
+        await CacheWrites.drain()
+        let next = AppModel(stateFolder: model.stateFolder)
+        next.restoreOutbox()
+        #expect(next.chat(key).pending.map(\.id) == [sent.id])
+        #expect(next.chat(key).pending.first?.state == .waiting && next.chat(key).pending.first?.wordsSeen == true)
+        gate.open = true
+        finish(model)
+        finish(next)
     }
 
     /// Retry asks the hub about the first try, and the same words come in again meanwhile: checked, not forgotten.

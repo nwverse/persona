@@ -685,8 +685,9 @@ extension AppModel {
         if outcome == .sent { return handOffSent(key, msg) }
         // Not delivered yet; the assistant sends it by itself (#10194): the sheet closes, the item stays where it is.
         if outcome == .kept { return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true) }
-        // No bubble to say it on: the message is in the chat, or the hub is being asked. Reported as failed, it was sent again.
-        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id }) { return .failed(failed.failure) }
+        // Only a bubble that failed says so. Without one, or with one that waits, the message is in the chat or the hub is being
+        // asked: reported as failed, it was sent again.
+        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id && $0.state == .failed }) { return .failed(failed.failure) }
         return await waitForHandOffDelivery(key, msg)
     }
 
@@ -725,7 +726,7 @@ extension AppModel {
                 case .sending, .waiting: break
                 }
             } else if chat(key).echoed.contains(where: { $0.id == tracked.id }) {
-                // the chat has its words, its answer was lost: the hub is being asked
+                // the chat has its words and its request is still out: how that ends says whether it went
             } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)
             } else {

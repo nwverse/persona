@@ -746,7 +746,7 @@ final class ChatStore {
         onArrivedMessages?([p])
         return p
     }
-    /// See `ChatStore+Echoed.swift`. Not drawn; kept in the outbox until the send's end is known.
+    /// See `ChatStore+Echoed.swift`. Not drawn; in the outbox while the request is out.
     @ObservationIgnored var echoed: [PendingMessage] = []
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
@@ -3178,8 +3178,8 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// true, on disk too, before the first request leaves, and stays so for a message sent again after an unknown outcome:
     /// the first try's copy may still come in. nil where it is not known (an outbox saved before this was kept).
     var dispatched: Bool?
-    /// A line of the chat with its words and no id came in while nobody knew whether it had gone (it left, no answer came):
-    /// the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
+    /// A line of the chat with its words and no id came in, and nobody knows whether it is this message (a request left, no
+    /// answer came): the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
     var wordsSeen: Bool?
 
     private enum CodingKeys: String, CodingKey {
