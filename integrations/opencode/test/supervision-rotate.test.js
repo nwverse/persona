@@ -320,3 +320,43 @@ test('rotated chain tracks current-segment revert consistently without falsely r
   assert.equal(seg3PostRow.history, seg3PreFlush.history)
   assert.equal(f.companion.live.get(id).liveMode, true)
 })
+
+test('a conversation is listed as its newest native session, with the commands of all of them', async (t) => {
+  const { db, ...rest } = catalog(), minute = 60_000, since = (ms) => new Date(Date.now() - ms).toISOString()
+  db.exec(`create table job (notification_id text primary key, id text not null, session_id text not null, child_session_id text, kind text not null,
+    title text, status text not null, output text, error text, recovery text not null, time_created integer not null, time_updated integer not null)`)
+  const session = (id, created, updated) => db.prepare('insert into session_v2 (id, directory, title, time_created, time_updated) values (?,?,?,?,?)')
+    .run(id, '/w', `title of ${id}`, Date.now() - created, Date.now() - updated)
+  const job = (id, native, status, ended) => db.prepare('insert into job (notification_id, id, session_id, kind, status, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?)')
+    .run(`n-${id}`, id, native, 'shell', status, '{}', Date.now() - 60 * minute, Date.now() - ended)
+  const home = mkdtempSync(join(tmpdir(), 'opencode-rotate-list-'))
+  let f = await fixture(t, { home, db: { db, ...rest }, keep: true })
+  t.after(async () => { await f.stop(); removeHome(home) })
+  // The owner's conversation has the id of its first native session; a visitor's has one that OpenCode never saw.
+  const conversations = { ses_owner: ['ses_owner', 'ses_owner2', 'ses_owner3'], 'opencode-01a20000-0000-7000-8000-0000000000a3': ['ses_visitor', 'ses_visitor2', 'ses_visitor3'] }
+  const old = 20 * 24 * 60 * minute
+  for (const [id, natives] of Object.entries(conversations)) {
+    natives.forEach((native, i) => { session(native, old - i * minute, [old, 8 * 24 * 60 * minute, 5 * minute][i]); rest.message(native, 1, 'user', `in ${native}`) })
+    for (const native of natives) if (native !== id) await f.store.setNative(id, native, 'a'.repeat(64))
+    job(`${id}-later`, natives[2], 'completed', 5 * minute); job(`${id}-sooner`, natives[1], 'error', 10 * minute); job(`${id}-stale`, natives[2], 'running', minute)
+  }
+  for (const when of ['all kept', 'the first gone']) {
+    await f.stop()
+    f = await fixture(t, { home, db: { db, ...rest }, keep: true })
+    await until('the list', () => f.node.last('runtime.sessions')?.sessions.length)
+    const { sessions: rows } = f.node.last('runtime.sessions'), history = (await f.node.peer.call('sessions.history', { since: since(60 * minute) })).rows
+    for (const [id, natives] of Object.entries(conversations)) {
+      for (const [where, from] of [['list', rows], ['history', history]]) {
+        const mine = from.filter((r) => r.session_id === id || natives.includes(r.session_id))
+        assert.deepEqual(mine.map((r) => [r.session_id, r.title]), [[id, `title of ${natives[2]}`]], `${when}: ${where}`)
+        assert.ok(mine[0].updated_at > since(6 * minute), `${when}: ${where}`)
+      }
+      if (when === 'all kept') assert.ok(history.find((r) => r.session_id === id).started_at < since(old - minute / 2), 'it began with the first')
+      const row = rows.find((r) => r.session_id === id)
+      assert.deepEqual([row.status, row.background, row.background_ended.map((b) => b.id)], ['offline', undefined, [`${id}-sooner`, `${id}-later`]], when)
+      const { items } = await f.node.peer.call('session.items', { session_id: id, limit: 20 })
+      assert.deepEqual(items.map((i) => i.text), (when === 'all kept' ? natives : natives.slice(1)).map((native) => `in ${native}`))
+      db.prepare('delete from session_v2 where id = ?').run(natives[0])
+    }
+  }
+})

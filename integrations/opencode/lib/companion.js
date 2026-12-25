@@ -945,10 +945,7 @@ export function createOpencodeCompanion(options = {}) {
       for (const native of chain) {
         const ordinalBase = users
         const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
-        if (!data) {
-          if (native === id && !isGiven(id)) return null
-          continue
-        }
+        if (!data) continue
         const items = data.items.map((it) => {
           const seq = (Number(it.seq) || 0) + offset
           const index = String(it.id ?? '').split('#')[1] ?? '0'
@@ -1024,10 +1021,7 @@ export function createOpencodeCompanion(options = {}) {
     try {
       for (const native of chain) {
         const meta = await readDbSessionSnapshotMeta(native)
-        if (!meta) {
-          if (native === id && !isGiven(id)) return null
-          continue
-        }
+        if (!meta) continue
         found = true
         toSeq += meta.toSeq
         revert = appendRevertKey(revert, native, meta.revert)
@@ -1041,11 +1035,18 @@ export function createOpencodeCompanion(options = {}) {
 
   // ---- live session state ----
 
-  // rows of OpenCode's sessions, a visitor's conversation under the id it was given.
+  // rows of OpenCode's sessions, newest first, as conversations: one that has had several native sessions is its newest
+  // row, under its own id and with the time it began.
   function named(rows) {
-    const given = new Map()
-    for (const id of policyStore.absorbed().values()) if (isGiven(id)) given.set(policyStore.chainOf(id)[1], id)
-    return given.size ? rows.map((r) => (given.has(r.id) ? { ...r, id: given.get(r.id) } : r)) : rows
+    const absorbed = policyStore.absorbed()
+    if (!absorbed.size) return rows
+    const byId = new Map()
+    for (const r of rows) {
+      const id = absorbed.get(r.id) ?? r.id, newest = byId.get(id)
+      if (!newest) byId.set(id, { ...r, id })
+      else if (r.time_created < newest.time_created) newest.time_created = r.time_created
+    }
+    return [...byId.values()]
   }
 
   function createLiveState(id, cwd, { assistant = false, title = '', model = '', mode = 'default', effort = '', startedByPersona = false, liveMode = false } = {}) {
@@ -1480,9 +1481,12 @@ export function createOpencodeCompanion(options = {}) {
         ...(model ? { model } : {}),
       })
     }
+    // OpenCode keeps a command with the native session it was started in.
+    const nativesOf = new Map(rows.map((r) => [r.session_id, new Set([r.session_id, live.get(r.session_id)?.native || r.session_id])]))
+    for (const [native, id] of absorbed) nativesOf.get(id)?.add(native)
     const bgMap = await loadBackgroundShells(
       queryRows,
-      rows.map((r) => live.get(r.session_id)?.native || r.session_id),
+      [...nativesOf.values()].flatMap((natives) => [...natives]),
       hasJobTable,
       now(),
       {
@@ -1503,10 +1507,10 @@ export function createOpencodeCompanion(options = {}) {
       },
     )
     for (const r of rows) {
-      const bg = bgMap.get(live.get(r.session_id)?.native || r.session_id)
-      if (!bg) continue
-      if (r.status !== 'offline' && bg.running.length > 0) r.background = bg.running
-      if (bg.ended.length > 0) r.background_ended = bg.ended
+      const bg = [...nativesOf.get(r.session_id)].flatMap((native) => bgMap.get(native) ?? [])
+      const running = bg.flatMap((b) => b.running), ended = bg.flatMap((b) => b.ended)
+      if (r.status !== 'offline' && running.length > 0) r.background = running
+      if (ended.length > 0) r.background_ended = bg.length > 1 ? ended.sort((a, b) => Date.parse(a.ended_at) - Date.parse(b.ended_at)).slice(-20) : ended
     }
     return rt.recent(rows, {
       days: listDays,
