@@ -806,8 +806,19 @@ func validate(method string, p map[string]any) string {
 			return "name must be at most 4096 characters"
 		}
 		return first(str("sessionId", true), str("name", true))
-	case "agentSession.rewind":
+	case "agentSession.rewind": // its schema refuses unknown keys
+		for k, v := range p {
+			_, flag := v.(bool)
+			if !slices.Contains([]string{"envelope", "itemId", "expectedEpoch", "restoreFiles"}, k) || k == "restoreFiles" && !flag {
+				return "Unrecognized key or value: " + k
+			}
+		}
 		return first(envelopeOf(p), str("itemId", true), str("expectedEpoch", true))
+	case "agentSession.rewindCheckpoint":
+		if len(p) != 2 {
+			return "Unrecognized key"
+		}
+		return first(str("sessionId", true), str("itemId", true))
 	case "agentSession.acknowledgeAttention":
 		cursor, isObject := p["observedCursor"].(map[string]any)
 		epoch, _ := cursor["epoch"].(string)

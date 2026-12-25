@@ -235,10 +235,16 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Rewind is `agentSession.rewind {envelope, itemId, expectedEpoch}` (`agent-session.rewind.v1`; a row says `capabilities.rewind` only while Orca has it and
     `agentSession.options` says the chat supports it). The bridge finds the user's message in Orca's journal (the newest 2,000 rows) by its text (white space
     aside), its occurrence counting from the end and how many of the user's messages came after it, and refuses (`rewind_mismatch`) a message not where the app
-    saw it and a journal whose epoch moved on (Orca's `stale-epoch`); Orca's `busy` is `rewind_busy`. It rewinds the conversation only (no `rewind_code`), and
-    the app puts the message back in its own input box (`input_cleared: true`). A Claude chat that Orca rewinds goes on in a fork of its Claude session: the
-    bridge reads the chat's provider session again at once (and at most every 10 seconds while its row changes), so the row names the new transcript and keeps
-    its id.
+    saw it and a journal whose epoch moved on (Orca's `stale-epoch`); Orca's `busy` is `rewind_busy`. The app puts the message back in its own input box
+    (`input_cleared: true`). A Claude chat that Orca rewinds goes on in a fork of its Claude session: the bridge reads the chat's provider session again at
+    once (and at most every 10 seconds while its row changes), so the row names the new transcript and keeps its id.
+  - Rewinding with the files (#41193, `restore: "code_and_conversation"`) takes `agent-session.rewind-files.v1` (since Orca 1.4.292; the row says
+    `capabilities.rewind_code`; an older Orca rewinds the conversation only). Orca keeps a checkpoint of the chat's folder at the start of each turn, in Git.
+    The bridge asks for the message's first (`agentSession.rewindCheckpoint {sessionId, itemId}`), and without one nothing changes: `checkpoint_not_found`,
+    `rewind_unsupported` for a folder in no Git repository, `rewind_busy` while another chat works in it. Then `agentSession.rewind` goes with
+    `restoreFiles: true`; `filesRestored: true` answers `code_restored: true`. Orca puts the conversation back first and the files after it, so the files can
+    fail alone: that is an error which says the conversation went back, `checkpoint_restore_failed` when the files are as before the rewind and `rewind_failed`
+    when Orca put some back and could not undo it (`filesRollbackIncomplete`). A success without the files would read "no code changes after this message".
   - Seen is `agentSession.acknowledgeAttention {sessionId, observedCursor}` up to the journal's end (`agent-session.attention-ack.v1`; nothing on an Orca
     without it), so a chat read in Persona is not unread in Orca.
   - A closed chat (above) takes none of these until a message opens it again.

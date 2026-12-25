@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -468,6 +469,97 @@ func TestOrcaBridgeRewind(t *testing.T) {
 	})
 	if err := rewind("fix it", 1, 1); rpcCode(err) != rewindMismatch {
 		t.Fatalf("stale epoch: %v", err)
+	}
+	if bad := o.Fake.Invalid(); len(bad) > 0 {
+		t.Fatalf("Orca's schema refused %v", bad)
+	}
+}
+
+// A rewind that restores the files too (#41193, Orca 1.4.292): Orca is asked for its checkpoint of the files first, and
+// without one nothing changes. The answer says that the files came back; when Orca put back the conversation and not the
+// files, it is an error that says so. An older Orca's chats do not offer it.
+func TestOrcaBridgeRewindFiles(t *testing.T) {
+	n, _, o := orcaControlsNode(t, map[string]any{"permissionMode": "ask", "model": "gpt-6.2-sol"})
+	o.With(func(o *orcaisotest.Chats) {
+		o.Journal = []any{map[string]any{"itemId": "u-1", "revision": 1, "sequence": 2, "observedAt": 1793850000002,
+			"body": map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": "tidy up"}}}}}
+	})
+	offers := func(want bool) {
+		t.Helper()
+		waitFor(t, fmt.Sprintf("the Codex chat, rewindable, its files too: %v", want), func() bool {
+			c := listed(t, n)[orcaisotest.CodexID].Capabilities
+			return c != nil && c.Rewind != nil && *c.Rewind && c.RewindCode != nil && *c.RewindCode == want
+		})
+	}
+	rewind := func(restore string) (string, *rpc.Error) {
+		t.Helper()
+		out, err := nodeCall(t, n, "session.rewind", map[string]any{"session_id": orcaisotest.CodexID, "prompt": "tidy up", "occurrence": 1,
+			"prompts_after": 0, "restore": restore})
+		var re *rpc.Error
+		if err != nil && !errors.As(err, &re) {
+			t.Fatal(err)
+		}
+		return string(out), re
+	}
+	offers(false)
+	if _, err := rewind(RestoreCodeAndConv); err == nil || err.Code != rewindUnsupported {
+		t.Fatalf("on an Orca that cannot: %v", err)
+	}
+	n.runtimeHost.setOrcaBridge(false)
+	o.Fake.SetStatus(map[string]any{"capabilities": orcaisotest.FilesCaps})
+	n.runtimeHost.setOrcaBridge(true)
+	offers(true)
+
+	kept, went := map[string]any{"canRestoreFiles": true}, func(value map[string]any) any { return map[string]any{"ok": true, "value": value} }
+	refused := func(why string) any {
+		return map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_operation_invalid", "message": "agent_session_rewind:" + why}}
+	}
+	for _, tc := range []struct {
+		name       string
+		checkpoint any
+		rewound    any
+		rewinds    int // how many Orca was asked for
+		want       string
+		code       string
+		reason     string
+	}{
+		{"restored", kept, went(map[string]any{"filesRestored": true}), 1,
+			`{"prompt":"tidy up","restore":"code_and_conversation","code_restored":true,"input_cleared":true}`, "", ""},
+		{"no checkpoint", map[string]any{"canRestoreFiles": false, "reason": "no-checkpoint"}, nil, 0, "", "checkpoint_not_found", "orca_rewind_no_checkpoint"},
+		{"outside Git", map[string]any{"canRestoreFiles": false, "reason": "non-git"}, nil, 0, "", rewindUnsupported, "orca_rewind_not_git"},
+		{"another chat at work", map[string]any{"canRestoreFiles": false, "reason": "workspace-busy"}, nil, 0, "", rewindBusy, "orca_rewind_folder_busy"},
+		{"another chat since", kept, refused("workspace-busy"), 1, "", rewindBusy, "orca_rewind_folder_busy"},
+		{"the checkpoint gone since", kept, refused("checkpoint-unavailable"), 1, "", "checkpoint_not_found", "orca_rewind_no_checkpoint"},
+		{"the files stayed", kept, went(map[string]any{"filesRestored": false}), 1, "", "checkpoint_restore_failed", "orca_rewind_files_failed"},
+		{"some of the files", kept, went(map[string]any{"filesRestored": false, "filesRollbackIncomplete": true}), 1, "", rewindFailed, "orca_rewind_files_partly"},
+	} {
+		o.Fake.Reset()
+		o.Fake.Handle("agentSession.rewindCheckpoint", func(map[string]any) any { return tc.checkpoint })
+		o.Fake.Handle("agentSession.rewind", func(map[string]any) any { return tc.rewound })
+		out, err := rewind(RestoreCodeAndConv)
+		code, reason := "", ""
+		if err != nil {
+			var data struct{ Reason string }
+			_ = json.Unmarshal(err.Data, &data)
+			code, reason = err.Code, data.Reason
+		}
+		if out != tc.want || code != tc.code || reason != tc.reason {
+			t.Errorf("%s: answers %s, %s/%s", tc.name, out, code, reason)
+		}
+		asked, done := o.Fake.Params("agentSession.rewindCheckpoint"), o.Fake.Params("agentSession.rewind")
+		if len(asked) != 1 || asked[0]["sessionId"] != orcaisotest.CodexID || asked[0]["itemId"] != "u-1" || len(done) != tc.rewinds {
+			t.Errorf("%s: asked %v, rewound %v", tc.name, asked, done)
+		} else if tc.rewinds == 1 && (done[0]["itemId"] != "u-1" || done[0]["restoreFiles"] != true) {
+			t.Errorf("%s: rewound %v", tc.name, done)
+		}
+	}
+	o.Fake.Reset()
+	o.Fake.Handle("agentSession.rewind", func(map[string]any) any { return went(map[string]any{}) })
+	if out, err := rewind(RestoreConversation); err != nil || !strings.Contains(out, `"code_restored":false`) {
+		t.Fatalf("the conversation alone: %s, %v", out, err)
+	}
+	if done := o.Fake.Params("agentSession.rewind"); len(done) != 1 || done[0]["restoreFiles"] != nil || o.Fake.Count("agentSession.rewindCheckpoint") != 0 {
+		t.Fatalf("the conversation alone rewound %v", done)
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)

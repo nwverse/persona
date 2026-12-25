@@ -1113,6 +1113,12 @@ var bridgeReasonKeys = map[string]string{
 	"orca_chat_runtime_missing": "rpc-errors.orca_chat_runtime_missing",
 	"orca_chat_unavailable":     "rpc-errors.orca_chat_unavailable",
 	"orca_unsupported":          "rpc-errors.orca_unsupported", // a call the bridge does not take (#17057)
+	// a rewind with the files (#41193): refused with nothing changed, or done without them
+	"orca_rewind_no_checkpoint": "rpc-errors.orca_rewind_no_checkpoint",
+	"orca_rewind_not_git":       "rpc-errors.orca_rewind_not_git",
+	"orca_rewind_folder_busy":   "rpc-errors.orca_rewind_folder_busy",
+	"orca_rewind_files_failed":  "rpc-errors.orca_rewind_files_failed",
+	"orca_rewind_files_partly":  "rpc-errors.orca_rewind_files_partly",
 }
 
 // openElsewhereKeys word the node's open_elsewhere refusal by where the session is open (node/openelsewhere.go

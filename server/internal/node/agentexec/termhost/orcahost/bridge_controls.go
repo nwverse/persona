@@ -68,9 +68,10 @@ func (b *Bridge) status(ctx context.Context) *orcart.Status {
 // takes Claude Code's chips, full access included at any time (bypass_available); another provider's chat lists the
 // permission modes Orca takes for it (capabilities.permission_modes: its approval as default, full access as
 // bypassPermissions, plan where it takes Orca's interaction mode) and the efforts its model has; a chat Orca cannot
-// rewind says so.
+// rewind says so, and one it can whether the files can go back too.
 func orcaControls(row *orcawire.SessionRow, agent string, o *orcart.Options, st *orcart.Status) {
 	caps := &orcawire.SessionCaps{Rewind: st.Has(orcart.CapChatRewind) && o != nil && o.Rewind}
+	caps.RewindCode = caps.Rewind && st.Has(orcart.CapChatRewindFiles)
 	if agent == "claude" {
 		row.BypassAvailable = true
 	} else {
@@ -208,13 +209,15 @@ const orcaRewindPages = 10
 // rewind is session.rewind: the user's message prompt is found in Orca's journal by its text, its occurrence counting
 // from the end and how many of the user's messages came after it (when given), and the chat goes back to before it
 // (agentSession.rewind, by its item and the journal's epoch). A message not where the app saw it, or a journal that
-// moved on meanwhile, is refused (rewind_mismatch) with nothing changed. Orca puts back the conversation only.
+// moved on meanwhile, is refused (rewind_mismatch) with nothing changed, and so are files (restore) Orca kept no
+// checkpoint of. Orca puts the files back after the conversation: when they do not follow, the error says so.
 func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int, after *int, restore string) (any, error) {
-	if !b.status(ctx).Has(orcart.CapChatRewind) {
+	st, files := b.status(ctx), restore == restoreCodeAndConversation
+	if !st.Has(orcart.CapChatRewind) {
 		return nil, rewindError(rewindUnsupported, "This Orca cannot rewind chats.")
 	}
-	if restore != "" && restore != restoreConversation {
-		return nil, rewindError(rewindUnsupported, "Orca rewinds the conversation only.")
+	if restore != "" && restore != restoreConversation && (!files || !st.Has(orcart.CapChatRewindFiles)) {
+		return nil, rewindError(rewindUnsupported, "This Orca rewinds the conversation only.")
 	}
 	want := orcaSquash(prompt)
 	type message struct{ id, text string }
@@ -258,14 +261,34 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		if after != nil && *after != i {
 			break
 		}
-		err := b.c.Rewind(ctx, b.write(orca, ""), m.id, epoch)
+		if files {
+			why, err := b.c.RewindCheckpoint(ctx, orca, m.id)
+			if err != nil {
+				return nil, orcaWriteErr(err)
+			}
+			if err := orcaFilesRefusal(why); err != nil {
+				return nil, err
+			}
+		}
+		done, err := b.c.Rewind(ctx, b.write(orca, ""), m.id, epoch, files)
 		switch reason := orcart.RewindRefusal(err); {
 		case err == nil:
 			b.reread(orca, true)
+			switch done {
+			case orcart.FilesNotRestored:
+				return nil, orcaChatErr(rewindFilesFailed, "orca_rewind_files_failed", nil, "")
+			case orcart.FilesPartlyRestored:
+				return nil, orcaChatErr(rewindFailed, "orca_rewind_files_partly", nil, "")
+			}
 			// The app puts the message back in its own input box: nothing of it is left in one the next message
 			// from Persona goes through.
-			return rewindReply{Prompt: prompt, Restore: restoreConversation, CodeRestored: false,
-				InputCleared: true}, nil
+			reply := rewindReply{Prompt: prompt, Restore: restoreConversation, InputCleared: true}
+			if done == orcart.FilesRestored {
+				reply.Restore, reply.CodeRestored = restoreCodeAndConversation, true
+			}
+			return reply, nil
+		case files && (reason == "workspace-busy" || reason == "checkpoint-unavailable"): // since it was asked for
+			return nil, orcaFilesRefusal(reason)
 		case reason == "stale-epoch":
 			return nil, rewindError(rewindMismatch, "The conversation changed meanwhile. Nothing was changed.")
 		case reason == "busy":
@@ -276,6 +299,21 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		return nil, orcaWriteErr(err)
 	}
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
+}
+
+// orcaFilesRefusal is why the files cannot go back with the conversation, from Orca's word for it
+// (orcart.RewindCheckpoint; nil for ""): nothing was changed, and the conversation can still go back alone.
+func orcaFilesRefusal(why string) error {
+	code, reason := rewindNoCheckpoint, "orca_rewind_no_checkpoint"
+	switch why {
+	case "":
+		return nil
+	case "non-git":
+		code, reason = rewindUnsupported, "orca_rewind_not_git"
+	case "workspace-busy":
+		code, reason = rewindBusy, "orca_rewind_folder_busy"
+	}
+	return orcaChatErr(code, reason, &chatErrorData{Delivered: "none"}, "")
 }
 
 // orcaUserText is a user message's words as the user wrote them: its text blocks, one after another.
@@ -319,11 +357,17 @@ type orcaControlParams struct {
 }
 
 const (
-	restoreConversation = "conversation"
-	rewindBusy          = "rewind_busy"
-	rewindUnsupported   = "rewind_unsupported"
-	rewindMismatch      = "rewind_mismatch"
-	rewindFailed        = "rewind_failed"
+	restoreConversation        = "conversation"
+	restoreCodeAndConversation = "code_and_conversation"
+
+	rewindBusy        = "rewind_busy"
+	rewindUnsupported = "rewind_unsupported"
+	rewindMismatch    = "rewind_mismatch"
+	rewindFailed      = "rewind_failed"
+	// As the hub's own checkpoints say it (hub/rewind): there is none of that moment, and the conversation went back
+	// without the files.
+	rewindNoCheckpoint = "checkpoint_not_found"
+	rewindFilesFailed  = "checkpoint_restore_failed"
 )
 
 func rewindError(code, format string, args ...any) error {

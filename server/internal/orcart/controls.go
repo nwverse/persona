@@ -1,11 +1,13 @@
 package orcart
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
+	"time"
 )
 
 // A chat's controls beyond sending (#17046): its name (agentSession.rename), going back to before one of the user's
@@ -18,6 +20,14 @@ const (
 	CapChatRename   = "agent-session.structured.rename.v1"
 	CapChatRewind   = "agent-session.rewind.v1"
 	CapAttentionAck = "agent-session.attention-ack.v1"
+	// CapChatRewindFiles: a rewind can put the files back too (RewindCheckpoint, Rewind with files), since Orca 1.4.292.
+	CapChatRewindFiles = "agent-session.rewind-files.v1"
+)
+
+// Orca looks for a checkpoint for up to 15 seconds, and gives each Git step of putting the files back 30.
+const (
+	rewindCheckpointTimeout = 20 * time.Second
+	rewindFilesTimeout      = time.Minute
 )
 
 // Has: the runtime's status says it has capability c.
@@ -28,12 +38,56 @@ func (c *Client) Rename(ctx context.Context, sessionID, name string) error {
 	return c.Call(ctx, WriteTimeout, "agentSession.rename", map[string]any{"sessionId": sessionID, "name": name}, nil)
 }
 
+// RewindCheckpoint is agentSession.rewindCheckpoint: whether Orca can put the files of the chat's folder back to where
+// they were before the user's message itemID. "" when it can, else why not in Orca's word: "no-checkpoint",
+// "capture-failed" and "checkpoint-unavailable" (it has none of that moment), "non-git" (the folder is in no Git
+// repository), "workspace-busy" (another chat works there). It changes nothing.
+func (c *Client) RewindCheckpoint(ctx context.Context, sessionID, itemID string) (string, error) {
+	var res struct {
+		CanRestoreFiles bool   `json:"canRestoreFiles"`
+		Reason          string `json:"reason"`
+	}
+	params := map[string]any{"sessionId": sessionID, "itemId": itemID}
+	if err := c.Call(ctx, rewindCheckpointTimeout, "agentSession.rewindCheckpoint", params, &res); err != nil || res.CanRestoreFiles {
+		return "", err
+	}
+	return cmp.Or(res.Reason, "checkpoint-unavailable"), nil
+}
+
+// RewoundFiles is what a rewind did to the files of the chat's folder.
+type RewoundFiles int
+
+const (
+	FilesLeft           RewoundFiles = iota // it was not asked to touch them
+	FilesRestored                           // they are as they were before the message
+	FilesNotRestored                        // the chat went back and they did not: they are as before the rewind
+	FilesPartlyRestored                     // the chat went back, and some of them, which Orca could not undo
+)
+
 // Rewind is agentSession.rewind: the chat goes back to before the user's message itemID, in the journal epoch the
-// caller read it in. Orca refuses one whose epoch moved on (RewindRefusal "stale-epoch") and one it cannot do now
-// ("busy"), and nothing changed then.
-func (c *Client) Rewind(ctx context.Context, w Write, itemID, epoch string) error {
-	return c.mutate(ctx, "agentSession.rewind", "agentSession.rewind", w,
-		map[string]any{"itemId": itemID, "expectedEpoch": epoch}, nil)
+// caller read it in, and with files the files of its folder too. Orca refuses one whose epoch moved on (RewindRefusal
+// "stale-epoch"), one it cannot do now ("busy") and files it has no checkpoint of (RewindCheckpoint's words), and
+// nothing changed then. It puts the chat back first and the files after it, so those can fail alone (RewoundFiles).
+func (c *Client) Rewind(ctx context.Context, w Write, itemID, epoch string, files bool) (RewoundFiles, error) {
+	fields := map[string]any{"itemId": itemID, "expectedEpoch": epoch}
+	if files {
+		fields["restoreFiles"] = true
+		w.timeout = rewindFilesTimeout
+	}
+	var done struct {
+		Restored bool `json:"filesRestored"`
+		Partly   bool `json:"filesRollbackIncomplete"`
+	}
+	err := c.mutate(ctx, "agentSession.rewind", "agentSession.rewind", w, fields, &done)
+	switch {
+	case err != nil || !files:
+		return FilesLeft, err
+	case done.Restored:
+		return FilesRestored, nil
+	case done.Partly:
+		return FilesPartlyRestored, nil
+	}
+	return FilesNotRestored, nil
 }
 
 // RewindRefusal is why Orca refused a rewind ("stale-epoch", "busy"…, from its refusal message

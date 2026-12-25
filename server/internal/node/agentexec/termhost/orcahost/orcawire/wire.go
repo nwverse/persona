@@ -21,6 +21,7 @@ type SessionCaps struct {
 	Modes           *bool    `json:"modes,omitempty"`
 	PermissionModes []string `json:"permission_modes,omitempty"`
 	Rewind          bool     `json:"rewind"`
+	RewindCode      bool     `json:"rewind_code,omitempty"` // a rewind can put the files back too
 }
 
 // SessionRow is one runtime.sessions row the bridge pushes. Its JSON tags and presence match the historical untyped
