@@ -11,17 +11,17 @@ import (
 // ReplyPlaceholderState remembers the latest unresolved placeholder per assistant session.
 type ReplyPlaceholderState struct {
 	mu    sync.Mutex
-	byKey map[[2]string]ReplyPlaceholder
+	byKey map[[2]string]replyPlaceholder
 }
 
-type ReplyPlaceholder struct {
-	ItemID string
-	Seq    int
-	Owner  proto.Item
+type replyPlaceholder struct {
+	itemID string
+	seq    int
+	owner  proto.Item
 }
 
 func NewReplyPlaceholderState() *ReplyPlaceholderState {
-	return &ReplyPlaceholderState{byKey: map[[2]string]ReplyPlaceholder{}}
+	return &ReplyPlaceholderState{byKey: map[[2]string]replyPlaceholder{}}
 }
 
 func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []proto.Item) {
@@ -47,7 +47,7 @@ func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []prot
 			continue
 		}
 		s.mu.Lock()
-		s.byKey[key] = ReplyPlaceholder{ItemID: it.ID, Seq: it.Seq, Owner: owner}
+		s.byKey[key] = replyPlaceholder{itemID: it.ID, seq: it.Seq, owner: owner}
 		s.mu.Unlock()
 	}
 }
@@ -59,15 +59,15 @@ func (s *ReplyPlaceholderState) Owner(machineID, sessionID, itemID string) (prot
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.byKey[[2]string{machineID, sessionID}]
-	if !ok || p.ItemID != itemID {
+	if !ok || p.itemID != itemID {
 		return proto.Item{}, false
 	}
-	return p.Owner, true
+	return p.owner, true
 }
 
-func (s *ReplyPlaceholderState) Latest(machineID, sessionID string) (ReplyPlaceholder, bool) {
+func (s *ReplyPlaceholderState) Latest(machineID, sessionID string) (replyPlaceholder, bool) {
 	if s == nil {
-		return ReplyPlaceholder{}, false
+		return replyPlaceholder{}, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -80,7 +80,7 @@ func (s *ReplyPlaceholderState) LatestID(machineID, sessionID string) string {
 	if !ok {
 		return ""
 	}
-	return p.ItemID
+	return p.itemID
 }
 
 func (s *ReplyPlaceholderState) Remove(machineID, sessionID, itemID string) {
@@ -90,7 +90,7 @@ func (s *ReplyPlaceholderState) Remove(machineID, sessionID, itemID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := [2]string{machineID, sessionID}
-	if p, ok := s.byKey[key]; ok && p.ItemID == itemID {
+	if p, ok := s.byKey[key]; ok && p.itemID == itemID {
 		delete(s.byKey, key)
 	}
 }
@@ -114,14 +114,17 @@ func MarkIncremental(
 	}
 	declaredOwner := proto.Item{}
 	declaredOK := false
+	declaredTried := false
 	if pendingID != "" {
 		declaredOwner, declaredOK = state.Owner(machineID, sessionID, pendingID)
 		if !declaredOK && readLatest != nil {
+			declaredTried = true
 			declaredOwner, declaredOK = readLatest(ctx, sessionID, pendingID)
 		}
 	}
 
 	changed := false
+	sawPlaceholder := false
 	missingID := ""
 	unsettled := map[string]bool{}
 	out := append([]proto.Item(nil), rows...)
@@ -130,6 +133,7 @@ func MarkIncremental(
 		if it.Role != "assistant" || it.Kind != proto.KindText || !it.RuntimePlaceholder || !transcript.ReplyPlaceholder(it.Text) {
 			continue
 		}
+		sawPlaceholder = true
 		owner, ok := state.Owner(machineID, sessionID, it.ID)
 		if !ok {
 			if missingID == "" {
@@ -162,17 +166,19 @@ func MarkIncremental(
 			owner, ok = declaredOwner, true
 		} else {
 			owner, ok = state.Owner(machineID, sessionID, candidateID)
-			if !ok && readLatest != nil {
+			if !ok && readLatest != nil && !(candidateID == pendingID && declaredTried) {
 				owner, ok = readLatest(ctx, sessionID, candidateID)
 			}
 		}
-	case !unsettled[missingID]:
-		var candidate ReplyPlaceholder
+	case !sawPlaceholder:
+		var candidate replyPlaceholder
 		candidate, ok = state.Latest(machineID, sessionID)
 		if ok {
-			owner = candidate.Owner
-			candidateID = candidate.ItemID
+			owner = candidate.owner
+			candidateID = candidate.itemID
 		}
+	default:
+		return rows
 	}
 	if !ok || unsettled[candidateID] {
 		return rows
