@@ -23,8 +23,9 @@ import (
 // ErrInputStopped: the message was sent before the owner pressed Stop, so it is not typed.
 var ErrInputStopped = errors.New("it was sent before the conversation was stopped")
 
-// unconfirmedKeep is how long an unconfirmed input stays in the journal after its report, for a read that shows later.
-const unconfirmedKeep = 24 * time.Hour
+// lateReadKeep is how long after its send an unconfirmed or cancelled input stays in the journal once the hub has its
+// outcome, for a read that shows later.
+const lateReadKeep = 24 * time.Hour
 
 func acceptedDir(path string) string { return strings.TrimSuffix(path, ".json") + ".accepted" }
 
@@ -211,8 +212,8 @@ func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, er
 	return inputReports(settled), nil
 }
 
-// Reinspect looks again for reads of unconfirmed inputs: the process before may have read one after Recover looked and
-// before this one began to watch the transcript.
+// Reinspect looks again for reads of unconfirmed and cancelled inputs: the process before may have read one after Recover
+// looked and before this one began to watch the transcript.
 func (j *InputJournal) Reinspect() []devicewire.ModelInputReport {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -226,7 +227,7 @@ func (j *InputJournal) Reinspect() []devicewire.ModelInputReport {
 
 func upgradeReads(inputs []tuiPendingInput) (found []tuiPendingInput) {
 	for i, in := range inputs {
-		if in.Status != tuiInputUnconfirmed || in.Path == "" {
+		if !in.lateRead() || in.Path == "" {
 			continue
 		}
 		if read, _, _ := in.inspect(); read != "" {

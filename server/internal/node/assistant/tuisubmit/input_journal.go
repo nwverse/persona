@@ -188,8 +188,9 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 	stopped := j.stopped(in)
+	fresh := i < 0 || j.sentAgain(next[i], in)
 	switch {
-	case i < 0 && in.Retried:
+	case fresh && in.Retried:
 		// Cleanup can remove the original row while an earlier recovery still
 		// holds a replay candidate. Only an existing pending row authorizes a
 		// replay, or a message still accepted: that one was never typed, so
@@ -198,15 +199,15 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 			return false, nil
 		}
 		in.Retried = false
-	case i < 0:
+	case fresh:
 	case in.Retried:
 		if prior := next[i]; prior.Retried || prior.Status != "" || prior.Token != in.Token {
 			return false, nil
 		}
 	default:
 		// The same message again. It goes in only when its earlier copy was
-		// given up on without being typed, or the owner sent it again.
-		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting && prior.Token == in.Token) {
+		// given up on without being typed.
+		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting) {
 			_ = os.Remove(acceptedFile(j.path, in.ID))
 			return false, nil
 		}
@@ -215,7 +216,11 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 		if i >= 0 && next[i].Status == tuiInputRead {
 			return false, nil
 		}
-		in.Status, in.Line, in.Waiting = tuiInputCancelled, nil, true
+		in.Waiting = true
+		if i >= 0 {
+			in = next[i].orUntyped(in)
+		}
+		in.Status, in.Line = tuiInputCancelled, nil
 	} else {
 		in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
 		in.Offset, in.Anchor = tuiTranscriptAnchor(path)
@@ -295,10 +300,13 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 	for _, in := range j.accepted() {
 		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 		switch {
-		case i >= 0 && (next[i].Status != tuiInputUnconfirmed || next[i].Token == in.Token):
+		case i >= 0 && !j.sentAgain(next[i], in):
 			moved = append(moved, in.ID)
 			continue
 		case j.stopped(in):
+			if i >= 0 {
+				in = next[i].orUntyped(in)
+			}
 			in.Status = tuiInputCancelled
 		case !settled || late(in):
 			in.Status = tuiInputUnconfirmed
@@ -324,6 +332,26 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		_ = os.Remove(acceptedFile(j.path, id))
 	}
 	return retry, unreportedInputs(j.path, kept), nil
+}
+
+// sentAgain says in is a new send of the settled prior under the same delivery ID, not a copy of it. After a
+// cancellation only one that comes once the hub has the cancellation counts.
+func (j *InputJournal) sentAgain(prior, in tuiPendingInput) bool {
+	return prior.Token != in.Token && (prior.Status == tuiInputUnconfirmed ||
+		prior.Status == tuiInputCancelled && reportedInputs(j.path)(prior))
+}
+
+// orUntyped is in when it was typed, since its read can still show in the transcript, and the untyped later otherwise.
+func (in tuiPendingInput) orUntyped(later tuiPendingInput) tuiPendingInput {
+	if in.Waiting {
+		return later
+	}
+	return in
+}
+
+// lateRead says a read of the settled in can still show: it was typed, and no read was found yet.
+func (in tuiPendingInput) lateRead() bool {
+	return in.Status == tuiInputUnconfirmed || in.Status == tuiInputCancelled && !in.Waiting
 }
 
 type inputEvidence struct {
@@ -526,7 +554,7 @@ func (j *InputJournal) observe(line []byte) []tuiPendingInput {
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	var outcomes []tuiPendingInput
 	for i, in := range next {
-		if in.Status == tuiInputRead || in.Status == tuiInputCancelled {
+		if in.Status == tuiInputRead { // final; a cancelled one can still turn out read
 			continue
 		}
 		if id := row.modelLine("Persona delivery reference: " + in.Token); id != "" {
