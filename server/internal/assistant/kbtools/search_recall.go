@@ -78,7 +78,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
-		if !visibleSearchSource(readCtx, e, entry, &chatSources) {
+		if !visibleRecallEntry(readCtx, e, ref, picked.Text, &chatSources) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
@@ -200,15 +200,15 @@ func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	return exists && !kb.DocSensitive(sensitive, category)
 }
 
-func visibleSearchSource(ctx context.Context, e *kb.Engine, entry memoryapp.Entry, chats *map[kbwire.SourceID]string) bool {
-	ref := entry.SourceRef()
+// visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
+func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, chats *map[kbwire.SourceID]string) bool {
 	// Incremental messages use a digest. Older archive imports can name
 	// the same chat by entity or by path. Keep curated summaries separate.
 	if isHexDigest(ref) {
 		if *chats == nil {
 			*chats = searchChatSources(ctx, e)
 		}
-		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(entry.Assistant("").Text)
+		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(text)
 	}
 	if !searchSourceNotSensitive(e, ref) {
 		return false
@@ -220,5 +220,5 @@ func visibleSearchSource(ctx context.Context, e *kb.Engine, entry memoryapp.Entr
 			kind, id = kb.KindChat, chat
 		}
 	}
-	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "") && !kb.AutomatedStatus(entry.Assistant("").Text)
+	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "") && !kb.AutomatedStatus(text)
 }

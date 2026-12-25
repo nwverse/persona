@@ -7,15 +7,28 @@ import (
 )
 
 var (
-	statusCheck    = lazyre.New(`(?i)\b(?:health[ -]?check|post[ -]?deploy|monitoring|status report)\b|巡检|巡檢|監視結果`) // i18n-ignore: archive vocabulary
-	statusRevision = lazyre.New(`(?i)\b[0-9a-f]{7,40}\b`)
-	statusCounter  = lazyre.New(`\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*[0-9]+\b`)
+	statusCheck      = lazyre.New(`(?i)\b(?:health[ -]?check|post[ -]?deploy|monitoring|status report)\b|巡检|巡檢|監視結果`) // i18n-ignore: archive vocabulary
+	statusRevision   = lazyre.New(`(?i)\b[0-9a-f]{7,40}\b`)
+	statusCounter    = lazyre.New(`\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*[0-9]+\b`)
+	statusReadOnly   = lazyre.New(`(?i)巡[检檢](?:为|為|是)?只[读讀]|只[读讀]巡[检檢]|\bread[ -]only (?:health[ -]?check|monitoring|status report)\b`) // i18n-ignore: archive vocabulary
+	statusNoRollback = lazyre.New(`(?i)未(?:执行|触发)?自动回(?:退|滚)|\bno automatic rollback\b`)                                                // i18n-ignore: archive vocabulary
+	statusTime       = lazyre.New(`\b(?:[01]?[0-9]|2[0-3]):[0-5][0-9]\b`)
 )
 
 // AutomatedStatus recognizes the same machine report in a message or a
 // paraphrased fact. A status word or a pasted revision alone is insufficient.
 func AutomatedStatus(text string) bool {
-	return statusCheck.MatchString(text) && statusRevision.MatchString(text) && statusCounter.MatchString(text)
+	if !statusCheck.MatchString(text) || !statusCounter.MatchString(text) {
+		return false
+	}
+	// A bare decimal ticket number is not evidence of a deployed revision.
+	for _, rev := range statusRevision.FindAllString(text, -1) {
+		if strings.ContainsAny(rev, "abcdefABCDEF") {
+			return true
+		}
+	}
+	// Summaries of repeated read-only checks can omit the deployed revision.
+	return statusReadOnly.MatchString(text) && (statusNoRollback.MatchString(text) || len(statusTime.FindAllStringIndex(text, 2)) == 2)
 }
 
 // AutomatedDay checks one message at a time. A day is a digest-verified archive

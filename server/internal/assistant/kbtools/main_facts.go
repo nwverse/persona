@@ -64,15 +64,19 @@ func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Ent
 		if ctx.Err() != nil {
 			return nil
 		}
-		if !matches(entry) || privateFactText(entry.Assistant("").Text) || !searchSourceMatches(entry.SourceRef(), "", "", true) {
+		if !matches(entry) {
 			continue
 		}
-		if kb.SearchPathMatches(entry.SourceRef(), "", true) {
-			if _, _, exists := e.EntitySensitivityFromRel(entry.SourceRef()); !exists {
+		ref, text := entry.SourceRef(), entry.Assistant("").Text
+		if privateFactText(text) || !searchSourceMatches(ref, "", "", true) {
+			continue
+		}
+		if kb.SearchPathMatches(ref, "", true) {
+			if _, _, exists := e.EntitySensitivityFromRel(ref); !exists {
 				continue
 			}
 		}
-		if visibleSearchSource(ctx, e, entry, &chats) {
+		if visibleRecallEntry(ctx, e, ref, text, &chats) {
 			out = append(out, entry)
 		}
 	}

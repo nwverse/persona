@@ -546,7 +546,8 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 	now := time.Now().UTC()
 	const query = "warehouse delivery"
 	const report = "warehouse delivery post-deploy check revision 123abc456 failures=12"
-	const decision = "warehouse delivery approved for Tuesday"
+	const summary = "warehouse delivery 巡检在 06:45、07:47、08:54 连续发现同一问题，needs_you=8，巡检为只读，未自动回退。" // i18n-ignore: paraphrased status fixture
+	const decision = "warehouse delivery approved for Tuesday after monitoring ticket 123456789 quantity=8"
 	messages := []kb.SourceMessage{
 		{ID: "status", Text: report, SenderName: "Example", At: now},
 		{ID: "reply", Text: decision, Mine: true, At: now.Add(time.Minute)},
@@ -571,6 +572,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 	for _, source := range []string{ref, "kb-backfill:chats:" + id + ":c01", path} {
 		reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 			return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+				{ID: "summary", Text: summary, Status: "active", Layer: "fact", SourceRef: source},
 				{ID: "notice", Text: report, Status: "active", Layer: "fact", SourceRef: source},
 				{ID: "decision", Text: decision, Status: "active", Layer: "fact", SourceRef: source},
 			}}}
