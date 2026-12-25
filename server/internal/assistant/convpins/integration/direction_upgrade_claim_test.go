@@ -573,3 +573,161 @@ func TestClaimPromotedDirectionRevalidatesConcurrentTransferToMain(t *testing.T)
 		t.Fatalf("raced task ended in contradictory state: supervisor=%q direction_id=%q, want (main-0001, \"\")", racedSup, racedDir)
 	}
 }
+
+func TestMakeDirectionAttachesSupervisionToClaimedUnsupervisedAgentTask(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", []string{"dir-a"})
+	now := time.Now().UTC().Truncate(time.Second)
+	g.Put(t, st, settings.DirectionsKey, map[string]any{
+		"dir-a": map[string]any{"machine_id": "mac", "by": "user", "at": now.Add(-time.Hour), "name": "Dir A"},
+	})
+
+	// Seed an open unsupervised quiet task with an idle finished linked worker, plus a plain unsupervised checklist
+	// to-do with no linked agent.
+	for _, row := range []db.TodoRow{
+		{ID: "todo_unsup_agent", Title: "Finished quiet worker", Origin: "side-0001", Quiet: true, DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_unsup_plain", Title: "Plain checklist item", Origin: "side-0001", DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_unsup_agent", "mac", "done-worker", "Worker", "/repo", "claude", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	idleWorker := codingAgent("done-worker", proto.StatusIdle)
+	idleWorker.State = proto.StateIdle
+	svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("side-0001"), idleWorker)
+
+	doJSON(t, svc, http.MethodPost, "/api/v1/assistant/directions/side-0001/make", `{"title":"Promoted Side"}`, http.StatusOK)
+
+	if dir, _ := todoDirInStore(t, st, "todo_unsup_agent"); dir != "side-0001" {
+		t.Fatalf("todo_unsup_agent direction = %q, want side-0001", dir)
+	}
+	if dir, _ := todoDirInStore(t, st, "todo_unsup_plain"); dir != "side-0001" {
+		t.Fatalf("todo_unsup_plain direction = %q, want side-0001", dir)
+	}
+
+	st.tmu.Lock()
+	agentSup, hasAgentSup := st.sups["todo_unsup_agent"]
+	_, hasPlainSup := st.sups["todo_unsup_plain"]
+	st.tmu.Unlock()
+	if !hasAgentSup || agentSup.Supervisor != "side-0001" || agentSup.SupervisorSource != "plan" {
+		t.Fatalf("claimed unsupervised agent task supervision = (ok=%v, %+v), want supervisor=side-0001 source=plan", hasAgentSup, agentSup)
+	}
+	if hasPlainSup {
+		t.Fatal("claimed plain checklist to-do without active agents should stay unsupervised")
+	}
+
+	// Verify startup backfill also attaches supervision to a stranded unsupervised agent task for an active direction
+	// (created strictly before dir-a's promotion timestamp).
+	strandedAt := now.Add(-2 * time.Hour)
+	if err := st.CreateTodo(ctx, db.TodoRow{
+		ID: "todo_stranded_agent", Title: "Stranded worker before promotion", Origin: "dir-a", Quiet: true,
+		DirectionID: "", DirectionStored: true, CreatedAt: strandedAt, UpdatedAt: strandedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_stranded_agent", "mac", "done-worker-2", "Worker 2", "/repo", "claude", "", "", "", strandedAt); err != nil {
+		t.Fatal(err)
+	}
+	idleWorker2 := codingAgent("done-worker-2", proto.StatusIdle)
+	idleWorker2.State = proto.StateIdle
+	svc2, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("side-0001"), idleWorker, idleWorker2)
+	doJSON(t, svc2, http.MethodGet, "/api/v1/todos", "", http.StatusOK)
+
+	if dir, _ := todoDirInStore(t, st, "todo_stranded_agent"); dir != "dir-a" {
+		t.Fatalf("backfilled todo_stranded_agent direction = %q, want dir-a", dir)
+	}
+	st.tmu.Lock()
+	strandedSup, hasStrandedSup := st.sups["todo_stranded_agent"]
+	st.tmu.Unlock()
+	if !hasStrandedSup || strandedSup.Supervisor != "dir-a" || strandedSup.SupervisorSource != "plan" {
+		t.Fatalf("backfilled unsupervised agent task supervision = (ok=%v, %+v), want supervisor=dir-a source=plan", hasStrandedSup, strandedSup)
+	}
+}
+
+func TestMakeDirectionClaimAttachmentPreservesConcurrentExplicitTransfer(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", []string{})
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Open unsupervised agent task eligible for claim and post-claim supervision attachment.
+	if err := st.CreateTodo(ctx, db.TodoRow{
+		ID: "todo_raced_claim", Title: "Unsupervised worker raced by transfer", Origin: "side-0001", Quiet: true,
+		DirectionID: "", DirectionStored: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LinkTodoAgentWithSource(ctx, "todo_raced_claim", "mac", "race-worker", "Worker", "/repo", "claude", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, _ := newHandoffService(t, st,
+		idleAssistant("main-0001"), idleAssistant("side-0001"),
+		workingAgent("race-worker"),
+	)
+	// Warm to-dos before hooking Setting reads.
+	doJSON(t, svc, http.MethodGet, "/api/v1/todos", "", http.StatusOK)
+
+	// Right after ClaimPromotedDirectionTodos commits direction_id="side-0001" for todo_raced_claim and enters
+	// SuperviseClaimedDirectionTasks, inspect() reads todoNow (Supervision == nil) and calls reporterOf(), which reads
+	// assistant.task_reporters. Intercept that exact Setting read right before superviseTodoGuarded executes and
+	// run an explicit agent_transfer to main-0001 synchronously.
+	//
+	// Because superviseTodoGuarded serializes with routingMu and checks t.Supervision == nil inside the write lock,
+	// it must leave the explicit transfer to main-0001 and cleared direction_id="" completely intact.
+	var claimCommitted bool
+	var transferRan bool
+	var transferRes proto.ToolResult
+	st.tmu.Lock()
+	st.afterEdit = func(id string, e db.TodoEdit) {
+		if id == "todo_raced_claim" && e.DirectionID != nil && *e.DirectionID == "side-0001" {
+			st.tmu.Lock()
+			claimCommitted = true
+			st.tmu.Unlock()
+		}
+	}
+	st.onSetting = func(key string) error {
+		if key != "assistant.task_reporters" {
+			return nil
+		}
+		st.tmu.Lock()
+		shouldRun := claimCommitted && !transferRan
+		if shouldRun {
+			transferRan = true
+		}
+		st.tmu.Unlock()
+		if !shouldRun {
+			return nil
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"machine": "mac", "session_id": "race-worker", "supervisor": "main-0001",
+		})
+		transferRes = svc.Tool(ctx, assistant.ToolCall{
+			MachineID: "mac", SessionID: "main-0001", Name: "agent_transfer", Arguments: raw,
+		})
+		return nil
+	}
+	st.tmu.Unlock()
+
+	doJSON(t, svc, http.MethodPost, "/api/v1/assistant/directions/side-0001/make", `{"title":"Promoted Side"}`, http.StatusOK)
+
+	if !transferRan {
+		t.Fatal("expected concurrent agent_transfer hook to fire between inspect and superviseTodoGuarded")
+	}
+	if transferRes.IsError {
+		t.Fatalf("concurrent agent_transfer failed: %+v", transferRes)
+	}
+	st.tmu.Lock()
+	gotSup, hasSup := st.sups["todo_raced_claim"]
+	st.tmu.Unlock()
+	gotDir, _ := todoDirInStore(t, st, "todo_raced_claim")
+	if !hasSup || gotSup.Supervisor != "main-0001" || gotSup.SupervisorSource != "explicit" || gotDir != "" {
+		t.Fatalf("claim attachment clobbered concurrent transfer: hasSup=%v sup=%+v dir=%q, want supervisor=main-0001 source=explicit dir=\"\"",
+			hasSup, gotSup, gotDir)
+	}
+}

@@ -164,6 +164,26 @@ func TestReleaseManifestBetaChannel(t *testing.T) {
 	})
 }
 
+func TestReleaseManifestSupersedesPin(t *testing.T) {
+	dir, commit := releaseFixture(t, "0.26.0")
+	out := filepath.Join(dir, "latest.json")
+	pin := "6db17b5246b53ab56bfcf13290a33c09bcc5ce15"
+	if err := runRelease([]string{"manifest", "--dir", dir, "--version", "0.26.0", "--build", "202611170910",
+		"--commit", commit, "--supersedes", "0.25.0=" + pin, "--out", out}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"supersedes"`) || !strings.Contains(string(body), pin) {
+		t.Fatalf("manifest did not record the pin: %s", body)
+	}
+	if err := runRelease([]string{"verify", "--dir", dir, "--manifest", out}); err != nil {
+		t.Fatalf("verify rejected the generated manifest: %v", err)
+	}
+}
+
 func checkReleaseCompatibility(t *testing.T, dir, out string, body []byte) {
 	t.Helper()
 	var fields map[string]json.RawMessage

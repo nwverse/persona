@@ -1,8 +1,8 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 // Wave 12-1 thin adapters for the assistant modules moved into
@@ -20,33 +20,6 @@ func syncExtensionGuideFiles(cwd string, guides []nodeproto.ExtensionGuideFile) 
 	return nodeassistant.SyncExtensionGuideFiles(cwd, guides)
 }
 
-// Space domain aliases and forwards.
-type spacePrepare = nodeassistant.SpacePrepare
-
-const spaceMDLimit = nodeassistant.SpaceMDLimit
-
-var spaceFolders = nodeassistant.SpaceFolders
-
-func prepareSpaceDir(dir string, sp spacePrepare) (string, error) {
-	return nodeassistant.PrepareSpaceDir(dir, sp)
-}
-
-func checkSpaceDir(dir, slug string) error {
-	return nodeassistant.CheckSpaceDir(dir, slug)
-}
-
-func readSpaceMD(path string) (string, error) {
-	return nodeassistant.ReadSpaceMD(path)
-}
-
-func spaceInstructions(claudeMD, spaceMD string) string {
-	return nodeassistant.SpaceInstructions(claudeMD, spaceMD)
-}
-
-func spaceSystemDenyRules(cwd string) []string {
-	return nodeassistant.SpaceSystemDenyRules(cwd)
-}
-
 // writeIfChanged keeps the node root's file-write helper on the shared
 // implementation now owned by the assistant subpackage.
 func writeIfChanged(path string, b []byte) error {
@@ -58,9 +31,9 @@ const (
 	assistantInstructionChunkBytes = nodeassistant.AssistantInstructionChunkBytes
 	antigravityInstructionHeader   = nodeassistant.AntigravityInstructionHeader
 	assistantInstructionFallback   = nodeassistant.AssistantInstructionFallback
-	assistantNonClaudeFallback      = nodeassistant.AssistantNonClaudeFallback
+	assistantNonClaudeFallback     = nodeassistant.AssistantNonClaudeFallback
 	assistantInstructionMode       = nodeassistant.AssistantInstructionMode
-	assistantInstructionModeViews   = nodeassistant.AssistantInstructionModeViews
+	assistantInstructionModeViews  = nodeassistant.AssistantInstructionModeViews
 	assistantInstructionModeFull   = nodeassistant.AssistantInstructionModeFull
 )
 

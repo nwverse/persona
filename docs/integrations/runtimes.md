@@ -42,6 +42,15 @@ that configures a provider's stdio MCP server can request a ticket with
 `PERSONA_SESSION_ID`, to a private `personad mcp` process. The ticket grants
 that provider A2A tools for its own session and should stay in its MCP environment.
 
+A runtime that runs each session in a process of its own, and does not isolate a
+visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
+process, and puts the answer in front of the program and its arguments. It is
+always a list: empty for a session that is not a visitor's, and on systems other
+than Linux. There it is `personad visitor-run <session> --`: whatever leaves the
+program stays that session's for as long as it runs
+(`server/internal/node/nodekit/visitor_left.go`).
+Exit code, signals, input and output are the program's own. Hermes and Kiro do this.
+
 A runtime that releases idle sessions and can safely wake them with an
 ordinary send may set `capabilities.a2a_wake_on_send` on those rows. The
 node passes `a2a_wake_on_send: true` to `send` when delivering a task update
@@ -76,7 +85,7 @@ Optional (for each one present, the SDK declares the capability in `runtime.hell
 | `rewind({session_id, prompt, occurrence, prompts_after, restore})` | Rewinding a conversation to before one of the user's messages (`caps.rewind`): find the message by its text, its occurrence counting from the end and how many of the user's came after it, and refuse (`rewind_mismatch`) rather than cut elsewhere. Its rows may narrow it per session in their own `capabilities` (`rewind: false`), and only a row's `rewind_code: true` lets `restore: "code_and_conversation"` through (`docs/protocol/protocol.md` "Codex sources and capabilities") |
 | `fork({session_id, at_item_id})` | Branch an Agent or Assistant conversation (`caps.fork`) through the selected reply's turn, or copy all history when `at_item_id` is empty. Return `{session_id}` and publish the branch; an optional `session` row lists it before the next push. Refuse active turns (`fork_turn_running`) or stale replies (`fork_mismatch`). |
 | `models({launcher, refresh})` / `check({launcher, cwd, prompt})` | The launcher's models as the runtime has them now (`caps.models`, the pickers' refresh) / Settings › Models "Test" run through the runtime with its own login (`caps.check`): one real prompt in the node's empty check directory, answered as `{ok, model, answer, error}` |
-| `seen({session_id})` | The user saw the session in Persona (`caps.seen`, #6299): a runtime that keeps an unread mark of its own clears it, so the session is not unread in its own app too. The manager tells the node only while the runtime lists the session as `done` (unread), best effort |
+| `seen({session_id, runtime_read_turn?})` | The user saw the session in Persona (`caps.seen`, #6299). The manager tells the node in the background for a `done` result. A runtime can supply an opaque `runtime_read_turn` on that row to have it echoed on the receipt (#41291). Check that it still identifies the same result before applying the read. A `runtime_marked_unread` on such a row means the user explicitly marked this turn unread again. Older peers omit both fields. |
 | `archive({session_id})` / `unarchive({session_id})` | The runtime's own reversible archive (`caps.archive`, declared only when both exist): when the user archives a session in Persona, it is archived in the runtime too, and restored with it. Archive an idle session without stopping or closing anything (Persona refuses busy sessions first) and keep it restorable; both must be idempotent (already archived / restored is success). A runtime whose archive also stops the session, or that has no way back, leaves them out: the archive is then Persona's alone (`docs/protocol/protocol.md`, "Agent session archives") |
 | `createWorkspace({cwd, workspace_id, branch, create_branch, base, name, key})` / `prepareWorkspace({cwd, repo_root})` | Workspaces of its own (`caps.workspaces`, declared only when both exist: the node asks where the worktrees go before each one it has made): a worktree it makes as a workspace of its own / the folder it puts a repository's worktrees in. With them it lists its workspaces through `rt.workspacesChanged(list)`. Only an engine's are used; see "Workspaces" below |
 | `renameWorkspace({workspace_id, title})` / `renameWorkspace({space_id, title})`, `archiveWorkspace({workspace_id})` | With `caps.workspaces`: a workspace's title (resolves to `{workspace}`, its row now) or a space's name (resolves to `{space_name}`, the name it shows now) / the workspace archived, a worktree it made removed from the disk (its branch kept). Without them those requests are `unsupported`; see "Workspaces" below |
@@ -575,7 +584,7 @@ Apply a snapshot only when spawning that conversation's **dedicated Assistant wo
 Antigravity sends ordinary user text before the ACP embedded context resource. Native workflow commands also start
 with their text and put the resource after any images and the refused-image notice. Other slash-leading messages
 with context put the resource first to preserve their interpretation. The resource keeps snapshot text out of slash
-expansion. An explicit standalone command uses a single text block.
+expansion. An explicit standalone command uses a single text block, unless it joins a request on a borrowed model (below).
 Antigravity natively loads the generated flat `.agents/rules/` files with `trigger: always_on` on every turn. Other
 runtimes have no verified native rule-directory contract: when the complete instructions exceed the bounded entry,
 node includes the exact remainder in `context` on every non-command message, so later turns and post-compaction turns
@@ -624,6 +633,32 @@ launcher at this one (`unavailable[].instead`, [model-config.md](../assistant/mo
 
 Model and reasoning effort are up to the runtime (DSH picks them in its Web GUI); Persona's model config doesn't pick a specific model for such launchers. DSH's approach is in `docs/integrations/dsh.md` ("Assistant"),
 end to end in `integrations/dsh/e2e/assistant.mjs`.
+
+### Visitor sessions
+
+A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
+conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+start that would go to another runtime, or to one the start does not name (`visitor_unsupported`, nothing started), and saves the visitor mark and the process the session will run in before it
+asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
+The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
+of is noted as the visitor's and stopped, and one that was there, or that another start may have made meanwhile, is left as
+it is (`visitorAstray`). What the runtime started counts as the visitor's until it is stopped or has ended
+(`nodekit/visitor_stray.go`).
+
+The node tells which session a command is of by its process and that process's parents, as [for Pi](pi.md#visitor-sessions).
+These runtimes run each session in a process of its own and tell the node which: `rt.sessionPid(sessionId, pid)`
+(`runtime.session_pids`), `0` once it is retired. The node keeps the process as that session's until it exits, by its ID
+and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
+session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
+was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
+gets Persona's tools only when it names that session.
+
+On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
+refused there (`visitor_system_unsupported`). The visitor is told why in their language.
+
+These runtimes have no isolation: a visitor there can read and write files and run commands on that computer as the owner.
+The descriptions of the two visitor model settings say so (`desc_larkx_guest`, `desc_larkx_guest_agent`).
 
 ## Existing runtimes
 
@@ -1111,7 +1146,9 @@ enter `USER_REQUEST`, which agy copies into the checkpoint's user request list. 
 remove that pair. Durable user-request and provenance records (`forward`, `quote`, `quoted-message`,
 `message-source`, `owner-request`, `side-conversation`, `engine-switch`, `meeting-speech`, `selection`, `file`,
 `skill`, `workspace`) stay in `persona-context:///typed.txt` when passed through `context` so downstream history,
-pagination, and authorship readers see them in `USER_REQUEST`. The native trajectory owns existing requests. Editing
+pagination, and authorship readers see them in `USER_REQUEST`. One `skill-instructions` block goes there too: the mark of
+a message that joined a request on a model borrowed for supervision (`BORROWED_MODEL_CONTEXT`), because the transcript
+has to keep it (`docs/assistant/assistant.md`, "Background work holding Antigravity's request"). The native trajectory owns existing requests. Editing
 the exported logs cannot change them, so both readers still recognize historical
 `Content of persona-context:///typed.txt:` recovery/skill-instruction envelopes and the old
 `Content of persona-context:///snapshot.txt:` envelope (#12813, #32861, #35311). A complete trailing
@@ -1225,7 +1262,7 @@ the ordinary probe. The foreground limit still applies. Open approval and questi
 
 At the limit a verified final export completes the turn. A coordinator explicitly parked in `swarm_wait` can return
 the foreground to idle while its rostered workers continue. A worker must be running in the native summary and
-have recent writes to its own conversation files. Otherwise an unresolved turn gives the user an unknown-result
+have recent writes to its own conversation files or background task logs. Otherwise an unresolved turn gives the user an unknown-result
 notice with a prompt to reconcile the conversation before retrying. The notice follows the companion's locale.
 An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
 foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
@@ -1675,8 +1712,9 @@ Compaction invalidates the Persona tool receipt. The companion can renew it with
 that same live process with unchanged settings. It cannot start a replacement, reload an evicted session
 or replay a rejected prompt. A refusal before the write returns `compact_failed` with `delivered: "none"`.
 
-The prompt can stay open after the checkpoint, for example when a restart notice wakes the model and it leaves a
-background command running. Once exported work follows the checkpoint, the queued messages are steered into
+For bare, compact-only and silent compaction, a complete agy restart notice (bare or sent by `system`) alone
+does not keep the prompt open after the checkpoint if no background task or subagent was working at dispatch.
+Other system messages still keep it open. Once exported work follows the checkpoint, the queued messages are steered into
 that prompt in order, under the same conditions as Send Now, and later messages are steered instead of queued. A
 `/compact` that answers at its checkpoint leaves its queue to run as turns of their own, and other turns keep the
 queue as described above.

@@ -122,8 +122,11 @@ type Component struct {
 	kbPressure kbPressureGate
 	kbDisk     kbDiskUse
 	kbCounts   kbCountsSnapshot
-	extReads   kbExtReadCache
-	outage     kbOutage
+	// searchBudget bounds one HTTP/RPC search; zero uses kb.ForegroundSearchBudget. Tests may shorten it to exercise
+	// the interrupted-zero response without waiting for a real deadline.
+	searchBudget time.Duration
+	extReads     kbExtReadCache
+	outage       kbOutage
 	// ui is the trusted history driver (knowledge_ui.go): nil without the module, set once by
 	// LoadUI as the assistant starts, before its loops run, so it is read without a lock; a test that sets it runs no
 	// loop that reads it.
@@ -138,6 +141,15 @@ type Component struct {
 	residentSpace        ResidentSpaceHost
 	// heavyDisk is the data directory's heavy-disk lock shared with host tools (kb_heavy_disk.go).
 	heavyDisk kbHeavyDisk
+}
+
+// searchContext applies the interactive KB read budget while preserving the caller's cancellation and deadline.
+func (c *Component) searchContext(parent context.Context) (context.Context, context.CancelFunc) {
+	budget := c.searchBudget
+	if budget <= 0 {
+		budget = kb.ForegroundSearchBudget
+	}
+	return context.WithTimeout(parent, budget)
 }
 
 // New is the knowledge base kept as o says (Dir "": none) on h; it opens when it is first needed (Get).

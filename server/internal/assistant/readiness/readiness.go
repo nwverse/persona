@@ -380,6 +380,8 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 		computer = c.readinessStep(lang, StepComputer, StepProblem, CodeNodeUnreachable, d.Name, launcher, "wake_computer")
 	case d.Version != "" && !d.ModelConfiguration: // a node from before Model configuration cannot run the main conversation's model
 		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
+	case models.LocalNodeRefused(c.host.Models().LauncherScopeErr(ctx, d.ID, launcher)): // too old for a local launcher
+		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
 	}
 	if has {
 		out.Machine = &ReadinessMachine{ID: d.ID, Name: d.Name}
@@ -996,7 +998,7 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	// A managed launcher runs Claude Code through personad launch, and so does a direct API provider speaking Messages
 	// (its gateway, #2455); other direct API protocols cannot start Claude.
 	if i := slices.IndexFunc(c.host.Models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool {
-		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API))
+		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API)) && c.host.Models().RegisteredOn(l, machine)
 	}); i >= 0 {
 		if c.host.Models().ScopeReason(c.host.Models().StoredLaunchers(ctx)[i], machine) != "" {
 			return "", launcherGone // out of this computer's device scope (models_launchers_scope.go): it does not run here

@@ -128,7 +128,7 @@ func TestManifest(t *testing.T) {
 
 func TestCursorPaginationUsesOneRequestPerPage(t *testing.T) {
 	f := newFakeTodoist(t)
-	items, err := f.app().client.tasks(t.Context(), "", "", 6)
+	items, _, err := f.app().client.tasks(t.Context(), "", 6)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("%v %+v", err, items)
 	}

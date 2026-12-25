@@ -999,6 +999,20 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(dockTitles()).not.toContain("Collect the quotes");
   });
 
+  it("keeps a legacy task with only released Agents out of the starting state and the dock", async () => {
+    const title = "Example historical task";
+    moreTodos = [{
+      id: "example-history", title, origin: conversation, plan_id: "example-old-plan", created_at: at, updated_at: at,
+      agents: [{ machine_id: "demo", session_id: "example-past-agent", linked_at: at, released_at: at }],
+    }];
+    await act(async () => { await refreshTodos(); });
+    act(() => entry("running").click());
+    const row = trayRow(title)!;
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
+    expect(row.querySelector("[data-shape='arc']")).toBeNull();
+    expect(dockTitles()).not.toContain(title);
+  });
+
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {
     // a to-do a plan reuses keeps no plan_id (tasks_recover.go): the plan's task names it
     const reuse: TaskPlan = { id: "reuse-plan", conversation, state: "started", created_at: at, tasks: [{ title: "Reused", prompt: "Go on", cwd: "/demo", machine: "demo", todo_id: "reused-todo" }] };
@@ -2092,6 +2106,54 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("running").classList).toContain("text-ink");
     expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
     expect(entry("running").querySelector(".bg-ink-3")).toBeNull();
+  });
+
+  it("stops spinning the In progress capsule when only idle/finished open tasks remain (#40744)", async () => {
+    // Worker finishes and turns idle/unread while the task stays open without done_at (e.g. idle(finished) / follow_up).
+    await act(async () => {
+      putTodo({ ...todo, phase: "idle", idle: { reason: "finished", since: at }, supervision: undefined });
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").querySelector("[data-tray-entry-count]")?.textContent).toBe("1");
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+    const dot = entry("running").querySelector("[aria-hidden]");
+    expect(dot?.classList).toContain("rounded-full");
+    expect(dot?.classList).toContain("bg-orange");
+    // Still opens its tray normally when clicked.
+    act(() => entry("running").click());
+    expect(entry("running").getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
+
+    // Unread finished agent on an open task also does not spin.
+    await act(async () => {
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "unread", status: "done", updated_at: at });
+    });
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+
+    // Resuming active work (working, background_working, or starting) restores the spinning working arc.
+    await act(async () => {
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", background_working: true, updated_at: at });
+    });
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+
+    await act(async () => {
+      putTodo({ ...todo, agents: [], start_waiting: true, supervision: undefined });
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+
+    // Against a hub without trays, an idle-only open task draws quiet without spinning (when tray is closed).
+    act(() => entry("running").click());
+    expect(entry("running").getAttribute("aria-expanded")).toBe("false");
+    getFeedState().trays = {};
+    trayRunning = undefined;
+    await act(async () => {
+      todo = { ...todo, phase: "idle", idle: { reason: "finished", since: at }, supervision: undefined };
+      await refreshTodos();
+      await loadFeed(conversation);
+    });
+    expect(entry("running").querySelector('[data-shape="arc"]')).toBeNull();
+    expect(entry("running").classList).toContain("text-ink-3");
   });
 
   it("closes an open tray on Esc, from its entry or from inside it, with the focus back on the entry and the chat's Esc untouched", () => {

@@ -120,6 +120,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			explicit := step.source == "" || step.source == "USER_EXPLICIT"
 			if explicit && step.steered && !agytext.IsCompactCommand(text) {
 				inCompactTurn, final = false, nil
+				silentFinish.noteSteeredInput()
 				if step.promptNotice != nil && step.promptNotice.Err() != nil && strings.TrimSpace(step.promptNotice.Err().TurnError()) != "" {
 					promptErrStep = step
 				}

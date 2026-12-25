@@ -371,6 +371,27 @@ def _reply_suffix(value, fallback):
     return suffix if len(suffix) >= AGENT_SUFFIX_LEAST else fallback
 
 
+def _append_reply_suffix(raw, suffix):
+    """Appends suffix once on a trailing line, deduplicating any trailing standalone suffix lines already present."""
+    raw = (raw or "").rstrip()
+    suffix = (suffix or "").strip()
+    if not suffix:
+        return raw
+    if not raw:
+        return "\n\n" + suffix
+    lines = raw.splitlines()
+    stripped_any = False
+    while lines and lines[-1].strip() == suffix:
+        lines.pop()
+        stripped_any = True
+        while lines and not lines[-1].strip():
+            lines.pop()
+    if stripped_any:
+        body = "\n".join(lines).rstrip()
+        return (body + "\n\n" + suffix) if body else suffix
+    return raw + "\n\n" + suffix
+
+
 class Connector:
     def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS, command_threads=(),
                  trusted_rules=(), *, guest_suffix=""):
@@ -462,6 +483,7 @@ class Connector:
         self._started_at = 0.0
         self._prune_lock = threading.Lock()
         self._mute_lock = threading.Lock()
+        self._settle_lock = threading.Lock()
         self._archived_seq = _parse_int(store.get_meta(META_ARCHIVE_SEQ))
         self._last_archive_at = _parse_float(store.get_meta(META_ARCHIVE_AT))
         self._meta_archive_seq = self._archived_seq
@@ -732,16 +754,19 @@ class Connector:
             return
         now = time.time()
         chats = result.get("chats") or []
+        valid_chats = []
         unread_candidates = []
         for item in chats:
             if self._catch_stop.is_set():
                 return
             if not isinstance(item, dict) or not item.get("id"):
                 continue
-            self.store.upsert_feed_chat(item, now)
+            valid_chats.append(item)
             if item.get("unread", 0) > 0 and item.get("last_position", 0) > 0 and not item.get("done"):
                 if item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats:
                     unread_candidates.append(item)
+        if valid_chats:
+            self.store.upsert_feed_chats(valid_chats, now)
         for m in result.get("messages") or []:
             if self._catch_stop.is_set():
                 return
@@ -1310,7 +1335,7 @@ class Connector:
         root = (m.get("root") or "").strip()
         in_topic = root not in ("", "0") and self._in_topic(m, root)
         try:
-            self._channel_out("guest-refusal:" + m["id"], m["chat"], reason + "\n\n" + self.guest_suffix,
+            self._channel_out("guest-refusal:" + m["id"], m["chat"], _append_reply_suffix(reason, self.guest_suffix),
                               root if in_topic else m["id"], reply_in_thread=in_topic, account=me)
         except (RpcError, sqlite3.Error) as error:
             self._log("telling a guest their request was refused failed: %s" % type(error).__name__)
@@ -1773,7 +1798,7 @@ class Connector:
         if not p.get("reply_to") and p.get("kind") == PUSH:
             if not signed_in:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
-            text = raw + "\n\n" + self.suffix
+            text = _append_reply_suffix(raw, self.suffix)
             return self._channel_out("channel:" + ref, None, text, None, account=me)
         guest = self.store.guest_request(p.get("reply_to") or "") if p.get("reply_to") else None
         if guest is not None:
@@ -1792,7 +1817,7 @@ class Connector:
         command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
         target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
-        text = raw + ("\n\n" + suffix if suffix else "")
+        text = _append_reply_suffix(raw, suffix)
 
         def render():
             route.invalidate(self.store, request, raw)
@@ -1935,7 +1960,7 @@ class Connector:
         root = str(request.get("root") or "") if request else ""
         in_topic = (request is not None and (request.get("position") or 0) < 0 and bool(request.get("in_topic"))
                     and root not in ("", "0", str(request.get("id") or "")))
-        text = raw + "\n\n" + self.guest_suffix
+        text = _append_reply_suffix(raw, self.guest_suffix)
         out = self._channel_out("channel:" + ref, guest["chat"], text,
                                 root if in_topic else guest["id"], reply_in_thread=in_topic, account=me)
         self.store.mark_guest_answered(guest["id"])
@@ -3485,60 +3510,74 @@ class Connector:
         threads = p.get("threads") or []
         if not isinstance(threads, list) or not threads:
             return {"settled": {}}
-        parsed = []
-        chat_ids = []
-        for raw in threads:
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            chat, _, root = raw.partition(":")
-            parsed.append((raw, chat, root))
-            if chat:
-                chat_ids.append(chat)
-        states = {}
-        read_fn = getattr(self.backend, "chat_read_states", None)
-        if self._signed_in and read_fn and chat_ids:
-            try:
-                states = read_fn(chat_ids) or {}
-                now = time.time()
-                for st in states.values():
-                    if isinstance(st, dict) and st.get("id") and not st.get("unreadable"):
-                        self.store.upsert_feed_chat(st, now)
-            except Exception as e:
-                self._log("reading chat states for settle failed: %s" % type(e).__name__)
+        if not self._settle_lock.acquire(blocking=False):
+            return {"settled": {}}
+        try:
+            parsed = []
+            chat_ids = []
+            seen_threads = set()
+            for raw in threads:
+                if not isinstance(raw, str) or not raw.strip() or raw in seen_threads:
+                    continue
+                seen_threads.add(raw)
+                chat, _, root = raw.partition(":")
+                parsed.append((raw, chat, root))
+                if chat:
+                    chat_ids.append(chat)
+            states = {}
+            read_fn = getattr(self.backend, "chat_read_states", None)
+            if self._signed_in and read_fn and chat_ids:
+                try:
+                    states = read_fn(chat_ids) or {}
+                    now = time.time()
+                    valid_states = [
+                        st for st in states.values()
+                        if isinstance(st, dict) and st.get("id") and not st.get("unreadable")
+                    ]
+                    if valid_states:
+                        self.store.upsert_feed_chats(valid_states, now)
+                except Exception as e:
+                    self._log("reading chat states for settle failed: %s" % type(e).__name__)
 
-        settled = {}
-        for thread, chat, root in parsed:
-            st = states.get(chat) if isinstance(states, dict) else None
-            row = self.store.chat(chat) or {}
-            if self._is_excluded(chat, (st or {}).get("kind") or row.get("kind") or ""):
-                settled[thread] = "excluded"
-                continue
-            if isinstance(st, dict) and st.get("unreadable"):
-                settled[thread] = "gone"
-                continue
-            recent = (self.store.topic_messages(chat, root, 0, CONTEXT_LINES) if root
-                      else [m for m in self.store.messages(chat, 0, CONTEXT_LINES) if m["type"] != "SYSTEM"])
-            if recent and recent[-1]["mine"]:
-                settled[thread] = "replied"
-                continue
-            if not root:
-                done_flag = bool((st or {}).get("done") if st and "done" in st else row.get("done"))
-                unread_val = (st or {}).get("unread") if st and "unread" in st else row.get("unread")
-                read_pos = int((st or {}).get("read_position") or row.get("read_position") or 0)
-                last_pos = int((st or {}).get("last_position") or row.get("last_position") or self.store.newest_position(chat) or 0)
-                if done_flag:
-                    settled[thread] = "read"
+            settled = {}
+            chat_rows = {}
+            for thread, chat, root in parsed:
+                st = states.get(chat) if isinstance(states, dict) else None
+                row = chat_rows.get(chat)
+                if row is None:
+                    row = self.store.chat(chat) or {}
+                    chat_rows[chat] = row
+                if self._is_excluded(chat, (st or {}).get("kind") or row.get("kind") or ""):
+                    settled[thread] = "excluded"
                     continue
-                if unread_val == 0 and read_pos > 0 and last_pos > 0 and read_pos >= last_pos:
-                    settled[thread] = "read"
+                if isinstance(st, dict) and st.get("unreadable"):
+                    settled[thread] = "gone"
                     continue
-            mute = (st or {}).get("mute") if st and st.get("mute") in ("muted", "normal") else row.get("mute")
-            unanswered = _unanswered(recent)
-            mentioned = any(m.get("at_me") for m in unanswered)
-            if (row.get("kind") != "dm" and not mentioned and mute == "muted"
-                    and chat not in self.inbox_triage_chats):
-                settled[thread] = "muted"
-        return {"settled": settled}
+                recent = (self.store.topic_messages(chat, root, 0, CONTEXT_LINES) if root
+                          else [m for m in self.store.messages(chat, 0, CONTEXT_LINES) if m["type"] != "SYSTEM"])
+                if recent and recent[-1]["mine"]:
+                    settled[thread] = "replied"
+                    continue
+                if not root:
+                    done_flag = bool((st or {}).get("done") if st and "done" in st else row.get("done"))
+                    unread_val = (st or {}).get("unread") if st and "unread" in st else row.get("unread")
+                    read_pos = int((st or {}).get("read_position") or row.get("read_position") or 0)
+                    last_pos = int((st or {}).get("last_position") or row.get("last_position") or self.store.newest_position(chat) or 0)
+                    if done_flag:
+                        settled[thread] = "read"
+                        continue
+                    if unread_val == 0 and read_pos > 0 and last_pos > 0 and read_pos >= last_pos:
+                        settled[thread] = "read"
+                        continue
+                mute = (st or {}).get("mute") if st and st.get("mute") in ("muted", "normal") else row.get("mute")
+                unanswered = _unanswered(recent)
+                mentioned = any(m.get("at_me") for m in unanswered)
+                if (row.get("kind") != "dm" and not mentioned and mute == "muted"
+                        and chat not in self.inbox_triage_chats):
+                    settled[thread] = "muted"
+            return {"settled": settled}
+        finally:
+            self._settle_lock.release()
 
     # snapshot (memory / local SQLite only: hub waits at most 3 seconds)
 
@@ -3778,9 +3817,9 @@ class Connector:
         if self._signed_in and feed_fn and now - self._history_chats_synced_at >= HISTORY_CHATS_CACHE_SECONDS:
             try:
                 res = feed_fn(limit=FEED_SYNC_LIMIT, include_done=True, include_box=True) or {}
-                for item in res.get("chats") or []:
-                    if isinstance(item, dict) and item.get("id"):
-                        self.store.upsert_feed_chat(item, now)
+                valid_chats = [item for item in (res.get("chats") or []) if isinstance(item, dict) and item.get("id")]
+                if valid_chats:
+                    self.store.upsert_feed_chats(valid_chats, now)
                 self._history_chats_synced_at = now
             except Exception as e:
                 self._log("refreshing history chat list failed: %s" % type(e).__name__)

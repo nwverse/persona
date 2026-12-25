@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -197,7 +198,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if _, handoff, err := s.handoffOf(ctx, machine, session); guest && err == nil && handoff {
 		return exttools.GuestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
-	if key, dm, err := larkxDMGuestOf(s, ctx, machine, session); guest && err == nil && dm {
+	if key, dm, err := larkxdm.GuestKey(ctx, s.meetingSession(), machine, session); guest && err == nil && dm {
 		return exttools.GuestTools(larkxComponent(s).WorkspaceTools(ctx, key, session), allowed), nil
 	}
 	// A group guest lists the reply tool, owner-listed connector tools, and (when scoped) read-only KB tools.
@@ -289,9 +290,10 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = roundTools(tools)
 		}
 		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
-		tools = exttools.FilterSpaceTools(tools, s.ext, assistant, callerSpace, spaceKnown, binding)
+		visitorID := s.visitor(ctx, machine, session)
+		tools = exttools.FilterSpaceTools(ctx, tools, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, false, visitorID != ""), binding)
 		tools = foldadapt.FilterBaselineForToolSet(toolSetOf(ctx), s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
-		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, s.visitor(ctx, machine, session) != ""), resultErr // a visitor's has only its own (outward_reader.go)
+		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, visitorID != ""), resultErr // a visitor's has only its own (outward_reader.go)
 	}
 	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
 	// the listed tools with the connectors that currently offer each name, so a connector removed or a name rebound
@@ -383,6 +385,11 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
 	}
+	if !assistant {
+		if res, refused := s.boundaryConstraintRefusal(ctx, machine, session, name, args); refused {
+			return res
+		}
+	}
 	if name == "agent_communication" {
 		if assistant {
 			return proto.TextResult("agent_communication is available only to coding Agent sessions", true)
@@ -443,8 +450,8 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if callerGuest || visitor != "" {
 		spaceKnown = false // guests and visitors never take the owner's main-space or binding path
 	}
-	ctx = connector.WithSpaceToolCallScope(ctx, callerSpace, spaceKnown, callerGuest, connector.SpaceBinding(binding))
-	extTool, extResult, extRefused := exttools.BeforeSpaceCall(s.ext, assistant, name, callerSpace, spaceKnown, binding)
+	ctx = connector.WithSpaceToolCallScope(ctx, assistant, callerSpace, spaceKnown, callerGuest, session, connector.SpaceBinding(binding))
+	extTool, extResult, extRefused := exttools.BeforeSpaceCall(ctx, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, callerGuest, visitor != ""), name, binding)
 	if extRefused {
 		tooltelemetry.RecognizeTool(ctx, name)
 		return extResult // NotOfferedResult is already an error result with the exact sentence
@@ -567,27 +574,15 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				return proto.TextResult(justMeNotice(s.lang(ctx)), false)
 			}
 			// Local phone notifications follow the same privacy, push_cap, and decision-rights rules as notify_user.
-			var a map[string]any
-			if err := json.Unmarshal(args, &a); err != nil {
-				return proto.TextResult(err.Error(), true)
-			}
-			title, _ := a["title"].(string)
-			body, _ := a["body"].(string)
-			pushLevel, _ := a["push_level"].(string)
-			ownerQuote, _ := a["owner_quote"].(string)
-			switch pushLevel {
-			case "", assistantwire.LevelP0, assistantwire.LevelP1:
-			default:
-				return proto.TextResult("push_level must be P0 or P1", true)
+			title, body, pushLevel, ownerQuote, a, errMsg := phonetools.ParsePhoneNotifyArgs(args)
+			if errMsg != "" {
+				return proto.TextResult(errMsg, true)
 			}
 			space, _ := s.selfSpace(ctx, session)
 			redacted := false
-			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redact {
-				if a != nil {
-					title, body = s.redactedNotice(ctx, s.lang(ctx), space)
-					a["title"], a["body"] = title, body
-					redacted = true
-				}
+			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redact && a != nil {
+				title, body = s.redactedNotice(ctx, s.lang(ctx), space)
+				a["title"], a["body"], redacted = title, body, true
 			}
 			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
 			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
@@ -608,33 +603,22 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				return proto.TextResult(notifygate.HeldText(s.lang(ctx), heldReason), false)
 			}
 			phoneNotifyDecision = decision
-			stripped := false
-			if a != nil {
-				for _, key := range []string{"push_level", "owner_quote", "related_key", "hush"} {
-					if _, has := a[key]; has {
-						delete(a, key)
-						stripped = true
-					}
-				}
-				if phoneNotifyDecision.Hush {
-					// Hush is server-owned: the model can neither force nor cancel it.
-					a["hush"] = true
-					stripped = true
-				}
-				if redacted || stripped {
-					args, _ = json.Marshal(a)
-				}
-			}
+			args = phonetools.StripPhoneNotifyGateFields(a, phoneNotifyDecision.Hush, redacted, args)
 		}
-		var res proto.ToolResult
 		params := map[string]any{"name": name, "args": args}
 		autoPhone, autoPhoneOK := s.tryAutonomousPhoneWrite(ctx, machine, session, name, args)
 		if autoPhoneOK {
 			params["autonomous"] = true
 		}
 		mcpwaitreport.Params(ctx, params)
-		if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+		res, fbMeta, err := phonetools.CallPhone(ctx, s.appCall, name, params)
+		if err != nil {
 			return proto.TextResult(err.Error(), true)
+		}
+		if res.IsError && fbMeta != nil {
+			if cached, ok := s.healthOfflineCacheFallback(ctx, machine, session, name, args, origin, assistant, visitor, callerGuest, guestErr, fbMeta); ok {
+				return cached
+			}
 		}
 		if autoPhoneOK {
 			s.autonomyEngine().RecordPhone(ctx, s.store(), autoPhone, res.IsError)
@@ -850,4 +834,75 @@ func (s *Service) externalSourceToolsNamed(ctx context.Context, names ...string)
 func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (string, bool) {
 	entry, ok := s.trackEntryOf(ctx, slug)
 	return entry.Title, ok
+}
+
+func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *proto.BoundaryConstraints {
+	var cBC, bBC *proto.BoundaryConstraints
+	if confirmed != nil {
+		cBC = confirmed.BoundaryConstraints
+	}
+	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+		bBC = brief.BoundaryConstraints
+	}
+	return gates.ResolveSessionBoundary(cBC, bBC)
+}
+
+func (s *Service) requireNodeBoundary(m Device, bc *proto.BoundaryConstraints) error {
+	if !bc.Active() {
+		return nil
+	}
+	return gates.CheckNodeBoundarySupport(m.ID, m.Name, s.supportsBoundaryConstraints(m))
+}
+
+func (s *Service) enforceStartBoundarySupport(ctx context.Context, mid string, r *assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	bc := proto.MergeBoundaryConstraints(r.BoundaryConstraints, gates.BoundaryConstraintsFromParams(params))
+	if !bc.Active() {
+		return nil
+	}
+	m, ok := s.machineByName(ctx, mid)
+	if !ok {
+		m = Device{ID: mid}
+	}
+	if err := s.requireNodeBoundary(m, bc); err != nil {
+		return err
+	}
+	r.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
+	return nil
+}
+
+func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
+	bc, _ := s.sessionBoundaryContext(ctx, machine, session)
+	return bc
+}
+
+func (s *Service) sessionBoundaryContext(ctx context.Context, machine, session string) (*proto.BoundaryConstraints, string) {
+	var launchBC *proto.BoundaryConstraints
+	todoID, cwd := "", ""
+	if r, ok := s.resolvedLaunchFor(ctx, machine, session); ok {
+		launchBC, todoID, cwd = r.BoundaryConstraints, r.Todo, r.Workdir
+	}
+	if sess, ok := s.nodeSession(machine, session); cwd == "" && ok {
+		cwd = sess.Cwd
+	}
+	if t, ok := s.taskOfAny(ctx, machine, session); todoID == "" && ok {
+		todoID = t.ID
+	}
+	if cwd == "" {
+		cwd = s.callerCwd(ctx, machine, session)
+	}
+	return proto.MergeBoundaryConstraints(launchBC, s.todoBoundaryConstraints(todoID, nil)), cwd
+}
+
+func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool) {
+	var isConn, known, readOnly bool
+	if s.ext != nil {
+		isConn = s.ext.ConnectorTool(name)
+		known, readOnly = s.ext.ToolAccess(name)
+	}
+	m, _ := s.fleetMachine(machine)
+	bc, cwd := s.sessionBoundaryContext(ctx, machine, session)
+	if reason, refused := gates.RefuseHubTool(bc, m.Home, cwd, name, args, isConn, known, readOnly); refused {
+		return proto.TextResult(reason, true), true
+	}
+	return proto.ToolResult{}, false
 }

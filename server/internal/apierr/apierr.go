@@ -237,6 +237,8 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case proto.CodeAgyNotLoggedIn: // Antigravity refused start or session/resume before execution because sign-in is required (#33481)
 		body["retryable"], body["delivered"] = false, "none"
+	case proto.CodeAgyChannelRequired, proto.CodeAgyChannelMismatch: // Antigravity refused resume before execution because the conversation's channel or sign-in changed (#36259)
+		body["retryable"], body["delivered"] = false, "none"
 	case proto.CodeModelNotOffered: // refused before starting because the fixed channel does not offer the requested model
 		body["retryable"], body["delivered"] = false, "none"
 	}
@@ -689,6 +691,7 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 	}
 	var key string
 	var args i18n.Args
+	changed := false
 	if m["partial"] == true {
 		switch code {
 		case "not_delivered":
@@ -721,6 +724,15 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			if p, ok := machineProblemOf(m); ok {
 				key, args = machineProblemWords(p)
 			}
+		case proto.CodeAgyChannelRequired:
+			if translated := Sentence(l, proto.CodeAgyChannelRequired, m); translated != "" {
+				if cur, _ := m["error"].(string); cur != translated {
+					m["error"] = translated
+					changed = true
+				}
+			}
+		case proto.CodeAgyChannelMismatch:
+			key = "rpc-errors.agy_channel_mismatch"
 		case "node_reconnecting":
 			key = "rpc-errors.reconnecting"
 		case proto.CodeNodeUpdating:
@@ -737,7 +749,6 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			}
 		}
 	}
-	changed := false
 	if key != "" {
 		translated := i18n.T(l, key, args)
 		if cur, _ := m["error"].(string); cur != translated {
@@ -824,9 +835,11 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeAgyUpgrading:        "rpc-errors.agy_upgrading",
 	proto.CodeAgyColdStartTimeout: "rpc-errors.agy_cold_start_timeout",
 	// Post-dispatch registration timeout (#24107); the _reason template appends the bridge's deterministic last_error.
-	proto.CodeAgyStartTimeout:   "rpc-errors.agy_start_timeout",
-	proto.CodeAgyIncompatible:   "rpc-errors.agy_incompatible",
-	proto.CodeAgyMCPUnavailable: "rpc-errors.agy_mcp_unavailable",
+	proto.CodeAgyStartTimeout:    "rpc-errors.agy_start_timeout",
+	proto.CodeAgyIncompatible:    "rpc-errors.agy_incompatible",
+	proto.CodeAgyMCPUnavailable:  "rpc-errors.agy_mcp_unavailable",
+	proto.CodeAgyChannelRequired: "rpc-errors.agy_channel_required",
+	proto.CodeAgyChannelMismatch: "rpc-errors.agy_channel_mismatch",
 	// Per-session Antigravity role overrides are checked before the prompt.
 	proto.CodeOrchestratorOverrideUnsupported: "rpc-errors.orchestrator_override_unsupported",
 	// Exclusive task workspace concurrency refusals (#21106)
@@ -1088,6 +1101,7 @@ var notFoundKeys = map[string]string{
 // the provider (data program, node/orcabridge_start.go orcaStartErr, #17684).
 var bridgeReasonKeys = map[string]string{
 	"orca_away":                 "rpc-errors.orca_away",
+	"orca_away_page":            "rpc-errors.orca_away_page", // an inline visual asked for meanwhile (#41194)
 	"orca_refused":              "rpc-errors.orca_refused",
 	"orca_unknown":              "rpc-errors.orca_unknown",
 	"orca_session_gone":         "rpc-errors.orca_session_gone",
@@ -1397,6 +1411,7 @@ var wordedWithoutAction = map[string]bool{
 	proto.CodeCodexInvalidConfigModel: true,
 	proto.CodeClaudeNotLoggedIn:       true,
 	proto.CodeAgyNotLoggedIn:          true,
+	proto.CodeAgyChannelRequired:      true,
 	// Resolve the role mismatch in the chat or in Antigravity settings.
 	proto.CodeOrchestratorOverrideUnsupported: true,
 	// Post-dispatch agy registration timeout (#24107): the hub words the accurate sentence (with last_error when the
@@ -1464,12 +1479,45 @@ func explain(body map[string]any, code, message string, l i18n.Lang) {
 // launcher picker), for a launcher the new terminal tab could not run (#10365).
 const ActionSwitchLauncher = "switch_launcher"
 
+// ActionSwitchSignIn: explicitly confirm migrating a native Antigravity conversation to the computer's current
+// sign-in mode (OAuth <-> Gemini API key) via migrate_auth_mode (#36259).
+const ActionSwitchSignIn = "switch_sign_in"
+
+func isAgyNativeAuthMode(mode string) bool {
+	return mode == proto.AgyAuthModeOAuth || mode == proto.AgyAuthModeGeminiAPIKey
+}
+
+func agySignInMigratable(data map[string]any) bool {
+	if data == nil {
+		return false
+	}
+	reason, _ := data["reason"].(string)
+	saved, _ := data["saved_auth_mode"].(string)
+	current, _ := data["current_auth_mode"].(string)
+	migratable, _ := data["migratable"].(bool)
+	return reason == "sign_in_changed" && migratable && isAgyNativeAuthMode(saved) && isAgyNativeAuthMode(current) && saved != current
+}
+
+func agySignInLabel(l i18n.Lang, mode string) string {
+	switch mode {
+	case proto.AgyAuthModeOAuth:
+		return i18n.T(l, "apierr-apierr.agy_auth_mode_oauth")
+	case proto.AgyAuthModeGeminiAPIKey:
+		return i18n.T(l, "apierr-apierr.agy_auth_mode_gemini_api_key")
+	default:
+		return i18n.T(l, "apierr-apierr.agy_auth_mode_other")
+	}
+}
+
 // Action is what a client offers to fix code's refusal (codeActions), by its data: a launcher the new terminal tab
 // could not run (launcher_missing, where "terminal") is the terminal's, not a model to connect: the way out is another
 // launcher of that computer (switch_launcher), as Persona-managed launchers are already connected providers (#10365).
 func Action(code string, data map[string]any) string {
 	if where, _ := data["where"].(string); code == proto.CodeLauncherMissing && where == "terminal" {
 		return ActionSwitchLauncher
+	}
+	if code == proto.CodeAgyChannelRequired && agySignInMigratable(data) {
+		return ActionSwitchSignIn
 	}
 	return codeActions[code]
 }
@@ -1519,6 +1567,28 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 			return i18n.T(l, key+"_reason", i18n.Args{"last_error": reason})
 		}
 		return i18n.T(l, key)
+	}
+	if code == proto.CodeAgyChannelRequired {
+		machine, _ := data["machine_name"].(string)
+		reason, _ := data["reason"].(string)
+		if reason == "sign_in_changed" {
+			saved, _ := data["saved_auth_mode"].(string)
+			current, _ := data["current_auth_mode"].(string)
+			key := "apierr-apierr.agy_sign_in_changed"
+			if machine == "" {
+				key += "_here"
+			}
+			return i18n.T(l, key, i18n.Args{
+				"machine":         machine,
+				"saved_sign_in":   agySignInLabel(l, saved),
+				"current_sign_in": agySignInLabel(l, current),
+			})
+		}
+		key := "apierr-apierr.agy_channel_required"
+		if machine == "" {
+			key += "_here"
+		}
+		return i18n.T(l, key, i18n.Args{"machine": machine})
 	}
 	if code == proto.CodeAgyMCPUnavailable {
 		if k := reasonKey(code, data); k != "" {
@@ -1590,6 +1660,9 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 			key = v
 		}
 	}
+	if arg("program") != "" && i18n.Has(key+"_program") {
+		key += "_program" // a local launcher whose program is not there or cannot be run
+	}
 	if arg("machine_name") == "" && i18n.Has(key+"_here") {
 		key += "_here" // "this computer"
 	}
@@ -1598,7 +1671,7 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		pane = i18n.T(l, "apierr-apierr.terminal_default_shell")
 	}
 	return i18n.T(l, key, i18n.Args{"machine": arg("machine_name"), "launcher": arg("launcher"), "missing": arg("missing"),
-		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file")})
+		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file"), "program": arg("program")})
 }
 
 // Reason is the failure in an error body read back from another hub or service: the original text when the summary

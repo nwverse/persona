@@ -654,6 +654,7 @@ go server/internal/assistant/turnresume core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/uiplacements/uiplacementshttp core
+go server/internal/assistant/uiplacements/usage core
 go server/internal/assistant/undelivered core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/urgentcall core
@@ -829,8 +830,10 @@ go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
+go server/internal/hub/taskcaps/phonefallback core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/uiplacements/usagetest core
 go server/internal/hub/updateprogram core
 go server/internal/hub/updateprogram/upgradetest core
 go server/internal/hubcli core
@@ -965,6 +968,7 @@ go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/assistant core
 go server/internal/node/assistant/tuisubmit core
+go server/internal/node/assistant/turnend core
 go server/internal/node/assistantrecovery core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
@@ -1056,6 +1060,7 @@ go server/internal/operations/dr core
 go server/internal/operations/profileexport core
 go server/internal/operations/recovery core
 go server/internal/orcart core
+go server/internal/orcart/journalwire core
 go server/internal/orcart/orcarttest core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core

@@ -68,7 +68,7 @@ func TestJoinInstructionRemainderAndPolicy(t *testing.T) {
 
 func TestIsSyntheticSegmentMsgID(t *testing.T) {
 	cases := map[string]bool{
-		"segment-once:abc": true,
+		"segment-once:abc":  true,
 		"segment-input:xyz": true,
 		"segment-once":      false, // needs the colon payload
 		"owner-msg-1":       false,

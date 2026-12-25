@@ -162,7 +162,7 @@ func readPhysicalTailItems(ctx context.Context, st conversationHistoryStore, mac
 	through := tailSeq
 	turnsSeen := 0
 	for pageIdx := 0; pageIdx < timelineImportanceReadPages && through > 0; pageIdx++ {
-		rows, err := st.ConversationItems(ctx, machine, sid, history, 0, through, timelineImportanceReadLimit, true)
+		rows, err := st.ConversationItems(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceTailItems()), machine, sid, history, 0, through, timelineImportanceReadLimit, true)
 		if err != nil || len(rows) == 0 {
 			break
 		}
@@ -492,6 +492,11 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	// answer-again) comes back through this boundary before physical dispatch.
 	if method == DeviceSessionSendOnce || method == assistantwire.DeviceAssistantAnswerAgain && p["once_id"] == nil {
 		if _, external := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); !external {
+			if dispatch := turnresume.DispatchFrom(ctx); dispatch != nil {
+				if active, ok := c.Active(); !ok || !turnresume.DispatchValid(ctx, st, dispatch, active.ID, c.Epoch) {
+					return nil, true, logicalRefusal(ctx, "conversation_changed")
+				}
+			}
 			return nil, false, nil
 		}
 		return nil, true, logicalRefusal(ctx, "message_id_required")
@@ -592,7 +597,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
 		}
-		if method == "session.interrupt" {
+		if method == "session.interrupt" || method == assistantwire.DeviceSessionRewind && p["stop"] == true {
 			sideEffect = true
 			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
 				return err
@@ -602,7 +607,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalSwitchingRefusal(ctx, current)
 		}
 		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
-			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, s.convswitch(), s.conversationSwitchBusy); err != nil {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, logicalhistory.RewindOverQueue(p), s.convswitch(), s.conversationSwitchBusy); err != nil {
 				return err
 			}
 		}
@@ -727,7 +732,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				physical[key] = source
 			}
 		}
-		if method == assistantwire.DeviceSessionRewind {
+		if method == assistantwire.DeviceSessionRewind || method == assistantwire.DeviceSessionRewindPreview {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
 				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
@@ -860,7 +865,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	// Control replies may contain the physical session row. Only the public root
 	// is returned to the application; source references stay inside the manager.
-	return publicLogicalReply(out, c), true, nil
+	return s.logicalHistory().PublicRewindPreview(ctx, method, machine, id, active, publicLogicalReply(out, c)), true, nil
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {

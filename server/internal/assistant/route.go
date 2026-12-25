@@ -273,6 +273,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 // (handBackDirectionTasks), nothing is closed or deleted. Making it a direction again does not take them back. One that is no
 // leader is a no-op.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
+	defer s.moduleRuntime.CommitWrite()() // fence the seat-ending CAS against ownership record commits
 	var ended bool
 	if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		ended = convpins.End(&v.Leaders, id)
@@ -381,7 +382,24 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			return err
 		},
 		s.logf,
-	)
+	).WithAfterClaim(func(ctx context.Context, dirID string, claimed []string) {
+		cfg, lists := s.settings(ctx), machineSessions{}
+		convpins.SuperviseClaimedDirectionTasks(ctx, dirID, claimed,
+			s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, dirID), dirID),
+			func(tid string) (bool, bool, bool, bool, bool, bool) {
+				cur, ok := s.todoNow(tid)
+				_, rep := s.reporterOf(ctx, cur.Origin)
+				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.active() }), rep, ok
+			},
+			func(ctx context.Context, tid, dir string) (bool, error) {
+				return s.superviseTodoGuarded(ctx, tid, dir, nil, 0, true, "plan")
+			},
+			func(ctx context.Context, tid string) {
+				if updated, ok := s.todoNow(tid); ok && updated.DoneAt == nil {
+					s.watchTurn(ctx, updated, s.taskAgentsIn(ctx, updated, lists))
+				}
+			})
+	})
 }
 
 func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {

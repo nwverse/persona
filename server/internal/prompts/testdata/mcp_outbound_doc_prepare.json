@@ -45,7 +45,10 @@
           "type": "string",
           "enum": [
             "engineer",
-            "executive"
+            "executive",
+            "cross_team",
+            "general",
+            "external"
           ],
           "description": "Target reader register."
         },
@@ -195,7 +198,10 @@
           "type": "string",
           "enum": [
             "engineer",
-            "executive"
+            "executive",
+            "cross_team",
+            "general",
+            "external"
           ],
           "description": "Target reader register."
         },
@@ -345,7 +351,10 @@
           "type": "string",
           "enum": [
             "engineer",
-            "executive"
+            "executive",
+            "cross_team",
+            "general",
+            "external"
           ],
           "description": "Target reader register."
         },

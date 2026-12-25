@@ -283,7 +283,7 @@ func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
 	byLocal := map[string]ClaudeDesktopEntry{} // the sessions by the app's own id, to find a side session's parent
 	var started []ClaudeDesktopEntry           // the unarchived sessions another session started or forked
 	runs := map[string][]ClaudeDesktopEntry{}  // a scheduled task → its unarchived runs no session started
-	var read []DesktopEntryFile                // the readable entries, copies of one session included
+	var read []desktopEntryFile                // the readable entries, copies of one session included
 	for _, p := range paths {
 		st, err := os.Stat(p)
 		if err != nil {
@@ -313,7 +313,7 @@ func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
 		for _, old := range e.Prior {
 			x.Named[old] = true
 		}
-		read = append(read, DesktopEntryFile{Entry: e, Path: p, Mtime: f.Mtime})
+		read = append(read, desktopEntryFile{Entry: e, Path: p, Mtime: f.Mtime})
 		if e.Local != "" {
 			key := filepath.Join(filepath.Dir(p), "deleted_"+strings.TrimPrefix(e.Local, "local_"))
 			currentEntries[key] = true
@@ -435,17 +435,17 @@ func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
 	return x
 }
 
-// DesktopEntryFile is a readable entry of the index, with its file and when that was last written.
-type DesktopEntryFile struct {
+// desktopEntryFile is a readable entry of the index, with its file and when that was last written.
+type desktopEntryFile struct {
 	Entry ClaudeDesktopEntry
 	Path  string
 	Mtime time.Time
 }
 
-// DesktopSession is one session of the app: the copy of its entry that names the transcript it runs now (head), and
+// desktopSession is one session of the app: the copy of its entry that names the transcript it runs now (head), and
 // the other transcripts its copies name, newest first, never the head's.
-type DesktopSession struct {
-	Head    DesktopEntryFile
+type desktopSession struct {
+	Head    desktopEntryFile
 	Earlier []string
 }
 
@@ -456,8 +456,8 @@ type DesktopSession struct {
 // the copies whose transcripts no copy names so (of all of them, in a loop no app writes; the larger transcript id on a
 // tie). Its transcript and archived flag are the session's; the earlier transcripts are the head's (priorCliSessionIds
 // and lastAssistantCliSessionId, latest first), then each other copy's transcript and earlier ones, newer copies first.
-func desktopSessions(read []DesktopEntryFile) []DesktopSession {
-	groups := map[string][]DesktopEntryFile{}
+func desktopSessions(read []desktopEntryFile) []desktopSession {
+	groups := map[string][]desktopEntryFile{}
 	var order []string
 	for _, r := range read {
 		key := cmp.Or(r.Entry.Local, r.Path)
@@ -466,7 +466,7 @@ func desktopSessions(read []DesktopEntryFile) []DesktopSession {
 		}
 		groups[key] = append(groups[key], r)
 	}
-	out := make([]DesktopSession, 0, len(order))
+	out := make([]desktopSession, 0, len(order))
 	for _, key := range order {
 		copies := groups[key]
 		ranBefore := map[string]bool{}
@@ -476,7 +476,7 @@ func desktopSessions(read []DesktopEntryFile) []DesktopSession {
 			}
 		}
 		// Newest first: the copy active last (lastActivityAt) describes the session, then the later-written file (#15262).
-		slices.SortStableFunc(copies, func(a, b DesktopEntryFile) int {
+		slices.SortStableFunc(copies, func(a, b desktopEntryFile) int {
 			return cmp.Or(cmp.Compare(b.Entry.Activity, a.Entry.Activity), b.Mtime.Compare(a.Mtime),
 				strings.Compare(b.Entry.Transcript, a.Entry.Transcript))
 		})
@@ -487,7 +487,7 @@ func desktopSessions(read []DesktopEntryFile) []DesktopSession {
 				break
 			}
 		}
-		s := DesktopSession{Head: copies[head]}
+		s := desktopSession{Head: copies[head]}
 		seen := map[string]bool{s.Head.Entry.Transcript: true}
 		add := func(id string) {
 			if validID(id) && !seen[id] {
@@ -639,6 +639,19 @@ var desktopIDRe = lazyre.New(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 // desktopEntryGrace is how long a transcript the desktop app ran may go without an entry naming it before it is taken
 // for a deleted session's: the app writes a new session's entry as it starts the session.
 const desktopEntryGrace = 2 * time.Minute
+
+// DeletedTranscript is shared by offline discovery and exact transcript reads.
+// Persona-kept sessions and independent forks survive deletion in the desktop app.
+func (x ClaudeDesktopIndex) DeletedTranscript(id string, written time.Time, kept, forked bool) bool {
+	return !kept && !forked && x.Gone(id, written)
+}
+
+// DeletedExplicit reports whether id is explicitly marked deleted by a deleted_<id> tombstone or a retained
+// deleted local-session entry association, without applying the age fallback when no transcript file exists.
+// Persona-kept sessions and independent forks survive deletion in the desktop app.
+func (x ClaudeDesktopIndex) DeletedExplicit(id string, kept, forked bool) bool {
+	return !kept && !forked && !x.Named[id] && (x.Deleted[id] || x.DeletedFromEntry[id])
+}
 
 // gone: transcript id, which the desktop app ran, belongs to a session deleted in the app: no entry names id and nothing
 // unreadable mentions it, and either a deleted_<id> marker says so, the local session's retained entry association says

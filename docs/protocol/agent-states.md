@@ -14,7 +14,7 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `idle` Seen | Finished and seen, waiting for input | `idle` (seen in herdr) | Or herdr still says `done` but it was viewed in the App | Gray |
 | Just finished (a kind of `idle`) | The triage found the turn done before anybody looked, less than three hours ago ("Just finished" below, #9751, `work.just_finished`) | — | Session Triage on, and the turn Unread before the triage took it out | Green, a plain dot |
 | `offline` Not running | Not in the host, only a transcript. An Agent of a terminal engine is read-only (#4754): a message is refused (`agent_stopped`), and Resume on its terminal page brings it back (`--resume`) | — | — | Light gray |
-| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, the start time is earlier than this node's start, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
+| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, no explicit clean stop cause (`task_completed`, `exit`, `idle`, `user`, `timeout`), the session predates the actual machine boot or terminal-host restart boundary (rather than a `personad`-only hot restart, #40735), its last running sighting (when present) falls inside the restart window, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
 A session or summary row may also carry `unseen_result: true` while a card is pending.
@@ -356,7 +356,10 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
 - Seen in the App reaches a runtime that keeps an unread mark of its own (`caps.seen`, #6299): while the runtime lists the session
   `done`, the manager tells the node (`session.seen`) and the runtime clears its mark, so the session is not unread in the runtime's own
   app either. Paseo clears `requiresAttention`; T3 Code's thread is visited, which moves its read watermark
-  (`docs/integrations/engines.md`, "T3 Code"). Best effort, in the background.
+  (`docs/integrations/engines.md`, "T3 Code"). Orca chats use the pane's read mark for the finished turn
+  (`docs/integrations/orca.md`, "Structured sessions"). A runtime can mark its current finished turn explicitly
+  unread again (`runtime_marked_unread` with `runtime_read_turn`, #41291), overriding a prior receipt until the
+  runtime clears the reminder. Archive and pending requests keep their precedence. Receipts run in the background.
 - A parent and the side sessions folded into it (`docs/protocol/protocol.md` "Session hierarchy") are seen separately: the parent's row shows Unread while one of its sides is
   (`children.sides_unread`), and viewing the parent records only the parent. The web (`docs/web/web.md`
   "Side sessions live in their parent's chat", #13496), Android (`docs/android/android.md` "Aligning the Agents list and the Machines page (#3038)", #13524), and Apple clients (`docs/apple/ios.md` "Side sessions (#7944)", #13524) name that side on the parent's row and open it in one tap/click; a seen mark on the parent leaves the row Unread while a side is.
@@ -607,7 +610,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;
-  of several with none named after the folder, none, since which one is the folder's is not known.
+  one of Orca's folder workspaces is the folder's under whatever name it has in Orca; of several with none named after
+  the folder, none, since which one is the folder's is not known.
 - **Else the folder's own space**: `codex-project:<physical folder>`, named as the Codex App names its project there and
   numbered by its place in the App's sidebar, else by the folder's name.
 

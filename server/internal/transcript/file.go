@@ -131,9 +131,10 @@ func (f *File) history() string {
 	if f.lines == 0 {
 		return "" // nothing read yet: no identity to compare
 	}
-	version := ".items2" // Re-read Codex pages whose user replies omitted the quoted question.
+	// Raised to have the clients read their pages again, which hold an Orca chat's inline visual as the line the agent wrote.
+	version := ".items3"
 	if !f.meta.Codex {
-		version = ".items6" // Reload Claude folds whose latest command description was omitted.
+		version = ".items7"
 	}
 	return fmt.Sprintf("%x.%08x.%d", f.ino, f.firstHash, f.gen) + version + f.branchToken()
 }
@@ -180,7 +181,9 @@ func (f *File) refreshSpan(strict bool) ([]proto.Item, Span, error) {
 	f.dropColdScans()
 	f.idx = nil
 	f.coldDiskChecked = false
-	f.tree = &branchTree{manual: manual, marked: f.tree.marked, told: maps.Clone(f.tree.told)}
+	cuts := maps.Clone(f.tree.cuts)
+	maps.DeleteFunc(cuts, func(from, _ string) bool { return !manual[from] })
+	f.tree = &branchTree{manual: manual, marked: f.tree.marked, told: maps.Clone(f.tree.told), cuts: cuts}
 	f.gen++
 	return f.refresh(strict)
 }

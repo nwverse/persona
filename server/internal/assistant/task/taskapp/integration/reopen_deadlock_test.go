@@ -33,6 +33,7 @@ type reopenDeadlockHub struct {
 	failItemsErr    error
 	onDeviceCall    func(context.Context, assistant.DeviceCall)
 	afterDeviceCall func(assistant.DeviceCall)
+	listPending     sync.Map // machine -> true: reconnected, its session list not complete yet (accept_gone_report_test.go)
 }
 
 func (h *reopenDeadlockHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
@@ -1552,7 +1553,8 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 	}{
 		{"archived_row_listed", true, false, false, false, false, false, false},
 		{"archived_row_unlisted", false, false, false, false, false, false, false},
-		{"archived_row_unlisted_unreadable_transcript", false, true, false, false, false, false, true},
+		// The node answers not_found for a transcript that is gone: nothing is left to judge, and the earlier judgment stands.
+		{"archived_row_unlisted_unreadable_transcript", false, true, false, false, false, false, false},
 		{"archived_row_unlisted_new_round_after_check", false, false, true, false, false, false, true},
 		{"archived_row_unlisted_open_round_after_check", false, false, false, true, false, true, false},
 		{"open_turn_after_not_done_still_refused", true, false, false, true, false, true, false},
@@ -1610,6 +1612,7 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 			hub2 := &reopenDeadlockHub{
 				settleIntegrationHub: newSettleIntegrationHub(t, `{"verdict":"done","reason":"PRs merged"}`),
 				failItems:            tc.unreadable,
+				failItemsErr:         transcriptNotFound, // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 			}
 			hub2.setSessions("server", proto.Session{
 				SessionID: "main0001", MachineID: "server", Assistant: true,
@@ -1668,6 +1671,9 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 			}
 			if tc.wantJudged && judged == 0 {
 				t.Fatalf("expected post-check round to be judged before acceptance, got judged=0")
+			}
+			if tc.unreadable && judged != 0 { // no transcript to judge on
+				t.Fatalf("judged a round whose transcript is gone: %d judgments", judged)
 			}
 			final := readReopenTodo(t, s2, todoID)
 			if final.DoneAt == nil || final.Supervision == nil || final.Supervision.State != "accepted" {
@@ -1921,6 +1927,7 @@ func TestMultiAgentUnlistedReconcileAcceptsAndJudges(t *testing.T) {
 			hub2 := &reopenDeadlockHub{
 				settleIntegrationHub: newSettleIntegrationHub(t, `{"verdict":"done","reason":"Post-check round verified"}`),
 				failItemsFor:         failFor,
+				failItemsErr:         transcriptNotFound, // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 			}
 			hub2.setSessions("server", proto.Session{
 				SessionID: "main0001", MachineID: "server", Assistant: true,
@@ -2323,7 +2330,7 @@ func TestListOnlyRoundWithUnreadableTranscriptAccepts(t *testing.T) {
 	e := setupReviewedListOnlyEnv(t)
 	before := e.hub.judgeCalls.Load()
 	t2 := time.Now().UTC().Add(time.Second)
-	e.setReadFailure(true, nil)
+	e.setReadFailure(true, transcriptNotFound) // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 	e.listOnlyStart(t, 20, t2)
 	idle := boxSession(e.sid, proto.StatusIdle, proto.StateIdle, 21, t2.Add(time.Second), nil)
 	idle.LastText = "Follow-up change done and tested."
@@ -2343,7 +2350,7 @@ func TestNoTranscriptWorkerDoneThenExitsAccepts(t *testing.T) {
 	e := setupReviewedListOnlyEnv(t)
 	before := e.hub.judgeCalls.Load()
 	t2 := time.Now().UTC().Add(time.Second)
-	e.setReadFailure(true, nil)
+	e.setReadFailure(true, transcriptNotFound) // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 	e.listOnlyStart(t, 20, t2)
 	done := boxSession(e.sid, proto.StatusDone, proto.StateUnread, 21, t2.Add(time.Second), nil)
 	done.LastText = "Follow-up change done and tested."

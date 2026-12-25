@@ -917,6 +917,85 @@ class BadgeExt extends AgentBrandBadge {}
             with self.subTest(source=source):
                 self.assertEqual(self._positional_entries(source), [])
 
+    def test_retiring_prompt_cache_chrome_placement_keeps_live_apple_projections_guarded(self):
+        # #41029: removing ConversationChromePlacement / showsPromptCacheNotice and its Mac editor
+        # branches must pass, while removing any surviving live placement projection still fails.
+        api_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ConversationActionPlacements.swift'
+        hosts_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ShellHosts.swift'
+        mac_path = 'apple/Mac/Sources/PersonaMac/AppController.swift'
+
+        old_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+public enum ConversationChromePlacement: String, CaseIterable, Sendable {
+    case promptCacheNotice = "core/conversation.prompt-cache-notice"
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) == .pinned }
+}
+'''
+        new_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+'''
+        self.assertEqual(guard.compare({api_path: old_api}, {api_path: new_api}), [])
+        self.blocked(api_path, new_api, 'public enum AgyAccountsPlacement: String {}', 'shows')
+
+        old_hosts = '''
+public struct AppleShellPlacements {
+    public var showsPromptCacheNotice: Bool { ConversationChromePlacement.promptCacheNotice.shows(in: chrome) }
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        new_hosts = '''
+public struct AppleShellPlacements {
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        self.assertEqual(guard.compare({hosts_path: old_hosts}, {hosts_path: new_hosts}), [])
+        self.blocked(hosts_path, new_hosts, 'public struct AppleShellPlacements {}', 'shows')
+
+        old_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        chromeGroup["actions"] = .list(ConversationChromePlacement.allCases.map { item in
+            row["visibility"] = .string(item.shows(in: shellPlacements.chrome) ? "pinned" : "hidden")
+            return .record(row)
+        })
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        if key == ConversationChromePlacement.region.id.rawValue {
+            switch choice {
+            case "retry": uiPlacements.retry()
+            default: let visibility = UIPlacementVisibility(rawValue: choice)
+            }
+            return
+        }
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        new_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        self.assertEqual(guard.compare({mac_path: old_mac}, {mac_path: new_mac}), [])
+        self.blocked(mac_path, new_mac, new_mac.replace('switch choice', 'switch mode'), 'choice')
+        self.blocked(mac_path, new_mac, new_mac.replace('.shows(in: shellPlacements.sidebar)', '.enabled'), 'shows')
+
 
 if __name__ == '__main__':
     unittest.main()

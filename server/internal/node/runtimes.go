@@ -405,6 +405,13 @@ func (h *runtimeConn) supportsResolveCall() bool {
 	return h.ready && h.daemon == "" && h.hello.Caps.ResolveCall
 }
 
+// closes says whether it can close a session.
+func (h *runtimeConn) closes() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Close
+}
+
 // agent is the agent its sessions run.
 func (h *runtimeConn) agent() string {
 	h.mu.Lock()
@@ -651,7 +658,7 @@ func (h *runtimeConn) supportsChannelScope() bool {
 
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {
 	if h == nil || h.agent() != agyAgent {
-		return nil
+		return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, false, false, params)
 	}
 	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
 	if enforceRO && !n.runtimeSupportsEnforcedReadonly(h) {
@@ -676,7 +683,7 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 		params["enforce_readonly"] = true
 		params["readonly_sandbox"] = sb
 	}
-	return nil
+	return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), params)
 }
 
 func (b *runtimeRegistry) supportsEnforcedReadonly(agent string) bool {

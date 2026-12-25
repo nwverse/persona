@@ -313,6 +313,11 @@ internal object AssistantHtmlSandbox {
     }
 
     internal val running = AtomicInteger(0)
+
+    /** Takes one of the [MostRunning] places, for [release] to give back; false while all are taken. */
+    fun claim(): Boolean = (running.incrementAndGet() <= MostRunning).also { if (!it) running.decrementAndGet() }
+
+    fun release() { running.decrementAndGet() }
 }
 
 /** A request a page made through its bridge, once read and checked. */
@@ -440,22 +445,25 @@ internal fun AssistantHtmlItem(item: ExtensionViewItem, card: AssistantCard, mod
     }
 
     if (fullScreen && AssistantHtmlSandbox.runnable()) {
-        HtmlFullScreenModal(
-            title = title,
-            item = item,
-            bridge = bridge.takeIf { !item.key.isNullOrBlank() },
-            onDismiss = { fullScreen = false },
-        )
+        HtmlFullScreenModal(title, onDismiss = { fullScreen = false }) {
+            HtmlPage(
+                item = item,
+                initialHeight = AssistantHtmlSandbox.MaxHeightDp,
+                bridge = bridge.takeIf { !item.key.isNullOrBlank() },
+                seamless = true,
+                fullScreen = true,
+                suspended = false,
+                onExpand = {},
+                onCollapse = { fullScreen = false },
+                showExpandHint = false,
+            )
+        }
     }
 }
 
+/** [page] over the whole screen, under its [title] and a way back. */
 @Composable
-private fun HtmlFullScreenModal(
-    title: String,
-    item: ExtensionViewItem,
-    bridge: HtmlBridgeHost?,
-    onDismiss: () -> Unit,
-) {
+internal fun HtmlFullScreenModal(title: String, onDismiss: () -> Unit, page: @Composable () -> Unit) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     JFullScreen(onDismiss = onDismiss) {
@@ -467,19 +475,7 @@ private fun HtmlFullScreenModal(
                 Text(title, Modifier.weight(1f), style = type.headline, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 JIconButton(PersonaIcons.close, stringResource(R.string.settings_card_close_fullscreen), onDismiss)
             }
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                HtmlPage(
-                    item = item,
-                    initialHeight = AssistantHtmlSandbox.MaxHeightDp,
-                    bridge = bridge,
-                    seamless = true,
-                    fullScreen = true,
-                    suspended = false,
-                    onExpand = {},
-                    onCollapse = onDismiss,
-                    showExpandHint = false,
-                )
-            }
+            Box(Modifier.fillMaxWidth().weight(1f)) { page() }
         }
     }
 }
@@ -516,9 +512,8 @@ private fun HtmlPage(
     val displayModeName = if (fullScreen) "fullscreen" else "inline"
 
     DisposableEffect(item, run, stopped, suspended) {
-        slot = !stopped && !suspended && AssistantHtmlSandbox.running.incrementAndGet() <= AssistantHtmlSandbox.MostRunning
-        if (!slot && !stopped && !suspended) AssistantHtmlSandbox.running.decrementAndGet()
-        onDispose { if (slot) { AssistantHtmlSandbox.running.decrementAndGet(); slot = false } }
+        slot = !stopped && !suspended && AssistantHtmlSandbox.claim()
+        onDispose { if (slot) { AssistantHtmlSandbox.release(); slot = false } }
     }
 
     BoxWithConstraints(Modifier.fillMaxWidth().then(if (fullScreen) Modifier.fillMaxSize() else Modifier)) {

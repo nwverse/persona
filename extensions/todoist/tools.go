@@ -27,7 +27,7 @@ var readTools = []tool{
 			"view":       map[string]any{"type": "string", "enum": []string{"today", "overdue", "upcoming", "all", "search"}, "description": "Default today"},
 			"query":      map[string]any{"type": "string", "maxLength": 200, "description": "Task content search for view=search"},
 			"project_id": map[string]any{"type": "string", "description": "Optional project ID from todoist_projects"},
-			"pages":      map[string]any{"type": "integer", "minimum": 1, "maximum": 6, "description": "At most six cursor pages of 50 tasks"},
+			"pages":      map[string]any{"type": "integer", "minimum": 1, "maximum": maxTaskPages, "description": "Cursor pages of 50 tasks to scan. Defaults to one for all and six for filtered views."},
 			"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum displayed tasks, default 30"},
 		}}},
 	{Name: "todoist_task", Description: "Read one task and its full description by the opaque ID returned by todoist_tasks.",
@@ -111,13 +111,16 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		if !map[string]bool{"today": true, "overdue": true, "upcoming": true, "all": true, "search": true}[in.View] {
 			return "", errors.New("view must be today, overdue, upcoming, all or search")
 		}
-		if in.Pages < 0 || in.Pages > 6 || in.Limit < 0 || in.Limit > 50 || len([]rune(in.Query)) > 200 {
+		if in.Pages < 0 || in.Pages > maxTaskPages || in.Limit < 0 || in.Limit > 50 || len([]rune(in.Query)) > 200 {
 			return "", errors.New("invalid search, pagination or limit")
 		}
 		if in.View == "search" && strings.TrimSpace(in.Query) == "" {
 			return "", errors.New("query is required for search")
 		}
-		items, err := a.client.tasks(ctx, in.ProjectID, map[bool]string{true: in.Query}[in.View == "search"], in.Pages)
+		if in.Pages == 0 && in.View != "all" {
+			in.Pages = maxTaskPages
+		}
+		items, more, err := a.client.tasks(ctx, in.ProjectID, in.Pages)
 		a.record(err)
 		if err != nil {
 			return "", err
@@ -130,7 +133,8 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		if in.Limit == 0 {
 			in.Limit = 30
 		}
-		if len(filtered) > in.Limit {
+		matches := len(filtered)
+		if matches > in.Limit {
 			filtered = filtered[:in.Limit]
 		}
 		data, err := a.contextRead(ctx)
@@ -138,7 +142,14 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 			return "", err
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Todoist %s: %d tasks shown (API may have more).\n", in.View, len(filtered))
+		if in.View == "all" {
+			fmt.Fprintf(&b, "Todoist %s: %d tasks shown (API may have more).\n", in.View, len(filtered))
+		} else {
+			fmt.Fprintf(&b, "Todoist %s: %d of %d matches shown.\n", in.View, len(filtered), matches)
+			if more {
+				fmt.Fprintf(&b, "Incomplete results: reached the page limit (%d). More tasks may match.\n", in.Pages)
+			}
+		}
 		for _, item := range filtered {
 			b.WriteString(formatTask(item, data, now.Location(), false))
 		}

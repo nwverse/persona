@@ -9,7 +9,7 @@ Prepare or verify an external document before writing via a document CLI or API 
     "raw_body": {"type": "string", "description": "Draft Markdown body for Phase 1 prepare, or the required non-empty expected written document for Phase 2 readback."},
     "purpose": {"type": "string", "enum": ["inform", "ask", "review", "signoff", "handoff", "proposal_review"], "description": "Communication purpose."},
     "operation": {"type": "string", "enum": ["create", "update", "new", "full_draft", "partial_edit", "block_replace", "meeting_notes", "table", "raw_dump"], "description": "Document write operation (create or update)."},
-    "audience_register": {"type": "string", "enum": ["engineer", "executive"], "description": "Target reader register."},
+    "audience_register": {"type": "string", "enum": ["engineer", "executive", "cross_team", "general", "external"], "description": "Target reader register."},
     "doc_key": {"type": "string", "description": "Optional document URL or identifier."},
     "chat_title": {"type": "string", "description": "Optional related discussion title."},
     "ask": {"type": "string", "description": "Optional concrete decision or action requested from readers."},

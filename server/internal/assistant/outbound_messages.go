@@ -106,10 +106,12 @@ func (s *Service) outboundComposers() *outboundcomposeadapt.Component {
 	if c := s.backgroundComponents.outboundCompose.Load(); c != nil {
 		return c
 	}
-	c := outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }))
-	if s.backgroundComponents.outboundCompose.CompareAndSwap(nil, c) {
-		return c
-	}
+	s.backgroundComponents.outboundCompose.CompareAndSwap(nil, outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }), outboundcomposeadapt.WithOwnerStyleSamples(func(ctx context.Context, ch, tgt, acct string, grp, bf bool, n int) ([]string, bool) {
+		if s.knowledge == nil {
+			return nil, false
+		}
+		return s.ownerstyle().PureOwnerSamplesForIM(ctx, ch, tgt, acct, grp, bf, n)
+	})))
 	return s.backgroundComponents.outboundCompose.Load()
 }
 
@@ -161,10 +163,7 @@ func (s *Service) snapshotInboxShadowLocked(it *InboxItem, owner string, from *S
 }
 
 func (s *Service) enforceComposeInboxReply(ctx context.Context, snap outboundcomposeadapt.InboxShadowSnapshot) (outboundcomposeadapt.FrozenPublishResult, bool) {
-	if !snap.Valid() ||
-		(snap.Session() != "" && s.outboundSendBlocked(ctx, snap.Machine(), snap.Session())) ||
-		(snap.FromSession() != "" && s.outboundSendBlocked(ctx, snap.FromMachine(), snap.FromSession())) ||
-		s.outboundShadowPrivacyBlocked(ctx, snap.Draft()) {
+	if !snap.Valid() || (snap.Session() != "" && s.outboundSendBlocked(ctx, snap.Machine(), snap.Session())) || (snap.FromSession() != "" && s.outboundSendBlocked(ctx, snap.FromMachine(), snap.FromSession())) || s.outboundShadowPrivacyBlocked(ctx, snap.Draft()) {
 		return outboundcomposeadapt.FrozenPublishResult{}, false
 	}
 	return s.outboundComposers().ComposeInboxReply(ctx, snap), true
@@ -1004,7 +1003,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 							return
 						}
 						inCard := in
-						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
 						inCard.Text = wire
 						missingDec, dialectRes := frozen.EffectiveAnnotations(applied)
 						ix, op, _ := buildCard(baseCtx, inCard, prepCard, applied, prepared.EditableText, missingDec, dialectRes, frozen.EffectivePreSendWarnings(applied), fixedCreatedAt, nil, nil)
@@ -1033,12 +1032,12 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				if freshID {
 					a.ID = "ix_" + randomHex(6)
 				}
+				preSendWarnings = s.outboundComposers().FallbackMissingRefWarnings(asyncReq)
 			} else {
 				unlockOrigin()
 				frozen := s.outboundComposers().ComposeSync(ctx, asyncReq)
-				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
-				missingDecision, dialectResidual = frozen.EffectiveAnnotations(composedApplied)
-				preSendWarnings = frozen.EffectivePreSendWarnings(composedApplied)
+				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+				missingDecision, dialectResidual, preSendWarnings = frozen.EffectiveCardSignals(composedApplied)
 			}
 		}
 	}

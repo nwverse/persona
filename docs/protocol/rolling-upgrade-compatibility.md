@@ -149,6 +149,15 @@ read wins over that older response. Keep this compatibility path while older man
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
 
+### Local launchers (#4406)
+
+A managed launcher with `local: true` is the computer's own CLI: no gateway, no key (`docs/integrations/launchers.md` "This computer's CLI").
+
+- **Old node, new manager.** A node that does not announce `local_launchers_v1` would ignore `local` and start the entry as a gateway launcher with no gateway, so the manager never sends it one and refuses its uses there with `node_outdated`. Nor is the computer's shell launcher of the same name run in its place.
+- **New node, old manager.** An old manager sends no `local`; nothing changes.
+- **Old clients.** They send neither `local` nor `program` when they edit a launcher, so both are kept.
+- **Going back to an older manager.** It does not know `local` and would treat the record as a gateway launcher. Delete local registrations first.
+
 ### Unified integrations and channel settings
 
 [#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web
@@ -609,6 +618,18 @@ public client API or the Inbox/guest policy.
 | Older manager, new node | Both fields are absent, so the node retains the legacy `AppMode` / in-memory / transcript precedence and built-in `bypassPermissions` fallback. |
 | Non-Claude launcher | The manager omits the resume default and the node keeps legacy `AppMode` / in-memory / transcript precedence, even when the declared mode list contains that default. An explicit generic `permission_mode` follows its existing path. |
 | Legacy Claude state without `app_mode_explicit` | Its `AppMode` is treated as inherited when a current manager supplies a default. An explicit choice made after the upgrade persists with the marker and wins thereafter. |
+
+### Unified three-tier permission configuration (`permission_tier`, #41305)
+
+`permission_tier` (`default` | `auto` | `bypassPermissions`) is an additive field on `GET`/`PUT`/`PATCH /api/v1/assistant` and `GET /api/v1/model-config`, backed by the single policy authority in `server/internal/assistant/dispatchcap/tier_policy.go` and `persona_settings` key `assistant.permission_tier`. All existing fields (`default_permission_mode`, `orchestration_policy`, `confirm_autonomous`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, `cursor_default_permission_mode`, `agent.new`, per-purpose and per-role `permission_mode`) remain accepted and projected for backward compatibility.
+
+| Pair or state | What happens |
+| --- | --- |
+| New manager, new Web | Settings → Permissions renders the single three-tier permission selector (with owner confirmation modal for Full access) and hides duplicate purpose/role/reversible switches; Settings → Automation links legacy `#orchestration-policy` and `#park-watch-auto-approve` rows to Permissions; Cursor launcher detail reflects the global tier. |
+| New manager, older client (Web, iOS, Android, HarmonyOS) | Older clients ignore `permission_tier` and keep reading/writing `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, and `cursor_default_permission_mode`. Legacy values (`acceptEdits`, `plan`, `guided`, `model_led`) normalize safely without silent escalation, and a legacy downgrade to `guided` keeps `permission_tier` in sync. |
+| Older manager, new Web | `permission_tier` is absent on responses, so the new Web falls back cleanly to its existing legacy controls without breaking older managers. |
+| New manager, older node | Nodes still receive standard `permission_mode`, `default_permission_mode`, `inbox_permission_mode`, and `node.configure` (`cursor_default_permission_mode`), mapped deterministically via `dispatchcap.MapTierForAgent`. No node protocol floor change is required. |
+| Manager rollback | Writing `permission_tier` also keeps `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, and `park_watch_auto_approve` persisted in sync, so rolling back to an older manager preserves the owner's chosen posture. |
 
 ### Node connection lanes (#10660)
 

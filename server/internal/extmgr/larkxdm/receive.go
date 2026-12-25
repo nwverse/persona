@@ -273,7 +273,7 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	turn := assistantwire.LarkxDMGuestTurn{
 		RequestID: assistantwire.LarkxDMRequestID(m.ID), MessageID: assistantwire.LarkxDMRequestID(m.ID),
 		ChatID: assistantwire.LarkxDMRequestChatID(m.ChatID), SenderID: assistantwire.LarkxDMSenderID(m.Guest.SenderID),
-		Question: strings.TrimSpace(m.Text), Mode: cfg.mode,
+		Question: strings.TrimSpace(m.Text), Mode: cfg.mode, TopicRoot: strings.TrimSpace(m.TopicRoot),
 		MemoryFiles: cfg.memory, MainSummaries: cfg.mainSummaries, OwnerNote: cfg.ownerNote,
 		VisitorRules: visitorRules, ReadOnlyTools: cfg.readonlyTools, FullSession: cfg.fullSession,
 		Review:        cfg.review,

@@ -302,6 +302,8 @@ type Device struct {
 	StartIdempotency bool `json:"start_idempotency,omitempty"`
 	// TodoCreationID: this node accepts todo_creation_id separately from sharing creation receipts.
 	TodoCreationID bool `json:"todo_creation_id,omitempty"`
+	// BoundaryConstraints: this node enforces structured session boundary_constraints locally.
+	BoundaryConstraints bool `json:"boundary_constraints,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// SpaceWorkspace: this node supports managed sibling-isolated Space task directories
@@ -698,6 +700,8 @@ type SessionView struct {
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 	// ListedInAgents: an eligible Lark-originated assistant conversation placed in the Agents sidebar section (#37843).
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// UpdatesPausedCount is how many messages wait since a safety refusal paused automatic updates there.
+	UpdatesPausedCount int `json:"updates_paused_count,omitempty"`
 }
 
 // ErrStaleSnapshot is manager.snapshot's stale_snapshot: a newer one came in first (two changes reported at once).

@@ -70,7 +70,7 @@ func (policy scope) evaluateCardChain(raw json.RawMessage, cardCwd, execCwd stri
 	if !ok {
 		return Verdict{Code: "deny_cd_chain", Subject: "cd"}
 	}
-	if conditionalCDFollowedByStatement(groups) {
+	if cdFollowedByStatement(groups) {
 		return Verdict{Code: "deny_cd_chain", Subject: "cd"}
 	}
 	segments, ok := shellread.CheckedPipelineWithOptions(line, stdinStage, func(string) bool { return loopVerified }, nil, false)

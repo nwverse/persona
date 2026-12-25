@@ -405,8 +405,8 @@ func (g superviseSignal) id() string {
 	if g.inboxForwardFailed() {
 		return g.Todo + "|" + g.Kind + ":forward-failed@" + g.Key
 	}
-	if g.Kind == sigNeedsUserExternalInfo {
-		// The key includes the source event ID and the decision round, so feedback can share a digest.
+	if g.Kind == sigNeedsUserExternalInfo || g.decisionHandback() {
+		// One slot per source event or owner ask, independent of ordinary idle stretches.
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigDirectionIdle {
@@ -414,6 +414,9 @@ func (g superviseSignal) id() string {
 		return g.Kind + "@" + g.Key
 	}
 	return g.Todo + "|" + g.Kind
+}
+func (g superviseSignal) decisionHandback() bool {
+	return supervisequeue.IsDecisionHandoff(g.Kind, g.Key, g.Handoff)
 }
 func (g superviseSignal) inboxForwardFailed() bool {
 	return g.Kind == sigInbox && g.Report == inboxForwardFailure && g.Inbox != nil
@@ -648,7 +651,16 @@ func (s *Service) restoreSupervisePending(ctx context.Context) {
 	}
 	before := len(r.st.SupervisePending)
 	ackSupervisePendingLocked(r.st.SupervisePending, queued)
-	if len(r.st.SupervisePending) != before {
+	rekeyed := false
+	for id, g := range r.st.SupervisePending {
+		target := g.id()
+		_, exists := r.st.SupervisePending[target]
+		if g.decisionHandback() && target != id && !exists {
+			r.st.SupervisePending[target], rekeyed = g, true
+			delete(r.st.SupervisePending, id)
+		}
+	}
+	if len(r.st.SupervisePending) != before || rekeyed {
 		if len(r.st.SupervisePending) == 0 {
 			r.st.SupervisePending = nil
 		}
@@ -957,7 +969,7 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 	defer b.dedupMu.Unlock()
 	keys := map[string]struct{}{}
 	collect := func(g superviseSignal) {
-		if g.Todo == todoID && g.Kind == sigIdle {
+		if g.Todo == todoID && g.Kind == sigIdle && !g.decisionHandback() {
 			keys[g.Key] = struct{}{}
 		}
 	}
@@ -1826,31 +1838,22 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		}
 		t = s.reconcileContinuationPark(ctx, t) // heal post-park replacement binds an older build left stuck
 		if t.Supervision == nil && t.DoneAt == nil {
-			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
-			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
-			if _, reporting := s.reporterOf(ctx, t.Origin); reporting {
-				if e, ok := s.turnOf(ctx, t.ID); ok && e.State == turnDone && !e.settled() {
-					s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
-				}
-				continue
-			}
-			main := s.settings(ctx).Main
-			if main == "" {
-				continue
-			}
-			e, ok := s.turnOf(ctx, t.ID)
-			if !ok || e.State != turnDone || e.Judged != nil {
-				continue
-			}
-			if err := s.superviseTodo(ctx, t.ID, main, nil, 0); err != nil {
-				continue
-			}
-			current, ok := s.todoNow(t.ID)
-			if !ok || current.DoneAt != nil {
-				continue
-			}
-			t = current
-			s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
+			_, rep := s.reporterOf(ctx, t.Origin)
+			e, hasTurn, readable := s.turnLookup(ctx, t.ID)
+			cfg, dirLeader := s.settings(ctx), s.isLeader(ctx, t.DirectionID)
+			taskapp.RecoverUnsupervisedTask(ctx, t.Origin, t.DirectionID, t.Cancelled(), rep, dirLeader,
+				dirLeader && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.DirectionID), t.DirectionID),
+				cfg.Main, taskapp.CountActiveItems(t.Agents, func(a TodoAgent) bool { return a.active() }),
+				func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
+				readable, hasTurn, hasTurn && e.State == turnDone, hasTurn && e.Judged != nil, hasTurn && e.settled(),
+				func(agents []proto.Session) { s.watchTurn(ctx, t, agents) },
+				func(sup string, agents []proto.Session) {
+					if attached, err := s.superviseTodoGuarded(ctx, t.ID, sup, nil, 0, true); err == nil && attached {
+						if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil {
+							s.watchTurn(ctx, cur, agents)
+						}
+					}
+				})
 			continue
 		}
 		if t.Supervision == nil || t.DoneAt != nil {

@@ -53,6 +53,8 @@ internal class ChatRowActions(
     val emptyRetryLineId: String? = null,
     /** Safe "Compact and send again" recovery on the newest image-limit or context-too-long error card (#13045, #24951). */
     val compactResend: CompactResendAction? = null,
+    /** The HTML page of a `visualization` item; null where none can be read. */
+    val page: (suspend (Item) -> String)? = null,
 ) {
     /** Opens the viewer on the conversation's pictures at [item]; a picture not among them opens alone. */
     fun openPicture(item: Item) {
