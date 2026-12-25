@@ -23,6 +23,25 @@ func TestListKeyRuntimeHints(t *testing.T) {
 	}
 }
 
+func TestListKeyQuietEnd(t *testing.T) {
+	row := proto.Session{SessionID: "bot", Status: proto.StatusDone, LastText: "All merged."}
+	plain := listKey([]proto.Session{row})
+	row.SetQuietEnd(true, time.Unix(100, 0))
+	quiet := listKey([]proto.Session{row})
+	if quiet == plain || quiet != listKeyFmt([]proto.Session{row}) {
+		t.Fatal("a quiet end must be told though the row's words stay")
+	}
+	row.SetQuietEnd(true, time.Unix(200, 0))
+	later := listKey([]proto.Session{row})
+	if later == quiet {
+		t.Fatal("so must when the agent last said something")
+	}
+	row.Hierarchy.RuntimeReadAt = time.Unix(150, 0)
+	if read := listKey([]proto.Session{row}); read == later || read != listKeyFmt([]proto.Session{row}) {
+		t.Fatal("and how far the user read it in the runtime's own app, which decides whether it is unread")
+	}
+}
+
 // A runtime can change just the receipt target or reminder without a new transcript or status.
 func TestListKeyRuntimeReadReceipt(t *testing.T) {
 	row := proto.Session{SessionID: "chat", SourceKind: proto.SourceRuntime, Status: proto.StatusDone,
@@ -95,6 +114,9 @@ func listKeyFmt(list []proto.Session) string {
 			fmt.Fprintf(&b, "lineage:%q/%d/", h.AskingParentSessionID, unixOf(&h.StartedAt))
 			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
 				fmt.Fprintf(&b, "%t/%t/%t/", h.RuntimeFollowup, h.RuntimeDispatch, h.ScheduledRun)
+			}
+			if h.QuietEnd {
+				fmt.Fprintf(&b, "quiet:%d/%d/", unixOf(&h.SaidAt), unixOf(&h.RuntimeReadAt))
 			}
 			fmt.Fprintf(&b, "%t\n", h.AgentIntroduced)
 		}

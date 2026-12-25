@@ -257,7 +257,9 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     Later requests carry its epoch and revision. A null entry removes one mark and a reset replaces the snapshot.
     A read covering the pane's current `done` state (`stateStartedAt`, in milliseconds) lists it as `idle` in Persona.
     A manual unread for this turn can reopen it after a previous Persona read. Clearing an activity alone leaves its read
-    state alone. Neither workspace flags nor a missing activity tell whether a chat was read.
+    state alone. Neither workspace flags nor a missing activity tell whether a chat was read. A finished turn not read yet
+    is listed with how far the chat was ever read (`runtime_read_at`): Orca drops a pane's read mark when the user asks to
+    be reminded, and after a turn with nothing to say only the answer before it counts (below).
   - For a Persona read, the manager echoes the listed result's opaque `runtime_read_turn`. The bridge checks the
     pane and turn again and sends `agentActivity.setRead` for that pane only, bounded by its completion time.
     The separate `agentSession.acknowledgeAttention` (`agent-session.attention-ack.v1`) acknowledges notifications
@@ -361,6 +363,39 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 - A row with `agentId` is a subagent's own and is left out. Pictures (`image-ref`) are not shown yet.
 - The fake runtime answers from `orcarttest.Journal`, which keeps these rules. Tool calls as blocks of a message, an older form, are still read; Codex's `request_user_input_async` is one, and is left out because
   the text beside it says the question.
+
+### What Orca writes around a message (#41190)
+
+Orca gives an agent it runs as a chat every message in one text with its own words around it. Read as typed, all of it was the owner's bubble, a scheduled run and
+another agent's mail were the owner's words (they could even answer a pending decision, #41246), and a bot's `NO_REPLY` was an answer nobody had read yet.
+`server/internal/transcript/orca.go` takes such a text apart, for Claude Code's transcripts and Codex rollouts alike.
+
+- **Which sessions**: what the transcript itself says, so it holds for chats on disk while Orca is closed. Claude Code writes the client that runs it on each line (`entrypoint: "orca"`), a rollout its
+  originator on the first (`orca_desktop`). Subagents are left out, and the same words in any other session stay as typed.
+
+| In the text | What it becomes |
+| --- | --- |
+| Context in front: the bot's other chats, its open items, a changed memory file, results that came in meanwhile, the history of a chat another agent takes over | Taken off. A line that held nothing else is no item |
+| Context with no end mark: new rules, `SOUL.md` | Kept as written in front of the words, as a `<persona-context>` block the apps fold beside the bubble. When nothing says where it ends, the whole line is a notice of Orca's. So is one with the conversation of an earlier agent (since 1.4.290) that holds its end mark twice: its words are not set apart, and anyone could have written the other one |
+| A run Orca started: a schedule, an event, a wait that is over | `source.kind: "scheduled_task"`, the instructions as its text, with the event's data under them |
+| Mail from another agent | Its subject and words, `from` its sender (the word for another session when only an address is given), without the reply commands. Several mails in one line are several items |
+| A worker's first message | As written, `from` another session: its coordinator's task behind Orca's rules for workers. The node knows a worker by it ("Mapping" above) |
+| An update of the bot's items, Orca's own prompts (a new bot's setup, going on after a restart or a usage limit) | `source.kind: "notice"`, titled Orca |
+| A message in a group room | The message without what was said there before: the owner's as theirs, an automation's as a run's, and `from` the bot that asked this one to take a turn, whoever wrote the words first |
+| A chat app's message (Slack, Telegram, Lark…) | The words between its markers: the owner's own as typed by them, anyone else's `from` that person |
+
+Two rules decide every doubt. Nothing the owner typed is hidden: an envelope that does not read to its end stays as written. And nothing anyone else wrote is the owner's: a line is theirs only when all of
+it was read and nothing in it names another writer, and the owner's mark in a chat app's envelope is taken only in the exact form Orca writes. The text between markers is a person's and is not read again.
+Orca adds and rewords these pieces; the fixtures in `orca_test.go` are invented and hold only the structure.
+
+**A quiet end.** A turn whose reply is only `NO_REPLY` had nothing to say. The reply stays an item, flagged `codex_heartbeat_quiet` with a text of Persona's, and no reader takes it for an answer. The node
+puts `quiet_end` on the row and shows what the agent said last outside such turns: `last_text`, `asks` (unless the owner wrote since) and `said_at`, when it said so
+(`node/sessionexec/transcripttail` `StandingWords`, which reads back at most 64 MB). What the agent wrote on the way in a quiet turn is not shown either. The manager then takes
+such an end for no finished turn: the row is unread only when the earlier answer is unseen, there is no push, triage, knowledge note or line of the day, and a task's turn ends with the answer before it, its
+receipt and judgment as they were (`docs/protocol/agent-states.md`, "Seen"). A marker beside real words is dropped and the words are the answer. So it is beside a page the
+agent shows (below), and a page alone is an answer too.
+
+A chat whose content is Orca's journal (above) is not read this way yet.
 
 ## Inline visuals (#41194)
 

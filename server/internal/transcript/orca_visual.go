@@ -14,6 +14,9 @@ import (
 //
 // The line becomes a visualization item whose path is that bare file name. Only Orca knows the folder, so the node asks
 // it for the page (orcahost.ReadVisual) and never opens a path from here. A line Orca would not take stays as written.
+// So does one on a Claude line not written in an Orca chat (orcaEntrypoint): only the agents of Orca's chats are told
+// about it, so elsewhere it is somebody's words about it. Codex names its client once per thread, not per line, so a
+// Codex reply is read the same whoever ran it.
 const (
 	orcaVisualPrefix = "::orca-visual{"
 	// orcaVisualsMost is how many of a reply's pages Orca shows; the lines after them stay as written.
@@ -23,11 +26,6 @@ const (
 	orcaVisualFileMost  = 128
 	orcaVisualTitleMost = 120
 )
-
-// orcaEntrypoint is the entrypoint Claude Code writes on every line of an Orca chat. A transcript without it keeps the
-// line: only the agents of Orca's chats are told about it, so elsewhere it is somebody's words about it. Codex names
-// its client once per thread, not per line, so a Codex reply is read the same whoever ran it.
-const orcaEntrypoint = "orca"
 
 var (
 	orcaVisualFileRe = lazyre.New(`^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*\.html$`)
