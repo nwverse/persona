@@ -85,10 +85,13 @@ func (r *reader) take(p itemsPage) {
 	r.to = p.ToSeq
 }
 
+// shows leaves out what was taken back (Item.Withdrawn), as every app does.
 func (r *reader) shows() []proto.Item {
 	out := []proto.Item{}
 	for _, it := range r.items {
-		out = append(out, it)
+		if !it.Withdrawn {
+			out = append(out, it)
+		}
 	}
 	slices.SortFunc(out, func(a, b proto.Item) int { return cmp.Or(a.Seq-b.Seq, itemIndex(a)-itemIndex(b)) })
 	return out

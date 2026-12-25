@@ -312,6 +312,7 @@ func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error
 			return nil, err
 		}
 		var end int64
+		opts.again = true
 		if items, end = firstNew(chatItems(rows, opts), after, afterItems); end > 0 {
 			through = end
 		}

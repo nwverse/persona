@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,8 +23,9 @@ import (
 //
 //   - After every look, every app shows the chat from where it began, as it is now: nothing missing, twice or out of order,
 //     and no step lost from a fold. That is what opening it then shows. It holds through rows written again, with a change
-//     or without, messages Orca moves, events it forgot, a rewind or a cleared context, reads that fail, Orca restarting,
-//     the hub or the node being away in between, and others who open the chat or leave it.
+//     or without, replies cut anywhere while they are written, also in the line that asks for a page, messages Orca moves,
+//     events it forgot, a rewind or a cleared context, reads that fail, Orca restarting, the hub or the node being away in
+//     between, and others who open the chat or leave it.
 //   - Each push goes on from the one before, over all of that. An app that takes them all has nothing to ask for, and only a
 //     rewind or a cleared context has it read the chat anew.
 //   - A look at a chat in which nothing happened since the last one pushes nothing.
@@ -39,6 +41,7 @@ type liveModel struct {
 	epoch int
 	held  []string // messages Orca holds
 	given []string // messages the agent has and did not answer to
+	paged *pagedReply
 
 	// What the hub was told last (server/internal/hub, Machine.lastSeq and .lastHistory), and whether the node has a hub.
 	since   int
@@ -61,6 +64,72 @@ func (m *liveModel) send() {
 	m.held = append(m.held, name)
 }
 
+// pagedReply is a reply with pages in it, and how much of it the journal has: Orca writes a piece of a reply, and the whole
+// of it once it is finished. Until then other rows may come after it.
+type pagedReply struct {
+	row   *modelRow
+	lines []visualLine
+	at    int // how many bytes
+}
+
+func (r *pagedReply) text() string {
+	lines := []string{}
+	for _, line := range r.lines {
+		lines = append(lines, line.text)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// writes puts the reply's first at bytes in the journal. A line is the page it asks for once it is whole, and words before.
+func (m *liveModel) writes(r *pagedReply, at int) {
+	r.at, r.row.pages = at, nil
+	var words []string
+	for _, line := range r.lines {
+		switch {
+		case at >= len(line.text) && line.page != "":
+			r.row.pages = append(r.row.pages, line.page)
+		case at > 0:
+			words = append(words, line.text[:min(at, len(line.text))])
+		}
+		at -= len(line.text) + 1
+	}
+	r.row.name = strings.Join(words, "\n")
+	b := said("assistant", r.text()[:r.at])
+	if r.row.place > 0 {
+		r.row.late = r.row.late || m.questions >= r.row.asked+2
+		m.j.Write(r.row.id, b)
+		return
+	}
+	m.add(r.row, b)
+}
+
+// replies has the agent begin a reply with pages, go on with the one it has begun, or Orca write that again as it is.
+func (m *liveModel) replies(t *rapid.T) {
+	if m.paged == nil {
+		r := &pagedReply{row: &modelRow{id: m.next("paged"), kind: "pages"}}
+		for range rapid.IntRange(1, 4).Draw(t, "lines") {
+			line := visualLine{text: m.next("words")}
+			if rapid.IntRange(0, 2).Draw(t, "page") > 0 {
+				line.page = m.next("p") + ".html"
+				line.text = `::orca-visual{file="` + line.page + `" title="Latency"}`
+			}
+			r.lines = append(r.lines, line)
+		}
+		m.paged = r
+	}
+	r := m.paged
+	at := len(r.text())
+	if rapid.Bool().Draw(t, "a piece") {
+		at = rapid.IntRange(max(r.at, 1), at).Draw(t, "bytes")
+	}
+	for strings.ContainsRune(" \n", rune(r.text()[at-1])) {
+		at++ // no piece ends on a blank: an app shows none there
+	}
+	if m.writes(r, at); at == len(r.text()) && rapid.Bool().Draw(t, "finished") {
+		m.paged = nil
+	}
+}
+
 func (m *liveModel) settle(place int, name string) {
 	m.held = slices.DeleteFunc(m.held, func(h string) bool { return h == name })
 	m.questions++
@@ -78,7 +147,7 @@ func (m *liveModel) rewind(t *rapid.T) {
 	m.j.Rewind(to.id, fmt.Sprintf("ep-%d", m.epoch))
 	at := slices.Index(m.rows, to)
 	gone := m.rows[at:]
-	m.rows, m.questions, m.given = m.rows[:at], to.asked-1, nil
+	m.rows, m.questions, m.given, m.paged = m.rows[:at], to.asked-1, nil, nil
 	for _, r := range m.rows { // an edit from before it, whose change was written after it
 		if slices.ContainsFunc(gone, func(row *modelRow) bool { return row.id == changeID(r.name, "/w/app/main.go") }) {
 			r.change = ""
@@ -218,6 +287,11 @@ func TestRapidAnOpenChatShowsWhatWasWritten(t *testing.T) {
 				m.settled(t)
 			},
 			"it goes on, and nobody has looked yet": func(t *rapid.T) { m.goOn(t) },
+			"the agent shows a page": func(t *rapid.T) {
+				m.replies(t)
+				m.settled(t)
+			},
+			"it writes on a page, and nobody has looked yet": m.replies,
 			"somebody sends a message": func(t *rapid.T) {
 				m.send()
 				m.settled(t)
@@ -255,22 +329,29 @@ func TestRapidAnOpenChatShowsWhatWasWritten(t *testing.T) {
 			"reads fail": func(t *rapid.T) {
 				var reads atomic.Int32
 				reads.Store(int32(rapid.IntRange(0, 4).Draw(t, "after")))
-				c.fake.Handle("agentSession.history", func(p orcarttest.Params) any {
-					if p["sessionId"] == chat && reads.Add(-1) < 0 {
-						return orcarttest.Fail{Code: "runtime_busy"}
-					}
-					return m.j.History(p)
-				})
-				m.look(t)
-				c.fake.Handle("agentSession.history", nil)
+				func() {
+					c.fake.Handle("agentSession.history", func(p orcarttest.Params) any {
+						if p["sessionId"] == chat && reads.Add(-1) < 0 {
+							return orcarttest.Fail{Code: "runtime_busy"}
+						}
+						return m.j.History(p)
+					})
+					defer c.fake.Handle("agentSession.history", nil) // also when rapid stops here: the next chat has a journal of its own
+					m.look(t)
+				}()
 				m.hands(t)
 			},
 			"Orca restarts": func(t *rapid.T) {
-				c.fake.Stop()
-				m.look(t)
-				if err := c.fake.Restart(fmt.Sprintf("token-%d", rapid.IntRange(0, 9).Draw(t, "token"))); err != nil {
-					t.Fatal(err)
-				}
+				token := fmt.Sprintf("token-%d", rapid.IntRange(0, 9).Draw(t, "token"))
+				func() {
+					c.fake.Stop()
+					defer func() { // also when the look fails: the next chat needs it
+						if err := c.fake.Restart(token); err != nil {
+							t.Fatal(err)
+						}
+					}()
+					m.look(t)
+				}()
 				m.settled(t)
 			},
 			"an app opens it": func(t *rapid.T) {

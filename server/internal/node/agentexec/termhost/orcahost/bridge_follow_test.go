@@ -202,6 +202,40 @@ func TestAMessageShowsOnceWhileOrcaMovesIt(t *testing.T) {
 	step("the agent fails to start", c.j.Reject, "m2", "7#0")
 }
 
+// While a reply is written, the line that asks for a page is words until it is whole. An app that has those words, from a
+// push or from the page it opened the chat with, does not keep them beside the page: they are taken back.
+func TestTheHalfOfAPagesLineIsTakenBack(t *testing.T) {
+	const half = `::orca-visual{file="lat`
+	for _, opened := range []string{"before", "meanwhile"} {
+		c := watchedChat(t)
+		c.j.Write("u1", said("user", "Which region is slow?"))
+		if opened == "before" {
+			c.opens(orcaWatchParams{})
+		}
+		c.j.Write("a1", replyOf(half))
+		if opened == "meanwhile" {
+			c.opens(orcaWatchParams{})
+		} else {
+			c.look()
+		}
+		if got := kindsOf(c.app.shows()); !slices.Equal(got, []string{"1#0 text Which region is slow?", "2#0 text " + half}) {
+			t.Fatalf("opened %s: half of the line shows %q", opened, got)
+		}
+		c.j.Write("a1", replyOf(latencyLine))
+		c.look()
+		if got := kindsOf(c.app.shows()); !slices.Equal(got, []string{"1#0 text Which region is slow?", "2#1 visualization latency.html Latency by region"}) {
+			t.Fatalf("opened %s: the page shows %q", opened, got)
+		}
+		c.showsAsOpenedNow("opened " + opened)
+		if page := c.page(`{"turns":2}`); len(page.Items) != 2 {
+			t.Fatalf("an app that opens the chat now is told of the words: %q", kindsOf(page.Items))
+		}
+		c.j.Write("a1", replyOf(latencyLine, "Europe is slow."))
+		c.look()
+		c.showsAsOpenedNow("the reply goes on")
+	}
+}
+
 // A message that waited in the chat's queue stays in its row's list while Orca holds it. The look that sends it to the apps
 // takes it off the list, and has the row read at once.
 func TestAWaitingMessageGoesFromTheListIntoTheChat(t *testing.T) {

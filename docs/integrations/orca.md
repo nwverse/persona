@@ -467,8 +467,11 @@ what is new, with the same `after_seq` page an app gets that asks. So an open ch
   `submissions`). Until then the app that sent the message shows its own copy, and one that waited in the chat's queue stays in the row's list. A stop puts such a one back in the queue
   (`rejected`, with its `queuedMessageId`) and leaves its row behind; it gets another when it goes again, so no page has the first.
 - **A read can fail for a moment** while a chat goes on (`agent_session_journal_unreadable`). The client makes a read once more after 0.1 s, a write never.
+- **What a row does not show any more is taken back.** The journal has the first piece of a reply while the model writes it, so the line that asks for a page (`::orca-visual`, "Inline visuals" below) can be there by half, as
+  words. Once it is whole the row has the page and no words. A catch-up and a push then bring the words' item without a text and `withdrawn`, which every app leaves out (`docs/protocol/protocol.md` "Withdrawn messages");
+  a page read anew does not have it.
 - **What stays as it is.** The words of a reply while the model writes them: the journal has its first piece, then nothing until it is finished. A row Orca takes out of a journal again (`removedItemIds`; seen for a
-  stop's own note and in Claude chats) stays in an open chat until that is read again, because an item cannot be taken back.
+  stop's own note and in Claude chats), and the note that background work ended when that goes on after all, stay in an open chat until it is read again.
 
 ## Inline visuals (#41194)
 
