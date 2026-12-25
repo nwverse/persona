@@ -1,6 +1,4 @@
-//go:build !node_shard || node_t3codebridge
-
-package node
+package t3code
 
 import (
 	"encoding/json"
@@ -11,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // t3codeFakeQueued is a queued message in the fake T3 Code: its run and its text.
@@ -100,7 +96,7 @@ CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, 
 // t3codeQueueDB writes the fake T3 Code's state database beside its runtime state (useFakeT3Code) and returns its path.
 func t3codeQueueDB(t *testing.T) string {
 	t.Helper()
-	db := filepath.Join(os.Getenv("T3CODE_HOME"), "userdata", t3codeStateDB)
+	db := filepath.Join(os.Getenv("T3CODE_HOME"), "userdata", StateDB)
 	sqliteWrite(t, db, t3codeQueueTables)
 	return db
 }
@@ -136,20 +132,15 @@ func t3codeQueueThreads() []map[string]any {
 	}
 }
 
-// startT3CodeQueue runs a node on the engine T3 Code with f, and waits for f's threads to be listed.
-func startT3CodeQueue(t *testing.T, f *fakeT3Code) *Node {
+// startT3CodeQueue runs a bridge against f and waits for f's threads to be listed.
+func startT3CodeQueue(t *testing.T, f *fakeT3Code) *bridgeHost {
 	t.Helper()
-	useFakeT3Code(t, f)
-	n, _ := runtimeNode(t)
-	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	h := startBridgeHost(t, f, nil)
 	waitFor(t, "T3 Code threads listed", func() bool {
-		m := listed(t, n)
+		m := h.sessions()
 		return m["t3code-thr-1"].SessionID != "" && m["t3code-thr-3"].SessionID != "" && m["t3code-thr-4"].SessionID != ""
 	})
-	return n
+	return h
 }
 
 func (f *fakeT3Code) ops() []string {
@@ -169,12 +160,12 @@ func TestT3CodeQueueListedOnTheRow(t *testing.T) {
 		"thr-1": {{"run-q1", "run the tests too"}, {"run-q2", "Ultrathink:\n" + t3codeAttachmentOnly}, {"run-q3", long}},
 		"thr-3": {{"run-q4", "after the stop"}},
 	}
-	n := startT3CodeQueue(t, f)
+	h := startT3CodeQueue(t, f)
 	waitFor(t, "the queues on the rows", func() bool {
-		m := listed(t, n)
+		m := h.sessions()
 		return len(m["t3code-thr-1"].Queued) == 3 && len(m["t3code-thr-3"].Queued) == 1
 	})
-	m := listed(t, n)
+	m := h.sessions()
 	if want := []string{"run the tests too", "", long[:1000] + "…"}; !slices.Equal(m["t3code-thr-1"].Queued, want) {
 		t.Errorf("thr-1 queued = %q, want %q", m["t3code-thr-1"].Queued, want)
 	}
@@ -184,14 +175,14 @@ func TestT3CodeQueueListedOnTheRow(t *testing.T) {
 	if len(m["t3code-thr-4"].Queued) != 0 {
 		t.Errorf("thr-4 queued = %q, want none", m["t3code-thr-4"].Queued)
 	}
-	if c := m["t3code-thr-3"].Capabilities; c == nil || c.QueueSendNow == nil || !*c.QueueSendNow {
-		t.Errorf("thr-3 capabilities = %+v, want queue_send_now", c)
+	if !h.caps()["queue_send_now"] {
+		t.Errorf("bridge hello caps = %+v, want queue_send_now", h.caps())
 	}
 
 	f.mu.Lock()
 	f.queue["thr-3"] = nil // sent from T3 Code
 	f.mu.Unlock()
-	waitFor(t, "the emptied queue gone from the row", func() bool { return len(listed(t, n)["t3code-thr-3"].Queued) == 0 })
+	waitFor(t, "the emptied queue gone from the row", func() bool { return len(h.sessions()["t3code-thr-3"].Queued) == 0 })
 }
 
 // Send now on a thread running a turn whose queue is not held interrupts that turn without stop: T3 Code starts the
@@ -200,11 +191,11 @@ func TestT3CodeSendNowWhileRunningInterruptsTheTurn(t *testing.T) {
 	f := newFakeT3Code(t)
 	f.threads = t3codeQueueThreads()
 	f.queue = map[string][]t3codeFakeQueued{"thr-1": {{"run-q1", "run the tests too"}}}
-	n := startT3CodeQueue(t, f)
+	h := startT3CodeQueue(t, f)
 	db := t3codeQueueDB(t)
 	t3codeQueuedRow(t, db, "thr-1", "run-q1", false, nil)
 
-	raw, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"})
+	raw, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"})
 	if err != nil || !strings.Contains(string(raw), `"sent":true`) {
 		t.Fatalf("send now = %s, %v", raw, err)
 	}
@@ -223,8 +214,8 @@ func TestT3CodeSendNowWhileRunningWithoutTheStateDatabase(t *testing.T) {
 	f := newFakeT3Code(t)
 	f.threads = t3codeQueueThreads()
 	f.queue = map[string][]t3codeFakeQueued{"thr-1": {{"run-q1", "run the tests too"}}}
-	n := startT3CodeQueue(t, f)
-	if _, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
+	h := startT3CodeQueue(t, f)
+	if _, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"interrupt thr-1 turn"}; !slices.Equal(f.ops(), want) {
@@ -237,8 +228,8 @@ func TestT3CodeSendNowWhileRunningWithoutTheStateDatabase(t *testing.T) {
 func TestT3CodeStopStillStopsTheThread(t *testing.T) {
 	f := newFakeT3Code(t)
 	f.threads = t3codeQueueThreads()
-	n := startT3CodeQueue(t, f)
-	if _, err := nodeCall(t, n, "session.interrupt", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
+	h := startT3CodeQueue(t, f)
+	if _, err := h.call(t, "session.interrupt", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"interrupt thr-1 stop"}; !slices.Equal(f.ops(), want) {
@@ -254,13 +245,13 @@ func TestT3CodeSendNowMovesAHeldQueueInOrder(t *testing.T) {
 	f := newFakeT3Code(t)
 	f.threads = t3codeQueueThreads()
 	f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}, {"run-q2", long}, {"run-q3", "third"}}}
-	n := startT3CodeQueue(t, f)
+	h := startT3CodeQueue(t, f)
 	db := t3codeQueueDB(t)
 	for _, run := range []string{"run-q1", "run-q2", "run-q3"} {
 		t3codeQueuedRow(t, db, "thr-3", run, true, nil)
 	}
 
-	raw, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+	raw, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 	if err != nil || !strings.Contains(string(raw), `"sent":true`) {
 		t.Fatalf("send now = %s, %v", raw, err)
 	}
@@ -286,16 +277,16 @@ func TestT3CodeSendNowMovesAHeldQueueBehindARunningTurn(t *testing.T) {
 		"thr-1": {{"run-q1", "held since the stop"}, {"run-q2", "queued after it"}},
 		"thr-4": {{"run-q3", "check the README too"}},
 	}
-	n := startT3CodeQueue(t, f)
+	h := startT3CodeQueue(t, f)
 	db := t3codeQueueDB(t)
 	t3codeQueuedRow(t, db, "thr-1", "run-q1", true, nil)
 	t3codeQueuedRow(t, db, "thr-1", "run-q2", true, nil)
 	t3codeQueuedRow(t, db, "thr-4", "run-q3", true, nil)
 
-	if _, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
+	if _, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-4"}); err != nil {
+	if _, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-4"}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"cancel full thr-1 run-q1", "cancel full thr-1 run-q2", "send thr-1 held since the stop",
@@ -326,11 +317,11 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 			f := newFakeT3Code(t)
 			f.threads = t3codeQueueThreads()
 			f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}, {"run-q2", c.text}}}
-			n := startT3CodeQueue(t, f)
+			h := startT3CodeQueue(t, f)
 			db := t3codeQueueDB(t)
 			t3codeQueuedRow(t, db, "thr-3", "run-q1", true, nil)
 			t3codeQueuedRow(t, db, "thr-3", "run-q2", true, c.message)
-			_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+			_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 			if code, data := refusalOf(t, err); code != "t3code_send_now_unmovable" || data["delivered"] != "none" {
 				t.Errorf("refusal = %s %v, want t3code_send_now_unmovable, nothing delivered", code, data)
 			}
@@ -347,8 +338,8 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 		f := newFakeT3Code(t)
 		f.threads = t3codeQueueThreads()
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}}}
-		n := startT3CodeQueue(t, f)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		h := startT3CodeQueue(t, f)
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, _ := refusalOf(t, err); code != "t3code_send_now_unchecked" || len(f.ops()) != 0 {
 			t.Errorf("refusal = %s, T3 Code got %q: want t3code_send_now_unchecked, nothing moved", code, f.ops())
 		}
@@ -357,8 +348,8 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 	t.Run("nothing queued", func(t *testing.T) {
 		f := newFakeT3Code(t)
 		f.threads = t3codeQueueThreads()
-		n := startT3CodeQueue(t, f)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"})
+		h := startT3CodeQueue(t, f)
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-1"})
 		if code, _ := refusalOf(t, err); code != "nothing_queued" || len(f.ops()) != 0 {
 			t.Errorf("refusal = %s, T3 Code got %q: want nothing_queued, nothing done", code, f.ops())
 		}
@@ -369,10 +360,10 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 		f.threads = t3codeQueueThreads()
 		tooLong := strings.Repeat("x", 16001)
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", tooLong}}}
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		t3codeQueuedRow(t, db, "thr-3", "run-q1", true, nil)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, _ := refusalOf(t, err); code != "t3code_send_now_unmovable" || len(f.ops()) != 0 {
 			t.Errorf("refusal = %s, T3 Code got %q: want t3code_send_now_unmovable, nothing moved", code, f.ops())
 		}
@@ -383,10 +374,10 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 		f.threads = t3codeQueueThreads()
 		text := strings.Repeat("a", 1050) + " [doc](t3-context://v1/file/ctx-9)"
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", text}}}
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		t3codeQueuedRow(t, db, "thr-3", "run-q1", true, nil)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, _ := refusalOf(t, err); code != "t3code_send_now_unmovable" || len(f.ops()) != 0 {
 			t.Errorf("refusal = %s, T3 Code got %q: want t3code_send_now_unmovable, nothing moved", code, f.ops())
 		}
@@ -397,10 +388,10 @@ func TestT3CodeSendNowRefusesWhatItCannotMove(t *testing.T) {
 		f.threads = t3codeQueueThreads()
 		f.noPairing = true
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}}}
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		t3codeQueuedRow(t, db, "thr-3", "run-q1", true, nil)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, _ := refusalOf(t, err); code != "t3code_send_now_access" || len(f.ops()) != 0 {
 			t.Errorf("refusal = %s, T3 Code got %q: want t3code_send_now_access, nothing moved", code, f.ops())
 		}
@@ -415,12 +406,12 @@ func TestT3CodeSendNowPartialFailuresReturnInDoubt(t *testing.T) {
 		f.threads = t3codeQueueThreads()
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}, {"run-q2", "second"}, {"run-q3", "third"}}}
 		f.failCancelRun = "run-q2"
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		for _, run := range []string{"run-q1", "run-q2", "run-q3"} {
 			t3codeQueuedRow(t, db, "thr-3", run, true, nil)
 		}
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, data := refusalOf(t, err); code != "send_now_in_doubt" || data["delivered"] != "unknown" {
 			t.Errorf("err = %s %v, want send_now_in_doubt with delivered=unknown", code, data)
 		}
@@ -435,11 +426,11 @@ func TestT3CodeSendNowPartialFailuresReturnInDoubt(t *testing.T) {
 		f.threads = t3codeQueueThreads()
 		f.queue = map[string][]t3codeFakeQueued{"thr-3": {{"run-q1", "first"}, {"run-q2", "second"}}}
 		f.failSendSubstr = "second"
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		t3codeQueuedRow(t, db, "thr-3", "run-q1", true, nil)
 		t3codeQueuedRow(t, db, "thr-3", "run-q2", true, nil)
-		_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
+		_, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-3"})
 		if code, data := refusalOf(t, err); code != "send_now_in_doubt" || data["delivered"] != "unknown" {
 			t.Errorf("err = %s %v, want send_now_in_doubt with delivered=unknown", code, data)
 		}
@@ -449,7 +440,7 @@ func TestT3CodeSendNowPartialFailuresReturnInDoubt(t *testing.T) {
 		f := newFakeT3Code(t)
 		f.threads = t3codeQueueThreads()
 		f.queue = map[string][]t3codeFakeQueued{"thr-4": {{"run-q1", "first"}}}
-		n := startT3CodeQueue(t, f)
+		h := startT3CodeQueue(t, f)
 		db := t3codeQueueDB(t)
 		t3codeQueuedRow(t, db, "thr-4", "run-q1", true, nil)
 		// Flip thr-4 to full-access on the server without waiting for the bridge's next refresh.
@@ -460,7 +451,7 @@ func TestT3CodeSendNowPartialFailuresReturnInDoubt(t *testing.T) {
 			}
 		}
 		f.mu.Unlock()
-		raw, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-4"})
+		raw, err := h.call(t, "session.queue.send_now", map[string]any{"session_id": "t3code-thr-4"})
 		if err != nil || !strings.Contains(string(raw), `"sent":true`) {
 			t.Fatalf("send now = %s, %v", raw, err)
 		}
