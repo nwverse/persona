@@ -3,6 +3,7 @@ package tuisubmit
 import (
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -10,6 +11,7 @@ import (
 )
 
 type Translator struct {
+	pending          atomic.Pointer[firstOutput]
 	busy, apiPending bool // apiPending: main-thread request waits; start preserves it, explicit local commands clear
 	version          string
 	messages         map[string]bool // assistant message ids whose message_start went out
@@ -96,7 +98,10 @@ func (t *Translator) Row(line []byte) []map[string]any {
 				return nil // within a turn
 			}
 		}
+		t.observePrompt(line, &r)
 		return t.start()
+	case "attachment":
+		t.observePrompt(line, &r)
 	case "assistant":
 		if r.Message.Model == "<synthetic>" {
 			blocks := r.blocks()
@@ -116,6 +121,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 				"message": map[string]any{"model": r.Message.Model, "usage": map[string]any{"input_tokens": u.Input, "cache_read_input_tokens": u.CacheRead, "cache_creation_input_tokens": u.CacheCreate}}}})
 		}
 		for _, b := range r.blocks() {
+			if !r.Meta && r.Message.Model != "<synthetic>" && (b.Type == "tool_use" || b.Type == "text" && strings.TrimSpace(b.Text) != "" && !nativetranscript.ReplyPlaceholder(b.Text)) {
+				t.releasePrompt()
+			}
 			if b.Type != "text" || b.Text == "" {
 				continue
 			}
@@ -149,6 +157,7 @@ func (t *Translator) start() []map[string]any {
 }
 
 func (t *Translator) end(text string, failed bool) []map[string]any {
+	t.releasePrompt()
 	if !t.busy {
 		return nil
 	}

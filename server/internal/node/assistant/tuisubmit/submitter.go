@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
@@ -14,6 +15,8 @@ import (
 // Submitter types the messages the node writes into Claude Code and answers for each: it goes in, its owner is told,
 // or it stays accepted for the next process.
 type Submitter struct {
+	tr          *Translator
+	deadline    time.Time
 	journal     *InputJournal
 	file        string
 	pane        InputPane
@@ -35,6 +38,12 @@ func NewSubmitter(journal *InputJournal, file string, pane InputPane) *Submitter
 // dir, private to the bridge, takes its pictures.
 func (s *Submitter) Typing(dir string, typeText func(context.Context, string) error, transcript func() string) *Submitter {
 	s.dir, s.typeText, s.transcript = dir, typeText, transcript
+	return s
+}
+
+// Following connects the serial paste loop to the transcript reader.
+func (s *Submitter) Following(tr *Translator) *Submitter {
+	s.tr = tr
 	return s
 }
 
@@ -143,8 +152,14 @@ func (s *Submitter) GiveUp(lines [][]byte) {
 
 // Submit types one line, the index-th of this process. A replay is one an earlier process left.
 func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay bool) error {
+	// Wait before StageLine spends a replay or moves an accepted input.
+	if s.tr != nil {
+		s.tr.waitForOutput(ctx, s.deadline)
+	}
 	if ctx.Err() != nil { // not typed: it stays accepted
-		_ = AcceptInput(s.path(), line)
+		if !replay {
+			_ = AcceptInput(s.path(), line)
+		}
 		return ctx.Err()
 	}
 	content, ok := userContent(line)
@@ -158,7 +173,7 @@ func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay b
 	}
 	if s.journal == nil {
 		ReleaseInput(s.file, line) // nothing tracks it from here
-		return s.typeText(ctx, text)
+		return s.typePrompt(ctx, text, "")
 	}
 	marker, send, err := s.journal.StageLine(line, s.transcript(), s.pane, replay)
 	if err != nil || !send {
@@ -167,5 +182,22 @@ func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay b
 	if marker != "" {
 		text += "\n\n" + marker
 	}
-	return s.typeText(ctx, text)
+	return s.typePrompt(ctx, text, marker)
+}
+
+func (s *Submitter) typePrompt(ctx context.Context, text, marker string) error {
+	if s.tr == nil || isCompactCommandText(text) {
+		return s.typeText(ctx, text)
+	}
+	// The watcher may see both the prompt and its answer during confirmation.
+	pending := &firstOutput{ready: make(chan struct{}), marker: marker}
+	s.tr.pending.Store(pending)
+	err := s.typeText(ctx, text)
+	// Bound silence (including a missing transcript) from confirmation,
+	// so an input arriving later does not start a fresh grace period.
+	s.deadline = time.Now().Add(12 * time.Second)
+	if err != nil {
+		s.tr.pending.CompareAndSwap(pending, nil)
+	}
+	return err
 }
