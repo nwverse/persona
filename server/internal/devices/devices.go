@@ -1333,18 +1333,9 @@ func (d *Devices) CurrentConnectionListed(id string) bool {
 	if m == nil {
 		return false
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.peer == nil || !m.online || !m.sessionsListed || now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
-		return false
-	}
-	select {
-	case <-m.peer.Done():
-		return false
-	default:
-		return true
-	}
+	return m.currentConnectionListedLocked(time.Now())
 }
 
 // CurrentConnectionListComplete reports whether id has a live node connection
@@ -1579,6 +1570,18 @@ func (d *Devices) AppendSessionsSnapshot(dst []proto.Session, id string) ([]prot
 	}
 	list, complete := m.appendSessionListSnapshot(dst, time.Now())
 	return list, true, complete
+}
+
+// AppendSessionsSnapshotState appends machine id's sessions to dst and returns whether that exact
+// snapshot was supplied by the current live connection outside warm/reload grace (listed) and
+// whether it is complete enough to prune absent state marks (complete), read under one machine lock.
+func (d *Devices) AppendSessionsSnapshotState(dst []proto.Session, id string) ([]proto.Session, bool, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return dst, false, false, false
+	}
+	list, listed, complete := m.appendSessionListState(dst, time.Now())
+	return list, true, listed, complete
 }
 
 // SessionsWhere are those of a machine's sessions keep accepts, copied out without the rest; false when there is no

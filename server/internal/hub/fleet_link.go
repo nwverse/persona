@@ -87,7 +87,7 @@ func init() {
 			return
 		}
 		if m := h.localMachine(string(p.MachineID)); m != nil {
-			m.setArchived(c.managerID(), p.Sessions)
+			m.setArchivedList(c.managerID(), p.Sessions, p.Incomplete)
 			h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, p.Sessions)
 		}
 	})
@@ -274,7 +274,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 			newlyDeleted = append(newlyDeleted, row.SessionID)
 		}
 	}
-	m.setSessionListRaws(list, raws)
+	m.setSessionListState(list, raws, p.Incomplete)
 	h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, list)
 	f := &h.reported
 	f.mu.Lock()

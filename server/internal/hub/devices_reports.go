@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,7 +56,7 @@ func (h *Hub) startDevices(ctx context.Context) {
 		if w, ok := saved.Machines[mc.ID]; ok && (w.Until.IsZero() || w.Until.After(time.Now())) {
 			m.info, m.sessions, m.listedOnce, m.warmUntil = w.Info, w.Sessions, true, until
 			if len(w.Archived) > 0 {
-				m.archived, m.archivedAt, m.archivedBy = w.Archived, archivedIndex(w.Archived), w.ArchivedBy
+				m.archived, m.archivedAt, m.archivedBy = w.Archived, sessioncache.ArchivedIndex(w.Archived), w.ArchivedBy
 			}
 			if !w.Until.IsZero() && w.Until.Before(until) {
 				m.warmUntil = w.Until
