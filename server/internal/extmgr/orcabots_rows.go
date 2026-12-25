@@ -86,34 +86,42 @@ func (h *Manager) orcaBotsChanged(machine string) {
 }
 
 // readOrcaBots reads m's bots and brings their sources and rows in step; one that does not answer keeps its bots as they
-// were. A computer is read once at a time. What is told of it meanwhile may be newer than that read, so it is read once
+// were. A computer is read once at a time: what is told of it meanwhile may be newer than that read, so it is read once
 // more then.
 func (h *Manager) readOrcaBots(ctx context.Context, m *Machine) {
 	d, id := &h.orcaBots, m.cfg.ID
-	// next takes the read, or asks the one under way for another; after a read it says whether one more was asked for.
-	next := func(first bool) bool {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		again, busy := d.reading[id]
-		switch {
-		case first && busy:
-			d.reading[id] = true
-			return false
-		case first || again && ctx.Err() == nil:
-			if d.reading == nil {
-				d.reading = map[string]bool{}
-			}
-			d.reading[id] = false
-			return true
-		}
-		delete(d.reading, id)
-		return false
-	}
-	for ok := next(true); ok; ok = next(false) {
+	for ok := d.beginRead(id); ok; ok = d.readAgain(id, ctx.Err() == nil) {
 		if roster, err := h.orcaRoster(ctx, m); err == nil {
 			h.keepOrcaBots(id, roster)
 		}
 	}
+}
+
+// beginRead takes machine's read; false while one is under way, which then reads once more.
+func (d *orcaBotDiscovery) beginRead(machine string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, busy := d.reading[machine]; busy {
+		d.reading[machine] = true
+		return false
+	}
+	if d.reading == nil {
+		d.reading = map[string]bool{}
+	}
+	d.reading[machine] = false
+	return true
+}
+
+// readAgain ends machine's read; true when another was asked for meanwhile (and the manager still runs): it goes on.
+func (d *orcaBotDiscovery) readAgain(machine string, running bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.reading[machine] && running {
+		d.reading[machine] = false
+		return true
+	}
+	delete(d.reading, machine)
+	return false
 }
 
 // holdOrcaBots keeps bots as machine's last read and tells the apps of those whose rows changed; only bots that have a
@@ -122,18 +130,23 @@ func (h *Manager) readOrcaBots(ctx context.Context, m *Machine) {
 func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bool) {
 	d := &h.orcaBots
 	d.mu.Lock()
-	sources := h.boundOrcaBots()
+	sources := map[orcaBotRef][]string{} // machine's bots that have one, by hand or found
+	for name, ref := range h.boundOrcaBots() {
+		if ref.machine == machine {
+			sources[ref] = append(sources[ref], name)
+		}
+	}
 	for name, reg := range d.found {
-		sources[name] = orcaBotRef{reg.MachineID, proto.OrcaRef(reg.BotID)}
+		if reg.MachineID == machine {
+			ref := orcaBotRef{machine, proto.OrcaRef(reg.BotID)}
+			sources[ref] = append(sources[ref], name)
+		}
 	}
 	if d.held == nil {
 		d.held = map[orcaBotRef]orcaBotHeld{}
 	}
 	var changed []string
-	for name, ref := range sources {
-		if ref.machine != machine {
-			continue
-		}
+	for ref, names := range sources {
 		old, known := d.held[ref]
 		now := old
 		if i := slices.IndexFunc(bots, func(b proto.OrcaBot) bool { return b.BotID == ref.bot }); i >= 0 {
@@ -141,19 +154,16 @@ func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bo
 			if known && agents.SilentReply(now.bot.LastSaid) && now.bot.HomeSessionID == old.bot.HomeSessionID {
 				now.bot.LastSaid = old.bot.LastSaid
 			}
+		} else if !known {
+			continue // registered by hand and never read: its source asks the computer, as before
 		} else if complete {
 			now.away = true
 		}
-		if !known && now.bot.BotID == "" {
-			continue // registered by hand and never read: its source asks the computer, as before
-		}
-		d.held[ref] = now
-		if known && now != old {
-			changed = append(changed, name)
+		if d.held[ref] = now; !known || now != old {
+			changed = append(changed, names...) // one found just now has no source yet: adding it tells the apps
 		}
 	}
-	used := slices.Collect(maps.Values(sources))
-	maps.DeleteFunc(d.held, func(ref orcaBotRef, _ orcaBotHeld) bool { return ref.machine == machine && !slices.Contains(used, ref) })
+	maps.DeleteFunc(d.held, func(ref orcaBotRef, _ orcaBotHeld) bool { return ref.machine == machine && sources[ref] == nil })
 	d.mu.Unlock()
 	slices.Sort(changed)
 	for _, name := range changed {

@@ -190,6 +190,37 @@ func TestOrcaBotRunsFoldUnderAHomeChatOnlyTheTabsList(t *testing.T) {
 	}
 }
 
+// agentbot.roster names the Persona session the bridge lists each bot's open Home Chat under, the new one's after a
+// reset and none once no bridge lists it, and the node tells the manager each time that what the roster says changed.
+func TestOrcaBotRosterNamesTheHomeChatsSession(t *testing.T) {
+	n, hub, o := orcaBotsBridge(t, nil)
+	session := func() string {
+		raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{})
+		var roster proto.OrcaBotRoster
+		if err != nil || json.Unmarshal(raw, &roster) != nil || len(roster.Bots) != 1 {
+			t.Fatalf("roster %s %v", raw, err)
+		}
+		return roster.Bots[0].SessionID
+	}
+	told := func() (times int) {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		for _, event := range hub.events {
+			if event == proto.EventOrcaBotsChanged {
+				times++
+			}
+		}
+		return times
+	}
+	waitFor(t, "the Home Chat's session", func() bool { return told() > 0 && session() == orcaisotest.BotHomeUUID })
+	before := told()
+	o.Set(func(o *orcaisotest.Bots) { o.Home, o.Closed = orcaisotest.BotNewHome, true })
+	waitFor(t, "the new Home Chat's session", func() bool { return told() > before && session() == orcaisotest.BotNewHomeUUID })
+	before = told()
+	n.runtimeHost.setOrcaBridge(false)
+	waitFor(t, "no session without a bridge", func() bool { return told() > before && session() == "" })
+}
+
 // orcaPreamble is the first prompt Orca's orchestration gives a worker, naming coordinator's Orca session.
 func orcaPreamble(coordinator string) string {
 	return "You are working inside Orca, a multi-agent IDE. You are a dispatched worker." + "\nYour coordinator's Orca session ID is: orca_session_id:" + coordinator +

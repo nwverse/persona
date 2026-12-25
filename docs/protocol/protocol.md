@@ -5314,7 +5314,7 @@ Summaries omit `context_breakdown`, `context_sample_at`, and `output_tokens`. Co
 including exact session lookups, carry these fields when available. Summaries still forward `prompt_cache` when available
 for rolling-upgrade compatibility with older clients.
 
-Personal-agent rows are already compact: their summaries retain the existing entire row (`id`, `source`, `sessionKey`, `accountId`, `provider`, `title`, `kind`, `parentSessionKey`, `canSend`, `unreadCount`, `rankTimeMs`, avatar presence/version). Their bridge contract exposes only unread counts, not runtime execution state: unreadCount > 0 maps to `unread`, otherwise `idle`; no `working`/`needs_you` state is invented.
+Personal-agent rows are already compact: their summaries retain the existing entire row (`id`, `source`, `sessionKey`, `accountId`, `provider`, `title`, `kind`, `parentSessionKey`, `canSend`, `unreadCount`, `rankTimeMs`, avatar presence/version, and `bot` for an Orca bot's). Their bridge contract exposes only unread counts, not runtime execution state: unreadCount > 0 maps to `unread`, otherwise `idle`; no `working`/`needs_you` state is invented. What an Orca bot is doing is in its row's `bot.status` ("An Orca bot's row" below) and changes no state filter or count.
 
 #### Counts without downloading sessions
 
@@ -7059,6 +7059,7 @@ hub → node requests:
 | `launchers.check` | `{name, model?, host?, purpose?, assistant_turn?, effort?, conversation?, config_dir?}` → `{ok, agent?, model?, answer?, millis?, error?, assistant_turn?}`: a real one-word availability probe. Optional `model` is validated as a model id and forwarded to the CLI or native runtime, to verify a model-family quota limit; for a local launcher (`docs/integrations/launchers.md` "This computer's CLI") the check also fails when the model that answered is not this one (for a tier alias, a model that names no Claude family passes only when the run used none of Claude's). A returned model from another family cannot clear that limit; this keeps older nodes/runtimes that ignore the field conservative. `assistant_turn: true` (the main chat readiness probe; capability `launcher_check_assistant_turn`) runs a Claude Code launcher's check as an assistant turn of `conversation` runs: in that conversation's recorded profile (else `config_dir`, else the launcher's own, else Persona's for it; only read, never chosen or saved), with `PERSONA_ASSISTANT=1`, the turn's `ENABLE_TOOL_SEARCH`, the launcher started as the assistant starts it, Persona's own MCP server alone (`--strict-mcp-config`) with the chat's `--tools` / `--allowedTools`, and `--model` / `--effort`; still one word, one turn, nothing saved, no hooks. A tool call the one turn did not run (`error_max_turns`) counts as an answer. The answer says `assistant_turn: true` when it ran so; an older node, or a launcher that is not Claude Code, runs the plain check. Without it the check is unchanged (Settings › Models' Test, launcher health). |
 | `launchers.own_service` | `{agent}` → `{agent, known, own, via?}`: whether the harness (`claude`, `codex`) already has a usable service of its own on this computer (`via`: `login`, `api_key`, `launcher`); others are `known: false`. Cached ten minutes; old nodes return `unknown method`, read as not known |
 | `launchers.models` | `{name, agent_type?, refresh?, host?}` → `{agent, models, effort_rule?, local_default?, locked?, supports_start_service_tier?}`: same as REST `…/launchers/{name}/models` (including `effort_rule`, `AgentModel.effort_options`, `AgentModel.effort_models`, `AgentModel.orchestrator`, and `local_default`); `agent_type` is this launcher's type in the hub config (if omitted, whatever the node detects itself). `host` is the start's host, the machine's default when omitted: where it is an engine runtime that runs only its own launchers, a name it offers is its provider's, whatever launcher of the shell's or of Persona's has the name too (#8140). `launchers.check`, `launchers.model.check` and `session.start.options` take `host` the same way. A node sets `resolved_offered:true` on an alias row when the gateway catalog independently lists its complete `resolved` spelling as a selectable ID. An omitted field leaves this unknown. The manager uses this for legacy sessions and keeps the REST picker rows in their original order. A locally registered external adapter returns its bounded inventory models without running a shell probe; `refresh:true` joins a fresh inventory read. |
+| event `agentbot.changed` | node → manager `{}` (`proto.EventOrcaBotsChanged`, #41188): what the computer's `agentbot.roster` answers changed: a bot's state, Home Chat, last words or waiting question, or the bots themselves (`docs/integrations/orca.md` "Bots found on a computer"). The manager reads the roster at once instead of at its next look, 30 seconds apart. An older manager passes it on to the hub, which ignores it; an older node never sends it. |
 | event `launchers.changed` | node → manager `{}`: an opted-in local adapter's sanitized inventory or stale status changed, or a background read of the login shell's launchers found a different list than the one `launchers.list` last answered, the first list a node reads included (`docs/integrations/launchers.md` "Detecting launchers in ~/.zshrc"). The manager invalidates that machine's model cache and refreshes its existing launcher snapshot in the background; this event grants no execution authority and does not restart conversations. |
 | `session.skills` | Manager-owned `{session_id,skill_owner}` → the versioned ordinary Agent catalog above. Derives live Claude terminal launcher/cwd/profile, or the uniquely owning Codex app-server and its actual home/cwd/connection. Reads do not join or resume threads. `session.send` validates explicit leading skill contexts before delivery; Claude receives exact-file instructions, Codex native typed skill input. Plain text requires no catalog. Unsupported nodes must not receive selected references as literal text. |
 | `skills.list` | `{cwd?}` → `{skills: [{name, description, source}]}`: the legacy prepared inventory, unchanged. Optional manager-owned catalog mode `{catalog:true,skill_owner,machine_id,cwd,session_id?,launcher?,runtime?,config_dir?}` → `{catalog_version:1,skills:[{id,name,description?,source}],complete}` resolves the actual supported execution environment; paths stay on the node. The new manager requires `catalog_version:1` so an old node's legacy inventory is not mistaken for a complete runtime catalog. See `docs/assistant/assistant.md` ("Explicit skill mentions"). |
@@ -9485,14 +9486,45 @@ Media rewrite rules: throughout parts JSON, `"/api/media/` → `"/api/v1/lark/me
 
 ## Personal Agent source status
 
-The hub has no personal Agent sources of its own; all sources come from `agent_sources` of running extensions (`docs/extensions/extensions.md` ("Personal Agent sources")).
-With no such extension running, `GET /api/v1/agents` returns `{"sources":[]}` and `GET /api/v1/agents/sessions` returns `{"sessions":[]}`, both HTTP 200.
+The hub has no personal Agent sources of its own; they come from `agent_sources` of running extensions (`docs/extensions/extensions.md` ("Personal Agent sources")) and from the Orca bots of the connected computers (`docs/integrations/orca.md` ("Bots found on a computer")).
+With no such extension running and no bot, `GET /api/v1/agents` returns `{"sources":[]}` and `GET /api/v1/agents/sessions` returns `{"sessions":[]}`, both HTTP 200.
 With sources, `GET /api/v1/agents` has one entry per source: `{"sources":[{"source":"<contribution id>","extension"?,"enabled","error"?,"setup"?,"providers":[…],"accounts":[…]}]}`;
 `extension` is the id of the extension contributing the source (absent for a bot endpoint): the iPhone's conversation settings open that extension's `accounts` page for the conversation's account (#23197);
 the Lark plugin picks its own source id; keeping the same id across upgrades keeps session ids unchanged.
 `setup` explains why the source is reachable but has nothing to list yet; clients turn it into a notice when the session list is empty:
 `missing` (the backend doesn't support personal Agents, such as a gateway without agent-bridge), `disabled` (supported but not enabled, such as agent-bridge being off on the gateway),
 `no_accounts` (enabled but no accounts connected yet); these states mean the source has no sessions. Other failures (such as unreachable, or an extension still waiting for its own settings) go in `error`, from `agentsrc.status` or from the last failed `agentsrc.sessions`, and clients show them when the session list is empty. When other sources list sessions, the web and the Apple apps show the same lines as a notice above the list (#3098, #3216). Without `source`, listing, paging, counting and searching skip a failing source when other sources exist or when it has not listed since it was registered, and answer 200; a lone source that has listed before returns its error, so clients keep the rows they have. With `source`, the source's error is returned.
+
+### An Orca bot's row
+
+`GET /api/v1/agents/sessions` (both forms), `GET /api/v1/agents/sessions/{id}` and the `session` of a messages page carry `bot` on a row whose source is an Orca bot (#41188). `title` is the bot's name, `previewText` its Home Chat's newest reply as one plain line, `rankTimeMs` its last turn's time:
+
+```json
+"bot": {
+  "machineId": "studio",
+  "machineName": "Studio",
+  "sessionId": "6f1c…",
+  "agent": "claude",
+  "agentLabel": "Antigravity",
+  "purpose": "Reviews pull requests",
+  "status": "needs_you",
+  "needsYou": 1,
+  "openItems": 3,
+  "ask": "Merge the fix today?"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `machineId`, `machineName` | the computer the bot runs on; the name is left out when unknown |
+| `sessionId` | the session on that computer that is the bot's open Home Chat: a client opens `machineId` + `sessionId` as any Agent's chat. Left out while no list has it (its computer does not run the Orca engine, say): the client then shows the row's own messages |
+| `agent`, `agentLabel` | as `agent` / `agent_label` on a session: what the Home Chat runs, and its name for an Agent the apps do not know |
+| `purpose` | what the bot is for, one plain line; left out when it says nothing |
+| `status` | what it is doing, a closed set (`proto.BotStatus`) the server decides, the first that holds: `unavailable` (its computer is offline, its Orca cannot be reached, or it has no chat open), `needs_you` (an item waits on the user, or one of its chats waits for an approval or an answer), `working` (one of its chats works, a run it started by itself included), `paused`, `idle`. A client shows a value it does not know as `idle` |
+| `needsYou`, `openItems` | how many of its items wait on the user, and how many are not finished |
+| `ask` | the newest question that waits, one plain line; only while `needsYou` > 0 |
+
+Clients never work any of this out themselves. `bot` is absent on every other row and from an older server; clients then behave as before it. An extension's source cannot set it: it is not among the fields of `agentsrc.sessions`. When something in a bot's row changes, the apps get `{"type":"agents","session_ids":["<its id>"]}` for that bot alone. An older node answers its roster without the new facts: `sessionId`, `agentLabel` and `ask` are then left out, there is no `previewText`, and `status` is never `working`.
 
 ## Personal Agent list preferences
 
