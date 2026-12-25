@@ -749,7 +749,7 @@ func TestVisitorRefusesDisallowedOperationsAndLogsUnisolatedRuntimes(t *testing.
 // it starts the visitor session anyway, persists visitor=true, logs one clear line naming the session
 // and runtime ("visitor session runs without isolation: runtime pac has none"), and still hides & refuses
 // memory_read / memory_write MCP tools for visitor sessions while keeping owner parity.
-func TestVisitorUnisolatedCompanionStartsLogsAndBlocksMemoryTools(t *testing.T) {
+func TestVisitorUnisolatedCompanionRefusesStartsAndBlocksMemoryTools(t *testing.T) {
 	const (
 		visSess   = "pac-vis-1"
 		ownerSess = "pac-own-1"
@@ -814,50 +814,32 @@ func TestVisitorUnisolatedCompanionStartsLogsAndBlocksMemoryTools(t *testing.T) 
 		},
 	})
 
-	// 1. Visitor assistant.send and session.start targeting an unisolated companion runtime SUCCEED
-	// (no runtime-kind refusal), persist visitor=true, and log the unisolated runtime warning line.
-	asstRaw, err := h.call("assistant.send", map[string]any{
-		"cwd": assistantCwd, "launcher": "pac", "text": "hello", "visitor": true, "origin_known": true,
-	})
-	if err != nil {
-		t.Fatalf("visitor assistant.send on unisolated companion failed: %v", err)
-	}
-	var asstRes struct {
-		SessionID string `json:"session_id"`
-	}
-	_ = json.Unmarshal(asstRaw, &asstRes)
-	if asstRes.SessionID == "" {
-		t.Fatalf("visitor assistant.send returned empty session_id: %s", string(asstRaw))
-	}
-	if !strings.Contains(string(h.state(asstRes.SessionID)), `"visitor":true`) {
-		t.Fatalf("unisolated companion visitor session %s missing persisted visitor=true: %s", asstRes.SessionID, string(h.state(asstRes.SessionID)))
-	}
-	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+asstRes.SessionID+")") {
-		t.Fatalf("node logs missing unisolated visitor warning for %s:\n%s", asstRes.SessionID, h.logs())
-	}
-
-	agentRaw, err := h.call("session.start", map[string]any{
-		"cwd": h.cwd, "launcher": "pac", "prompt": "hello", "visitor": true,
-	})
-	if err != nil {
-		t.Fatalf("visitor session.start on unisolated companion failed: %v", err)
-	}
-	var agentRes struct {
-		SessionID string `json:"session_id"`
-		Session   struct {
-			SessionID string `json:"session_id"`
-		} `json:"session"`
-	}
-	_ = json.Unmarshal(agentRaw, &agentRes)
-	agentSID := agentRes.SessionID
-	if agentSID == "" {
-		agentSID = agentRes.Session.SessionID
-	}
-	if agentSID == "" {
-		t.Fatalf("visitor session.start returned empty session_id: %s", string(agentRaw))
-	}
-	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+agentSID+")") {
-		t.Fatalf("node logs missing unisolated visitor warning for agent %s:\n%s", agentSID, h.logs())
+	// 1. A visitor's start that does not name the companion is refused, saying why, and the companion is not asked. The
+	// owner's starts there go on.
+	for method, p := range map[string]map[string]any{
+		"assistant.send": {"cwd": assistantCwd, "launcher": "pac", "text": "hello", "origin_known": true},
+		"session.start":  {"cwd": h.cwd, "launcher": "pac", "prompt": "hello"},
+	} {
+		p["visitor"] = true
+		_, err := h.call(method, p)
+		if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != "visitor_unsupported" || !strings.Contains(re.Message, "nothing was started") {
+			t.Errorf("a visitor's %s on a companion it does not name: %v", method, err)
+		}
+		rtMu.Lock()
+		if startCalls != 0 {
+			t.Errorf("the companion was asked for a visitor's %s", method)
+		}
+		rtMu.Unlock()
+		delete(p, "visitor")
+		if _, err := h.call(method, p); err != nil {
+			t.Errorf("the owner's %s on the companion: %v", method, err)
+		}
+		rtMu.Lock()
+		if startCalls != 1 {
+			t.Errorf("the companion was asked %d times for the owner's %s", startCalls, method)
+		}
+		startCalls = 0
+		rtMu.Unlock()
 	}
 
 	// 2. Memory tools (memory_read / memory_write) are hidden & refused for visitor sessions,
@@ -1566,8 +1548,8 @@ func TestVisitorAgyAgentStartSendAndResumeIsolated(t *testing.T) {
 	assertIsolated("post-reload agy visitor Agent session.send", postSends[0])
 }
 
-// MF-2: when a runtime answers a visitor start under an existing owner session_id, the node must
-// refuse with visitor_session_mismatch and never mark the owner's session as a visitor.
+// A visitor's start that does not name the runtime is refused before a runtime that would answer it as the owner's session
+// is asked, and that session stays the owner's. (TestAVisitorsStartAnsweredUnderAnotherIDIsStopped has one that names it.)
 func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T) {
 	const own = "pac-own-mf2"
 	first := newVisitorNodeHarness(t, "", nil)
@@ -1587,6 +1569,7 @@ func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T
 			peer := rpc.New("pac", conn)
 			peer.OnRequest = func(_ context.Context, m string, _ json.RawMessage) (any, error) {
 				if m == "session.start" {
+					t.Error("the runtime was asked")
 					return map[string]any{"session": proto.Session{SessionID: own, Agent: "pac", Cwd: asst, Status: proto.StatusIdle}}, nil
 				}
 				return map[string]any{"ok": true}, nil
@@ -1612,8 +1595,8 @@ func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T
 			}
 			_, err = h.call(method, params)
 			var re *rpc.Error
-			if !errors.As(err, &re) || re.Code != "visitor_session_mismatch" {
-				t.Fatalf("%s answered under owner session err = %v, want visitor_session_mismatch", method, err)
+			if !errors.As(err, &re) || re.Code != "visitor_unsupported" {
+				t.Fatalf("%s naming no runtime err = %v, want visitor_unsupported", method, err)
 			}
 			if st := string(h.state(own)); strings.Contains(st, `"visitor":true`) {
 				t.Fatalf("%s permanently marked owner session %s as visitor: %s", method, own, st)

@@ -36,6 +36,8 @@ type visitorStarts struct {
 	mu      sync.Mutex
 	loaded  bool
 	pending map[string]*visitorBinding
+	unsent  map[string]string // the root a session was kept for, by its id, when the start of it reached no computer (notSent)
+	asked   map[string]bool   // the sessions kept for a start that its computer is asked for now (FirstMessage, until EndStart)
 	book    map[string]string // the root of the visitor's tree, by session id
 	read    bool              // the owner's book was read (readOwners)
 	ownerBook
@@ -126,13 +128,66 @@ func made[K comparable, V any](m *map[K]V) map[K]V {
 	return *m
 }
 
-// give notes id as given to a start now; gave says whether it was, within givenFor.
-func (b *visitorStarts) give(h Host, id string) (reserved bool) {
+// give notes id as given to a start now; gave says whether it was, within givenFor. For a visitor's start an earlier note
+// stays as it is (reserved), and giveBack takes back its own when nothing was sent.
+func (b *visitorStarts) give(h Host, id string, visitors bool) (at time.Time, reserved bool) {
 	b.owners(h, func(now time.Time) bool {
-		reserved = now.Sub(b.Given[id]) <= givenFor || now.Sub(b.Stopped[id]) <= givenFor
-		return b.noteGiven(now, id)
+		at, reserved = now, now.Sub(b.Given[id]) <= givenFor || now.Sub(b.Stopped[id]) <= givenFor
+		return !(visitors && reserved) && b.noteGiven(now, id)
 	})
-	return reserved
+	return at, reserved
+}
+
+func (b *visitorStarts) giveBack(h Host, id string, at time.Time) {
+	b.owners(h, func(time.Time) bool {
+		mine := b.Given[id].Equal(at) // else another start was given it since
+		if mine {
+			delete(b.Given, id)
+		}
+		return mine
+	})
+}
+
+// EndStart runs on every return from the manager's call that made the start p of method, kept for root (KeepStart), also when
+// it was refused on the way to its computer.
+func (s *Service) EndStart(root, method string, p map[string]any) {
+	s.EndBinding(p)
+	key, _ := startIDField(method)
+	id, b := stringField(p, key), &s.starts
+	b.mu.Lock()
+	asked := b.asked[id]
+	delete(b.asked, id)
+	b.mu.Unlock()
+	if !asked {
+		s.notSent(root, method, p)
+	}
+}
+
+// asks notes that the computer is asked for the start p of method now, when it is a visitor's.
+func (b *visitorStarts) asks(method string, params any) {
+	p, _ := params.(map[string]any)
+	key, _ := startIDField(method)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id := stringField(p, key); codexStartMethod(method) && b.book[id] != "" {
+		made(&b.asked)[id] = true
+	}
+}
+
+// notSent notes that the start p of method, kept for root, reached no computer: it may be made again under its id, for root
+// alone.
+func (s *Service) notSent(root, method string, p map[string]any) {
+	key, _ := startIDField(method)
+	id, b := stringField(p, key), &s.starts
+	b.owners(s.host, func(time.Time) bool {
+		if root == "" || b.book[id] != root {
+			return false
+		}
+		made(&b.unsent)[id] = root
+		_, noted := b.Given[id]
+		delete(b.Given, id)
+		return noted
+	})
 }
 
 func (b *ownerBook) noteGiven(now time.Time, id string) bool {
@@ -266,15 +321,25 @@ func startIDField(method string) (key string, agentStart bool) {
 // recorded), for its answer (KeepAnswer); while what its computer lists there, or its to-dos, cannot be read it is not
 // sent. The id any start is given is noted too, so no visitor's start answered under another start's id is kept as theirs;
 // and an owner's start (root "") is noted as under way on machine until it answers, under the id it answers (the func
-// answered: KeepAnswer), or until the func is answered "" (its call returned: a start not sent, or answered).
+// answered: KeepAnswer), or until the func is answered "" (its call returned: a start not sent, or answered). A start
+// refused here was not sent, so its id is free again.
 func (s *Service) KeepStart(ctx context.Context, root, from, machine, method string, p map[string]any,
 	runs func(ctx context.Context, machine, launcher string) (agent, engine string, ownID bool),
-	before func(ctx context.Context, machine string) (func(id string) (bool, error), error)) (string, func(string) (bool, error), error) {
+	before func(ctx context.Context, machine string) (func(id string) (bool, error), error)) (_ string, _ func(string) (bool, error), refusal error) {
 	delete(p, "visitor_bind")
 	delete(p, "visitor_runtime")
 	key, agentStart := startIDField(method)
 	id, _ := p[key].(string)
-	reserved := id != "" && (root == "" || !piLauncher(p)) && s.starts.give(s.host, id)
+	reserved := false
+	if id != "" && (root == "" || !piLauncher(p)) {
+		asked, at := id, time.Time{}
+		at, reserved = s.starts.give(s.host, asked, root != "")
+		defer func() {
+			if refusal != nil && !reserved {
+				s.starts.giveBack(s.host, asked, at)
+			}
+		}()
+	}
 	if resume, _ := p["resume_session_id"].(string); resume != "" || p["guest"] != nil {
 		return "", nil, nil
 	} else if root == "" { // the owner's: under way on machine until it answers (KeepAnswer), or is not sent ("")
@@ -433,6 +498,9 @@ func (s *Service) KeepAnswer(ctx context.Context, root, machine, method string, 
 				"was %s; nothing of it is yours: start it again", id, map[bool]string{true: "stopped", false: "kept as theirs"}[stopped])
 		}
 		return res, err
+	}
+	if err != nil && callerror.StartNotSent(err) {
+		s.notSent(root, method, p)
 	}
 	if key, _ := p["visitor_bind"].(string); key != "" {
 		if err != nil {
@@ -601,7 +669,8 @@ func (s *Service) Starting(machine, method string) func(res *json.RawMessage, er
 // for a restart, which a waiting row is not (its node refuses it), and begins no thread.
 var firstMessageMethods = map[string]bool{assistantwire.DeviceSessionSend: true, assistantwire.DeviceSessionSendOnce: true, "session.a2a.send": true}
 
-// FirstMessage is call(), the manager's own send of method on machine (params, read as StartRequest reads a start; a
+// FirstMessage is call(), the manager's own send of method on machine (params, read as StartRequest reads a start, which it
+// notes as asked for: EndStart; a
 // message: firstMessageMethods). One to a waiting row (listed: the row its computer lists under that id;
 // proto.Session.AwaitingFirstMessage, a Codex opened with no first message) begins a thread under an id its node picks,
 // so it is an owner's start under way there, as KeepStart notes the manager's own, whoever's conversation sends it (an
@@ -612,6 +681,7 @@ var firstMessageMethods = map[string]bool{assistantwire.DeviceSessionSend: true,
 // start's answer meanwhile is logged: the message went in, so its caller keeps the answer.
 func (s *Service) FirstMessage(machine, method string, params any, listed func(machine, id string) (proto.Session, bool),
 	call func() (json.RawMessage, error)) (json.RawMessage, error) {
+	s.starts.asks(method, params)
 	id := ""
 	if firstMessageMethods[method] {
 		id, _ = s.StartRequest(params, true)["session_id"].(string)
@@ -688,7 +758,7 @@ func (s *Service) OwnerLinked(p assistantwire.TodoLinkParams) {
 	if p.SessionID != "" && (p.Started || p.Start != "") {
 		s.hubAnswered(p.MachineID, p.Start, p.SessionID)
 	} else if p.SessionID != "" {
-		s.starts.give(s.host, p.SessionID)
+		s.starts.give(s.host, p.SessionID, false)
 	}
 }
 
@@ -981,6 +1051,8 @@ func (b *visitorStarts) keep(ctx context.Context, h Host, root, session string) 
 			b.book[session] = previous
 		}
 		b.loaded = false // read again
+	} else {
+		delete(b.unsent, session)
 	}
 	return err
 }
