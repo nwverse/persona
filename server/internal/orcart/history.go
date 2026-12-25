@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 )
 
 // HistoryCursor is Orca's journal cursor. Its epoch prevents a cursor from an older journal incarnation being used.
@@ -13,41 +15,12 @@ type HistoryCursor struct {
 	Sequence int64  `json:"sequence"`
 }
 
-// JournalBlock is the safe, known part of a journal block Persona can project into a personal-Agent message: text, a
-// tool call (name, input, callId) and its result (output, isError), an image (path or url).
-type JournalBlock struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text,omitempty"`
-	Name    string          `json:"name,omitempty"`
-	State   string          `json:"state,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Input   json.RawMessage `json:"input,omitempty"`
-	Output  string          `json:"output,omitempty"`
-	CallID  string          `json:"callId,omitempty"`
-	IsError bool            `json:"isError,omitempty"`
-	Path    string          `json:"path,omitempty"`
-	URL     string          `json:"url,omitempty"`
-}
-
-// JournalBody is a journal item's body. Message bodies carry role (user, assistant, reasoning, tool) and blocks; a
-// status carries its text and tone (info, warning, error); other kinds remain identifiable.
-type JournalBody struct {
-	Kind   string         `json:"kind"`
-	Role   string         `json:"role,omitempty"`
-	Blocks []JournalBlock `json:"blocks,omitempty"`
-	Text   string         `json:"text,omitempty"`
-	Tone   string         `json:"tone,omitempty"`
-}
-
-// JournalItem is one stable Orca history row.
-type JournalItem struct {
-	ItemID        string      `json:"itemId"`
-	Revision      int64       `json:"revision"`
-	Sequence      int64       `json:"sequence"`
-	SequenceIndex int64       `json:"sequenceIndex,omitempty"`
-	ObservedAt    int64       `json:"observedAt"`
-	Body          JournalBody `json:"body"`
-}
+// The journal's rows (journalwire): messages, tool calls, file changes and Orca's own notes.
+type (
+	JournalItem  = journalwire.JournalItem
+	JournalBody  = journalwire.JournalBody
+	JournalBlock = journalwire.JournalBlock
+)
 
 // HistoryPage is agentSession.history's journal page, with the older-page cursor encoded for Persona's HTTP API.
 type HistoryPage struct {
@@ -61,6 +34,9 @@ type HistoryPage struct {
 	NextCursor string        `json:"-"`
 	// Live is the journal's newest sequence (its liveCursor, else the newest item's; 0 for an empty journal).
 	Live int64 `json:"-"`
+	// Next is where the next page of the same direction goes on from: the sequence an "after" page read up to, or the
+	// oldest row of the others.
+	Next int64 `json:"-"`
 }
 
 func encodeHistoryCursor(c HistoryCursor) string {
@@ -110,8 +86,20 @@ func historyErr(r *historyRefusal) error {
 	return fmt.Errorf("orca history: unavailable")
 }
 
+// Why an "after" page could not go on from its cursor (Error.Code of Journal). Orca keeps what happened in a journal
+// for a day and for its newest 4,096 events: an older cursor is compacted (or finds a gap), and one of another epoch,
+// or past the journal's end, is no place in this journal.
+const (
+	ResetCompacted    = "cursor_compacted"
+	ResetGap          = "journal_gap"
+	ResetAhead        = "cursor_ahead"
+	ResetEpochChanged = "epoch_changed"
+)
+
 // Journal reads one page of agentSession.history: direction "tail" (the newest limit items, no cursor), "before" (the
-// items before cursor) or "after" (the items written or revised after cursor, a catch-up). limit is 1–200.
+// items before cursor) or "after" (the items written or revised after cursor, a catch-up; each as it is now, in its
+// first place). limit is 1–200; Orca counts the rows of the chat's own agent by it, its subagents' come on top. An
+// "after" page Orca cannot give is an Error with a Reset code.
 func (c *Client) Journal(ctx context.Context, sessionID, direction string, cursor *HistoryCursor, limit int) (*HistoryPage, error) {
 	if sessionID == "" {
 		return nil, fmt.Errorf("orca history: session id is required")
@@ -126,6 +114,7 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 	var res struct {
 		OK      bool            `json:"ok"`
 		Refusal *historyRefusal `json:"refusal"`
+		Reset   string          `json:"reset"`
 		Page    struct {
 			SessionID string        `json:"sessionId"`
 			Epoch     string        `json:"epoch"`
@@ -144,6 +133,9 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 		return nil, err
 	}
 	if !res.OK {
+		if res.Reset != "" {
+			return nil, &Error{Method: "agentSession.history", Code: res.Reset}
+		}
 		return nil, historyErr(res.Refusal)
 	}
 	p := &HistoryPage{SessionID: res.Page.SessionID, Epoch: res.Page.Epoch, Fence: res.Page.Fence, Working: res.Page.Working,
@@ -151,8 +143,11 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 	if p.Items == nil {
 		p.Items = []JournalItem{}
 	}
-	if p.HasOlder && res.Page.Window.NextCursor != nil {
-		p.NextCursor = encodeHistoryCursor(*res.Page.Window.NextCursor)
+	if next := res.Page.Window.NextCursor; next != nil {
+		p.Next = next.Sequence
+		if p.HasOlder {
+			p.NextCursor = encodeHistoryCursor(*next)
+		}
 	}
 	if lc := res.Page.LiveCursor; lc != nil && lc.Epoch == p.Epoch {
 		p.Live = lc.Sequence
@@ -161,4 +156,19 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 		p.Live = max(p.Live, it.Sequence)
 	}
 	return p, nil
+}
+
+// JournalRow reads one row whole (agentSession.item, 1.4.272 and later): what a page cut (JournalItem.Shortened) is
+// there. Nil when the journal has no such row any more.
+func (c *Client) JournalRow(ctx context.Context, sessionID, itemID string) (*JournalItem, error) {
+	if sessionID == "" || itemID == "" {
+		return nil, fmt.Errorf("orca journal row: session and row ids are required")
+	}
+	var res struct {
+		Item *JournalItem `json:"item"`
+	}
+	if err := c.Call(ctx, HistoryTimeout, "agentSession.item", map[string]any{"sessionId": sessionID, "itemId": itemID}, &res); err != nil {
+		return nil, err
+	}
+	return res.Item, nil
 }
