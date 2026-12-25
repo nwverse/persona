@@ -198,6 +198,15 @@ func TestTUIOwnerResendAfterCancelled(t *testing.T) {
 		f.want(f.recover(true), "replay one")
 		f.queue(line, true)
 	})
+	t.Run("the same after an unconfirmed one", func(t *testing.T) {
+		f := newInputFixture(t)
+		f.queue(f.accept("one"), false)
+		f.want(f.recover(false), "unconfirmed one")
+		f.reports("unconfirmed one")
+		line := again(f)
+		f.want(f.recover(true), "replay one")
+		f.queue(line, true)
+	})
 	for _, typed := range []bool{true, false} {
 		t.Run("stopped as well", func(t *testing.T) {
 			f := cancelled(t, "removal", true)
