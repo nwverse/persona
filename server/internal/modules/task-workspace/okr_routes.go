@@ -17,10 +17,31 @@ func okrRoutes(store *okrStore) []workspaceRoute {
 			if err != nil {
 				return okrwire.Board{}, err
 			}
-			return store.board(r.Context(), okrwire.DirectionQuery{
+			query := r.URL.Query()
+			board, err := store.board(r.Context(), okrwire.DirectionQuery{
 				DirectionID: direction,
-				TenureID:    okrwire.TenureID(r.URL.Query().Get("tenure_id")),
+				TenureID:    okrwire.TenureID(query.Get("tenure_id")),
 			})
+			if err != nil {
+				return okrwire.Board{}, err
+			}
+			// The read-only ContextView is opt-in so the default board response and every Guidance context stay
+			// compact and never carry raw fact rows. Pagination metadata only exists on this explicit read.
+			if presentationEnabled(query.Get("presentation"), query.Get("view")) {
+				page := 1
+				if raw := query.Get("page"); raw != "" {
+					parsed, parseErr := strconv.Atoi(raw)
+					if parseErr != nil || parsed < 1 {
+						return okrwire.Board{}, okrInvalidf("page must be a positive integer")
+					}
+					page = parsed
+				}
+				observationID := query.Get("observation_id")
+				if err := store.attachPresentation(r.Context(), &board, observationID, page); err != nil {
+					return okrwire.Board{}, err
+				}
+			}
+			return board, nil
 		})},
 		{"POST", "/okr/directions/{id}/cycles", serveWorkspaceBody(store, okrCycleBodyLimit, func(r *http.Request, in okrwire.CycleSaveRequest) (okrwire.CycleSaveResult, error) {
 			direction, err := okrPathDirection(r, in.DirectionID)

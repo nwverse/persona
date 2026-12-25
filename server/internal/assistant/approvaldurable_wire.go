@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
@@ -60,32 +61,35 @@ func (s *Service) approvalDurable() *approvaldurable.Component {
 // updatePreparedApprovalExpiry moves the deadline of pending card p's durable prepared approval, in its stored row
 // (the component's SaveExpiry) and then in the card. It does nothing for a card without one.
 func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, deadline time.Time) error {
-	s.fleet.mu.Lock()
-	if p == nil || p.prepared == nil || p.prepared.Durable == nil {
-		s.fleet.mu.Unlock()
+	var (
+		d  approvalops.Durable
+		ix proto.Interaction
+		ok bool
+	)
+	s.fleet.withLock(func() {
+		if p != nil && p.prepared != nil && p.prepared.Durable != nil {
+			d, ix, ok = *p.prepared.Durable, fleetstate.CloneInteraction(p.ix), true
+		}
+	})
+	if !ok {
 		return nil
 	}
-	d := *p.prepared.Durable
-	ix := p.ix
-	s.fleet.mu.Unlock()
 
 	updated, err := s.approvalDurable().SaveExpiry(ctx, ix, d, deadline)
 	if updated == nil || err != nil {
 		return err
 	}
-	s.fleet.mu.Lock()
-	if p.prepared != nil && p.prepared.Durable != nil {
-		p.prepared.Durable = updated
-	}
-	s.fleet.mu.Unlock()
+	s.fleet.withLock(func() {
+		if p.prepared != nil && p.prepared.Durable != nil {
+			p.prepared.Durable = updated
+		}
+	})
 	return nil
 }
 
 func (s *Service) ownsDurableWaiting(entry approvaldurable.JournalEntry) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[entry.ID]
-	return p != nil && p.prepared != nil && p.prepared.Durable != nil && p.prepared.Waiting && entry.MatchesStored(p.ix)
+	v, ok := s.fleet.cardView(entry.ID)
+	return ok && v.PreparedDurable() && v.PreparedWaiting() && entry.MatchesStored(v.Ix())
 }
 
 // retainDurableWaiting says whether the journal's waiting durable card entry is still to be kept after a restart
@@ -346,13 +350,11 @@ func (h approvaldurableHost) HubKeepsSettings() bool {
 }
 
 func (h approvaldurableHost) LivePreparedCreatedAt(id string) (time.Time, bool) {
-	h.s.fleet.mu.Lock()
-	defer h.s.fleet.mu.Unlock()
-	p := h.s.fleet.interactions[id]
-	if p == nil || p.prepared == nil || p.prepared.Durable == nil {
+	v, ok := h.s.fleet.cardView(id)
+	if !ok || !v.PreparedDurable() {
 		return time.Time{}, false
 	}
-	return p.ix.CreatedAt, true
+	return v.Ix().CreatedAt, true
 }
 
 func (h approvaldurableHost) RecordEnd(ix proto.Interaction, status string, r *proto.Resolution) error {
@@ -428,9 +430,10 @@ func (p journalFlowPort) ReconcileInterrupted(ctx context.Context) {
 
 func (p journalFlowPort) HistoryTimeout() time.Duration { return historyTimeout }
 
-// clarifyPort is the root's side of approvaldurable.ClarifyPort: it forwards
-// the clarification flow's fleet lock/identity and journal/deadline/notification
-// effects to the Service. Like journalFlowPort it holds platform.Base as a field.
+// clarifyPort is the root's side of approvaldurable.ClarifyPort: it keeps
+// fleet.mu strictly encapsulated behind WithFleet and forwards the
+// journal/deadline/notification effects to the Service. Like journalFlowPort it
+// holds platform.Base as a field.
 type clarifyPort struct {
 	platform.Base
 	s *Service
@@ -442,28 +445,82 @@ func clarifyPortFor(s *Service) approvaldurable.ClarifyPort {
 	return clarifyPort{Base: s, s: s}
 }
 
-func (p clarifyPort) FleetLock()   { p.s.fleet.mu.Lock() }
-func (p clarifyPort) FleetUnlock() { p.s.fleet.mu.Unlock() }
+// fleetTx implements approvaldurable.FleetTx while fleet.mu is held inside
+// clarifyPort.WithFleet.
+type fleetTx struct {
+	s *Service
+}
 
-func (p clarifyPort) CardByID(id string) approvaldurable.ClarifyCard {
-	pc := p.s.fleet.interactions[id]
+func (p clarifyPort) WithFleet(fn func(approvaldurable.FleetTx)) {
+	p.s.fleet.withLock(func() {
+		fn(fleetTx{s: p.s})
+	})
+}
+
+func (tx fleetTx) CardByID(id string) approvaldurable.ClarifyCard {
+	pc := tx.s.fleet.cardByIDLocked(id)
 	if pc == nil {
 		return nil
 	}
 	return pc
 }
 
-func (p clarifyPort) CardCurrent(card approvaldurable.ClarifyCard) bool {
+func (tx fleetTx) CardCurrent(card approvaldurable.ClarifyCard) bool {
 	pc, ok := card.(*pending)
 	if !ok {
 		return false
 	}
-	return p.s.fleet.interactions[pc.ix.ID] == pc
+	return tx.s.fleet.isCurrentCardLocked(pc)
+}
+
+func (tx fleetTx) PrevWorking(machine, session string) bool {
+	prev := tx.s.fleet.prev[machine][session]
+	return prev.Status == proto.StatusWorking || prev.WorkingBeforeUnknown
+}
+
+func (tx fleetTx) SessionCards(session string, visit func(approvaldurable.ClarifyCard)) {
+	for _, pc := range tx.s.fleet.interactions {
+		if pc.prepared != nil && pc.ix.SessionID == session {
+			visit(pc)
+		}
+	}
+}
+
+func (tx fleetTx) TurnCards(machine, session string, visit func(approvaldurable.ClarifyCard)) {
+	for _, pc := range tx.s.fleet.interactions {
+		if pc.prepared != nil && pc.ix.MachineID == machine && pc.ix.SessionID == session {
+			visit(pc)
+		}
+	}
+}
+
+func (tx fleetTx) Orphan(card approvaldurable.ClarifyCard) bool {
+	pc, ok := card.(*pending)
+	if !ok {
+		return false
+	}
+	return tx.s.orphanLocked(pc)
+}
+
+func (tx fleetTx) ArmStaleTimer(card approvaldurable.ClarifyCard) {
+	pc, ok := card.(*pending)
+	if !ok {
+		return
+	}
+	tx.s.armPreparedStaleTimerLocked(pc)
+}
+
+func (tx fleetTx) InstallRecoveredPrepared(card approvaldurable.ClarifyCard, a *approvaldurable.Prepared) {
+	if pc, ok := card.(*pending); ok {
+		pc.prepared = a
+	}
 }
 
 func (p clarifyPort) WaitingWindow() time.Duration { return approvalWaitingWindow }
 
 func (p clarifyPort) InitialWait() time.Duration { return approvalInitialWait }
+
+func (p clarifyPort) PauseBudget() time.Duration { return clarificationPauseBudget }
 
 func (p clarifyPort) PersistentOwnerProposal(ix proto.Interaction) bool {
 	return persistentOwnerProposal(ix)
@@ -493,28 +550,12 @@ func (p clarifyPort) JournalAborted(ctx context.Context, ix proto.Interaction) {
 	p.s.approvals.Aborted(journalPort(p.s), ctx, ix)
 }
 
-func (p clarifyPort) OrphanLocked(card approvaldurable.ClarifyCard) bool {
-	pc, ok := card.(*pending)
-	if !ok {
-		return false
-	}
-	return p.s.orphanLocked(pc)
-}
-
 func (p clarifyPort) EndPreparedIf(card approvaldurable.ClarifyCard, status, reason, text string, guard func(*approvaldurable.Prepared) bool) bool {
 	pc, ok := card.(*pending)
 	if !ok {
 		return false
 	}
 	return resolveFlow.EndPreparedIfBy(resolvePortFor(p.s), pc, status, reason, text, guard, "")
-}
-
-func (p clarifyPort) ArmStaleTimer(card approvaldurable.ClarifyCard) {
-	pc, ok := card.(*pending)
-	if !ok {
-		return
-	}
-	p.s.armPreparedStaleTimerLocked(pc)
 }
 
 func (p clarifyPort) ShowCard(ix proto.Interaction) { p.s.show(ix) }
@@ -537,46 +578,11 @@ func (p clarifyPort) JustMeSent(machine, session string) {
 	p.s.meetingHooks().JustMeSent(machine, session)
 }
 
-func (p clarifyPort) PausePreparedLocked(card approvaldurable.ClarifyCard) bool {
-	return clarifyFlow.PauseLocked(p, card, clarificationPauseBudget)
-}
-
-func (p clarifyPort) ResumePreparedLocked(card approvaldurable.ClarifyCard) (proto.Interaction, bool) {
-	return clarifyFlow.ResumeLocked(p, card)
-}
-
-func (p clarifyPort) PrevWorking(machine, session string) bool {
-	prev := p.s.fleet.prev[machine][session]
-	return prev.Status == proto.StatusWorking || prev.WorkingBeforeUnknown
-}
-
 func (p clarifyPort) SameMachine(a, b string) bool { return p.s.sameMachine(a, b) }
-
-func (p clarifyPort) SessionCardsLocked(session string, visit func(approvaldurable.ClarifyCard)) {
-	p.s.fleet.mu.Lock()
-	defer p.s.fleet.mu.Unlock()
-	for _, pc := range p.s.fleet.interactions {
-		if pc.prepared == nil || pc.ix.SessionID != session {
-			continue
-		}
-		visit(pc)
-	}
-}
 
 func (p clarifyPort) RandomHex(n int) string { return randomHex(n) }
 
 func (p clarifyPort) RelayInDoubt(err error) bool { return relayInDoubt(err) }
-
-func (p clarifyPort) TurnCardsLocked(machine, session string, visit func(approvaldurable.ClarifyCard)) {
-	p.s.fleet.mu.Lock()
-	defer p.s.fleet.mu.Unlock()
-	for _, pc := range p.s.fleet.interactions {
-		if pc.prepared == nil || pc.ix.MachineID != machine || pc.ix.SessionID != session {
-			continue
-		}
-		visit(pc)
-	}
-}
 
 // resolvePort extends clarifyPort with the resolve/terminal effects the moved
 // resolve_flow.go needs. It is a local seam: only the interface literally named
@@ -594,12 +600,6 @@ func resolvePortFor(s *Service) approvaldurable.RecoveryPort {
 func (p resolvePort) Durable() *approvaldurable.Component { return p.s.approvalDurable() }
 
 func (p resolvePort) HistoryTimeout() time.Duration { return historyTimeout }
-
-func (p resolvePort) InstallRecoveredPrepared(card approvaldurable.ClarifyCard, a *approvaldurable.Prepared) {
-	if pc, ok := card.(*pending); ok {
-		pc.prepared = a
-	}
-}
 
 func (p resolvePort) AlreadyAnswered(id, status string, kept proto.Resolution) error {
 	return &answeredJustNow{id: id, status: status, kept: kept}
@@ -713,10 +713,8 @@ func (p replayPort) ReplayStoredOccurrence(ctx context.Context, ix proto.Interac
 }
 
 func (p replayPort) LocalPreparedCard(id string) bool {
-	p.s.fleet.mu.Lock()
-	defer p.s.fleet.mu.Unlock()
-	card := p.s.fleet.interactions[id]
-	return card != nil && (card.local != nil || card.prepared != nil && !card.prepared.Terminal)
+	v, ok := p.s.fleet.cardView(id)
+	return ok && (v.Local() || v.HasPrepared() && !v.PreparedTerminal())
 }
 
 func (p replayPort) ReplayOutcome(id string) (proto.Resolution, bool) {
@@ -991,9 +989,8 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	state := &approvaldurable.Prepared{Op: op, Caller: ctx, Release: make(chan struct{}), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, OneShot: !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID)}
 	_, err := s.waitInteractionPrepared(ctx, s.ownCard(ctx, ix), state)
 	if errors.Is(err, errApprovalClarifying) {
-		s.fleet.mu.Lock()
-		waiting := state.Waiting
-		s.fleet.mu.Unlock()
+		var waiting bool
+		s.fleet.withLock(func() { waiting = state.Waiting })
 		if waiting {
 			return approvalops.Outcome{Clarifying: true, Text: approvalops.WaitingText}, nil
 		}
@@ -1013,9 +1010,8 @@ func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, sessio
 		return false
 	}
 	if err := s.conversationAvailable(ctx, machine, session); err == nil {
-		s.fleet.mu.Lock()
-		_, listed := s.fleet.prev[machine][session]
-		s.fleet.mu.Unlock()
+		var listed bool
+		s.fleet.withLock(func() { _, listed = s.fleet.prev[machine][session] })
 		if !listed {
 			if _, ok := s.session(ctx, machine, session); !ok {
 				return false
@@ -1095,20 +1091,22 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), resolved: make(chan struct{}), prepared: state, deadlineChanged: make(chan struct{}, 1)}
 	var replaced *pending
 	for {
-		s.fleet.mu.Lock()
 		var attempt *approvaldurable.ClarifyAttempt
-		replaced, attempt = s.replaceClarifiedProposalLocked(ix, op.Replacement)
+		s.fleet.withLock(func() {
+			replaced, attempt = s.replaceClarifiedProposalLocked(ix, op.Replacement)
+			if attempt != nil {
+				return
+			}
+			s.fleet.putCardLocked(p)
+			state.DecisionGen++
+			gen := state.DecisionGen
+			state.DecisionTimer = time.AfterFunc(max(0, time.Until(deadline)), func() { clarifyFlow.ExpirePreparedGen(clarifyPortFor(s), p, gen) })
+			s.armPreparedStaleTimerLocked(p)
+		})
 		if attempt != nil {
-			s.fleet.mu.Unlock()
 			<-attempt.Done
 			continue
 		}
-		s.ixMapLocked()[ix.ID] = p
-		state.DecisionGen++
-		gen := state.DecisionGen
-		state.DecisionTimer = time.AfterFunc(max(0, time.Until(deadline)), func() { clarifyFlow.ExpirePreparedGen(clarifyPortFor(s), p, gen) })
-		s.armPreparedStaleTimerLocked(p)
-		s.fleet.mu.Unlock()
 		break
 	}
 	if replaced != nil {
@@ -1116,10 +1114,7 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 	}
 	s.record(ix)
 	releaseAdmission()
-	s.fleet.mu.Lock()
-	stillPending := s.fleet.interactions[ix.ID] == p && !p.claimed && !p.prepared.Terminal
-	s.fleet.mu.Unlock()
-	if stillPending {
+	if v, ok := s.fleet.cardView(ix.ID); ok && s.fleet.isCurrentCard(p) && v.StillPending() {
 		s.announce(ix)
 		s.armPendingReminder(ix)
 	}
@@ -1159,16 +1154,20 @@ func (s *Service) refreshPreparedStaleness(p *pending) {
 	if p == nil {
 		return
 	}
-	s.fleet.mu.Lock()
-	a := p.prepared
-	if a == nil || a.Terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p {
-		s.fleet.mu.Unlock()
-		return
+	var (
+		ix proto.Interaction
+		ok bool
+	)
+	s.fleet.withLock(func() {
+		if a := p.prepared; a == nil || a.Terminal || p.claimed || !s.fleet.isCurrentCardLocked(p) {
+			return
+		}
+		ix, ok = fleetstate.CloneInteraction(p.displayInteraction()), true
+		s.armPreparedStaleTimerLocked(p)
+	})
+	if ok {
+		s.show(ix)
 	}
-	ix := p.displayInteraction()
-	s.armPreparedStaleTimerLocked(p)
-	s.fleet.mu.Unlock()
-	s.show(ix)
 }
 
 func (s *Service) withPreparedStaleness(ix proto.Interaction) proto.Interaction {
@@ -1198,10 +1197,8 @@ func clarifyingCardOf(ctx context.Context) string {
 	return id
 }
 
-// The pause/resume/arm-budget locked transitions moved to
-// approvaldurable/pause_flow.go (#34788); the clarifyPort adapters call them
-// with the root's mutable clarificationPauseBudget so white-box budget tests
-// keep overriding the window.
+// Pause/resume/arm-budget transitions live in approvaldurable/pause_flow.go
+// (#34788) and read clarificationPauseBudget through clarifyPort.PauseBudget.
 
 // clarifySendHandle keeps the wire params (a root map) and the optional Feishu
 // run on the root side of the durable ClarifySend seam.
@@ -1321,9 +1318,8 @@ func (s *Service) detachedApproval(ctx context.Context, ix proto.Interaction) *a
 		Denied:     "The owner denied this command. Nothing was executed. Do not retry it or create another approval for the same call.",
 		Unanswered: "The approval ended without an owner Allow. Nothing was executed; do not retry unless the owner asks.",
 		Apply: func(applyCtx context.Context, r proto.Resolution) (string, error) {
-			s.fleet.mu.Lock()
-			continued := state.Clarified
-			s.fleet.mu.Unlock()
+			var continued bool
+			s.fleet.withLock(func() { continued = state.Clarified })
 			if !continued {
 				if r.Remembered {
 					return "A newer Always allow covers this exact command through the original hook.", nil
@@ -1356,9 +1352,8 @@ func (s *Service) waitDetachedCard(ctx context.Context, ix proto.Interaction) (p
 	state := s.detachedApproval(ctx, ix)
 	res, err := s.waitInteractionPrepared(ctx, ix, state)
 	if errors.Is(err, errApprovalClarifying) {
-		s.fleet.mu.Lock()
-		waiting := state.Waiting
-		s.fleet.mu.Unlock()
+		var waiting bool
+		s.fleet.withLock(func() { waiting = state.Waiting })
 		if waiting {
 			return cardpolicy.WaitingResolution(ix.ID), nil
 		}
@@ -1614,10 +1609,8 @@ func (s *Service) retainDetachedWaiting(ctx context.Context, entry approvaldurab
 }
 
 func (s *Service) ownsDetachedWaiting(entry approvaldurable.JournalEntry) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[entry.ID]
-	return p != nil && p.prepared != nil && p.prepared.Waiting && entry.MatchesStored(p.ix)
+	v, ok := s.fleet.cardView(entry.ID)
+	return ok && v.HasPrepared() && v.PreparedWaiting() && entry.MatchesStored(v.Ix())
 }
 
 // Display mirrors and the approval explanation route.
@@ -1735,13 +1728,12 @@ func sameDurableApprovalOccurrence(a, b proto.Interaction) bool {
 func (s *Service) recordedApprovalMirrorIntent(ctx context.Context, ix proto.Interaction) (intent bool, at time.Time, found bool) {
 	return approvaldurable.RestoreMirrorIntent(ctx, ix, historyTimeout,
 		func(id string) (proto.Interaction, bool, bool) {
-			s.fleet.mu.Lock()
-			defer s.fleet.mu.Unlock()
-			p := s.fleet.interactions[id]
-			if p == nil {
+			v, ok := s.fleet.cardView(id)
+			if !ok {
 				return proto.Interaction{}, false, false
 			}
-			return p.ix, true, sameApprovalOccurrence(ix, p.ix)
+			cur := v.Ix()
+			return cur, true, sameApprovalOccurrence(ix, cur)
 		}, s.store())
 }
 
@@ -1757,14 +1749,12 @@ func (s *Service) approvalExplanationInput(ctx context.Context, id string, creat
 	if !s.approvalPlainExplainOn(ctx) {
 		return "", nil
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id]
-	if p == nil || p.claimed || !p.told || !p.ix.CreatedAt.Equal(created) {
+	v, ok := s.fleet.cardView(id)
+	if !ok || v.Claimed() || !v.Told() {
 		return "", nil
 	}
-	ix := p.ix
-	if ix.Kind != proto.IxPermission || ix.Private || ix.Secret || len(ix.Fields) != 0 || ix.EditableText != "" {
+	ix := v.Ix()
+	if !ix.CreatedAt.Equal(created) || ix.Kind != proto.IxPermission || ix.Private || ix.Secret || len(ix.Fields) != 0 || ix.EditableText != "" {
 		return "", nil
 	}
 	return ix.ToolName, ix.ToolInput

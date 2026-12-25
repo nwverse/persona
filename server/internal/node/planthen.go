@@ -4,15 +4,18 @@ import (
 	"context"
 	"time"
 
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func planThenOf(mode, then string) string { return secgate.PlanThenOf(mode, then, permissionModes) }
+func planThenOf(mode, then string) string {
+	return secgate.PlanThenOf(mode, then, proto.PermissionModes)
+}
 func planThenFlags(mode, then string) string {
-	return secgate.PlanThenFlags(mode, then, permissionModes)
+	return secgate.PlanThenFlags(mode, then, proto.PermissionModes)
 }
 func (n *Node) isDispatchReadonly(id string) bool {
 	if n.state == nil {
@@ -81,7 +84,7 @@ func (n *Node) resolvePlanApproval(id, from string, ix proto.Interaction, res pr
 	n.clearPlanSelfEntered(id)
 	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(id))
 	if desktop {
-		mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
+		mode = claudedesktop.StartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
 	}
 	if n.peer != nil && res.ModeActor != nil {
 		_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: id, From: from, To: mode, Actor: res.ModeActor})

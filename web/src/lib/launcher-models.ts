@@ -6,6 +6,7 @@
 // What the first screen reads (the reads of launchers and lists, the row an ID picks, the default entry, model names)
 // is in lib/launcher-model-reads.ts and re-exported here.
 import { t } from "../i18n";
+import { agentId, isMarked } from "./agent-kind";
 import { enc } from "./api";
 import { driverEffortLevels, resolveDriver } from "./driver-descriptor";
 import { cleanModelId, validModelId } from "./model-id";
@@ -263,11 +264,14 @@ export function pickerLauncher(chosen: string, followed: ModelBinding): string {
   return p.startsWith("launcher.") ? p.slice("launcher.".length) : "";
 }
 
-/** What the launcher runs: the list's answer, else what the launcher list or descriptor says (Claude Code when empty). */
+/** What the launcher runs: the list's answer, else what the launcher list or descriptor says (Claude Code when empty). One
+ *  this computer doesn't list is told by its own name where that is an agent's ("agy@work" is Antigravity). */
 export function launcherAgent(name: string, launchers: Launcher[], list?: LauncherModels | null): string {
   if (list?.agent) return list.agent;
   const l = launchers.find((x) => x.name === name);
-  return l?.agent_type || l?.agent || l?.driver?.family || "claude";
+  if (l) return l.agent_type || l.agent || l.driver?.family || "claude";
+  const named = agentId(name.split("@", 1)[0]);
+  return isMarked(named) ? named : "claude";
 }
 
 /** A known terminal-compatible CLI takes text with creation. Pin its alias and host together with its kind;

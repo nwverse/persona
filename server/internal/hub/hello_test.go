@@ -69,10 +69,11 @@ func TestHealthReportsCenterOnlyForMeshMember(t *testing.T) {
 			h := newPublicTestHub(t)
 			h.public.id = selfID
 			h.public.port, h.public.fp = 19443, "test-pin"
-			h.mesh.running = tc.meshRunning
+			var g meshGroup
 			if tc.groupCenter != "" {
-				h.mesh.group = meshGroup{Center: tc.groupCenter, Term: 1}
+				g = meshGroup{Center: tc.groupCenter, Term: 1}
 			}
+			h.peerComponent().SetRunningGroup(tc.meshRunning, g)
 			for _, from := range []source{sourceLoopback, sourceLAN, sourcePublic} {
 				rec := httptest.NewRecorder()
 				req := httptest.NewRequest("GET", "/api/v1/health", nil)

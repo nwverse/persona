@@ -648,6 +648,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
 		}
+		replyWakeOmitted := agentwait.ReplyWakeOmitted(a.ReplyWake)
 		replyWake, err := agentwait.ParseReplyWake(a.ReplyWake)
 		if err != nil {
 			return "", err
@@ -719,6 +720,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		var handoff *preparedHandoff
+		if replyWakeOmitted && a.Handoff == nil && self != "" {
+			if resolved, applied := s.resolveSendReplyWake(ctx, self, am.ID, c.SessionID, true, false, c); applied {
+				replyWake = resolved
+			}
+		}
 		if a.Handoff != nil {
 			if replyWake.Mode() != agentwait.ReplyWakeImmediate {
 				return "", errors.New("reply_wake deferred or none is not supported with handoff")
@@ -1120,6 +1126,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
 			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
 				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
+				if note := agentwait.ReceiptNote(replyWake, replyWakeOmitted); note != "" {
+					out += "\n" + note
+				}
 			} else if self != "" {
 				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
@@ -2701,7 +2710,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var badgeCards []proto.Interaction
 	for _, ix := range res.Interactions {
 		if orcaOwnerItemCard(ix) {
-			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
+			continue // the owner answers this themselves; listing its id invites an answer that is refused
 		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
 			continue

@@ -788,14 +788,6 @@ func setCursorHookBuildForTest(fn func(context.Context, string) (string, error))
 	return cursor.SetHookBuildForTest(fn)
 }
 
-func setCursorApprovalWaitForTest(d time.Duration) func() {
-	return cursor.SetApprovalWaitForTest(d)
-}
-
-func setCursorWatchEveryForTest(d time.Duration) func() {
-	return cursor.SetWatchEveryForTest(d)
-}
-
 type fakeACPState struct {
 	UUID    string           `json:"uuid"`
 	Cwd     string           `json:"cwd"`

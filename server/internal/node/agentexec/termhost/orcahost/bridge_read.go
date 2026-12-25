@@ -32,7 +32,7 @@ func (b *Bridge) projectRead(chat orcaChat, row *orcawire.SessionRow) (readTarge
 		return readTarget{}, false
 	}
 	// Never send a local pane key to the manager. A manual reminder also invalidates an earlier receipt.
-	row.RuntimeMarkedUnread = b.activity.MarkedUnread(*a)
+	row.RuntimeMarkedUnread, row.RuntimeReadAt = b.activity.MarkedUnread(*a), b.activity.ReadThrough(*a)
 	id := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%t", b.activityHost, a.PaneKey, a.StateStartedAt, row.RuntimeMarkedUnread))
 	row.RuntimeReadTurn = fmt.Sprintf("%x", id[:16])
 	return readTarget{turn: row.RuntimeReadTurn, host: b.activityHost, pane: a.PaneKey, at: a.StateStartedAt}, true

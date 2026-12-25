@@ -504,11 +504,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	segments := make(logicalhistory.SegmentGenerations)
-	list, known, complete, sourceComplete := logicalhistory.ReadSnapshot(s.devs, machine, nil, true, segments)
+	list, known, complete, sourceListed, sourceComplete := logicalhistory.ReadSnapshotState(s.devs, machine, nil, true, segments)
 	if !known || logicalhistory.PublicationGeneration(s.devs, machine) != generation {
 		return nil, false, false
 	}
-	delivery, ready := f.sent.Delivery(machine, generation, sourceComplete, segments)
+	delivery, ready := f.sent.DeliveryState(machine, generation, sourceListed, sourceComplete, segments, hello.IncompleteSessions)
 	if !ready {
 		return nil, false, false
 	}
@@ -548,7 +548,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
 		return nil, false, false
 	}
-	archivedOK := !apart || f.sent.TellArchived(machine, archived, hide, s.attachArchivedViews, s.hub.Tell)
+	archivedOK := !apart || delivery.TellArchived(archived, hide, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
 	f.shownMu.Lock()
@@ -561,7 +561,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if hello.TodosTold { // an older hub does not ask
 		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
 	}
-	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
+	event, payload := delivery.Prepare(msg, hello.SessionsPatch)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
@@ -676,6 +676,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	cutoffMachine := s.canonical(machine)
 	s.fleet.mu.Lock()
 	counts := map[string]int{}
+	toRead := fleetinventory.CardsToRead{}
 	freshCounts := map[string]int{} // NeedsAnswer cards created after the supersession cutoff
 	waiting := map[string]bool{}
 	asking := map[string]proto.Interaction{} // a session's card: its own before the manager's
@@ -688,6 +689,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			continue
 		}
 		counts[p.ix.SessionID]++
+		toRead.Add(p.ix)
 		cutoff, superseded := cutoffs[[2]string{cutoffMachine, p.ix.SessionID}]
 		stale := superseded && fleetstate.StaleWait(cutoff, fleetstate.EffectiveWaitAt(p.ix.CreatedAt, p.receivedAt))
 		if superseded && !stale {
@@ -735,6 +737,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	for i := range list {
 		list[i].MachineID = machine
 		list[i].PendingInteractions = counts[list[i].SessionID]
+		toRead.Lock(&list[i])
 		cutoff, supersededWait := cutoffs[[2]string{cutoffMachine, list[i].SessionID}]
 		freshCards := freshCounts[list[i].SessionID]
 		if supersededWait {

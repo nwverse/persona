@@ -64,12 +64,7 @@ export interface Sent {
   /** Only the hub's tie finds it: a reload cut its send off before any answer, so an equal message's copy must not hide
    *  that this one may never have gone. */
   idOnly?: boolean;
-  /** What `knownCopies` found when it was sent. */
-  known?: Known[];
 }
-
-/** A message with the same words that the chat already held when one was sent. */
-export type Known = Pick<Seen, "id" | "ts">;
 
 export interface Seen {
   id?: string;
@@ -93,7 +88,6 @@ export function isEcho(sent: Sent, user: Seen): boolean {
   if (user.client_msg_id && sent.id) return user.client_msg_id === sent.id;
   if (sent.idOnly || user.source || user.injected || user.from) return false;
   const at = timeOrNaN(user.ts);
-  if (sent.known?.some((k) => k.ts && user.ts ? timeOrNaN(k.ts) === at : k.id === user.id)) return false;
   const typed = user.text.match(TYPED_IMAGE)?.length ?? 0;
   const slack = typed && sent.unaccepted ? 0 : sent.inDoubt ? 5_000 : CLOCK_SLACK_MS;
   if (!Number.isNaN(at) && at < sent.at - slack) return false;
@@ -106,13 +100,6 @@ export function isEcho(sent: Sent, user: Seen): boolean {
   // only pictures: the transcript's copy has no words either
   if (!normalizeWords(sent.text)) return sent.images.length > 0 && !normalizeWords(user.text);
   return sameWords(user.text, sent.text);
-}
-
-/** The messages among `users`, the chat as it is when `sent` goes, that would pass for its copy: none of them is, then or
- *  later. A replaced transcript gives them other ids and line numbers, so it is their time, by the clock of the computer
- *  that wrote them, that names them; the id does where there is no time. */
-export function knownCopies(sent: Sent, users: Seen[]): Known[] {
-  return users.filter((user) => !user.client_msg_id && isEcho(sent, user)).map(({ id, ts }) => ({ id, ts }));
 }
 
 /** Which of `sent` the transcript's `users` hold: each user message answers one, and one already taken (`claimed`, by

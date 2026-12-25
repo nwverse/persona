@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/x/internal/connector"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // ID is the connector's (persona-extension.json).
@@ -234,7 +235,8 @@ func httpClient(cfg Settings, injected *http.Client) *http.Client {
 	const timeout = 30 * time.Second
 	cl, err := connector.Egress{Proxy: cfg.Proxy}.HTTPClient(timeout)
 	if err != nil {
-		return guardedHTTPClient(&http.Client{Timeout: timeout, Transport: refuse{fmt.Errorf("proxy setting: %w", err)}})
+		// guardedHTTPClient copies the safe client and keeps the connector's own redirect policy.
+		return guardedHTTPClient(ext.NewSafeHTTPClient(timeout, ext.WithTransport(refuse{fmt.Errorf("proxy setting: %w", err)})))
 	}
 	return guardedHTTPClient(cl)
 }

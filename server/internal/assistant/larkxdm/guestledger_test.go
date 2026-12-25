@@ -71,7 +71,7 @@ func TestGuestEntryFromLedgerProjectsRecord(t *testing.T) {
 		t.Fatalf("unexpected entry ok=%v entry=%+v", ok, e)
 	}
 	if len(e.tools) != 1 || e.tools[0] != ReplyTool {
-		t.Fatalf("tools=%v", e.Tools)
+		t.Fatalf("tools=%v", e.tools)
 	}
 }
 

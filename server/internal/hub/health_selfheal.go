@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/lockhealth"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/httpauth/healthstatus"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 )
@@ -111,6 +112,7 @@ type healthDeepResponse struct {
 	Circuit                       hubhealth.State                   `json:"circuit"`
 	Breakers                      []assistantwire.BreakerSnapshot   `json:"breakers,omitempty"`
 	BusCounters                   *assistantwire.BusCountersSummary `json:"bus_counters,omitempty"`
+	Backpressure                  socketflow.Snapshot               `json:"backpressure"`
 	Timestamp                     time.Time                         `json:"timestamp"`
 	readyStage                    string
 }
@@ -335,6 +337,7 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 	resp.Circuit = assistantState
 	resp.Breakers = hubhealth.CollectDeepBreakers(&h.healthMon.registry, h.healthMon.circuit, hubSec.DBReachable, h.bus.storeDown.Load(), mgrBreakers, now)
 	resp.BusCounters = hubhealth.BusCountersSummary(&h.bus.counters)
+	resp.Backpressure = h.traffic.flow.Snapshot()
 	return resp, resp.Ready, nil
 }
 
@@ -360,7 +363,7 @@ func (h *Hub) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 // healthDeep answers GET /api/v1/health/deep with full three-pool (:fg/:bg/:ctl), aged_idle_in_tx,
-// db_pool_reentrant_acquire_total, extension_lease_renew_age_seconds, and per-manager circuit diagnostics.
+// db_pool_reentrant_acquire_total, extension_lease_renew_age_seconds, WebSocket backpressure totals, and per-manager circuit diagnostics.
 func (h *Hub) healthDeep(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if h.sourceOf(r) == sourcePublic {

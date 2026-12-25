@@ -350,9 +350,15 @@ type LaunchResolveReq struct {
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
 	b, err := c.ResolveModel(ctx, "agent.new")
 	if err != nil {
-		return assistantwire.LaunchDefaultsInput{}
+		b = assistantwire.ModelBinding{}
 	}
-	return launchDefaults(b, skipModel)
+	out := launchDefaults(b, skipModel)
+	if out.Capability == "" {
+		if tier, ok := dispatchcap.ParsePermissionTier(c.host.Settings(ctx).permissionTier); ok {
+			out.Capability = string(tier)
+		}
+	}
+	return out
 }
 
 func launchDefaults(b assistantwire.ModelBinding, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -1894,6 +1900,10 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		req.OutAgent = fit
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
+	if err != nil {
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
+	}
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, nil, err
 	}

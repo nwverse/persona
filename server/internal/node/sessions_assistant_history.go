@@ -17,7 +17,7 @@ import (
 
 // assistantRuntimesTimeout bounds what the runtimes together add to one assistant page. It ends before the caller that
 // waits least (20 s, durablehistory's quietScanTimeout): a stuck runtime costs its own rows, not the whole page.
-var assistantRuntimesTimeout = 12 * time.Second
+const assistantRuntimesTimeout = 12 * time.Second
 
 // assistantSessionsHistory answers sessions.history with assistant:true: the Persona assistant conversations
 // behind the assistant.conversations history window. The default sessions.history
@@ -49,24 +49,9 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query
 	return sessionexec.FinalizeAssistantHistoryAnswer(ans)
 }
 
-// assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation. The
-// runtime's own assistant marker was restored before this runs; otherwise the node's directory/state evidence
-// decides (the same identity the live list and assistant routing use). A host pane is stronger evidence of a
-// terminal Agent session and excludes the row.
+// assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation.
 func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
-	if s.IsAssistantSubagent() {
-		return false
-	}
-	if s.Assistant {
-		return true
-	}
-	if s.PaneID != "" {
-		return false
-	}
-	if identity.IsAssistantDir(s.Cwd) {
-		return true
-	}
-	return n.runtimeAssistant(s.SessionID)
+	return sessionexec.AssistantHistoryRuntimeKeep(s, n.runtimeAssistant)
 }
 
 // claudeAssistantHistory lists every Claude Code transcript in this node's own assistant/health project

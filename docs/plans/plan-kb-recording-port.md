@@ -71,7 +71,7 @@ the code differed from this plan and from what PR 3 expected of PR 4, the code w
   (whole: the chunk files, the socket's writer, the gap upload, the final pass's reads, the drop, the sweep after a
   prune), `recording_title.go` (the live title round, the rename), `transcription.go` (`TranscriptionUpdate`,
   `HubRecordings`) and `hub_segments.go` (`HubTranscriptPut`, the repair, `RecordOf`), into
-  `server/internal/modules/recording/writers`, bodies unchanged (the pull request shows the comparison).
+  the retired server/internal/modules/recording/writers (removed in Wave C7), bodies unchanged (the pull request shows the comparison).
   `internal/kb` lost 2,189 non-test lines, `recordingwire` gained 321, both Core: a net 1,867 out of Core, against the
   estimate of about 2,580 in section 6.
 - **`echo.go` did not move.** The echo rule is applied by the upload's cleaner (`cleanUpload`), which Core's track
@@ -83,7 +83,7 @@ the code differed from this plan and from what PR 3 expected of PR 4, the code w
   `transcriptionOf`, `putNamed`, the summary round's `titleLine`: `recording_upload_rest.go` in `internal/kb`, 124
   lines, until PR 5). Their callers are the upload and the summary round, PR 5's.
 - **The audio writers' state is the module's.** `audioMapMu`, the map and each recording's `audioRec.mu` left
-  `kb.Store` (`audioState`, `server/internal/modules/recording/writers/shim.go`). It is one per store, not per engine:
+  `kb.Store` (`audioState`, the retired server/internal/modules/recording/writers/shim.go (removed in Wave C7)). It is one per store, not per engine:
   the manager makes a new engine over the same store when its settings change, the module hooks it with new writers,
   and those take the state of the writers the store had (`Writer.Provider`), so that Core's retention hook for audio
   (`AudioDropped`, `AudioClosed`, section 3.3) reaches the recording an open socket writes. With the module off there
@@ -120,7 +120,7 @@ the code was followed:
 
 - **What moved**: `recordings.go` (the upload with its cleaner, the reconcile list), `recording_day.go` (a day's
   appends), `live.go`, `meeting.go`, `meeting_material.go`, `recording_upload_rest.go` and `echo.go`, into
-  `server/internal/modules/recording/writers`, bodies unchanged (the pull request shows the comparison: 2,103 lines
+  the retired server/internal/modules/recording/writers (removed in Wave C7), bodies unchanged (the pull request shows the comparison: 2,103 lines
   identical, 17 call lines changed). `recording_space.go` is gone. `internal/kb` lost 2,379 non-test lines,
   `recordingwire` gained 143 and `recordinghost` 2, all Core: Core as `scripts/diag/core_size.py` counts it went
   down 2,230 lines, against the estimate of about 2,400 in section 6.
@@ -209,7 +209,7 @@ module off change from found to not found; confirm with the owner"). The owner's
 
 ## Goal
 
-Meeting recording's storage still lives in `server/internal/kb`. The module (`server/internal/modules/recording`) may import
+Meeting recording's storage still lives in `server/internal/kb`. The module (the retired server/internal/modules/recording (removed in Wave C7)) may import
 it only through one debt line, `recording internal/kb` in `server/internal/archguard/testdata/module_services.txt:24`. This
 plan moves the **write side** of the storage (and the background work on it) into the module in a few pure-move PRs behind a
 narrow port, and keeps the **read side**, the search index and what retention and delete need in Core, so that existing
@@ -234,7 +234,7 @@ the core (https://github.com/nwverse/persona/issues/13407#issuecomment-712177382
 - **Today the module being off only removes the module's own seam.** The recording lanes are not gated on it: `WriteMinutes`,
   `TitleRecordings` and `WriteDayRecaps` run from `server/internal/assistant/knowledge/kb_lanes.go:118,121,124` and `PruneRecordings`
   and `SummarizeRecordings` from `server/internal/assistant/knowledge/kb.go:538,543` whether or not the module is loaded; the module
-  only fills the engine's callbacks (`Layer.Hook`, `server/internal/modules/recording/layer.go:25-30`; `recordingHook`
+  only fills the engine's callbacks (`Layer.Hook`, the retired server/internal/modules/recording/layer.go:25-30 (removed in Wave C7); `recordingHook`
   calls it only when `s.rec != nil`, `server/internal/assistant/recording.go:133`). Reads, the index and the web detail
   differ: the server answers them with the module off; the web hides them (section 8). So "stop the lanes with the module off"
   is a behaviour change this plan makes on purpose, in PR 2. I did not check whether anything else gates the lanes.
@@ -343,7 +343,7 @@ and `kb/attribution.go:420-446` (`recFilesMu`), `kb/update.go:771` and `kb/dedup
 
 ### 2b. Recording to core kb (what the module uses of kb)
 
-The module (`server/internal/modules/recording`, 25 non-test files import `internal/kb`) names 144 distinct `kb.` identifiers.
+The module (the retired server/internal/modules/recording (removed in Wave C7), 25 non-test files import `internal/kb`) names 144 distinct `kb.` identifiers.
 Most are types, constants and errors that are `recordingwire` aliases (`kb.Recording` 54 uses, `kb.LiveAsk` 43, `kb.Live` 36,
 `kb.MeetingRoomLean` 22, …); `kb.Engine` is named 73 times. A few are not recording vocabulary and would have to move to a contract or be
 reached through the port: `kb.ErrNotFound` (19), `kb.ErrReadOnly` (9), `kb.KindRecording` and `kb.KindProject`. I did not
@@ -582,7 +582,7 @@ before and after; plus the script checks below).
 | --- | --- | --- | --- | --- | --- |
 | 1 | done: `recordingwire` and movable types (#15022, #15086) | | 0 net (contracts count as Core) | | |
 | 2 | **Reader/writer split and the write-side port.** Split the mixed files by function into reader, kept-write and writer files (a move inside the package); add `Provider` with a no-op value and gate the lanes, summarise and after-prune on it; the audio hook; a Core delete route; the derived `paused` response field; the new module-off checks | `recordings.go`, `minutes.go`, `day_recap.go`, `day_recap_write.go`, `recording_day.go`, `recording_photos.go`, `recording_commit.go`, `recording_title.go`, `recording_space.go`, `live.go`, `meeting.go`, `transcription.go`, `hub_segments.go` (split only); `assistant/knowledge/kb.go`, `kb_lanes.go`; `modules/recording/layer.go` | 0 (adds about 250 to 350 in Core: the port types, the no-op, the route, the paused field; estimate) | the module-off test is new; no test moves | `assistant/knowledge/kb_lanes.go`, `kb.go`; the split touches the files PRs 3 to 5 move |
-| 3 | **done**: the minutes and day-recap writers, into `server/internal/modules/recording/writers`, behind the storage port `recordingwire.Core` (32 methods; see "PR 3 has landed" at the top) | `minutes.go`, `minutes_overview.go`, `minutes_timeout.go`, `day_recap.go`, `day_recap_write.go` (moved whole; the declarations readers name stayed in the `_read.go` and `_keep.go` files) | about 3,570 out of `internal/kb`; about 500 into `recordingwire` (Core) | the minutes and day-recap tests and their prompt goldens, and the tests of other files that ran the minutes round; `internal/kb` keeps the reader, trim and module-off tests with minutes written as files | the port is the one PR 4 and PR 5 extend |
+| 3 | **done**: the minutes and day-recap writers, into the retired server/internal/modules/recording/writers (removed in Wave C7), behind the storage port `recordingwire.Core` (32 methods; see "PR 3 has landed" at the top) | `minutes.go`, `minutes_overview.go`, `minutes_timeout.go`, `day_recap.go`, `day_recap_write.go` (moved whole; the declarations readers name stayed in the `_read.go` and `_keep.go` files) | about 3,570 out of `internal/kb`; about 500 into `recordingwire` (Core) | the minutes and day-recap tests and their prompt goldens, and the tests of other files that ran the minutes round; `internal/kb` keeps the reader, trim and module-off tests with minutes written as files | the port is the one PR 4 and PR 5 extend |
 | 4 | **done**: photos, audio, titles, transcription, the hub's transcript (see "PR 4 has landed" at the top; `echo.go` stayed) | `recording_photos.go` W side, `recording_audio.go`, `recording_title.go` W side, `transcription.go` W side, `hub_segments.go` W side | estimated about 2,580 (709 + 940 + 237 + 264 + 247 + 191 = 2,588, less declarations); measured 2,189 out of `internal/kb`, 321 into `recordingwire`, a net 1,867 | `recording_photos_test.go`, `recording_audio_test.go`, `recording_title_test.go`, `transcription*_test.go`, `hub_segments_test.go`, `echo_test.go`, `recordings_echo_test.go` | the audio socket and `meeting_audio.go` in the module; decide the audio `recFilesMu` read-lock wrapper (section 4) |
 | 5 | **done**: the store's write half (see "PR 5 has landed" at the top: measured 2,379 out of `internal/kb`, 145 into the contracts, a net 2,230; the debt line kept, shortened). As planned: | `recordings.go` W side (608), `recording_day.go` W side (472), `live.go` (708), `meeting.go` W side (254), `meeting_material.go` (334), `recording_commit.go` W side (34), `recording_space.go` (3), `recording_upload_rest.go` (124) and the decision on `echo.go` (180); the module's imports of `internal/kb` replaced by the contract | about 2,400 (2,413, less declarations) | `recordings_test.go`, `live_test.go`, `meeting*_test.go`; kb keeps black-box tests with a fake provider and the reader/commit/retention tests | `store.go`, `edit.go`; the `liveMu`/`meetMu` order test |
 

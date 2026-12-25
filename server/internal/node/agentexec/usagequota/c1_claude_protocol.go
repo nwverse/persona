@@ -15,8 +15,8 @@ import (
 // they perform no process, filesystem or clock effect. The effectful process
 // drivers live in the orchestrator leaf.
 
-// ClaudeUsageBeginMarker brackets the probe's own output in the login shell.
-const ClaudeUsageBeginMarker = "__PERSONA_CLAUDE_USAGE_BEGIN__"
+// claudeUsageBeginMarker brackets the probe's own output in the login shell.
+const claudeUsageBeginMarker = "__PERSONA_CLAUDE_USAGE_BEGIN__"
 
 // ClaudeUsageEndMarker closes the probe's framed output.
 const ClaudeUsageEndMarker = "__PERSONA_CLAUDE_USAGE_END__"
@@ -25,21 +25,18 @@ const ClaudeUsageEndMarker = "__PERSONA_CLAUDE_USAGE_END__"
 // unsupported or unknown; the caller then falls back to `claude -p /usage`.
 var ErrClaudeControlUnsupported = errors.New("claude control get_usage unsupported")
 
-// ClaudeControlUnsupportedError carries the CLI's own rejection message while
+// claudeControlUnsupportedError carries the CLI's own rejection message while
 // remaining detectable through ErrClaudeControlUnsupported.
-type ClaudeControlUnsupportedError struct {
+type claudeControlUnsupportedError struct {
 	message string
 }
 
-// Message returns the CLI's own rejection text.
-func (e *ClaudeControlUnsupportedError) Message() string { return e.message }
-
-func (e *ClaudeControlUnsupportedError) Error() string {
+func (e *claudeControlUnsupportedError) Error() string {
 	return ErrClaudeControlUnsupported.Error() + ": " + e.message
 }
 
 // Unwrap exposes ErrClaudeControlUnsupported for errors.Is.
-func (e *ClaudeControlUnsupportedError) Unwrap() error { return ErrClaudeControlUnsupported }
+func (e *claudeControlUnsupportedError) Unwrap() error { return ErrClaudeControlUnsupported }
 
 // ClaudeControlRequest is one stream-json control request body. SkipBehaviors
 // is only sent for get_usage, matching the wire payload of the control probe.
@@ -74,8 +71,7 @@ type claudeControlEnvelope struct {
 
 // SendClaudeControl writes one control_request and reads control_response lines
 // until the response with reqID arrives. A CLI rejection that names the request
-// unsupported/unknown/not supported is returned as a
-// *ClaudeControlUnsupportedError wrapping ErrClaudeControlUnsupported.
+// unsupported/unknown/not supported wraps ErrClaudeControlUnsupported.
 func SendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req ClaudeControlRequest) (json.RawMessage, error) {
 	request := claudeControlRequestPayload{Subtype: req.Subtype()}
 	if req.SkipBehaviors() {
@@ -109,7 +105,7 @@ func SendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req Cla
 				if env.Response.Subtype != "success" {
 					msg := strings.ToLower(env.Response.Error)
 					if strings.Contains(msg, "unsupported") || strings.Contains(msg, "unknown") || strings.Contains(msg, "not supported") {
-						return nil, &ClaudeControlUnsupportedError{message: env.Response.Error}
+						return nil, &claudeControlUnsupportedError{message: env.Response.Error}
 					}
 					return nil, errors.New(env.Response.Error)
 				}
@@ -129,7 +125,7 @@ func SendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req Cla
 // platform-aware scriptPath port.
 func ClaudeUsageShellScript(configDir string, withEndMarker bool, quotePath func(string) string) string {
 	var b strings.Builder
-	b.WriteString("builtin printf '\\n" + ClaudeUsageBeginMarker + "\\n'; ")
+	b.WriteString("builtin printf '\\n" + claudeUsageBeginMarker + "\\n'; ")
 	if configDir == "" {
 		b.WriteString("unset CLAUDE_CONFIG_DIR; ")
 	} else {

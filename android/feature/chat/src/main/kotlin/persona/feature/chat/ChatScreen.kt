@@ -1616,6 +1616,9 @@ private fun ChatPagePendingCards(
     }
     val actions = ctx.actions
     val taps = ctx.pageRequests.taps.value
+    val stopSession = ctx.session?.takeIf {
+        !ctx.readOnly && it.canInterrupt && (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline
+    }
     Box(
         Modifier
             .then(if (cards.isNotEmpty()) Modifier.layoutId(PendingCardsFooterSlot) else Modifier)
@@ -1636,6 +1639,8 @@ private fun ChatPagePendingCards(
             suggestion = footerMeasure.ruleLine,
             resize = resize,
             commandInputErrors = ctx.interactionController.commandInputErrors,
+            onStop = stopSession?.let { active -> { _ -> ctx.controls.run(active, ChatAction.Interrupt) } },
+            stopping = ctx.controls.busy,
         )
     }
 }
@@ -1804,6 +1809,7 @@ private fun ChatPageBottomBar(
                             repository = inputs.repository,
                             resources = resources,
                             personaName = personaName,
+                            timeline = ctx.viewSnapshot.items,
                         )
                         val text = ExportText.copy(messages, resources)
                         if (copyExportTextToClipboard(context, text)) {
@@ -2108,6 +2114,7 @@ private fun ChatPageActiveFooter(
             val sessionList = ctx.pageSources.sessionList.value
             val source = sessionList.firstOrNull { it.key == request.sessionKey } ?: ctx.pageRequests.taskAgentSessions.value[raw]
             val blocked = when {
+                request.isTerminalOnly -> null
                 card.task && source != null -> if (source.canAnswerInteraction(request)) null else approvalBlockedReason(ctx.res, source)
                 ctx.canApprove -> null
                 else -> approvalBlockedReason(ctx.res, session)

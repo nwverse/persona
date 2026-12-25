@@ -10,15 +10,70 @@ import (
 // snapshotDeps supplies the node-local lookups SnapshotAgents needs. The node adapter binds these to its concrete
 // thread/owner/pane/status machinery; no node type crosses the boundary.
 type snapshotDeps struct {
-	Home              string
-	Threads           func() map[string]Thread
-	ReadOwners        func(map[string]Thread) OwnerSet
-	PaneOfPID         func(pid int) string
-	ForegroundResumed func(ctx context.Context, pane string, p *host.Agent, allowAnyProgram, allowHostQuery bool, observed map[string][]int) string
-	Status            func(ctx context.Context, p host.Agent) string
-	RolloutPath       func(home, id string) string
-	MetaOf            func(home, path string) Meta
-	ParentPID         func(pid int) (int, error)
+	Home          string
+	Threads       func() map[string]Thread
+	ReadOwners    func(map[string]Thread) OwnerSet
+	PaneOfPID     func(pid int) string
+	IsManaged     func(name string) bool
+	IsShell       func(name string) bool
+	ProcessArgv   func(pid int) ([]string, error)
+	PaneProcesses func(ctx context.Context, pane string) ([]int, error)
+	Status        func(ctx context.Context, p host.Agent) string
+	RolloutPath   func(home, id string) string
+	MetaOf        func(home, path string) Meta
+	ParentPID     func(pid int) (int, error)
+}
+
+func resolveForegroundResumed(d SnapshotDeps, ctx context.Context, pane string, p *host.Agent, allowAnyProgram, allowHostQuery bool) string {
+	parse := func(argv []string, permissive bool) string {
+		return ResumedIDFromArgs(argv, permissive, d.IsManaged, d.IsShell)
+	}
+	if p != nil && len(p.ForegroundArgv) > 0 {
+		if id := parse(p.ForegroundArgv, false); id != "" {
+			return id
+		}
+		if allowAnyProgram {
+			return parse(p.ForegroundArgv, true)
+		}
+		return ""
+	}
+	if p != nil && p.ForegroundPID > 0 && d.ProcessArgv != nil {
+		if argv, err := d.ProcessArgv(p.ForegroundPID); err == nil && len(argv) > 0 {
+			if id := parse(argv, false); id != "" {
+				return id
+			}
+			if allowAnyProgram {
+				return parse(argv, true)
+			}
+			return ""
+		}
+	}
+	if !allowHostQuery || pane == "" || d.PaneProcesses == nil || d.ProcessArgv == nil {
+		return ""
+	}
+	pids, err := d.PaneProcesses(ctx, pane)
+	if err != nil || len(pids) == 0 {
+		return ""
+	}
+	argvs := make([][]string, 0, len(pids))
+	for _, pid := range pids {
+		if argv, err := d.ProcessArgv(pid); err == nil && len(argv) > 0 {
+			argvs = append(argvs, argv)
+		}
+	}
+	for _, argv := range argvs {
+		if id := parse(argv, false); id != "" {
+			return id
+		}
+	}
+	if allowAnyProgram {
+		for _, argv := range argvs {
+			if id := parse(argv, true); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // SnapshotAgents turns the panes running a compatible CLI into agents, preserving native host lifecycle state,
@@ -32,7 +87,7 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 	for i, a := range agents {
 		// PaneReportResume claims a compatible-CLI pane in herdr so resume_argv persists, which makes herdr list a
 		// session-less traex entry in snap.Agents; keep filling its session id and screen status when not native.
-		if a.Agent != Agent {
+		if a.Agent != agent {
 			isAgent[a.PaneID] = true
 		} else {
 			compatible[a.PaneID] = i
@@ -72,7 +127,7 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 		}
 		_, isCompat := compatible[pane]
 		allowHostQuery := hasSharedOrMulti || (isCompat && len(directByPane[pane]) == 0)
-		id := d.ForegroundResumed(ctx, pane, &p, isCompat || p.Agent == Agent, allowHostQuery, nil)
+		id := resolveForegroundResumed(d, ctx, pane, &p, isCompat || p.Agent == agent, allowHostQuery)
 		if id != "" {
 			if t, known := threads[id]; !known || Conversation(t) {
 				fgResumed[pane] = id
@@ -171,13 +226,13 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 					dst.WorkspaceID = p.WorkspaceID
 				}
 			}
-			dst.Agent = Agent
+			dst.Agent = agent
 			if orig.AgentSession != nil && orig.SessionID() == thread {
 				source = orig.AgentSession.Source
 			}
-			dst.AgentSession = &host.AgentSession{Source: source, Agent: Agent, Kind: "id", Value: thread}
+			dst.AgentSession = &host.AgentSession{Source: source, Agent: agent, Kind: "id", Value: thread}
 			applyCwd(&dst)
-			if status := AppliedStatus(orig, source, ForegroundSource, ResumeSource); status != "" {
+			if status := appliedStatus(orig, source, foregroundSource, resumeSource); status != "" {
 				dst.AgentStatus = status
 			} else {
 				dst.AgentStatus = d.Status(ctx, dst)
@@ -186,12 +241,12 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 			return
 		}
 		original := p
-		p.Agent = Agent
-		p.AgentSession = &host.AgentSession{Source: source, Agent: Agent, Kind: "id", Value: thread}
+		p.Agent = agent
+		p.AgentSession = &host.AgentSession{Source: source, Agent: agent, Kind: "id", Value: thread}
 		applyCwd(&p)
-		status := NativeStatus(p, ResumeSource)
-		if source == ForegroundSource {
-			status = AppliedStatus(original, source, ForegroundSource, ResumeSource)
+		status := nativeStatus(p, resumeSource)
+		if source == foregroundSource {
+			status = appliedStatus(original, source, foregroundSource, resumeSource)
 		}
 		if status != "" {
 			p.AgentStatus = status
@@ -249,7 +304,7 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 			preferred = agents[i].SessionID()
 		}
 		hostID := preferred
-		thread := PaneThread(filtered, preferred, d.ParentPID)
+		thread := paneThread(filtered, preferred, d.ParentPID)
 		if thread == "" {
 			continue
 		}
@@ -258,7 +313,7 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 			if len(directByPane[pane][pid]) > 1 && slices.Contains(ids, thread) && thread != hostID {
 				// A different host may know this writer is shared. Keep the
 				// distinction until both Herdr inventories have been merged.
-				source = MultiWriterSource
+				source = multiWriterSource
 				break
 			}
 		}
@@ -270,7 +325,7 @@ func SnapshotAgents(d SnapshotDeps, ctx context.Context, panes []host.Agent, age
 	// Pass 3: Retain valid host-reported sessions on compatible panes not resolved above, clearing any session
 	// already claimed by another terminal. Never assign unrelated shared-server conversations to sessionless panes.
 	for i, a := range agents {
-		if a.Agent != Agent || resolved[a.PaneID] {
+		if a.Agent != agent || resolved[a.PaneID] {
 			continue
 		}
 		hostID := a.SessionID()

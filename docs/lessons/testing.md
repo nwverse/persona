@@ -1,5 +1,15 @@
 # Lessons: testing and validation
 
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+- `t.Repeat` draws the actions whose names sort first more often: there "close" came three times as often as "rename",
+  so a default run of 100 rounds saw about ten renames and could miss that the pins do not follow. With the renames
+  first it sees 35, and the sixth fault turned up. Count once how often a default run gets to what the property is about,
+  and give those actions the first names (#41280).
+
 - In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
   error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
   A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
@@ -664,7 +674,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
   `kbEnd` closes for good, and test fixtures register `t.Cleanup(s.kbEnd)`, not `kbClose` (which stays reopenable,
   for the disconnected case and restart tests). A timer that already holds the engine still writes: the meeting
   fixture runs the attending feed on real timers, so its cleanup waits for the looks already running and lets none
-  start after (`trackAttendFeed` in `server/internal/modules/recording/fixtures_test.go`).
+  start after (`trackAttendFeed` in `server/internal/assistant/recording_fixture_test.go`).
 - It shows only under load (one in four shuffled package runs on a busy Mac; six processes of `-run '^TestMeeting'
   -count=20 -cpu=1` reproduce it every time). To find such a writer, give the fixture a directory whose cleanup, when
   `os.RemoveAll` fails, lists what is left (with modification times against the cleanup's start) and dumps every

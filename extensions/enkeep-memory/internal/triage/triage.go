@@ -163,13 +163,13 @@ var (
 func Decide(c Chat, cfg Config) Decision {
 	d := decide(c, cfg)
 	if cfg.Tiers && d.Action != Drop {
-		d.Tier = tierOf(d, c)
+		d.Tier = tierOf(d, c, privateFiltered(c.Lines, cfg.Private))
 	}
 	return d
 }
 
 // tierOf is the tier of an admitted unit, by the rule that admitted it.
-func tierOf(d Decision, c Chat) string {
+func tierOf(d Decision, c Chat, lines []norm.Line) string {
 	switch d.Rule {
 	case RPin, RPersona, RDM, MMine:
 		return TierOwn
@@ -180,7 +180,12 @@ func tierOf(d Decision, c Chat) string {
 			return TierOwn // the user's own conversation with a bot
 		}
 		return TierBackground
-	case RActive, RMention, RParticipant, RIntersect, MOther, MFinance, DMeeting, DEvent, DDoc:
+	case DDoc:
+		if IsAuthoredDoc(c.Meta.Signals) && ownDocBodyBytes(lines) > 0 {
+			return TierOwn
+		}
+		return TierEngaged
+	case RActive, RMention, RParticipant, RIntersect, MOther, MFinance, DMeeting, DEvent:
 		return TierEngaged
 	}
 	return TierBackground
@@ -244,12 +249,17 @@ func decide(c Chat, cfg Config) Decision {
 		}
 		return set(DEvent, DigestOnly, 15, "普通日程：只进周级")
 	case "docs":
-		hasContent := meaningfulText(m.Content) || hasLabeledLine(lines, "正文：")
+		hasContent := meaningfulText(m.Content) || hasLabeledLine(lines, docBodyLabel)
 		strongSig := hasStrongDocSignal(m.Signals)
 		viewedOnly := isViewedOnlyDoc(m.Signals)
+		ownBytes := ownDocBodyBytes(lines)
 		switch {
 		case viewedOnly && !hasContent && m.Importance != "P0" && m.Importance != "P1":
 			return set(DDoc, DigestOnly, 15, "仅浏览且无正文的文档：降级防噪")
+		case IsAuthoredDoc(m.Signals) && ownBytes >= AuthoredLongDocBytes:
+			return set(DDoc, Include, AuthoredLongDocScore, "authored document with a substantial body")
+		case IsAuthoredDoc(m.Signals) && ownBytes > 0:
+			return set(DDoc, Include, AuthoredDocScore, "authored document with a body")
 		case strongSig && hasContent:
 			return set(DDoc, Include, 65, "含正文且本人参与/被提及的文档")
 		case strongSig:
@@ -536,6 +546,33 @@ func hasLabeledLine(lines []norm.Line, prefixes ...string) bool {
 	return false
 }
 
+// Base scores and byte threshold for an authored document with own body lines.
+const (
+	AuthoredDocScore     = 75
+	AuthoredLongDocScore = 80
+	AuthoredLongDocBytes = 1024
+	docBodyLabel         = "正文："
+)
+
+// ownDocBodyBytes counts bytes of rendered body lines attributed to the user.
+func ownDocBodyBytes(lines []norm.Line) int {
+	n := 0
+	for _, l := range lines {
+		if l.Speaker != norm.Me {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(l.Body), docBodyLabel); ok && meaningfulText(rest) {
+			n += len(strings.TrimSpace(rest))
+		}
+	}
+	return n
+}
+
+// IsAuthoredDoc reports whether signals carry the "authored" signal.
+func IsAuthoredDoc(signals []string) bool {
+	return slices.ContainsFunc(signals, func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "authored") })
+}
+
 func hasStrongDocSignal(signals []string) bool {
 	for _, s := range signals {
 		switch strings.ToLower(strings.TrimSpace(s)) {
@@ -569,7 +606,7 @@ func isViewedOnlyDoc(signals []string) bool {
 // DigestOnly.
 func eventHasSubstance(c Chat, lines []norm.Line) (bool, string) {
 	m := c.Meta
-	if meaningfulText(m.Note) || meaningfulText(m.Content) || hasLabeledLine(lines, "备注：", "正文：") {
+	if meaningfulText(m.Note) || meaningfulText(m.Content) || hasLabeledLine(lines, "备注：", docBodyLabel) {
 		return true, "含备注或正文的日程"
 	}
 	title := strings.TrimSpace(m.Title)

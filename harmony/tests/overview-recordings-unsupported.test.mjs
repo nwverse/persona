@@ -168,6 +168,7 @@ test('OverviewModel preserves existing meetings when calendar read fails alongsi
   const widgetSyncs = [];
   globalThis.__oruLiveViewSyncs.length = 0;
 
+  let recordingsMode = '404';
   const client = {
     connected: true,
     demo: false,
@@ -192,7 +193,13 @@ test('OverviewModel preserves existing meetings when calendar read fails alongsi
     manager: () => 'assistant',
     repo: () => ({
       call: async (path) => {
-        if (path === '/api/v1/recordings?now=1') throw new HttpFailure(404, 'not_found');
+        if (path === '/api/v1/recordings?now=1') {
+          if (recordingsMode === '404') throw new HttpFailure(404, 'not_found');
+          if (recordingsMode === '200-active') {
+            return { recordings: [{ id: 'r1', name: 'Standup', device: 'Mac', started_at: new Date(futureStart).toISOString() }] };
+          }
+          return { recordings: [] };
+        }
         if (path.startsWith('/api/v1/tasks')) return { tasks: [], counts: { open: 0 } };
         if (path === '/api/v1/assistant/tasks') return { tasks: [] };
         if (path === '/api/v1/assistant/notifications') return { notifications: [] };
@@ -224,7 +231,20 @@ test('OverviewModel preserves existing meetings when calendar read fails alongsi
   assert.equal(globalThis.__oruLiveViewSyncs.length, 1, 'failed calendar + 404 recordings must not overwrite Live View with empty meetings');
   assert.equal(widgetSyncs.length, 1, 'failed calendar + 404 recordings must not overwrite widget meetings');
 
+  // Second-b refresh: calendar read fails (ok=false) while recordings returns 200 OK (empty) -> must NOT clear existing meetings!
+  recordingsMode = '200-empty';
+  await model.refresh(client, true, {});
+  assert.equal(globalThis.__oruLiveViewSyncs.length, 1, 'failed calendar + 200 empty recordings must not overwrite Live View');
+  assert.equal(widgetSyncs.length, 1, 'failed calendar + 200 empty recordings must not overwrite widget meetings');
+
+  // Second-c refresh: calendar read fails (ok=false) while recordings returns 200 OK (active recording) -> must NOT drop system calendar meetings!
+  recordingsMode = '200-active';
+  await model.refresh(client, true, {});
+  assert.equal(globalThis.__oruLiveViewSyncs.length, 1, 'failed calendar + 200 active recordings must not overwrite Live View');
+  assert.equal(widgetSyncs.length, 1, 'failed calendar + 200 active recordings must not overwrite widget meetings');
+
   // Third refresh: calendar succeeds with empty list (ok=true, events=[]) alongside recordings 404 -> authoritative empty is allowed.
+  recordingsMode = '404';
   globalThis.__oruCalendar.ok = true;
   globalThis.__oruCalendar.events = [];
   await model.refresh(client, true, {});

@@ -59,7 +59,6 @@ type modelsPorts struct {
 	SavedEffectiveLauncher     func(ctx context.Context) (string, bool)
 	SavedLauncher              func(ctx context.Context) (string, bool)
 	SecretRefs                 func() models.LauncherSecrets
-	SendOnPick                 func(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error
 	Settings                   func(ctx context.Context) models.SettingsView
 	SettleDelay                func(ctx context.Context) time.Duration
 	SpaceDispatchDefaults      func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
@@ -78,6 +77,7 @@ type modelsPorts struct {
 	SwitchAllConversation      func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 	DirectionLeads             func(ctx context.Context) []string
 	IsDirectionLead            func(ctx context.Context, sid string) bool
+	DirectionPinPick           func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
 	FollowAcrossAgents         func(ctx context.Context) bool
 	HistoryTimeout             func() time.Duration
 	TaskStartTimeout           func() time.Duration
@@ -118,6 +118,7 @@ var (
 	} = modelsHost{}
 	_ models.DirectionLeadHost         = modelsHost{}
 	_ models.DirectionLeadsHost        = modelsHost{}
+	_ models.DirectionPinPickHost      = modelsHost{}
 	_ models.SwitchAllConversationHost = modelsHost{}
 	_ models.FollowAcrossAgentsHost    = modelsHost{}
 	_ interface {
@@ -264,10 +265,6 @@ func (h modelsHost) SavedLauncher(ctx context.Context) (string, bool) {
 
 func (h modelsHost) SecretRefs() models.LauncherSecrets { return h.modelsPorts.SecretRefs() }
 
-func (h modelsHost) SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error {
-	return h.modelsPorts.SendOnPick(ctx, machine, sid, p, pick, lang)
-}
-
 func (h modelsHost) Settings(ctx context.Context) models.SettingsView {
 	return h.modelsPorts.Settings(ctx)
 }
@@ -332,6 +329,10 @@ func (h modelsHost) DirectionLeads(ctx context.Context) []string {
 
 func (h modelsHost) IsDirectionLead(ctx context.Context, sid string) bool {
 	return h.modelsPorts.IsDirectionLead(ctx, sid)
+}
+
+func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (models.ModelPick, bool) {
+	return h.modelsPorts.DirectionPinPick(ctx, machine, sid)
 }
 
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {

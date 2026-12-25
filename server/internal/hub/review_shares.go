@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
-	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
 type reviewShareStore interface {
@@ -100,13 +99,8 @@ func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 type reviewHost struct{ hub *Hub }
 
 func (host reviewHost) Admit(w http.ResponseWriter, r *http.Request, tokenHash string, now time.Time) (string, func(), bool) {
-	peer, authenticated := host.hub.sharingPeer(r, now)
-	sourceKey := shareSourceKey(peer)
+	sourceKey, release, admitted := host.hub.admitShareIngress(&host.hub.review.ingress, w, r, tokenHash, now)
 	ipHash := host.hub.review.access.IPHash(sourceKey, host.hub.hubID)
-	if authenticated {
-		w.Header().Set(shareproof.Acknowledgement, shareproof.Accepted)
-	}
-	release, admitted := host.hub.review.ingress.enter(sourceKey, tokenHash, now)
 	return ipHash, release, admitted
 }
 
