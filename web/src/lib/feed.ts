@@ -320,6 +320,13 @@ export function feedNotice(it: FeedItem): string | undefined {
   return field(it, "text")?.trim() || undefined;
 }
 
+/** Whether the feed already says that a restart cut off the turn `user` started. It is asked only about the last turn, so
+ *  a restart notice from after the message is that turn's. */
+export function hasRestartNotice(feed: readonly FeedItem[], user: { ts?: string } | undefined): boolean {
+  const sent = Date.parse(user?.ts ?? "");
+  return feed.some((it) => it.kind === "notice" && field(it, "cause") === "restart" && Date.parse(it.at) >= sent);
+}
+
 /** `routed`: Persona wrote it to the task's agent (agent_send with a task, agent_interrupt's then, a rework; #1542), so
  *  it is drawn folded as Persona's (`SentLine`), never as the user's bubble. What the user sent has no `from`. */
 export function sentByPersona(it: FeedItem): boolean {

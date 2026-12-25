@@ -509,6 +509,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;

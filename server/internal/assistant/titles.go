@@ -24,6 +24,7 @@ import (
 var (
 	titleTopic               = titleguard.Topic
 	cleanTitleNoise          = titleguard.CleanNoise
+	contextBlock             = titleguard.ContextBlock
 	cutRunes                 = titleguard.CutRunes
 	stripTitleThinking       = titleguard.StripThinking
 	firstTitleLine           = titleguard.FirstLine
@@ -731,5 +732,3 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 
 // titleDay is MMDD of t in the user's time zone (the hub runs in UTC: 00:30 in Shanghai is the day before there).
 func titleDay(t time.Time, loc *time.Location) string { return t.In(loc).Format("0102") }
-
-var contextBlock = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)

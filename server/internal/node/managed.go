@@ -127,6 +127,14 @@ func (n *Node) managedLauncher(name string) (proto.ManagedLauncher, bool) {
 	return l, ok
 }
 
+// managedKnown reports whether the manager has named this computer's launchers since the node started. Until then a name
+// added in Persona looks like one nothing defines.
+func (n *Node) managedKnown() bool {
+	n.managed.mu.Lock()
+	defer n.managed.mu.Unlock()
+	return n.managed.byID != nil
+}
+
 // managedCatalog is the entry as the catalog has it (never what was pulled): what an execution's fingerprint is made of,
 // the same before and after a pull.
 func (n *Node) managedCatalog(name string) (proto.ManagedLauncher, bool) {

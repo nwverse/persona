@@ -121,7 +121,7 @@ func (c *Component) recheckMissingReply(ctx context.Context, machine, sid string
 		return
 	}
 	sess.TurnError, sess.TurnErrorKind = models.LatestTurnError(sess)
-	c.Recover(ctx, machine, sess)
+	c.RecoverSettled(ctx, machine, sess)
 }
 
 // Stopped is whether sess's turn was stopped rather than left without a reply: its error is a stop, or the owner

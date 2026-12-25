@@ -392,17 +392,26 @@ type PendingPermit struct {
 
 // MeetingRecord tracks one bot meeting attendance attempt / session.
 type MeetingRecord struct {
-	ID         string    `json:"id"`
-	BotID      string    `json:"bot_id"`
-	MeetingID  string    `json:"meeting_id,omitempty"`
-	MeetingNo  string    `json:"meeting_no,omitempty"`
-	Topic      string    `json:"topic,omitempty"`
-	Status     string    `json:"status"` // joining | active | ended | failed
-	JoinedAt   time.Time `json:"joined_at,omitzero"`
-	EndedAt    time.Time `json:"ended_at,omitzero"`
-	LinesCount int       `json:"lines_count,omitempty"`
-	Summary    string    `json:"summary,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	ID             string    `json:"id"`
+	BotID          string    `json:"bot_id"`
+	MeetingID      string    `json:"meeting_id,omitempty"`
+	MeetingNo      string    `json:"meeting_no,omitempty"`
+	Topic          string    `json:"topic,omitempty"`
+	Status         string    `json:"status"` // joining | active | ended | failed
+	JoinedAt       time.Time `json:"joined_at,omitzero"`
+	EndedAt        time.Time `json:"ended_at,omitzero"`
+	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
+	LinesCount     int       `json:"lines_count,omitempty"`
+	PollPageToken  string    `json:"poll_page_token,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	Error          string    `json:"error,omitempty"`
+}
+
+// Public returns a copy of MeetingRecord safe for external MCP/UI listing (omitting internal poll cursors).
+func (m MeetingRecord) Public() MeetingRecord {
+	cp := m
+	cp.PollPageToken = ""
+	return cp
 }
 
 // PendingRegistration tracks an in-progress or recently finished Feishu device-code
@@ -592,13 +601,16 @@ type stateFile struct {
 
 // Store provides thread-safe atomic persistence in the extension's private data directory (0600).
 type Store struct {
-	mu                sync.RWMutex
-	path              string
-	keyring           *KeyRing
-	secretErrs        map[string]string
-	regSecretErrs     map[string]string
-	calAuthSecretErrs map[string]string
-	data              stateFile
+	mu                 sync.RWMutex
+	transcriptMu       sync.Mutex
+	path               string
+	keyring            *KeyRing
+	secretErrs         map[string]string
+	regSecretErrs      map[string]string
+	calAuthSecretErrs  map[string]string
+	maxTranscriptLines int
+	maxTranscriptBytes int
+	data               stateFile
 }
 
 // Open loads or initializes the state file under dir.
@@ -1074,10 +1086,12 @@ func (s *Store) MarkChatsSeen(botID string, chatIDs []string) ([]string, bool, e
 	return newly, initial, s.saveLocked()
 }
 
-// SaveMeeting appends or updates a meeting record (keeping the latest 100).
+// SaveMeeting appends or updates a meeting record (keeping the latest 100) and
+// removes persisted transcript JSONL files for any evicted meetings.
 func (s *Store) SaveMeeting(rec MeetingRecord) error {
+	var evictedIDs []string
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if rec.ID == "" {
 		rec.ID = NewID("mt")
 	}
@@ -1092,10 +1106,86 @@ func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	if !replaced {
 		s.data.Meetings = append(s.data.Meetings, rec)
 		if len(s.data.Meetings) > 100 {
-			s.data.Meetings = s.data.Meetings[len(s.data.Meetings)-100:]
+			evicted := s.data.Meetings[:len(s.data.Meetings)-100]
+			for _, old := range evicted {
+				if old.ID != "" {
+					evictedIDs = append(evictedIDs, old.ID)
+				}
+			}
+			s.data.Meetings = append([]MeetingRecord(nil), s.data.Meetings[len(s.data.Meetings)-100:]...)
 		}
 	}
-	return s.saveLocked()
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, id := range evictedIDs {
+		_ = s.DeleteMeetingTranscript(id)
+	}
+	return nil
+}
+
+// FindMeeting resolves a meeting record by record ID ("mt_..."), Feishu meeting_id,
+// or 9-digit meeting_no (optionally filtered by botID). When query is empty, it returns
+// the newest meeting matching botID.
+func (s *Store) FindMeeting(botID, query string) (MeetingRecord, bool) {
+	botID = strings.TrimSpace(botID)
+	q := strings.TrimSpace(query)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if q == "" {
+		for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+			m := s.data.Meetings[i]
+			if botID != "" && m.BotID != botID {
+				continue
+			}
+			return m, true
+		}
+		return MeetingRecord{}, false
+	}
+
+	// Priority: exact record ID -> Feishu meeting_id -> meeting_no (newest first).
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.ID == q {
+			return m, true
+		}
+	}
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.MeetingID != "" && m.MeetingID == q {
+			return m, true
+		}
+	}
+	digits := digitsOnly(q)
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.MeetingNo != "" && (m.MeetingNo == q || (digits != "" && digitsOnly(m.MeetingNo) == digits)) {
+			return m, true
+		}
+	}
+	return MeetingRecord{}, false
+}
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // ListMeetings returns recent meeting records (optionally filtered by botID), newest first.

@@ -202,7 +202,7 @@ import { openExpanded } from "../../chat/expanded";
 import { containsInput } from "../../../lib/user-input-entry";
 import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
-import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine } from "../../chat/Lines";
+import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine, RefusalUpdatesPausedLine } from "../../chat/Lines";
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
 import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
@@ -274,7 +274,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { displayLines, feedClearFloorAt, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
+import { displayLines, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
@@ -4559,6 +4559,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     await deliver(resolved.payload, uuid());
     return true;
   }, [deliver, mid, sid]);
+  const emptyExplained = lastLine?.kind === "segment" && Boolean(lastLine.seg.emptyResponse) && hasRestartNotice(feed, lastLine.seg.user);
   const emptyAction = canDirectSend && !working && !waitingOnUser && !stateUnknown && !gate.blocked ? retryEmpty : undefined;
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
@@ -5723,6 +5724,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           turnErrorCode={d.line.id === lastLine?.id ? session?.turn_error_code : undefined}
                           limit={d.line.kind === "apiError" && d.line.id === limitOn ? limitLine : undefined}
                           exhausted={d.line.kind === "apiError" && d.line.id === lastLine?.id ? exhausted : undefined}
+                          emptyExplained={d.line.id === lastLine?.id && emptyExplained || undefined}
                           assistant={assistant}
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
@@ -5756,6 +5758,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             turnErrorCode={row.line.id === lastLine?.id ? session?.turn_error_code : undefined}
                             limit={row.line.kind === "apiError" && row.line.id === limitOn ? limitLine : undefined}
                             exhausted={row.line.kind === "apiError" && row.line.id === lastLine?.id ? exhausted : undefined}
+                            emptyExplained={row.line.id === lastLine?.id && emptyExplained || undefined}
                             assistant={assistant}
                             bare
                             latestReplyId={!viewingHistory && row.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
@@ -5992,7 +5995,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               canPick={!readOnlySession && !archivedHere && !session.guest} onDismiss={dismissBanner}
             />
           </Suspense>
-        ) : bannerError && (
+        ) : bannerError ? (
           <ErrorBanner
             key={errorKey(bannerError)}
             line={bannerError}
@@ -6008,8 +6011,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             compactingToResend={compactingToResend || (isAssistant && compacting)}
             refused={{ itemId: bannerError.item.id, items: live.items, open: openRewindAt }}
             onDismiss={dismissBanner}
+            pausedUpdates={session?.assistant && session.updates_paused && !detached && !viewingHistory
+              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline) }
+              : null}
           />
-        )}
+        ) : session?.assistant && session.updates_paused && !detached && !viewingHistory ? (
+          <Suspense fallback={null}>
+            <RefusalUpdatesPausedLine
+              session={session}
+              canEdit={!readOnlySession && !archivedHere && !session.guest}
+              offline={Boolean(offline)}
+            />
+          </Suspense>
+        ) : null}
         {/* a logical conversation's input that has not gone in (#17431), or a kept message waiting on running background
             tasks: never an idle chat that swallowed a message */}
         {!detached && !viewingHistory && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (

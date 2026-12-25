@@ -2618,10 +2618,11 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	batch := sc.planDue(now, loc, dueChecks{
 		lang: func() i18n.Lang { return c.lang(ctx) },
 		blocked: func(task Task) bool {
-			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
+			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.host.RunWaits(ctx, task.MachineID, task.SessionID, false)
 		},
 		backoff:   func(task Task) (bool, bool) { return c.emptyHoldOf(ctx, task, now) },
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
+		refused:   func(task Task) bool { return c.refusalStops(ctx, task) },
 		ownerHold: ownerHold,
 		retire:    func(task Task) bool { return c.host.KeepWorkoutReceipt(ctx, task) == nil },
 	})

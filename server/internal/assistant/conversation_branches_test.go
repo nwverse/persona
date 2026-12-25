@@ -34,6 +34,7 @@ type branchTestNode struct {
 	history         map[string]string
 	offline         bool
 	rewindErr       error
+	onRewind        func()
 	rewindCalls     []map[string]any
 	nodeBranches    map[string][]proto.BranchPoint
 	nodeSubtrees    map[string][]proto.Item
@@ -114,6 +115,9 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 
 	case assistantwire.DeviceSessionRewind:
 		n.rewindCalls = append(n.rewindCalls, p)
+		if n.onRewind != nil {
+			n.onRewind()
+		}
 		if n.rewindErr != nil {
 			return nil, n.rewindErr
 		}
@@ -1375,5 +1379,29 @@ func TestOfflineAssistantConversationsStateProjectionRewindAndEdit(t *testing.T)
 		if got := s.logicalHistory().PendingEditGroup("server", c.id); got != rew.BranchGroupID {
 			t.Fatalf("%s: expected pending edit_group_id %q recorded for resend, got %q", c.id, rew.BranchGroupID, got)
 		}
+	}
+}
+
+// After a rewind out of a refused turn what waits lets the owner's edited message go first; after any other, nothing waits.
+func TestRewindOutOfRefusalWaitsForOwner(t *testing.T) {
+	for turnError, waits := range map[string]bool{"": false, "The model's safeguards flagged this request.": true} {
+		s, _, bh, node := newBranchTestHarness(t, managerDB(t))
+		node.items["main-chat"], node.history["main-chat"] = []proto.Item{{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Hi"}}, "h1"
+		row := node.sessions["server/main-chat"]
+		row.TurnError = turnError
+		node.sessions["server/main-chat"] = row
+		s.relays.refusals.Resume("main-chat") // clicked before, and no message has gone in on it
+		look := func(when string) {
+			s.relays.mu.Lock()
+			defer s.relays.mu.Unlock()
+			if hold := s.relays.holdLocked("main-chat", relayMsg{Tool: noticeTool, At: time.Now()}, time.Now(), false); (hold > 0) != waits {
+				t.Errorf("refused=%v, %s: what waits goes in after %s", waits, when, hold)
+			}
+		}
+		node.onRewind = func() { look("rewound, not answered yet") } // the node may list it before it answers
+		if _, err := busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{"session_id": "main-chat", "target_item_id": "u1#0"}); err != nil {
+			t.Fatal(err)
+		}
+		look("answered")
 	}
 }

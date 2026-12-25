@@ -1240,7 +1240,7 @@ calls, and with only that key saved a call connects (`/info.setup` empty, the ex
 - **Existing hub.json voice entry**: transparent, same id/upstreams/model ids.
 - **No entry**: **Settings › Extensions** adds disabled "Realtime Voice"; enable and enter address/Key.
 - **Rollback to old personad**: old version ignores built-in voice DB row; hub.json entry still works. `plugin_secrets` Key remains for later upgrade.
-- **To the official package** (#16264): the catalog offers the official `voice` package as the form built-in's upgrade (preview, then confirm), in the same row: settings, switch, Key and the default meeting transcription (`""`, which follows the verified successor) stay, and a rollback returns to the built-in. Not offered, so the hub keeps the built-in: hub.json's takeover, a quota gateway's upstream, or a call archive computer set (`archive_machine`; the package's first version writes no archive). A build without the module adopts the built-in's row the same way when the package is installed; a package installed fresh never takes `""`.
+- **To the official package** (#16264): the catalog offers the official `voice` package as the form built-in's upgrade (preview, then confirm), in the same row: settings (including `archive_machine` and `archive_dir`), the switch, the Key and the other sealed secrets, and the default meeting transcription (`""`, which follows the verified successor) stay, and a rollback returns to the built-in. The package then runs its own published program (`bin/voice`); the host no longer substitutes `personad voice` for an installed package (#40978). The offer is held back only by hub.json's takeover (its id and upstreams are hub.json's); a quota gateway's, Volcengine Speech's or DeepSeek's upstream and a call archive computer no longer block it. Two host seams stay closed for now, so after the handoff: the derived `PERSONA_VOICE_GATEWAY_CONFIG`, `PERSONA_VOICE_VOLC_CONFIG` and `PERSONA_VOICE_DEEPSEEK_CONFIG` upstreams are injected only into the built-in, and the package does not receive them (its direct form fields, including the STT/TTS endpoints and keys, still work); and the package's archive writer calls the machine `files/mkdir` and `files/write` routes, which remain closed to extension tokens until a narrow, `archive_dir`-bounded archive capability is opened, so an archive is refused and dropped rather than written. A build without the module adopts the built-in's row the same way when the package is installed; a package installed fresh never takes `""`.
 
 ### 5.9 Clients
 
@@ -1326,25 +1326,22 @@ frame the bot sent, so the bot never spoke.
   touches neither the covered files nor the record passes without a merge; otherwise the merge is `git merge-tree
   --write-tree` (git 2.38 and later) or, on an older git, a merge in a throwaway worktree. A conflict asks for the base
   to be merged in first (exit 1); a git failure is "could not run" (exit 2), and `merge-pr.sh` says which.
-- **The rule for the package.** A port is published under **exactly** the version the record names at its `port.json`
-  `source` revision, never another: a higher one would let a later persona change, recorded under a lower patch version,
-  pass for code the package carries. A packaging-only republish therefore re-ports from a newer revision.
+- **The rule for the package.** The package publishes under a version **at or above** the record's `version` at the
+  persona revision it was ported from: the record names the code floor the port must carry, and `tools/portcheck`
+  refuses a lower package version. The package may publish higher than the record (1.3.0 over record 1.2.26) when it
+  carries the same module code with package-side changes; a packaging-only republish of newer module code re-ports from
+  the newer revision and the record is raised with the module change.
   `nwverse/persona-extensions`'s `tools/portcheck` is the place to check it (nwverse/persona-extensions#1809).
-- **The built-in stands in.** On a build with the module, an installed official voice package (the built-in's verified
-  successor or a fresh install from the official marketplace) whose version is below the record runs older voice code
-  than the hub's own (`voicePackageOlder`: an installed version the host cannot read as one, malformed or with build
-  metadata, counts as older; a pre-release counts as older than its own release and newer than the release before). The
-  host then starts `personad voice` in the package's slot (`voiceStandIn`, `server/internal/extmgr/voice_standin.go`): the
-  same row, settings, key and socket, with the built-in's runtime, its full hub credential (the program is the hub's own
-  binary, as before the owner's upgrade) and what `voiceSpec` gives the built-in (a quota gateway's and Volcengine
-  Speech's upstreams; a change of either restarts it, as it restarts the built-in). The package's own command-line tools
-  are not put on its `PATH`, and it is never confined to the package's sandbox: the sandbox state is read once when it is
-  chosen, and a package the owner sandboxed runs as installed (the built-in never runs in a sandbox). Nothing is written:
-  the row stays the package's, the catalog and the extension's page still show the package's version, and its log says
-  once per start that the built-in runs in its place. The choice is made each time the extension's program starts, so a
-  hub deploy, a restart of the extension or an upgrade of the package applies it without a hub restart: once the
-  marketplace's version reaches the record, the automatic upgrade restarts the extension and the package's own program
-  runs again, with no owner step and no setting. A package at the record's version or newer always runs itself.
+- **The package runs itself.** On a build with the module, an installed official voice package (the built-in's verified
+  successor or a fresh install from the official marketplace) runs its own published program under its row: the host no
+  longer starts `personad voice` in the package's slot (#40978 retired the stand-in substitution). The row stays the
+  package's, the catalog and the extension's page still show the package's version, and the built-in is stopped at the
+  handoff and comes back only on a rollback. Settings and sealed secrets move with the same row, an installed older
+  package (for example 1.0.1) runs itself from the moment it is installed and moves to 1.3.0 through the normal market
+  upgrade path, and no hub restart or owner step is needed. Two host seams are still open work: the derived
+  gateway/Volcengine/DeepSeek upstream environment is not forwarded to the package (a controlled host capability is
+  meant to replace the process-env injection), and the archive writer's machine `files` routes stay closed to extension
+  tokens; see 5.8 for what degrades until those land.
 - **The meeting bot checks.** Where neither runs continuous meeting calls (a build without the module, a sandboxed
   package), the meeting bot reads the extension's `GET /info` before it dials (`Manager.VoiceFeatures`; a call starts an
   upstream session before its `ready`): without `meeting_duplex` it makes no call. The call's `ready` has the last word
@@ -1883,8 +1880,8 @@ session is ever opened.
   (`docs/lessons/voice.md`, "Avatar"). The avatar runs only where the extension's process is not confined to the
   egress proxy (the built-in never is; a sandboxed package cannot reach the room).
 - **Not in v1**: hosted services' dialects (bitHuman, Beyond Presence, Anam, Simli, Tavus, D-ID),
-  `playback_position` sent on to an upstream that truncates, and the official package (5.12) until it is ported from
-  this revision. A crashed extension leaves its room until the room's 4-hour timeout. Android (#31058) implements the
+  `playback_position` sent on to an upstream that truncates, and the official package before 1.3.0 (1.3.0 carries this
+  section's port; 5.12). A crashed extension leaves its room until the room's 4-hour timeout. Android (#31058) implements the
   client side of this section in `android/module/voice/` (protocol 2 negotiation to the main chat, `0x01` PCM / `0x02`
   Opus via `MediaCodec`, `/avatar/ws` H.264 hardware decoding, `clear(gen)`, `avatar_view`, `/avatar/poster` with ETag,
   portrait aspect-fit layout, and Full screen / Side by side / Voice only modes).

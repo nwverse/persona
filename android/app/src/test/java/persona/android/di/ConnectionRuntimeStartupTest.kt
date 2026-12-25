@@ -78,6 +78,7 @@ import persona.core.hub.HubNetwork
 import persona.core.hub.HubNetworkTransport
 import persona.core.hub.OkHttpHubConnection
 import persona.core.hub.endpointKey
+import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import kotlin.concurrent.thread
 
 /** Startup restores pairings off the caller and starts each restored connection on the network Android already knows (#4055). */
@@ -142,6 +143,31 @@ class ConnectionRuntimeStartupTest {
         } finally {
             if (!released && restoreLock.isLocked) restoreLock.unlock()
             runtime.groups.value.forEach { it.close() }
+            runtime.dataStore.close()
+        }
+    }
+
+    /** Unpairing erases the pairing scope and must also invalidate the process-wide remote-control recovery mirror (#40470 review). */
+    @Test fun unpairingClearsTheRemoteControlRecoveryMirror() = runBlocking<Unit> {
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        val runtime = ConnectionRuntime(app)
+        try {
+            val scope = HubScope("test-hub", "generation")
+            PhoneControlAccessibilityRecovery.bindPairing(app, scope)
+            PhoneControlAccessibilityRecovery.setMasterSwitch(app, true, owner = scope)
+            PhoneControlAccessibilityRecovery.onServiceConnected(app)
+            assertEquals(true, PhoneControlAccessibilityRecovery.masterSwitch(app))
+
+            runtime.unpair()
+
+            assertNull(PhoneControlAccessibilityRecovery.masterSwitch(app))
+            assertEquals(
+                PhoneControlAccessibilityRecovery.Intent.Unknown,
+                PhoneControlAccessibilityRecovery.intent(app),
+            )
+            assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(app))
+        } finally {
+            PhoneControlAccessibilityRecovery.resetForTest(app)
             runtime.dataStore.close()
         }
     }

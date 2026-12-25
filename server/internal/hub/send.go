@@ -833,14 +833,10 @@ func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Mach
 	if credential == "" && originDev != "" {
 		credential = originDev
 	}
-	var blocker proto.UndeliveredBlocker
-	var bgTasks []proto.BlockingBackgroundTask
-	var bgCount int
-	if code == assistantwire.CodeConversationBusy {
-		blocker, bgTasks, bgCount = clientop.ParseBackgroundTasksBlocker(errBody)
-	}
+	busyReason, blocker, bgTasks, bgCount := clientop.ParseBusyRefusal(code, errBody)
 	res, err := callAssistant(kctx, h.asstOf(owner), assistantwire.KeepUndeliveredMethod, assistantwire.KeepUndeliveredParams{
-		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
+		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why,
+		Reason: busyReason, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
 		CredentialID: credential, OriginDeviceID: wireids.DeviceID(originDev),
 		Blocker: blocker, BackgroundTasks: bgTasks, BackgroundTasksCount: bgCount,
 	})

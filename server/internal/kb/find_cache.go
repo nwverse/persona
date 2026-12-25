@@ -404,6 +404,11 @@ func (c *findCache) begin() uint64 {
 // Recording text bypasses the disk cache: a journal may mask a newer physical
 // file without changing that file's stat. Other archive files keep their cache.
 func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCache) (*findText, fileStat, bool) {
+	return e.searchTextObserved(p, gen, recording, nil)
+}
+
+// searchTextObserved is searchText with internal non-recording stat accounting.
+func (e *Engine) searchTextObserved(p string, gen uint64, recording *recordingSearchCache, stats *searchRunStats) (*findText, fileStat, bool) {
 	rel, err := filepath.Rel(e.Store.Dir, p)
 	if err == nil {
 		parts := strings.Split(filepath.ToSlash(rel), "/")
@@ -423,7 +428,7 @@ func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCach
 			return t, st, true
 		}
 	}
-	return e.find.text(p, gen)
+	return e.find.textObserved(p, gen, stats)
 }
 
 func (c *findCache) removeTextLocked(p string) {
@@ -446,7 +451,14 @@ func (c *findCache) trimTextsLocked(limit int64) {
 
 // text returns a file's text and its stat, from the cache while the file is unchanged.
 func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
+	return c.textObserved(p, gen, nil)
+}
+
+// textObserved is text with the stat it performs reported to the search's counters. Search paths that do not stat
+// before reading still account for the os.Stat here; a nil stats keeps non-search callers unchanged.
+func (c *findCache) textObserved(p string, gen uint64, stats *searchRunStats) (*findText, fileStat, bool) {
 	fi, err := os.Stat(p)
+	stats.noteStat()
 	if err != nil {
 		return nil, fileStat{}, false
 	}
@@ -523,6 +535,11 @@ func readStable(p string) ([]byte, fileStat, bool, error) {
 // textAt is text for a file whose stat was just read (st): the cached text when it is of that stat; otherwise the
 // file is read as it is now.
 func (c *findCache) textAt(p string, gen uint64, st fileStat) (*findText, bool) {
+	return c.textAtObserved(p, gen, st, nil)
+}
+
+// textAtObserved reports an internal re-stat to stats when the supplied stat did not match the retained text.
+func (c *findCache) textAtObserved(p string, gen uint64, st fileStat, stats *searchRunStats) (*findText, bool) {
 	c.mu.Lock()
 	if t := c.texts[p]; t != nil && t.stat == st {
 		t.gen = gen
@@ -530,7 +547,7 @@ func (c *findCache) textAt(p string, gen uint64, st fileStat) (*findText, bool) 
 		return t, true
 	}
 	c.mu.Unlock()
-	t, _, ok := c.text(p, gen)
+	t, _, ok := c.textObserved(p, gen, stats)
 	return t, ok
 }
 
