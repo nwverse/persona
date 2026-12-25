@@ -634,6 +634,7 @@ func RenderSegment(h prompts.SegmentHandoff) string {
 			Text:              body,
 			Partial:           curPartial,
 			Transcript:        h.Transcript,
+			Late:              h.Late,
 			Masked:            masked(curSummary, curRecent),
 		})
 	}

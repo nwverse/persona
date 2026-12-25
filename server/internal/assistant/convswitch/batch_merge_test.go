@@ -283,6 +283,36 @@ func TestBatchSettlesInThePassAfterAdmission(t *testing.T) {
 	}
 }
 
+// A summary written after its switch went on is told on the receipt, though the item is settled by then.
+func TestALateSummaryIsToldOnASettledItem(t *testing.T) {
+	ctx := t.Context()
+	base := platformtest.NewBase(t)
+	c := New(fakeHost{base})
+	batch := queuedBatch("a", "one", "two")
+	for i := range batch.Items {
+		batch.Items[i].Outcome, batch.Items[i].Phase = Switched, "accepted"
+	}
+	var state ConversationSwitchState
+	submit(t, c, &state, batch)
+	cancel := queuedBatch("cancel", "one", "three")
+	cancel.Items[0].Cancel, cancel.Items[0].OperationID = true, "a-one"
+	submit(t, c, &state, cancel)
+	c.RecordLateSummary(ctx, "server", "one", "a-one", proto.HandoffSummaryModel, "")
+	c.RecordLateSummary(ctx, "server", "one", "a-one", proto.HandoffSummaryNone, "a manager that came second")
+	c.RecordLateSummary(ctx, "server", "three", "cancel-three", proto.HandoffSummaryNone, "the model is paused")
+	state, _, err := c.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := state.batch("a").Items
+	if items[0].SummarySource != proto.HandoffSummaryModel || items[0].SummaryFallback != "" || items[0].Outcome != Switched || items[0].Version != 0 || items[1].SummarySource != "" {
+		t.Fatalf("settled items: %+v", items)
+	}
+	if others := state.batch("cancel").Items; others[0].SummarySource != "" || others[1].SummaryFallback != "the model is paused" || others[1].Version != 1 {
+		t.Fatalf("a cancellation, and an item under way: %+v", others)
+	}
+}
+
 func TestSummaryTargetRegisteredUnderAlias(t *testing.T) {
 	ctx := t.Context()
 	c := NewWithMachines(fakeHost{platformtest.NewBase(t)}, func(a, b string) bool {
@@ -294,6 +324,13 @@ func TestSummaryTargetRegisteredUnderAlias(t *testing.T) {
 		target := c.SummaryTarget(ctx, m, "one", "a-one")
 		if (target.operation == "a-one") != (m == "former") {
 			t.Errorf("summary target via %s: %+v", m, target)
+		}
+	}
+	for _, m := range []string{"other", "former"} { // and so is a summary written after the switch went on
+		c.RecordLateSummary(ctx, m, "one", "a-one", proto.HandoffSummaryModel, "")
+		state, _, err := c.Load(ctx)
+		if got := state.batch("a").Items[0].SummarySource; err != nil || (got == proto.HandoffSummaryModel) != (m == "former") {
+			t.Errorf("late summary via %s: told %q, %v", m, got, err)
 		}
 	}
 }
