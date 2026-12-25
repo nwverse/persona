@@ -26,22 +26,22 @@ func listingBridge(t *testing.T, fake *orcarttest.Fake) *Bridge {
 }
 
 // An app that shows an older chat means its own message, not a newer one with the same words in its place (found by
-// TestRapidOrcaRewind): when it says which it shows, nothing changes. An app that does not goes by words and place.
+// TestRapidOrcaRewind): when it says which it shows, nothing changes. An app that does not goes by words and place. Rows
+// Orca wrote together have one sequence, and are told apart by their place in it.
 func TestOrcaRewindHitsNoLookAlike(t *testing.T) {
 	o := orcaisotest.NewChats(t)
-	said := func(id string, seq int, text string) any {
-		return map[string]any{"itemId": id, "revision": 1, "sequence": seq, "observedAt": 1793850000000 + seq,
-			"body": map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": text}}}}
+	row := func(id string, sequence, index int) any {
+		return map[string]any{"itemId": id, "revision": 1, "sequence": sequence, "sequenceIndex": index, "observedAt": 1793850000000, "body": said("user", "go on")}
 	}
 	o.With(func(o *orcaisotest.Chats) {
-		o.Claude, o.Journal = false, []any{said("u-1", 2, "go on"), said("u-2", 7, "go on")}
+		o.Claude, o.Journal = false, []any{row("u-1", 2, 0), row("u-2", 7, 0), row("u-3", 7, 1)}
 	})
 	o.Fake.SetStatus(map[string]any{"capabilities": orcaisotest.ControlsCaps})
 	o.Fake.Handle("agentSession.rewind", func(map[string]any) any { return map[string]any{"ok": true, "value": map[string]any{}} })
 	b := listingBridge(t, o.Fake)
 	for _, tc := range []struct{ item, history, hits string }{
-		{"", "", "u-2"}, {"7#0", "orca:ep-1", "u-2"}, {"2#0", "orca:ep-1", ""}, {"7#0", "orca:ep-0", ""},
-		{"5e0f7c1a-0000-4000-8000-000000000001#0", "a transcript's", "u-2"}, // a Claude chat's own
+		{"", "", "u-3"}, {"7#10000", "orca:ep-1", "u-3"}, {"7#0", "orca:ep-1", ""}, {"2#0", "orca:ep-1", ""}, {"7#10000", "orca:ep-0", ""},
+		{"5e0f7c1a-0000-4000-8000-000000000001#0", "a transcript's", "u-3"}, // a Claude chat's own
 	} {
 		o.Fake.Reset()
 		params, _ := json.Marshal(map[string]any{"session_id": orcaStartHubID, "prompt": "go on", "occurrence": 1, "prompts_after": 0,
@@ -66,8 +66,7 @@ func TestOrcaRewindFiles(t *testing.T) {
 	o := orcaisotest.NewChats(t)
 	o.With(func(o *orcaisotest.Chats) {
 		o.Claude = false
-		o.Journal = []any{map[string]any{"itemId": "u-1", "revision": 1, "sequence": 2, "observedAt": 1793850000002,
-			"body": map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": "tidy up"}}}}}
+		o.Journal = []any{map[string]any{"itemId": "u-1", "revision": 1, "sequence": 2, "observedAt": 1793850000002, "body": said("user", "tidy up")}}
 	})
 	o.Fake.Handle("agentSession.options", func(map[string]any) any {
 		return map[string]any{"current": map[string]any{}, "rewind": map[string]any{"supported": true}}
@@ -134,7 +133,7 @@ func TestOrcaRewindFiles(t *testing.T) {
 		{"the checkpoint gone since", kept, refused(invalid, "checkpoint-unavailable"), 1, "", rewindNoCheckpoint, "orca_rewind_no_checkpoint"},
 		{"the files stayed", kept, went(map[string]any{"filesRestored": false}), 1, "", rewindFilesFailed, "orca_rewind_files_failed"},
 		{"some of the files", kept, went(map[string]any{"filesRestored": false, "filesRollbackIncomplete": true}), 1, "", rewindFailed, "orca_rewind_files_partly"},
-		{"Orca's answer lost", kept, orcarttest.Lose(), 2, "", rewindFailed, ""},
+		{"Orca's answer lost", kept, orcarttest.Drop{}, 2, "", rewindFailed, ""},
 		{"Orca not sure", kept, refused("agent_session_operation_unknown", "outcome-unknown"), 2, "", rewindFailed, ""},
 	} {
 		o.Fake.Reset()

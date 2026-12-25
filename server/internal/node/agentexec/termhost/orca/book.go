@@ -1,6 +1,7 @@
 package orca
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -31,6 +32,9 @@ const (
 // runtimeID is the Persona runtime/session id shape.
 var runtimeID = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
+// questionsFile is where the bridge's questions of the bots are kept, next to the book (KeepBotQuestions).
+const questionsFile = "bot-questions.json"
+
 // BookPath is the book's file; "" keeps it in memory only (tests).
 func BookPath() string {
 	dir, err := localpath.PrivateCacheDir("orca")
@@ -52,6 +56,8 @@ type Book struct {
 	byOrca  map[string]*Entry
 	dirty   bool
 	savedAt time.Time
+	// questions is questionsFile as last read or written; under writeMu.
+	questions []byte
 }
 
 // OpenBook reads the book at path ("": an empty one kept in memory).
@@ -76,6 +82,35 @@ func OpenBook(path string) *Book {
 		b.byOrca[e.Orca] = &e
 	}
 	return b
+}
+
+// BotQuestions is what the bridge kept of the bots' open questions (KeepBotQuestions), by a node before this one too.
+func (b *Book) BotQuestions() []orcawire.BotQuestion {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	if b.questions == nil && b.path != "" {
+		b.questions, _ = os.ReadFile(filepath.Join(filepath.Dir(b.path), questionsFile))
+	}
+	var kept []orcawire.BotQuestion
+	if json.Unmarshal(b.questions, &kept) != nil {
+		return nil
+	}
+	return kept
+}
+
+// KeepBotQuestions keeps what the bridge knows of the bots' open questions for a node that starts after this one,
+// written at once: an answer of the owner's is in it before it is sent.
+func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	raw, err := json.Marshal(kept)
+	if err != nil || bytes.Equal(raw, b.questions) || len(kept) == 0 && len(b.questions) == 0 {
+		return
+	}
+	if b.path != "" && writeBookFile(filepath.Join(filepath.Dir(b.path), questionsFile), raw) != nil {
+		return // tried again with the next change
+	}
+	b.questions = raw
 }
 
 // PersonaID is the Persona session id of a chat the book has no entry for.
@@ -277,7 +312,11 @@ func (b *Book) Flush(now time.Time, force bool) {
 		b.mu.Unlock()
 		return
 	}
-	if err := writeBookFile(path, entries); err != nil {
+	raw, err := json.Marshal(entries)
+	if err == nil {
+		err = writeBookFile(path, raw)
+	}
+	if err != nil {
 		b.mu.Lock()
 		b.dirty = true
 		b.mu.Unlock()
@@ -288,11 +327,7 @@ func (b *Book) Flush(now time.Time, force bool) {
 	b.mu.Unlock()
 }
 
-func writeBookFile(path string, entries []Entry) error {
-	raw, err := json.Marshal(entries)
-	if err != nil {
-		return err
-	}
+func writeBookFile(path string, raw []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err

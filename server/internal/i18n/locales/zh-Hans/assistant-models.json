@@ -90,7 +90,7 @@
   "desc_outbound_compose": "在审批前把对外消息草稿改写为自然清晰的人类表达，不携带工具或完整会话历史。未单独设置时跟随「信息处理」模型。",
   "desc_meeting_answer": "回答 Persona 参加的会议里提出的问题，只依据会议材料。",
   "desc_schedule": "定时任务（如早报），作为 Persona 自己的对话运行。",
-  "desc_assistant_supervise": "跟进并验收 Persona 派出的任务，让主对话随时能回你：看任务的信号、核对证据、要求返工。没有人在等它。",
+  "desc_assistant_supervise": "跟进并验收 Persona 派出的任务，让主对话随时能回你：看任务的信号、核对证据、要求返工。没有人在等它。此设置仅用于独立的后台督办会话；主对话、方向主管及其他对话处理督办任务时，沿用自身的模型设置。",
   "desc_meeting_room": "录音会议里的 Persona：回答会上的提问，整理议题和要点，描述照片。只能用 Claude Code。",
   "desc_meeting_minutes": "生成录音会议的纪要：短会一次写完，长会先分段整理，再合并成纪要和摘要卡片。",
   "desc_meeting_explainer": "在开会、听课或分享时，自动从实时字幕里挑出难懂、生僻的术语和概念并给出简短私密解释，不占用主对话。",

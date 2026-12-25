@@ -171,6 +171,10 @@ type MigrationConfirmation = db.HealthMigrationConfirmation
 func migrationReportCanonical(r MigrationPreflightReport) []byte {
 	copy := r
 	copy.Digest = ""
+	// Disk free space is a live operational measurement, not owner-confirmed source identity. Keep the capacity
+	// boolean/check and required bytes in the digest, but omit the exact measured number so ordinary block-level
+	// changes between GET preflight and POST execute do not invalidate the same confirmation.
+	copy.AvailableBytes = 0
 	raw, _ := json.Marshal(copy)
 	return raw
 }
@@ -407,7 +411,8 @@ func (s *MigrationService) FreezeAndBegin(ctx context.Context, report MigrationP
 		MigrationID: migrationID, ManagerID: s.cfg.managerID, Epoch: frozenEpoch, Target: report.Target,
 		ApprovedCollections: append([]string(nil), providerRequiredRecords...),
 		ConfirmationDigest:  confirmationDigest, PreflightDigest: migrationReportDigest(report),
-		BackupID: report.Backup.ID, BackupDigest: report.Backup.Digest,
+		SourceDigest: source.Digest,
+		BackupID:     report.Backup.ID, BackupDigest: report.Backup.Digest,
 	})
 	if err != nil {
 		rollbackBegin()
@@ -712,7 +717,42 @@ func (s *MigrationService) Resume(ctx context.Context, migrationID string) (*db.
 	if err := s.validateResumeInstallation(ctx, authority, run); err != nil {
 		return nil, err
 	}
+	if run.HasSnapshot() {
+		if run.SourceDigest != [32]byte{} && run.SnapshotDigest != run.SourceDigest {
+			return nil, fmt.Errorf("%w: bound source digest does not match the frozen snapshot", db.ErrHealthMigrationConflict)
+		}
+	} else {
+		run, err = s.repairMissingSnapshot(ctx, run)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return run, nil
+}
+
+func (s *MigrationService) repairMissingSnapshot(ctx context.Context, run *db.HealthMigrationRun) (*db.HealthMigrationRun, error) {
+	if run.Phase != db.HealthMigrationFrozen {
+		return nil, fmt.Errorf("%w: missing snapshot in phase %s", db.ErrHealthMigrationConflict, run.Phase)
+	}
+	if run.SourceDigest == [32]byte{} {
+		return nil, fmt.Errorf("%w: frozen source digest was not bound", db.ErrHealthMigrationConflict)
+	}
+	water, err := s.legacyWaterState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	source, err := s.cfg.store.SnapshotHealthLegacySource(ctx, run.Epoch, water)
+	if err != nil {
+		return nil, err
+	}
+	if source.Digest != run.SourceDigest {
+		return nil, fmt.Errorf("%w: frozen source manifest changed before snapshot recovery", db.ErrHealthMigrationConflict)
+	}
+	if err := s.cfg.store.SaveHealthMigrationSnapshot(ctx, run.MigrationID, run.Epoch,
+		mustMigrationJSON(source.Manifest), source.Digest, source.Manifest.Watermarks); err != nil {
+		return nil, err
+	}
+	return s.cfg.store.HealthMigrationRun(ctx, run.MigrationID)
 }
 
 func (s *MigrationService) validateResumeInstallation(ctx context.Context, authority db.HealthAuthority,

@@ -371,7 +371,8 @@ func (c *Client) Prompts(ctx context.Context, sessionID string) ([]Prompt, error
 // Options is the part of agentSession.options Persona shows: the session's permission mode, interaction mode ("plan"
 // or "default"; "" from hosts without one), effort and model, Orca's words; the models it lists (their ids in Orca's
 // order, their names, the one it runs when none is picked), the efforts each takes (by model id, weakest first; none
-// when Orca does not know them), and whether the chat can be rewound.
+// when Orca does not know them), whether the chat can be rewound, and how many tokens its context holds of how many it
+// can (0: Orca was not told).
 type Options struct {
 	PermissionMode  string
 	InteractionMode string
@@ -382,6 +383,32 @@ type Options struct {
 	DefaultModel    string
 	Efforts         map[string][]string
 	Rewind          bool
+	ContextTokens   int
+	ContextWindow   int
+}
+
+// contextUse is what Orca knows of a chat's context: the agent's own report of it, the tokens of its last request, or
+// only a share of the window.
+type contextUse struct {
+	Used struct {
+		UsedTokens   float64 `json:"usedTokens"`
+		WindowTokens float64 `json:"windowTokens"`
+		Percentage   float64 `json:"percentage"`
+		Usage        struct {
+			Input      float64 `json:"inputTokens"`
+			CacheWrite float64 `json:"cacheCreationInputTokens"`
+			CacheRead  float64 `json:"cacheReadInputTokens"`
+		} `json:"usage"`
+	} `json:"used"`
+	Window struct {
+		Tokens float64 `json:"tokens"`
+	} `json:"window"`
+}
+
+func (u contextUse) tokens() (used, window int) {
+	w := cmp.Or(u.Used.WindowTokens, u.Window.Tokens)
+	request := u.Used.Usage.Input + u.Used.Usage.CacheWrite + u.Used.Usage.CacheRead
+	return int(cmp.Or(u.Used.UsedTokens, request, w*u.Used.Percentage/100)), int(w)
 }
 
 // Options reads a session's current options.
@@ -402,12 +429,16 @@ func (c *Client) Options(ctx context.Context, sessionID string) (*Options, error
 		Rewind *struct {
 			Supported bool `json:"supported"`
 		} `json:"rewind"`
+		ContextUsage struct {
+			Current contextUse `json:"current"`
+		} `json:"contextUsage"`
 	}
 	if err := c.Call(ctx, CallTimeout, "agentSession.options", map[string]any{"sessionId": sessionID}, &res); err != nil {
 		return nil, err
 	}
 	o := &Options{PermissionMode: res.Current.PermissionMode, InteractionMode: res.Current.InteractionMode,
 		Effort: res.Current.Effort, Model: res.Current.Model, Rewind: res.Rewind != nil && res.Rewind.Supported}
+	o.ContextTokens, o.ContextWindow = res.ContextUsage.Current.tokens()
 	for _, m := range res.Models {
 		if m.ID == "" { // Orca's stand-in for a model it was not told
 			continue
