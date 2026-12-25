@@ -33,6 +33,7 @@ export interface CollabPolicy {
   mode: "linear" | "roundtable" | "review_panel" | "debate" | "pipeline";
   chair_id?: string;
   participant_order?: string[];
+  max_no_evidence_rounds?: number;
 }
 
 export interface CollabGroup {

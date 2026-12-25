@@ -101,11 +101,14 @@ function dispatchFailure(reason?: string) {
   }
 }
 
-function roundPrompt(next?: CollabNextRound) {
+function roundPrompt(next?: CollabNextRound, run?: CollabRun) {
   if (!next) return t("messages.collab_summary_prompt");
   if (next.available) return t("messages.collab_round_prompt");
   switch (next.limit) {
-    case "no_new_evidence": return t("messages.collab_round_no_evidence");
+    case "no_new_evidence": {
+      const count = run?.policy.max_no_evidence_rounds;
+      return count ? t("messages.collab_round_no_evidence", { count }) : t("messages.collab_round_limit");
+    }
     case "timeout_guardrail":
     case "causal_budget_exhausted": return t("messages.collab_round_spent");
     default: return t("messages.collab_round_limit");
@@ -333,7 +336,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {summaryRequest && (
             <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
-              <span className="text-submeta text-ink-2">{roundPrompt(nextRound)}</span>
+              <span className="text-submeta text-ink-2">{roundPrompt(nextRound, run)}</span>
               {canGoOn && table.nextRound && (
                 /* projected collaboration-next-round action: the owner's decision */
                 <Button data-ui-placement={MESSAGES_COLLABORATION_NEXT_ROUND} tone="secondary" busy={busy === "next-round"} disabled={!!busy} onClick={summaryRequest.nextRound}>

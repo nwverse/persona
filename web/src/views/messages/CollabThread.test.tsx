@@ -263,7 +263,7 @@ describe("CollabThread", () => {
   it("leaves another round to the owner and only asks the chair for a suggestion", async () => {
     const d = groupDetail();
     const run = d.active_run!;
-    run.policy = { mode: "roundtable", chair_id: "implementer" };
+    run.policy = { mode: "roundtable", chair_id: "implementer", max_no_evidence_rounds: 3 };
     run.roundtable_phase = "feedback_window";
     run.active_turn = undefined;
     d.members[1].role = "chair";
@@ -286,7 +286,8 @@ describe("CollabThread", () => {
     expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice", "/groups/grp_1/runs/run_7/next-round"]);
     expect(button("messages.collab_next_round")).toBeUndefined();
     expect(button("messages.collab_advice")).toBeUndefined();
-    expect(host.textContent).toContain(t("messages.collab_round_no_evidence"));
+    expect(host.textContent).toContain(t("messages.collab_round_no_evidence", { count: 3 }));
+    expect(t("messages.collab_round_no_evidence", { count: 3 })).toContain("3");
     expect(button("messages.collab_summary")).toBeDefined();
     d.next_round = { available: false, limit: "timeout_guardrail" };
     await act(async () => button("messages.collab_summary")!.click());
