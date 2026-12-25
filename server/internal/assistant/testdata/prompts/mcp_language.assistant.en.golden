@@ -5753,7 +5753,7 @@
   },
   {
     "name": "todo_complete",
-    "description": "Close to-dos at the user's request. Leaders may close own agentless to-dos once the work or all children are done; note the outcome. Another conversation's to-dos and tasks with active Agents need phone confirmation (declined: no change). Concerns: concern_report. Your todo_ask_… to-do: close once answered in chat or overtaken, saying why.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Close to-dos. Leaders close own agentless done to-dos with outcome. Other conversations'/active-Agent closes need phone confirmation. Concerns: concern_report. todo_ask_…: close once answered/overtaken with reason; outward needs evidence after 24h.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5763,6 +5763,10 @@
         "id": {
           "type": "string",
           "description": "the to-do's id (todo_…), as todo_list gives it"
+        },
+        "reason": {
+          "type": "string",
+          "description": "evidence (required for outward direct close)"
         }
       }
     },
