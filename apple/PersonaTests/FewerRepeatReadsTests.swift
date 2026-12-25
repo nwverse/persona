@@ -146,6 +146,45 @@ struct FewerRepeatReadsTests {
         #expect(reads() == 5, "another hub")
     }
 
+    @MainActor private final class Held {
+        var started = false
+        private var waiting: CheckedContinuation<Void, Never>?
+        func wait() async {
+            started = true
+            await withCheckedContinuation { waiting = $0 }
+        }
+        func release() {
+            waiting?.resume()
+            waiting = nil
+        }
+    }
+
+    /// A switch read under way when an event (or Settings) changes the switch answers what it was before: the event's
+    /// value stays, and the read after it does not ask again.
+    @Test func aSwitchReadUnderWayDoesNotUndoTheEventThatCameMeanwhile() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/intercepts", json: #"{"intercepts":[]}"#)
+        let held = Held()
+        hub.onAsync("GET", "/api/v1/push/ln-mode") { _ in
+            await held.wait()
+            return Data(#"{"enabled":true}"#.utf8)
+        }
+        let store = AssistantNotificationsStore(deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+                                                knownTodoIDs: { [] })
+        store.configure(group: "g1")
+        let first = Task { await store.load() }
+        try await waitForRefreshTest { held.started }
+        await store.handlePushGradingChangedAndWait(enabled: false)
+        #expect(!store.lowDistractionEnabled)
+        held.release()
+        await first.value
+        try await waitForRefreshTest { hub.sent("GET", "/api/v1/assistant/notifications").count == 2 }
+        for _ in 0..<200 { await Task.yield() }
+        #expect(!store.lowDistractionEnabled, "the older answer did not undo the event")
+        #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
+    }
+
     /// Voice told to ask again (after the calls setup, a setting) does not get the shared list's old copy.
     @Test func voiceToldToAskAgainReadsTheListAgain() async {
         let hub = FakeHub()

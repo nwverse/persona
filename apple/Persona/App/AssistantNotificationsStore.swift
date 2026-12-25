@@ -254,17 +254,18 @@ import PersonaWire
         }
 
         var nextLnEnabled = lowDistractionEnabled
+        // An answer to a read the switch changed under (an event, Settings) may predate the change: the value stays.
         switch modeRes {
-        case .success(let mode)?:
+        case .success(let mode)? where modeAsk == modeAsks:
             nextLnEnabled = mode.enabled
-            if modeAsk == modeAsks { modeKnown = true }
+            modeKnown = true
         case .failure(let error)?:
             if error is CancellationError { return }
-            if isUnsupportedHub(error) {
+            if isUnsupportedHub(error), modeAsk == modeAsks {
                 nextLnEnabled = false
-                if modeAsk == modeAsks { modeKnown = true }
+                modeKnown = true
             }
-        case nil:
+        default:
             break
         }
 

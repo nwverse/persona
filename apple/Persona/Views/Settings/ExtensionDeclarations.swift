@@ -47,6 +47,8 @@ import Foundation
     private let revision: () -> Int
     private var copies: [String: (stamp: ExtensionDeclarations.Stamp, list: [HubExtension])] = [:]
     private var reads: [String: Task<[HubExtension], any Error>] = [:]
+    /// Counts `forget`s: a read under way at one keeps no copy.
+    private var forgets = 0
 
     /// `revision`: what says a copy is stale (tests count their own).
     init(maxAge: Duration = .seconds(120), revision: @escaping () -> Int = { ExtensionDeclarations.revision }) {
@@ -61,17 +63,21 @@ import Foundation
         if let copy = copies[key], ExtensionDeclarations.isFresh(copy.stamp, revision: revision(), maxAge: maxAge) { return copy.list }
         if let running = reads[key] { return try await running.value }
         let stamp = ExtensionDeclarations.stamp(revision: revision())
+        let started = forgets
         let read = Task { try await api.plugins() }
         reads[key] = read
-        defer { reads[key] = nil }
+        defer { if reads[key] == read { reads[key] = nil } }
         let list = try await read.value
-        copies[key] = (stamp, list)
+        if started == forgets { copies[key] = (stamp, list) }
         return list
     }
 
-    /// Drops the copies of `group` (nil: all), for a reader that was told to ask again (`VoiceSupport.forget`).
+    /// Drops the copies of `group` (nil: all), and its reads under way, for a reader that was told to ask again
+    /// (`VoiceSupport.forget`): the next asker starts a read of its own.
     func forget(group: String?) {
-        guard let group else { copies = [:]; return }
+        forgets += 1
+        guard let group else { copies = [:]; reads = [:]; return }
         copies = copies.filter { !$0.key.hasPrefix(group + "|") }
+        reads = reads.filter { !$0.key.hasPrefix(group + "|") }
     }
 }
