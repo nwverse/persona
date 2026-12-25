@@ -282,6 +282,22 @@ struct FewerRepeatReadsTests {
         #expect(ExtensionDeclarations.revision > before)
     }
 
+    /// On a hub with operation events, an install this phone started and follows by poll may end while its socket is
+    /// down: the poll's ended read drops the copies, as the event would have (#41175 review).
+    @Test func aFollowedOperationEndingByPollDropsTheCopies() {
+        let operations = ExtensionOperations(deps: .init(api: { nil }, features: { ["extension_operations"] }, hub: { "fake" },
+                                                         defaultID: { nil }, poll: .milliseconds(10), patience: 60))
+        let started = Date(timeIntervalSince1970: 1_800_000_000)
+        var op = ExtensionOperation(id: "op-followed", kind: .install, extensionID: "example-calendar", startedAt: started,
+                                    updatedAt: started)
+        operations.received(op)
+        let before = ExtensionDeclarations.revision
+        op.state = .succeeded
+        op.updatedAt = started.addingTimeInterval(5)
+        operations.received(op)
+        #expect(ExtensionDeclarations.revision > before)
+    }
+
     /// A list with an extension still starting (the hub just restarted) is not kept: the next asker reads again.
     @Test func aListWithAnExtensionStartingIsNotKept() async throws {
         let hub = FakeHub()

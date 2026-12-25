@@ -154,14 +154,26 @@ extension APIClient {
         return match.map { requestScoped($0, manager: manager) }
     }
 
-    /// From an `extension_operation` event or a list: a newer state of the same operation replaces the one kept.
+    /// From an `extension_operation` event, this phone's poll of one it follows, or a list: a newer state of the same
+    /// operation replaces the one kept.
     func received(_ operation: ExtensionOperation) {
         resetIfAnotherHub()
         var op = operation
         op.manager = storedManager(op.manager)
+        let old = operations[key(op.id, manager: op.manager)]
+        guard keep(op) else { return }
+        // One of the hub's that ended here, however it was seen (an event, or the poll of one this phone started while
+        // its socket was down): what the extensions declare and list may have changed (#41159). Local ones count in
+        // `finish`; `reload` counts against what it held before.
+        if !op.isLocal, !op.isActive, old?.isActive ?? true { ExtensionDeclarations.changed() }
+    }
+
+    /// Keeps `op` (its manager already stored) unless the one kept is newer.
+    private func keep(_ op: ExtensionOperation) -> Bool {
         let storageKey = key(op.id, manager: op.manager)
-        if let old = operations[storageKey], let was = old.updatedAt, let now = op.updatedAt, now < was { return }
+        if let old = operations[storageKey], let was = old.updatedAt, let now = op.updatedAt, now < was { return false }
         if operations[storageKey] != op { operations[storageKey] = op }
+        return true
     }
 
     /// Reads what the hub has going on for `manager` (nil: the default's), asking it by name: a page opening (its own
@@ -183,7 +195,7 @@ extension APIClient {
         operations = operations.filter { $0.value.isLocal || $0.value.manager != stored }
         for var op in list {
             op.manager = stored
-            received(op)
+            _ = keep(op)
         }
     }
 
