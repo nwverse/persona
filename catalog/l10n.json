@@ -107,6 +107,24 @@
       ]
     }
   },
+  "feishu-doc-comments": {
+    "en": {
+      "name": "Feishu document comments",
+      "description": "Monitor selected Feishu documents for trusted commenters. Observe, review drafts or reply automatically in separate conversations per document.",
+      "tags": [
+        "Feishu",
+        "Documents"
+      ]
+    },
+    "ja": {
+      "name": "Feishu ドキュメントのコメント",
+      "description": "指定した文書で信頼するユーザーのコメントを監視し、文書ごとに確認または自動返信します。",
+      "tags": [
+        "Feishu",
+        "ドキュメント"
+      ]
+    }
+  },
   "feishu-sidebar": {
     "en": {
       "name": "Feishu Sidebar",

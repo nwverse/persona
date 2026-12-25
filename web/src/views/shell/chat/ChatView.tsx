@@ -234,6 +234,7 @@ import {
 } from "../../chat/follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
+import { messagesInQueue } from "../../chat/queue-dedupe";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
@@ -4312,8 +4313,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ ownQueued, watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [ownQueued, watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -5467,6 +5468,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
+  // The strip is drawn above the composer, so a read-only footer has none (a phone on its side keeps it by the status).
+  const queueShown = Boolean(queue) && (short || (showComposerControls && !readOnlyTakeover));
+  // Kept as one string, so new words in the transcript do not redraw every line.
+  const inQueueKey = useMemo(() => (queueShown ? messagesInQueue(ownQueued, lines).join("\n") : ""), [queueShown, ownQueued, lines]);
+  const linesCtx = useMemo<ChatContextValue>(() => (inQueueKey ? { ...ctx, inQueue: inQueueKey.split("\n") } : ctx), [ctx, inQueueKey]);
   const queueAcceptance = !chromePlacements.showQueueStrip && session?.queued?.length ? (
     <Suspense fallback={null}>
       <QueueAcceptance key={draftKey} session={session} pending={queueCandidates} memory={queueMemory} onAccepted={queuedAccepted} />
@@ -5741,7 +5747,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 </button>
               </div>
             )}
-            <ChatContext.Provider value={ctx}>
+            <ChatContext.Provider value={linesCtx}>
               <HandoffGroupStateContext.Provider value={handoffGroupState}>
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
@@ -5851,7 +5857,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     : -1;
                   const flow = { scrollEl, preview, virtualRef };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
-                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
+                    <Suspense fallback={<ChatContext.Provider value={{ ...linesCtx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}

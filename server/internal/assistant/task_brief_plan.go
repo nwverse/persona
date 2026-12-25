@@ -51,33 +51,23 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 	return taskapp.OwnerReadonlyApproval(rows, readonlyAt)
 }
 
-// openSuccessor is an open to-do that already carries on to-do id (continues, directly or down a chain of to-dos that
-// did): a second continuation of id would be a second to-do for the same work (#6427). False when there is none.
 func (s *Service) openSuccessor(id string) (Todo, bool) {
-	seen := map[string]bool{id: true}
-	next := []string{id}
-	for len(next) > 0 {
-		b := &s.tbriefs
-		b.mu.Lock()
-		b.init()
-		var found []string
-		for todo, l := range b.links {
-			if l.Continues != "" && slices.Contains(next, l.Continues) && !seen[todo] {
-				found = append(found, todo)
+	found, ok := gates.FindOpenSuccessor(id, func(cur string) []string {
+		s.tbriefs.mu.Lock()
+		s.tbriefs.init()
+		var out []string
+		for todo, l := range s.tbriefs.links {
+			if l.Continues == cur {
+				out = append(out, todo)
 			}
 		}
-		b.mu.Unlock()
-		slices.Sort(found)
-		next = nil
-		for _, todo := range found {
-			seen[todo] = true
-			if t, ok := s.todoNow(todo); ok && t.DoneAt == nil && !t.Cancelled() {
-				return t, true
-			}
-			next = append(next, todo)
-		}
+		s.tbriefs.mu.Unlock()
+		return out
+	}, func(todo string) bool { t, ok := s.todoNow(todo); return ok && t.DoneAt == nil && !t.Cancelled() })
+	if !ok {
+		return Todo{}, false
 	}
-	return Todo{}, false
+	return s.todoNow(found)
 }
 
 func errContinued(prev string, succ Todo) error { return gates.ErrContinued(prev, succ.ID, succ.Title) }
@@ -277,21 +267,20 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 	return nil
 }
 
-// checkContinuationScope rejects a plan that was prepared against a different
-// revision of the original brief. A later estimate updates the dispatch clock only.
 func (s *Service) checkContinuationScope(t *PlanTask) error {
 	if t.Continues == "" {
 		return nil
 	}
 	current, ok := s.briefOfTodo(t.Continues)
-	if !ok && t.Brief == nil {
-		// A legacy direct caller with neither a saved brief nor one in the task has no scope revision to compare.
-		return nil
+	var bID string
+	var bRev time.Time
+	if t.Brief != nil {
+		bID, bRev = t.Brief.ID, t.Brief.scopeRevision()
 	}
-	if !ok || t.Brief == nil || current.ID != t.Brief.ID || !current.scopeRevision().Equal(t.Brief.scopeRevision()) {
-		return continuationScopeChanged(t.Continues)
+	if err := gates.CheckContinuationScopeChange(ok, t.Brief != nil, current.ID, bID, current.scopeRevision(), bRev, t.Continues); err != nil {
+		return err
 	}
-	if !current.ClockAt.Equal(t.Brief.ClockAt) {
+	if ok && t.Brief != nil && !current.ClockAt.Equal(t.Brief.ClockAt) {
 		t.ExpectMinutes, t.EstimateSource = automaticEstimate(current.ExpectNow, current.EstimateSourceNow)
 		t.EstimateEvidence, t.Brief = current.EstimateEvidenceNow, &current
 	}

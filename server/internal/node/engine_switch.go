@@ -733,7 +733,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 	if !recorded {
 		// A session Persona has no record of (a parked Codex thread started elsewhere, a late thread): one now, or the
 		// conversation's chain would end at the session switched away from and both be rows.
-		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly}
+		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(newID), c.prev.BoundaryConstraints)}
 		if newID == p.parked {
 			st.Cwd = p.parkedCwd
 		}
@@ -763,12 +763,8 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 			legID := agyAgent + "-" + c.agyConv
 			if _, exists := n.state.get(legID); !exists {
 				n.state.put(legID, sessionState{
-					Launcher:    p.own,
-					Cwd:         p.cwd,
-					Model:       c.prev.Model,
-					ModelEffort: c.prev.ModelEffort,
-					AppMode:     c.prev.AppMode,
-					StartedAt:   c.prev.StartedAt,
+					Launcher: p.own, Cwd: p.cwd, Model: c.prev.Model, ModelEffort: c.prev.ModelEffort,
+					AppMode: c.prev.AppMode, DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: c.prev.BoundaryConstraints.Clone(), StartedAt: c.prev.StartedAt,
 				})
 			}
 		}

@@ -1,13 +1,22 @@
 package gates
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"path"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ValidatePlanBoundary validates a task's optional BoundaryConstraints and monotonically
@@ -30,7 +39,13 @@ func ValidatePlanBoundary(bc, parent *proto.BoundaryConstraints) (*proto.Boundar
 
 // EvaluateHubTool deterministically enforces BoundaryConstraints for a hub-mediated MCP tool call.
 // It returns (true, reason) when the call must be refused fail-closed.
-func EvaluateHubTool(bc *proto.BoundaryConstraints, name string, _ json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
+func EvaluateHubTool(bc *proto.BoundaryConstraints, name string, args json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
+	return EvaluateHubToolWithHome(bc, "", name, args, isConnector, known, readOnly)
+}
+
+// EvaluateHubToolWithHome enforces BoundaryConstraints for a hub-mediated MCP tool call,
+// using callerHome to resolve ~/ paths when checking writable_roots.
+func EvaluateHubToolWithHome(bc *proto.BoundaryConstraints, callerHome, name string, args json.RawMessage, isConnector, known, readOnly bool) (bool, string) {
 	if !bc.Active() {
 		return false, ""
 	}
@@ -68,6 +83,14 @@ func EvaluateHubTool(bc *proto.BoundaryConstraints, name string, _ json.RawMessa
 				return true, fmt.Sprintf("Blocked by task boundary_constraints (no_file_writes): write tool %q is forbidden", cand)
 			}
 		}
+	} else if len(norm.WritableRoots) > 0 {
+		for _, cand := range candidates {
+			if isHubFileWriteTool(cand) {
+				if denied, reason := checkHubWritableRoots(cand, args, callerHome, norm.WritableRoots); denied {
+					return true, reason
+				}
+			}
+		}
 	}
 
 	if norm.NoGitPushMerge {
@@ -79,6 +102,120 @@ func EvaluateHubTool(bc *proto.BoundaryConstraints, name string, _ json.RawMessa
 	}
 
 	return false, ""
+}
+
+func checkHubWritableRoots(tool string, args json.RawMessage, callerHome string, roots []string) (bool, string) {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(tool)), "-", "_")
+	if norm != "file_transfer" {
+		return true, fmt.Sprintf("Blocked by task boundary_constraints (writable_roots): hub write tool %q target cannot be proven inside writable_roots", tool)
+	}
+	var a struct {
+		Direction string `json:"direction"`
+		Dest      string `json:"dest"`
+	}
+	if len(args) == 0 || json.Unmarshal(args, &a) != nil {
+		return true, "Blocked by task boundary_constraints (writable_roots): malformed file_transfer arguments refused fail-closed"
+	}
+	dir := strings.ToLower(strings.TrimSpace(a.Direction))
+	switch dir {
+	case "list":
+		return false, ""
+	case "send":
+		return true, "Blocked by task boundary_constraints (writable_roots): file_transfer send writes to a remote machine outside local writable_roots"
+	case "fetch":
+		dest := strings.TrimSpace(a.Dest)
+		if dest == "" {
+			return true, "Blocked by task boundary_constraints (writable_roots): file_transfer fetch requires an explicit dest inside writable_roots"
+		}
+		if !hubDestWithinWritableRoots(dest, callerHome, roots) {
+			return true, fmt.Sprintf("Blocked by task boundary_constraints (writable_roots): file_transfer dest %q is outside writable_roots", dest)
+		}
+		return false, ""
+	default:
+		return true, fmt.Sprintf("Blocked by task boundary_constraints (writable_roots): file_transfer direction %q refused fail-closed", dir)
+	}
+}
+
+func hubDestWithinWritableRoots(dest, callerHome string, roots []string) bool {
+	resolvedDest, ok := normalizeHubPath(dest, callerHome, true)
+	if !ok {
+		return false
+	}
+	for _, root := range roots {
+		resolvedRoot, ok := normalizeHubPath(root, callerHome, false)
+		if !ok {
+			continue
+		}
+		if hubPathWithinRoot(resolvedDest, resolvedRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHubPath(raw, home string, rejectDotDot bool) (string, bool) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", false
+	}
+	if strings.Contains(p, "\\") {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	if rejectDotDot {
+		for seg := range strings.SplitSeq(p, "/") {
+			if seg == ".." {
+				return "", false
+			}
+		}
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		h := strings.TrimSpace(strings.ReplaceAll(home, "\\", "/"))
+		if h == "" || (!strings.HasPrefix(h, "/") && !isWinDriveSlash(h)) {
+			return "", false
+		}
+		if p == "~" {
+			p = h
+		} else {
+			p = strings.TrimRight(h, "/") + "/" + strings.TrimPrefix(p, "~/")
+		}
+	}
+	if strings.HasPrefix(p, "/") {
+		return path.Clean(p), true
+	}
+	if isWinDriveSlash(p) {
+		drive := strings.ToLower(p[:2])
+		rest := path.Clean("/" + p[2:])
+		return drive + rest, true
+	}
+	return "", false
+}
+
+func isWinDriveSlash(p string) bool {
+	return len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/'
+}
+
+func hubPathWithinRoot(target, root string) bool {
+	if isWinDriveSlash(root) || isWinDriveSlash(target) {
+		if !isWinDriveSlash(root) || !isWinDriveSlash(target) {
+			return false
+		}
+		target = strings.ToLower(target)
+		root = strings.ToLower(root)
+		if target == root {
+			return true
+		}
+		if strings.HasSuffix(root, "/") {
+			return strings.HasPrefix(target, root)
+		}
+		return strings.HasPrefix(target, root+"/")
+	}
+	if target == root {
+		return true
+	}
+	if root == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, root+"/")
 }
 
 func hubToolCandidates(name string) []string {
@@ -181,26 +318,101 @@ func ResolveSessionBoundary(launchBC, briefBC *proto.BoundaryConstraints) *proto
 
 // RefuseHubTool evaluates boundary constraints against a hub MCP call and returns the error
 // text and true when the tool call must be blocked.
-func RefuseHubTool(bc *proto.BoundaryConstraints, name string, args json.RawMessage, isConnector, known, readOnly bool) (string, bool) {
+func RefuseHubTool(bc *proto.BoundaryConstraints, callerHome, name string, args json.RawMessage, isConnector, known, readOnly bool) (string, bool) {
 	if !bc.Active() {
 		return "", false
 	}
-	denied, reason := EvaluateHubTool(bc, name, args, isConnector, known, readOnly)
+	denied, reason := EvaluateHubToolWithHome(bc, callerHome, name, args, isConnector, known, readOnly)
 	return reason, denied
+}
+
+// CheckNodeBoundarySupport refuses constrained dispatch fail-closed when the target node does
+// not announce nodeproto.BoundaryConstraints support.
+func CheckNodeBoundarySupport(machineID, machineName string, supported bool) error {
+	if supported {
+		return nil
+	}
+	label := cmp.Or(strings.TrimSpace(machineName), strings.TrimSpace(machineID), "target")
+	return &rpc.Error{
+		Code: proto.CodeNodeOutdated,
+		Message: fmt.Sprintf("machine %q does not announce boundary_constraints enforcement (%s); update the node before dispatching constrained tasks",
+			label, nodeproto.BoundaryConstraints),
+	}
+}
+
+// BoundaryConstraintsFromParams extracts any active BoundaryConstraints carried in a session.start params map.
+func BoundaryConstraintsFromParams(params map[string]any) *proto.BoundaryConstraints {
+	if params == nil {
+		return nil
+	}
+	switch v := params[proto.ParamBoundaryConstraints].(type) {
+	case *proto.BoundaryConstraints:
+		if v.Active() {
+			return v
+		}
+	case proto.BoundaryConstraints:
+		if v.Active() {
+			return &v
+		}
+	}
+	return nil
+}
+
+// FindOpenSuccessor walks a continuation graph in breadth-first sorted order and returns the first
+// descendant id for which isOpen returns true.
+func FindOpenSuccessor(id string, childrenOf func(string) []string, isOpen func(string) bool) (string, bool) {
+	seen := map[string]bool{id: true}
+	next := []string{id}
+	for len(next) > 0 {
+		var found []string
+		for _, cur := range next {
+			for _, child := range childrenOf(cur) {
+				if !seen[child] && !slices.Contains(found, child) {
+					found = append(found, child)
+				}
+			}
+		}
+		slices.Sort(found)
+		next = nil
+		for _, child := range found {
+			seen[child] = true
+			if isOpen(child) {
+				return child, true
+			}
+			next = append(next, child)
+		}
+	}
+	return "", false
 }
 
 // PlanAwaitsOwnerStart evaluates whether a leader/main-orchestrated plan's active tasks
 // still require explicit owner Start confirmation.
-func PlanAwaitsOwnerStart(orchestrates, confirmOutbound bool, activeCount int, taskHasGate func(int) bool, stepAt func(int) string) bool {
+func PlanAwaitsOwnerStart(orchestrates, confirmOutbound bool, total int, skippedOrCovered, alreadyOwned, taskHasGate func(int) bool, stepAt func(int) string) bool {
+	if total == 0 {
+		return true
+	}
+	active := make([]int, 0, total)
+	for i := range total {
+		if skippedOrCovered(i) {
+			continue
+		}
+		if alreadyOwned(i) {
+			return false
+		}
+		active = append(active, i)
+	}
+	if len(active) == 0 {
+		return false
+	}
 	if !orchestrates || confirmOutbound {
 		return true
 	}
-	for i := range activeCount {
-		if taskHasGate(i) {
+	for _, idx := range active {
+		if taskHasGate(idx) {
 			return true
 		}
 	}
-	return PickOwnerStep(activeCount, stepAt) != ""
+	return PickOwnerStep(len(active), func(i int) string { return stepAt(active[i]) }) != ""
 }
 
 // IrreversibleEditChanged reports whether a Start edit attempted to change any protected field
@@ -230,4 +442,125 @@ func ErrContinued(prev, succID, succTitle string) error {
 // ErrContinuationScopeChanged formats the refusal when a continuation's brief scope changed before Start.
 func ErrContinuationScopeChanged(todoID string) error {
 	return fmt.Errorf("the scope of %s changed or is unavailable; read its brief and plan the continuation again", todoID)
+}
+
+// CheckContinuationScopeChange verifies a continuation brief has not drifted before Start.
+func CheckContinuationScopeChange(hasCurrent, hasBrief bool, currentID, briefID string, currentRev, briefRev time.Time, todoID string) error {
+	if !hasCurrent && !hasBrief {
+		return nil
+	}
+	if !hasCurrent || !hasBrief || currentID != briefID || !currentRev.Equal(briefRev) {
+		return ErrContinuationScopeChanged(todoID)
+	}
+	return nil
+}
+
+// ValidateOwnerHandoffRequest validates owner handoff request fields before taking a continuation lock.
+func ValidateOwnerHandoffRequest(rerun, regenerate, deferMissing bool, tier, launcher, prompt, expectedSession, operationID string) (int, string, error) {
+	if rerun && (tier == "" || launcher != "" || prompt != "" || regenerate || deferMissing) {
+		return http.StatusBadRequest, "invalid_rerun", i18n.Err("assistant-machine_handoff.rerun_options")
+	}
+	if launcher == "" && tier == "" && expectedSession == "" {
+		return http.StatusBadRequest, "invalid_request", errors.New("launcher or tier is required")
+	}
+	if len(operationID) > 128 {
+		return http.StatusBadRequest, "invalid_operation_id", errors.New("operation_id must be at most 128 characters")
+	}
+	return 0, "", nil
+}
+
+// ClassifyHandoffLaunchError maps a launch resolution refusal into its HTTP handoff status and error code.
+func ClassifyHandoffLaunchError(err error) (int, string) {
+	if re, ok := errors.AsType[*rpc.Error](err); ok && re.Code == "readonly_unsupported" {
+		return http.StatusConflict, "readonly_unsupported"
+	}
+	if lr, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && (lr.Code == assistantwire.LaunchFailEffortUnsupported || lr.Code == assistantwire.LaunchFailSpeedUnsupported || lr.Code == assistantwire.LaunchFailInvalid) {
+		return http.StatusBadRequest, "unsupported_launch_modes"
+	}
+	return http.StatusConflict, "launcher_unavailable"
+}
+
+// ClassifyHandoffDelivery maps a continuation launch outcome to its persisted handoff delivery status.
+func ClassifyHandoffDelivery(err error, status int, session string, accepted, rejected, unknown string) (string, string) {
+	if err == nil {
+		return accepted, ""
+	}
+	if status == http.StatusAccepted || session != "" {
+		return unknown, err.Error()
+	}
+	return rejected, err.Error()
+}
+
+// EffectiveModelWindow computes the tightest positive context window across catalog, provider model,
+// and managed launcher ceilings.
+func EffectiveModelWindow(baseWindow, managedMax, managedCompact, providerCount int, providerAt func(int) (string, int), model string) int {
+	window := baseWindow
+	for i := range providerCount {
+		id, cw := providerAt(i)
+		if id == model && cw > 0 {
+			window = cw
+			break
+		}
+	}
+	for _, capWin := range []int{managedMax, managedCompact} {
+		if capWin > 0 && (window <= 0 || capWin < window) {
+			window = capWin
+		}
+	}
+	return window
+}
+
+// UniqueOriginalPlanPrompt returns the unique non-empty original prompt for targetID across a
+// started plan's tasks, or "" when absent or ambiguous.
+func UniqueOriginalPlanPrompt(n int, at func(int) (continues, reuseTodo, todoID, reservedID, prompt string), targetID string) string {
+	var original string
+	for i := range n {
+		cont, reuse, tid, resID, prompt := at(i)
+		if cont == "" && reuse == "" && (tid == targetID || resID == targetID) && strings.TrimSpace(prompt) != "" {
+			if original != "" {
+				return ""
+			}
+			original = prompt
+		}
+	}
+	return original
+}
+
+// PickUniqueFirstAgent returns the index of the unique earliest linked valid agent, or (-1, false)
+// when none exist or two tie for earliest link time.
+func PickUniqueFirstAgent(n int, at func(int) (machine, session, startErr string, linkedAt time.Time)) (int, bool) {
+	best, ambiguous := -1, false
+	var bestAt time.Time
+	for i := range n {
+		m, s, startErr, linkedAt := at(i)
+		if m == "" || s == "" || startErr != "" || linkedAt.IsZero() {
+			continue
+		}
+		switch {
+		case best < 0 || linkedAt.Before(bestAt):
+			best, bestAt, ambiguous = i, linkedAt, false
+		case linkedAt.Equal(bestAt):
+			ambiguous = true
+		}
+	}
+	if best < 0 || ambiguous {
+		return -1, false
+	}
+	return best, true
+}
+
+// MatchArchivedRerunPrompt accepts original only when it exactly matches the to-do's notes or
+// an untruncated complete owner request.
+func MatchArchivedRerunPrompt(original, todoNotes string, hasOwnerRequest, reqTruncated, reqPart bool, reqMsgID, reqConv, reqText string) string {
+	text := strings.TrimSpace(original)
+	if text == "" {
+		return ""
+	}
+	if text == strings.TrimSpace(todoNotes) {
+		return original
+	}
+	if hasOwnerRequest && !reqTruncated && !reqPart && reqMsgID != "" && reqConv != "" && text == strings.TrimSpace(reqText) {
+		return original
+	}
+	return ""
 }

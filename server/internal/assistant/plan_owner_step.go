@@ -30,33 +30,22 @@ func (s *Service) openPlanIDsForSession(ctx context.Context, _ string, session s
 	return out
 }
 
-// planAwaitsOwnerStart reports whether a task plan is genuinely waiting for the owner to tap Start
-// rather than already started, automatically released/admitting, worker-scoped, dismissed, or covered.
 func (s *Service) planAwaitsOwnerStart(ctx context.Context, p *TaskPlan) bool {
 	if p == nil || p.State != planOpen {
 		return false
 	}
-	if len(p.Tasks) == 0 {
-		return true
-	}
-	var active []PlanTask
-	for _, task := range p.Tasks {
-		if task.Skipped || task.CoveredBy != nil {
-			continue
-		}
-		if task.TodoID != "" || task.OwnerStarted || task.automaticStartFailed || task.Parent != "" {
-			return false
-		}
-		active = append(active, task)
-	}
-	if len(active) == 0 {
-		return false
-	}
 	orchestrates := s.supervisionRoleOf(ctx, p.Conversation).IsLeader() || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
-	return gates.PlanAwaitsOwnerStart(orchestrates, s.selfPolicy(ctx, p.Conversation).ConfirmOutbound, len(active), func(i int) bool {
-		t := active[i]
-		return t.ConfirmOutbound == nil || *t.ConfirmOutbound || len(t.MemoryTopic) > 0 || t.RequestGate != "" || t.continuationNeedsOwner(true)
-	}, func(i int) string { return active[i].OwnerStep })
+	return gates.PlanAwaitsOwnerStart(orchestrates, s.selfPolicy(ctx, p.Conversation).ConfirmOutbound, len(p.Tasks),
+		func(i int) bool { return p.Tasks[i].Skipped || p.Tasks[i].CoveredBy != nil },
+		func(i int) bool {
+			t := p.Tasks[i]
+			return t.TodoID != "" || t.OwnerStarted || t.automaticStartFailed || t.Parent != ""
+		},
+		func(i int) bool {
+			t := p.Tasks[i]
+			return t.ConfirmOutbound == nil || *t.ConfirmOutbound || len(t.MemoryTopic) > 0 || t.RequestGate != "" || t.continuationNeedsOwner(true)
+		},
+		func(i int) string { return p.Tasks[i].OwnerStep })
 }
 
 // The owner's own kinds of step a planned task can declare (PlanTask.OwnerStep): what keeps a plan waiting for the
