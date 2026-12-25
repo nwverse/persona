@@ -381,9 +381,10 @@ func TestRapidOtherSessionsAreUntouched(t *testing.T) {
 	})
 }
 
-// A line is read in one pass, however often something in it starts and does not end: a megabyte of each takes a few
-// milliseconds, and would take minutes if every start were followed to the end of the line.
+// A line is read in one pass, however often something in it starts and does not end: four megabytes of each take some
+// milliseconds, and would take from ten seconds to hours if every start were followed to the end of the line.
 func TestOrcaReadersStayLinear(t *testing.T) {
+	const size = 4 << 20
 	event := "[Orca event: x · 2026-01-02T03:04:05.000Z]\n" + orcaEventLine + "\n<<<\nx\n\n"
 	for name, c := range map[string]struct{ head, unit, tail string }{
 		"rules of a first run with no end":  {"", orcaFirstRun + "x]\n\n", ""},
@@ -404,16 +405,16 @@ func TestOrcaReadersStayLinear(t *testing.T) {
 		"changed files":                     {"[Your memory/ topic files changed outside this chat.]\n", "Changed: memory/a.md\nAdded:\n<<<\nx\n>>>\n", ""},
 		"what looks like the end of events": {"Look.\n\n", event + ">>>\n", ""},
 	} {
-		text := c.head + strings.Repeat(c.unit, 1<<20/len(c.unit)) + c.tail
+		text := c.head + strings.Repeat(c.unit, size/len(c.unit)) + c.tail
 		start := time.Now()
 		ReadOrcaInput(text)
 		if took := time.Since(start); took > 5*time.Second {
 			t.Errorf("%s: %d bytes took %v", name, len(text), took)
 		}
 	}
-	reply := strings.Repeat("NO_REPLY\n\n", 1<<20/10)
+	reply := strings.Repeat("NO_REPLY\n\n", size/10)
 	start := time.Now()
 	if _, silent := ReadOrcaReply(reply); !silent || time.Since(start) > 5*time.Second {
-		t.Errorf("a megabyte of markers: silent %v in %v", silent, time.Since(start))
+		t.Errorf("nothing but markers: silent %v in %v", silent, time.Since(start))
 	}
 }
