@@ -2709,4 +2709,23 @@
     <string name="spacepro_collab_error_read_only">協調設定は読み取り専用です。</string>
     <string name="spacepro_collab_error_invalid_topic">制御文字を含まない有効なトピックを入力してください。</string>
     <string name="spacepro_collab_error_failed">協調操作に失敗しました: %1$s</string>
+    <string name="spacepro_speech_title">音声読み上げ</string>
+    <string name="spacepro_speech_summary">%1$s · %2$s</string>
+    <string name="spacepro_speech_expand">表示</string>
+    <string name="spacepro_speech_collapse">閉じる</string>
+    <string name="spacepro_speech_dismiss">閉じる</string>
+    <string name="spacepro_speech_status_ready">待機中</string>
+    <string name="spacepro_speech_status_speaking">読み上げ中</string>
+    <string name="spacepro_speech_status_dictation_paused">音声入力のため一時停止</string>
+    <string name="spacepro_speech_status_unavailable">利用不可</string>
+    <string name="spacepro_speech_dictation_notice">マイクによる音声入力中は、読み上げが自動的に一時停止されます。</string>
+    <string name="spacepro_speech_auto_on">自動読み上げ: オン</string>
+    <string name="spacepro_speech_auto_off">自動読み上げ: オフ</string>
+    <string name="spacepro_speech_stop">読み上げ停止</string>
+    <string name="spacepro_speech_rate_label">読み上げ速度</string>
+    <string name="spacepro_speech_rate_selected">%1$s（現在）</string>
+    <string name="spacepro_speech_error_unavailable">このヘッドセットでは音声読み上げを利用できません。</string>
+    <string name="spacepro_speech_error_empty">読み上げ可能なテキストがありません。</string>
+    <string name="spacepro_speech_error_dictation">音声入力を終了してから読み上げを開始してください。</string>
+    <string name="spacepro_speech_error_failed">読み上げに失敗しました: %1$s</string>
 </resources>

@@ -2741,4 +2741,23 @@
     <string name="spacepro_collab_error_read_only">Collaboration settings are read-only on this Hub.</string>
     <string name="spacepro_collab_error_invalid_topic">Enter a valid roundtable topic without control characters.</string>
     <string name="spacepro_collab_error_failed">Collaboration action failed: %1$s</string>
+    <string name="spacepro_speech_title">Spoken replies</string>
+    <string name="spacepro_speech_summary">%1$s · %2$s</string>
+    <string name="spacepro_speech_expand">Show</string>
+    <string name="spacepro_speech_collapse">Hide</string>
+    <string name="spacepro_speech_dismiss">Dismiss</string>
+    <string name="spacepro_speech_status_ready">Ready</string>
+    <string name="spacepro_speech_status_speaking">Speaking</string>
+    <string name="spacepro_speech_status_dictation_paused">Paused for dictation</string>
+    <string name="spacepro_speech_status_unavailable">Unavailable</string>
+    <string name="spacepro_speech_dictation_notice">Spoken playback pauses automatically while microphone dictation is active.</string>
+    <string name="spacepro_speech_auto_on">Auto-speak: On</string>
+    <string name="spacepro_speech_auto_off">Auto-speak: Off</string>
+    <string name="spacepro_speech_stop">Stop speaking</string>
+    <string name="spacepro_speech_rate_label">Speaking speed</string>
+    <string name="spacepro_speech_rate_selected">%1$s (Active)</string>
+    <string name="spacepro_speech_error_unavailable">Text-to-speech is unavailable on this headset.</string>
+    <string name="spacepro_speech_error_empty">This reply has no speakable text.</string>
+    <string name="spacepro_speech_error_dictation">Finish dictation before starting spoken playback.</string>
+    <string name="spacepro_speech_error_failed">Spoken playback failed: %1$s</string>
 </resources>
