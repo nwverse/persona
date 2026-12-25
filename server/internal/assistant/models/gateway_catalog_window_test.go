@@ -3,6 +3,10 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -11,7 +15,9 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
 func TestGatewayCatalogWindowSuffixMatching(t *testing.T) {
@@ -785,6 +791,293 @@ func TestGatewayCatalogWindowMatchingProperties(t *testing.T) {
 		if unlisted == wantListed {
 			t.Fatalf("cat=%q query=%q messages=%v disable1M=%v: unlisted=%v, want unlisted=%v",
 				catID, queryID, l.MessagesBase(), disable1M, unlisted, !wantListed)
+		}
+	})
+}
+
+func TestTierSelectionWithSettingsMemoUsesRefreshedCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		candidate      string
+		disable1M      bool
+		staleNodeModel string
+		keep           bool
+		wantLauncher   string
+		wantModel      string
+	}{
+		{
+			name:           "choose accepts newly published model on first dispatch under settings memo",
+			candidate:      "org/new-published-model",
+			staleNodeModel: "org/other-default",
+			wantLauncher:   "sync-gw",
+			wantModel:      "org/new-published-model",
+		},
+		{
+			name:           "keep accepts newly published model under settings memo",
+			candidate:      "org/new-published-model",
+			staleNodeModel: "org/other-default",
+			keep:           true,
+			wantLauncher:   "sync-gw",
+			wantModel:      "org/new-published-model",
+		},
+		{
+			name:           "choose under settings memo preserves bare published model over stale 1m node row when 1m disabled",
+			candidate:      "org/new-published-model",
+			disable1M:      true,
+			staleNodeModel: "org/new-published-model[1m]",
+			wantLauncher:   "sync-gw",
+			wantModel:      "org/new-published-model",
+		},
+		{
+			name:           "still absent model after refresh fails over to backup",
+			candidate:      "org/still-absent-model",
+			staleNodeModel: "org/other-default",
+			wantLauncher:   "backup-gw",
+			wantModel:      "org/backup-model",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"data":[{"id":"org/other-default"},{"id":"org/new-published-model"}]}`)
+			}))
+			defer gw.Close()
+
+			s, f, _ := modelService(t)
+			s.SetModelsSecret(secretkey.New(filepath.Join(t.TempDir(), "key")))
+			key, err := s.SealKey("example-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f.launcherList = []proto.Launcher{
+				{Name: "sync-gw", Agent: "claude", Model: "org/other-default"},
+				{Name: "backup-gw", Agent: "claude", Model: "org/backup-model"},
+			}
+			f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+				var req struct {
+					Launcher string `json:"launcher"`
+				}
+				_ = json.Unmarshal(raw, &req)
+				if req.Launcher == "backup-gw" {
+					return proto.LauncherModels{
+						Agent:  "claude",
+						Models: []proto.AgentModel{{ID: "org/backup-model", Default: true}},
+					}, nil
+				}
+				return proto.LauncherModels{
+					Agent:  "claude",
+					Models: []proto.AgentModel{{ID: tc.staleNodeModel, Default: true}},
+				}, nil
+			})
+
+			expired := time.Now().UTC().Add(-10 * time.Minute)
+			putLaunchers(t, s,
+				StoredLauncher{
+					ManagedLauncher: proto.ManagedLauncher{
+						Name:                    "sync-gw",
+						Kind:                    "launcher",
+						API:                     "messages",
+						Auth:                    "bearer",
+						BaseURL:                 gw.URL,
+						Model:                   "org/other-default",
+						Models:                  []proto.ProviderModel{{ID: "org/other-default"}},
+						DisableOneMillionSuffix: tc.disable1M,
+					},
+					KeySealed: key,
+					Created:   expired,
+					Updated:   expired,
+					GatewayCatalog: &gatewayModelCatalog{
+						SyncedAt: expired,
+						Models:   []proto.ProviderModel{{ID: "org/other-default"}},
+					},
+				},
+				StoredLauncher{
+					ManagedLauncher: proto.ManagedLauncher{
+						Name:    "backup-gw",
+						Kind:    "launcher",
+						API:     "messages",
+						BaseURL: "https://backup.example.com",
+						Model:   "org/backup-model",
+						Models:  []proto.ProviderModel{{ID: "org/backup-model"}},
+					},
+					GatewayCatalog: &gatewayModelCatalog{
+						SyncedAt: time.Now().UTC(),
+						Models:   []proto.ProviderModel{{ID: "org/backup-model"}},
+					},
+				},
+			)
+
+			profile := &ModelProfile{ID: "scheduled", Tiers: map[string]ModelTier{
+				"core": {
+					CandidatePolicy: CandidatePolicyOrdered,
+					Candidates: []TierCandidate{
+						{Launcher: "sync-gw", Model: tc.candidate},
+						{Launcher: "backup-gw", Model: "org/backup-model"},
+					},
+				},
+			}}
+			facts := TierFacts{Machine: "server", Profile: profile}
+			if tc.keep {
+				facts.Keep = &TierKeep{Prev: TaskDispatch{
+					Tier: "core", Candidate: 0, Launcher: "sync-gw", Model: tc.candidate,
+				}}
+			}
+
+			// Mirror scheduled tier resolution (schedule_tier.go) which binds WithSettingsMemo
+			// for the entire pick call, pinning the pre-refresh managed snapshot in ctx.
+			ctx := WithSettingsMemo(context.Background())
+			if _, ok := s.ManagedNamed(ctx, "sync-gw"); !ok {
+				t.Fatal("expected sync-gw in memoized managed launchers")
+			}
+
+			pick, err := s.PickTierCandidate(ctx, "core", facts)
+			if err != nil {
+				t.Fatalf("PickTierCandidate failed: %v", err)
+			}
+			if got := pick.Tier.First(); got.Launcher != tc.wantLauncher || got.Model != tc.wantModel {
+				t.Fatalf("selected candidate = %+v, want %s / %s", got, tc.wantLauncher, tc.wantModel)
+			}
+		})
+	}
+}
+
+func TestResolveLauncherModelValidatesNodeAliasesViaResolvedTarget(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	f.launcherList = []proto.Launcher{
+		{Name: "alias-gw", Agent: "claude", Model: "org/claude-sonnet-4-6", Assistant: true},
+	}
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return proto.LauncherModels{
+			Agent: "claude",
+			Models: []proto.AgentModel{
+				{ID: "gw-fast", Resolved: "org/claude-sonnet-4-6"},
+				{ID: "gw-retired", Resolved: "org/retired-model", Default: true},
+				{ID: "gw-1m-disabled", Resolved: "org/claude-sonnet-4-6[1m]", Default: true},
+			},
+		}, nil
+	})
+	putLaunchers(t, s, StoredLauncher{
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:                    "alias-gw",
+			Kind:                    "launcher",
+			API:                     "messages",
+			BaseURL:                 "https://gateway.example.com",
+			Model:                   "org/claude-sonnet-4-6",
+			Models:                  []proto.ProviderModel{{ID: "org/claude-sonnet-4-6"}},
+			DisableOneMillionSuffix: true,
+		},
+		GatewayCatalog: &gatewayModelCatalog{
+			SyncedAt: time.Now().UTC(),
+			Models:   []proto.ProviderModel{{ID: "org/claude-sonnet-4-6"}},
+		},
+	})
+
+	for _, tc := range []struct {
+		name      string
+		query     string
+		wantModel string
+		wantOK    bool
+	}{
+		{name: "case-folded alias with listed resolved target", query: "GW-FAST", wantModel: "gw-fast", wantOK: true},
+		{name: "routed prefix alias with listed resolved target", query: "passthrough/gw-fast", wantModel: "gw-fast", wantOK: true},
+		{name: "case-folded alias with retired resolved target", query: "GW-RETIRED", wantModel: "", wantOK: false},
+		{name: "routed prefix alias with retired resolved target", query: "passthrough/gw-retired", wantModel: "", wantOK: false},
+		{name: "case-folded alias with disabled 1m resolved target", query: "GW-1M-DISABLED", wantModel: "", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := s.ResolveLauncherModel(ctx, "server", "alias-gw", tc.query)
+			if ok != tc.wantOK || got != tc.wantModel {
+				t.Fatalf("ResolveLauncherModel(%q) = (%q, %v), want (%q, %v)", tc.query, got, ok, tc.wantModel, tc.wantOK)
+			}
+
+			params := map[string]any{"model": tc.query}
+			if err := s.CheckSendLauncherFit(ctx, "server", "sess-1", "alias-gw", params, false, false, i18n.En); err != nil {
+				t.Fatalf("CheckSendLauncherFit(%q) error = %v", tc.query, err)
+			}
+			gotParam, _ := params["model"].(string)
+			if tc.wantOK && gotParam != tc.wantModel {
+				t.Fatalf("CheckSendLauncherFit(%q) model = %q, want %q", tc.query, gotParam, tc.wantModel)
+			}
+			if !tc.wantOK && gotParam != "" {
+				t.Fatalf("CheckSendLauncherFit(%q) kept disallowed alias %q, want cleared", tc.query, gotParam)
+			}
+		})
+	}
+}
+
+func TestNodeAliasCatalogValidationProperties(outerT *testing.T) {
+	s, f, _ := modelService(outerT)
+	var curAgent, curAlias, curTarget string
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return proto.LauncherModels{
+			Agent: curAgent,
+			Models: []proto.AgentModel{
+				{ID: curAlias, Resolved: curTarget, Default: true},
+			},
+		}, nil
+	})
+
+	rapid.Check(outerT, func(t *rapid.T) {
+		catBase := rapid.SampledFrom([]string{"org/claude-sonnet-4-6", "vendor/gpt-5"}).Draw(t, "catBase")
+		catSuffix := rapid.SampledFrom([]string{"", "[1m]"}).Draw(t, "catSuffix")
+		catID := catBase + catSuffix
+
+		targetMatchesBase := rapid.Bool().Draw(t, "targetMatchesBase")
+		targetBase := catBase
+		if !targetMatchesBase {
+			targetBase = "org/retired-model"
+		}
+		targetSuffix := rapid.SampledFrom([]string{"", "[1m]"}).Draw(t, "targetSuffix")
+		targetID := targetBase + targetSuffix
+
+		aliasID := rapid.SampledFrom([]string{"gw-fast", "team-alias", "route-default"}).Draw(t, "aliasID")
+		disable1M := rapid.Bool().Draw(t, "disable1M")
+		api := rapid.SampledFrom([]string{"messages", "responses"}).Draw(t, "api")
+		agent := "claude"
+		if api == "responses" {
+			agent = "codex"
+		}
+		queryKind := rapid.SampledFrom([]string{"upper", "routed"}).Draw(t, "queryKind")
+		query := strings.ToUpper(aliasID)
+		if queryKind == "routed" {
+			query = "passthrough/" + aliasID
+		}
+
+		l := StoredLauncher{
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:                    "prop-alias-gw",
+				Kind:                    "launcher",
+				Agent:                   agent,
+				API:                     api,
+				BaseURL:                 "https://gateway.example.com",
+				Model:                   "org/other-default",
+				Models:                  []proto.ProviderModel{{ID: "org/other-default"}},
+				DisableOneMillionSuffix: disable1M,
+			},
+			GatewayCatalog: &gatewayModelCatalog{
+				SyncedAt: time.Now().UTC(),
+				Models: []proto.ProviderModel{
+					{ID: "org/other-default"},
+					{ID: catID},
+				},
+			},
+		}
+
+		curAgent, curAlias, curTarget = agent, aliasID, targetID
+		f.launcherList = []proto.Launcher{{Name: "prop-alias-gw", Agent: agent, Model: "org/other-default"}}
+		putLaunchers(outerT, s, l)
+		s.invalidateGatewayModelRows("prop-alias-gw")
+
+		got, ok := s.ResolveLauncherModel(context.Background(), "server", "prop-alias-gw", query)
+		_, targetUnlisted := UnlistedGatewayModel(l, targetID)
+		wantOK := !targetUnlisted
+		if ok != wantOK {
+			t.Fatalf("ResolveLauncherModel(%q) = (%q, %v), want ok=%v (cat=%q target=%q api=%s disable1M=%v)",
+				query, got, ok, wantOK, catID, targetID, api, disable1M)
+		}
+		if wantOK && got != aliasID {
+			t.Fatalf("ResolveLauncherModel(%q) = %q, want declared alias %q", query, got, aliasID)
 		}
 	})
 }

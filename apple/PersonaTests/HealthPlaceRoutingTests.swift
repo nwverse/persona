@@ -269,18 +269,145 @@ struct HealthPlaceRoutingTests {
         ))
 
         let scope = HealthExtensionHomeProbe.ScopeKey(
+            hubURL: hub.url.absoluteString,
             hubGroup: "home",
             hubHellos: 1,
             isDemo: false,
             connected: true,
             slotsSupported: true,
-            assistantManagerID: "mgr-secondary"
+            defaultManagerID: "mgr-default"
         )
         await probe.probe(scope: scope)
         #expect(probe.ready == true)
         #expect(probe.hasExtensionHome == true)
         #expect(fetchedWithManagerHeader == nil)
     }
+
+    @Test func extensionHomeProbeRevalidatesAndResetsUnsupportedWhenDefaultManagerChanges() async throws {
+        let hub = FakeHub()
+        let homePlace = try JSON.decoder.decode(
+            ExtensionUIPlace.self,
+            from: Data(#"{"id":"home","title":"Health","placement":"nav_page","extension":"health"}"#.utf8)
+        )
+        var currentDefaultPages: [ExtensionUIPlace] = [homePlace]
+        var fetchCount = 0
+        let probe = HealthExtensionHomeProbe(deps: .init(
+            api: { hub.client },
+            slotsScope: { ExtensionSlots.Scope(hub: hub.url.absoluteString, group: "home", manager: nil) },
+            // Stale shared slots still report the old default's `health/home` page.
+            slotsPages: { [homePlace] },
+            fetchDefaultNavPages: { _ in
+                fetchCount += 1
+                return currentDefaultPages
+            }
+        ))
+
+        let scopeA = HealthExtensionHomeProbe.ScopeKey(
+            hubURL: hub.url.absoluteString,
+            hubGroup: "home",
+            hubHellos: 1,
+            isDemo: false,
+            connected: true,
+            slotsSupported: true,
+            defaultManagerID: "mgr-a"
+        )
+        await probe.probe(scope: scopeA)
+        #expect(probe.ready == true)
+        #expect(probe.hasExtensionHome == true)
+
+        probe.markExtensionHomeUnsupported()
+        #expect(probe.extensionHomeUnsupported == true)
+
+        // A `managers` push replaces the default manager with mgr-b (which does not offer health/home).
+        currentDefaultPages = []
+        let scopeB = HealthExtensionHomeProbe.ScopeKey(
+            hubURL: hub.url.absoluteString,
+            hubGroup: "home",
+            hubHellos: 1,
+            isDemo: false,
+            connected: true,
+            slotsSupported: true,
+            defaultManagerID: "mgr-b"
+        )
+        await probe.probe(scope: scopeB)
+        #expect(fetchCount == 1, "default manager switch must fetch fresh catalog instead of reusing stale shared slots")
+        #expect(probe.extensionHomeUnsupported == false)
+        #expect(probe.hasExtensionHome == false)
+        #expect(probe.matches(scopeB) == true)
+    }
+
+    @Test func showsHealthDestinationRemainsVisibleUnderSecondaryManagerViaDefaultProbe() async throws {
+        let hub = FakeHub()
+        let homePlace = try JSON.decoder.decode(
+            ExtensionUIPlace.self,
+            from: Data(#"{"id":"home","title":"Health","placement":"nav_page","extension":"health"}"#.utf8)
+        )
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
+        model.connectOnly(ServerConfig(url: hub.url, token: "synthetic"))
+        model.handle(.hello(HubHello(features: ["modules", "extension_ui_slots"])), group: "")
+        let rosterJSON = #"{"default":"mgr-default","managers":[{"id":"mgr-default","name":"Main"},{"id":"mgr-secondary","name":"Work"}]}"#
+        let roster = try JSON.decoder.decode(ManagerRoster.self, from: Data(rosterJSON.utf8))
+        model.managerRosters[""] = roster
+        model.assistantPicks[""] = "mgr-secondary"
+        #expect(model.assistantManagerID == "mgr-secondary")
+
+        // Secondary manager's ExtensionSlots has no health/home contribution.
+        let secondarySlots = ExtensionSlots(
+            deps: ExtensionViewModel.Deps(api: { hub.client.showing("mgr-secondary").manager("mgr-secondary") }),
+            features: { ["modules", "extension_ui_slots"] }
+        )
+        let probe = HealthExtensionHomeProbe(deps: .init(
+            api: { hub.client.showing("mgr-secondary") },
+            slotsScope: { secondarySlots.scope },
+            slotsPages: { secondarySlots.pages },
+            fetchDefaultNavPages: { _ in [homePlace] }
+        ))
+        let scope = HealthExtensionHomeProbe.scope(for: model)
+        await probe.probe(scope: scope)
+
+        #expect(model.hasDefaultHealthExtensionHome(probe: probe, slots: secondarySlots) == true)
+        #expect(model.showsHealthDestination(probe: probe, slots: secondarySlots) == true)
+    }
+
+    #if os(iOS) && canImport(PersonaNavigationSchedules)
+    @Test func sidebarCatalogSuppressesDuplicateHealthExtensionHomeWhenFixedHealthIsShown() throws {
+        let healthHome = try JSON.decoder.decode(
+            ExtensionUIPlace.self,
+            from: Data(#"{"id":"home","title":"Health","placement":"nav_page","extension":"health"}"#.utf8)
+        )
+        let other = try JSON.decoder.decode(
+            ExtensionUIPlace.self,
+            from: Data(#"{"id":"board","title":"Board","placement":"nav_page","extension":"custom"}"#.utf8)
+        )
+
+        let withFixedHealth = SidebarNavigationCatalog.availablePages(
+            hasMessages: false,
+            hasStarred: false,
+            hasTodos: false,
+            todosSplit: false,
+            hasPersonalTodos: false,
+            hasHealth: true,
+            extensionPages: [healthHome, other]
+        )
+        #expect(withFixedHealth.contains { $0.id == SidebarNavigationCatalog.health })
+        #expect(!withFixedHealth.contains { $0.id == SidebarNavigationCatalog.healthExtensionHome })
+        #expect(withFixedHealth.contains { $0.id == SidebarNavigationCatalog.extensionID(for: other) })
+        #expect(SidebarNavigationCatalog.resolve(SidebarNavigationCatalog.healthExtensionHome, in: withFixedHealth)?.id == SidebarNavigationCatalog.health)
+
+        let withoutFixedHealth = SidebarNavigationCatalog.availablePages(
+            hasMessages: false,
+            hasStarred: false,
+            hasTodos: false,
+            todosSplit: false,
+            hasPersonalTodos: false,
+            hasHealth: false,
+            extensionPages: [healthHome, other]
+        )
+        #expect(!withoutFixedHealth.contains { $0.id == SidebarNavigationCatalog.health })
+        #expect(withoutFixedHealth.contains { $0.id == SidebarNavigationCatalog.healthExtensionHome })
+    }
+    #endif
 
     @Test func healthModuleNoLongerRegistersHealthSettingsSlot() {
         #if PERSONA_MODULE_HEALTH

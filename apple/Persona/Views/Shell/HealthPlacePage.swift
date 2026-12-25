@@ -18,7 +18,7 @@ struct HealthPlacePage: View {
     /// A page built outside `RootView` (a test, a preview) keeps picks of its own rather than finding none.
     @State private var ownPicks = AssistantStarterPicks()
     @State private var failedStart = FailedStart.shared
-    @State private var extensionProbe = HealthExtensionHomeProbe()
+    var extensionProbe: HealthExtensionHomeProbe = .shared
     @State private var selectedTab: HealthPlaceRouteTab = .extensionHome
     /// Permission mode for new conversations ("" = the launcher's own), as the Assistant page remembers it.
     @StoredValue("assistant.newMode") private var starterMode = ""
@@ -28,14 +28,7 @@ struct HealthPlacePage: View {
     private var failed: FailedStart.Message? { failedStart.own(space: Session.healthSpace) }
 
     private var probeScope: HealthExtensionHomeProbe.ScopeKey {
-        HealthExtensionHomeProbe.ScopeKey(
-            hubGroup: model.hubGroup,
-            hubHellos: model.hubHellos,
-            isDemo: model.isDemo,
-            connected: model.hub != nil && !model.hubFeatures.isEmpty,
-            slotsSupported: HealthPlaceRouteResolver.supportsExtensionUISlots(model.hubFeatures),
-            assistantManagerID: model.assistantManagerID
-        )
+        HealthExtensionHomeProbe.scope(for: model)
     }
 
     private var routeMode: HealthPlaceRouteMode {

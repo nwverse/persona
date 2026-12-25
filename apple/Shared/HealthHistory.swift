@@ -265,8 +265,45 @@ nonisolated enum HealthHistory {
     struct ExportResult: Equatable, Sendable {
         var dataset: Dataset
         var filename: String
-        var data: Data
+        var fileURL: URL
+        var byteCount: Int64
         var recordCount: Int
+    }
+
+    /// Incremental O(1)-memory counter for non-empty NDJSON lines over raw UTF-8 bytes.
+    struct NDJSONLineCounter: Sendable {
+        private var lineHasNonWhitespace = false
+        private(set) var count = 0
+
+        mutating func consume(_ byte: UInt8) {
+            if byte == 0x0A { // '\n'
+                if lineHasNonWhitespace {
+                    count += 1
+                    lineHasNonWhitespace = false
+                }
+            } else if byte != 0x0D && byte != 0x20 && byte != 0x09 { // '\r', ' ', '\t'
+                lineHasNonWhitespace = true
+            }
+        }
+
+        mutating func consume<S: Sequence>(_ bytes: S) where S.Element == UInt8 {
+            for byte in bytes {
+                consume(byte)
+            }
+        }
+
+        mutating func finish() -> Int {
+            if lineHasNonWhitespace {
+                count += 1
+                lineHasNonWhitespace = false
+            }
+            return count
+        }
+    }
+
+    static func defaultExportDirectory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appending(path: "persona-health-history-exports", directoryHint: .isDirectory)
     }
 
     static func path(for dataset: Dataset, export: Bool = false) -> String {
@@ -367,14 +404,10 @@ nonisolated enum HealthHistory {
     }
 
     static func countNDJSONLines(_ data: Data) -> Int {
-        guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return 0 }
-        var count = 0
-        text.enumerateLines { line, _ in
-            if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                count += 1
-            }
-        }
-        return count
+        guard !data.isEmpty else { return 0 }
+        var counter = NDJSONLineCounter()
+        counter.consume(data)
+        return counter.finish()
     }
 
     static func formatSampleType(_ raw: String) -> String {
@@ -434,27 +467,67 @@ extension APIClient {
         try await healthHistoryPage(.samples, query: query, as: HealthHistory.ArchiveSampleRow.self)
     }
 
-    func exportHealthHistory(
+    /// Streams an NDJSON export directly to disk inside `directory` off the main actor without buffering the full
+    /// archive in memory (Apple Perf P1 & P11), pruning older temporary exports to keep disk usage bounded.
+    @concurrent func exportHealthHistory(
         _ dataset: HealthHistory.Dataset,
-        query: HealthHistory.Query = .init()
+        query: HealthHistory.Query = .init(),
+        toDirectory directory: URL? = nil
     ) async throws -> HealthHistory.ExportResult {
+        let dir = directory ?? HealthHistory.defaultExportDirectory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stagingURL = dir.appending(path: "\(UUID().uuidString).part")
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
+        }
+
         let path = HealthHistory.path(for: dataset, export: true)
         let params = HealthHistory.queryParameters(for: dataset, query: query)
-        let response = try await healthHistoryClient(for: query).conditionalGet(
+        let streamed = try await healthHistoryClient(for: query).streamGetToFile(
             path,
             query: params,
-            etag: nil,
+            to: stagingURL,
             headers: ["Content-Disposition"],
-            timeout: HealthHistory.exportTimeout
+            timeout: HealthHistory.exportTimeout,
+            countNDJSONLines: true
         )
-        let data = response.data ?? Data()
-        let contentDisposition = response.headers.first { $0.key.caseInsensitiveCompare("Content-Disposition") == .orderedSame }?.value
+        let contentDisposition = streamed.headers.first { $0.key.caseInsensitiveCompare("Content-Disposition") == .orderedSame }?.value
         let filename = HealthHistory.parseExportFilename(contentDisposition: contentDisposition, dataset: dataset)
+
+        // Prune stale temporary exports to keep disk usage bounded (P11), skipping our staging file.
+        if let existing = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let candidates = existing.filter { $0.lastPathComponent != stagingURL.lastPathComponent }
+            if candidates.count >= 6 {
+                let sorted = candidates.sorted { lhs, rhs in
+                    let a = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let b = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return a < b
+                }
+                for old in sorted.prefix(max(0, sorted.count - 5)) {
+                    try? FileManager.default.removeItem(at: old)
+                }
+            }
+        }
+
+        let target = dir.appending(path: filename)
+        if FileManager.default.fileExists(atPath: target.path) {
+            try? FileManager.default.removeItem(at: target)
+        }
+        try FileManager.default.moveItem(at: stagingURL, to: target)
+        moved = true
         return HealthHistory.ExportResult(
             dataset: dataset,
             filename: filename,
-            data: data,
-            recordCount: HealthHistory.countNDJSONLines(data)
+            fileURL: target,
+            byteCount: streamed.byteCount,
+            recordCount: streamed.lineCount
         )
     }
 }

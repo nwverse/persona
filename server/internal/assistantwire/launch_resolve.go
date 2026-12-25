@@ -69,6 +69,9 @@ type LaunchDraftInput struct {
 	PlanThen             string `json:"plan_then,omitempty"`
 	ReadonlyWork         bool   `json:"readonly_work,omitempty"`
 	Todo                 string `json:"todo_id,omitempty"`
+	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
+	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
+	ReadonlyElsewhere bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -167,6 +170,10 @@ type ReadonlyFallbackWire struct {
 	Actual    string `json:"actual"`
 	Reason    string `json:"reason"`
 }
+
+// ReadonlyFallbackOutsideRole is the Reason of a read-only launch on an Agent that is not one of its role's: none of
+// those enforces read-only on the computer. Preferred and Actual are then names for people.
+const ReadonlyFallbackOutsideRole = "role_cannot_enforce_readonly"
 
 // ResolvedLaunchWire is the single persisted and preflight-reused snapshot of launch.ResolvedLaunch.
 type ResolvedLaunchWire struct {
