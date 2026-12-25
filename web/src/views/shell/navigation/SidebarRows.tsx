@@ -1525,7 +1525,6 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
   const chat = to.name === "session" ? to : undefined;
   const unread = s.unreadCount > 0;
   const title = s.title || t("lib-format.untitled_session");
-  const aside = !active && "group-hover/row:invisible";
   return (
     <div className="group/row relative" onContextMenu={(e) => {
       e.preventDefault();
@@ -1552,11 +1551,11 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         aria-current={active ? "page" : undefined}
         className={cx(NAV_ROW_CLASS, "transition-transform duration-100 active:scale-[0.98] [@media(hover:none)]:pr-11", active && cx(CURRENT_ROW, "pr-7"))}
       >
-        {s.bot ? <BotRow s={s} strong={active} ring="canvas" aside={aside || undefined} /> : (
+        {s.bot ? <BotRow s={s} open={active} ring="canvas" /> : (
           <>
             <AgentAvatar s={s} size={16} />
             <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
-            {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", aside)}>{s.unreadCount}</span>}
+            {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
           </>
         )}
       </a>

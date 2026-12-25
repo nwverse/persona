@@ -465,8 +465,7 @@ function WorkLine({ steps, open, onToggle }: { steps: WorkStep[]; open: boolean;
     <div data-work-line className="min-w-0 text-label text-ink-3">
       {/* folds a turn's steps in place */}
       <DisclosureHeader open={open} onToggle={onToggle} chevronSize={11} className="touch-hit relative flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-chip hover:text-ink-2">
-        <span>{t("lib-work-groups.work")}</span>
-        <span className="tabular-nums">· {t("agents-agentsview.work_steps", { count: steps.length })}</span>
+        <span className="tabular-nums">{t("lib-work-groups.work")} · {t("agents-agentsview.work_steps", { count: steps.length })}</span>
       </DisclosureHeader>
       <DisclosureBody open={open} lazy className="mt-1 ml-1.5 flex min-w-0 flex-col gap-0.5 border-l-2 border-tool-rail pl-3">
         {steps.map((step, i) => <Step key={i} step={step} />)}
@@ -482,7 +481,9 @@ const STEP_ROW = "flex w-full min-w-0 items-center gap-1.5 py-0.5";
 function Step({ step }: { step: WorkStep }) {
   const { of, text, fields } = step;
   const ownName = of === "tool" || of === "other";
-  const brief = [ownName ? "" : step.name, of === "thinking" ? plainMarkdown(text) : (text || fields[0]?.value || "").replace(/\s+/g, " ")].filter(Boolean).join(" · ");
+  // what it was about: its words, for a call without any the first thing it was given (the command, the file)
+  const about = of === "thinking" ? plainMarkdown(text) : (text || (of === "tool" ? fields[0]?.value : "") || "").replace(/\s+/g, " ");
+  const brief = [ownName ? "" : step.name, about].filter(Boolean).join(" · ");
   const head = (
     <>
       <Icon name={STEP_ICON[of]} size={11} className="shrink-0" />

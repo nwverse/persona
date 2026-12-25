@@ -186,7 +186,7 @@ describe("the work in a personal agent's conversation", () => {
   it.each([["a bot", bot()], ["another source's agent", { ...bot(), provider: "cue", bot: undefined }]])("sits behind one closed line a turn for %s, never as JSON", async (_, session) => {
     state.page = { session, messages: [...turn, said("m7", "user", text("And now?")), said("m8", "assistant", { type: "tool_call", name: "read" }, text("Green."))], hasMore: false };
     await open();
-    expect(lines().map((l) => l.textContent)).toEqual([`${t("lib-work-groups.work")}· 5 steps`, `${t("lib-work-groups.work")}· 1 step`]);
+    expect(lines().map((l) => l.textContent)).toEqual([`${t("lib-work-groups.work")} · 5 steps`, `${t("lib-work-groups.work")} · 1 step`]);
     expect(lines().every((l) => l.querySelector("button")!.getAttribute("aria-expanded") === "false")).toBe(true);
     for (const said of ["Is the build green?", "Two targets fail.", "Green."]) expect(words()).toContain(said);
     for (const kept of ["last run first", "shell", "2 targets failed", "Nightly build", "usage report"]) expect(words()).not.toContain(kept);

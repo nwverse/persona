@@ -5,7 +5,7 @@ import { personalAgentDraftKey, type AgentSession } from "./agents";
 import { sessionRowKey } from "./child-sessions";
 import { sendLinkText, storedPageDraft, storePageDraft } from "./drafts";
 import type { Route } from "./router";
-import { stateName } from "./state-labels";
+import { phaseName, stateName } from "./state-labels";
 
 /** Where a personal Agent's row leads. A bot whose chat the hub names: that chat on its computer, the ordinary Agent chat
  *  with its questions, approvals, Stop and pictures. Everything else, a bot whose chat no list has included: its own
@@ -33,6 +33,11 @@ export function takeDraftAlong(id: string, to: Route) {
 
 export type BotState = "needs_you" | "working" | "paused" | "unavailable" | "idle";
 
+/** A bot's state in the words of the agents' states; one whose computer is out of reach is offline like it. */
+export function botStateName(state: BotState): string {
+  return state === "unavailable" ? t("sidebar.offline") : state === "idle" ? phaseName(state) : stateName(state);
+}
+
 /** The line under a bot's name: the question it asks, else that it needs you, works, is paused or cannot be reached; at
  *  rest its newest words, and before it has said anything what it is for. A state this page does not know reads as at
  *  rest. */
@@ -40,12 +45,11 @@ export function botLine(s: Pick<AgentSession, "bot" | "previewText">): { state: 
   const bot = s.bot;
   switch (bot?.status) {
     case "needs_you":
-      return { state: "needs_you", text: bot.ask?.trim() || stateName("needs_you") };
+      return { state: bot.status, text: bot.ask?.trim() || botStateName(bot.status) };
     case "working":
     case "paused":
-      return { state: bot.status, text: stateName(bot.status) };
     case "unavailable":
-      return { state: "unavailable", text: t("sidebar.offline") };
+      return { state: bot.status, text: botStateName(bot.status) };
     default:
       return { state: "idle", text: s.previewText?.trim() || bot?.purpose?.trim() || "" };
   }

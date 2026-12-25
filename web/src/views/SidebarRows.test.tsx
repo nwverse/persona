@@ -359,7 +359,7 @@ describe("a bot's row (#41197)", () => {
   const props = { s, reg: () => () => {}, hover: () => {}, go: () => () => {}, pinned: false, onMenu: () => {} };
   const row = (over: Partial<AgentSession["bot"]> = {}, rest: Partial<AgentSession> = {}, active = false) =>
     renderToStaticMarkup(<AgentRow {...props} s={{ ...s, ...rest, bot: { ...s.bot!, ...over } }} active={active} />);
-  const words = (html: string) => html.match(/data-bot-line="[^"]*"[^>]*>(.*?)<\/a>/s)?.[1].replace(/<time.*|<span class="shrink-0.*/s, "").replace(/<[^>]+>/g, "");
+  const words = (html: string) => html.match(/data-bot-line=.*?<span class="min-w-0 flex-1 truncate">(.*?)<\/span>/s)?.[1];
   const mark = (html: string) => html.match(/class="status-mark[^>]*data-shape="([^"]*)"/)?.[1];
 
   it("says what matters now under the name, with the agents' own mark for the state", () => {
@@ -387,6 +387,15 @@ describe("a bot's row (#41197)", () => {
     expect(row({ status: "paused", needsYou: 1 })).toContain(`title="${stateCount("needs_you", 1)}"`);
     expect(row()).toContain(when(new Date(s.rankTimeMs).toISOString()));
     for (const at of [0, Number.NaN, 9e15]) expect(row({}, { rankTimeMs: at })).not.toContain("<time");
+  });
+
+  it("makes room for the pin that shows over a row under the pointer, and keeps its end in place on the open row", () => {
+    expect(row()).toMatch(/<time [^>]*class="[^"]*group-hover\/row:invisible/);
+    const asks = { status: "needs_you", needsYou: 1 };
+    expect(row(asks)).toContain("group-hover/row:mr-5");
+    expect(row(asks, {}, true)).not.toContain("group-hover/row:mr-5");
+    expect(row({}, {}, true)).not.toContain("group-hover/row:invisible");
+    expect(link(row({}, {}, true))).toMatch(/aria-current="page"[^>]*class="[^"]*\bpr-7\b/);
   });
 
   it("shows the name's first character on the bot's own color, with its agent's mark beside it", () => {

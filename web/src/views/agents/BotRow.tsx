@@ -18,9 +18,9 @@ import { AgentAvatar } from "./AgentAvatar";
  *  pause sign, which no agent's state is. */
 const MARK: Partial<Record<BotState, StatusMarkState>> = { needs_you: "needs_you", working: "working", unavailable: "offline" };
 
-/** `strong`: the row is the open one. `ring`: what the row sits on. `aside`: how the row's end steps out of the way of
- *  the pin that shows over it. */
-export function BotRow({ s, strong = false, ring, aside }: { s: AgentSession; strong?: boolean; ring?: CodingAgentAvatarRing; aside?: string }) {
+/** `open`: the page it leads to is open. `ring`: what the row sits on. In the sidebar a pin shows over the row's end while
+ *  the pointer is on it: the time makes way for it, the count moves over (the open row keeps room for it). */
+export function BotRow({ s, open = false, ring }: { s: AgentSession; open?: boolean; ring?: CodingAgentAvatarRing }) {
   const { state, text } = botLine(s);
   const needs = s.bot?.needsYou ?? 0;
   const mark = MARK[state];
@@ -28,18 +28,21 @@ export function BotRow({ s, strong = false, ring, aside }: { s: AgentSession; st
   return (
     <>
       <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} ring={ring} />
+      {/* the row's end stands beside the name, so the line under it has the row's whole width */}
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className={cx("truncate text-meta text-ink", (strong || state === "needs_you") && "font-medium")}>{s.title || t("lib-format.untitled_session")}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className={cx("min-w-0 flex-1 truncate text-meta text-ink", (open || state === "needs_you") && "font-medium")}>{s.title || t("lib-format.untitled_session")}</span>
+          {needs > 0
+            ? <span className={cx("shrink-0", !open && "transition-[margin] duration-150 group-hover/row:mr-5 motion-reduce:transition-none")}><NeedsCount n={needs} /></span>
+            : s.rankTimeMs > 0 && Number.isFinite(active.getTime()) && <When at={active.toISOString()} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3", !open && "group-hover/row:invisible")} />}
+        </span>
         {text && (
-          <span data-bot-line={state} className={cx("flex h-4 min-w-0 items-center gap-1 text-submeta leading-4", state === "needs_you" ? "text-ink-2" : "text-ink-3")}>
+          <span data-bot-line={state} className={cx("flex h-4 min-w-0 items-center gap-1.5 text-submeta leading-4", state === "needs_you" ? "text-ink-2" : "text-ink-3")}>
             {mark ? <StatusMark state={mark} size="sm" label={false} /> : state === "paused" && <Icon name="pause" size={10} stroke={2.2} className="shrink-0" />}
-            <span className="min-w-0 truncate">{text}</span>
+            <span className="min-w-0 flex-1 truncate">{text}</span>
           </span>
         )}
       </span>
-      {needs > 0
-        ? <span className={cx("shrink-0", aside)}><NeedsCount n={needs} /></span>
-        : s.rankTimeMs > 0 && Number.isFinite(active.getTime()) && <When at={active.toISOString()} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3", aside)} />}
     </>
   );
 }

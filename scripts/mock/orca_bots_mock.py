@@ -260,7 +260,7 @@ def install(hub):
         status, shown = state.get(facts["status"], ("idle", "idle"))
         sid, wid = chat_of(key), "bots::" + cwd
         hub.SESSIONS.append(hub.sess(mid, sid, title, cwd, status, shown, title, 40 + i, "Home", 1, minutes, words, agent=agent, pending=facts["needsYou"],
-                                     space_kind="orca", space_id=wid, workspace_id=wid, slot_id="tab-" + key, tab_id="tab-" + key,
+                                     launcher=agent, model={"claude": "opus", "codex": "gpt-5.5"}.get(agent, ""), space_kind="orca", space_id=wid, workspace_id=wid, slot_id="tab-" + key, tab_id="tab-" + key,
                                      pane_id="orca:tab-%s:leaf1" % key, **({"agent_label": label} if label else {})))
         hub.ITEMS[sid] = [hub.it("user", "text", minutes + 1, text="How far are you?")] + (
             hub.tool("Bash", {"command": "make report"}, "ok", minutes) + [hub.it("assistant", "text", minutes, text=words)] if words else [])
