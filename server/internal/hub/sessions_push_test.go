@@ -166,7 +166,7 @@ func TestSessionsFullListOnlyForOlderApps(t *testing.T) {
 	broadcast := func() { h.broadcastSessions(m, m.keptSessions()) }
 	fired := func() bool {
 		select {
-		case <-h.live.signal:
+		case <-h.live.Signal():
 			return true
 		default:
 			return false

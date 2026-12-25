@@ -306,6 +306,79 @@ func TestAVisitorsConversationOnKiro(t *testing.T) {
 	}
 }
 
+// A visitor's conversation on OpenCode is held to its id as on Kiro, and to OpenCode's own companion: a user's OpenCode
+// server is not asked, nor is anything for a visitor's Agent there. The owner's Agents share a process, which the companion
+// does not tell: while the visitor's conversation runs in a process of its own, they and the companion keep their tools.
+func TestAVisitorsConversationOnOpenCode(t *testing.T) {
+	const id = "opencode-01a20000-0000-7000-8000-0000000000a3"
+	if !slices.Contains(nodeproto.Announced, nodeproto.VisitorOpencode) {
+		t.Fatal("not announced")
+	}
+	w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), nil)), newTestProcs(t)
+	send := map[string]any{"launcher": "opencode", "visitor": true, "visitor_runtime": "opencode", "cwd": filepath.Join(w.h.dir, "assistant"),
+		"new_session_id": id, "text": "How is the project?", "origin": "channel", "origin_known": true}
+	refused := func(when, method string, p map[string]any, code string) {
+		t.Helper()
+		if raw, err := w.h.call(method, p); func() bool { re := (*rpc.Error)(nil); return !errors.As(err, &re) || re.Code != code }() {
+			t.Errorf("%s: %s %v, want %s", when, raw, err, code)
+		}
+	}
+	server := w.givenRuntime(procs.start("server"), "opencode-4242", "assistant")
+	server.onStart(func(p map[string]any) string { t.Errorf("a user's OpenCode server was asked for %v", p); return id })
+	send["launcher"] = "opencode-4242"
+	refused("on a user's OpenCode server", "assistant.send", send, "visitor_session_mismatch")
+	send["launcher"] = "opencode"
+
+	bridge := procs.start("bridge")
+	rt := w.givenRuntime(bridge, "opencode", "assistant")
+	rt.onStart(func(p map[string]any) string { t.Errorf("asked for an Agent: %v", p); return id })
+	refused("an Agent", "session.start", givenStart(w, "opencode", givenVisitor), "visitor_session_mismatch")
+	rt.onStart(func(map[string]any) string { return "ses_another" })
+	refused("answered under another id", "assistant.send", send, "visitor_session_mismatch")
+	if len(rt.askedOf(id)) > 0 || !slices.Contains(rt.askedOf("ses_another"), "session.close") || slices.Contains(rt.askedOf("ses_another"), "session.send") {
+		t.Errorf("another id's session was asked %q", rt.askedOf("ses_another"))
+	}
+
+	worker, shared := bridge.child("visitors-worker"), bridge.child("shared")
+	command, agents := worker.child("visitors-command"), shared.child("agents-command")
+	rt.onStart(func(p map[string]any) string {
+		if p["session_id"] != id || p["prompt"] != nil || !strings.Contains(string(w.h.state(id)), `"visitor":true`) {
+			t.Errorf("asked for %v, kept %s", p, w.h.state(id))
+		}
+		rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{id: worker.pid}})
+		return id
+	})
+	if raw, err := w.h.call("assistant.send", send); err != nil || !strings.Contains(string(raw), id) || !slices.Equal(rt.askedOf(id), []string{"session.send"}) {
+		t.Fatalf("%s %v, asked %q", raw, err, rt.askedOf(id))
+	}
+	companions := func() int {
+		var got struct{ Tools []proto.Tool }
+		if err := rt.Call(t.Context(), "mcp.tools", map[string]any{"assistant": true}, &got); err != nil {
+			t.Fatal(err)
+		}
+		return len(got.Tools)
+	}
+	for _, status := range []string{proto.StatusWorking, proto.StatusIdle} {
+		w.runs(rt.Peer, status, time.Now(), id, givenOwners)
+		if as := w.calls(command, id, "", givenOwners, piMadeUp); !all(as, id) {
+			t.Errorf("%s: a command of the visitor's asked as %q", status, as)
+		}
+		if as := w.calls(agents, givenOwners); !all(as, givenOwners) || companions() == 0 {
+			t.Errorf("%s: the owner's Agent asked as %q, the companion is told %d tools", status, as, companions())
+		}
+	}
+	rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{}})
+	worker.kill()
+	w.runs(rt.Peer, proto.StatusWorking, time.Now(), id, givenOwners)
+	if as := w.calls(agents, ""); !all(as, "refused") {
+		t.Errorf("while the visitor's process is not known, an untold one asked as %q", as)
+	}
+	w.runs(rt.Peer, proto.StatusOffline, time.Now(), id, givenOwners)
+	if companions() == 0 {
+		t.Error("once the visitor's conversation has no process, the companion is told no tools")
+	}
+}
+
 // A visitor's start that names no runtime is for a program of the computer's own. A runtime that has a launcher of that name
 // is not asked for it, nothing is kept, and the start may be made again. The owner's start of the same name goes on.
 func TestAVisitorsStartGoesToNoRuntimeItDoesNotName(t *testing.T) {
