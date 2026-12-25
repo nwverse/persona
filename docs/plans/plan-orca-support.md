@@ -113,6 +113,21 @@ requests to each (#19325).
   `session-tabs.continue-terminal-in-chat.v1` continues a terminal Agent's conversation as an Orca chat. A unary read of a
   chat provider's availability (#17684) is still missing: `agentSession.agents` answers as on 1.4.277.
 
+## Orca 1.4.321 / 1.4.322 re-check (2026-12-25)
+
+Checked on isolated headless runtimes of Orca 1.4.319 and 1.4.322 (#41220):
+
+- **Chat prompt answers and `permissionMode` restricted to Orca's own apps.** Since 1.4.321,
+  `agentSession.respondToApproval`, `agentSession.respondToQuestion`, and `agentSession.setOption` with
+  `permissionMode` refuse local-socket callers (`invalid_argument`, "Only a person using Orca…") before looking up the
+  session; 1.4.319 and older have no such check. Sending, stopping (`agentSession.cancel`), `model`, `effort`,
+  `interactionMode` (`plan`), queue controls, rewind, close, and reveal stay open.
+- **Decision: no device pairing for now.** Pairing Persona with Orca as a device would require per-computer pairing and
+  stored credentials, which is disproportionate for now. Persona therefore shows pending chat requests on 1.4.321+ as
+  read-only cards with one line saying to answer in Orca (computer or phone app), narrows permission modes to the
+  current mode plus `plan`, keeps Stop and sending available, and clears the card as soon as Orca does
+  ([orca.md](../integrations/orca.md), "Requests only Orca takes the answer to").
+
 ## Fixes deferred from the host refactor
 
 Issues found while adding the tests that pinned the refactor's behavior (2026-11-01), left for later so the baseline stayed

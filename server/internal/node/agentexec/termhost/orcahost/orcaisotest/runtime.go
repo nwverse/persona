@@ -138,6 +138,45 @@ func Start(t *testing.T) *Runtime {
 // bin holds the programs the test adds to the server's PATH (ChatAgent).
 func (o *Runtime) bin() string { return filepath.Join(o.Root, "bin") }
 
+// Restart stops the isolated Orca server and starts it again on the same temporary HOME and profile.
+func (o *Runtime) Restart(t *testing.T) {
+	t.Helper()
+	old := o.cmd
+	_ = old.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-o.exited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("isolated Orca server did not stop")
+	}
+	_ = os.Remove(o.meta)
+	logPath := filepath.Join(o.Root, "serve.log")
+	before, _ := os.ReadFile(logPath)
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command(old.Path, old.Args[1:]...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = old.Dir, old.Env, f, f
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	o.cmd, o.exited = cmd, exited
+	go func() { _ = cmd.Wait(); close(exited) }()
+	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(20 * time.Millisecond) { // sleep-ok: bounded poll for restarted isolated Orca readiness
+		b, _ := os.ReadFile(logPath)
+		_, err := os.Stat(o.meta)
+		if bytes.Contains(b[len(before):], []byte("Orca server ready")) && err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for restarted isolated Orca server ready")
+		}
+	}
+	o.guard(t)
+}
+
 // guard refuses to go on unless the client talks to the temporary runtime (checkMeta), and the runtime that answers is
 // the one the metadata names.
 func (o *Runtime) guard(t *testing.T) {

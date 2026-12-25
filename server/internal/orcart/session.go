@@ -504,10 +504,12 @@ const NoSession = "persona-asks-who-may-answer"
 // tells, and nothing can come of it. An error leaves it open.
 func (c *Client) TakesAnswers(ctx context.Context) (bool, error) {
 	err := c.Approve(ctx, Write{SessionID: NoSession, OperationID: OperationID(time.Now(), "")}, Prompt{ItemID: "none", Revision: 1}, "deny")
+	var oe *Error
 	switch {
 	case PersonOnly(err):
 		return false, nil
-	case err == nil || Refused(err):
+	case err == nil || Refused(err),
+		errors.As(err, &oe) && (oe.Code == "structured_agent_session_unsupported" || oe.Code == "runtime_error" && oe.Message == "structured_agent_session_unsupported"):
 		return true, nil
 	}
 	return false, err
