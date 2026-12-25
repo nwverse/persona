@@ -2249,21 +2249,49 @@ func TestPushDeferredForgetDoesNotClobberRevokedAndReregisteredSameToken(t *test
 // and re-subscription: stale forgets cannot drop the newer subscription, and
 // stale first-key dispatches neither mint a VAPID key nor clobber newer status.
 func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t *testing.T) {
-	t.Run("deferred forget does not clobber resubscribed browser", func(t *testing.T) {
+	setup := func(t *testing.T) (*fakePushService, *Hub, *bgWriteStore, *webPusher) {
+		t.Helper()
 		f := newFakePushService(t)
 		h := webPushHub(t, f)
 		store := &bgWriteStore{meshStore: newMeshStore()}
 		h.store, h.push.web.store, h.push.web.quiesce = store, store, &h.quiesce
-		w := h.push.web
-		fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-		w.now = func() time.Time { return fixed }
-
-		b := f.browser(t, "/push/same-ep")
-		sub1 := webSub{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"}
-		if err := w.subscribe(sub1); err != nil {
+		return f, h, store, h.push.web
+	}
+	subscribe := func(t *testing.T, w *webPusher, s webSub) webSub {
+		t.Helper()
+		if err := w.subscribe(s); err != nil {
 			t.Fatal(err)
 		}
-		sub1, _ = w.get("web-1")
+		got, _ := w.get(s.Device)
+		return got
+	}
+	waitTailsEmpty := func(t *testing.T, w *webPusher) {
+		t.Helper()
+		waitFor(t, "queue tail cleaned up", func() bool {
+			w.queueMu.Lock()
+			defer w.queueMu.Unlock()
+			return len(w.tails) == 0
+		})
+	}
+	watchRetired := func(w *webPusher) <-chan struct{} {
+		retired := make(chan struct{}, 1)
+		w.sent = func(_ string, _ int, err error) {
+			if errors.Is(err, errWebPushRetired) {
+				select {
+				case retired <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return retired
+	}
+
+	t.Run("deferred forget does not clobber resubscribed browser", func(t *testing.T) {
+		f, h, _, w := setup(t)
+		fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		w.now = func() time.Time { return fixed }
+		b := f.browser(t, "/push/same-ep")
+		sub1 := subscribe(t, w, webSub{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"})
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -2273,41 +2301,20 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		h.revokePushCredential("cred-old")
 		sub2 := sub1
 		sub2.Credential = "cred-new"
-		if err := w.subscribe(sub2); err != nil {
-			t.Fatal(err)
-		}
+		subscribe(t, w, sub2)
 		h.resumePushWriters()
 		w.saveMu.Lock()
 		w.saveMu.Unlock()
-
 		if got, ok := w.get("web-1"); !ok || got.Credential != "cred-new" {
 			t.Fatalf("web sub after replay = %+v (ok=%v), want cred-new", got, ok)
 		}
 	})
 
 	t.Run("revoked first-key deferred push skips key creation and unblocks resubscribe", func(t *testing.T) {
-		f := newFakePushService(t)
-		h := webPushHub(t, f)
-		store := &bgWriteStore{meshStore: newMeshStore()}
-		h.store, h.push.web.store, h.push.web.quiesce = store, store, &h.quiesce
-		w := h.push.web
-
+		f, h, store, w := setup(t)
 		b := f.browser(t, "/push/revoke-key")
-		sub1 := webSub{Device: "web-rk", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
-		if err := w.subscribe(sub1); err != nil {
-			t.Fatal(err)
-		}
-		sub1, _ = w.get(sub1.Device)
-		retired := make(chan error, 1)
-		w.sent = func(_ string, _ int, err error) {
-			if errors.Is(err, errWebPushRetired) {
-				select {
-				case retired <- err:
-				default:
-				}
-			}
-		}
-
+		sub1 := subscribe(t, w, webSub{Device: "web-rk", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
+		retired := watchRetired(w)
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -2317,7 +2324,6 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 			defer w.mu.Unlock()
 			return len(w.pendingPushes) == 1
 		})
-
 		h.revokePushCredential("cred-1")
 		h.resumeDevelopmentWriters()
 		select {
@@ -2329,23 +2335,49 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 			t.Fatalf("VAPID key writes = %d, want 0 for revoked subscription", n)
 		}
 		f.none(t)
-
-		// Re-subscribe on the same endpoint and verify a new dispatch succeeds cleanly.
 		sub2 := sub1
 		sub2.Credential = "cred-2"
-		if err := w.subscribe(sub2); err != nil {
-			t.Fatal(err)
-		}
-		sub2, _ = w.get(sub2.Device)
+		sub2 = subscribe(t, w, sub2)
 		w.dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: webPushTTL})
 		if got := webOpened(t, b, f.next(t)); got["title"] != "fresh" {
 			t.Fatalf("delivered = %v, want fresh", got)
 		}
-		waitFor(t, "queue tail cleaned up", func() bool {
-			w.queueMu.Lock()
-			defer w.queueMu.Unlock()
-			return len(w.tails) == 0
-		})
+		waitTailsEmpty(t, w)
+	})
+
+	t.Run("revoked before pause callback releases FIFO queue head", func(t *testing.T) {
+		f, h, _, w := setup(t)
+		b := f.browser(t, "/push/revoke-before-pause-cb")
+		sub1 := subscribe(t, w, webSub{Device: "web-race", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
+		retired := watchRetired(w)
+		inDefer, releaseDefer := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		h.quiesce.testOnPauseDefer = func() { once.Do(func() { close(inDefer); <-releaseDefer }) }
+		if err := h.quiesce.pause(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		w.dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		select {
+		case <-inDefer:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stale dispatch did not enter pause callback")
+		}
+		h.revokePushCredential("cred-1")
+		sub2 := sub1
+		sub2.Credential = "cred-2"
+		sub2 = subscribe(t, w, sub2)
+		close(releaseDefer)
+		select {
+		case <-retired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("dropped stale dispatch did not retire")
+		}
+		h.resumeDevelopmentWriters()
+		w.dispatch(sub2, []byte(`{"v":1,"title":"unblocked"}`), webpush.Message{TTL: webPushTTL})
+		if got := webOpened(t, b, f.next(t)); got["title"] != "unblocked" {
+			t.Fatalf("delivered = %v, want unblocked", got)
+		}
+		waitTailsEmpty(t, w)
 	})
 }
 
@@ -2447,6 +2479,77 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		store.hookMu.Unlock()
 		if got != "fresh-tok" {
 			t.Fatalf("final persisted token = %q, want fresh-tok", got)
+		}
+	})
+
+	t.Run("revoke plus immediate repair neither resurrects old save nor drops new save", func(t *testing.T) {
+		h := newTestHub(t)
+		store := &hookedSettingsStore{meshStore: newMeshStore()}
+		h.store, h.push.store = store, store
+		if err := h.push.register(Device{DeviceID: "dev1", Credential: "cred-old", CredentialID: "cred-old", APNSToken: "apns-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.quiesce.pause(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unpause writes, mark cred-old revoked in devtok (before endCredential runs),
+		// and immediately re-pair dev1 under cred-new before resumePushWriters replays.
+		h.quiesce.resume()
+		h.devtok.mu.Lock()
+		if h.devtok.revokedIDs == nil {
+			h.devtok.revokedIDs = map[string]time.Time{}
+		}
+		h.devtok.revokedIDs["cred-old"] = time.Now()
+		h.devtok.mu.Unlock()
+		if err := h.push.register(Device{DeviceID: "dev1", Credential: "cred-new", CredentialID: "cred-new", APNSToken: "apns-2"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Resume before cred-new writes: cred-old's paused save must NOT resurrect.
+		h.resumePushWriters()
+		h.nodeWorkers.Wait()
+		store.hookMu.Lock()
+		seqAfterResume := slices.Clone(store.laSeq)
+		store.hookMu.Unlock()
+		if len(seqAfterResume) != 0 {
+			t.Fatalf("stale cred-old save resurrected after repair: %v", seqAfterResume)
+		}
+
+		// Concurrent cred-new Live Activity save racing with late endCredential("cred-old")
+		// must persist fresh-tok and never be dropped by cred-old revocation.
+		devMu := h.live.saves.DeviceLock("dev1")
+		devMu.Lock()
+		saveDone := make(chan error, 1)
+		go func() {
+			saveDone <- h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "fresh-tok" })
+		}()
+		waitFor(t, "cred-new save enqueued", func() bool { return h.live.saves.Generation("dev1") >= 2 })
+		h.live.endCredential("cred-old")
+		devMu.Unlock()
+		select {
+		case err := <-saveDone:
+			if err != nil {
+				t.Fatalf("cred-new updateContext error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cred-new updateContext did not finish")
+		}
+		store.hookMu.Lock()
+		gotSeq := slices.Clone(store.laSeq)
+		gotLast := store.laLast.PushToken
+		store.hookMu.Unlock()
+		if !slices.Equal(gotSeq, []string{"fresh-tok"}) || gotLast != "fresh-tok" {
+			t.Fatalf("persisted seq=%v last=%q, want [fresh-tok]", gotSeq, gotLast)
+		}
+		h.live.mu.Lock()
+		gotRow := h.live.rows["dev1"].PushToken
+		h.live.mu.Unlock()
+		if gotRow != "fresh-tok" {
+			t.Fatalf("in-memory row token = %q, want fresh-tok", gotRow)
 		}
 	})
 }

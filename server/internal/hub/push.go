@@ -461,6 +461,34 @@ func (p *Pusher) device(id string) (Device, bool) {
 	return d, ok
 }
 
+// deviceRegSnapshot atomically reads id's registration snapshot and revocation
+// state under p.mu (calling only leaf p.isRevoked inside p.mu).
+func (p *Pusher) deviceRegSnapshot(id string) (pushapp.RegSnapshot, bool) {
+	if p == nil {
+		return pushapp.RegSnapshot{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[id]
+	if !ok {
+		return pushapp.RegSnapshot{}, false
+	}
+	return pushapp.NewRegSnapshot(d.Credential, d.CredentialID, p.regEpochs.Current(id)),
+		p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID)
+}
+
+// registrationStale atomically checks under p.mu whether snap has been revoked
+// or superseded by a different registration for device.
+func (p *Pusher) registrationStale(device string, snap pushapp.RegSnapshot) bool {
+	if p == nil || !snap.Present() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[device]
+	return snap.Stale(p.isRevoked, ok, d.Credential, d.CredentialID, p.regEpochs.Current(device))
+}
+
 // signedOut forgets the devices a revoked credential registered (signing out that Mac, Settings › Devices): an app signed out gets
 // no more pushes, its Live Activity included. Its notification settings go with it; pairing again starts from the
 // defaults. Serialized under saveMu with registerContext and setPrefsBy so an in-flight write cannot resurrect a
