@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,9 +235,14 @@ func TestS6YieldWaitsFirstTierWithoutFailureCount(t *testing.T) {
 	}
 	a.c.Cfg.StanceLayer = curate.StanceLayerShadow
 	a.c.Cfg.ModelPrimary = []string{"gemini-2.5-flash"}
-	a.c.Logf = t.Logf
-	// A tiny deterministic stance memory threshold yields before the first model call.
-	t.Setenv("ENKEEP_STANCE_MEMORY_YIELD_MIB", "1")
+	a.c.Logf = func(format string, args ...any) {
+		t.Logf(format, args...)
+		if strings.Contains(format, "resumes after its commit") {
+			a.SetPauseBackground(true)
+		}
+	}
+	// Keep the memory guard independent from this deterministic pause signal.
+	t.Setenv("ENKEEP_STANCE_MEMORY_YIELD_MIB", "1024")
 
 	a.tick(context.Background())
 	waitUntilIdle(t, a, 15*time.Second)
