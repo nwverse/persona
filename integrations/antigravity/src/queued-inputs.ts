@@ -1327,9 +1327,11 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const markerCount = countTruncationMarkers(step.content);
       const truncated = truncatedField || markerCount > 0;
 
-      const claim = claims.get(step), placed = byOrdinal.get(ordinal);
+      const claim = claims.get(step), at = byOrdinal.get(ordinal), placed = at && !claimed.has(at) ? at : undefined;
       const input = step.client_msg_id ? byId.get(step.client_msg_id) : claim ??
-        (placed && !claimed.has(placed) && !owned(step, ordinal) && ownPlace(placed, step, sends) ? placed : undefined);
+        (placed && !owned(step, ordinal) && ownPlace(placed, step, sends) ? placed : undefined);
+      // The step in its place records another message.
+      if (!input && placed && !step.client_msg_id && !confirmed.has(placed)) observed.set(placed, { step, reason: "mismatch" });
       current = undefined;
       if (input && !confirmed.has(input)) {
         current = { step, reason: truncated ? "missing" : "mismatch" };
