@@ -1,11 +1,11 @@
-import { AGENT_ID, AGENT_SESSION, expect, MACHINE, MAIN_ID, MAIN_SESSION, test } from "./fixtures/mock-hub";
+import { AGENT_ID, AGENT_SESSION, expect, MACHINE, MAIN_ID, MAIN_SESSION, test, type OpenAppFn } from "./fixtures/mock-hub";
 
-// A composer button with only its icon left is a circle, whatever words it carried in a wider composer. Real layout
-// only: the words go by container queries, which jsdom does not have.
+// A composer button with only its icon left is a circle, whatever words it carried in a wider composer, and the row of
+// them stays inside the composer. Real layout only: jsdom has neither container queries nor a layout.
 
 const OWNER = { kind: "hub_public", hub_scope: "mock", manager_id: "mock" };
 const PERMISSION = "core/composer.permission-mode", METER = "core/composer.context-meter", WORKSPACE = "core/composer.status-workspace", FOLLOW_UP = "core/composer.follow-up-mode";
-const PLACED = ["core/composer.open-attachments", PERMISSION, "core/composer.attach-plan", "core/composer.reference-skill", METER, WORKSPACE, FOLLOW_UP, "core/composer.model"];
+const PLACED = ["core/composer.open-attachments", PERMISSION, "core/composer.attach-plan", "core/composer.reference-skill", METER, WORKSPACE, FOLLOW_UP, "module/voice/dictation", "core/composer.model"];
 
 /** Every one of the buttons in the toolbar's own row, on a wide page and on a phone. */
 function placements() {
@@ -23,24 +23,34 @@ const session = {
   context_tokens: 60_000, context_window: 200_000, cwd: "/demo/project", repo_root: "/demo/project",
 };
 
+/** The session's page with every button placed, a turn running and a draft written, its composer `width` px wide. */
+async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 1280, height: 720 }) {
+  const page = await openApp({
+    path: "/settings?tab=appearance", viewport,
+    features: ["voice_dictation", "ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER },
+    api: ({ path }) => path === "/navigation/placements" ? { body: placements() }
+      // the account's own choice of queue or steer, which the follow-up button shows
+      : path === "/assistant" ? { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [MAIN_SESSION], tasks: [], memory: [], interject_background: false } }
+      : path === "/sessions" ? { body: { sessions: [MAIN_SESSION, session] } }
+      : path === `/sessions/${MACHINE.id}/${AGENT_ID}` ? { body: { session } } : undefined,
+  });
+  await page.goto(`/s/${MACHINE.id}/${AGENT_ID}`);
+  await page.addStyleTag({ content: `[class*="@container/composer"] { width: ${width}px !important; max-width: none !important; }` });
+  const input = page.locator("[data-composer-input]"), folded = page.locator("[data-composer-collapsed-bar]");
+  // a phone starts with the composer folded: its input is in the page, not on the screen
+  await input.or(folded).filter({ visible: true }).first().waitFor();
+  if (!await input.isVisible()) await folded.click();
+  await input.click();
+  await input.fill("Next");
+  const toolbar = page.locator("[data-composer-toolbar]");
+  await expect(toolbar.locator(`[data-ui-placement="${FOLLOW_UP}"]`)).toBeVisible();
+  return toolbar;
+}
+
 // 560: the permission's words are gone. 400: so are the workspace's, the meter's number and the follow-up's word.
 for (const { width, bare } of [{ width: 560, bare: [PERMISSION] }, { width: 400, bare: [PERMISSION, METER, WORKSPACE, FOLLOW_UP] }]) {
   test(`the composer's icon-only buttons are round when it is ${width} px wide`, async ({ openApp }) => {
-    const page = await openApp({
-      path: "/settings?tab=appearance", viewport: { width: 1280, height: 720 },
-      features: ["ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER },
-      api: ({ path }) => path === "/navigation/placements" ? { body: placements() }
-        // the account's own choice of queue or steer, which the follow-up button shows
-        : path === "/assistant" ? { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [MAIN_SESSION], tasks: [], memory: [], interject_background: false } }
-        : path === "/sessions" ? { body: { sessions: [MAIN_SESSION, session] } }
-        : path === `/sessions/${MACHINE.id}/${AGENT_ID}` ? { body: { session } } : undefined,
-    });
-    await page.goto(`/s/${MACHINE.id}/${AGENT_ID}`);
-    await page.addStyleTag({ content: `[class*="@container/composer"] { width: ${width}px !important; }` });
-    const input = page.locator("[data-composer-input]");
-    await input.click();
-    await input.fill("Next");
-    const toolbar = page.locator("[data-composer-toolbar]");
+    const toolbar = await crowded(openApp, width);
     for (const id of bare) await expect(toolbar.locator(`[data-ui-placement="${id}"]`), id).toBeVisible();
 
     const buttons = await toolbar.locator("button").evaluateAll((all) => (all as HTMLElement[]).filter((b) => b.getClientRects().length > 0 && !b.innerText.trim()).map((b) => {
@@ -53,5 +63,28 @@ for (const { width, bare } of [{ width: 560, bare: [PERMISSION] }, { width: 400,
     }).filter((b) => b.name !== "core/composer.model"));
     expect(buttons.map((b) => b.name)).toEqual(expect.arrayContaining(bare));
     expect(buttons.filter((b) => b.wider !== 0 || b.offCentre !== 0)).toEqual([]);
+  });
+}
+
+// A 375 px phone's composer is 343 px wide. Fingers get wider gaps than a mouse, and no voice button.
+for (const touch of [false, true]) {
+  test.describe(touch ? "with a finger" : "with a mouse", () => {
+    test.use({ hasTouch: touch, isMobile: touch });
+    for (const width of [340, 350, 360]) {
+      test(`every composer button stays inside it, Stop and Send whole, when it is ${width} px wide`, async ({ openApp }) => {
+        const toolbar = await crowded(openApp, width, touch ? { width: 390, height: 720 } : undefined);
+        await expect.poll(() => toolbar.evaluate((row) => {
+          const edge = row.getBoundingClientRect().right;
+          return [...row.children].filter((c) => c.getBoundingClientRect().right > edge + 0.5).map((c) => c.getAttribute("data-testid") ?? c.getAttribute("data-ui-placement"));
+        })).toEqual([]);
+        for (const id of ["composer-stop", "composer-send"]) {
+          const missed = await toolbar.getByTestId(id).evaluate((button) => {
+            const box = button.getBoundingClientRect(), y = box.y + box.height / 2;
+            return Array.from({ length: Math.floor(box.width) }, (_, i) => box.x + i + 0.5).filter((x) => !button.contains(document.elementFromPoint(x, y))).length;
+          });
+          expect(missed, `${id}: px of its width that something else takes`).toBe(0);
+        }
+      });
+    }
   });
 }
