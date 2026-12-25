@@ -1384,9 +1384,14 @@ const val VisualizationsFeature = "visualizations"
 /**
  * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
  * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
+ * [mode] is the room it was made for, `regular` when the wire names none; the chat gives every page its own width.
  */
 @Serializable
-data class Visualization(val path: String = "", val mode: String? = null, val title: String? = null) {
+data class Visualization(
+    val path: String = "",
+    @WireEnum("regular", "wide", "unknown") val mode: String = "regular",
+    val title: String? = null,
+) {
     /** What the page is called: its title on one line, else its file name. */
     val name: String get() = title.orEmpty().trim().replace(blankRuns, " ").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
 }

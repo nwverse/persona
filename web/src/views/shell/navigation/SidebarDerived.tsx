@@ -556,6 +556,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
         const { machineId, sessionId } = req.session;
         const target = getSession(machineId, sessionId);
         if (botmuxHidden && target && isBotmux(target)) return;
+        if (target && (target.hidden_by_directory || target.hidden_in_agents || target.archived)) return;
         if (!showWorkTabs) return;
         const key = agentKey({ machine_id: machineId, session_id: sessionId });
         const inDispatched = todosSupported !== false && dispatchedModel.dispatchedKeys.has(key);
@@ -601,8 +602,16 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     const target = getSession(req.session.machineId, req.session.sessionId);
     if (botmuxHidden && target && isBotmux(target)) {
       locate.contextValue.report(req.id, "hidden-by-filter");
+      return;
     }
-  }, [locate.request, locate.contextValue, botmuxHidden]);
+    if (!showWorkTabs) {
+      locate.contextValue.report(req.id, "missing");
+      return;
+    }
+    if (target && (target.hidden_by_directory || target.hidden_in_agents || target.archived)) {
+      locate.contextValue.report(req.id, botmuxHidden || hasDimFilter ? "hidden-by-filter" : "missing");
+    }
+  }, [locate.request, locate.contextValue, botmuxHidden, showWorkTabs, hasDimFilter]);
   const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
   const canCreateDirection = convPlacement.showCreateDirection && !readOnlySession && !hubUnreachable;

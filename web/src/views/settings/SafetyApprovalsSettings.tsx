@@ -14,7 +14,7 @@ import { RolePermissionSettings } from "./RolePermissionSettings";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { Group, Row } from "./SettingsParts";
 import { DisclosureSection } from "../../ui/DisclosureSection";
-import { normalizePermissionTier, UnifiedPermissionTierControl, type UnifiedPermissionTier } from "./UnifiedPermissionTierControl";
+import { normalizePermissionTier, selectablePermissionTiers, UnifiedPermissionTierControl, type UnifiedPermissionTier } from "./UnifiedPermissionTierControl";
 
 let managerGeneration = 0;
 const twinNotice = onDemand(() => import("../inbox/InboxTwinNotice"));
@@ -64,7 +64,12 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const rolesEnabled = useStore(({ features, assistant }) => Boolean(manager) && features.includes(MODEL_ROLES_FEATURE)
     && assistant?.collaboration_roles === true && sameManager(assistant.manager, manager));
   const assistantPermissionTier = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tier : undefined));
+  const assistantPermissionTierExplicit = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tier_explicit : undefined));
+  const assistantPermissionTiers = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tiers : undefined));
   const [assistantTierLoaded, setAssistantTierLoaded] = useState<string | undefined>(undefined);
+  const [assistantTierExplicitLoaded, setAssistantTierExplicitLoaded] = useState<boolean | undefined>(undefined);
+  const [assistantHasExplicitFieldLoaded, setAssistantHasExplicitFieldLoaded] = useState(false);
+  const [assistantTiersLoaded, setAssistantTiersLoaded] = useState<string[] | undefined>(undefined);
   const loads = useRef(0);
   const current = () => credentialOwner() === owner && profileContext() === context;
   const load = async (fresh = false) => {
@@ -75,7 +80,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       const [next, profile] = await Promise.all([
         modelInheritanceConfiguration(manager),
         manager
-          ? api<{ manager?: string; permission_tier?: string }>("/assistant", {
+          ? api<{ manager?: string; permission_tier?: string; permission_tier_explicit?: boolean; permission_tiers?: string[] }>("/assistant", {
               headers: { [MANAGER_HEADER]: manager },
             }).catch(() => null)
           : Promise.resolve(null),
@@ -84,8 +89,14 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       setData(next);
       if (profile && profile.manager === manager && typeof profile.permission_tier === "string" && profile.permission_tier !== "") {
         setAssistantTierLoaded(profile.permission_tier);
+        setAssistantTierExplicitLoaded(profile.permission_tier_explicit === true || (typeof next.permission_tier === "string" && next.permission_tier !== ""));
+        setAssistantHasExplicitFieldLoaded(typeof profile.permission_tier_explicit === "boolean");
+        setAssistantTiersLoaded(Array.isArray(profile.permission_tiers) && profile.permission_tiers.length > 0 ? profile.permission_tiers : undefined);
       } else {
         setAssistantTierLoaded(undefined);
+        setAssistantTierExplicitLoaded(undefined);
+        setAssistantHasExplicitFieldLoaded(false);
+        setAssistantTiersLoaded(undefined);
       }
       setError("");
       return true;
@@ -120,10 +131,12 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       if (getState().assistant?.manager === manager) {
         patchAssistant({
           permission_tier: r.permission_tier,
+          permission_tier_explicit: true,
           auto_approve_reversible_settings: r.auto_approve_reversible_settings,
         });
       }
       setAssistantTierLoaded(r.permission_tier);
+      setAssistantTierExplicitLoaded(true);
       setData((previous) => previous && {
         ...previous,
         permission_tier: r.permission_tier,
@@ -189,11 +202,18 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const codingProvider = providers.find((provider) => provider.id === coding?.effective?.provider);
   const selected = editable.find((p) => p.id === openId);
   const globalMode = data?.default_permission_mode ?? "";
-  const rawPermissionTier = (typeof data?.permission_tier === "string" && data.permission_tier !== "")
-    ? data.permission_tier
+  const modelConfigHasTier = typeof data?.permission_tier === "string" && data.permission_tier !== "";
+  const rawPermissionTier = modelConfigHasTier
+    ? data!.permission_tier
     : (assistantTierLoaded ?? (typeof assistantPermissionTier === "string" && assistantPermissionTier !== "" ? assistantPermissionTier : undefined));
   const unifiedTierSupported = Boolean(rawPermissionTier);
+  const unifiedTierExplicit = modelConfigHasTier || assistantTierExplicitLoaded === true || assistantPermissionTierExplicit === true;
   const unifiedTier = normalizePermissionTier(rawPermissionTier);
+  const hasExplicitField = assistantHasExplicitFieldLoaded || typeof assistantPermissionTierExplicit === "boolean";
+  const unifiedTiers = selectablePermissionTiers(assistantTiersLoaded ?? assistantPermissionTiers, {
+    currentTier: unifiedTier,
+    hasExplicitField,
+  });
   const saveCodingDefault = async (purpose: ModelPurpose, mode: string) => {
     if (codingBusy || !manager || !current()) return;
     setCodingBusy(true);
@@ -236,6 +256,8 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
             )}
             <UnifiedPermissionTierControl
               tier={unifiedTier}
+              tiers={unifiedTiers}
+              explicit={unifiedTierExplicit}
               busy={tierBusy || !manager}
               onSave={(nextTier, confirmFullAccess) => void saveUnifiedTier(nextTier, confirmFullAccess)}
             />

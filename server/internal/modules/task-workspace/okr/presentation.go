@@ -26,10 +26,12 @@ const (
 	PresentationMatrixPageRows = 16
 	PresentationChartPageRows  = 120
 
-	PresentationMaxColumns = 16
-	PresentationMaxSeries  = 4
-	presentationTitleMax   = 80
-	presentationLabelMax   = 64
+	PresentationMaxColumns      = 16
+	PresentationTableMaxColumns = 8
+	PresentationMaxSeries       = 4
+	presentationTitleMax        = 80
+	presentationLabelMax        = 64
+	presentationChartLabelMax   = 40
 )
 
 // PresentationPageSize returns the host page capacity for a layout kind.
@@ -70,8 +72,12 @@ func ValidatePresentationSpec(spec okrwire.FactSpec, in okrwire.PresentationSpec
 		if len(in.Columns) == 0 {
 			return fmt.Errorf("okr: %s presentation needs at least one column", in.Kind)
 		}
-		if len(in.Columns) > PresentationMaxColumns {
-			return fmt.Errorf("okr: presentation references at most %d columns", PresentationMaxColumns)
+		maxColumns := PresentationMaxColumns
+		if in.Kind == okrwire.PresentationTable {
+			maxColumns = PresentationTableMaxColumns
+		}
+		if len(in.Columns) > maxColumns {
+			return fmt.Errorf("okr: %s presentation references at most %d columns", in.Kind, maxColumns)
 		}
 		seen := map[okrwire.FactColumnID]struct{}{}
 		for i, ref := range in.Columns {
@@ -286,10 +292,16 @@ func ProjectPresentation(spec okrwire.FactSpec, in okrwire.PresentationSpec, row
 	if page < 1 {
 		page = 1
 	}
-	start := (page - 1) * pageSize
-	if start >= total {
+	if total <= 0 {
 		return nil, total, pageSize, fmt.Errorf("okr: presentation page %d is out of range for %d rows", page, total)
 	}
+	// Bound the page before multiplying: an extreme positive page must produce
+	// the normal range error instead of wrapping the offset into a negative index.
+	maxPage := (total-1)/pageSize + 1
+	if page > maxPage {
+		return nil, total, pageSize, fmt.Errorf("okr: presentation page %d is out of range for %d rows", page, total)
+	}
+	start := (page - 1) * pageSize
 	end := start + pageSize
 	if end > total {
 		end = total
@@ -395,16 +407,28 @@ func projectChart(spec okrwire.FactSpec, in okrwire.PresentationSpec, rows []okr
 	if kind == "" {
 		kind = "bar"
 	}
-	series := make([]map[string]any, 0, len(in.Series))
+	rawSeriesNames := make([]string, 0, len(in.Series))
 	for _, ref := range in.Series {
 		name := ref.Label
 		if name == "" {
 			name = string(ref.Column)
 		}
+		rawSeriesNames = append(rawSeriesNames, name)
+	}
+	seriesNames := uniquePresentationLabels(rawSeriesNames, presentationChartLabelMax)
+	rowKeys := make([]string, 0, len(rows))
+	for _, row := range rows {
+		rowKeys = append(rowKeys, factRowKey(spec, row))
+	}
+	pointLabels := uniquePresentationLabels(rowKeys, presentationChartLabelMax)
+
+	series := make([]map[string]any, 0, len(in.Series))
+	for seriesIndex, ref := range in.Series {
+		name := seriesNames[seriesIndex]
 		points := make([]map[string]any, 0, len(rows))
 		hasReading := false
-		for _, row := range rows {
-			label := factRowKey(spec, row)
+		for rowIndex, row := range rows {
+			label := pointLabels[rowIndex]
 			value, present := factNumeric(row.Values[ref.Column])
 			point := map[string]any{"label": label}
 			if present {
@@ -433,6 +457,50 @@ func projectChart(spec okrwire.FactSpec, in okrwire.PresentationSpec, rows []okr
 		"title":  in.Title,
 		"series": series,
 	}, nil
+}
+
+// uniquePresentationLabels bounds labels to the wire's rune limit and makes
+// truncation collisions deterministic. The disambiguation suffix is counted
+// from the label's truncated base, so the same input always yields the same
+// labels and no suffix can itself exceed the limit.
+func uniquePresentationLabels(labels []string, maxRunes int) []string {
+	if maxRunes <= 0 {
+		return nil
+	}
+	used := make(map[string]struct{}, len(labels))
+	baseCount := make(map[string]int, len(labels))
+	out := make([]string, len(labels))
+	for i, label := range labels {
+		base := truncatePresentationLabel(label, maxRunes)
+		occurrence := baseCount[base] + 1
+		baseCount[base] = occurrence
+		candidate := base
+		if _, collision := used[candidate]; collision {
+			for {
+				suffix := fmt.Sprintf("~%d", occurrence)
+				candidate = truncatePresentationLabel(label, maxRunes-len([]rune(suffix))) + suffix
+				if _, exists := used[candidate]; !exists {
+					break
+				}
+				occurrence++
+				baseCount[base] = occurrence
+			}
+		}
+		used[candidate] = struct{}{}
+		out[i] = candidate
+	}
+	return out
+}
+
+func truncatePresentationLabel(value string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	return string(runes[:maxRunes])
 }
 
 func factNumeric(value okrwire.FactValue) (float64, bool) {

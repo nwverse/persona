@@ -120,7 +120,8 @@ func (r *Run) mixedBefore(before []proto.Item, tagged bool) (mixed, open bool) {
 }
 
 // OpenedElsewhere completes rd.Mixed for a run whose message was absorbed into a turn that began before what ReadTurn
-// read: it reads back to the message that opened the turn. Any other reading is left as it is, without reading.
+// read: it reads back to the message that opened the turn. Any other reading is left as it is, without reading. A turn
+// too long to read up to openSeq counts as mixed: the part that was read says nothing about who is in the rest.
 func OpenedElsewhere(ctx context.Context, src ItemSource, r *Run, rd *Reading) error {
 	if rd.Mixed || rd.openSeq <= 1 {
 		return nil
@@ -128,6 +129,7 @@ func OpenedElsewhere(ctx context.Context, src ItemSource, r *Run, rd *Reading) e
 	for window := openerWindow; ; window *= 10 {
 		from := max(rd.openSeq-1-window, 0)
 		var before []proto.Item
+		whole := false
 		for after, page := from, 0; page < readPagesMost && after < rd.openSeq-1; page++ {
 			items, more, to, _, err := src.ItemsAfter(ctx, after)
 			if err != nil {
@@ -139,10 +141,14 @@ func OpenedElsewhere(ctx context.Context, src ItemSource, r *Run, rd *Reading) e
 				}
 				to = max(to, it.Seq)
 			}
-			if !more || to <= after {
+			if whole = !more || to >= rd.openSeq-1; whole || to <= after {
 				break
 			}
 			after = to
+		}
+		if !whole {
+			rd.Mixed = true
+			return nil
 		}
 		mixed, open := r.mixedBefore(before, true)
 		if !open || from == 0 {

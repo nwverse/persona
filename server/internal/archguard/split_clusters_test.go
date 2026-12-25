@@ -1192,18 +1192,31 @@ var movedClusters = []struct {
 	// frame-ancestors CSP build/strip, outbound credential/cookie stripping, response framing,
 	// WebSocket/HTML predicates, the master-token hash, the AES-GCM session envelope, the
 	// Host/Origin/DNS canonicalizers and the session-cookie constructor moved to
-	// hub/previeworigin, a library with no Host. preview_origin.go stays in the root for the HTTP
-	// handlers, key derivation, code/device state and routing. config_preview.go keeps one-line
-	// forwarders for the canonicalizers still called by the public/sandbox/artifact/pairing config
-	// surfaces (those lowercase names therefore stay declared and are not locked); the
-	// preview-only previewHostLabel and setPreviewSessionCookie have no root caller left and are
-	// locked out. The wire path and cookie name remain as root aliases, so they are not in the
-	// locked name list. The row lists the top-level names that left under their old names.
+	// hub/previeworigin, a library with no Host. config_preview.go keeps one-line forwarders for
+	// the canonicalizers still called by the public/sandbox/artifact/pairing config surfaces (those
+	// lowercase names therefore stay declared and are not locked); the preview-only
+	// previewHostLabel and setPreviewSessionCookie have no root caller left and are locked out. The
+	// wire path and cookie name remain as root aliases, so they are not in the locked name list.
+	// The row lists the top-level names that left under their old names.
+	//
+	// H33 (#34788, follow-up to #41552) then sank the stateful wildcard-origin runtime and its
+	// HTTP/WebSocket proxy tunnel into runtime.go: the code/device/session/grant/dial/stream state
+	// types and the session/code/dial/cache tuning constants left the root (the runtime is the
+	// unexported origin* structs behind the exported Origin* aliases, so the old names below lock
+	// against redeclaration). preview_origin.go keeps only the four wire constants, the
+	// previewOriginState now/dialTimeout seam, the Hub-bound OriginDeps adapters, originMachine and
+	// the thin *Hub forwarders; receiver methods are not top-level names and the retained constants
+	// are intentionally absent from the list.
 	{"hub", "hub/previeworigin", nil, []string{
 		"previewMasterHash", "previewCSPFrameAncestors", "cleanPreviewPath", "isWebSocketUpgrade",
 		"previewStrippedCookies", "stripPreviewOutboundCredentials", "applyPreviewResponseHeaders",
 		"stripCSPFrameAncestors", "wantsPreviewHTML",
 		"previewHostLabel", "setPreviewSessionCookie",
+		// H33 runtime, session and proxy-tunnel names that left the hub root under their old names.
+		"previewCode", "previewDeviceEntry", "previewSession", "previewGrantResponse",
+		"previewDialError", "previewStreamConn",
+		"previewSessionTTL", "previewCodeLimit", "previewDialTimeout",
+		"previewDeviceCacheTTL", "previewSessionVersion",
 	}},
 	// The relay quote text rules (#34788, Lane C1): the whitespace-folded byte-preserving excerpt matcher and the
 	// quote-carried send-result wording moved from relay_quote.go to relayfold/quote.go, beside the quiet-relay fold

@@ -229,6 +229,7 @@ extension AppModel {
         let receiptKey = SendReceipt.Key(group: key.group, kind: .message, id: msg.id.uuidString)
         sendReceipts.expect(receiptKey, target: .session(machineID: key.machineID, sessionID: key.sessionID))
         defer { sendReceipts.forget(receiptKey) }
+        var tries = msg.dispatched == false ? 0 : 1
         do {
             // The message's id is its op id too (docs/protocol/protocol.md「Operation receipts」): however often it arrives, the hub
             // types it once. Through a short drop (a hub restart) it keeps trying with that id instead of going to
@@ -241,7 +242,8 @@ extension AppModel {
             #endif
             let effectiveClearDraft = clearDraft ?? msg.editClearDraft
             let reply = try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
-                try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
+                tries += 1
+                return try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
                                         clientMsgID: msg.id.uuidString, clearDraft: effectiveClearDraft, via: msg.via, opID: msg.id,
                                         holdsAgentMessages: holds, waitForEffort: session.agent == "claude", steer: delivery.steer,
                                         editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID)
@@ -279,7 +281,7 @@ extension AppModel {
             let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
             noteFailure(key, msg.id, reason)
             toast = Toast(reason, style: .error)
-            if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) { chat(key).pending[i].mayHaveArrived = true }
+            changeSending(key, msg.id) { $0.mayHaveArrived = true }
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
             return .waiting
@@ -296,8 +298,11 @@ extension AppModel {
             })
             return .failed
         } catch {
-            if (error as? APIError)?.fields["delivered"] == "none" { markRefused(key, msg.id, code: (error as? APIError)?.code) } // a dialog open, say
-            noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
+            // A dialog open, say. Without a word of delivery only on the first try: an earlier one without an answer may have gone.
+            let refused = (error as? APIError)?.fields["delivered"] == "none"
+            if refused || tries == 1 && error.typedNothing { markRefused(key, msg.id, code: (error as? APIError)?.code) }
+            let mayHaveGone = InboxHandOffModel.mayHaveGone(error) || tries > 1 && !refused
+            noteFailure(key, msg.id, mayHaveGone ? Self.mayHaveArrived : error.shown ?? error.localizedDescription)
             show(error)
             return .failed
         }
@@ -307,6 +312,8 @@ extension AppModel {
     func keptUndelivered(_ key: SessionKey, _ id: UUID, _ kept: UndeliveredMessage?) {
         chat(key).settleSendFeedback(id, state: SendOutcome.kept.state) // no Processing left hanging (`settleSend` finds no bubble)
         chat(key).pending.removeAll { $0.id == id }
+        forgetEchoed(key, id)
+        keptSends.insert(id)
         saveOutbox()
         guard let kept else { return }
         patchListedSession(key) { row in
@@ -454,21 +461,21 @@ extension AppModel {
     }
 
     private func holdForEffort(_ key: SessionKey, _ id: UUID, effort: String) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].requiredEffort = effort
+        changeSending(key, id) { $0.requiredEffort = effort }
     }
 
     func noteFailure(_ key: SessionKey, _ id: UUID, _ reason: String?) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].failure = reason
-        if reason == nil { chat(key).pending[i].failureCode = nil }
+        changeSending(key, id) {
+            $0.failure = reason
+            if reason == nil { $0.failureCode = nil }
+        }
     }
 
     /// The hub answered this message's id with a refusal it keeps: the next try goes with a new id (`retry`).
     private func markRefused(_ key: SessionKey, _ id: UUID, code: String? = nil) {
-        if let i = chat(key).pending.firstIndex(where: { $0.id == id }) {
-            chat(key).pending[i].refused = true
-            chat(key).pending[i].failureCode = code
+        changeSending(key, id) {
+            $0.refused = true
+            $0.failureCode = code
         }
     }
 
@@ -654,5 +661,19 @@ extension View {
                  ? String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Clear it on the computer and send?")
                  : String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Deal with it on the computer, then tap the exclamation mark next to your message to resend."))
         }
+    }
+}
+
+private extension Error {
+    /// A send that ended so typed nothing, though it says nothing of delivery: a 4xx, by the hub's own rule (`ConvergeSendResult`;
+    /// 408 is no answer), or a certificate this phone did not take, when nothing left it.
+    var typedNothing: Bool {
+        if let api = self as? APIError {
+            return api.fields["delivered"] == nil && (400..<500).contains(api.status) && api.status != 408
+        }
+        let error = self as NSError
+        return error.domain == NSURLErrorDomain
+            && [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot,
+                NSURLErrorServerCertificateNotYetValid].contains(error.code)
     }
 }

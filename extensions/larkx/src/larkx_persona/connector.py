@@ -20,6 +20,7 @@ from .agent_trusted import (
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
+from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .real import (
     HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError, UploadError,
@@ -77,7 +78,8 @@ META_ARCHIVE_AT = "archive_seen_at"
 CATCH_UP_CHATS = 30
 CATCH_UP_MESSAGES = 50
 FEED_SYNC_LIMIT = 500
-INITIAL_UNREAD_CHATS = 30
+# Gaps closed per connection, direct chats first; what is left over is closed on the next one.
+FEED_GAP_CHATS = 100
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
@@ -421,9 +423,15 @@ class Connector:
         self.mention = True
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
+        self.guest_rules = GuestRules({})
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
+        self.guest_dm_plain = False
+        self.guest_group_scope = "allowlist"
+        self.guest_groups = frozenset()
+        self.guest_excluded_groups = frozenset()
+        self.guest_topic_filter = False
         # A request (group or direct chat) carries its topic or reply-chain root as the channel message's thread: the
         # hub keeps one conversation per topic/chain (setting agent_group_topics).
         self.topics = True
@@ -648,10 +656,11 @@ class Connector:
                     self.store.mark_chat_read(m["chat"], pos)
                 elif pos > 0:
                     self.store.record_incoming_unread(m["chat"], pos)
-                    self._maybe_auto_react(m)
+                    if not self._guarded_guest(m):
+                        self._maybe_auto_react(m)
             if not self._maybe_hook(m):
                 if not self._maybe_agent(m, prior_chat=prior_chat):
-                    self._maybe_guest_dm(m)
+                    self._maybe_guest_dm(m, prior_chat)
 
     def _is_excluded(self, chat_id, kind=""):
         """Whether chat_id is excluded from inbox, snapshot, archive and history by privacy configuration."""
@@ -742,8 +751,9 @@ class Connector:
                 self._log("catching up failed: %s" % type(e).__name__)
 
     def _sync_feed_on_connect(self):
-        """Populate known conversations from Feishu's feed and pull recent messages for unread chats so a freshly
-        signed-in account sees existing unread DMs and mentions right away without waiting for new pushes."""
+        """Populate known conversations from Feishu's feed and close the gaps it shows: chats the store has messages
+        of, muted ones included, and unread chats it has nothing of, so a freshly signed-in account sees existing unread
+        DMs and mentions right away and a reconnect also brings chats that wrote for the first time while down."""
         feed_fn = getattr(self.backend, "feed_cards", None)
         if not feed_fn or not self._signed_in:
             return
@@ -754,42 +764,43 @@ class Connector:
             return
         now = time.time()
         chats = result.get("chats") or []
-        valid_chats = []
-        unread_candidates = []
-        for item in chats:
-            if self._catch_stop.is_set():
-                return
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            valid_chats.append(item)
-            if item.get("unread", 0) > 0 and item.get("last_position", 0) > 0 and not item.get("done"):
-                if item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats:
-                    unread_candidates.append(item)
+        valid_chats = [item for item in chats if isinstance(item, dict) and item.get("id")]
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
-        for m in result.get("messages") or []:
+        behind = []
+        for item in valid_chats:
             if self._catch_stop.is_set():
                 return
-            if isinstance(m, dict) and m.get("id") and m.get("chat"):
-                self.on_message(m)
-        unread_candidates.sort(key=lambda c: (0 if c.get("kind") == "dm" else 1, -(c.get("last_at") or 0)))
-        for item in unread_candidates[:INITIAL_UNREAD_CHATS]:
-            if self._catch_stop.is_set():
-                return
-            cid = item["id"]
             last_pos = int(item.get("last_position") or 0)
-            known = self.store.newest_position(cid)
+            known = self.store.newest_position(item["id"])
             if last_pos <= known:
                 continue
-            want = min(max(int(item.get("unread") or 0), CONTEXT_LINES), CATCH_UP_MESSAGES)
-            first = max(known + 1, last_pos - want + 1)
+            unread = int(item.get("unread") or 0)
+            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
+            if known:
+                behind.append((item, known + 1, last_pos))
+            elif unread > 0 and wanted and not item.get("done"):
+                behind.append((item, last_pos - max(unread, CONTEXT_LINES) + 1, last_pos))
+        behind.sort(key=lambda gap: (0 if gap[0].get("kind") == "dm" else 1, -(gap[0].get("last_at") or 0)))
+        for item, first, last_pos in behind[:FEED_GAP_CHATS]:
+            if self._catch_stop.is_set():
+                return
+            first = max(first, last_pos - CATCH_UP_MESSAGES + 1, 1)
             try:
-                for m in self.backend.history(cid, list(range(first, last_pos + 1))):
+                for m in self.backend.history(item["id"], list(range(first, last_pos + 1))):
                     if self._catch_stop.is_set():
                         return
                     self.on_message(m)
             except Exception as e:
-                self._log("fetching initial unread failed: %s" % type(e).__name__)
+                self._log("fetching a gap failed: %s" % type(e).__name__)
+        # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
+        # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
+        gaps = {item["id"] for item, _, _ in behind}
+        for m in result.get("messages") or []:
+            if self._catch_stop.is_set():
+                return
+            if isinstance(m, dict) and m.get("id") and m.get("chat") and m["chat"] not in gaps:
+                self.on_message(m)
         if chats:
             self._dirty.set()
 
@@ -1243,52 +1254,150 @@ class Connector:
             me = self._account_id
         if not me:
             return False
+        # Never fall through to owner privileges, even when a guest filter rejects this message.
+        if self._guarded_guest(m):
+            return False
         trusted = self._resolve_trusted_agent_request(m, me, prior_chat=prior_chat)
         if trusted is None:
             return False
         request, trigger, route, trusted_scope = trusted
         return self._dispatch_agent_request(m, me, request, trigger, route, trusted_scope=trusted_scope)
 
+    def _guarded_guest(self, m):
+        if not self.guest_dm_enabled or m.get("sender") not in self.guest_dm_allowed_senders:
+            return False
+        if self.guest_rules.active and (self.guest_rules.invalid or m.get("sender") in self.guest_rules.people
+                                        or m.get("chat_kind") != "dm" or m.get("chat_kind_unknown")):
+            return True
+        if m.get("chat_kind_unknown") or m.get("chat_kind") not in ("dm", "group"):
+            return (self.guest_dm_plain or self.guest_topic_filter
+                    or self.guest_group_scope != "allowlist" or bool(self.guest_groups))
+        if m.get("chat_kind") == "dm":
+            return self.guest_dm_plain or self.guest_topic_filter
+        return self.guest_group_scope != "allowlist" or bool(self.guest_groups)
+
     def _guest_request(self, m, me):
         """The trigger and stripped request text from an allowed visitor, or None. The owner and their own chat never
         take this path; display names are irrelevant because only stable sender and chat ids are matched."""
         if not self.guest_dm_enabled or not self.guest_dm_allowed_senders or me == m.get("sender"):
             return None
-        if str(m.get("chat_kind") or "").strip().lower() != "dm" or m.get("type") not in AGENT_TYPES:
+        kind = str(m.get("chat_kind") or "").strip().lower()
+        if kind not in ("dm", "group") or m.get("type") not in AGENT_TYPES:
             return None
         sender = str(m.get("sender") or "")
         chat = str(m.get("chat") or "")
         if not m.get("id") or not sender or not chat or sender not in self.guest_dm_allowed_senders:
             return None
-        if self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
+        rules = self.guest_rules
+        if rules.mode_for(sender, chat, kind == "group") == "off":
+            return None
+        if kind == "group":
+            if not rules.allows_group(sender, chat, self.guest_group_scope, self.guest_groups,
+                                      self.guest_excluded_groups):
+                return None
+        elif self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
             return None
         if time.time() - (m.get("at") or 0) > AGENT_FRESH_SECONDS:
             return None
-        # A direct-chat topic reply is the one supported chain: the decoder marks it with a negative position and a
-        # distinct root. Main-stream quotes keep a positive position, and group topics stay excluded. Require all
-        # the topic evidence so a malformed or ambiguous message fails closed; no prior topic content is forwarded.
-        root = str(m.get("root") or "")
-        dm_topic = ((m.get("position") or 0) < 0 and bool(m.get("in_topic"))
-                    and root not in ("", "0", str(m.get("id") or "")))
-        if not dm_topic and ((m.get("position") or 0) < 0 or m.get("in_topic") or root
-                             or any(str(m.get(key) or "") not in ("", "0")
-                                    for key in ("parent", "topic_id", "thread_id"))):
+        if self._guarded_guest(m) and (m.get("chat_kind_unknown") or m.get("recalled") or m.get("deleted")
+                                       or m.get("sender_type") not in (None, "", "user")
+                                       or self._trusted_sender_is_bot(chat, sender)):
             return None
         text = m.get("text") or ""
         if self._has_reply_suffix(text.rstrip()) or self.store.claimed(HOOK_KEY + m["id"]):
             return None
+        # Direct topics require negative positions. Topic groups can use positive
+        # positions too. Never infer thread membership from a quote alone.
+        root = str(m.get("root") or "")
+        if kind == "group":
+            if m.get("in_topic"):
+                if root in ("", "0") or (root == m["id"] and (m.get("position") or 0) < 0):
+                    return None
+            elif (m.get("position") or 0) < 0 or root not in ("", "0") or any(
+                    str(m.get(k) or "") not in ("", "0") for k in ("parent", "topic_id", "thread_id")):
+                return None
+            request = mention_request(text, m.get("mentions"), me)
+            return ("mention", request) if request and not m.get("at_all") else None
+
+        # Direct quotes require both an explicit trigger and a verified local chain.
+        parent = str(m.get("parent") or "")
+        mid = str(m.get("id") or "")
+        position = m.get("position") or 0
+        dm_topic = (position < 0 and bool(m.get("in_topic"))
+                    and root not in ("", "0", mid))
+        main_stream_quote = (
+            position > 0 and not m.get("in_topic")
+            and root not in ("", "0", mid) and parent not in ("", "0", mid)
+            and not any(str(m.get(key) or "") not in ("", "0")
+                        for key in ("topic_id", "thread_id"))
+        )
+        if not dm_topic and not main_stream_quote and (
+                position < 0 or m.get("in_topic") or root
+                or any(str(m.get(key) or "") not in ("", "0")
+                       for key in ("parent", "topic_id", "thread_id"))):
+            return None
+        trigger = request = None
         for source in _command_texts(m):
             request = agent_request(source, self.prefix)
             if request is not None:
-                return "agent", request
-        if self.mention:
+                trigger = "agent"
+                break
+        if trigger is None and self.mention:
             request = mention_request(text, m.get("mentions"), me)
             if request is not None:
-                return "mention", request
-        return None
+                trigger = "mention"
+        if trigger is None:
+            if rules.people.get(sender, {}).get("dm_plain", self.guest_dm_plain) and not main_stream_quote and text.strip():
+                return "plain", text.strip()
+            return None
+        if main_stream_quote and not self._guest_quote_chain_verified(root, parent, chat):
+            return None
+        return trigger, request
 
-    def _maybe_guest_dm(self, m):
-        """Hands one live, fresh, allowlisted non-owner DM trigger to the hub. _on_live is the only caller, so history
+    @staticmethod
+    def _guest_quote_request(m):
+        """A main-stream quote request: positive position, not a native topic reply, with distinct root and parent."""
+        mid = str(m.get("id") or "")
+        root = str(m.get("root") or "")
+        parent = str(m.get("parent") or "")
+        return ((m.get("position") or 0) > 0 and not m.get("in_topic")
+                and root not in ("", "0", mid) and parent not in ("", "0", mid))
+
+    def _guest_quote_chain_verified(self, root, parent, chat):
+        """A main-stream quote may trigger only when both chain ids are kept in this exact DM and form one chain:
+        the parent is either the root itself (a quote of a top-level message) or a reply whose stored root is the
+        same root. The referenced messages' senders are irrelevant (the owner may quote the visitor's own message or
+        an earlier answer); a missing, cross-chat or contradictory row fails closed."""
+        root_row = self.store.message(root)
+        parent_row = self.store.message(parent)
+        if (root_row is None or parent_row is None
+                or root_row.get("chat") != chat or parent_row.get("chat") != chat):
+            return False
+        if parent == root:
+            return True
+        parent_root = str(parent_row.get("root") or "")
+        return parent_root in ("", "0", root)
+
+    def _guest_human_reply_exists(self, m, root, me):
+        """Whether the owner already answered after this request in the same quote chain. Matching uses the explicit
+        parent (a reply to the request itself) or the verified chain root. Persona's own sends and echoes are not
+        human replies; ordering follows Feishu position, with equal/unknown ordering failing closed."""
+        if not me:
+            return False
+        req_id = str(m.get("id") or "")
+        req_pos = int(m.get("position") or 0)
+        req_at = float(m.get("at") or 0)
+        for row in self.store.guest_chain_messages(str(m.get("chat") or ""), root, req_id):
+            if row.get("sender") != me or self._is_outgoing(row):
+                continue
+            pos = int(row.get("position") or 0)
+            at = float(row.get("at") or 0)
+            if pos > req_pos or (pos == req_pos and at >= req_at):
+                return True
+        return False
+
+    def _maybe_guest_dm(self, m, prior_chat=None):
+        """Hands one live, fresh, allowlisted visitor trigger to the hub. _on_live is the only caller, so history
         catch-up cannot invoke it. Unlike the owner path this gathers no prior messages, members, quote or images."""
         with self._lock:
             me = self._account_id
@@ -1299,13 +1408,26 @@ class Connector:
         # chat id, exclude it as well; never create or query a self-chat just to decide whether a DM may be a guest.
         if found is None or self._own_chats.get(me) == m["chat"]:
             return
+        guarded = self._guarded_guest(m)
+        if guarded:
+            kind, blocked = self._resolve_trusted_chat_kind(m, False, prior_chat)
+            if blocked or not kind or kind != m.get("chat_kind"):
+                return
         trigger, request = found
+        if self._guest_quote_request(m) and self._guest_human_reply_exists(
+                m, str(m.get("root") or ""), me):
+            return
         message = {
             "id": m["id"], "text": request or (AGENT_EMPTY % self.prefix),
             "chat_id": m["chat"], "chat_kind": "direct", "owner": False,
             "guest": {"version": 1, "sender_id": m["sender"], "chat_id": m["chat"],
                       "trigger": trigger, "request_id": m["id"]},
         }
+        if guarded:
+            message["guest"]["version"] = 3 if self.guest_rules.active else 2
+        if m.get("chat_kind") == "group":
+            message["chat_kind"] = "group"
+            message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]
         threading.Thread(target=self._hand_over_guest, args=(m, message), daemon=True).start()
 
     def _hand_over_guest(self, m, message):
@@ -1313,6 +1435,8 @@ class Connector:
             try:
                 self.hub.call(CHANNEL + "receive", {"contribution": ID, "message": message})
             except Exception as e:
+                if isinstance(e, RpcError) and e.code == "guest_topic_ignored":
+                    return
                 if wait is None:
                     self._log("handing a guest request to the hub failed: %s" % type(e).__name__)
                     if isinstance(e, RpcError) and e.code == GUEST_START_REFUSED and e.message.strip():
@@ -1949,7 +2073,7 @@ class Connector:
         self._log("outbound hook for %s failed (%s); reply closed by fail_closed" % (payload.get("route_prefix"), why))
 
     def _guest_channel_send(self, p, ref, raw, guest, signed_in, me):
-        """A hub-authorized answer to a reported visitor request: text only, in that exact DM, under the request's
+        """A hub-authorized answer to a reported visitor request: text only, in that exact chat, under the request's
         topic root when it had one and otherwise quoted under the request in the main stream. No mentions or topic
         content are derived from owner context."""
         if (not signed_in or p.get("kind") != "answer" or p.get("chat_id") not in (None, "", guest["chat"])
@@ -1958,8 +2082,16 @@ class Connector:
             raise RpcError("访客回复只能是回到原私聊请求的文本答案", CANNOT_SEND)
         request = self.store.message(guest["id"])
         root = str(request.get("root") or "") if request else ""
-        in_topic = (request is not None and (request.get("position") or 0) < 0 and bool(request.get("in_topic"))
-                    and root not in ("", "0", str(request.get("id") or "")))
+        chat = self.store.chat(guest["chat"]) or {}
+        in_topic = bool(request and request.get("in_topic") and root not in ("", "0")
+                        and (chat.get("kind") == "group" or ((request.get("position") or 0) < 0
+                                                             and root != guest["id"])))
+        # Re-check immediately before delivery (including an approved draft): the owner may have answered manually in
+        # the same quote chain while the turn ran. Suppress without claiming the send key so the hub records success and
+        # never retries; the last check is as close to the Feishu send as this process can get.
+        if request is not None and self._guest_quote_request(request) and self._guest_human_reply_exists(request, root, me):
+            self._log("guest answer suppressed: owner replied in the same quote chain")
+            return {"suppressed": True}
         text = _append_reply_suffix(raw, self.guest_suffix)
         out = self._channel_out("channel:" + ref, guest["chat"], text,
                                 root if in_topic else guest["id"], reply_in_thread=in_topic, account=me)

@@ -53,7 +53,7 @@ func (tr *sweepTurnResult) selectAnswer(turn []hubTurnItem) {
 // history while a lost response is retried, a successor cannot claim it.
 func (a *agentRunner) postClosedFailure(ctx context.Context, r *AgentRun, observed sweepReplySnapshot, now time.Time) {
 	a.mu.Lock()
-	if !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
+	if !a.runActiveLocked(r) || !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
 		a.mu.Unlock()
 		return
 	}
@@ -97,7 +97,7 @@ func (a *agentRunner) readSweepAnswer(ctx context.Context, r *AgentRun, item hub
 	}
 
 	a.mu.Lock()
-	if !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
+	if !a.runActiveLocked(r) || !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
 		a.mu.Unlock()
 		return "", false
 	}

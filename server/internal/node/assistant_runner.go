@@ -316,11 +316,11 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 	}
 	b := n.cacheWarmPool()
 	process.onCacheTrip = func() {
-		if b.tripCacheWarm(route, stamp) {
-			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, cacheWarmCooldown)
+		if b.breaker.Trip(route, stamp) {
+			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, nodeassistant.CacheWarmCooldown)
 		}
 	}
-	upper, lower := addNoProxy(cacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
+	upper, lower := addNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return process, nodeassistant.NewW123RunnerCache(w123RunnerCacheTransport{p: process}, process.endpoints().CacheBase), upper, lower, nil
 }
 

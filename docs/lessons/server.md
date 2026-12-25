@@ -4297,3 +4297,18 @@ per touched test file, which can raise `test_lines` even as deleting the alias f
 Offset it by moving pure leaf tests to the owning package (the `KeepsFileSignIn` filesystem test moved to
 `node/agentexec/agy`) or compacting the guarded reads; do not edit `testdata/node_root.txt` to make room — the baseline only
 falls, and the global tightening is tracked separately.
+
+## A stopping node is not a caller that gave up, and restart tests need both real ends (#41354)
+
+When a node stops while a resumable card waits for the owner, the ask's request context and the hub link are torn down
+at the same time. If the ask unblocks before the hub peer finishes closing, `hooks.Authorizer.Authorize` sees a live
+peer and a cancelled context, mistakes shutdown for the caller going away, and sends `interaction.cancel` — measured
+against a real resident node, ~40% of waiting runtime cards and half of Claude Code hook cards were withdrawn on
+restart. Carry the node's own lifetime context separately (`hooks.WithNodeLife`) so shutdown is never confused with
+caller cancellation: a stopping node withdraws no resumable card, while a caller that actually disconnects still does.
+
+The companion bug — stamping a fresh `created_at` on every runtime re-ask, which the manager's `askround.SameOccurrence`
+rejects as a reused id — escaped earlier unit tests because the node side and the manager side were tested only against
+fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
+store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
+not drop the timestamp before the runtime hears its answer.

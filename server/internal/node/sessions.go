@@ -570,7 +570,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 			}
 		case otherAgent(a):
-			s.ReadOnlyReason = otherNoReader(a.Agent)
+			s.ReadOnlyReason = light.OtherNoReader(a.Agent)
 		}
 		if !s.AgentIntroduced() && a.ForegroundPID > 0 && (a.Agent == "claude" || a.Agent == "codex" || a.Agent == agyAgent) {
 			ownID := id

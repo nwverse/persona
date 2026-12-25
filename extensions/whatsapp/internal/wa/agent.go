@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +56,7 @@ var (
 	agentNotDeliveredGrace = 10 * time.Minute
 
 	errReadsAsRequest = errors.New("refused: reply text matches a configured trigger prefix or command")
+	errRunInvalidated = errors.New("agent run invalidated by account change")
 
 	leadingMentionsRe = regexp.MustCompile(`^(?:@\S+\s+)+`)
 )
@@ -128,6 +128,12 @@ type AgentRun struct {
 	RouteEffort          string           `json:"route_effort,omitempty"`
 	RouteCandidateKey    string           `json:"route_candidate_key,omitempty"`
 	MainSession          bool             `json:"main_session,omitempty"`
+	StopPending          bool             `json:"stop_pending,omitempty"`
+
+	// Runtime-only account generation & account JID guard; never persisted across restarts.
+	accountGen  uint64
+	accountJID  string
+	invalidated bool
 }
 
 func (r AgentRun) isOpen() bool { return r.State == "running" || r.State == "waiting" }
@@ -154,6 +160,7 @@ func (r AgentRun) quoteMessage() Message {
 }
 
 type persistedAgentState struct {
+	AccountJID string               `json:"account_jid,omitempty"`
 	Runs       []*AgentRun          `json:"runs,omitempty"`
 	SentIDs    map[string]time.Time `json:"sent_ids,omitempty"`
 	HandledIDs map[string]time.Time `json:"handled_ids,omitempty"`
@@ -176,10 +183,15 @@ type agentRunner struct {
 	todoCache  map[string]bool
 	todoReadAt time.Time
 
-	mu         sync.Mutex
-	runs       []*AgentRun
-	sentIDs    map[string]time.Time
-	handledIDs map[string]time.Time
+	mu             sync.Mutex
+	accountGen     uint64
+	accountJID     string
+	runs           []*AgentRun
+	sentIDs        map[string]time.Time
+	handledIDs     map[string]time.Time
+	routeCooldowns map[string]routeCooldownEntry
+	routeQueries   map[string]time.Time
+	sleepFn        func(context.Context, time.Duration) error
 
 	wg sync.WaitGroup
 }
@@ -232,7 +244,47 @@ func (a *agentRunner) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
+func (a *agentRunner) currentAccountJID() string {
+	if a == nil || a.conn == nil {
+		return ""
+	}
+	a.conn.mu.Lock()
+	jid := NormalizeJID(a.conn.selfJID)
+	a.conn.mu.Unlock()
+	if jid != "" {
+		return jid
+	}
+	if a.conn.backend != nil {
+		_, bjid, _ := a.conn.backend.AccountInfo()
+		return NormalizeJID(bjid)
+	}
+	return ""
+}
+
+func (a *agentRunner) reconcileAccount(jid string) {
+	norm := NormalizeJID(jid)
+	if norm == "" {
+		return
+	}
+	a.mu.Lock()
+	prev := a.accountJID
+	if prev != "" && prev != norm {
+		a.mu.Unlock()
+		a.resetForAccountChange()
+		a.mu.Lock()
+	}
+	a.accountJID = norm
+	for _, r := range a.runs {
+		if r != nil && r.accountJID == "" {
+			r.accountJID = norm
+		}
+	}
+	a.mu.Unlock()
+}
+
 func (a *agentRunner) load() {
+	curAcc := a.currentAccountJID()
+	a.accountJID = curAcc
 	if a.file == "" {
 		return
 	}
@@ -248,6 +300,16 @@ func (a *agentRunner) load() {
 		a.logf("whatsapp agent: decode state %s: %v", a.file, err)
 		return
 	}
+	savedAcc := NormalizeJID(st.AccountJID)
+	if savedAcc != "" && curAcc != "" && savedAcc != curAcc {
+		// Persisted state belongs to a different WhatsApp account (e.g. crash after store wipe):
+		// drop all old runs and remove the orphan file.
+		_ = os.Remove(a.file)
+		return
+	}
+	if a.accountJID == "" {
+		a.accountJID = savedAcc
+	}
 	a.runs = st.Runs
 	if st.SentIDs != nil {
 		a.sentIDs = st.SentIDs
@@ -262,6 +324,11 @@ func (a *agentRunner) load() {
 	for _, r := range a.runs {
 		if r == nil {
 			continue
+		}
+		r.accountGen = a.accountGen
+		r.accountJID = a.accountJID
+		if r.StopPending && (r.SessionID == "" || now.Sub(r.StartedAt) > agentKeep) {
+			r.StopPending = false
 		}
 		for _, id := range r.PendingChunkIDs {
 			if id != "" {
@@ -289,12 +356,19 @@ func (a *agentRunner) saveChecked() error {
 	a.persist.Lock()
 	defer a.persist.Unlock()
 
+	curAcc := a.currentAccountJID()
 	a.mu.Lock()
+	if a.accountJID == "" && curAcc != "" {
+		a.accountJID = curAcc
+	}
 	cut := a.now().Add(-agentKeep)
 	kept := make([]*AgentRun, 0, len(a.runs))
 	for _, r := range a.runs {
 		if r == nil {
 			continue
+		}
+		if r.StopPending && (r.SessionID == "" || !r.StartedAt.After(cut)) {
+			r.StopPending = false
 		}
 		if r.isOpen() || r.PendingFallbackBody != "" || r.StartedAt.After(cut) {
 			kept = append(kept, r)
@@ -312,6 +386,7 @@ func (a *agentRunner) saveChecked() error {
 		}
 	}
 	st := persistedAgentState{
+		AccountJID: a.accountJID,
 		Runs:       a.runs,
 		SentIDs:    a.sentIDs,
 		HandledIDs: a.handledIDs,
@@ -340,15 +415,43 @@ func (a *agentRunner) saveChecked() error {
 	return nil
 }
 
+func (a *agentRunner) runActiveLocked(r *AgentRun) bool {
+	return r != nil && !r.invalidated && r.accountGen == a.accountGen
+}
+
+func (a *agentRunner) isAccountGenLocked(gen uint64) bool {
+	return gen == a.accountGen
+}
+
 func (a *agentRunner) resetForAccountChange() {
 	a.mu.Lock()
+	a.accountGen++
+	a.accountJID = ""
+	for _, r := range a.runs {
+		if r == nil {
+			continue
+		}
+		r.invalidated = true
+		r.State = "failed"
+		r.Error = "account changed"
+		r.StopPending = false
+		r.PendingFallbackBody, r.PendingFallbackError = "", ""
+		r.PostRetryAt = nil
+		r.ProgressRetryAt = nil
+	}
 	a.runs = nil
 	a.sentIDs = map[string]time.Time{}
 	a.handledIDs = map[string]time.Time{}
+	a.routeCooldowns = nil
+	a.routeQueries = nil
+	a.todoCache = nil
+	a.todoReadAt = time.Time{}
 	a.mu.Unlock()
+	a.persist.Lock()
 	if a.file != "" {
 		_ = os.Remove(a.file)
 	}
+	a.persist.Unlock()
 }
 
 // Wait blocks until all in-flight goroutines spawned by the runner finish (used in tests).
@@ -551,64 +654,48 @@ func removeMentionToken(text, tok string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// matchDefaultPrefix checks primary prefix and aliases, longest rune length first.
-func matchDefaultPrefix(text string, cfg Config) (task, matchedPrefix string, ok bool) {
-	prefixes := cfg.agentDefaultPrefixes()
-	sort.Slice(prefixes, func(i, j int) bool {
-		ri, rj := utf8.RuneCountInString(prefixes[i]), utf8.RuneCountInString(prefixes[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return prefixes[i] < prefixes[j]
-	})
-	trimmed := strings.TrimSpace(text)
-	for _, p := range prefixes {
-		if t, matched := matchRawAgentPrefix(trimmed, p); matched {
-			return t, p, true
-		}
-	}
-	return "", "", false
-}
-
 // matchAgentMessage checks whether m should trigger /agent under cfg.
-func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, matchedPrefix string, ok bool) {
+func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, matchedPrefix string, route *agentPrefixRoute, ok bool) {
 	cfg := a.cfg()
 	if !cfg.Agent {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if a.isSentID(m.ChatJID, m.ID) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if !m.Mine {
-		// Non-owner messages never trigger in PR 1 (trusted sender rules are added in PR 2).
-		return "", "", false
+		chatJID := m.ChatJID
+		if a.conn != nil && a.conn.store != nil {
+			chatJID = CanonicalizeChatJID(chatJID, a.conn.store)
+		}
+		return a.matchTrustedAgent(m, cfg, chatJID, chatKind)
 	}
 	suffix := cfg.agentReplySuffix()
 	rawText := agentCandidateText(m)
 	if agentReplyText(m.Text, suffix) || agentReplyText(rawText, suffix) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	text := rawText
 	if m.MentionsSelf {
 		text = stripStructuredSelfMentions(text, m.SelfMentionTokens)
 	}
 	if agentReplyText(text, suffix) {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if cfg.agentPrefixOn() {
 		// Strip any leading @mention tokens before matching trigger prefixes.
 		candidate := stripLeadingMentions(text)
-		if t, p, matched := matchDefaultPrefix(candidate, cfg); matched {
-			return t, p, true
+		if t, p, rt, matched := matchAgentPrefixDetail(candidate, cfg, true); matched {
+			return t, p, rt, true
 		}
 	}
 	if m.MentionsSelf && cfg.agentSelfMentionOn() {
-		return strings.TrimSpace(text), "", true
+		return strings.TrimSpace(text), "", nil, true
 	}
-	return "", "", false
+	return "", "", nil, false
 }
 
 // prepareIncoming is the single source of truth for both /agent dispatch and inbox filtering.
@@ -647,7 +734,10 @@ func (a *agentRunner) prepareIncoming(m Message, chatHint Chat, isLive bool) (sk
 	if accepted, stopLaunch := a.prepareStopEvent(chatJID, m); accepted {
 		return true, stopLaunch
 	}
-	task, matchedPrefix, ok := a.matchAgentMessage(m, chatKind)
+	if accepted, listLaunch := a.prepareRoutesListEvent(chatJID, m); accepted {
+		return true, listLaunch
+	}
+	task, matchedPrefix, route, ok := a.matchAgentMessage(m, chatKind)
 	if !ok {
 		return false, nil
 	}
@@ -666,14 +756,18 @@ func (a *agentRunner) prepareIncoming(m Message, chatHint Chat, isLive bool) (sk
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
-			a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix)
+			a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix, route)
 		}()
 	}
 }
 
 func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time.Time) bool {
+	curAcc := a.currentAccountJID()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.accountJID == "" && curAcc != "" {
+		a.accountJID = curAcc
+	}
 	if a.isHandledLocked(chatJID, m.ID) {
 		return false
 	}
@@ -694,11 +788,13 @@ func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time
 		EphemeralExpiration: m.EphemeralExpiration,
 		State:               "running",
 		StartedAt:           now.UTC(),
+		accountGen:          a.accountGen,
+		accountJID:          a.accountJID,
 	})
 	return true
 }
 
-func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m Message, task, matchedPrefix string) {
+func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m Message, task, matchedPrefix string, route *agentPrefixRoute) {
 	cfg := a.cfg()
 	a.mu.Lock()
 	run := a.findLocked(func(r *AgentRun) bool {
@@ -709,14 +805,18 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 		return
 	}
 	var pick agentPick
-	if m.Mine {
+	if m.Mine && route == nil {
 		pick, task = cfg.agentPick(task)
 	}
 	run.MatchedPrefix = matchedPrefix
+	if route != nil {
+		run.RoutePrefix, run.RouteTarget, run.RouteSource, run.RouteKey = route.Prefix, route.Target, route.Source, route.key()
+		run.RouteLauncher, run.RouteModel, run.RouteEffort = route.Launcher, route.Model, route.Effort
+	}
 	run.Task = clipRunes(task, 500)
 	run.NamedLauncher, run.NamedMachine = pick.Launcher, pick.Machine
 
-	var resume, resumeMachine string
+	var resume, resumeMachine, resumedRouteTarget, resumedCandidateKey string
 	var prevSettledFollowUp bool
 	var restarted string
 	gateContext := false
@@ -732,14 +832,15 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 			restarted = resumeRestartNote(verdict, idleFor, 0)
 			a.logf("whatsapp agent: %s opens a new conversation instead of %s, idle %s", run.MessageID, prev.SessionID, idleFor.Round(time.Minute))
 		} else {
-			resume, resumeMachine = prev.SessionID, prev.MachineID
+			resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = prev.SessionID, prev.MachineID, prev.RouteTarget, prev.RouteCandidateKey
 			prevSettledFollowUp = explicitFollowUp &&
-				!prev.MainSession && prev.RouteTarget != "main" &&
+				!prev.MainSession && prev.RouteTarget != agentRouteTargetMain &&
 				prev.isSettledForFollowUp() &&
 				!a.hasOpenRunForSessionLocked(run, prev.MachineID, prev.SessionID)
 			gateContext = gated && !a.hasOpenRunForSessionLocked(run, prev.MachineID, prev.SessionID)
 		}
 	}
+	routePromote := route != nil && route.Promote
 	autoFollowUpPromote := m.Mine && prevSettledFollowUp
 	a.mu.Unlock()
 	a.save()
@@ -752,7 +853,7 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 				a.mu.Unlock()
 				restarted = resumeRestartNote(verdict, 0, sess.ContextTokens)
 				a.logf("whatsapp agent: %s opens a new conversation instead of %s, context %d of %d", run.MessageID, resume, sess.ContextTokens, sess.ContextWindow)
-				resume, resumeMachine = "", ""
+				resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = "", "", "", ""
 				autoFollowUpPromote = false
 			}
 		}
@@ -763,7 +864,14 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 	chatTitle, contextText := a.chatContext(cctx, chatJID, m)
 
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	stopped := run.State == "stopped"
+	if stopped {
+		run.StopPending = false
+	}
 	if chatTitle != "" {
 		run.Chat = chatTitle
 	}
@@ -776,6 +884,9 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 	prefix := cfg.agentPrimaryPrefix()
 	if matchedPrefix != "" {
 		prefix = matchedPrefix
+	}
+	if route != nil {
+		prefix = route.Prefix
 	}
 	in := prompts.AgentChatInput{
 		Title:     chatTitle,
@@ -794,24 +905,110 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 			in.Sender = m.SenderJID
 		}
 	}
-	promptFn := func(resumed bool) string {
+	promptWithMode := func(resumed, direct bool) string {
 		in.Resumed = resumed
+		in.DirectSession = direct
 		return prompts.RenderAgentChat(in)
 	}
 
-	s, err := a.startDefault(cctx, resumeMachine, resume, promptFn, cfg.AgentLauncher, pick)
-	if s.replaced && resume != "" {
+	var s agentStarted
+	var err error
+	if route != nil {
+		s, err = a.startRouteWithResilience(cctx, resumeMachine, resume, resumedRouteTarget, resumedCandidateKey, promptWithMode, cfg.AgentLauncher, route)
+	} else {
+		direct := m.Mine && resumedRouteTarget == agentRouteTargetSession
+		s, err = a.startDefault(cctx, resumeMachine, resume, func(resumed bool) string { return promptWithMode(resumed, direct) }, cfg.AgentLauncher, pick, resumedRouteTarget, m.Mine)
+	}
+	if (s.replaced && resume != "") || (err == nil && (s.actualTarget != "" || s.actualCandidateKey != "")) {
 		a.mu.Lock()
-		run.Replaces = resume
+		if s.replaced && resume != "" {
+			run.Replaces = resume
+		}
+		if err == nil {
+			if s.actualTarget != "" {
+				run.RouteTarget = s.actualTarget
+			}
+			if s.actualCandidateKey != "" {
+				run.RouteCandidateKey = s.actualCandidateKey
+			}
+			if s.fallbackFrom != "" {
+				if s.launcher != "" {
+					run.RouteLauncher = s.launcher
+				}
+				if s.model != "" {
+					run.RouteModel = s.model
+				}
+				if s.effort != "" {
+					run.RouteEffort = s.effort
+				}
+			}
+		}
 		a.mu.Unlock()
 	}
 
+	namedLauncher := pick.Launcher
+	if route != nil && route.Launcher != "" {
+		namedLauncher = route.Launcher
+	}
+	shouldPromote := err == nil && !s.keepTitle && (routePromote || autoFollowUpPromote)
 	a.finishStart(ctx, run, chatTitle, s, err, func() {
-		a.tellLauncher(ctx, run, pick.Launcher, s.launcher)
-		if err == nil && autoFollowUpPromote {
+		if s.fallbackFrom != "" {
+			a.tellRouteFallback(ctx, run, s.fallbackFrom, s.fallbackTo)
+		} else {
+			a.tellLauncher(ctx, run, namedLauncher, s.launcher)
+		}
+		if shouldPromote {
 			a.promoteSessionUnread(ctx, s.machineID, s.sessionID)
 		}
 	})
+}
+
+// isDirectSessionLocked reports whether r is a direct session (target=session) or shares
+// (MachineID, SessionID) with an earlier direct-session run (including stored records loaded
+// from disk after restart). Caller must hold a.mu.
+func (a *agentRunner) isDirectSessionLocked(r *AgentRun) bool {
+	if r == nil {
+		return false
+	}
+	if r.RouteTarget == agentRouteTargetSession {
+		return true
+	}
+	if r.SessionID == "" {
+		return false
+	}
+	for _, other := range a.runs {
+		if other != nil && other.RouteTarget == agentRouteTargetSession &&
+			other.MachineID == r.MachineID && other.SessionID == r.SessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockedDirectSessionForNonOwnerLocked reports whether run (not sent by the owner) must not
+// continue in prev because prev belongs to a direct session opened by the owner or another sender.
+// Caller must hold a.mu.
+func (a *agentRunner) isBlockedDirectSessionForNonOwnerLocked(run, prev *AgentRun) bool {
+	if run == nil || prev == nil || run.RequestMine {
+		return false
+	}
+	if !a.isDirectSessionLocked(prev) {
+		return false
+	}
+	if run.RouteTarget != agentRouteTargetSession {
+		return true
+	}
+	if prev.RequestMine || prev.SenderJID == "" || run.SenderJID == "" || !a.sameChatID(prev.SenderJID, run.SenderJID) {
+		return true
+	}
+	for _, other := range a.runs {
+		if other != nil && other.SessionID != "" && other.MachineID == prev.MachineID && other.SessionID == prev.SessionID {
+			if other.RequestMine || other.SenderJID == "" || !a.sameChatID(other.SenderJID, run.SenderJID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how string, window time.Duration, now time.Time) (*AgentRun, bool) {
@@ -821,7 +1018,8 @@ func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how strin
 	ok := func(r *AgentRun) bool {
 		return r != nil && r != run && r.SessionID != "" &&
 			a.sameChatID(r.ChatJID, run.ChatJID) &&
-			(run.NamedMachine == "" || r.MachineID == run.NamedMachine)
+			(run.NamedMachine == "" || r.MachineID == run.NamedMachine) &&
+			!a.isBlockedDirectSessionForNonOwnerLocked(run, r)
 	}
 	okQuote := func(r *AgentRun) bool {
 		if !ok(r) {
@@ -840,13 +1038,20 @@ func (a *agentRunner) resumeFromDetailLocked(run *AgentRun, m Message, how strin
 	}
 	if m.ReplyToID != "" {
 		q := m.ReplyToID
-		if prev := a.findLocked(func(r *AgentRun) bool {
-			return okQuote(r) && (r.MessageID == q ||
-				(r.ReplyID != "" && r.ReplyID == q) ||
-				(r.LiveMessageID != "" && r.LiveMessageID == q) ||
-				slices.Contains(r.ReplyIDs, q))
-		}); prev != nil {
-			return a.replacementLocked(prev, okQuote), true
+		if quoted := a.findLocked(func(r *AgentRun) bool {
+			return r != nil && r != run && r.SessionID != "" &&
+				a.sameChatID(r.ChatJID, run.ChatJID) &&
+				(r.MessageID == q ||
+					(r.ReplyID != "" && r.ReplyID == q) ||
+					(r.LiveMessageID != "" && r.LiveMessageID == q) ||
+					slices.Contains(r.ReplyIDs, q))
+		}); quoted != nil {
+			if a.isBlockedDirectSessionForNonOwnerLocked(run, quoted) {
+				return nil, false
+			}
+			if okQuote(quoted) {
+				return a.replacementLocked(quoted, okQuote), true
+			}
 		}
 	}
 	if how == agentContinueChat && run.ChatJID != "" {
@@ -872,6 +1077,10 @@ func (a *agentRunner) replacementLocked(prev *AgentRun, ok func(*AgentRun) bool)
 
 func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat string, s agentStarted, err error, beforeRename func()) {
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if chat != "" {
 		run.Chat = chat
 	}
@@ -880,6 +1089,8 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 	if err != nil {
 		if !stopped {
 			run.State = "failed"
+		} else {
+			run.StopPending = false
 		}
 		run.Error = safeHubMessage(err)
 		if !stopped && run.ChatJID != "" && run.SessionID == "" && run.Replies == 0 {
@@ -899,10 +1110,17 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		run.BackgroundWaitSince = nil
 		run.PendingFallbackBody = ""
 		run.PendingFallbackError = ""
+		if stopped {
+			run.StopPending = true
+		}
 	}
 	var others []*AgentRun
-	if stopped && err == nil && run.EndedAt != nil {
-		others = a.stopOthersLocked(run, *run.EndedAt)
+	if stopped && err == nil {
+		cut := a.now().UTC()
+		if run.EndedAt != nil {
+			cut = *run.EndedAt
+		}
+		others = a.stopOthersLocked(run, cut)
 	}
 	a.mu.Unlock()
 	a.save()
@@ -911,6 +1129,19 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		if err == nil {
 			if _, serr := a.stopAtHub(ctx, s.machineID, s.sessionID); serr != nil {
 				a.logf("whatsapp agent: stop %s once started: %s", run.MessageID, safeHubMessage(serr))
+				// Keep the run stopped (never revert back to running) with StopPending=true
+				// so no answer is ever posted and the owner can send /stop again.
+				if _, nerr := a.replyInChat(ctx, run, waStopErrorText(serr), a.cfg().agentReplySuffix()); nerr != nil && !errors.Is(nerr, errRunInvalidated) {
+					a.logf("whatsapp agent: notify late stop failure for %s: %v", run.MessageID, nerr)
+				}
+			} else {
+				a.mu.Lock()
+				if a.runActiveLocked(run) {
+					run.StopPending = false
+					a.clearStopPendingSameSessionLocked(run.MachineID, run.SessionID)
+				}
+				a.mu.Unlock()
+				a.save()
 			}
 		}
 		a.retireLiveProgress(ctx, run)
@@ -1093,9 +1324,10 @@ func (a *agentRunner) readsAsRequest(body string) bool {
 	}
 	req := false
 	if cfg.agentPrefixOn() {
-		_, _, req = matchDefaultPrefix(stripLeadingMentions(body), cfg)
+		_, _, _, req = matchAgentPrefixDetail(stripLeadingMentions(body), cfg, true)
 	}
-	return req || whatsappAgentStop(Message{Mine: true, Type: "TEXT", Text: body}, suffix)
+	m := Message{Mine: true, Type: "TEXT", Text: body}
+	return req || whatsappAgentStop(m, suffix) || whatsappAgentRoutesList(m, cfg)
 }
 
 type sweepReplySnapshot struct {
@@ -1123,6 +1355,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	defer a.sendMu.Unlock()
 
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return errRunInvalidated
+	}
 	if observed != nil && (!run.isOpen() || run.State != observed.state || run.Replies != observed.replies) {
 		a.mu.Unlock()
 		return nil
@@ -1130,7 +1366,9 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	liveID := run.LiveMessageID
 	canEditLive := a.canEditLiveMessage(run, a.now())
 	chatJID := run.ChatJID
+	accountJID := run.accountJID
 	a.mu.Unlock()
+	sendCtx := withExpectedAccount(ctx, accountJID)
 
 	suffix := a.cfg().agentReplySuffix()
 	chunks := splitWhatsAppReply(text, suffix, whatsappAgentChunkRunes)
@@ -1148,16 +1386,21 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	var sentIDs []string
 	reusedLive := false
 	if len(chunks) == 1 && liveID != "" && canEditLive && a.conn != nil && a.conn.backend != nil && a.conn.backend.IsConnected() {
-		editCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		editCtx, cancel := context.WithTimeout(sendCtx, 20*time.Second)
 		editErr := a.conn.backend.EditText(editCtx, chatJID, liveID, chunks[0])
 		cancel()
 		if editErr == nil {
 			reusedLive = true
 			sentIDs = []string{liveID}
 			if a.conn.store != nil {
-				_ = a.conn.store.ApplyEdit(chatJID, liveID, chunks[0])
+				a.mu.Lock()
+				stillActive := a.runActiveLocked(run)
+				a.mu.Unlock()
+				if stillActive {
+					_ = a.conn.store.ApplyEdit(chatJID, liveID, chunks[0])
+				}
 			}
-		} else if !liveEditCanFallback(editErr) {
+		} else if errors.Is(editErr, errRunInvalidated) || !liveEditCanFallback(editErr) {
 			return editErr
 		} else {
 			a.logf("whatsapp agent: live edit fallback for %s (%v); sending quoted reply instead", run.MessageID, editErr)
@@ -1166,6 +1409,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	if !reusedLive {
 		now := a.now()
 		a.mu.Lock()
+		if !a.runActiveLocked(run) {
+			a.mu.Unlock()
+			return errRunInvalidated
+		}
 		// An automatic failure notice cannot replace an answer that may already have been accepted.
 		if observed != nil && finalState == "failed" && len(run.PendingChunkIDs) > 0 && run.PendingBodyDigest != bodyDigest {
 			a.mu.Unlock()
@@ -1204,6 +1451,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			}
 			msgID := chunkIDs[i]
 			a.mu.Lock()
+			if !a.runActiveLocked(run) {
+				a.mu.Unlock()
+				return errRunInvalidated
+			}
 			a.recordSentIDLocked(chatJID, msgID, a.now())
 			a.mu.Unlock()
 			// Persist the stable stanza ID before WhatsApp can accept the message, so any retry
@@ -1212,15 +1463,18 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 				return fmt.Errorf("persisting the reply identity before sending: %w", err)
 			}
 
-			rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunks[i], &quote)
+			rec, err := a.conn.backend.SendTextWithID(sendCtx, chatJID, msgID, chunks[i], &quote)
 			if err != nil {
 				return err
 			}
 			if rec.ID == "" {
 				rec.ID = msgID
 			}
-			a.recordLocalSent(chatJID, rec, chunks[i], &quote)
 			a.mu.Lock()
+			if !a.runActiveLocked(run) {
+				a.mu.Unlock()
+				return errRunInvalidated
+			}
 			a.recordSentIDLocked(chatJID, rec.ID, a.now())
 			run.PendingSentChunks = i + 1
 			if run.ReplyID == "" {
@@ -1230,6 +1484,7 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 				run.ReplyIDs = append(run.ReplyIDs, rec.ID)
 			}
 			a.mu.Unlock()
+			a.recordLocalSent(chatJID, rec, chunks[i], &quote)
 			if err := a.saveChecked(); err != nil {
 				a.logf("whatsapp agent: persist chunk progress for %s: %v", run.MessageID, err)
 			}
@@ -1239,6 +1494,10 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 
 	nowUTC := a.now().UTC()
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return errRunInvalidated
+	}
 	if reusedLive {
 		run.LiveMessageID, run.LiveCreatedAt, run.LiveDigest, run.LiveUpdatedAt, run.LiveEdits = "", nil, "", nil, 0
 	}
@@ -1325,30 +1584,54 @@ func (a *agentRunner) sendRawQuotedChunksWithIDs(ctx context.Context, run *Agent
 	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
 		return nil, errNotConnected
 	}
+	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return nil, errRunInvalidated
+	}
 	quote := run.quoteMessage()
+	chatJID := run.ChatJID
+	msgIDRef := run.MessageID
+	ephemeral := run.EphemeralExpiration
+	accountJID := run.accountJID
+	a.mu.Unlock()
+	sendCtx := withExpectedAccount(ctx, accountJID)
+
 	if a.conn.store != nil {
-		if m, ok, err := a.conn.store.GetMessage(run.ChatJID, run.MessageID); err == nil && ok {
+		if m, ok, err := a.conn.store.GetMessage(chatJID, msgIDRef); err == nil && ok {
 			if m.EphemeralExpiration == 0 {
-				m.EphemeralExpiration = run.EphemeralExpiration
+				m.EphemeralExpiration = ephemeral
 			}
 			quote = m
 		}
 	}
 	out := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
+		a.mu.Lock()
+		active := a.runActiveLocked(run)
+		a.mu.Unlock()
+		if !active {
+			return out, errRunInvalidated
+		}
 		msgID := ""
 		if i < len(ids) {
 			msgID = ids[i]
 		}
-		rec, err := a.conn.backend.SendTextWithID(ctx, run.ChatJID, msgID, chunk, &quote)
+		rec, err := a.conn.backend.SendTextWithID(sendCtx, chatJID, msgID, chunk, &quote)
 		if err != nil {
 			return out, err
 		}
 		if rec.ID == "" {
 			rec.ID = msgID
 		}
-		a.recordSentID(run.ChatJID, rec.ID)
-		a.recordLocalSent(run.ChatJID, rec, chunk, &quote)
+		a.mu.Lock()
+		stillActive := a.runActiveLocked(run)
+		a.mu.Unlock()
+		if !stillActive {
+			return out, errRunInvalidated
+		}
+		a.recordSentID(chatJID, rec.ID)
+		a.recordLocalSent(chatJID, rec, chunk, &quote)
 		out = append(out, rec.ID)
 	}
 	return out, nil
@@ -1381,6 +1664,10 @@ func (a *agentRunner) recordLocalSent(chatJID string, receipt SendReceipt, text 
 
 func (a *agentRunner) postPendingFallback(ctx context.Context, r *AgentRun, now time.Time) {
 	a.mu.Lock()
+	if !a.runActiveLocked(r) {
+		a.mu.Unlock()
+		return
+	}
 	body := r.PendingFallbackBody
 	finalErr := r.PendingFallbackError
 	if body == "" || (r.PostRetryAt != nil && now.Before(*r.PostRetryAt)) {
@@ -1404,7 +1691,14 @@ func agentPostWait(tries int) time.Duration {
 }
 
 func (a *agentRunner) postFailed(ctx context.Context, run *AgentRun, err error, now time.Time) {
+	if errors.Is(err, errRunInvalidated) {
+		return
+	}
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if errors.Is(err, errNotConnected) && run.isOpen() {
 		wait := agentPostWait(max(run.PostTries, 1))
 		at := now.Add(wait).UTC()
@@ -1450,7 +1744,7 @@ func (a *agentRunner) working(ctx context.Context, run *AgentRun, now time.Time,
 	}
 	defer a.sendMu.Unlock()
 	a.mu.Lock()
-	if !run.isOpen() || run.Working || run.Replies != 0 || run.LiveMessageID != "" ||
+	if !a.runActiveLocked(run) || !run.isOpen() || run.Working || run.Replies != 0 || run.LiveMessageID != "" ||
 		len(run.PendingChunkIDs) > 0 || run.ProgressTries >= agentPostTries ||
 		(run.ProgressRetryAt != nil && now.Before(*run.ProgressRetryAt)) ||
 		a.supersededByNewerRunLocked(run) {
@@ -1482,7 +1776,14 @@ func (a *agentRunner) working(ctx context.Context, run *AgentRun, now time.Time,
 	defer cancel()
 	body := whatsappAgentReply(text, a.cfg().agentReplySuffix())
 	ids, err := a.sendRawQuotedChunksWithIDs(cctx, run, []string{body}, []string{sendID})
+	if errors.Is(err, errRunInvalidated) {
+		return
+	}
 	a.mu.Lock()
+	if !a.runActiveLocked(run) {
+		a.mu.Unlock()
+		return
+	}
 	if err == nil {
 		run.Working = true
 		run.ProgressRetryAt = nil

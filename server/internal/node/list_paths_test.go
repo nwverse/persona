@@ -276,7 +276,7 @@ func TestListPassAssistantChecks(t *testing.T) {
 	n.state.put(sidA, sessionState{Cwd: room})
 
 	// A held lock makes a non-assistant row view only. Keep the external process scan out of the fixture.
-	n.agyOutside.at, n.agyOutside.scan = now.Add(time.Hour), map[string]agyHolder{}
+	n.agyOutside.Seed(now.Add(time.Hour), map[string]agyHolder{})
 	sweep := agyPresenceLockSweep
 	agyPresenceLockSweep = func(paths []string) []agyLockState {
 		states := make([]agyLockState, len(paths))

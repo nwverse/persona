@@ -277,6 +277,9 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	if err != nil {
 		return proto.UndeliveredMessage{}, err
 	}
+	if at, ok := p.Params["hub_input_at"].(string); p.Human && ok {
+		params["hub_input_at"] = at
+	}
 	if !p.Human {
 		delete(params, "migrate_auth_mode")
 	}
@@ -1300,6 +1303,9 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 				if found && !signedOut {
 					now := time.Now().UTC()
 					err = c.updateKeptLocked(sid, mid, func(m *KeptMessage) {
+						// A manual retry is a new attempt. Only the hub can stamp its receipt.
+						m.Params = maps.Clone(m.Params)
+						delete(m.Params, "hub_input_at")
 						m.State, m.At, m.NextAt, m.Attempts, m.OwnerRetry = proto.UndeliveredWaiting, now, now, 0, true
 						m.LookUntil, m.Looks, m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = time.Time{}, 0, false, false, false, false
 						m.WaitAvailable = false

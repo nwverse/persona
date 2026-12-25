@@ -205,6 +205,7 @@ func tuiFallbackLine(line []byte) bool {
 
 // tuiOwnerInputKey carries the client_msg_id of a message a person's own app sent (the hub's recover_owner_input).
 type tuiOwnerInputKey struct{}
+type tuiHubTimeKey struct{}
 
 // Only a task's run (TaskExecution tells the last input's kind, the origin every one's) and the background supervisor
 // are Persona's as a whole. The owner writes in the other supervising roles, so there the sender decides.

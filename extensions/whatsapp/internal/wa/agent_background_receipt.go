@@ -55,7 +55,7 @@ func exactBackgroundInput(items []hubTurnItem, clientID string) bool {
 func (a *agentRunner) waitBackground(ctx context.Context, r *AgentRun, observed sweepReplySnapshot, tr sweepTurnResult, items []hubTurnItem, now time.Time) bool {
 	exact := tr.anchored && tr.namedLaunch && tr.answer == "" && exactBackgroundInput(items, r.ClientMsgID)
 	a.mu.Lock()
-	if r.State != observed.state || r.Replies != observed.replies {
+	if !a.runActiveLocked(r) || r.State != observed.state || r.Replies != observed.replies {
 		a.mu.Unlock()
 		return true
 	}
