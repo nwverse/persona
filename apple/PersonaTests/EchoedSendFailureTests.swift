@@ -765,23 +765,76 @@ extension EchoedSendFailureTests {
         #expect(posts == ([switching.id, switching.id] + (olderArrived ? [] : [older.id])).map { $0.uuidString.lowercased() }, "\(posts)")
     }
 
-    /// Send in the hand-off sheet is a new message: when nobody knows whether the first one went, the sheet says to look first.
-    @Test(arguments: [true, false]) func aHandOffThatMayHaveGoneSaysSo(proxyError: Bool) async throws {
+    /// Refused by the hub in an answer that says nothing of delivery (its rule: a 4xx typed nothing). The words had taken the bubble:
+    /// it is back as refused, nobody is asked, and Resend sends it at once.
+    @Test func aRefusalWithoutAWordOfDeliveryIsOneToo() async throws {
+        let hub = FakeHub(), gate = Gate()
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        let sent = try await sendBehind(model, socket, hub, gate)
+        gate.error = Self.refusal
+        gate.open = true
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let failed = try #require(model.chat(key).pending.first)
+        #expect(failed.refused == true && failed.failure?.contains("sign-in recovery is paused") == true, "\(failed.failure ?? "no reason")")
+        gate.error = nil
+        model.retry(key, failed)
+        try await until { model.chat(key).pending.first?.state == .sent }
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts.count == 2 && posts.first == sent.id.uuidString.lowercased() && Set(posts).count == 2, "\(posts)")
+        #expect(hub.sent("GET", op(sent.id)).isEmpty)
+    }
+
+    /// The same answer to a message that had left before without one: the first try may have gone, so it keeps its id.
+    @Test func aRefusalAfterATryWithoutAnAnswerKeepsTheID() async throws {
         let hub = FakeHub(), gate = Gate()
         gate.open = true
-        gate.error = proxyError ? APIError(status: 520, message: "Web server returned an unknown error") : Self.noAnswer
+        gate.error = Self.refusal
+        let (model, _) = try await connected(hub, gate)
+        defer { finish(model) }
+        let sent = unanswered("继续")
+        model.chat(key).pending = [sent]
+        model.flushOutbox()
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let failed = try #require(model.chat(key).pending.first)
+        #expect(failed.state == .failed && failed.refused != true)
+        gate.error = nil
+        model.retry(key, failed)
+        try await until { model.chat(key).pending.first?.state == .sent }
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts == [sent.id, sent.id].map { $0.uuidString.lowercased() }, "\(posts)")
+    }
+
+    nonisolated private static let refusal = APIError(status: 409, message: "Automatic sign-in recovery is paused", fields: ["code": "runtime_error"])
+
+    /// Send in the hand-off sheet is a new message: when nobody knows whether the first one went, the sheet says to look first.
+    /// A refusal keeps its own reason.
+    @Test(arguments: ["no answer", "a proxy's error", "a refusal"]) func aHandOffThatMayHaveGoneSaysSo(end: String) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        gate.error = switch end {
+        case "no answer": Self.noAnswer
+        case "a refusal": Self.refusal
+        default: APIError(status: 520, message: "Web server returned an unknown error")
+        }
         let (model, _) = try await connected(hub, gate)
         defer { finish(model) }
         var result: InboxHandOffModel.AgentSendResult?
         let sending = Task { @MainActor in result = await model.sendForHandOff(key, text: "继续") }
         defer { sending.cancel() }
-        try await until { model.chat(key).pending.first?.state == (proxyError ? .failed : .waiting) }
-        if !proxyError {
+        try await until { model.chat(key).pending.first?.state == (end == "no answer" ? .waiting : .failed) }
+        if end == "no answer" {
             try #require(model.chat(key).pending.first?.state == .waiting)
             model.chat(key).pending[0].stalledSince = Date.now.addingTimeInterval(-OutboxWait.connectedLimit)
             model.flushOutbox()
         }
         try await until { result != nil }
-        #expect(try #require(result).delivered == false && result?.error == AppModel.mayHaveArrived, "\(result?.error ?? "nothing")")
+        let told = try #require(result)
+        #expect(!told.delivered)
+        if end == "a refusal" {
+            #expect(told.error?.contains("sign-in recovery is paused") == true, "\(told.error ?? "nothing")")
+        } else {
+            #expect(told.error == AppModel.mayHaveArrived, "\(told.error ?? "nothing")")
+        }
     }
 }

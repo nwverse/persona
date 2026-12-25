@@ -63,6 +63,8 @@ extension AppModel {
                 store.pending[j].stalledSince = nil
             }
             toast = Toast(reason, style: .error)
+        } else if wait.gaveUp, store.pending[i].dispatched == true, store.pending[i].failure == nil {
+            store.pending[i].failure = Self.mayHaveArrived // for the hand-off sheet, where sending again is a new message
         }
         if wait.outcome == .sent { _ = completeInboxHandOff(key, store.pending[i]) }
         if wait.outcome == .sent, store.pending[i].wordsSeen == true { store.settleSeen(id) } // its copy is in the chat

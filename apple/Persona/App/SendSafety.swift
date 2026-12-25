@@ -229,6 +229,7 @@ extension AppModel {
         let receiptKey = SendReceipt.Key(group: key.group, kind: .message, id: msg.id.uuidString)
         sendReceipts.expect(receiptKey, target: .session(machineID: key.machineID, sessionID: key.sessionID))
         defer { sendReceipts.forget(receiptKey) }
+        var tries = msg.dispatched == false ? 0 : 1
         do {
             // The message's id is its op id too (docs/protocol/protocol.md「Operation receipts」): however often it arrives, the hub
             // types it once. Through a short drop (a hub restart) it keeps trying with that id instead of going to
@@ -241,7 +242,8 @@ extension AppModel {
             #endif
             let effectiveClearDraft = clearDraft ?? msg.editClearDraft
             let reply = try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
-                try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
+                tries += 1
+                return try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
                                         clientMsgID: msg.id.uuidString, clearDraft: effectiveClearDraft, via: msg.via, opID: msg.id,
                                         holdsAgentMessages: holds, waitForEffort: session.agent == "claude", steer: delivery.steer,
                                         editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID)
@@ -296,8 +298,11 @@ extension AppModel {
             })
             return .failed
         } catch {
-            if (error as? APIError)?.fields["delivered"] == "none" { markRefused(key, msg.id, code: (error as? APIError)?.code) } // a dialog open, say
-            noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
+            // A dialog open, say. Without a word of delivery only on the first try: an earlier one without an answer may have gone.
+            if (error as? APIError)?.fields["delivered"] == "none" || tries == 1 && error.typedNothing {
+                markRefused(key, msg.id, code: (error as? APIError)?.code)
+            }
+            noteFailure(key, msg.id, InboxHandOffModel.mayHaveGone(error) ? Self.mayHaveArrived : error.shown ?? error.localizedDescription)
             show(error)
             return .failed
         }
@@ -655,5 +660,19 @@ extension View {
                  ? String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Clear it on the computer and send?")
                  : String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Deal with it on the computer, then tap the exclamation mark next to your message to resend."))
         }
+    }
+}
+
+private extension Error {
+    /// A send that ended so typed nothing, though it says nothing of delivery: a 4xx, by the hub's own rule (`ConvergeSendResult`;
+    /// 408 is no answer), or a certificate this phone did not take, when nothing left it.
+    var typedNothing: Bool {
+        if let api = self as? APIError {
+            return api.fields["delivered"] == nil && (400..<500).contains(api.status) && api.status != 408
+        }
+        let error = self as NSError
+        return error.domain == NSURLErrorDomain
+            && [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot,
+                NSURLErrorServerCertificateNotYetValid].contains(error.code)
     }
 }

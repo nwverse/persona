@@ -600,7 +600,7 @@ final class InboxHandOffModel {
     /// hub unable to keep its receipt), the hub's pending or unknown receipt, or an answer saying so (`assistant_in_doubt`,
     /// `delivered: unknown` or `yes`, the node lost without `delivered: none`). The sheet says to look first, and the same
     /// ask again is the same hand-off.
-    private static func mayHaveGone(_ error: Error) -> Bool {
+    static func mayHaveGone(_ error: Error) -> Bool {
         if error is InDoubt { return true }
         if error.isCancellation { return false }
         if (error as? URLError)?.code == .networkConnectionLost || error.isTimeout { return true }
@@ -687,7 +687,7 @@ extension AppModel {
         if outcome == .kept { return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true) }
         // Only a bubble that failed says so. Without one, or with one that waits, the message is in the chat or the hub is being
         // asked: reported as failed, it was sent again.
-        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id && $0.state == .failed }) { return handOffFailed(failed) }
+        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id && $0.state == .failed }) { return .failed(failed.failure) }
         return await waitForHandOffDelivery(key, msg)
     }
 
@@ -722,7 +722,7 @@ extension AppModel {
                     // model is captured here; deletion below still ends the wait.
                     try? await Task.sleep(for: .milliseconds(250))
                     continue
-                case .failed: return handOffFailed(current)
+                case .failed: return .failed(current.failure)
                 case .sending, .waiting: break
                 }
             } else if echoed[key]?.contains(where: { $0.id == tracked.id }) == true {
@@ -742,12 +742,6 @@ extension AppModel {
     private func settledByItsCopy(_ key: SessionKey, _ msg: PendingMessage) -> Bool {
         let store = chat(key)
         return store.writtenAt[msg.id.uuidString] != nil || store.items.contains { PendingMessage.arrived(msg, as: $0) }
-    }
-
-    /// Send in the sheet is a new message. One whose request left and was not refused (no answer for a minute, a proxy's error)
-    /// may be with the Agent: the sheet says so instead of only that it failed, and the person looks before sending again.
-    private func handOffFailed(_ msg: PendingMessage) -> InboxHandOffModel.AgentSendResult {
-        .failed(msg.refused == true || msg.dispatched == false ? msg.failure : Self.mayHaveArrived)
     }
 
     private func handOffSent(_ key: SessionKey, _ msg: PendingMessage) -> InboxHandOffModel.AgentSendResult {
