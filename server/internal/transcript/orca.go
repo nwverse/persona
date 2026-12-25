@@ -323,7 +323,6 @@ const (
 	orcaCarriedEnd  = "[End of prior conversation context."
 	orcaBriefHead   = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker." // orcahost.DispatchOf reads it on
 	orcaRoomHead    = `You are responding in the shared group "`
-	orcaRoomAs      = `" as "` // on the same line, between the room's name and the bot's
 	orcaRoomOwner   = "Original human instruction"
 )
 
@@ -778,7 +777,7 @@ func orcaMessages(s string) (orcaLine, bool) {
 	if strings.HasPrefix(head, orcaBriefHead) {
 		return orcaSays(OrcaInput{Text: s, From: FromSession}), true // its coordinator's task, with Orca's rules for workers
 	}
-	if strings.HasPrefix(head, orcaRoomHead) && strings.Contains(head, orcaRoomAs) {
+	if strings.HasPrefix(head, orcaRoomHead) {
 		return orcaRoom(after) // one that does not read to its end is still marked (orcaMarks), so nobody's
 	}
 	if orcaCheckRe.MatchString(s) {
