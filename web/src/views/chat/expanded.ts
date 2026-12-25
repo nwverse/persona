@@ -49,31 +49,9 @@ function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_
   }
 }
 
-/** Where the reader is in a summary that is about to mount under another name, for as long as that takes. */
-let drawnTo: { group: string; steps: number; until: number } | undefined;
-const DRAWN_TO_MS = 3_000;
-export const stepsDrawnTo = (key: string | undefined): number =>
-  drawnTo && key !== undefined && Date.now() < drawnTo.until && (key === drawnTo.group || key.startsWith(`${drawnTo.group}:`)) ? drawnTo.steps : 0;
-
-/** A history told anew names its rows otherwise (lib/history-carry.ts): each kept choice under a chat's scope moves to the
- *  name `rename` gives its key, and goes when it gives none; opened ranges by their line numbers. `reader`: how far into
- *  a turn's summary the reader is, drawn at once when it mounts under its new name (work-budget.ts). */
-export function rekeyExpanded(scope: string, rename: (key: string) => string | undefined, renumber: (seq: number) => number | undefined, reader?: { turn: string; steps: number }) {
-  drawnTo = reader && { group: `${scope}work-turn-seg:${reader.turn}`, steps: reader.steps, until: Date.now() + DRAWN_TO_MS };
-  for (const map of [opened, liveOverrides]) {
-    const mine = [...map].filter(([key]) => key.startsWith(scope));
-    for (const [key] of mine) map.delete(key);
-    for (const [key, open] of mine) {
-      const to = rename(key.slice(scope.length));
-      if (to !== undefined) map.set(scope + to, open);
-    }
-  }
-  const ranges = foldRanges.get(scope)?.flatMap(([from, through]): [number, number][] => {
-    const [a, b] = [renumber(from), renumber(through)];
-    return a === undefined || b === undefined ? [] : [[a, b]];
-  });
-  if (ranges) foldRanges.set(scope, ranges);
-}
+/** How many of a summary's steps are drawn at once because the reader is that deep in it, while it mounts under another
+ *  name: set by carry-over.ts. */
+export const drawnTo: { steps?: (key: string | undefined) => number } = {};
 
 export function openFoldRange(scope: string, from: number, through: number) {
   const prev = foldRanges.get(scope) ?? [];
@@ -119,6 +97,8 @@ export function useExpanded(key: string, initial = false): [boolean, (next: bool
 
 /** Manual run overrides for every conversation style: dropped at completion, retained across live remounts. */
 const liveOverrides = new Map<string, boolean>();
+/** All of the reader's choices, for carry-over.ts. */
+export const keptOpen = { choices: [opened, liveOverrides], ranges: foldRanges };
 
 /** Observe the same expansion memory as the header, without owning the live lifecycle. */
 export function useWorkGroupExpansion(key: string | undefined, live: boolean): boolean | undefined {

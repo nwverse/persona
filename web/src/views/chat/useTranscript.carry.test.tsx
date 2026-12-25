@@ -86,7 +86,7 @@ describe("a history told anew while the reader is above the end", () => {
     await answer("before_seq=107", page("h2", told.slice(0, 6), { has_more: false }));
     expect(ids()).toEqual([...told.map((i) => i.id.replace("#0", "")), "late"]);
     expect([shown.replacing, shown.replaceEpoch, shown.hasMore]).toEqual([false, 1, false]);
-    expect(shown.carried).toEqual({ reader: { from: "a2#0", id: "new-a2#0", exact: true }, last: undefined });
+    expect(shown.carried).toMatchObject({ reader: { from: "a2#0", id: "new-a2#0", exact: true }, last: undefined });
     expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true]]);
   });
 

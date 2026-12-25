@@ -205,6 +205,7 @@ import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, Er
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
 import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
+import type { FindCarried } from "../../chat/carry-over";
 import { DIRECTION_CLEAR_FEATURE, useDirectionClear } from "../../chat/useDirectionClear";
 import { useTranscriptWindow } from "../../chat/useTranscriptWindow";
 import type { MessageView } from "../../chat/land-message";
@@ -1856,7 +1857,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     kept.current.place = undefined;
   }, []);
   // After a history told anew: the reader's item under its new name, until its row is drawn and held (`landCarried`).
-  const carriedTo = useRef<{ id?: string; line: string; at: number; rowAt: number; until: number } | null>(null);
+  const carriedTo = useRef<FindCarried | null>(null);
   const cancelNavigation = useCallback((opts?: { keepPlace?: boolean }) => {
     navigation.current++;
     pendingTarget.current = undefined;
@@ -2156,14 +2157,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return ids.length ? ids : undefined;
   };
   const landCarried = useCallback((el: HTMLDivElement) => {
-    const to = carriedTo.current, row = to && chatLineRow(el, to.line);
-    if (!to || !row) return;
+    const to = carriedTo.current?.(el);
+    if (!to) return;
     carriedTo.current = null;
-    if (performance.now() > to.until) return;
-    const item = to.id === undefined ? row : row.querySelector(`[data-items~="${CSS.escape(to.id)}"]`), at = item ? to.at : to.rowAt;
-    land(item ?? row, at);
-    const off = (item ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top - at;
-    if (Math.abs(off) >= 0.5) setScrollTop(el, el.scrollTop + off);
+    if (!to.row) return;
+    land(to.row, to.at);
+    if (Math.abs(to.off) >= 0.5) setScrollTop(el, el.scrollTop + to.off);
     captureReadingAnchor(el); // as many turns as before leave the scroll where it was: no event tells of the new names
   }, [land, setScrollTop, captureReadingAnchor]);
   const settledHistory = useRef<{
@@ -4010,18 +4009,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // Transcript frames and feed entries can insert above the reading row without changing the first seq. Measure
       // the row's offset when either changes. A held jump wins, and the resize observer keeps the same offset as sizes settle.
       const held = !historyRewritten && landing.current;
-      const carried = historyRewritten ? tr.carried?.reader : undefined, was = semanticAnchor.current;
-      const carriedLine = carried && was?.sessionKey === sessionKey && lineOfItem(lines, tr.items, carried.id);
+      const was = semanticAnchor.current, carried = historyRewritten && was?.sessionKey === sessionKey && tr.carried?.place?.(was, lines, tr.items);
       const savedAnchor = readingAnchor.current?.session === sessionKey ? readingAnchor.current : null;
       const anchorRow = savedAnchor && chatLineRow(el, savedAnchor.line);
-      if (carried && was && carriedLine) {
-        // The same item goes where it was. One before it, when the item is gone, starts there, or at the view's top.
-        const inRow = carried.exact && carried.from === was.itemId, at = carried.exact ? was.offset : Math.max(0, was.offset - was.intraOffset);
-        semanticAnchor.current = { sessionKey, segmentId: carriedLine, itemId: carried.id, offset: at, intraOffset: inRow ? was.intraOffset : 0, scrollTop: el.scrollTop };
-        carriedTo.current = {
-          id: inRow || !carried.exact ? carried.id : undefined, line: carriedLine, at, rowAt: inRow ? was.offset - was.intraOffset : at, until: performance.now() + 1500,
-        };
-        pinLineFor(carriedLine);
+      if (carried) {
+        semanticAnchor.current = { ...carried.anchor, scrollTop: el.scrollTop };
+        carriedTo.current = carried.find;
+        pinLineFor(carried.anchor.segmentId);
         restoreSemanticAnchor(el, semanticAnchor.current, { offsetOfLine: (id) => virtualRef.current?.offsetOfLine(id) }, (top) => setScrollTop(el, top));
         landCarried(el);
       } else if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {

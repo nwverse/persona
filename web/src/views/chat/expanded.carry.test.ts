@@ -3,7 +3,8 @@ import { carriedNames, matchItems } from "../../lib/history-carry";
 import { chatLines, exchangeSteps, segmentIdentity } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { workBlocks } from "../../lib/work-groups";
-import { expandedEntries, foldRangesFor, forgetExpanded, openExpanded, openFoldRange, rekeyExpanded } from "./expanded";
+import { expandedEntries, foldRangesFor, forgetExpanded, openExpanded, openFoldRange } from "./expanded";
+import { rekeyExpanded } from "./carry-over";
 
 const SCOPE = "m/s:";
 const at = (seq: number) => new Date(Date.parse("2026-11-28T08:00:00Z") + seq * 1000).toISOString();

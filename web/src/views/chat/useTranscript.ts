@@ -30,16 +30,15 @@ import { endPull, pullKey as gateKeyOf, pullWait, resetPullGatesForTests, startP
 import { archivedNow } from "../../lib/agent-archive-state";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
 
-import { rekeyExpanded } from "./expanded";
-import type { CarriedReader } from "../../lib/history-carry";
+import type { Carried } from "./carry-over";
 
 type ReconcileModule = typeof import("../../lib/transcript-reconcile");
 let cachedReconcile: ReconcileModule["reconcileHistoryTail"] | undefined;
-let cachedCarry: typeof import("../../lib/history-carry") | undefined;
+let cachedCarry: typeof import("./carry-over") | undefined;
 let reconcileLoad: Promise<ReconcileModule | undefined> | undefined;
 
 function loadReconcile(): Promise<ReconcileModule | undefined> {
-  return reconcileLoad ??= Promise.all([import("../../lib/transcript-reconcile"), import("../../lib/history-carry")]).then(
+  return reconcileLoad ??= Promise.all([import("../../lib/transcript-reconcile"), import("./carry-over")]).then(
     ([m, carry]) => {
       cachedReconcile = m.reconcileHistoryTail;
       cachedCarry = carry;
@@ -75,8 +74,6 @@ const LARGE_ITEMS_BATCH_THRESHOLD = 100;
 const MAX_OVERLAP_FRAMES = 64;
 const MAX_OVERLAP_ITEMS = 2048;
 const MAX_OVERLAP_BYTES = 256 * 1024;
-/** How often one history is read back to the reader when it never gets to show (more came than is kept meanwhile). */
-const MAX_READ_BACKS = 3;
 const FOLLOWING_WINDOW_ITEMS = 128;
 const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 
@@ -319,9 +316,8 @@ export interface Transcript {
   liveUpdatedAfterPage?: boolean;
   /** A history rewrite / full-page replacement is currently in flight. */
   replacing?: boolean;
-  /** After a history rewrite: where the reader's item is now (lib/history-carry.ts), and the last item when it only has
-   *  another name (nothing new came in). */
-  carried?: { reader?: CarriedReader; last?: string };
+  /** After a history rewrite: what goes on from the old rows (carry-over.ts). */
+  carried?: Carried;
   loading: boolean;
   /** The hub's first page came or failed: until then a cached page says nothing about what went in since. */
   firstRead: boolean;
@@ -1086,7 +1082,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         const bytes = overlapBytes(b, MAX_OVERLAP_BYTES - pendingBytes + 1);
         if (pendingFrames.length >= MAX_OVERLAP_FRAMES || pendingItemCount + b.length > MAX_OVERLAP_ITEMS || pendingBytes + bytes > MAX_OVERLAP_BYTES) {
           pageHub.invalidThrough = ticket;
-          stopBack?.();
+          back?.stop();
           pendingFrames = [];
           pendingItemCount = 0;
           pendingBytes = 0;
@@ -1879,64 +1875,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       },
     });
 
-    // The rows shown give way to `next`: what the reader was at and had opened goes by the new history's names. Only the
-    // chat itself does this: another view of the session (Background activity) shares what is opened.
-    const carry = (next: Item[]) => {
-      const prev = itemsRef.current;
-      carried.current = undefined;
-      if (!cachedCarry || !reading.current || !prev.length || !next.length) return;
-      const found = cachedCarry.matchItems(prev, next), ids = reading.current?.(), last = next[next.length - 1]!;
-      const names = cachedCarry.carriedNames(prev, found), reader = ids && cachedCarry.carryReader(prev, next, found, ids);
-      rekeyExpanded(`${mid}/${sid}:`, names.key, names.line, reader && cachedCarry.stepsTo(next, reader.id));
-      backs.times = 0;
-      carried.current = {
-        reader,
-        last: [...found.values()].includes(last) ? last.id : undefined,
-      };
-    };
-    let reached: Item[] = []; // the placeholders whose steps came with the page (reachReader)
-    /** A page of a changed history while the reader is above the end. */
-    const awayFrom = (p: ItemsPage) => (replacing.current || Boolean(p.history && history.current && p.history !== history.current)) &&
-      !p.fallback && !p.more_after && Boolean(p.items?.length) && itemsRef.current.length > 0 && (authoritative || everAuthoritative) &&
-      !expandedClear.current && (p.clear_floor_seq === undefined || p.clear_floor_seq === clearFloor.current) && Boolean(reading.current?.()?.length);
-    /** Whether it joins the loaded rows nowhere, so that all of them would go (transcript-reconcile.ts). */
-    const unjoined = (p: ItemsPage) => Boolean(cachedCarry && cachedReconcile && !cachedReconcile({
-      prevItems: itemsRef.current, prevHistory: history.current, prevCommittedToSeq: committedWatermark.current,
-      prevHasMore: hasMoreRef.current, expanded: expanded.current, page: p, pushes: [],
-    }).reconciled);
-    let backs = { history: "", times: 0 }; // how often a history was read back and did not get to show: a busy chat can outrun it
-    let stopBack: (() => void) | undefined;
-    let broughtBack: ItemsPage | undefined;
-    /** The newest page, read back to what the reader looks at when it would take all rows' place. */
-    async function readBack(p: ItemsPage, pageQuery: string, signal: AbortSignal): Promise<ItemsPage> {
-      if (!awayFrom(p)) return p;
-      await loadReconcile();
-      if (signal.aborted || !cachedCarry || !unjoined(p)) return p;
-      const told = p.history ?? "";
-      backs = { history: told, times: backs.history === told ? backs.times + 1 : 1 };
-      if (backs.times > MAX_READ_BACKS) return p;
-      if (!replacing.current) {
-        pendingHistory = told;
-        setReplacing(true);
-      }
-      const stop = new AbortController();
-      stopBack = () => stop.abort();
-      signal.addEventListener("abort", stopBack);
-      const ask = (query: string, asked: AbortSignal) => api<ItemsPage>(`${pageReadKey}/items?${query}`, { signal: asked, dedupe: false });
-      const older = pageQuery.replace(/\bturns=\d+/, `turns=${cachedCarry.OLDER_TURNS}`);
-      try {
-        const back = await cachedCarry.reachReader({
-          prev: () => itemsRef.current, page: p, reading: () => reading.current?.(), opened: expanded.current, signal: stop.signal,
-          older: (before, asked) => ask(`${older}&before_seq=${before}`, asked),
-          range: (from, through, asked) => ask(`from_seq=${from}&through_seq=${through}&lazy_images=1`, asked),
-        });
-        reached = back.opened;
-        return back.page;
-      } finally {
-        signal.removeEventListener("abort", stopBack);
-        stopBack = undefined;
-      }
-    }
+    // A history told anew, for the chat itself: read back to its reader before it takes the old rows' place.
+    let back: ReturnType<NonNullable<typeof cachedCarry>["carryOver"]> | undefined;
+    const carrier = () => back ??= cachedCarry?.carryOver({
+      chat: `${mid}/${sid}`, path: pageReadKey, items: itemsRef, reading, opened: expanded, history, hasMore: hasMoreRef, covered: committedWatermark, replacing,
+      sure: (p) => (authoritative || everAuthoritative) && !expandedClear.current && (p.clear_floor_seq === undefined || p.clear_floor_seq === clearFloor.current),
+      begin: (told) => { pendingHistory = told; setReplacing(true); },
+    });
 
     function commitPage(p: ItemsPage, fromWs = false, ticket?: number) {
       const isFallback = Boolean(p.fallback);
@@ -2089,7 +2034,7 @@ export function useTranscript(mid: string, sid: string, opts: {
             backgroundFoldCacheRef.current = new Map(kept);
             setBackgroundFoldCache(new Map(kept));
           }
-          carry(reconciled.items);
+          carried.current = carrier()?.carry(reconciled.items);
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
           else applyTailBranches(NO_TAIL_BRANCHES);
@@ -2178,14 +2123,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
       const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();
-      for (const { id, seq, fold } of reached.splice(0)) if (fold) expanded.current.set(id, { ...fold, seq });
+      back?.shown();
       if (replacing.current || changed || clearChanged || skips || (replace && !batch.length && !isFallback && itemsRef.current.length > 0)) {
         setReplaceEpoch((n) => n + 1);
       }
       const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
       const visible = active ? keepExpanded(batch) : batch;
-      if (replace && !clearChanged) carry(refreshed([], visible));
-      else carried.current = undefined;
+      carried.current = replace && !clearChanged ? carrier()?.carry(refreshed([], visible)) : undefined;
       setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
       if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
       else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
@@ -2263,9 +2207,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         rewritten(); // Take a fresh snapshot after both conflicting observations.
         return;
       }
-      if (p !== broughtBack && awayFrom(p) && unjoined(p) && !(backs.history === p.history && backs.times >= MAX_READ_BACKS)) {
-        // Another view of the session read it, and only the newest turns. This one reads anew, back to its reader: its
-        // own read is older now.
+      if (carrier()?.missed(p)) { // its own read is older now
         rewritten(p.history);
         return;
       }
@@ -2403,9 +2345,11 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (catchUpSignal && (pageCtl.signal.aborted || p.fallback || !p.items?.length)) return false;
         if (ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
         receivedItems = Boolean(p.items?.length);
-        p = await readBack(p, pageQuery, pageCtl.signal);
+        if (reading.current?.()?.length && (replacing.current || p.history !== history.current)) {
+          await loadReconcile();
+          p = await carrier()?.readBack(p, pageQuery, pageCtl.signal) ?? p;
+        }
         if (dead || version !== pageRequest || ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
-        broughtBack = p;
         publishPageRead(pageReadHubKey, ticket, p);
         if (dead || version !== pageRequest) return false;
         if (p.fallback || emptyConfirmTimer !== undefined) {
