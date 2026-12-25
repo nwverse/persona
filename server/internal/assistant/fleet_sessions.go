@@ -53,10 +53,6 @@ func (s *Service) conversationAttention() *convattention.Component {
 	s.convAttention.CompareAndSwap(nil, assembly.NewConvAttention(s, s, assembly.ConvAttentionPorts{
 		NodeLayer:       s.nodeLayer,
 		PublishSessions: s.publishSessions,
-		SettingsMainRoute: func(ctx context.Context) (session, machine string) {
-			cfg := s.settings(ctx)
-			return cfg.Main, cfg.mainRouteMachine()
-		},
 	}))
 	return s.convAttention.Load()
 }
@@ -692,11 +688,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	profile, shown, via := r.profile, r.sessions, r.marks
 	tagsKnown := r.got || r.seedComplete
 	r.mu.RUnlock()
-	var mainSession, mainMachine string
+	var mainSession, mainMachine string // unknown before the first cached profile: reading it here waits on the store
 	if profile != nil {
 		mainSession, mainMachine = profile.Main, cmp.Or(profile.MainMachineID, profile.MachineID)
-	} else {
-		mainSession, mainMachine = s.conversationAttention().MainRoute()
 	}
 	cutoffs := s.supersededCutoffs(opts...)
 	cutoffMachine := s.canonical(machine)
