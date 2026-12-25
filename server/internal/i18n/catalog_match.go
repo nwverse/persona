@@ -23,3 +23,22 @@ func (m *CatalogMatcher) Key(text string) string {
 	}
 	return ""
 }
+
+// Text is text in l when one of the strings, in any language, words it, its placeholders' values kept as they are; any
+// other text as it is.
+func (m *CatalogMatcher) Text(l Lang, text string) string {
+	x := m.index()
+	for _, i := range x.candidates(text) {
+		t := &x.forms[i]
+		match := t.match(text)
+		if match == nil {
+			continue
+		}
+		args := Args{}
+		for n, name := range t.names {
+			args[name] = Verbatim(match[n+1])
+		}
+		return T(l, t.key, args)
+	}
+	return text
+}

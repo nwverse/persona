@@ -65,6 +65,7 @@ type Fake struct {
 	modes       map[string]string
 	phones      map[string]bool
 	autoRestore any
+	journals    map[string]*Journal // the chats' journals by Orca session id (SetJournal)
 }
 
 // fakeFit is a fit on a terminal: the client that made it and the size the terminal had before the first one.
@@ -260,6 +261,16 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 		return f.status
 	case "agentSession.agents":
 		return Fail{"method_not_found"} // an Orca before 1.4.277 (Handle answers as a newer one)
+	case "agentSession.history", "agentSession.item":
+		session, _ := p["sessionId"].(string)
+		j := f.journals[session]
+		switch {
+		case j == nil:
+			return Fail{"agent_session_identity_required"}
+		case method == "agentSession.item":
+			return j.Item(p)
+		}
+		return j.History(p)
 	case "terminal.getAutoRestoreFit":
 		return map[string]any{"ms": f.autoRestore}
 	case "terminal.resizeForClient", "terminal.restoreFit":
@@ -780,6 +791,13 @@ func validate(method string, p map[string]any) string {
 			}
 		}
 		return ""
+	case "agentSession.item": // strict: Orca refuses a key it does not know here
+		for k := range p {
+			if k != "sessionId" && k != "itemId" {
+				return "Unrecognized key: " + k
+			}
+		}
+		return first(str("sessionId", true), str("itemId", true))
 	case "session.tabs.listAll":
 		return ""
 	case "agentSession.reveal":

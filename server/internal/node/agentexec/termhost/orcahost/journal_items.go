@@ -92,7 +92,10 @@ func (w *itemWriter) add(it proto.Item) {
 	if it.TS.IsZero() {
 		it.TS = w.observed()
 	}
-	if !w.whole {
+	switch {
+	case w.whole:
+		it = transcript.FullItem(it)
+	case it.FullSize == 0: // else its text is cut as a page's already (result)
 		it = transcript.LightItem(it)
 	}
 	w.items = append(w.items, it)
@@ -106,14 +109,10 @@ func (w *itemWriter) notice(text string) {
 
 // message writes a message's words, and the tool calls and results older rows hold as its blocks.
 func (w *itemWriter) message(body orcart.JournalBody) {
-	if body.Role == journalwire.RoleUser {
-		w.userMessage(body)
-		return
-	}
 	for i, block := range body.Blocks {
 		switch block.Type {
 		case journalwire.BlockText:
-			w.words(body.Role, block)
+			w.words(body, block)
 		case journalwire.BlockToolCall:
 			if block.Name == codexAsyncQuestion {
 				continue
@@ -134,12 +133,14 @@ func (w *itemWriter) message(body orcart.JournalBody) {
 // choices in words, as it does in a Codex terminal's chat; as a call it would never get a result.
 const codexAsyncQuestion = "request_user_input_async"
 
-// words is one text block of a message that is not the user's.
-func (w *itemWriter) words(role string, block orcart.JournalBlock) {
+// words is one text block of a message.
+func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	if strings.TrimSpace(block.Text) == "" {
 		return
 	}
-	switch role {
+	switch body.Role {
+	case journalwire.RoleUser:
+		w.userWords(body, block.Text)
 	case journalwire.RoleAssistant:
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: block.Text})
 	case journalwire.RoleReasoning:
@@ -220,6 +221,8 @@ func (w *itemWriter) result(res proto.Item, body orcart.JournalBody) {
 	}
 	res.Text = text
 	switch {
+	case cut && w.whole:
+		res.Text += transcript.ClipNote(max(size, len(text)))
 	case w.whole:
 	case cut:
 		res = transcript.LightOutput(res, max(size, len(text)+1))

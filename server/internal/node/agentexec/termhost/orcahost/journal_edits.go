@@ -144,6 +144,9 @@ func (c fileChange) addTo(o *proto.ToolOutcome) {
 // it diff:["<call id>","<path>"] at the end of the row's id, percent-encoded once for each id it is part of.
 func changeCall(row orcart.JournalItem) journalwire.CallID {
 	const mark = `diff:["`
+	if row.Body.Kind != journalwire.KindDiff {
+		return ""
+	}
 	id := row.ItemID
 	for !strings.Contains(id, mark) {
 		plain, err := url.PathUnescape(id)
@@ -172,10 +175,22 @@ func showsChange(tool string, in callInput) bool {
 	return false
 }
 
+// mayChangeFiles: a call of this tool can have a change of its own beside it. Any tool Persona does not know may.
+func mayChangeFiles(tool string) bool {
+	switch tool {
+	case toolCommand, toolRead, toolGrep, toolGlob, toolList, toolWebSearch, toolWebFetch, toolTodo, toolAgent:
+		return false
+	}
+	return !strings.HasPrefix(tool, "mcp__")
+}
+
+// clippedID marks a row id Orca cut for its length, and with it the call it named.
+const clippedID = "~orca-oversized~"
+
 // callChanges pairs each change in rows with the call that made it: of holds, by the call's place in rows, the changes
 // its card shows, and taken the changes that need no card of their own. A command's change is never on the command,
-// which has a card about something else. A row id too long for Orca to keep whole names no call; there the edit of the
-// same file right before the change is the one that made it.
+// which has a card about something else. Where Orca cut the row's id, the edit of the same file right before the change
+// is the one that made it.
 func callChanges(rows []orcart.JournalItem) (of map[int][]int, taken map[int]bool) {
 	of, taken = map[int][]int{}, map[int]bool{}
 	calls := map[journalwire.CallID]int{}
@@ -187,7 +202,7 @@ func callChanges(rows []orcart.JournalItem) (of map[int][]int, taken map[int]boo
 			continue
 		}
 		at, ok := calls[changeCall(row)]
-		if !ok && i > 0 && rows[i-1].Body.Kind == journalwire.KindToolCall {
+		if !ok && i > 0 && strings.Contains(row.ItemID, clippedID) && rows[i-1].Body.Kind == journalwire.KindToolCall {
 			tool, in := chatCall(rows[i-1].Body.Name, rows[i-1].Body.Input, rows[i-1].Body.MCP)
 			at, ok = i-1, showsChange(tool, in) && in.text("file_path") == row.Body.Path
 		}

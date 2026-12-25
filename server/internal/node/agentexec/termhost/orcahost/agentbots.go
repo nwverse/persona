@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -214,28 +216,93 @@ func agentBotRead(ctx context.Context, c *orcart.Client, sessionID, cursor strin
 		return nil, err
 	}
 	page := &agentBotPageWithFence{BotPage: agents.BotPage{CanSend: true, Working: history.Working,
-		Messages: []agents.Message{}, HasMore: history.HasOlder, NextCursor: history.NextCursor, SessionID: sessionID},
+		Messages: botMessages(history.Items), HasMore: history.HasOlder, NextCursor: history.NextCursor, SessionID: sessionID},
 		Fence: history.Fence}
+	// A bot at work fills a whole page with its steps: go on to what was said before them.
+	for reads := 1; limit > 1 && reads < agentBotReads && page.HasMore && !botSpoke(page.Messages); reads++ {
+		older, err := c.History(ctx, sessionID, page.NextCursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		page.Messages = append(botMessages(older.Items), page.Messages...)
+		page.HasMore, page.NextCursor = older.HasOlder, older.NextCursor
+	}
 	page.RankTimeMs = bound.UpdatedAt
-	for _, item := range history.Items {
-		if item.Body.Kind != "message" || item.ItemID == "" {
-			continue
-		}
-		m := agents.Message{ExternalID: item.ItemID, Role: item.Body.Role, CreateTimeMs: item.ObservedAt, Position: item.Sequence,
-			Blocks: make([]agents.Block, 0, len(item.Body.Blocks))}
-		for _, block := range item.Body.Blocks {
-			m.Blocks = append(m.Blocks, agents.Block{Type: block.Type, Text: block.Text, Name: block.Name, Status: block.State,
-				Summary: block.Summary, Input: block.Input})
-			if block.Type == "tool-result" {
-				m.Blocks[len(m.Blocks)-1].Text = block.Output
-			}
-		}
-		page.Messages = append(page.Messages, m)
-		if item.ObservedAt > page.RankTimeMs {
-			page.RankTimeMs = item.ObservedAt
-		}
+	for _, m := range page.Messages {
+		page.RankTimeMs = max(page.RankTimeMs, m.CreateTimeMs)
 	}
 	return page, nil
+}
+
+// agentBotReads is the most reads one page of a bot's chat takes.
+const agentBotReads = 5
+
+func botSpoke(messages []agents.Message) bool {
+	return slices.ContainsFunc(messages, func(m agents.Message) bool {
+		return slices.ContainsFunc(m.Blocks, func(b agents.Block) bool { return b.Type == journalwire.BlockText })
+	})
+}
+
+// botMessages are a chat's rows as Agents → Bots shows them: what the owner and the bot said, and each step of the bot's
+// work as one line the apps keep closed. Everything else stays in the chat itself: thinking, Orca's notes, and what a
+// schedule, another agent or anyone else but the owner wrote to the bot, which would stand there as the owner's words.
+func botMessages(rows []orcart.JournalItem) []agents.Message {
+	out := []agents.Message{}
+	for _, row := range ownRows(rows) {
+		m := agents.Message{ExternalID: row.ItemID, Role: journalwire.RoleAssistant, CreateTimeMs: row.ObservedAt, Position: row.Sequence}
+		switch body := row.Body; body.Kind {
+		case journalwire.KindMessage:
+			from, source := rowWriter(body)
+			switch {
+			case body.Role == journalwire.RoleUser && from == "" && source == nil && (body.Command == nil || !body.Command.Idle):
+				m.Role, m.Blocks = body.Role, botWords(body)
+			case body.Role == journalwire.RoleAssistant:
+				m.Blocks = botWords(body)
+			}
+		case journalwire.KindToolCall:
+			m.Blocks = []agents.Block{botStep(body.Name, body.Input, body.MCP, string(body.State))}
+		case journalwire.KindDiff:
+			if changeCall(row) == "" { // else the step that made it shows
+				for _, c := range changesOf(body) {
+					m.Blocks = append(m.Blocks, agents.Block{Type: journalwire.BlockToolCall, Name: toolEdit,
+						Status: string(journalwire.CallCompleted), Summary: firstLine(c.path)})
+				}
+			}
+		}
+		if row.ItemID != "" && len(m.Blocks) > 0 {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// botWords are a message's blocks of the kinds every app draws.
+func botWords(body orcart.JournalBody) []agents.Block {
+	var blocks []agents.Block
+	for _, b := range body.Blocks {
+		switch b.Type {
+		case journalwire.BlockText:
+			if strings.TrimSpace(b.Text) != "" {
+				blocks = append(blocks, agents.Block{Type: b.Type, Text: b.Text})
+			}
+		case journalwire.BlockToolCall:
+			if b.Name != codexAsyncQuestion {
+				blocks = append(blocks, botStep(b.Name, b.Input, nil, b.State))
+			}
+		case journalwire.BlockToolResult:
+			blocks = append(blocks, agents.Block{Type: b.Type, Text: b.Output})
+		case journalwire.BlockImage:
+			blocks = append(blocks, agents.Block{Type: "attachment", Name: path.Base(firstOf(b.Path, b.URL))})
+		}
+	}
+	return blocks
+}
+
+// botStep is a tool call in one line: the tool, how far it is, and what it is about.
+func botStep(name string, input journalwire.CallInput, mcp *journalwire.JournalMCP, state string) agents.Block {
+	tool, in := chatCall(name, input, mcp)
+	about := in.text("command", "file_path", "url", "query", "pattern", "description", "prompt", "path")
+	return agents.Block{Type: journalwire.BlockToolCall, Name: tool, Status: state, Summary: firstLine(about)}
 }
 
 func agentBotRPCError(code, message string) *rpc.Error {

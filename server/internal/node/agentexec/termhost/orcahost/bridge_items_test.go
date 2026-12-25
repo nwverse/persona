@@ -1,0 +1,465 @@
+package orcahost
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+const pagedID = "codex_paged"
+
+// pagedChat is a chat whose journal the bridge reads page by page.
+type pagedChat struct {
+	*testing.T
+	fake *orcarttest.Fake
+	j    *orcarttest.Journal
+	b    *Bridge
+}
+
+func newPagedChat(t *testing.T) *pagedChat {
+	c := &pagedChat{T: t, fake: orcarttest.New(t), j: orcarttest.NewJournal("ep-1")}
+	c.fake.SetJournal(pagedID, c.j)
+	c.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, nil, t.Logf)
+	t.Cleanup(func() {
+		if bad := c.fake.Invalid(); len(bad) > 0 {
+			t.Errorf("Orca's schema refused %v", bad)
+		}
+	})
+	return c
+}
+
+// page is the answer to session.items with these params (JSON), as the node gets it.
+func (c *pagedChat) page(params string, args ...any) itemsPage {
+	c.Helper()
+	var p orcaItemsParams
+	if err := json.Unmarshal(fmt.Appendf(nil, params, args...), &p); err != nil {
+		c.Fatal(err)
+	}
+	got, err := c.b.items(c.Context(), pagedID, p)
+	if err != nil {
+		c.Fatalf("%s: %v", fmt.Sprintf(params, args...), err)
+	}
+	raw, _ := json.Marshal(got)
+	var out itemsPage
+	if err := json.Unmarshal(raw, &out); err != nil {
+		c.Fatal(err)
+	}
+	if out.Items == nil || !slices.IsSortedFunc(out.Items, func(a, b proto.Item) int { return a.Seq - b.Seq }) {
+		c.Fatalf("%s: items %+v", fmt.Sprintf(params, args...), out.Items)
+	}
+	return out
+}
+
+// all is the whole chat read at once: what any way of reading it in parts has to come to.
+func (c *pagedChat) all() []proto.Item {
+	return chatItems(rowsOf(c.T, c.j), itemOptions{})
+}
+
+// reader is what an app keeps of a chat: the items by id, in the order of their places.
+type reader struct {
+	items map[string]proto.Item
+	to    int
+}
+
+func (r *reader) take(p itemsPage) {
+	if r.items == nil {
+		r.items = map[string]proto.Item{}
+	}
+	for _, it := range p.Items {
+		r.items[it.ID] = it
+	}
+	r.to = p.ToSeq
+}
+
+func (r *reader) shows() []proto.Item {
+	out := []proto.Item{}
+	for _, it := range r.items {
+		out = append(out, it)
+	}
+	slices.SortFunc(out, func(a, b proto.Item) int { return cmp.Or(a.Seq-b.Seq, itemIndex(a)-itemIndex(b)) })
+	return out
+}
+
+func itemIndex(it proto.Item) int {
+	_, n, _ := strings.Cut(it.ID, "#")
+	i, _ := strconv.Atoi(n)
+	return i
+}
+
+func same(t *testing.T, what string, got, want []proto.Item) {
+	t.Helper()
+	brief := func(items []proto.Item) (out []string) {
+		for _, it := range items {
+			raw, _ := json.Marshal(it)
+			out = append(out, string(raw))
+		}
+		return out
+	}
+	g, w := brief(got), brief(want)
+	if !slices.Equal(g, w) {
+		for i := range max(len(g), len(w)) {
+			if i >= len(g) || i >= len(w) || g[i] != w[i] {
+				t.Fatalf("%s: %d items, want %d; first difference at %d:\n got %.400s\nwant %.400s", what, len(g), len(w), i, strings.Join(g[min(i, len(g)):min(i+1, len(g))], ""),
+					strings.Join(w[min(i, len(w)):min(i+1, len(w))], ""))
+			}
+		}
+	}
+}
+
+// A row written again keeps its place, which may be long before the page the reader has. A catch-up brings it again as
+// it is now, so a call that was running becomes the same call with its result, never a second one.
+func TestCatchUpBringsRowsWrittenAgain(t *testing.T) {
+	c := newPagedChat(t)
+	c.j.Write("u1", said("user", "Run the tests"))
+	c.j.Write("tool:c1", called("c1", "shell", `{"command":"go test ./..."}`, "running"))
+	for i := range 90 { // more than one read back would find
+		c.j.Write(fmt.Sprintf("t%d", i), said("reasoning", fmt.Sprintf("Thought %d", i)))
+	}
+	c.j.Write("a1", said("assistant", "The tests are"))
+	var app reader
+	first := c.page(`{"turns":2}`)
+	app.take(first)
+	if first.ToSeq != 93 || first.History != "orca:ep-1" || first.HasMore == nil || *first.HasMore || first.FromSeq != nil || first.MoreAfter ||
+		first.CommittedToSeq == nil || *first.CommittedToSeq != first.ToSeq {
+		t.Fatalf("newest page %+v", first)
+	}
+	same(t, "the chat", app.shows(), c.all())
+
+	c.j.Write("tool:c1", called("c1", "shell", `{"command":"go test ./..."}`, "completed", ended("ok", 0)))
+	c.j.Write("a1", said("assistant", "The tests are green."))
+	c.j.Write("tool:c2", called("c2", "shell", `{"command":"git status"}`, "running"))
+	next := c.page(`{"after_seq":%d}`, app.to)
+	var ids []string
+	for _, it := range next.Items {
+		ids = append(ids, it.ID)
+	}
+	if want := []string{"2#0", "2#1", "93#0", "96#0"}; !slices.Equal(ids, want) {
+		t.Fatalf("a catch-up brings %v, want %v", ids, want)
+	}
+	if next.FromSeq == nil || *next.FromSeq != 93 || next.ToSeq != 96 || next.MoreAfter || next.HasMore != nil || *next.CommittedToSeq != 96 {
+		t.Fatalf("catch-up %+v", next)
+	}
+	app.take(next)
+	same(t, "after the catch-up", app.shows(), c.all())
+	calls := 0
+	for _, it := range app.shows() {
+		if it.ToolUseID == "c1" && it.Kind == proto.KindToolUse {
+			calls++
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("the command shows %d times", calls)
+	}
+	if again := c.page(`{"after_seq":%d}`, app.to); len(again.Items) != 0 || again.ToSeq != 96 || again.MoreAfter {
+		t.Fatalf("nothing new %+v", again)
+	}
+}
+
+// The change an edit made is a row of its own, written after the call and maybe after the reader has it. Whichever of
+// the two a catch-up brings, the app ends with one card that has both.
+func TestCatchUpKeepsAChangeOnItsCall(t *testing.T) {
+	const file = "/w/app/main.go"
+	edit := func(state string, more ...body) body {
+		return called("c1", "edit_file", `{"file_path":"/w/app/main.go","old_string":"80","new_string":"8080"}`, state, more...)
+	}
+	c := newPagedChat(t)
+	var app reader
+	c.j.Write("u1", said("user", "Change the port"))
+	app.take(c.page(`{"limit":50}`))
+	for _, write := range []func(){
+		func() { c.j.Write("tool:c1", edit("running")) },
+		func() { c.j.Write("tool:c1", edit("completed", body{"output": "{}"})) },
+		func() { c.j.Write(changeID("c1", file), changed(file, acpDiff)) },
+		func() { c.j.Write("a1", said("assistant", "Changed.")) },
+		func() { c.j.Write("tool:c1", edit("completed", body{"output": "done"})) },
+		func() { c.j.Write(changeID("c1", file), changed(file, acpDiff)) },
+	} {
+		write()
+		app.take(c.page(`{"after_seq":%d}`, app.to))
+		same(t, "the chat", app.shows(), c.all())
+	}
+	got := app.shows()
+	if len(got) != 4 || got[2].Text != "done" || got[2].Outcome.Patch != hunk {
+		t.Fatalf("the edit %+v", got)
+	}
+}
+
+// longChat writes n exchanges of every kind of row a chat has: words, commands, edits with their changes, a subagent's
+// rows, Orca's own.
+func longChat(j *orcarttest.Journal, n int) {
+	for i := range n {
+		file := fmt.Sprintf("/w/app/f%d.go", i)
+		id := func(s string) string { return fmt.Sprintf("%s%d", s, i) }
+		j.Write(id("u"), said("user", id("Task ")))
+		j.Write(id("turn"), body{"kind": "turn", "state": "running"})
+		j.Write(id("r"), said("reasoning", "Let me look."))
+		j.Write("tool:"+id("c"), called(id("c"), "execute", `{"command":"ls"}`, "running"))
+		j.WriteAs("agent-1", id("x"), said("assistant", "A subagent's words"))
+		j.Write("tool:"+id("c"), called(id("c"), "execute", `{"command":"ls"}`, "completed", ended("a b c", 0)))
+		j.Pass(i % 4)
+		j.Write("tool:"+id("e"), called(id("e"), "edit_file", fmt.Sprintf(`{"file_path":%q,"old_string":"80","new_string":"8080"}`, file), "completed"))
+		j.Write(changeID(id("e"), file), changed(file, acpDiff))
+		j.Write(id("s"), status("bot-context", nil))
+		j.Write(id("a"), said("assistant", id("Done ")))
+	}
+}
+
+// Reading back page by page, by items or by exchanges, comes to the whole chat: every item once, no change away from
+// its call, whatever the size of a page.
+func TestPagesBackMeet(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 60) // 540 rows: three of Orca's pages
+	want := c.all()
+	if len(want) != 60*7 {
+		t.Fatalf("%d items", len(want))
+	}
+	for _, size := range []string{`"limit":1`, `"limit":2`, `"limit":3`, `"limit":50`, `"limit":500`, `"turns":1`, `"turns":2`, `"turns":25`, `"turns":500`} {
+		var got []proto.Item
+		page := c.page(`{%s}`, size)
+		for reads := 0; ; reads++ {
+			got = append(page.Items, got...)
+			if !*page.HasMore {
+				break
+			}
+			if len(page.Items) == 0 || reads > 500 {
+				t.Fatalf("%s: a page of %d items with more to come after %d reads", size, len(page.Items), reads)
+			}
+			page = c.page(`{%s,"before_seq":%d}`, size, page.Items[0].Seq)
+		}
+		same(t, size, got, want)
+	}
+}
+
+// A page of exchanges starts with a question, however many rows its answers took.
+func TestPageOfWholeExchanges(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 3)
+	c.j.Write("q1", said("user", "First question"))
+	for i := range 450 {
+		c.j.Write(fmt.Sprintf("w%d", i), called(fmt.Sprintf("w%d", i), "shell", `{"command":"ls"}`, "completed", ended("", 0)))
+	}
+	c.j.Write("q2", said("user", "Second question"))
+	c.j.Write("done", said("assistant", "Yes."))
+	page := c.page(`{"turns":2}`)
+	if len(page.Items) != 1+900+2 || page.Items[0].Text != "First question" || !*page.HasMore {
+		t.Fatalf("%d items from %q, more %v", len(page.Items), page.Items[0].Text, *page.HasMore)
+	}
+	if page := c.page(`{"turns":1,"before_seq":%d}`, page.Items[0].Seq); len(page.Items) != 7 || page.Items[0].Text != "Task 2" || page.CommittedToSeq != nil {
+		t.Fatalf("the page before: %+v", page)
+	}
+	reads := c.fake.Count("agentSession.history")
+	if page := c.page(`{"limit":1}`); len(page.Items) != 1 || page.Items[0].Text != "Yes." || c.fake.Count("agentSession.history") != reads+1 {
+		t.Fatalf("a look at the end: %+v after %d reads", page.Items, c.fake.Count("agentSession.history")-reads)
+	}
+}
+
+// A fold a reader opens gives what was folded, a change whose row lies just past it included, and a long one in parts.
+func TestStretchOpensAFold(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 4)
+	whole := c.page(`{"turns":4}`).Items
+	folds := 0
+	for _, it := range transcript.FoldWork(whole) {
+		if it.Fold == nil {
+			continue
+		}
+		folds++
+		got := c.page(`{"from_seq":%d,"through_seq":%d}`, it.Seq, it.Fold.ThroughSeq)
+		if got.More == nil || *got.More || got.History != "orca:ep-1" {
+			t.Fatalf("stretch %+v", got)
+		}
+		same(t, "a fold", got.Items, slices.DeleteFunc(slices.Clone(whole), func(w proto.Item) bool { return w.Seq < it.Seq || w.Seq > it.Fold.ThroughSeq }))
+	}
+	if folds != 4 {
+		t.Fatalf("%d folds", folds)
+	}
+
+	long := newPagedChat(t)
+	longChat(long.j, 200)
+	want := long.all()
+	var got []proto.Item
+	for from, reads := 1, 0; ; reads++ {
+		page := long.page(`{"from_seq":%d,"through_seq":%d}`, from, 1_000_000)
+		if got = append(got, page.Items...); !*page.More {
+			break
+		}
+		if len(page.Items) < 500 || reads > 10 {
+			t.Fatalf("part %d has %d items", reads, len(page.Items))
+		}
+		from = page.ToSeq + 1
+	}
+	same(t, "a long stretch", got, want)
+}
+
+// Orca keeps what happened in a chat for a day. A reader away for longer still gets what it missed, in parts, with the
+// call it last saw running; and a chat is read from its start the same way.
+func TestCatchUpAfterOrcaForgot(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 5)
+	c.j.Write("tool:late", called("late", "shell", `{"command":"make"}`, "running"))
+	var app reader
+	app.take(c.page(`{"limit":500}`))
+	c.j.Write("tool:late", called("late", "shell", `{"command":"make"}`, "completed", ended("built", 0)))
+	longChat2 := func() {
+		for i := range 700 {
+			c.j.Write(fmt.Sprintf("m%d", i), said("assistant", fmt.Sprintf("Message %d", i)))
+		}
+	}
+	longChat2()
+	c.j.Pass(3000) // a long reply writes its row again and again
+	c.j.Write("last", said("assistant", "The last words."))
+	c.j.Forget()
+	parts := func(r *reader) (n int) {
+		for {
+			page := c.page(`{"after_seq":%d}`, r.to)
+			if r.take(page); !page.MoreAfter {
+				return n
+			}
+			if n++; n > 10 || len(page.Items) == 0 {
+				t.Fatalf("part %d has %d items", n, len(page.Items))
+			}
+		}
+	}
+	if n := parts(&app); n != 1 {
+		t.Errorf("%d parts before the last", n)
+	}
+	same(t, "after a day away", app.shows(), c.all())
+	var fresh reader
+	parts(&fresh)
+	same(t, "read from its start", fresh.shows(), c.all())
+}
+
+// What a reader missed comes in parts of about 500 items, and each part goes on where the one before ended.
+func TestLongCatchUpComesInParts(t *testing.T) {
+	c := newPagedChat(t)
+	c.j.Write("tool:c0", called("c0", "shell", `{"command":"make"}`, "running"))
+	var app reader
+	app.take(c.page(`{"turns":2}`))
+	longChat(c.j, 190)
+	c.j.Write("tool:c0", called("c0", "shell", `{"command":"make"}`, "completed", ended("built", 0)))
+	for parts := 1; ; parts++ {
+		page := c.page(`{"after_seq":%d}`, app.to)
+		app.take(page)
+		if !page.MoreAfter {
+			if parts != 3 {
+				t.Errorf("%d parts", parts)
+			}
+			break
+		}
+		if last := page.Items[len(page.Items)-1]; page.ToSeq != last.Seq || len(page.Items) > 520 || parts > 5 {
+			t.Fatalf("part %d: %d items to %d, the last at %d", parts, len(page.Items), page.ToSeq, last.Seq)
+		}
+	}
+	same(t, "all of it", app.shows(), c.all())
+}
+
+// A rewind starts another history under the same places; one that comes between two reads of a page is read again.
+func TestRewoundChatIsAnotherHistory(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 40)
+	before := c.page(`{"turns":1}`)
+	rewound := false
+	c.fake.Handle("agentSession.history", func(p orcarttest.Params) any {
+		if p["direction"] == "before" && !rewound {
+			rewound = true
+			c.j.Rewind("u39", "ep-2")
+		}
+		return c.j.History(p)
+	})
+	page := c.page(`{"turns":30}`)
+	if !rewound || page.History != "orca:ep-2" || page.History == before.History {
+		t.Fatalf("history %q after %q", page.History, before.History)
+	}
+	want := c.all()
+	same(t, "the rewound chat", page.Items, want[len(want)-30*7:])
+	if gone := c.page(`{"after_seq":%d}`, before.ToSeq); len(gone.Items) != 0 || gone.ToSeq >= before.ToSeq || gone.History != "orca:ep-2" {
+		t.Fatalf("a catch-up from the old history %+v", gone)
+	}
+}
+
+// session.item is an item whole: a page has the first of a long text, and Orca itself only gives 16 KiB of an output
+// or a change unless it is asked for that row alone.
+func TestItemWhole(t *testing.T) {
+	c := newPagedChat(t)
+	long := strings.Repeat("a line of the output\n", 3000) // 63,000 bytes
+	reply := strings.Repeat("A long reply. ", 6000)        // 84,000 bytes
+	patch := "@@ -0,0 +1,2000 @@" + strings.Repeat("\n+a new line", 2000)
+	c.j.Write("tool:c1", called("c1", "shell", `{"command":"cat big"}`, "completed", ended(long, 0)))
+	c.j.Write("a1", said("assistant", reply))
+	c.j.Write("tool:c2", called("c2", "apply_edits", `{}`, "completed"))
+	c.j.Write(changeID("c2", "/w/new.go"), changed("/w/new.go", patch))
+	page := c.page(`{"limit":10}`)
+	item := func(id string) proto.Item {
+		t.Helper()
+		got, err := c.b.item(t.Context(), pagedID, id)
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		return got.(proto.Item)
+	}
+	if cut := page.Items[1]; cut.FullSize != len(long) || len(cut.Text) > 5000 {
+		t.Fatalf("on the page: %d of %d bytes", len(cut.Text), cut.FullSize)
+	}
+	if got := item("1#1"); got.Text != long || got.ToolUseID != "c1" || got.FullSize != 0 {
+		t.Errorf("the output has %d bytes", len(got.Text))
+	}
+	if got := item("2#0"); got.Text != reply {
+		t.Errorf("the reply has %d bytes", len(got.Text))
+	}
+	if got := item("3#1"); got.Outcome == nil || len(got.Outcome.Files) != 1 || got.Outcome.Files[0].Adds != 2000 {
+		t.Errorf("the change %+v", got.Outcome)
+	}
+	for _, id := range []string{"1#7", "9#0", "0#0", "x", ""} {
+		var refused *rpc.Error
+		if got, err := c.b.item(t.Context(), pagedID, id); !errors.As(err, &refused) || refused.Code != "not_found" {
+			t.Errorf("item %q: %v, %v", id, got, err)
+		}
+	}
+	c.fake.Lack("agentSession.item") // an Orca before 1.4.272
+	if got := item("1#1"); got.Text != long[:16<<10]+transcript.ClipNote(len(long)) {
+		t.Errorf("without agentSession.item: %d bytes, ending %q", len(got.Text), got.Text[len(got.Text)-60:])
+	}
+}
+
+// Agents → Bots: what the owner and the bot said, and its steps as closed lines; nothing the clients would print raw.
+func TestBotMessagesAreWordsAndSteps(t *testing.T) {
+	c := newPagedChat(t)
+	c.j.Write("u1", said("user", "Change the port"))
+	c.j.Write("run", func() body {
+		b := said("user", "Write the digest")
+		b["origin"] = "automation-run"
+		return b
+	}())
+	c.j.Write("r1", said("reasoning", "Hm."))
+	c.j.Write("tool:c1", called("c1", "execute", `{"command":"npm test"}`, "completed", ended("ok", 0)))
+	c.j.Write("tool:c2", called("c2", "edit_file", `{"file_path":"/w/app/main.go","old_string":"80","new_string":"8080"}`, "failed"))
+	c.j.Write(changeID("c2", "/w/app/main.go"), changed("/w/app/main.go", acpDiff))
+	c.j.Write("d1", changed("new.go", hunk))
+	c.j.WriteAs("agent-1", "x", said("assistant", "A subagent's words"))
+	c.j.Write("s1", status("compaction", nil))
+	c.j.Write("b1", system(body{"type": "text", "text": "x"}, body{"type": "background-task", "taskId": "t", "kind": "command", "state": "done", "label": "make"}))
+	c.j.Write("pic", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "text", "text": "Like this"}, body{"type": "image-ref", "path": "/home/example/shot.png"}}})
+	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done."}, body{"type": "chart", "spec": body{}}}})
+	var got []string
+	for _, m := range botMessages(rowsOf(t, c.j)) {
+		for _, b := range m.Blocks {
+			got = append(got, strings.Join([]string{m.ExternalID, m.Role, b.Type, b.Name, b.Status, b.Summary, b.Text}, "|"))
+		}
+	}
+	want := []string{"u1|user|text||||Change the port", "tool:c1|assistant|tool-call|Bash|completed|npm test|", "tool:c2|assistant|tool-call|Edit|failed|/w/app/main.go|",
+		"d1|assistant|tool-call|Edit|completed|new.go|", "pic|user|text||||Like this", "pic|user|attachment|shot.png|||", "a1|assistant|text||||Done."}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("messages\n %s\nwant\n %s", strings.Join(got, "\n "), strings.Join(want, "\n "))
+	}
+}

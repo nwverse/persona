@@ -27,6 +27,24 @@ func LightOutput(it proto.Item, total int) proto.Item {
 	return it
 }
 
+// FullItem is an item as "View full text" shows it: its text whole, up to what a transcript's reader keeps of one.
+func FullItem(it proto.Item) proto.Item {
+	it.Text = clip(it.Text)
+	return it
+}
+
+// TaskNotice is the notice of a background task a runtime keeps in its own record, as a transcript's task notification
+// becomes one: n's title cut to a line (the whole of it is the detail when n has none) and the line the hub words in the
+// reader's language from n's kind and status.
+func TaskNotice(n proto.TaskNote) proto.Item {
+	title := strings.TrimSpace(n.Title)
+	if n.Title = oneLine(title, noteTitleLen); n.Detail == "" && n.Title != title {
+		n.Detail = title
+	}
+	n.Detail = clip(n.Detail)
+	return proto.Item{Role: "system", Kind: proto.KindNotice, Text: noteText(&n), Task: &n}
+}
+
 // OutputTail is the end of a tool's whole output (ToolOutcome.Tail), "" when a page carries all of it.
 func OutputTail(text string) string { return outputTail(text) }
 

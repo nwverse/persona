@@ -542,6 +542,9 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revisio
 		if o.Model != "" {
 			row.Model = o.Model
 		}
+		if row.Transcript == "" { // a Claude chat's come from its transcript, which has them first
+			row.ContextTokens, row.ContextWindow = proto.Tokens32(o.ContextTokens), proto.Tokens32(o.ContextWindow)
+		}
 	}
 	return row
 }
@@ -932,6 +935,8 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	switch method {
 	case "session.items": // a chat whose content is not a transcript here, or a Claude chat's before its file is written
 		return b.items(ctx, orca, p.orcaItemsParams)
+	case "session.item": // an item of one, whose text its page cut
+		return b.item(ctx, orca, p.ItemID)
 	case "session.send":
 		if closed { // closed in Orca: opened there again first, so the message goes to the chat and not to a terminal
 			if err = b.reopen(ctx, orca); err != nil {

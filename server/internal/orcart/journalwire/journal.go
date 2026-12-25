@@ -11,7 +11,7 @@ import (
 	"errors"
 )
 
-// The kinds of a row (JournalBody.Kind) Persona reads. Orca writes others (turns, prompts, its own bookkeeping).
+// The kinds of a row (JournalBody.Kind) Persona reads. Orca writes others: turns, prompts (cards), more bookkeeping.
 const (
 	KindMessage   = "message"
 	KindToolCall  = "tool-call"
@@ -37,6 +37,7 @@ const (
 	BlockToolResult = "tool-result"
 	BlockTask       = "background-task"
 	BlockSubagent   = "subagent"
+	BlockImage      = "image-ref"
 )
 
 // CallState is how far a tool call is.
@@ -160,8 +161,10 @@ type JournalBody struct {
 	// Changes of a bot's items.
 	Entries []JournalItemChange `json:"entries,omitempty"`
 
-	// An agent the chat's own agent set to work in a terminal or chat of its own, and its task.
+	// An agent the chat's own agent set to work in a terminal or chat of its own (Worker; older versions name only its
+	// provider, Agent), and its task.
 	Task   string         `json:"task,omitempty"`
+	Agent  string         `json:"agent,omitempty"`
 	Worker *JournalWorker `json:"worker,omitempty"`
 }
 
@@ -178,12 +181,12 @@ type JournalBlock struct {
 	CallID  CallID    `json:"callId,omitempty"`
 	IsError bool      `json:"isError,omitempty"`
 
-	// A picture (image-ref): a file on this computer or an address.
+	// A picture: a file on this computer or an address.
 	Path string `json:"path,omitempty"`
 	URL  string `json:"url,omitempty"`
 
-	// A background task (TaskID, TaskKind) or a subagent (Subagent, AgentType, LastMessage): what it is called, how far
-	// it is, and the call that started it.
+	// A background task (TaskID, TaskKind) or a subagent (Subagent, LastMessage): what it is called, how far it is, the
+	// call that started it, and what it came to (Summary; Failure when it failed).
 	State       string   `json:"state,omitempty"`
 	Summary     string   `json:"summary,omitempty"`
 	TaskID      TaskID   `json:"taskId,omitempty"`
@@ -193,7 +196,6 @@ type JournalBlock struct {
 	OutputFile  string   `json:"outputFile,omitempty"`
 	Failure     string   `json:"error,omitempty"`
 	Subagent    AgentID  `json:"id,omitempty"`
-	AgentType   string   `json:"agentType,omitempty"`
 	LastMessage string   `json:"lastMessage,omitempty"`
 }
 
@@ -216,6 +218,20 @@ const (
 	AgentCompleted = "completed"
 	AgentFailed    = "failed"
 	AgentStopped   = "stopped"
+)
+
+// What a status row is about (JournalBody.Presentation), of the ones Persona shows. The rest is Orca's bookkeeping (what
+// it told a bot, a tidy-up, an offer to connect an app).
+const (
+	NoteCompaction  = "compaction"
+	NoteRunResult   = "automation-result"
+	NoteMemory      = "bot-memory-updated"
+	NoteAgentSwitch = "harness-switched"
+	NoteBotRequest  = "bot-request"
+	NoteSentRequest = "sent-session-request"
+	NoteTooLarge    = "history-item-too-large"
+	NoteRepaired    = "history-repaired"
+	NoteNewHome     = "continued-in-new-home"
 )
 
 // JournalText is a text Orca may have cut: its first bytes, its whole size, and whether something is missing.
