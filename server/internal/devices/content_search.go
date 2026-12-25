@@ -198,6 +198,9 @@ type contentSearchReply struct {
 	Computers []contentSearchComputer `json:"computers"`
 	Partial   bool                    `json:"partial,omitempty"`
 	More      bool                    `json:"more,omitempty"`
+	// Scoped is true when the request named a session_id and this manager scoped the search to it: a manager from
+	// before session_id answers across sessions without it, so a client never reads that answer as one session's.
+	Scoped bool `json:"scoped,omitempty"`
 }
 
 // contentSearchAsked is one source's outcome: its reply (zero value when err != nil or it was never asked), the
@@ -373,6 +376,8 @@ func (d *Devices) contentSearchRoutes(mux *http.ServeMux) {
 			params.BudgetMS = contentSearchClampBudgetMS(n)
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, d.contentSearchFanOutOn(r.Context(), params, machineID))
+		reply := d.contentSearchFanOutOn(r.Context(), params, machineID)
+		reply.Scoped = params.SessionID != ""
+		writeJSON(w, reply)
 	})
 }

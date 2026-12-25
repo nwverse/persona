@@ -14,7 +14,7 @@ export interface RemoteChatSearch {
 
 interface WireHit { item_id?: string; seq?: number; segment?: string; role?: string; snippet?: string; ranges?: [number, number][] }
 interface WireSession { session_id?: string; machine_id?: string; partial?: boolean; more_hits?: number; hits?: WireHit[] }
-interface WireReply { results?: WireSession[]; computers?: { machine_id?: string; status?: string }[] }
+interface WireReply { results?: WireSession[]; computers?: { machine_id?: string; status?: string }[]; scoped?: boolean }
 
 /** The wire answer as search hits: only this session's, only hits `session.items` can land on (an item id and a seq). */
 export function remoteHits(reply: WireReply, mid: string, sid: string): RemoteChatSearch {
@@ -43,7 +43,8 @@ export function remoteHits(reply: WireReply, mid: string, sid: string): RemoteCh
 export async function searchWholeSession(mid: string, sid: string, query: string, signal?: AbortSignal): Promise<RemoteChatSearch> {
   const params = new URLSearchParams({ query: query.trim(), session_id: sid, machine_id: mid, include_tools: "1", limit: "1" });
   const reply = await api<WireReply>(`/sessions/content-search?${params}`, { signal });
-  if (!reply || !Array.isArray(reply.computers) || !reply.computers.some((c) => c.machine_id === mid)) throw new Error("session search unavailable");
+  // `scoped`: the manager knew session_id. One from before it answers across sessions, which says nothing of this one.
+  if (!reply || reply.scoped !== true || !Array.isArray(reply.computers) || !reply.computers.some((c) => c.machine_id === mid)) throw new Error("session search unavailable");
   return remoteHits(reply, mid, sid);
 }
 

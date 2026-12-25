@@ -2597,7 +2597,8 @@ than one manager at once and merging across them is a later PR's.
   scopes its `sessions.search` to that session, whose reply then lists up to 100 hits instead of 3. The computer's row
   is `searched` only when every turn of the session was read: a node from before `session_id` (its reply has no
   `scoped`) and a session the scan does not cover (`not_covered.session`, such as an assistant conversation) are
-  `partial`, and sessions other than the one asked for are never returned.
+  `partial`, and sessions other than the one asked for are never returned. The answer carries `"scoped": true`; a
+  manager from before `session_id` leaves it out, and a client then treats the answer as unavailable.
 - **Cancellation**: a dropped request's cancellation reaches every computer's own `sessions.search` call (`rpc.cancel`, like
   `model.http`) once the manager starts asking — it does not merely stop the manager listening. This covers the manager-to-node hop only:
   the hub's own connection to the manager does not itself propagate an app's disconnect (a pre-existing property of every route the hub
