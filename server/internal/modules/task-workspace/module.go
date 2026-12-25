@@ -78,7 +78,14 @@ func (m Module) Register(h modapi.Host) error {
 		if lister, ok := config.(okrDirectionLister); ok {
 			okr.directionLister = lister
 		}
+		// The frozen WorkspaceConfigPort keeps its method set; the live-seat verifier is an
+		// optional narrow capability the manager implements on the same workspace port.
+		if authority, ok := config.(modapi.WorkspaceLeadAuthority); ok {
+			okr.lead = authority
+		}
 	}
+	// Owner approval for proposal decisions uses the governance confirmation seam when present.
+	okr.confirmer = governance
 	if schedules := h.Schedules(); schedules != nil {
 		okr.schedules = schedules
 		okr.owned = schedules

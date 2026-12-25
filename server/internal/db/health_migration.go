@@ -237,6 +237,15 @@ func ValidateHealthMigrationIDForHost(id string) error { return validateMigratio
 // HasConversion reports whether a deterministic conversion manifest is already bound to this run.
 func (r *HealthMigrationRun) HasConversion() bool { return r != nil && r.hasConversion }
 
+// HasSnapshot reports whether the frozen source manifest is bound to this run.
+func (r *HealthMigrationRun) HasSnapshot() bool { return r != nil && r.hasSnapshot }
+
+// HasVerification reports whether independent target verification is bound to this run.
+func (r *HealthMigrationRun) HasVerification() bool { return r != nil && r.hasVerification }
+
+// HasTargetDigest reports whether the chained target digest is bound to this run.
+func (r *HealthMigrationRun) HasTargetDigest() bool { return r != nil && r.hasTargetDigest }
+
 func validateApprovedCollections(collections []string) ([]string, error) {
 	if len(collections) == 0 || len(collections) > 32 {
 		return nil, fmt.Errorf("%w: approved collection set", ErrHealthMigrationConflict)

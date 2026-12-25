@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -728,6 +729,19 @@ const (
 	// this computer (#21106). Nothing ran.
 	CodeWorkspaceSessionActive = "workspace_session_active"
 )
+
+// CanonicalAgyNativeAuthMode validates and canonicalizes a native Antigravity sign-in mode
+// (`oauth` or `gemini-api-key`) for explicit sign-in migration controls (#36259).
+func CanonicalAgyNativeAuthMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AgyAuthModeOAuth:
+		return AgyAuthModeOAuth, true
+	case AgyAuthModeGeminiAPIKey:
+		return AgyAuthModeGeminiAPIKey, true
+	default:
+		return "", false
+	}
+}
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
 const (

@@ -1329,6 +1329,7 @@ nonisolated enum ModeChangeWords {
         default:
             let who = who(c)
             if c.applied == "restart" { return String(localized: "\(who) picked “\(to)”: the session restarts in it once this turn ends") }
+            if c.applied == "resume" { return String(localized: "\(who) saved “\(to)” for next start") }
             let from = mode(c.from, session: session)
             return from.isEmpty || from == to ? String(localized: "\(who) changed the permission mode to “\(to)”")
                 : String(localized: "\(who) changed the permission mode from “\(from)” to “\(to)”")
