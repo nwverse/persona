@@ -9,7 +9,7 @@ import (
 func TestHistoryPageSQLUsesOnlyFixedSourcePrefixes(t *testing.T) {
 	const statement = "WITH bounds AS MATERIALIZED (SELECT 1)"
 	cases := []struct {
-		source HistoryPageSource
+		source historyPageSource
 		tag    string
 	}{
 		{HistoryPageSourceUnknown, "/* src:hist_unknown */ "},
@@ -20,7 +20,7 @@ func TestHistoryPageSQLUsesOnlyFixedSourcePrefixes(t *testing.T) {
 		{HistoryPageSourceConversationRead, "/* src:hist_conv_read */ "},
 		{HistoryPageSourceAutofresh, "/* src:hist_autofresh */ "},
 		{HistoryPageSourceTailItems, "/* src:hist_tail_items */ "},
-		{HistoryPageSource(255), "/* src:hist_unknown */ "},
+		{historyPageSource(255), "/* src:hist_unknown */ "},
 	}
 	for _, tc := range cases {
 		ctx := WithHistoryPageSource(context.Background(), tc.source)
