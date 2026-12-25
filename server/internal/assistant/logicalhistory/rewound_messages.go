@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,25 +15,27 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // What a rewind takes out of a conversation does not get lost with it: the task signals of a supervision message are raised again
 // while they stand, and the conversation that sent a message sees that it is gone.
 //
-// Which messages went is never taken from the rewind's answer, which may be lost, or come to a manager that has ended. Before a rewind
-// reaches the computer the relayed messages the conversation has are written down (rewindsKey). SettleRewinds compares them with the
-// transcript until each one is settled, and it is taken off the list then: so each is told once, also after a restart, a lost answer or
-// the same request again. The signals come from toldKey, where each supervision message leaves them when it goes in.
+// Before a rewind reaches the computer, the relayed messages from its target on are written down (rewindsKey), and taken off again when
+// the computer refuses it. Its answer may be lost, or come to a manager that has ended, so SettleRewinds compares what is written down
+// with the transcript until each message is settled. The signals come from toldKey: each is kept with the one message that told it last,
+// whichever conversation that is in, and is taken off when it is raised again. So each is told once, also when its task has another
+// supervisor by then, one beside it still waits, or the manager ends in between.
 const (
-	rewindsKey = "assistant.rewinds"      // the conversations whose rewind is not settled, by id
-	toldKey    = "assistant.rewind_told:" // and a conversation's id: what supervision messages told it
+	rewindsKey = "assistant.rewinds"     // the conversations whose rewind is not settled, by id
+	toldKey    = "assistant.rewind_told" // the signals supervision messages told, by the slot a newer one of the same task and kind takes
 	// rewindSoon is how long the computer may take to say what it left out and what it holds.
 	rewindSoon = 10 * time.Second
 	// rewindSettles is how long a rewind that was asked for can still take a message out: longer than a turn takes to stop.
 	rewindSettles = 5 * time.Minute
 	rewindForget  = 30 * 24 * time.Hour
-	toldMax       = 100
+	toldMax       = 500
 )
 
 var errRewoundUnread = errors.New("the conversation could not be read to its rewound part")
@@ -45,16 +48,17 @@ type unsettledRewind struct {
 
 // relayedMessage is a message another conversation (From) or task supervision (From is "") put into a conversation.
 type relayedMessage struct {
-	ID   string    `json:"id"`
-	From string    `json:"from,omitempty"`
-	At   time.Time `json:"at"`
+	ID    string    `json:"id"`
+	From  string    `json:"from,omitempty"`
+	At    time.Time `json:"at"`
+	Noted time.Time `json:"noted,omitzero"` // when the first rewind that takes it out was asked for
 }
 
-// toldMessage is a supervision message by its relay id, with its signals by the slot a newer one of the same task and kind takes.
-type toldMessage struct {
-	ID      string                     `json:"id"`
-	At      time.Time                  `json:"at"`
-	Signals map[string]json.RawMessage `json:"signals"`
+// toldSignal is a signal and the relay id of the supervision message that told it last.
+type toldSignal struct {
+	Message string          `json:"message"`
+	At      time.Time       `json:"at"`
+	Signal  json.RawMessage `json:"signal"`
 }
 
 type rewoundMessages struct {
@@ -88,10 +92,19 @@ func editSetting[T any](ctx context.Context, c *Component, key string, change fu
 
 // NoteTold keeps which signals supervision message id told conversation sid.
 func (c *Component) NoteTold(ctx context.Context, sid, id string, at time.Time, signals map[string]json.RawMessage) {
-	if err := editSetting(ctx, c, toldKey+sid, func(told *[]toldMessage) bool {
-		*told = slices.DeleteFunc(*told, func(m toldMessage) bool { return m.ID == id || time.Since(m.At) > rewindForget })
-		*told = append(*told, toldMessage{ID: id, At: at, Signals: signals})
-		*told = (*told)[max(0, len(*told)-toldMax):]
+	if err := editSetting(ctx, c, toldKey, func(told *map[string]toldSignal) bool {
+		if *told == nil {
+			*told = map[string]toldSignal{}
+		}
+		for slot, signal := range signals {
+			(*told)[slot] = toldSignal{Message: id, At: at, Signal: signal}
+		}
+		newest := slices.SortedFunc(maps.Keys(*told), func(a, b string) int { return (*told)[b].At.Compare((*told)[a].At) })
+		for i, slot := range newest {
+			if i >= toldMax || time.Since((*told)[slot].At) > rewindForget {
+				delete(*told, slot)
+			}
+		}
 		return true
 	}); err != nil {
 		c.host.Logf("what supervision told %s: %v", textfmt.Short(sid), err)
@@ -106,7 +119,7 @@ func relayedID(it proto.Item) string {
 	return prompts.RelayMessageID(it.Text)
 }
 
-// noteRewind writes down which relayed messages are among items, before a rewind of conversation sid.
+// noteRewind writes down the relayed messages among items, which a rewind of conversation sid takes out.
 func (c *Component) noteRewind(ctx context.Context, machine, sid string, items []proto.Item) error {
 	var found []relayedMessage
 	for _, it := range items {
@@ -130,6 +143,7 @@ func (c *Component) noteRewind(ctx context.Context, machine, sid string, items [
 		r := (*all)[sid]
 		r.Machine, r.Asked = machine, time.Now().UTC()
 		for _, m := range found {
+			m.Noted = r.Asked
 			if !slices.ContainsFunc(r.Messages, func(x relayedMessage) bool { return x.ID == m.ID }) {
 				r.Messages = append(r.Messages, m)
 			}
@@ -139,7 +153,33 @@ func (c *Component) noteRewind(ctx context.Context, machine, sid string, items [
 	})
 }
 
-// SettleRewinds raises and tells what the rewinds asked for so far took out. The supervision watch calls it again and again.
+// refusedRewind says err is the computer's word that a rewind did nothing. rewind_failed is not: some of those come after it did.
+func refusedRewind(err error) bool {
+	e, ok := errors.AsType[*rpc.Error](err)
+	return ok && strings.HasPrefix(e.Code, "rewind_") && e.Code != "rewind_failed"
+}
+
+// dropRewind takes off what was written down since asked for a rewind of conversation sid that was refused. What an earlier one took
+// out, whose answer was lost, stays.
+func (c *Component) dropRewind(ctx context.Context, sid string, asked time.Time) error {
+	return c.takeOff(ctx, sid, func(_ unsettledRewind, m relayedMessage) bool { return !m.Noted.Before(asked) })
+}
+
+func (c *Component) takeOff(ctx context.Context, sid string, off func(unsettledRewind, relayedMessage) bool) error {
+	return editSetting(ctx, c, rewindsKey, func(all *map[string]unsettledRewind) bool {
+		r, ok := (*all)[sid]
+		r.Messages = slices.DeleteFunc(r.Messages, func(m relayedMessage) bool { return off(r, m) })
+		if len(r.Messages) == 0 {
+			delete(*all, sid)
+		} else {
+			(*all)[sid] = r
+		}
+		return ok
+	})
+}
+
+// SettleRewinds raises and tells what the rewinds asked for so far took out. The supervision watch calls it again and again, and waits
+// for it: computers that do not answer hold up all of one look for no longer than settleBranchTimeout.
 func (c *Component) SettleRewinds(ctx context.Context) {
 	st := c.host.Store()
 	if st == nil || c.rewound.raise == nil {
@@ -150,27 +190,25 @@ func (c *Component) SettleRewinds(ctx context.Context) {
 		c.host.Logf("rewinds to settle: %v", err)
 		return
 	}
+	reads, cancel := context.WithTimeout(ctx, settleBranchTimeout)
+	defer cancel()
 	for sid, r := range all {
 		if time.Since(r.Asked) < rewindSoon {
 			continue
 		}
-		settled, err := c.settleRewind(ctx, sid, r)
+		settled := map[string]bool{}
+		gone, err := c.goneMessages(reads, sid, r)
+		if err == nil {
+			settled, err = c.settleRewind(ctx, sid, r, gone)
+		}
 		if err != nil && !errors.Is(err, errRewoundUnread) { // the computer may be off for days
 			c.host.Logf("what a rewind of %s took out: %v", textfmt.Short(sid), err)
 		}
-		over := time.Since(r.Asked) > rewindForget
-		if !over && !slices.Contains(slices.Collect(maps.Values(settled)), true) {
+		if time.Since(r.Asked) <= rewindForget && !slices.Contains(slices.Collect(maps.Values(settled)), true) {
 			continue
 		}
-		if err := editSetting(ctx, c, rewindsKey, func(all *map[string]unsettledRewind) bool {
-			now := (*all)[sid] // another rewind may have been asked for since
-			now.Messages = slices.DeleteFunc(now.Messages, func(m relayedMessage) bool { return over || settled[m.ID] })
-			if len(now.Messages) == 0 {
-				delete(*all, sid)
-			} else {
-				(*all)[sid] = now
-			}
-			return true
+		if err := c.takeOff(ctx, sid, func(now unsettledRewind, m relayedMessage) bool { // another rewind may have been asked for since
+			return settled[m.ID] || time.Since(now.Asked) > rewindForget
 		}); err != nil {
 			c.host.Logf("rewind of %s settled: %v", textfmt.Short(sid), err)
 		}
@@ -179,51 +217,49 @@ func (c *Component) SettleRewinds(ctx context.Context) {
 
 // settleRewind returns the messages of r there is nothing more to do for: the ones that went, once that is told, and the ones that are
 // still there when no rewind can take them out any more.
-func (c *Component) settleRewind(ctx context.Context, sid string, r unsettledRewind) (settled map[string]bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, settleBranchTimeout)
-	defer cancel()
-	settled = map[string]bool{}
-	gone, err := c.goneMessages(ctx, sid, r)
-	if err != nil {
-		return nil, err
-	}
+func (c *Component) settleRewind(ctx context.Context, sid string, r unsettledRewind, gone map[string]bool) (map[string]bool, error) {
 	c.rewound.digests.Lock()
 	defer c.rewound.digests.Unlock()
-	var told []toldMessage
-	if _, err := c.host.Store().Setting(ctx, toldKey+sid, &told); err != nil {
+	var told map[string]toldSignal
+	if _, err := c.host.Store().Setting(ctx, toldKey, &told); err != nil {
 		return nil, err
 	}
-	latest := map[string]string{} // the message that told a signal last, by slot
-	for _, m := range told {
-		for slot := range m.Signals {
-			latest[slot] = m.ID
-		}
-	}
+	settled, raised := map[string]bool{}, map[string]string{}
 	for _, m := range r.Messages {
-		if !gone[m.ID] {
+		went, known := gone[m.ID]
+		switch {
+		case !known:
+		case !went:
 			settled[m.ID] = time.Since(r.Asked) > rewindSettles
-			continue
-		}
-		if m.From != "" {
+		case m.From != "":
 			settled[m.ID] = c.rewound.tell(ctx, m.From, sid, m.ID, m.At)
-			continue
-		}
-		settled[m.ID] = true
-		if i := slices.IndexFunc(told, func(t toldMessage) bool { return t.ID == m.ID }); i >= 0 {
-			for slot, signal := range told[i].Signals {
-				if latest[slot] == m.ID && !c.rewound.raise(ctx, sid, signal, told[i].At) {
+		default:
+			settled[m.ID] = true
+			for slot, t := range told {
+				if t.Message != m.ID {
+					continue
+				} else if c.rewound.raise(ctx, sid, t.Signal, t.At) {
+					raised[slot] = m.ID
+				} else {
 					settled[m.ID] = false
 				}
 			}
 		}
 	}
-	return settled, nil
+	if len(raised) == 0 {
+		return settled, nil
+	}
+	return settled, editSetting(ctx, c, toldKey, func(told *map[string]toldSignal) bool {
+		maps.DeleteFunc(*told, func(slot string, t toldSignal) bool { return raised[slot] == t.Message })
+		return true
+	})
 }
 
-// goneMessages says which messages of r conversation sid does not have any more, and will not get again either: one the computer holds
-// to send it once more is not gone.
+// goneMessages says for each message of r whether conversation sid does not have it any more. One the computer holds to send it once
+// more is in neither: it goes in again, or is given up.
 func (c *Component) goneMessages(ctx context.Context, sid string, r unsettledRewind) (map[string]bool, error) {
-	machine, session := r.Machine, sid
+	gone := map[string]bool{}
+	machine, holder, session := r.Machine, r.Machine, sid
 	var conv *db.LogicalConversation
 	if st, ok := c.host.Store().(ports.LogicalConversationStore); ok {
 		var err error
@@ -231,47 +267,46 @@ func (c *Component) goneMessages(ctx context.Context, sid string, r unsettledRew
 			return nil, err
 		}
 		if conv != nil && conv.Deleted {
-			return nil, nil
+			for _, m := range r.Messages {
+				gone[m.ID] = false // nobody is left to tell
+			}
+			return gone, nil
 		} else if conv != nil {
-			machine = conv.MachineID
-			if active, ok := conv.Active(); ok {
-				session = active.SessionID
+			machine, holder = conv.MachineID, conv.MachineID
+			if active, ok := conv.Active(); ok { // it may have gone on on another computer
+				holder, session = active.MachineID, active.SessionID
 			}
 		}
 	}
-	there := map[string]bool{} // read before the transcript: one that goes in meanwhile is in one of them
+	var held []assistantwire.RewindHeld // read before the transcript: one that goes in meanwhile is in one of them
 	if st, ok := c.host.Store().(interface {
 		NodeSessionStop(ctx context.Context, machine, id string) (db.NodeSession, bool, error)
 	}); ok {
-		row, _, err := st.NodeSessionStop(ctx, machine, session)
+		row, _, err := st.NodeSessionStop(ctx, holder, session)
 		if err != nil {
 			return nil, err
 		}
-		var held []assistantwire.RewindHeld
 		if len(row.RewindHeld) > 0 {
 			if err := json.Unmarshal(row.RewindHeld, &held); err != nil {
 				return nil, err
 			}
 		}
-		for _, h := range held {
-			there[string(h.OnceID)] = true
-		}
 	}
 	oldest := slices.MinFunc(r.Messages, func(a, b relayedMessage) int { return a.At.Compare(b.At) }).At
 	partial := false
-	items, _, whole := c.readBack(ctx, machine, sid, conv, func(items []proto.Item, lacks bool) bool {
+	// What the owner cleared since is read as well: a message from before that is hidden, not rewound.
+	items, _, whole := c.readBack(ctx, machine, sid, conv, true, func(items []proto.Item, lacks bool) bool {
 		partial = partial || lacks
 		return len(items) > 0 && !items[0].TS.IsZero() && items[0].TS.Before(oldest)
 	})
 	if partial || !whole && (len(items) == 0 || !items[0].TS.Before(oldest)) {
 		return nil, errRewoundUnread
 	}
-	for _, it := range items {
-		there[relayedID(it)] = true
-	}
-	gone := map[string]bool{}
 	for _, m := range r.Messages {
-		gone[m.ID] = !there[m.ID]
+		there := slices.ContainsFunc(items, func(it proto.Item) bool { return relayedID(it) == m.ID })
+		if there || !slices.ContainsFunc(held, func(h assistantwire.RewindHeld) bool { return h.Refused == "" && string(h.OnceID) == m.ID }) {
+			gone[m.ID] = !there
+		}
 	}
 	return gone, nil
 }

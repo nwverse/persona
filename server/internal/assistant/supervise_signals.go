@@ -238,6 +238,7 @@ type superviseSignal struct {
 	batchUntil   time.Time
 	stalledShell string              // current stall identity, recomputed at final screening only
 	Rewound      time.Time           `json:"rewound,omitzero"` // when it was told in a message a rewind took out: it is told once more, without the words (rewoundEntry)
+	Untold       bool                `json:"untold,omitzero"`  // it, or the one it takes the place of in the outbox, is Rewound: no fingerprint says it was told
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
 	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
@@ -633,15 +634,8 @@ func (s *Service) restoreSupervisePending(ctx context.Context) {
 	// A crash between an older queue write and its ACK could leave both. The exact queued stretch wins, even after
 	// the shorter deduplication window has expired; it must not be restored for a second queue admission.
 	var queued []superviseSignal
-	for _, queue := range r.st.Queue {
-		for _, msg := range queue {
-			if msg.Tool != superviseTool {
-				continue
-			}
-			if signals, structured := decodeDigestSignals(msg.Signals); structured {
-				queued = append(queued, signals...)
-			}
-		}
+	for _, signals := range r.queuedSupervision() {
+		queued = append(queued, signals...)
 	}
 	legacyWakeKeys := agentwait.MigrateLegacyReplyWakeIDs(r.st.SupervisePending, func(g superviseSignal) (string, string, string) { return g.id(), g.Key, g.AgentSendReplyWake.String() },
 		func(old, current superviseSignal) superviseSignal {
@@ -767,7 +761,7 @@ func ackSupervisePendingLocked(pending map[string]superviseSignal, list []superv
 				if len(keys) == 0 {
 					keys = nil
 				}
-				cur.PendingPredecessors = keys
+				cur.PendingPredecessors, cur.Untold = keys, false
 				pending[g.id()] = cur
 			}
 		}
@@ -1403,9 +1397,10 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	// Source-backed events need a durable receipt. Their fingerprints deduplicate delivery even
 	// after the digest has dequeued the signal and the source retries its cursor write.
 	sourceBacked := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
-	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
+	_, waits := b.pending[g.id()]
+	if g.Untold && waits || !g.Untold && (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
-		return false // told, or being told by the digest that took it (#17838)
+		return false // told, or being told by the digest that took it (#17838); or rewound, and its task raised it anew
 	}
 	if g.askOnly {
 		b.mu.Unlock()
@@ -1496,8 +1491,10 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		// sendDigest may already have taken the older stretch out of b.pending. Its durable outbox entry remains until
 		// real delivery or queue admission, so it is the reliable evidence that this different Key replaces an unACKed one.
 		if cur, ok := pending[g.id()]; ok {
-			g.PendingPredecessors = slices.Clone(cur.PendingPredecessors)
-			if cur.Key != g.Key && !slices.Contains(g.PendingPredecessors, cur.Key) {
+			g.PendingPredecessors, g.Untold = slices.Clone(cur.PendingPredecessors), cur.Untold
+			if cur.Key == g.Key {
+				g.Rewound = cur.Rewound // the watch's sight of a rewound one does not bring its words back
+			} else if !slices.Contains(g.PendingPredecessors, cur.Key) {
 				g.PendingPredecessors = append(g.PendingPredecessors, cur.Key)
 			}
 		}

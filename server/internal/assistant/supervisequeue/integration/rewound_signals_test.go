@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,14 +26,57 @@ const (
 
 // rewoundWorld is a supervising conversation and one that sends it messages, over the lives of several managers on one store.
 type rewoundWorld struct {
-	t   *testing.T
-	st  *backlogStore
-	hub *backlogHub
+	t     *testing.T
+	st    *backlogStore
+	hub   *backlogHub
+	fails map[string]bool // the settings that cannot be read or written now
+	links []db.TodoAgentRow
+}
+
+// failingStore is the store while the database does not answer for some settings.
+type failingStore struct {
+	*backlogStore
+	fails map[string]bool
+	links []db.TodoAgentRow
+}
+
+func (f failingStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	return f.links, nil
+}
+
+var errNoAnswer = errors.New("the database does not answer")
+
+func (f failingStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if f.fails[key] {
+		return false, errNoAnswer
+	}
+	return f.backlogStore.Setting(ctx, key, out)
+}
+
+func (f failingStore) PutSetting(ctx context.Context, key string, v any) error {
+	if f.fails[key] {
+		return errNoAnswer
+	}
+	return f.backlogStore.PutSetting(ctx, key, v)
+}
+
+func (f failingStore) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
+	if f.fails[key] {
+		return 0, false, errNoAnswer
+	}
+	return f.backlogStore.SettingWithRevision(ctx, key, out)
+}
+
+func (f failingStore) CompareSettingRevision(ctx context.Context, key string, rev int64, v any) (int64, bool, error) {
+	if f.fails[key] {
+		return 0, false, errNoAnswer
+	}
+	return f.backlogStore.CompareSettingRevision(ctx, key, rev, v)
 }
 
 func newRewoundWorld(t *testing.T, tasks map[string]string) *rewoundWorld {
 	st := newBacklogStore(false)
-	st.seedSetting("assistant", map[string]any{"machine_id": "server", "main": rewoundChat, "auto_supervision_mode": "all"})
+	st.seedSetting("assistant", map[string]any{"machine_id": "server", "main": rewoundChat, "auto_supervision_mode": "all", "timezone": "Asia/Tokyo"})
 	at := time.Now().UTC()
 	for id, state := range tasks {
 		st.todos = append(st.todos, db.TodoRow{ID: id, Title: "Title of " + id, Origin: rewoundChat, CreatedAt: at, UpdatedAt: at})
@@ -45,18 +90,23 @@ func newRewoundWorld(t *testing.T, tasks map[string]string) *rewoundWorld {
 
 // manager starts a manager, which knows the store alone.
 func (w *rewoundWorld) manager() *assistant.Service {
-	return assistant.New(assistant.Options{Hub: w.hub, Store: func() assistant.Store { return w.st }})
+	return assistant.New(assistant.Options{Hub: w.hub, Store: func() assistant.Store { return failingStore{w.st, w.fails, w.links} }})
 }
 
 // live is the life of a manager: its first look at everything, and the message that comes of it.
 func (w *rewoundWorld) live() { w.liveThrough(func(*assistant.Service) {}) }
 
 func (w *rewoundWorld) liveThrough(then func(*assistant.Service)) {
+	w.liveFor(5, then)
+}
+
+// liveFor is a life of steps times five seconds, and what then does.
+func (w *rewoundWorld) liveFor(steps int, then func(*assistant.Service)) {
 	svc := w.manager()
 	ctx, cancel := context.WithCancel(w.t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); svc.Run(ctx) }()
-	w.idle(svc)
+	w.wait(svc, steps)
 	then(svc)
 	cancel()
 	<-done
@@ -87,6 +137,8 @@ func (w *rewoundWorld) raise(signals ...map[string]any) {
 		id := g["Todo"].(string) + "|" + g["Kind"].(string)
 		if g["Kind"] == "report" {
 			id += ":" + g["Report"].(string)
+		} else if g["Kind"] == "leader_down" {
+			id = leaderdown.ID("server", g["Session"].(string))
 		}
 		pending[id] = g
 	}
@@ -94,8 +146,10 @@ func (w *rewoundWorld) raise(signals ...map[string]any) {
 	w.st.seedSetting(relaySettingKey, relay)
 }
 
-func (w *rewoundWorld) idle(svc *assistant.Service) {
-	for range 5 {
+func (w *rewoundWorld) idle(svc *assistant.Service) { w.wait(svc, 5) }
+
+func (w *rewoundWorld) wait(svc *assistant.Service, steps int) {
+	for range steps {
 		svc.SessionsChanged(w.t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: w.hub.sessions})
 		time.Sleep(5 * time.Second) // sleep-ok: advances only the synctest virtual clock
 		synctest.Wait()
@@ -115,6 +169,41 @@ func (w *rewoundWorld) rewind(conversation string) {
 		}
 	}
 	w.st.seedSetting("assistant.rewinds", map[string]any{conversation: map[string]any{"machine": "server", "asked": time.Now().UTC().Add(-time.Minute), "messages": messages}})
+}
+
+// gather makes the signals that were told as new as they get, so that one raised again waits for others before it is told, and the watch
+// looks at its task meanwhile.
+func (w *rewoundWorld) gather() {
+	now := time.Now().UTC()
+	var anew func(v any)
+	anew = func(v any) {
+		switch v := v.(type) {
+		case []any:
+			for _, x := range v {
+				anew(x)
+			}
+		case map[string]any:
+			if _, signal := v["Kind"]; signal {
+				v["At"] = now
+				return
+			}
+			for _, x := range v {
+				anew(x)
+			}
+		}
+	}
+	found := false
+	for _, key := range []string{"assistant.rewind_told", "assistant.rewind_told:" + rewoundChat} {
+		var told any
+		if json.Unmarshal(w.st.rawSetting(key), &told) == nil && told != nil {
+			anew(told)
+			w.st.seedSetting(key, told)
+			found = true
+		}
+	}
+	if !found {
+		w.t.Fatal("nothing was noted as told")
+	}
 }
 
 func (w *rewoundWorld) unsettled() string {
@@ -170,7 +259,7 @@ func TestARewoundSupervisionMessageIsToldOnceMore(t *testing.T) {
 		if len(told) != 1 || !strings.Contains(told[0], refusedText) || !strings.Contains(told[0], "todo_closed") || !strings.Contains(told[0], "todo_reviewed") {
 			t.Fatalf("told at first: %q", told)
 		}
-		if kept := string(w.st.rawSetting("assistant.rewind_told:" + rewoundChat)); !strings.Contains(kept, "todo_question") || strings.Contains(kept, refusedText) {
+		if kept := string(w.st.rawSetting("assistant.rewind_told")); !strings.Contains(kept, "todo_question") || strings.Contains(kept, refusedText) {
 			t.Fatalf("kept of it: %s", kept)
 		}
 
@@ -314,4 +403,250 @@ func TestTheSenderOfARewoundMessageSeesIt(t *testing.T) {
 			t.Fatalf("the sender's next message: %+v", sends)
 		}
 	})
+}
+
+// reviews gives a task its reviews.
+func (w *rewoundWorld) reviews(todo string, reviews ...map[string]any) {
+	for i := range w.st.supervision {
+		if w.st.supervision[i].TodoID == todo {
+			w.st.supervision[i].Reviews, _ = json.Marshal(reviews)
+		}
+	}
+}
+
+func (w *rewoundWorld) supervise(todo string, change func(*db.TodoSupervisionRow)) {
+	for i := range w.st.supervision {
+		if w.st.supervision[i].TodoID == todo {
+			change(&w.st.supervision[i])
+		}
+	}
+}
+
+// about is how many messages since the nth name a task.
+func (w *rewoundWorld) about(todo string, n int) (count int) {
+	for _, text := range w.sentSince(n) {
+		if strings.Contains(text, "Title of "+todo) {
+			count++
+		}
+	}
+	return count
+}
+
+// The watch looks at a task while its signal waits to be told once more, and raises what it sees. That brings no words back and loses
+// nothing: the same signal, or a newer one that says the same, is told in short, and one that is news is told as it always is.
+func TestTheWatchDoesNotReplaceARewoundSignal(t *testing.T) {
+	observed := func(words string) map[string]any {
+		return map[string]any{"verdict": "pending_review", "at": time.Now().UTC(),
+			"watch_observation": map[string]any{"hit": true, "result": map[string]any{"exit_code": 1, "summary": words}}}
+	}
+	for name, c := range map[string]struct {
+		state string
+		later bool // the task began to wait anew while the signal waits
+		short bool
+		after time.Duration // the rewind comes, when what was told is not remembered any more
+	}{
+		"the same review":                    {"pending_review", false, true, 0},
+		"the same undecidable, much later":   {"needs_user", false, true, 40 * time.Minute},
+		"another review that says the same":  {"pending_review", true, true, 0},
+		"another time-out":                   {"timed_out", true, false, 0},
+		"a parked task's summary of the day": {"parked", false, true, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_task": c.state})
+				if c.state == "parked" {
+					at := time.Now().UTC().Add(-48 * time.Hour)
+					w.reviews("todo_task", map[string]any{"verdict": "parked", "reason": refusedText, "waiting_on": "external_event", "until": at.Add(96 * time.Hour), "at": at,
+						"automatic": map[string]any{"dependency": "dep-1", "first_at": at, "count": 2}})
+				} else if c.state == "needs_user" {
+					w.reviews("todo_task", map[string]any{"verdict": "needs_user", "reason": refusedText, "at": time.Now().UTC().Add(-20 * time.Minute)})
+				} else {
+					w.reviews("todo_task", observed(refusedText))
+				}
+				w.live()
+				if first := w.sentSince(0); len(first) != 1 || c.state != "timed_out" && !strings.Contains(first[0], refusedText) {
+					t.Fatalf("told at first: %q", first)
+				}
+				time.Sleep(c.after) // sleep-ok: advances only the synctest virtual clock
+				w.rewind(rewoundChat)
+				w.gather()
+				w.liveFor(1, func(*assistant.Service) {}) // raised, and not told yet
+				if c.later {
+					w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.UpdatedAt = time.Now().UTC() })
+				}
+				w.liveFor(9, func(*assistant.Service) {})
+				w.liveFor(9, func(*assistant.Service) {})
+				again, kind := strings.Join(w.sentSince(1), "\n"), map[string]string{"pending_review": "review", "timed_out": "timed_out", "parked": "parked_summary", "needs_user": "undecidable"}[c.state]
+				if strings.Count(again, "signal="+kind) != 1 || !strings.Contains(again, "Title of todo_task") {
+					t.Fatalf("told since: %s", again)
+				}
+				if short := strings.Contains(again, "in a message that was rewound away"); short != c.short || short && strings.Contains(again, refusedText) {
+					t.Fatalf("told in short: %v, want %v\n%s", short, c.short, again)
+				}
+			})
+		})
+	}
+}
+
+// Each signal of a rewound message is settled for itself. One whose task has another supervisor by now is told once, there, though one
+// beside it still waits, and not at all when that supervisor was told it since.
+func TestARewoundSignalOfAnotherSupervisorComesOnce(t *testing.T) {
+	const lead = "lead-conv"
+	for _, told := range []bool{false, true} {
+		t.Run(map[bool]string{false: "not told there", true: "told there since"}[told], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_moved": "", "todo_waits": ""})
+				w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: lead, MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Lead"})
+				w.raise(signalOf("todo_moved", "report", "question"), signalOf("todo_waits", "report", "question"))
+				w.live()
+				w.supervise("todo_moved", func(r *db.TodoSupervisionRow) { r.Supervisor = lead })
+				if told {
+					w.raise(signalOf("todo_moved", "report", "question"))
+					w.live()
+				}
+				n := len(w.sentSince(0))
+				waits := signalOf("todo_waits", "report", "question")
+				waits["NotBefore"] = time.Now().UTC().Add(10 * time.Minute)
+				w.raise(waits)
+				w.rewind(rewoundChat)
+				w.live()
+				w.live()
+				if got, want := w.about("todo_moved", n), map[bool]int{false: 1, true: 0}[told]; got != want {
+					t.Fatalf("told %d times, want %d: %q", got, want, w.sentSince(n))
+				}
+				if w.about("todo_waits", n) != 0 || w.unsettled() == "" {
+					t.Fatalf("the one that waits is settled: %q", w.sentSince(n))
+				}
+			})
+		})
+	}
+}
+
+// A manager that ends right after it raised a signal, before it could write that down, does not have it told twice, also to another
+// supervisor.
+func TestAManagerThatEndsAfterItRaisedASignal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: "lead-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Lead"})
+		w.raise(signalOf("todo_task", "report", "question"))
+		w.live()
+		w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.Supervisor = "lead-conv" })
+		w.rewind(rewoundChat)
+		w.gather()
+		read := w.st.rawSetting("assistant.rewinds")
+		w.liveFor(1, func(*assistant.Service) {})
+		if len(w.sentSince(1)) != 0 {
+			t.Fatalf("told at once: %q", w.sentSince(1))
+		}
+		var all any
+		if err := json.Unmarshal(read, &all); err != nil {
+			t.Fatal(err)
+		}
+		w.st.seedSetting("assistant.rewinds", all) // as it was before
+		w.live()
+		w.live()
+		w.live()
+		if w.about("todo_task", 1) != 1 || w.unsettled() != "" {
+			t.Fatalf("told: %q, not settled %q", w.sentSince(1), w.unsettled())
+		}
+	})
+}
+
+// What was dealt with since is not told again, whatever shows that: its supervisor followed up, or the conversation it is about is at work
+// again. An error that cut its next turn off does not show it.
+func TestARewoundSignalThatWasDealtWith(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_answered": "", "todo_open": "", "todo_works": "", "todo_stopped": ""})
+		for _, id := range []string{"todo_works", "todo_stopped"} {
+			w.links = append(w.links, db.TodoAgentRow{TodoID: id, MachineID: "server", SessionID: "agent of " + id, LinkedAt: time.Now().UTC(), Agent: "claude"})
+			w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: "agent of " + id, MachineID: "server", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now().UTC()})
+		}
+		leads := []string{"lead-idle", "lead-works", "lead-failed"}
+		for _, id := range leads {
+			w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Name of " + id})
+		}
+		signals := []map[string]any{signalOf("todo_answered", "owner_cannot_answer", ""), signalOf("todo_open", "owner_cannot_answer", ""),
+			signalOf("todo_works", "interrupted", ""), signalOf("todo_stopped", "interrupted", "")}
+		for _, id := range leads {
+			g := signalOf("", "leader_down", "")
+			g["To"], g["RaisedBy"], g["Machine"], g["Session"] = rewoundChat, id, "server", id
+			signals = append(signals, g)
+		}
+		w.raise(signals...)
+		w.live()
+		if first := w.sentSince(0); len(first) != 1 || strings.Count(first[0], "signal=leader_down") != 3 {
+			t.Fatalf("told at first: %q", first)
+		}
+		now := time.Now().UTC()
+		w.supervise("todo_answered", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
+		for i := range w.hub.sessions {
+			switch c := &w.hub.sessions[i]; c.SessionID {
+			case "agent of todo_works":
+				c.Status, c.State, c.UpdatedAt = proto.StatusWorking, proto.StateWorking, now
+			case "lead-works":
+				c.Work = &proto.WorkState{TurnAt: now}
+			case "lead-failed":
+				c.Work, c.TurnError = &proto.WorkState{TurnAt: now}, "overloaded"
+			}
+		}
+		w.rewind(rewoundChat)
+		w.live()
+		again := strings.Join(w.sentSince(1), "\n")
+		if strings.Contains(again, "todo_answered") || !strings.Contains(again, "todo_open") || strings.Contains(again, "todo_works") || !strings.Contains(again, "todo_stopped") ||
+			strings.Count(again, "signal=leader_down") != 2 { // all but the one that works
+			t.Errorf("told again: %s", again)
+		}
+	})
+}
+
+// While the database does not answer, the sender's notice waits. A sender that is deleted gets none.
+func TestTheSendersNoticeOutlastsTheDatabase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, nil)
+		w.deliver(rewoundChat, peerChat, "conversation_send")
+		w.rewind(rewoundChat)
+		w.fails = map[string]bool{relaySettingKey: true, "assistant.deleted_conversations": true}
+		w.live()
+		if w.unsettled() == "" {
+			t.Error("settled without a notice")
+		}
+		w.fails = nil
+		w.live()
+		if kept := string(w.st.rawSetting(relaySettingKey)); strings.Count(kept, "was rewound away there") != 1 || w.unsettled() != "" {
+			t.Fatalf("kept %s, not settled %q", kept, w.unsettled())
+		}
+	})
+}
+
+// A question asked while the rewound one was on its way, which says the same, is a repetition once that one is in the conversation's
+// queue. While it is not, it is what is left of it, and is told.
+func TestANewerSignalWhileARewoundOneIsOnItsWay(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(map[bool]string{false: "not queued", true: "queued"}[queued], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+				first := signalOf("todo_task", "report", "question")
+				w.raise(first)
+				w.live()
+				first["rewound"], first["untold"] = time.Now().UTC(), true
+				newer := signalOf("todo_task", "report", "question")
+				newer["untold"], newer["PendingPredecessors"] = true, []any{first["Key"]}
+				w.raise(newer)
+				if queued {
+					relay := map[string]json.RawMessage{}
+					if err := json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay); err != nil {
+						t.Fatal(err)
+					}
+					relay["queue"], _ = json.Marshal(map[string]any{rewoundChat: []map[string]any{{"Tool": "supervise", "At": time.Now().UTC(), "Text": "Title of todo_task",
+						"Signals": mustMarshalSignals(t, []map[string]any{first})}}})
+					w.st.seedSetting(relaySettingKey, relay)
+				}
+				w.live()
+				w.live()
+				if n := w.about("todo_task", 1); n != 1 {
+					t.Fatalf("told %d times: %q", n, w.sentSince(1))
+				}
+			})
+		})
+	}
 }

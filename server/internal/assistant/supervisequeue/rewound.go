@@ -1,0 +1,46 @@
+package supervisequeue
+
+import (
+	"slices"
+	"time"
+
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// Settlement is what shows that a signal was dealt with after the message that told it, when a rewind took that message out.
+type Settlement int
+
+const (
+	// ByFollowUp: nothing about the task says so. A review by its supervisor since, or a message to its Agent, does.
+	ByFollowUp Settlement = iota
+	// ByWork: as ByFollowUp, or what it is about has been at work again since.
+	ByWork
+	// ByState: the signal names a state that is looked at again before it is told, by its key. While that lasts, it stands, whatever its
+	// supervisor did about it.
+	ByState
+)
+
+// SettledBy says which goes for a kind. Every kind is looked at again before it is told as well: a closed task settles it, for one.
+// The owner's instruction to a direction (owner_words without a task) has no supervision, so nothing settles it.
+func SettledBy(kind string) Settlement {
+	switch kind {
+	case "idle", "unjudged", "interrupted", "stalled", "direction_idle", "leader_down":
+		return ByWork
+	case "acceptance_recheck", "admission_wait", "agent_send_replies", "all_stopped", "ask", "bg_job_alert", "bg_job_completed", "bg_job_escalated",
+		"blockers_unblocked", "cardless_wait", "covered_by_done", "decide", "decision_reply", "delivery_hold", "draft_pr", "escalated", "estimate_due",
+		"foreground_stalled", "handoff_result", "loop_noop", "matter_escalated", "matter_unattended", "needs_user_external_info", "needs_you", "no_progress",
+		"orphaned", "outage_recovery", "overdue", "owner_present", "parent_closeout", "park_contact_due", "park_pr_review_due", "parked_due", "parked_summary",
+		"pr_conflict", "pr_event", "recheck", "review", "review_nudge", "stale_todo", "stuck", "stuck_escalated", "timed_out", "todo_ready",
+		"topic_followup", "undecidable", "write_conflict":
+		return ByState
+	}
+	return ByFollowUp
+}
+
+// Settled says a signal told at told was dealt with since. followedUp: its supervisor reviewed the task or wrote to its Agent since.
+// agents: the ones it is about, as they are now.
+func (by Settlement) Settled(followedUp bool, agents []proto.Session, told time.Time) bool {
+	return by != ByState && followedUp ||
+		by == ByWork && slices.ContainsFunc(agents, func(c proto.Session) bool { return taskprojection.WorkedSince(c, told) })
+}

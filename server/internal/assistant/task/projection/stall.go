@@ -7,6 +7,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// WorkedSince says c is at work and has moved since at, or a turn of it ended since that no error cut off.
+func WorkedSince(c proto.Session, at time.Time) bool {
+	return c.State == proto.StateWorking && LastSessionProgress(c).After(at) || c.TurnError == "" && c.Work != nil && c.Work.TurnAt.After(at)
+}
+
 // LastSessionProgress is the latest activity that the supervision timeout clock observes.
 func LastSessionProgress(c proto.Session) time.Time {
 	at := c.UpdatedAt

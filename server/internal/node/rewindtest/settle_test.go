@@ -151,11 +151,7 @@ func TestARewindThatLeavesTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.settles("the last turn went", time.Minute, fmt.Sprintf(raised, "three"), fmt.Sprintf(raised, "two"))
-	if len(s.unsettled()) != 1 {
-		t.Fatal("a rewind that is still under way could take the others out")
-	}
-	s.settles("later", time.Hour)
-	s.done("later")
+	s.done("the last turn went")
 
 	s = newSettling(t)
 	all := map[string]any{conversation: map[string]any{"machine": machine, "asked": time.Now().UTC(), "messages": []map[string]any{{"id": "relay-sup", "at": time.Now().Add(-59 * time.Minute)}, {"id": "relay-cut", "at": time.Now().Add(-time.Hour)}}}}

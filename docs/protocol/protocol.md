@@ -5922,11 +5922,13 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   that settles the rewind also takes its first message off the list, so no restart sends one twice. Persona's own automatic "Continue"
   for a failed turn is not sent again: the turn it is for was stopped. A process that does not exit in time answers `rewind_busy` with
   `reason: "not_stopped"`: nothing is rewound, it stays the conversation's process, and what was taken back goes in once it is gone.
-- **What the removed messages told** (#41726). The manager settles it from the transcript, not from the answer, so a lost answer, a restart
-  or the same request again change nothing. The task signals a rewound supervision message told are raised once more while they stand, with
-  the task's title, the signal and the link and never the message's words. The conversation that sent a relayed message gets a quiet notice
-  with its next message. `assistant.rewind_told:<conversation>` keeps the signals of its last 100 supervision messages, for 30 days, and
-  `assistant.rewinds` the messages that rewinds asked for since can still take out (`server/internal/assistant/logicalhistory/rewound_messages.go`).
+- **What the removed messages told** (#41726). Before a rewind reaches the computer, the manager writes down the relayed messages from its
+  target on (`assistant.rewinds`) and takes them off again when the computer refuses it. The rest is settled from the transcript, not from
+  the answer, so a lost answer, a restart or the same request again change nothing, and what the owner cleared is not taken for rewound.
+  The task signals a rewound supervision message told are raised once more while they stand, with the task's title, the signal and the link
+  and never the message's words. The conversation that sent a relayed message gets a quiet notice with its next message.
+  `assistant.rewind_told` keeps the last 500 signals told, for 30 days, each with the one message that told it last: a signal another
+  message told since, in any conversation, is not raised.
 - **How a held message ends.** Every one ends once, as delivered or as not delivered, and the delivered ones in their order, with nobody
   sending anything else. Each has an `id`, under which Claude Code gets it.
   - A send that fails for a reason that can pass is tried again after 5, 10 and 20 seconds and then every 30, by the node itself, also

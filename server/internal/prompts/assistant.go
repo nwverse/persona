@@ -949,11 +949,16 @@ type Supervise struct {
 	Fresh bool
 }
 
+// AfterRewind is e told once more because its message was rewound away: without a word of it.
+func (e SuperviseEntry) AfterRewind() SuperviseEntry {
+	return SuperviseEntry{ID: e.ID, Title: e.Title, Kind: e.Kind, Report: e.Report, Link: e.Link, Rewound: true}
+}
+
 // SuperviseEntry is one task in it, with what happened (Kind: review, idle, needs_you, stalled, interrupted, failed,
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
 	ID, Title, Kind string
-	Rewound         bool // told once more because its message was rewound away: ID, Title, Kind, Report and Link are all it has
+	Rewound         bool // AfterRewind
 	Audience        string
 	AgentReply      *DecisionAgentReply // decision_reply: a pending decision's owner message, not an inferred choice
 	Detail          string              // why: the judge's reason, the step it is stuck on, the model service's error, why it did not start

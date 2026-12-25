@@ -228,16 +228,10 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 	}
 	pending := maps.Clone(r.st.SupervisePending)
 	queued := make(map[[3]string]bool)
-	for _, messages := range r.st.Queue {
-		for _, msg := range messages {
-			if msg.Tool != superviseTool || msg.Withdrawn {
-				continue
-			}
-			batch, _ := decodeDigestSignals(msg.Signals)
-			for _, g := range batch {
-				if g.Key != "" {
-					queued[queuedSignalKey(g)] = true
-				}
+	for msg, batch := range r.queuedSupervision() {
+		for _, g := range batch {
+			if g.Key != "" && !msg.Withdrawn {
+				queued[queuedSignalKey(g)] = true
 			}
 		}
 	}
@@ -257,8 +251,12 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		} else if owned {
 			continue
 		}
-		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone
+		short := "rewound|" + signals[i].id()
+		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone: this one leaves its key, as it has no words
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC()}
 			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
+			continue
+		} else if signals[i].Key != "" && next[short].Hash == signals[i].Key {
 			continue
 		}
 		key, hash := digestFingerprint(entry, signals[i])
@@ -279,7 +277,9 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			altKey, _ := digestFingerprint(entry, alt)
 			seen, ok = next[altKey]
 		}
-		if ok && seen.Hash == hash && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
+		if ok && seen.Hash == hash && current.Untold {
+			entry = entry.AfterRewind() // the words are those of the message that is gone
+		} else if ok && seen.Hash == hash && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
 			if seen.Permanent && seen.Key == "" {
 				continue // a delivered PR head is told once for good; a reserved Key still owes a delivery
 			}
