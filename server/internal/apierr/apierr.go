@@ -828,6 +828,8 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeCodexInvalidConfigModel: "rpc-errors.codex_invalid_config_model", // invalid model in ~/.codex/config.toml (node/codex_models_cache.go)
 	proto.CodeClaudeNotLoggedIn:       "rpc-errors.claude_not_logged_in",       // a terminal Claude start whose probe authoritatively reported signed-out (node/claude_start_signin.go, #22966)
 	proto.CodeAgyNotLoggedIn:          "rpc-errors.agy_not_logged_in",          // Antigravity start or session/resume refused before execution as signed out (#33481)
+	// a message to a signed-out Cursor, refused before it reached Cursor (node/agentexec/cursor AssistantError)
+	"cursor_acp_auth_required": "rpc-errors.assistant_cursor_signed_out",
 	// a start that named the Antigravity companion while it is not connected (node/starthost.go, #13447)
 	proto.CodeAgyCompanionOffline: "rpc-errors.agy_companion_offline",
 	// Antigravity startup refusals (#21106): pool at capacity, upgrade drain, cold-start gate timeout, compat mismatch

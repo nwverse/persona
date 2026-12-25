@@ -957,7 +957,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				m.LookUntil, m.Looks, m.OwnerRetry = time.Time{}, 0, false
 				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitAvailable, m.WaitBehind = false, false, false, false, false
 				m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
-				m.Error = undeliveredbg.AuthRequiredReason(i18n.Lang(m.Lang), launcher)
+				m.Error = undeliveredbg.AuthRequiredErrReason(i18n.Lang(m.Lang), err, launcher)
 			})
 			c.host.Logf("undelivered: %s requires launcher sign-in; kept as failed for owner retry", textfmt.Short(id))
 		default: // refused before anything was typed: tried again with backoff

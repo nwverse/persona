@@ -3,16 +3,20 @@
 package cursoracptest_test
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // assistantChat is an assistant conversation on a simulated cursor-agent.
@@ -222,6 +226,45 @@ func TestCursorAssistantSignedOut(t *testing.T) {
 	}
 	c.say(map[string]any{"session_id": c.sid, "text": "signed in again"})
 	c.waitReply("signed in again")
+}
+
+// The bridge ends an idle worker after a few minutes, so the sign-in usually expires with no worker running: the send
+// then says nothing was delivered (else the hub keeps the message as one that may have gone in), and the conversation
+// goes on once signed in.
+func TestCursorAssistantSignedOutAfterTheWorkerEnded(t *testing.T) {
+	t.Cleanup(cursor.SetACPIdleTimeoutForTest(100 * time.Millisecond))
+	home := shortTempDir(t, "ca-cold-")
+	c := startAssistantChat(t, home, "f6f6f6f6-1111-4222-8333-444444444444", nil)
+	c.say(map[string]any{"launcher": "cursor", "text": "signed in"})
+	c.waitReply("signed in")
+	pid, _ := findTrace(t, c.trace, "spawn")[0]["pid"].(float64)
+	waitUntil(t, 8*time.Second, "the idle worker to end", func() bool { return syscall.Kill(int(pid), 0) != nil })
+
+	flag := filepath.Join(home, ".cursor", "signed-out")
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.callRaw("session.send", map[string]any{"session_id": c.sid, "text": "still there?", "client_msg_id": "cold-1"})
+	var refused *rpc.Error
+	if !errors.As(err, &refused) || refused.Code != cursor.ECodeCursorACPAuthRequired {
+		t.Fatalf("send while signed out: %v", err)
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+		Retryable *bool  `json:"retryable"`
+	}
+	if err := json.Unmarshal(refused.Data, &data); err != nil || data.Delivered != "none" || data.Retryable == nil || *data.Retryable {
+		t.Fatalf("refusal data = %s (%v), want delivered none and not retryable", refused.Data, err)
+	}
+
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	c.mustCall("session.send", map[string]any{"session_id": c.sid, "text": "signed in again", "client_msg_id": "cold-2"}, nil)
+	c.waitReply("signed in again")
+	if c.replies("still there?") != 0 {
+		t.Fatal("the refused message was sent later")
+	}
 }
 
 // The hub keeps a list of what each computer can run. It is told to read it again when the Cursor bridge connects or is

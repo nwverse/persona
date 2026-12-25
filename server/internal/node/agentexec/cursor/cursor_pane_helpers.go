@@ -297,13 +297,14 @@ func ValidateAssistantSend(
 }
 
 // AssistantError words an expired cursor-agent sign-in for an assistant chat; every other error passes as it is. The
-// message is never moved to another launcher.
+// message is never moved to another launcher. The bridge refuses with this code only before it queues the prompt, so
+// nothing reached Cursor: without saying so the send would count as one that may have gone in (sessionexec.Uncertain).
 func AssistantError(ctx context.Context, err error) error {
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != codeCursorACPAuthRequired {
 		return err
 	}
-	return &rpc.Error{Code: codeCursorACPAuthRequired, Message: i18n.T(i18n.From(ctx), "rpc-errors.assistant_cursor_signed_out"), Data: json.RawMessage(`{"retryable":false}`)}
+	return &rpc.Error{Code: codeCursorACPAuthRequired, Message: i18n.T(i18n.From(ctx), "rpc-errors.assistant_cursor_signed_out"), Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
 }
 
 // NormalizeAssistantMode normalizes an assistant permission mode or applies defaultMode for new sessions.
