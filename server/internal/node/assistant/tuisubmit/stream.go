@@ -1,4 +1,4 @@
-package node
+package tuisubmit
 
 import (
 	"encoding/json"
@@ -6,9 +6,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/steerrest"
+	nativetranscript "github.com/nwverse/persona/server/internal/transcript"
 )
 
-type tuiTranslator struct {
+type Translator struct {
 	busy, apiPending bool // apiPending: main-thread request waits; start preserves it, explicit local commands clear
 	version          string
 	messages         map[string]bool // assistant message ids whose message_start went out
@@ -52,9 +53,9 @@ func (r *tuiRow) blocks() []tuiBlock {
 	return out
 }
 
-func newTUITranslator() *tuiTranslator { return &tuiTranslator{messages: map[string]bool{}} }
+func NewTranslator() *Translator { return &Translator{messages: map[string]bool{}} }
 
-func (t *tuiTranslator) row(line []byte) []map[string]any {
+func (t *Translator) Row(line []byte) []map[string]any {
 	var r tuiRow
 	if json.Unmarshal(line, &r) != nil || r.Sidechain {
 		return nil
@@ -97,6 +98,12 @@ func (t *tuiTranslator) row(line []byte) []map[string]any {
 		}
 		return t.start()
 	case "assistant":
+		if r.Message.Model == "<synthetic>" {
+			blocks := r.blocks()
+			if len(blocks) == 1 && blocks[0].Type == "text" && nativetranscript.ReplyPlaceholder(blocks[0].Text) {
+				return nil
+			}
+		}
 		out := t.start()
 		at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
 		if !at.Before(t.apiRequestAt) {
@@ -129,7 +136,7 @@ func (t *tuiTranslator) row(line []byte) []map[string]any {
 	return nil
 }
 
-func (t *tuiTranslator) start() []map[string]any {
+func (t *Translator) start() []map[string]any {
 	if t.busy {
 		return nil
 	}
@@ -141,7 +148,7 @@ func (t *tuiTranslator) start() []map[string]any {
 	return []map[string]any{init}
 }
 
-func (t *tuiTranslator) end(text string, failed bool) []map[string]any {
+func (t *Translator) end(text string, failed bool) []map[string]any {
 	if !t.busy {
 		return nil
 	}
@@ -156,17 +163,21 @@ func (t *tuiTranslator) end(text string, failed bool) []map[string]any {
 	return []map[string]any{t.interruptAt.Result(subtype, failed, text)}
 }
 
-func (t *tuiTranslator) idle() []map[string]any {
+func (t *Translator) Idle() []map[string]any {
 	if t.apiPending {
 		return nil
 	}
 	return t.end(t.lastText, t.apiError)
 }
 
-func (t *tuiTranslator) undeliverable(note string) []map[string]any {
+func (t *Translator) Undeliverable(note string) []map[string]any {
 	if t.busy {
 		t.undelivered = note
 		return nil
 	}
 	return append(t.start(), t.end(note, true)...)
 }
+
+func (t *Translator) Busy() bool { return t.busy }
+
+func (t *Translator) HasUndelivered() bool { return t.undelivered != "" }

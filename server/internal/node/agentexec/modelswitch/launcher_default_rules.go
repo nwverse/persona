@@ -47,6 +47,43 @@ type claudeDefaultSettings struct {
 // ClaudeDefaultSettings is the exported alias for the typed settings port.
 type ClaudeDefaultSettings = claudeDefaultSettings
 
+// ParseClaudeDefaultSettingsJSON decodes a Claude Code settings.json document
+// into the typed ClaudeDefaultSettings port. Non-string env values are ignored;
+// a present non-object modelSettings is flagged malformed.
+func ParseClaudeDefaultSettingsJSON(raw []byte) (ClaudeDefaultSettings, error) {
+	var doc struct {
+		Model         string                     `json:"model"`
+		Env           map[string]json.RawMessage `json:"env"`
+		EffortLevel   string                     `json:"effortLevel"`
+		ModelSettings json.RawMessage            `json:"modelSettings"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ClaudeDefaultSettings{}, err
+	}
+	s := ClaudeDefaultSettings{Model: doc.Model, EffortLevel: doc.EffortLevel}
+	if doc.Env != nil {
+		s.Env = map[string]string{}
+		for k, v := range doc.Env {
+			var sv string
+			if json.Unmarshal(v, &sv) == nil {
+				s.Env[k] = sv
+			}
+		}
+	}
+	if trimmed := strings.TrimSpace(string(doc.ModelSettings)); trimmed != "" && trimmed != "null" {
+		var perModel map[string]json.RawMessage
+		if err := json.Unmarshal(doc.ModelSettings, &perModel); err == nil && perModel != nil {
+			s.ModelSettings = make(map[string]struct{}, len(perModel))
+			for k := range perModel {
+				s.ModelSettings[k] = struct{}{}
+			}
+		} else {
+			s.ModelSettingsMalformed = true
+		}
+	}
+	return s, nil
+}
+
 // claudeEffortOptions is the verbatim effortLevel enum from the shared Claude
 // settings catalog ("auto" plus low/medium/high/xhigh; "max" is deliberately
 // not accepted from settings.json).

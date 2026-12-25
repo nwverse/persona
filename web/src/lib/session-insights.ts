@@ -110,10 +110,14 @@ export interface SessionInsightsOptions {
   ttftMs?: number | null;
 }
 
+export type CompactDisabledReason = "compacting" | "busy" | "routed" | "blocked";
+
 export interface CompactSupport {
   supported: boolean;
   mode: "assistant" | "agent" | null;
   running: boolean;
+  disabled: boolean;
+  disabledReason: CompactDisabledReason | null;
 }
 
 export interface StepTokenUsage {
@@ -552,21 +556,59 @@ export function summarizeStepTelemetry(
 }
 
 /**
- * Determines whether one-click context compaction is supported for the session.
- * - Blocked (setup gate / offline / read-only composer) or routed (active task route): never offered.
+ * Computes the positive unaccounted context gap (`min(currentTokens, totalTokens) - occupiedTokens`)
+ * shown as a neutral gray segment in the stacked breakdown bar.
+ * Safely returns 0 when window capacity or current tokens are absent, or when occupiedTokens >= currentTokens.
+ */
+export function unattributedContextTokens(
+  breakdown: Pick<SessionContextBreakdown, "totalTokens" | "occupiedTokens"> | null | undefined,
+  currentTokens?: number | null,
+): number {
+  if (!breakdown || breakdown.totalTokens <= 0) return 0;
+  if (typeof currentTokens !== "number" || !Number.isFinite(currentTokens) || currentTokens <= 0) return 0;
+  const reportedUsed = Math.min(Math.round(currentTokens), breakdown.totalTokens);
+  return Math.max(0, reportedUsed - breakdown.occupiedTokens);
+}
+
+const isSessionTurnRunning = (session: Session): boolean =>
+  session.state === "working" || session.status === "working" || Boolean(session.starting);
+
+/**
+ * Determines whether context compaction is supported for the session and whether it is temporarily disabled.
  * - Assistant chats: requires hub `assistant_compact` feature (uses POST …/compact).
  * - Agent chats: requires a terminal-command agent (`!source_kind`), send capability, and a send callback.
+ * - When supported, active compaction, task routing, running turns, or composer/setup blocks keep the entry
+ *   present in a disabled state with an explicit reason instead of hiding it.
  */
 export function compactActionSupport(
   session: Session | undefined,
   opts: { assistant?: boolean; hubSupportsAssistantCompact?: boolean; hasSendCompact?: boolean; blocked?: boolean; routed?: boolean },
 ): CompactSupport {
-  if (!session || opts.blocked || opts.routed) return { supported: false, mode: null, running: false };
-  const isAssistant = Boolean(opts.assistant || session.assistant);
-  if (isAssistant) {
-    const supported = Boolean(opts.hubSupportsAssistantCompact);
-    return { supported, mode: supported ? "assistant" : null, running: session.compaction?.state === "running" };
+  if (!session || session.deleted || session.archived) {
+    return { supported: false, mode: null, running: false, disabled: false, disabledReason: null };
   }
-  const supported = Boolean(!session.source_kind && sessionCan(session, "send") && opts.hasSendCompact);
-  return { supported, mode: supported ? "agent" : null, running: false };
+  const isAssistant = Boolean(opts.assistant || session.assistant);
+  const supported = isAssistant
+    ? Boolean(opts.hubSupportsAssistantCompact)
+    : Boolean(!session.source_kind && sessionCan(session, "send") && opts.hasSendCompact);
+  if (!supported) {
+    return { supported: false, mode: null, running: false, disabled: false, disabledReason: null };
+  }
+  const running = session.compaction?.state === "running";
+  const disabledReason: CompactDisabledReason | null = running
+    ? "compacting"
+    : opts.routed
+      ? "routed"
+      : isSessionTurnRunning(session)
+        ? "busy"
+        : opts.blocked
+          ? "blocked"
+          : null;
+  return {
+    supported: true,
+    mode: isAssistant ? "assistant" : "agent",
+    running,
+    disabled: disabledReason !== null,
+    disabledReason,
+  };
 }

@@ -50,7 +50,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		{"core/conversation.chrome", `
 			core/conversation.nav-rail=pinned core/conversation.relation-bar=pinned core/conversation.topics-bar=pinned
 			core/conversation.pinned-anchor-bar=pinned core/conversation.goal-bar=pinned
-			core/conversation.running-status-bar=pinned core/conversation.queue-strip=pinned`},
+			core/conversation.running-status-bar=pinned core/conversation.queue-strip=pinned
+			core/conversation.prompt-cache-notice=hidden`},
 		{"core/conversation.task-tray", `
 			core/conversation.task-tray-bar=pinned core/conversation.task-tray-needs=pinned core/conversation.task-tray-running=pinned
 			core/conversation.task-tray-verify=pinned core/conversation.task-tray-parked=pinned core/conversation.task-tray-review=pinned
@@ -178,6 +179,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			want := []string{"web"}
 			if entry.ID == "core/navigation.conversation-row-direction-badge" {
 				want = append(want, "android", "harmony", "ios", "macos")
+			} else if entry.ID == "core/conversation.prompt-cache-notice" {
+				want = append(want, "harmony")
 			}
 			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, want) {
 				t.Errorf("%s binding = %+v, want hosts %v", entry.ID, entry.Binding, want)

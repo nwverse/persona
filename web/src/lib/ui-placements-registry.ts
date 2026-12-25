@@ -141,6 +141,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.pinned-anchor-bar",
       "core/conversation.goal-bar",
       "core/conversation.running-status-bar",
+      "core/conversation.prompt-cache-notice",
       "core/conversation.queue-strip",
     ),
     {

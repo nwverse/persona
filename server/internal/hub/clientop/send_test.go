@@ -44,9 +44,17 @@ func TestKeepableConflictAndLauncher(t *testing.T) {
 	if got := KeepLauncher(nil, nil); got != "" {
 		t.Fatalf("KeepLauncher empty = %q, want empty", got)
 	}
-	blocker, tasks, count := ParseBackgroundTasksBlocker([]byte(`{"reason":"background_tasks","background_tasks":[{"id":"t1","description":"build"}],"background_tasks_count":2}`))
-	if blocker != proto.UndeliveredBlockerBackgroundTasks || len(tasks) != 1 || count != 2 {
-		t.Fatalf("ParseBackgroundTasksBlocker = (%q, %d, %d), want (background_tasks, 1, 2)", blocker, len(tasks), count)
+	reason, blocker, tasks, count := ParseBusyRefusal(assistantwire.CodeConversationBusy,
+		[]byte(`{"reason":"background_tasks","background_tasks":[{"id":"t1","description":"build"}],"background_tasks_count":2}`))
+	if reason != assistantwire.BusyReasonBackgroundTasks || blocker != proto.UndeliveredBlockerBackgroundTasks || len(tasks) != 1 || count != 2 {
+		t.Fatalf("ParseBusyRefusal = (%q, %q, %d, %d), want background_tasks blocker with 1 task and count 2", reason, blocker, len(tasks), count)
+	}
+	reason, blocker, tasks, count = ParseBusyRefusal(assistantwire.CodeConversationBusy, []byte(`{"reason":"compacting"}`))
+	if reason != assistantwire.BusyReasonCompacting || blocker != "" || len(tasks) != 0 || count != 0 {
+		t.Fatalf("ParseBusyRefusal(compacting) = (%q, %q, %d, %d), want reason only", reason, blocker, len(tasks), count)
+	}
+	if reason, blocker, _, _ = ParseBusyRefusal(assistantwire.CodeConversationCompacting, []byte(`{"reason":"compacting"}`)); reason != "" || blocker != "" {
+		t.Fatalf("ParseBusyRefusal must ignore non-busy codes, got %q %q", reason, blocker)
 	}
 }
 

@@ -42,7 +42,8 @@ func HasRequestKey(p *assistantwire.RolePipeline, requestKey string) bool {
 // rework budget, or an unfinished handoff; callers refuse the review before writing any ledger, feed or delivery.
 func PlanTaskReview(p *assistantwire.RolePipeline, verdict, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time) ReviewPlan {
 	plan := ReviewPlan{Previous: p}
-	if p == nil || p.State == assistantwire.RolePipelineCancelled {
+	if p == nil || p.State == assistantwire.RolePipelineCancelled ||
+		(p.State == assistantwire.RolePipelineCompleted && verdict == TaskReviewCancelled) {
 		return plan
 	}
 	if verdict == "rework" && requestKey != "" && HasRequestKey(p, requestKey) {

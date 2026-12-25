@@ -17,7 +17,7 @@ import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEven
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
-import { attentionReason, copyableSessionId, externalLink, failureReason, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../../lib/format";
+import { attentionReason, copyableSessionId, externalLink, failureReason, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf, when } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { canAutoRename, startAutoRename, useAgentNaming } from "../../../lib/agent-naming";
 import { conversationPage } from "../../../lib/conversation-page";
@@ -56,11 +56,11 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
-import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
+import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
 import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
-import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../../lib/own-sends";
+import { claimRestore, noteOwnSend, ownSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
@@ -202,7 +202,7 @@ import { openExpanded } from "../../chat/expanded";
 import { containsInput } from "../../../lib/user-input-entry";
 import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
-import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine } from "../../chat/Lines";
+import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine, RefusalUpdatesPausedLine } from "../../chat/Lines";
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
 import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
@@ -249,7 +249,7 @@ import type { MessagePick } from "../../../lib/message-pick";
 import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSearchHit } from "../../../lib/chat-search";
 import type { SearchLoadOutcome } from "../../../lib/chat-search-history";
 import { chatFiles } from "../../../lib/mentions";
-import { dedupeQueuedOutbox, OutboxBubbles } from "../../chat/OutboxBubbles";
+import { canRepresentQueued, dedupeQueuedOutbox, OutboxBubbles } from "../../chat/OutboxBubbles";
 import { MainRuntimeSlot, PersistentAssistantStatus } from "../../assistant/MainRuntimeSlot";
 import { AssistantFace, CompactionStrip, useAssistantMenu } from "../../assistant/AssistantChat";
 import { PageBoundary } from "../../PageBoundary";
@@ -274,7 +274,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { displayLines, feedClearFloorAt, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
+import { displayLines, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
@@ -1028,6 +1028,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // what other pages sent here ("Ask Persona", "Hand to AI"…): shown like this page's own sending bubbles (lib/outbox.ts)
   const outbox = useStore((s) => s.outbox[outboxKey(mid, sid)] ?? []);
   const online = useStore((s) => s.conn === "online");
+  const outboxConnected = useStore((s) => s.conn === "online" && s.link.networkUp && !s.link.nextTry);
   const cancelBeforePost = useRef(new Map<string, () => void>());
   const cancelQueued = useCallback((id: string) => {
     const cancel = cancelBeforePost.current.get(id);
@@ -1039,6 +1040,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const key = outboxKey(mid, sid);
     const now = Date.now();
     for (const id of ids) {
+      if (outboxEntry(mid, sid, id)?.state === "failed") continue;
       acceptOutgoing(key, id, now);
       markMessageQueued(mid, sid, id);
     }
@@ -1073,11 +1075,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!hasQueue) queueMemory.current = undefined;
   }, [hasQueue]);
   const visibleOutbox = useMemo(() => {
-    const deduped = dedupeQueuedOutbox(outbox, session?.queued);
+    // the message itself, in the same render: never next to its own bubble, whatever the store settles after
+    const shown = new Set(live.items.map((it) => it.client_msg_id));
+    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id)), session?.queued);
     if (!withdrawnQueuedIds?.length) return deduped;
     const withdrawn = new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     return withdrawn.size ? deduped.filter((entry) => !withdrawn.has(entry.id.toLowerCase())) : deduped;
-  }, [outbox, session?.queued, withdrawnQueuedIds]);
+  }, [outbox, live.items, session?.queued, withdrawnQueuedIds]);
   const queueCandidates = useMemo(() => {
     const withdrawn = withdrawnQueuedIds?.length
       ? new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
@@ -1085,7 +1089,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return [
       ...pending.filter((p) => !p.handoff && !p.removing && !withdrawn?.has(p.id.toLowerCase())),
       ...outbox
-        .filter((e) => e.state !== "failed" && !withdrawn?.has(e.id.toLowerCase()))
+        .filter((e) => canRepresentQueued(e) && !withdrawn?.has(e.id.toLowerCase()))
         .map((e) => ({ id: e.id, raw: e.text, images: e.images, before: [] as string[] })),
     ];
   }, [pending, outbox, withdrawnQueuedIds]);
@@ -1208,7 +1212,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [live.items]);
   const working = !withdrawnTail && (state === "working" || streaming || outgoing > 0 || awaiting);
   // An Agent idle past its prompt cache's lifetime with a large context (#18249): the line over the composer.
-  const promptCache = !assistant && !working ? session?.prompt_cache : undefined;
+  const promptCache = chromePlacements.showPromptCacheNotice && !assistant && !working ? session?.prompt_cache : undefined;
   const promptCacheCold = usePromptCacheExpired(promptCache);
   // The user's time stays in its row until the finished reply can show its own. An item that lands
   // while the turn is still running otherwise removes a line above the live work and moves it up.
@@ -1319,6 +1323,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const noDetails = Boolean(detail.error) && (detailMissing || !session);
   const gone = detailMissing && !isMain;
   const refusedNoRow = (noRow && !isMain) || hydrating;
+  // Connection grace keeps the chrome online across a socket drop. Only a connected hub can confirm the turn ended.
+  // An idle row can also predate the send while admission is still making its way to the session list.
+  let outboxSettledAt = 0;
+  if (outboxConnected && !offlineLine && session && !noRow && !hydrating && !session.starting && !session.switching) {
+    if (clearTargetOnline === false || state === "offline" || session.status === "interrupted") {
+      outboxSettledAt = Infinity;
+    } else if (!streaming && !compacting && (idle || stateOf(session) === "error")) {
+      outboxSettledAt = Date.parse(session.state_since ?? session.updated_at ?? "") || Infinity;
+    }
+  }
+  // when this page learnt it: only a receipt read since then may offer Resend
+  const outboxSettledSeen = useMemo(() => outboxSettledAt && Date.now(), [outboxSettledAt]);
   const unknownGate = useRef({ isMain, gone: detailMissing });
   unknownGate.current = { isMain, gone: detailMissing };
   // A gone chat is read again a few times by itself (runtime-session.ts), and the notice above it keeps a Retry for after
@@ -1592,7 +1608,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
+  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
 
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
@@ -1601,7 +1617,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   useEffect(() => {
     const deadlines = [
       ...expiringPending.map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
-      ...outbox.filter((e) => e.state === "sent" && !e.applied).map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
+      ...outbox.filter((e) => e.state === "sent").map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
       ...outbox.filter((e) => e.state === "failed").map((e) => e.at + FAILED_RETENTION_MS),
     ];
     if (!deadlines.length) return;
@@ -3635,7 +3651,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   // failed messages where they were sent: before the first message written after them, scoped to the loaded history
   // window (lib/outbox.ts placeFailed)
-  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom), [lines, outboxInWindow, historyFrom]);
+  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom, (id) => ownSend(`${mid}/${sid}`, id)?.at), [lines, outboxInWindow, historyFrom, mid, sid]);
   const failedAnchorIds = useMemo(() => new Set(placed.before.keys()), [placed]);
   // Review turns that lack positive closure (answer or successful terminal tool) or sit by an error, computed on the
   // error-aware raw projection before emptyResponse is cleared. This is state-independent so stale / needs_you /
@@ -4118,7 +4134,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       for (const line of linesNow.current) {
         const segs = line.kind === "segment" ? [line.seg]
           : line.kind === "supervision" ? line.lines.flatMap((child) => child.kind === "segment" ? [child.seg] : []) : [];
-        if (segs.some((seg) => seg.steps.some((step) => step.kind === "tool" && step.use.tool_use_id === call))) {
+        if (segs.some((seg) => seg.steps.some((step) =>
+          (step.kind === "tool" && step.use.tool_use_id === call) ||
+          (step.kind === "fold" && step.item.fold?.tasks?.some((task) => task.source_tool_use_id === call))
+        ))) {
           pinLineFor(line.id, 6000);
           break;
         }
@@ -4132,6 +4151,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [mid, sid, follow, expandFold, landRow, setView, beginNavigation, pinLineFor],
   );
   const jump = useCallback((call: string) => void jumpToCall(call), [jumpToCall]);
+  const jumpToPlanChip = useCallback((planId: string) => {
+    const current = beginNavigation();
+    if (viewNow.current === "term") setView("chat");
+    const targetLine = linesNow.current.findLast((line) => line.kind === "segment")?.id;
+    if (targetLine) pinLineFor(targetLine, 6000);
+    void import("../../chat/plan-step-anchors").then(({ landOnPlanChip }) =>
+      landOnPlanChip({ planId, scope: `${mid}/${sid}:`, current, scroller: () => scroller.current, start: () => follow(false), land: landRow }),
+    );
+  }, [mid, sid, follow, landRow, setView, beginNavigation, pinLineFor]);
   // A link to one of its subagents' conversations (#5030, lib/subagent-link.ts): that subagent's card in view, opened; a
   // workflow agent's, its run's card. Once the chat and its subagents are in; a subagent no longer listed: just the chat.
   const linkedAgent = useSubagentLink(mid, sid);
@@ -4519,7 +4547,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the same plan as its last exchange's header chip (SegmentView `plan`): unless a later message of the user's started
   // another turn
   const headPlan = plan && !plan.superseded ? plan : undefined;
-  const planLine = headPlan && lines.findLast((l) => l.kind === "segment")?.id;
+  const planSegLine = headPlan ? lines.findLast((l) => l.kind === "segment") : undefined;
+  const planLine = planSegLine?.id;
+  const hasPlanChip = Boolean(headPlan && planSegLine && (planSegLine.live || (planSegLine.seg.cut && headPlan.done < headPlan.total)));
   // Close Plan in the pill's flyout hides it until the plan changes (cindy's PinnedPlanPanel)
   const [planClosed, closePlan] = usePlanClosed(`${mid}/${sid}`, plan);
   const lastLine = lines[lines.length - 1];
@@ -4559,6 +4589,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     await deliver(resolved.payload, uuid());
     return true;
   }, [deliver, mid, sid]);
+  const emptyExplained = lastLine?.kind === "segment" && Boolean(lastLine.seg.emptyResponse) && hasRestartNotice(feed, lastLine.seg.user);
   const emptyAction = canDirectSend && !working && !waitingOnUser && !stateUnknown && !gate.blocked ? retryEmpty : undefined;
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
@@ -4810,7 +4841,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       key: `failed:${id}`,
       kind: "outbox",
       estimate: 64,
-      node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
+      node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
@@ -4837,7 +4868,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
     <Suspense key={plan.id} fallback={null}>
-      <PlanPill todos={plan.todos} total={plan.total} step={plan.step} live={lastLive} onClose={closePlan} />
+      <PlanPill
+        planId={plan.id}
+        todos={plan.todos}
+        total={plan.total}
+        step={plan.step}
+        live={lastLive}
+        onClose={closePlan}
+        segs={segs}
+        scope={`${mid}/${sid}:`}
+        onJumpCall={jump}
+        onJumpPlan={jumpToPlanChip}
+        hasPlanChip={hasPlanChip}
+      />
     </Suspense>
   ) : null;
   // Persona's own chats too (#3654), and from the moment the message is in, not from the hub's next push
@@ -5292,7 +5335,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const foldModel = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.model");
   const statusProps = !readOnlyTakeover && session ? {
     session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
-    onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
+    onCompact: isAssistant || readOnlySession || archivedHere || session.archived || session.deleted ? undefined : compactSession,
+    showSource: !readOnlyContinue,
     noContext: plain,
   } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
@@ -5723,6 +5767,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           turnErrorCode={d.line.id === lastLine?.id ? session?.turn_error_code : undefined}
                           limit={d.line.kind === "apiError" && d.line.id === limitOn ? limitLine : undefined}
                           exhausted={d.line.kind === "apiError" && d.line.id === lastLine?.id ? exhausted : undefined}
+                          emptyExplained={d.line.id === lastLine?.id && emptyExplained || undefined}
                           assistant={assistant}
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
@@ -5731,6 +5776,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
                           liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                           plan={!viewingHistory && d.line.id === planLine ? headPlan : undefined}
+                          planSegs={!viewingHistory && d.line.id === planLine ? segs : undefined}
                         />
                       ));
                     }
@@ -5756,6 +5802,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             turnErrorCode={row.line.id === lastLine?.id ? session?.turn_error_code : undefined}
                             limit={row.line.kind === "apiError" && row.line.id === limitOn ? limitLine : undefined}
                             exhausted={row.line.kind === "apiError" && row.line.id === lastLine?.id ? exhausted : undefined}
+                            emptyExplained={row.line.id === lastLine?.id && emptyExplained || undefined}
                             assistant={assistant}
                             bare
                             latestReplyId={!viewingHistory && row.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
@@ -5764,6 +5811,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
                             liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                             plan={!viewingHistory && row.line.id === planLine ? headPlan : undefined}
+                            planSegs={!viewingHistory && row.line.id === planLine ? segs : undefined}
                           />
                         ));
                       }
@@ -5808,7 +5856,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   dimmed={Boolean((p.posting && !online) || p.waits)}
                   gutterState={p.waits ? "waiting" : p.posting ? (online ? "sending" : "waiting") : undefined} />
               </div>
-            ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
+            ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
               ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (
                 <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
                   <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>
@@ -5880,10 +5928,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           {returnPlace && !search.open && !picked && (
             <ReadingPositionPill onReturn={() => void restoreReadingPlace(returnPlace)} onDismiss={dismissReturnPlace} />
           )}
-          {live.cacheRefreshing && !viewingHistory && !embedded && (
+          {(live.cacheRefreshing || live.savedCopyAt !== undefined) && !viewingHistory && !embedded && (
             <div role="status" data-testid="chat-cache-updating"
               className="pointer-events-none rounded-full border border-line bg-surface px-3 py-1 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
-              {t("chat-chatview.updating")}
+              {live.savedCopyAt !== undefined
+                ? t("chat-chatview.saved_copy", { time: when(new Date(live.savedCopyAt).toISOString()) })
+                : t("chat-chatview.updating")}
             </div>
           )}
         </div>
@@ -5992,7 +6042,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               canPick={!readOnlySession && !archivedHere && !session.guest} onDismiss={dismissBanner}
             />
           </Suspense>
-        ) : bannerError && (
+        ) : bannerError ? (
           <ErrorBanner
             key={errorKey(bannerError)}
             line={bannerError}
@@ -6008,8 +6058,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             compactingToResend={compactingToResend || (isAssistant && compacting)}
             refused={{ itemId: bannerError.item.id, items: live.items, open: openRewindAt }}
             onDismiss={dismissBanner}
+            pausedUpdates={session?.assistant && session.updates_paused && !detached && !viewingHistory
+              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline) }
+              : null}
           />
-        )}
+        ) : session?.assistant && session.updates_paused && !detached && !viewingHistory ? (
+          <Suspense fallback={null}>
+            <RefusalUpdatesPausedLine
+              session={session}
+              canEdit={!readOnlySession && !archivedHere && !session.guest}
+              offline={Boolean(offline)}
+            />
+          </Suspense>
+        ) : null}
         {/* a logical conversation's input that has not gone in (#17431), or a kept message waiting on running background
             tasks: never an idle chat that swallowed a message */}
         {!detached && !viewingHistory && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (

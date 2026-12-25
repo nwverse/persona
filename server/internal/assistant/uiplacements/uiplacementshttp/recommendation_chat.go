@@ -140,6 +140,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
+				hostedPlacement("core/conversation.prompt-cache-notice", hidden, "web", "harmony"),
 			},
 		},
 		{

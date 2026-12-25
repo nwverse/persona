@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -1526,4 +1527,1594 @@ func TestRapidEventBusCloseDuringNotifyFailure(t *testing.T) {
 			rt.Fatal("bus.Close hung during failing delivery")
 		}
 	})
+}
+
+// rapidEBPublished is one host event published while a subscription starts.
+type rapidEBPublished struct {
+	topic string
+	tag   string
+}
+
+// rapidEBStartupSchedule is one generated startup interleaving: a subscription
+// starts behind a gated Store.Load and initial Store.Save while bursts of
+// matching and non-matching events publish, and the store or bus may fail,
+// cancel or close at either gate.
+type rapidEBStartupSchedule struct {
+	capacity    int
+	subTopics   []string
+	restored    bool
+	delivered   uint64
+	floor       uint64
+	head        bool
+	tailCount   int
+	burst1      []rapidEBPublished
+	loadOutcome string
+	burst2      []rapidEBPublished
+	saveOutcome string
+	postCommit  []rapidEBPublished
+}
+
+// rapidEBRestoredState builds a persisted subscription state seeded in the
+// store before startup, including optional in-flight head and tail events.
+func rapidEBRestoredState(id, ext string, subTopics []string, delivered, floor uint64, head bool, tailCount int) Subscription {
+	topic := subTopics[0]
+	state := Subscription{
+		id: id, extension: ext, topics: append([]string(nil), subTopics...), durable: true,
+		nextSeq: floor + uint64(tailCount) + 1, delivered: delivered, floor: floor,
+	}
+	if head {
+		seq := delivered + 1
+		state.pending = append(state.pending, Record{
+			seq: seq, topic: topic, payload: json.RawMessage(fmt.Sprintf(`{"tag":"r%d"}`, seq)), at: time.Unix(int64(seq), 0).UTC(),
+		})
+	}
+	for i := 1; i <= tailCount; i++ {
+		seq := floor + uint64(i)
+		state.pending = append(state.pending, Record{
+			seq: seq, topic: topic, payload: json.RawMessage(fmt.Sprintf(`{"tag":"r%d"}`, seq)), at: time.Unix(int64(seq), 0).UTC(),
+		})
+	}
+	return state
+}
+
+// restoredState builds the persisted state seeded in the store before startup.
+func (sch rapidEBStartupSchedule) restoredState() Subscription {
+	return rapidEBRestoredState("rapid/startup", "rapid", sch.subTopics, sch.delivered, sch.floor, sch.head, sch.tailCount)
+}
+
+// rapidEBCommitSchedule is one generated commit-window interleaving: the
+// post-drain Save is gated while events publish, and the Save either succeeds
+// or fails after aborting the starting subscription.
+type rapidEBCommitSchedule struct {
+	capacity    int
+	subTopics   []string
+	restored    bool
+	delivered   uint64
+	floor       uint64
+	head        bool
+	tailCount   int
+	burst1      []rapidEBPublished
+	burst2      []rapidEBPublished
+	saveOutcome string
+	commitWin   []rapidEBPublished
+}
+
+func (sch rapidEBCommitSchedule) restoredState() Subscription {
+	return rapidEBRestoredState("rapid/startup", "rapid", sch.subTopics, sch.delivered, sch.floor, sch.head, sch.tailCount)
+}
+
+// rapidEBChanRecorder records deliveries and signals each one on ch so tests
+// wait for exact counts without polling.
+type rapidEBChanRecorder struct {
+	mu     sync.Mutex
+	events []rapidEBEvent
+	ch     chan struct{}
+}
+
+func (r *rapidEBChanRecorder) notify(_ context.Context, event string, params map[string]any) error {
+	cp := make(map[string]any, len(params))
+	for k, v := range params {
+		cp[k] = v
+	}
+	r.mu.Lock()
+	r.events = append(r.events, rapidEBEvent{event: event, params: cp})
+	r.mu.Unlock()
+	r.ch <- struct{}{}
+	return nil
+}
+
+func (r *rapidEBChanRecorder) snapshot() []rapidEBEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]rapidEBEvent(nil), r.events...)
+}
+
+func (r *rapidEBChanRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
+func rapidEBWaitCount(tb rapidEBFailer, rec *rapidEBChanRecorder, want int) {
+	tb.Helper()
+	deadline := time.After(10 * time.Second)
+	for rec.count() < want {
+		select {
+		case <-rec.ch:
+		case <-deadline:
+			tb.Fatalf("timed out waiting for %d deliveries, got %d", want, rec.count())
+		}
+	}
+}
+
+// rapidEBFullState reads the in-memory subscription state under its lock.
+type rapidEBFullState struct {
+	delivered uint64
+	pending   int
+	nextSeq   uint64
+	floor     uint64
+	inflight  bool
+	gap       *GapError
+	ok        bool
+}
+
+func rapidEBSubFullState(bus *Bus, id string) rapidEBFullState {
+	bus.mu.Lock()
+	s := bus.subs[id]
+	bus.mu.Unlock()
+	if s == nil {
+		return rapidEBFullState{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return rapidEBFullState{
+		delivered: s.delivered, pending: len(s.pending), nextSeq: s.nextSeq, floor: s.floor,
+		inflight: s.inflight != nil, gap: s.gap.clone(), ok: true,
+	}
+}
+
+// rapidEBModelEvent is one event in the independent reference model.
+type rapidEBModelEvent struct {
+	seq   uint64
+	topic string
+	tag   string
+}
+
+// rapidEBModelGap is the model's unreported dropped range.
+type rapidEBModelGap struct {
+	from, to uint64
+	topics   []string
+}
+
+// rapidEBModel is an independent reference model of the durable subscription's
+// bounded queue and gap bookkeeping during startup and delivery. It derives
+// the retained suffix and dropped prefix declaratively from the combined
+// sequence stream instead of replaying the production incremental bookkeeping.
+type rapidEBModel struct {
+	capacity  int
+	nextSeq   uint64
+	delivered uint64
+	floor     uint64
+	pending   []rapidEBModelEvent
+	gap       *rapidEBModelGap
+}
+
+// rapidEBWant is one expected delivery: either a gap signal or an event.
+type rapidEBWant struct {
+	gap        bool
+	from, to   uint64
+	topics     []string
+	topic, tag string
+	seq        uint64
+}
+
+func rapidEBModelMatches(ev rapidEBPublished, subTopics []string) bool {
+	if !IsHostTopic(ev.topic) {
+		return false
+	}
+	for _, topic := range subTopics {
+		if topic == ev.topic {
+			return true
+		}
+	}
+	return false
+}
+
+func rapidEBAddTopic(topics *[]string, topic string) {
+	if topic == "" {
+		return
+	}
+	for _, existing := range *topics {
+		if existing == topic {
+			return
+		}
+	}
+	*topics = append(*topics, topic)
+}
+
+func rapidEBModelFromSchedule(sch rapidEBStartupSchedule) *rapidEBModel {
+	return rapidEBModelFromStream(sch.capacity, sch.subTopics, sch.restored, sch.delivered, sch.floor, sch.head, sch.tailCount, sch.burst1, sch.burst2)
+}
+
+// rapidEBModelFromStream builds the reference model from the restored state and
+// the ordered streams of published events.
+func rapidEBModelFromStream(capacity int, subTopics []string, restored bool, delivered, floor uint64, head bool, tailCount int, streams ...[]rapidEBPublished) *rapidEBModel {
+	m := &rapidEBModel{capacity: capacity, nextSeq: 1}
+	var combined []rapidEBModelEvent
+	if restored {
+		topic := subTopics[0]
+		m.delivered = delivered
+		m.floor = floor
+		m.nextSeq = floor + uint64(tailCount) + 1
+		if head {
+			seq := delivered + 1
+			combined = append(combined, rapidEBModelEvent{seq: seq, topic: topic, tag: fmt.Sprintf("r%d", seq)})
+		}
+		for i := 1; i <= tailCount; i++ {
+			seq := floor + uint64(i)
+			combined = append(combined, rapidEBModelEvent{seq: seq, topic: topic, tag: fmt.Sprintf("r%d", seq)})
+		}
+	}
+	for _, stream := range streams {
+		for _, ev := range stream {
+			if !rapidEBModelMatches(ev, subTopics) {
+				continue
+			}
+			combined = append(combined, rapidEBModelEvent{seq: m.nextSeq, topic: ev.topic, tag: ev.tag})
+			m.nextSeq++
+		}
+	}
+	keep := min(m.capacity, len(combined))
+	dropped := combined[:len(combined)-keep]
+	m.pending = append([]rapidEBModelEvent(nil), combined[len(combined)-keep:]...)
+	for _, ev := range dropped {
+		if ev.seq > m.floor {
+			m.floor = ev.seq
+		}
+	}
+	if m.delivered < m.floor {
+		inPending := map[uint64]bool{}
+		for _, ev := range m.pending {
+			inPending[ev.seq] = true
+		}
+		var from, to uint64
+		count := 0
+		for seq := m.delivered + 1; seq <= m.floor; seq++ {
+			if inPending[seq] {
+				continue
+			}
+			if count == 0 {
+				from = seq
+			}
+			to = seq
+			count++
+		}
+		if count > 0 {
+			m.gap = &rapidEBModelGap{from: from, to: to}
+			for _, ev := range dropped {
+				if ev.seq >= from && ev.seq <= to {
+					rapidEBAddTopic(&m.gap.topics, ev.topic)
+				}
+			}
+		}
+	}
+	return m
+}
+
+func (m *rapidEBModel) gapBeforeDelivery() *rapidEBModelGap {
+	if m.gap == nil {
+		return nil
+	}
+	return &rapidEBModelGap{from: m.gap.from, to: m.gap.to, topics: append([]string(nil), m.gap.topics...)}
+}
+
+// drainDeliveries simulates the delivery worker draining the gap and pending
+// queue in order, updating the model to the acknowledged state.
+func (m *rapidEBModel) drainDeliveries() []rapidEBWant {
+	var out []rapidEBWant
+	pending := append([]rapidEBModelEvent(nil), m.pending...)
+	gap := m.gapBeforeDelivery()
+	for len(pending) > 0 || gap != nil {
+		if gap != nil && (len(pending) == 0 || pending[0].seq > gap.from) {
+			out = append(out, rapidEBWant{gap: true, from: gap.from, to: gap.to, topics: append([]string(nil), gap.topics...)})
+			if gap.to > m.delivered {
+				m.delivered = gap.to
+			}
+			if gap.to > m.floor {
+				m.floor = gap.to
+			}
+			gap = nil
+			continue
+		}
+		ev := pending[0]
+		pending = pending[1:]
+		out = append(out, rapidEBWant{topic: ev.topic, tag: ev.tag, seq: ev.seq})
+		if ev.seq > m.delivered {
+			m.delivered = ev.seq
+		}
+	}
+	m.pending = nil
+	m.gap = nil
+	return out
+}
+
+// deliverPublished records one post-commit event that is delivered and
+// acknowledged before the next publish, and returns its expected delivery and
+// sequence.
+func (m *rapidEBModel) deliverPublished(topic, tag string) (rapidEBWant, uint64) {
+	seq := m.nextSeq
+	m.nextSeq++
+	if seq > m.delivered {
+		m.delivered = seq
+	}
+	return rapidEBWant{topic: topic, tag: tag, seq: seq}, seq
+}
+
+func rapidEBSortedStrings(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
+func rapidEBCompareDelivery(tb rapidEBFailer, idx int, got rapidEBEvent, want rapidEBWant) {
+	tb.Helper()
+	if want.gap {
+		if got.event != "event.gap" {
+			tb.Fatalf("delivery %d = %+v, want event.gap %d..%d", idx, got, want.from, want.to)
+		}
+		if got.params["from"] != int(want.from) || got.params["to"] != int(want.to) {
+			tb.Fatalf("delivery %d gap = %v, want %d..%d", idx, got.params, want.from, want.to)
+		}
+		rawTopics, has := got.params["topics"]
+		var gotTopics []string
+		if has {
+			gotTopics, _ = rawTopics.([]string)
+		}
+		if !reflect.DeepEqual(rapidEBSortedStrings(gotTopics), rapidEBSortedStrings(want.topics)) {
+			tb.Fatalf("delivery %d gap topics = %v, want %v", idx, gotTopics, want.topics)
+		}
+		return
+	}
+	if got.event != "event."+want.topic || got.params["tag"] != want.tag {
+		tb.Fatalf("delivery %d = %+v, want event.%s tag %s", idx, got, want.topic, want.tag)
+	}
+}
+
+func rapidEBAwaitSignal(tb rapidEBFailer, what string, ch <-chan struct{}) {
+	tb.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		tb.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func rapidEBAwaitErr(tb rapidEBFailer, what string, ch <-chan error) error {
+	tb.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		tb.Fatalf("timed out waiting for %s", what)
+		return nil
+	}
+}
+
+func rapidEBAssertStartupCleaned(tb rapidEBFailer, bus *Bus, st *startingSub, id string) {
+	tb.Helper()
+	st.mu.Lock()
+	failed, done, buffered, dropped, topics := st.failed, st.done, len(st.buffered), st.dropped, len(st.topics)
+	st.mu.Unlock()
+	if !failed || done {
+		tb.Fatalf("starting state failed=%v done=%v, want failed true done false", failed, done)
+	}
+	if buffered != 0 || dropped != 0 || topics != 0 {
+		tb.Fatalf("starting buffer retained %d buffered, %d dropped, %d topics after failure", buffered, dropped, topics)
+	}
+	bus.mu.Lock()
+	entry := bus.starting[id]
+	starting := len(bus.starting)
+	bus.mu.Unlock()
+	if entry != nil || starting != 0 {
+		tb.Fatalf("starting entries = %d (entry present=%v), want 0", starting, entry != nil)
+	}
+	if got := bus.DurableSubscriptions(); got != 0 {
+		tb.Fatalf("DurableSubscriptions() = %d, want 0", got)
+	}
+}
+
+func rapidEBRecordTag(tb rapidEBFailer, rec Record) string {
+	tb.Helper()
+	var payload map[string]any
+	if err := json.Unmarshal(rec.payload, &payload); err != nil {
+		tb.Fatalf("record payload %s: %v", rec.payload, err)
+	}
+	tag, _ := payload["tag"].(string)
+	return tag
+}
+
+// validateRapidEBModel fails closed when the reference model's retained queue
+// is unbounded, its dropped sequences are not one contiguous range, or its gap
+// range overlaps retained events.
+func validateRapidEBModel(tb rapidEBFailer, m *rapidEBModel) {
+	tb.Helper()
+	if len(m.pending) > m.capacity {
+		tb.Fatalf("model pending len = %d, want <= capacity %d", len(m.pending), m.capacity)
+	}
+	inPending := map[uint64]bool{}
+	for i, ev := range m.pending {
+		if i > 0 && ev.seq <= m.pending[i-1].seq {
+			tb.Fatalf("model pending seq not increasing: %d after %d", ev.seq, m.pending[i-1].seq)
+		}
+		inPending[ev.seq] = true
+	}
+	missing := 0
+	var firstMissing, lastMissing uint64
+	for seq := m.delivered + 1; seq <= m.floor; seq++ {
+		if inPending[seq] {
+			continue
+		}
+		if missing == 0 {
+			firstMissing = seq
+		}
+		lastMissing = seq
+		missing++
+	}
+	if m.gap == nil {
+		if missing != 0 {
+			tb.Fatalf("model has %d missing sequences in %d..%d but no gap", missing, m.delivered+1, m.floor)
+		}
+		return
+	}
+	if m.gap.from > m.gap.to {
+		tb.Fatalf("model gap = %d..%d, want from <= to", m.gap.from, m.gap.to)
+	}
+	if m.gap.from <= m.delivered {
+		tb.Fatalf("model gap starts at %d, want > delivered %d", m.gap.from, m.delivered)
+	}
+	if m.gap.to > m.floor {
+		tb.Fatalf("model gap ends at %d, want <= floor %d", m.gap.to, m.floor)
+	}
+	if missing != int(m.gap.to-m.gap.from+1) {
+		tb.Fatalf("model missing sequence count = %d, gap %d..%d covers %d, want contiguous dropped range",
+			missing, m.gap.from, m.gap.to, m.gap.to-m.gap.from+1)
+	}
+	if m.gap.from != firstMissing || m.gap.to != lastMissing {
+		tb.Fatalf("model gap = %d..%d, want first missing %d..last missing %d", m.gap.from, m.gap.to, firstMissing, lastMissing)
+	}
+	for _, ev := range m.pending {
+		if ev.seq >= m.gap.from && ev.seq <= m.gap.to {
+			tb.Fatalf("model pending seq %d overlaps gap %d..%d", ev.seq, m.gap.from, m.gap.to)
+		}
+	}
+}
+
+// rapidEBValidateWants fails closed when expected event deliveries are out of
+// order or fall inside an expected gap range.
+func rapidEBValidateWants(tb rapidEBFailer, wants []rapidEBWant) {
+	tb.Helper()
+	type seqRange struct{ from, to uint64 }
+	var gaps []seqRange
+	for _, w := range wants {
+		if !w.gap {
+			continue
+		}
+		if w.from > w.to {
+			tb.Fatalf("expected gap %d..%d has from > to", w.from, w.to)
+		}
+		gaps = append(gaps, seqRange{w.from, w.to})
+	}
+	var lastSeq uint64
+	for i, w := range wants {
+		if w.gap {
+			continue
+		}
+		if w.seq == 0 {
+			tb.Fatalf("delivery %d event %s has zero seq", i, w.tag)
+		}
+		if w.seq <= lastSeq {
+			tb.Fatalf("delivery %d event seq %d not strictly increasing after %d", i, w.seq, lastSeq)
+		}
+		lastSeq = w.seq
+		for _, g := range gaps {
+			if w.seq >= g.from && w.seq <= g.to {
+				tb.Fatalf("delivery %d event seq %d overlaps gap %d..%d", i, w.seq, g.from, g.to)
+			}
+		}
+	}
+}
+
+// rapidEBCloneForRestore rebuilds the model state a restarted subscription
+// sees from persisted state: the gap range is derived again without topics.
+func rapidEBCloneForRestore(m *rapidEBModel) *rapidEBModel {
+	out := &rapidEBModel{
+		capacity: m.capacity, nextSeq: m.nextSeq, delivered: m.delivered, floor: m.floor,
+		pending: append([]rapidEBModelEvent(nil), m.pending...),
+	}
+	if m.gap != nil {
+		out.gap = &rapidEBModelGap{from: m.gap.from, to: m.gap.to}
+	}
+	return out
+}
+
+func rapidEBAssertPersistedModel(tb rapidEBFailer, store *startupGateStore, id string, model *rapidEBModel) {
+	tb.Helper()
+	state, ok := store.state(id)
+	if !ok {
+		tb.Fatalf("persisted state for %s missing", id)
+	}
+	if state.delivered != model.delivered || state.nextSeq != model.nextSeq || state.floor != model.floor {
+		tb.Fatalf("persisted state delivered=%d nextSeq=%d floor=%d, want %d %d %d",
+			state.delivered, state.nextSeq, state.floor, model.delivered, model.nextSeq, model.floor)
+	}
+	if len(state.pending) != len(model.pending) {
+		tb.Fatalf("persisted pending len = %d, want %d", len(state.pending), len(model.pending))
+	}
+	for i, want := range model.pending {
+		if state.pending[i].seq != want.seq || rapidEBRecordTag(tb, state.pending[i]) != want.tag {
+			tb.Fatalf("persisted pending[%d] = seq %d tag %q, want seq %d tag %q",
+				i, state.pending[i].seq, rapidEBRecordTag(tb, state.pending[i]), want.seq, want.tag)
+		}
+	}
+}
+
+func rapidEBAssertCommitFailed(tb rapidEBFailer, bus *Bus, st *startingSub, id string, rec *rapidEBChanRecorder) {
+	tb.Helper()
+	st.mu.Lock()
+	failed, done, buffered, dropped, topics := st.failed, st.done, len(st.buffered), st.dropped, len(st.topics)
+	st.mu.Unlock()
+	if !failed || !done {
+		tb.Fatalf("starting state failed=%v done=%v, want true true", failed, done)
+	}
+	if buffered != 0 || dropped != 0 || topics != 0 {
+		tb.Fatalf("starting buffer retained %d buffered, %d dropped, %d topics after failure", buffered, dropped, topics)
+	}
+	bus.mu.Lock()
+	entry := bus.starting[id]
+	starting := len(bus.starting)
+	bus.mu.Unlock()
+	if entry != nil || starting != 0 {
+		tb.Fatalf("starting entries = %d (entry present=%v), want 0", starting, entry != nil)
+	}
+	if got := bus.DurableSubscriptions(); got != 0 {
+		tb.Fatalf("DurableSubscriptions() = %d, want 0", got)
+	}
+	if got := rec.count(); got != 0 {
+		tb.Fatalf("deliveries after failed start = %d, want 0", got)
+	}
+}
+
+func rapidEBDrawTopics(rt *rapid.T, hostTopics []string) (subTopics, nonMatch []string) {
+	first := hostTopics[rapid.IntRange(0, len(hostTopics)-1).Draw(rt, "subTopic0")]
+	subTopics = []string{first}
+	if rapid.Bool().Draw(rt, "secondSubTopic") {
+		second := hostTopics[rapid.IntRange(0, len(hostTopics)-1).Draw(rt, "subTopic1")]
+		if second != first {
+			subTopics = append(subTopics, second)
+		}
+	}
+	for _, topic := range hostTopics {
+		if topic == subTopics[0] || (len(subTopics) > 1 && topic == subTopics[1]) {
+			continue
+		}
+		nonMatch = append(nonMatch, topic)
+	}
+	return subTopics, nonMatch
+}
+
+func rapidEBDrawPublish(rt *rapid.T, name string, subTopics, nonMatch []string) rapidEBPublished {
+	kind := rapid.IntRange(0, 9).Draw(rt, name+"Kind")
+	switch {
+	case kind < 6:
+		topic := subTopics[rapid.IntRange(0, len(subTopics)-1).Draw(rt, name+"Topic")]
+		return rapidEBPublished{topic: topic, tag: name}
+	case kind < 9:
+		topic := nonMatch[rapid.IntRange(0, len(nonMatch)-1).Draw(rt, name+"NonMatchTopic")]
+		return rapidEBPublished{topic: topic, tag: name}
+	default:
+		return rapidEBPublished{topic: "rapid.not-a-host-topic", tag: name}
+	}
+}
+
+// TestRapidEventBusStartupRecording checks the startingSub startup-recording
+// invariant (Refs #40625): bounded startup buffering, exact gap merge with
+// restored state, exact delivery order against an independent reference model,
+// and clean teardown on store failure, cancellation or Close.
+func TestRapidEventBusStartupRecording(t *testing.T) {
+	hostTopics := rapidEBHostTopics(t)
+	if len(hostTopics) < 3 {
+		t.Fatalf("need at least three host topics, got %v", hostTopics)
+	}
+	topic0, topic1, nonMatch0 := hostTopics[0], hostTopics[1], hostTopics[2]
+	hits := map[string]int{}
+	record := func(name string, cond bool) {
+		if cond {
+			hits[name]++
+		}
+	}
+
+	check := func(tb rapidEBFailer, sch rapidEBStartupSchedule) {
+		tb.Helper()
+		record("cap-one", sch.capacity == 1)
+		record("cap-more", sch.capacity > 1)
+		record("restored", sch.restored)
+		record("fresh", !sch.restored)
+		record("head", sch.head)
+		restoredPending := sch.tailCount
+		if sch.head {
+			restoredPending++
+		}
+		record("restored-over-capacity", sch.restored && restoredPending > sch.capacity)
+		record("restored-within-capacity", sch.restored && restoredPending <= sch.capacity)
+
+		store := newStartupGateStore()
+		if sch.restored {
+			store.seed(sch.restoredState())
+		}
+		loadGate := store.blockLoad()
+		saveGate := store.blockSave(1)
+		sentinel := errors.New("rapid: store failure")
+		if sch.loadOutcome == "error" {
+			store.failLoad(sentinel)
+		}
+		if sch.loadOutcome == "ok" && sch.saveOutcome == "error" {
+			store.failSave(1, sentinel)
+		}
+
+		rec := &rapidEBChanRecorder{ch: make(chan struct{}, 256)}
+		bus := New(store)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := NewSubscriber("rapid/startup", "rapid", sch.subTopics, rec.notify).WithDurable().WithQueue(sch.capacity)
+		subErr := make(chan error, 1)
+		go func() {
+			subErr <- bus.Subscribe(ctx, cfg)
+		}()
+		rapidEBAwaitSignal(tb, "Load to start", loadGate.entered)
+		st := startupEntry(bus, "rapid/startup")
+		if st == nil {
+			tb.Fatal("starting subscription entry missing during Load")
+		}
+
+		matching1 := 0
+		for _, ev := range sch.burst1 {
+			bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			if rapidEBModelMatches(ev, sch.subTopics) {
+				matching1++
+			}
+			record("nonmatch-host", IsHostTopic(ev.topic) && !rapidEBModelMatches(ev, sch.subTopics))
+			record("nonhost", !IsHostTopic(ev.topic))
+			buffered, dropped, _ := startupSnapshot(st)
+			if len(buffered) > sch.capacity {
+				tb.Fatalf("after burst1 publish %s: buffered len = %d, want <= %d", ev.tag, len(buffered), sch.capacity)
+			}
+			if want := max(0, matching1-sch.capacity); dropped != want {
+				tb.Fatalf("after burst1 publish %s: dropped = %d, want %d", ev.tag, dropped, want)
+			}
+		}
+		record("overflow-load", matching1 > sch.capacity)
+		record("no-overflow-load", matching1 <= sch.capacity)
+
+		if sch.loadOutcome != "ok" {
+			record("load-"+sch.loadOutcome, true)
+			switch sch.loadOutcome {
+			case "cancel":
+				cancel()
+				close(loadGate.release)
+			case "close":
+				closed := make(chan struct{})
+				go func() {
+					bus.Close()
+					close(closed)
+				}()
+				rapidEBAwaitSignal(tb, "Close during Load", closed)
+				close(loadGate.release)
+			default:
+				close(loadGate.release)
+			}
+			err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+			switch sch.loadOutcome {
+			case "error":
+				if !errors.Is(err, sentinel) {
+					tb.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					tb.Fatalf("Subscribe() error = %v, want context.Canceled", err)
+				}
+			case "close":
+				if !errors.Is(err, ErrClosed) {
+					tb.Fatalf("Subscribe() error = %v, want ErrClosed", err)
+				}
+			}
+			rapidEBAssertStartupCleaned(tb, bus, st, "rapid/startup")
+			bus.Publish(sch.subTopics[0], map[string]any{"tag": "after-failure"})
+			if got := rec.count(); got != 0 {
+				tb.Fatalf("deliveries after failed start = %d, want 0", got)
+			}
+			bus.Close()
+			return
+		}
+		record("load-ok", true)
+
+		close(loadGate.release)
+		rapidEBAwaitSignal(tb, "initial Save to start", saveGate.entered)
+		matching2 := 0
+		for _, ev := range sch.burst2 {
+			bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			if rapidEBModelMatches(ev, sch.subTopics) {
+				matching2++
+			}
+			record("nonmatch-host", IsHostTopic(ev.topic) && !rapidEBModelMatches(ev, sch.subTopics))
+			record("nonhost", !IsHostTopic(ev.topic))
+			buffered, dropped, _ := startupSnapshot(st)
+			if len(buffered) > sch.capacity {
+				tb.Fatalf("after burst2 publish %s: buffered len = %d, want <= %d", ev.tag, len(buffered), sch.capacity)
+			}
+			if want := max(0, matching2-sch.capacity); dropped != want {
+				tb.Fatalf("after burst2 publish %s: dropped = %d, want %d", ev.tag, dropped, want)
+			}
+		}
+		record("overflow-save", matching2 > sch.capacity)
+		record("no-overflow-save", matching2 <= sch.capacity)
+
+		if sch.saveOutcome != "ok" {
+			record("save-"+sch.saveOutcome, true)
+			switch sch.saveOutcome {
+			case "cancel":
+				cancel()
+				close(saveGate.release)
+			case "close":
+				closed := make(chan struct{})
+				go func() {
+					bus.Close()
+					close(closed)
+				}()
+				rapidEBAwaitSignal(tb, "Close during initial Save", closed)
+				close(saveGate.release)
+			default:
+				close(saveGate.release)
+			}
+			err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+			switch sch.saveOutcome {
+			case "error":
+				if !errors.Is(err, sentinel) {
+					tb.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					tb.Fatalf("Subscribe() error = %v, want context.Canceled", err)
+				}
+			case "close":
+				if !errors.Is(err, ErrClosed) {
+					tb.Fatalf("Subscribe() error = %v, want ErrClosed", err)
+				}
+			}
+			rapidEBAssertStartupCleaned(tb, bus, st, "rapid/startup")
+			bus.Publish(sch.subTopics[0], map[string]any{"tag": "after-failure"})
+			if got := rec.count(); got != 0 {
+				tb.Fatalf("deliveries after failed start = %d, want 0", got)
+			}
+			bus.Close()
+			return
+		}
+		record("save-ok", true)
+
+		model := rapidEBModelFromSchedule(sch)
+		validateRapidEBModel(tb, model)
+		expectedGap := model.gapBeforeDelivery()
+		startupWants := model.drainDeliveries()
+		rapidEBValidateWants(tb, startupWants)
+
+		close(saveGate.release)
+		err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+		if expectedGap != nil {
+			record("gap-returned", true)
+			if !errors.Is(err, ErrGap) {
+				tb.Fatalf("Subscribe() error = %v, want ErrGap", err)
+			}
+			var gap *GapError
+			if !errors.As(err, &gap) || gap.From() != expectedGap.from || gap.To() != expectedGap.to {
+				tb.Fatalf("Subscribe() gap = %+v, want %d..%d", gap, expectedGap.from, expectedGap.to)
+			}
+			if got, want := rapidEBSortedStrings(gap.Topics()), rapidEBSortedStrings(expectedGap.topics); !reflect.DeepEqual(got, want) {
+				tb.Fatalf("Subscribe() gap topics = %v, want %v", got, want)
+			}
+		} else {
+			record("no-gap-returned", true)
+			if err != nil {
+				tb.Fatalf("Subscribe() error = %v, want nil", err)
+			}
+		}
+
+		rapidEBWaitCount(tb, rec, len(startupWants))
+		rapidEBWait(tb, "startup deliveries to settle", func() bool {
+			fs := rapidEBSubFullState(bus, "rapid/startup")
+			return fs.ok && fs.delivered == model.delivered && fs.nextSeq == model.nextSeq && fs.floor == model.floor &&
+				fs.pending == 0 && !fs.inflight && fs.gap == nil
+		})
+		got := rec.snapshot()
+		if len(got) != len(startupWants) {
+			tb.Fatalf("startup deliveries = %d (%+v), want %d", len(got), got, len(startupWants))
+		}
+		for i, want := range startupWants {
+			rapidEBCompareDelivery(tb, i, got[i], want)
+		}
+
+		expectedCount := len(startupWants)
+		for _, ev := range sch.postCommit {
+			bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			if !rapidEBModelMatches(ev, sch.subTopics) {
+				if rec.count() != expectedCount {
+					tb.Fatalf("non-matching post-commit publish %s delivered an event", ev.tag)
+				}
+				continue
+			}
+			want, seq := model.deliverPublished(ev.topic, ev.tag)
+			expectedCount++
+			record("post-commit", true)
+			rapidEBWaitCount(tb, rec, expectedCount)
+			rapidEBWait(tb, "post-commit delivery to settle", func() bool {
+				fs := rapidEBSubFullState(bus, "rapid/startup")
+				return fs.ok && fs.delivered == seq && fs.pending == 0 && !fs.inflight && fs.gap == nil
+			})
+			got = rec.snapshot()
+			if len(got) != expectedCount {
+				tb.Fatalf("post-commit deliveries = %d, want %d", len(got), expectedCount)
+			}
+			rapidEBCompareDelivery(tb, expectedCount-1, got[expectedCount-1], want)
+		}
+
+		rapidEBWait(tb, "final persisted state", func() bool {
+			state, ok := store.state("rapid/startup")
+			return ok && state.delivered == model.delivered && state.nextSeq == model.nextSeq &&
+				state.floor == model.floor && len(state.pending) == 0
+		})
+		st.mu.Lock()
+		done, buffered, dropped, topics := st.done, len(st.buffered), st.dropped, len(st.topics)
+		st.mu.Unlock()
+		if !done || buffered != 0 || dropped != 0 || topics != 0 {
+			tb.Fatalf("after commit: done=%v buffered=%d dropped=%d topics=%d, want done and empty",
+				done, buffered, dropped, topics)
+		}
+		if entry := startupEntry(bus, "rapid/startup"); entry != nil {
+			tb.Fatal("starting entry leaked after commit")
+		}
+		record("commit", true)
+		bus.Close()
+	}
+
+	mk := func(topic, tag string) rapidEBPublished {
+		return rapidEBPublished{topic: topic, tag: tag}
+	}
+	witnesses := []rapidEBStartupSchedule{
+		{
+			capacity: 1, subTopics: []string{topic0},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0"), mk(topic0, "b1-1")},
+			loadOutcome: "ok",
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "ok",
+			postCommit:  []rapidEBPublished{mk(topic0, "p-0")},
+		},
+		{
+			capacity: 3, subTopics: []string{topic0},
+			restored: true, delivered: 1, floor: 4, head: true, tailCount: 1,
+			burst1: []rapidEBPublished{
+				mk(topic0, "b1-0"), mk(topic0, "b1-1"), mk(topic0, "b1-2"), mk(topic0, "b1-3"), mk(topic0, "b1-4"),
+			},
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 2,
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0, topic1},
+			burst1: []rapidEBPublished{
+				mk(topic0, "b1-0"), mk(topic1, "b1-1"), mk(topic0, "b1-2"), mk(topic0, "b1-3"),
+				mk(nonMatch0, "b1-x"), mk("rapid.not-a-host-topic", "b1-y"),
+			},
+			loadOutcome: "ok",
+			burst2: []rapidEBPublished{
+				mk(topic0, "b2-0"), mk(topic1, "b2-1"), mk(topic1, "b2-2"), mk(nonMatch0, "b2-x"),
+			},
+			saveOutcome: "ok",
+			postCommit: []rapidEBPublished{
+				mk(topic0, "p-0"), mk(nonMatch0, "p-x"), mk("rapid.not-a-host-topic", "p-y"), mk(topic1, "p-1"),
+			},
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0"), mk(topic0, "b1-1"), mk(topic0, "b1-2")},
+			loadOutcome: "error",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			loadOutcome: "cancel",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0"), mk(topic0, "b1-1")},
+			loadOutcome: "close",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			loadOutcome: "ok",
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0"), mk(topic0, "b2-1"), mk(topic0, "b2-2")},
+			saveOutcome: "error",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			loadOutcome: "ok",
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "cancel",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			loadOutcome: "ok",
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0"), mk(topic0, "b2-1")},
+			saveOutcome: "close",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 2,
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 5,
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0"), mk(topic0, "b1-1"), mk(topic0, "b1-2")},
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 5,
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 1, floor: 4, head: true, tailCount: 3,
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 5,
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			loadOutcome: "ok",
+			saveOutcome: "ok",
+		},
+	}
+	for _, sch := range witnesses {
+		check(t, sch)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		subTopics, nonMatch := rapidEBDrawTopics(rt, hostTopics)
+		capacity := rapid.IntRange(1, 4).Draw(rt, "capacity")
+		sch := rapidEBStartupSchedule{capacity: capacity, subTopics: subTopics}
+		sch.restored = rapid.Bool().Draw(rt, "restored")
+		if sch.restored {
+			sch.delivered = rapid.Uint64Range(0, 4).Draw(rt, "delivered")
+			floorDelta := rapid.IntRange(0, 3).Draw(rt, "floorDelta")
+			sch.floor = sch.delivered + uint64(floorDelta)
+			sch.head = floorDelta >= 2 && rapid.Bool().Draw(rt, "head")
+			sch.tailCount = rapid.IntRange(0, capacity+3).Draw(rt, "tailCount")
+		}
+		n1 := rapid.IntRange(0, capacity+4).Draw(rt, "burst1N")
+		for i := range n1 {
+			sch.burst1 = append(sch.burst1, rapidEBDrawPublish(rt, fmt.Sprintf("b1-%d", i), subTopics, nonMatch))
+		}
+		sch.loadOutcome = rapid.SampledFrom([]string{"ok", "ok", "ok", "ok", "error", "cancel", "close"}).Draw(rt, "loadOutcome")
+		if sch.loadOutcome == "ok" {
+			n2 := rapid.IntRange(0, capacity+4).Draw(rt, "burst2N")
+			for i := range n2 {
+				sch.burst2 = append(sch.burst2, rapidEBDrawPublish(rt, fmt.Sprintf("b2-%d", i), subTopics, nonMatch))
+			}
+			sch.saveOutcome = rapid.SampledFrom([]string{"ok", "ok", "ok", "ok", "error", "cancel", "close"}).Draw(rt, "saveOutcome")
+			if sch.saveOutcome == "ok" {
+				n3 := rapid.IntRange(0, 3).Draw(rt, "postN")
+				for i := range n3 {
+					sch.postCommit = append(sch.postCommit, rapidEBDrawPublish(rt, fmt.Sprintf("p-%d", i), subTopics, nonMatch))
+				}
+			}
+		}
+		check(rt, sch)
+	})
+	for _, name := range []string{
+		"load-ok", "load-error", "load-cancel", "load-close",
+		"save-ok", "save-error", "save-cancel", "save-close",
+		"cap-one", "cap-more", "restored", "fresh", "head",
+		"restored-over-capacity", "restored-within-capacity",
+		"overflow-load", "no-overflow-load", "overflow-save", "no-overflow-save",
+		"gap-returned", "no-gap-returned", "post-commit", "nonmatch-host", "nonhost", "commit",
+	} {
+		if hits[name] == 0 {
+			t.Fatalf("startup schedule generator missed branch %q: %v", name, hits)
+		}
+	}
+}
+
+// TestRapidEventBusStartupConcurrentPublish checks that concurrent publishers
+// racing Store.Load, restore and the initial Save keep the startup buffer
+// bounded and that every recorded event is either delivered or covered by a
+// gap, with per-publisher order preserved.
+func TestRapidEventBusStartupConcurrentPublish(t *testing.T) {
+	hostTopics := rapidEBHostTopics(t)
+	topic, nonMatch := hostTopics[0], hostTopics[1]
+	hits := map[string]int{}
+	record := func(name string, cond bool) {
+		if cond {
+			hits[name]++
+		}
+	}
+
+	check := func(tb rapidEBFailer, capacity, nPubs, perPub, restoredN int, releaseWhilePublishing bool) {
+		tb.Helper()
+		total := nPubs * perPub
+		totalSeq := uint64(restoredN + total)
+		droppedSeq := uint64(0)
+		if totalSeq > uint64(capacity) {
+			droppedSeq = totalSeq - uint64(capacity)
+		}
+		record("gap", droppedSeq > 0)
+		record("no-gap", droppedSeq == 0)
+		record("restored", restoredN > 0)
+		record("fresh", restoredN == 0)
+		record("restored-over-capacity", restoredN > capacity)
+		record("restored-within-capacity", restoredN > 0 && restoredN <= capacity)
+		record("cap-one", capacity == 1)
+		record("cap-more", capacity > 1)
+		record("concurrent-release", releaseWhilePublishing)
+		record("blocked-release", !releaseWhilePublishing)
+
+		store := newStartupGateStore()
+		if restoredN > 0 {
+			state := Subscription{
+				id: "rapid/concurrent", extension: "rapid", topics: []string{topic}, durable: true,
+				nextSeq: uint64(restoredN) + 1, delivered: 0, floor: 0,
+			}
+			for i := 1; i <= restoredN; i++ {
+				seq := uint64(i)
+				state.pending = append(state.pending, Record{
+					seq: seq, topic: topic, payload: json.RawMessage(fmt.Sprintf(`{"tag":"r%d"}`, seq)), at: time.Unix(int64(seq), 0).UTC(),
+				})
+			}
+			store.seed(state)
+		}
+		loadGate := store.blockLoad()
+		saveGate := store.blockSave(1)
+		rec := &rapidEBChanRecorder{ch: make(chan struct{}, 256)}
+		bus := New(store)
+		cfg := NewSubscriber("rapid/concurrent", "rapid", []string{topic}, rec.notify).WithDurable().WithQueue(capacity)
+		subErr := make(chan error, 1)
+		go func() {
+			subErr <- bus.Subscribe(context.Background(), cfg)
+		}()
+		rapidEBAwaitSignal(tb, "Load to start", loadGate.entered)
+		st := startupEntry(bus, "rapid/concurrent")
+		if st == nil {
+			tb.Fatal("starting subscription entry missing during Load")
+		}
+
+		var wg sync.WaitGroup
+		for p := range nPubs {
+			wg.Add(1)
+			go func(p int) {
+				defer wg.Done()
+				for i := range perPub {
+					// Interleave a non-matching host topic; it must never be recorded.
+					bus.Publish(nonMatch, map[string]any{"tag": fmt.Sprintf("x%d-%d", p, i)})
+					bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("p%d-%d", p, i)})
+				}
+			}(p)
+		}
+		if releaseWhilePublishing {
+			close(loadGate.release)
+			rapidEBAwaitSignal(tb, "initial Save to start", saveGate.entered)
+		}
+		wg.Wait()
+		if !releaseWhilePublishing {
+			// All publishers finished while Load is still blocked.
+			buffered, dropped, _ := startupSnapshot(st)
+			if len(buffered) > capacity || dropped != max(0, total-capacity) {
+				tb.Fatalf("after concurrent burst during Load: buffered=%d dropped=%d, want <=%d and %d",
+					len(buffered), dropped, capacity, max(0, total-capacity))
+			}
+			close(loadGate.release)
+			rapidEBAwaitSignal(tb, "initial Save to start", saveGate.entered)
+		}
+		// The Save gate is now entered and every publisher has finished, so the
+		// startup buffer is quiescent and must be bounded.
+		if buffered, _, _ := startupSnapshot(st); len(buffered) > capacity {
+			tb.Fatalf("startup buffer len = %d after concurrent burst, want <= %d", len(buffered), capacity)
+		}
+		close(saveGate.release)
+		err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+		if droppedSeq > 0 {
+			if !errors.Is(err, ErrGap) {
+				tb.Fatalf("Subscribe() error = %v, want ErrGap", err)
+			}
+			var gap *GapError
+			if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != droppedSeq {
+				tb.Fatalf("Subscribe() gap = %+v, want 1..%d", gap, droppedSeq)
+			}
+		} else if err != nil {
+			tb.Fatalf("Subscribe() error = %v, want nil", err)
+		}
+		wantEvents := int(totalSeq - droppedSeq)
+		if droppedSeq > 0 {
+			wantEvents++
+		}
+		rapidEBWaitCount(tb, rec, wantEvents)
+		rapidEBWait(tb, "concurrent startup deliveries to settle", func() bool {
+			fs := rapidEBSubFullState(bus, "rapid/concurrent")
+			return fs.ok && fs.delivered == totalSeq && fs.nextSeq == totalSeq+1 && fs.floor == droppedSeq &&
+				fs.pending == 0 && !fs.inflight && fs.gap == nil
+		})
+		got := rec.snapshot()
+		if len(got) != wantEvents {
+			tb.Fatalf("deliveries = %d, want %d", len(got), wantEvents)
+		}
+		idx := 0
+		if droppedSeq > 0 {
+			gapView := got[0]
+			if gapView.event != "event.gap" || gapView.params["from"] != 1 || gapView.params["to"] != int(droppedSeq) {
+				tb.Fatalf("first delivery = %+v, want gap 1..%d", gapView, droppedSeq)
+			}
+			if topics, _ := gapView.params["topics"].([]string); !reflect.DeepEqual(topics, []string{topic}) {
+				tb.Fatalf("gap topics = %v, want [%s]", gapView.params["topics"], topic)
+			}
+			idx = 1
+		}
+		nextRestored := uint64(1)
+		if droppedSeq >= uint64(restoredN) {
+			nextRestored = uint64(restoredN) + 1
+		} else {
+			nextRestored = droppedSeq + 1
+		}
+		lastIndex := map[int]int{}
+		seen := map[string]bool{}
+		delivered := 0
+		for _, ev := range got[idx:] {
+			if ev.event != "event."+topic {
+				tb.Fatalf("unexpected delivery %+v", ev)
+			}
+			tag, _ := ev.params["tag"].(string)
+			if seen[tag] {
+				tb.Fatalf("event %q delivered twice", tag)
+			}
+			seen[tag] = true
+			delivered++
+			var seq uint64
+			if _, scanErr := fmt.Sscanf(tag, "r%d", &seq); scanErr == nil {
+				if seq != nextRestored {
+					tb.Fatalf("restored event %q out of order, want r%d", tag, nextRestored)
+				}
+				nextRestored++
+				continue
+			}
+			if nextRestored <= uint64(restoredN) {
+				tb.Fatalf("startup event %q delivered before restored r%d", tag, nextRestored)
+			}
+			var p, i int
+			if _, scanErr := fmt.Sscanf(tag, "p%d-%d", &p, &i); scanErr != nil {
+				tb.Fatalf("unexpected event tag %q", tag)
+			}
+			if prev, ok := lastIndex[p]; ok && i <= prev {
+				tb.Fatalf("publisher %d order regressed: %d after %d", p, i, prev)
+			}
+			lastIndex[p] = i
+		}
+		if delivered != int(totalSeq-droppedSeq) {
+			tb.Fatalf("delivered events = %d, want %d", delivered, totalSeq-droppedSeq)
+		}
+		if nextRestored != uint64(restoredN)+1 {
+			tb.Fatalf("restored events delivered through r%d, want r%d", nextRestored-1, restoredN)
+		}
+		rapidEBWait(tb, "final concurrent persisted state", func() bool {
+			state, ok := store.state("rapid/concurrent")
+			return ok && state.delivered == totalSeq && state.nextSeq == totalSeq+1 &&
+				state.floor == droppedSeq && len(state.pending) == 0
+		})
+		bus.Close()
+	}
+
+	for _, w := range []struct {
+		capacity                int
+		nPubs, perPub, restored int
+		releaseWhilePublishing  bool
+	}{
+		{1, 2, 2, 0, false},
+		{2, 2, 1, 0, true},
+		{3, 2, 2, 2, true},
+		{4, 2, 2, 4, false},
+		{2, 2, 2, 3, true},
+		{3, 2, 1, 4, false},
+	} {
+		check(t, w.capacity, w.nPubs, w.perPub, w.restored, w.releaseWhilePublishing)
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		capacity := rapid.IntRange(1, 4).Draw(rt, "capacity")
+		nPubs := rapid.IntRange(2, 4).Draw(rt, "nPubs")
+		perPub := rapid.IntRange(1, 4).Draw(rt, "perPub")
+		restoredN := rapid.IntRange(0, capacity+3).Draw(rt, "restoredN")
+		releaseWhilePublishing := rapid.Bool().Draw(rt, "releaseWhilePublishing")
+		check(rt, capacity, nPubs, perPub, restoredN, releaseWhilePublishing)
+	})
+	for _, name := range []string{
+		"gap", "no-gap", "restored", "fresh", "restored-over-capacity", "restored-within-capacity",
+		"cap-one", "cap-more", "concurrent-release", "blocked-release",
+	} {
+		if hits[name] == 0 {
+			t.Fatalf("concurrent startup generator missed branch %q: %v", name, hits)
+		}
+	}
+}
+
+// TestRapidEventBusStartupCommitWindowPublish checks the commit-window
+// interleavings of Subscribe (Refs #40625): Publish racing the gated post-drain
+// Save, both the direct done path and the failed/aborted path, and rollback to
+// the state persisted by the initial Save on failure.
+func TestRapidEventBusStartupCommitWindowPublish(t *testing.T) {
+	hostTopics := rapidEBHostTopics(t)
+	if len(hostTopics) < 3 {
+		t.Fatalf("need at least three host topics, got %v", hostTopics)
+	}
+	topic0, topic1, nonMatch0 := hostTopics[0], hostTopics[1], hostTopics[2]
+	hits := map[string]int{}
+	record := func(name string, cond bool) {
+		if cond {
+			hits[name]++
+		}
+	}
+
+	check := func(tb rapidEBFailer, sch rapidEBCommitSchedule) {
+		tb.Helper()
+		record("save-ok", sch.saveOutcome == "ok")
+		record("save-error", sch.saveOutcome == "error")
+		record("cap-one", sch.capacity == 1)
+		record("cap-more", sch.capacity > 1)
+		record("restored", sch.restored)
+		record("fresh", !sch.restored)
+		record("head", sch.head)
+		restoredPending := sch.tailCount
+		if sch.head {
+			restoredPending++
+		}
+		record("restored-over-capacity", sch.restored && restoredPending > sch.capacity)
+		record("restored-within-capacity", sch.restored && restoredPending <= sch.capacity)
+
+		store := newStartupGateStore()
+		if sch.restored {
+			store.seed(sch.restoredState())
+		}
+		loadGate := store.blockLoad()
+		saveGate1 := store.blockSave(1)
+		saveGate2 := store.blockSave(2)
+		sentinel := errors.New("rapid: post-drain save failure")
+		if sch.saveOutcome == "error" {
+			store.failSave(2, sentinel)
+		}
+
+		rec := &rapidEBChanRecorder{ch: make(chan struct{}, 256)}
+		bus := New(store)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := NewSubscriber("rapid/startup", "rapid", sch.subTopics, rec.notify).WithDurable().WithQueue(sch.capacity)
+		subErr := make(chan error, 1)
+		go func() {
+			subErr <- bus.Subscribe(ctx, cfg)
+		}()
+		rapidEBAwaitSignal(tb, "Load to start", loadGate.entered)
+		st := startupEntry(bus, "rapid/startup")
+		if st == nil {
+			tb.Fatal("starting subscription entry missing during Load")
+		}
+		for _, ev := range sch.burst1 {
+			bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			buffered, _, _ := startupSnapshot(st)
+			if len(buffered) > sch.capacity {
+				tb.Fatalf("after burst1 publish %s: buffered len = %d, want <= %d", ev.tag, len(buffered), sch.capacity)
+			}
+		}
+		close(loadGate.release)
+		rapidEBAwaitSignal(tb, "initial Save to start", saveGate1.entered)
+		for _, ev := range sch.burst2 {
+			bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			buffered, _, _ := startupSnapshot(st)
+			if len(buffered) > sch.capacity {
+				tb.Fatalf("after burst2 publish %s: buffered len = %d, want <= %d", ev.tag, len(buffered), sch.capacity)
+			}
+		}
+		close(saveGate1.release)
+		rapidEBAwaitSignal(tb, "post-drain Save to start", saveGate2.entered)
+		st.mu.Lock()
+		done := st.done
+		st.mu.Unlock()
+		if !done {
+			tb.Fatal("starting entry is not marked done during post-drain Save")
+		}
+
+		if sch.saveOutcome == "error" {
+			payload := newStartupBlockingPayload()
+			pubDone := make(chan struct{})
+			go func() {
+				bus.Publish(sch.subTopics[0], map[string]any{"tag": "blocked", "gate": payload})
+				close(pubDone)
+			}()
+			rapidEBAwaitSignal(tb, "commit-window Publish to enter marshal", payload.entered)
+			close(saveGate2.release)
+			err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+			if !errors.Is(err, sentinel) {
+				payload.unblock()
+				tb.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+			}
+			payload.unblock()
+			rapidEBAwaitSignal(tb, "commit-window Publish to return", pubDone)
+			rapidEBAssertCommitFailed(tb, bus, st, "rapid/startup", rec)
+
+			base := rapidEBModelFromStream(sch.capacity, sch.subTopics, sch.restored, sch.delivered, sch.floor, sch.head, sch.tailCount, sch.burst1)
+			validateRapidEBModel(tb, base)
+			rapidEBAssertPersistedModel(tb, store, "rapid/startup", base)
+
+			retryModel := rapidEBCloneForRestore(base)
+			validateRapidEBModel(tb, retryModel)
+			retryGap := retryModel.gapBeforeDelivery()
+			retryWants := retryModel.drainDeliveries()
+			rapidEBValidateWants(tb, retryWants)
+			record("retry-gap", retryGap != nil)
+			record("retry-no-gap", retryGap == nil)
+
+			retryRec := &rapidEBChanRecorder{ch: make(chan struct{}, 256)}
+			retryBus := New(store)
+			retryCfg := NewSubscriber("rapid/startup", "rapid", sch.subTopics, retryRec.notify).WithDurable().WithQueue(sch.capacity)
+			retryErrCh := make(chan error, 1)
+			go func() {
+				retryErrCh <- retryBus.Subscribe(ctx, retryCfg)
+			}()
+			retryErr := rapidEBAwaitErr(tb, "retry Subscribe", retryErrCh)
+			if retryGap != nil {
+				if !errors.Is(retryErr, ErrGap) {
+					tb.Fatalf("retry Subscribe() error = %v, want ErrGap", retryErr)
+				}
+				var gap *GapError
+				if !errors.As(retryErr, &gap) || gap.From() != retryGap.from || gap.To() != retryGap.to {
+					tb.Fatalf("retry Subscribe() gap = %+v, want %d..%d", gap, retryGap.from, retryGap.to)
+				}
+				if topics := gap.Topics(); len(topics) != 0 {
+					tb.Fatalf("retry gap topics = %v, want none after restart", topics)
+				}
+			} else if retryErr != nil {
+				tb.Fatalf("retry Subscribe() error = %v, want nil", retryErr)
+			}
+			rapidEBWaitCount(tb, retryRec, len(retryWants))
+			rapidEBWait(tb, "retry deliveries to settle", func() bool {
+				fs := rapidEBSubFullState(retryBus, "rapid/startup")
+				return fs.ok && fs.delivered == retryModel.delivered && fs.nextSeq == retryModel.nextSeq &&
+					fs.floor == retryModel.floor && fs.pending == 0 && !fs.inflight && fs.gap == nil
+			})
+			got := retryRec.snapshot()
+			if len(got) != len(retryWants) {
+				tb.Fatalf("retry deliveries = %d, want %d", len(got), len(retryWants))
+			}
+			for i, want := range retryWants {
+				rapidEBCompareDelivery(tb, i, got[i], want)
+			}
+			retryBus.Close()
+			bus.Close()
+			return
+		}
+
+		gapModel := rapidEBModelFromStream(sch.capacity, sch.subTopics, sch.restored, sch.delivered, sch.floor, sch.head, sch.tailCount, sch.burst1, sch.burst2)
+		validateRapidEBModel(tb, gapModel)
+		expectedGap := gapModel.gapBeforeDelivery()
+		finalModel := rapidEBModelFromStream(sch.capacity, sch.subTopics, sch.restored, sch.delivered, sch.floor, sch.head, sch.tailCount, sch.burst1, sch.burst2, sch.commitWin)
+		validateRapidEBModel(tb, finalModel)
+		finalWants := finalModel.drainDeliveries()
+		rapidEBValidateWants(tb, finalWants)
+
+		var wg sync.WaitGroup
+		expectedNext := gapModel.nextSeq
+		matchingWin := 0
+		nonMatchingWin := false
+		for _, ev := range sch.commitWin {
+			record("nonmatch-host", IsHostTopic(ev.topic) && !rapidEBModelMatches(ev, sch.subTopics))
+			record("nonhost", !IsHostTopic(ev.topic))
+			if !rapidEBModelMatches(ev, sch.subTopics) {
+				nonMatchingWin = true
+				bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+				st.s.mu.Lock()
+				next := st.s.nextSeq
+				st.s.mu.Unlock()
+				if next != expectedNext {
+					tb.Fatalf("non-matching commit-window publish %s advanced nextSeq to %d, want %d", ev.tag, next, expectedNext)
+				}
+				continue
+			}
+			expectedNext++
+			matchingWin++
+			wg.Add(1)
+			go func(ev rapidEBPublished) {
+				defer wg.Done()
+				bus.Publish(ev.topic, map[string]any{"tag": ev.tag})
+			}(ev)
+			rapidEBWait(tb, "commit-window append "+ev.tag, func() bool {
+				st.s.mu.Lock()
+				defer st.s.mu.Unlock()
+				return st.s.nextSeq == expectedNext
+			})
+		}
+		close(saveGate2.release)
+		err := rapidEBAwaitErr(tb, "Subscribe", subErr)
+		if expectedGap != nil {
+			record("gap-returned", true)
+			if !errors.Is(err, ErrGap) {
+				tb.Fatalf("Subscribe() error = %v, want ErrGap", err)
+			}
+			var gap *GapError
+			if !errors.As(err, &gap) || gap.From() != expectedGap.from || gap.To() != expectedGap.to {
+				tb.Fatalf("Subscribe() gap = %+v, want %d..%d", gap, expectedGap.from, expectedGap.to)
+			}
+			if got, want := rapidEBSortedStrings(gap.Topics()), rapidEBSortedStrings(expectedGap.topics); !reflect.DeepEqual(got, want) {
+				tb.Fatalf("Subscribe() gap topics = %v, want %v", got, want)
+			}
+		} else {
+			record("no-gap-returned", true)
+			if err != nil {
+				tb.Fatalf("Subscribe() error = %v, want nil", err)
+			}
+		}
+		wg.Wait()
+		record("commit-window-matching", matchingWin > 0)
+		record("commit-window-nonmatching", nonMatchingWin)
+		record("commit-window-overflow", finalModel.floor > gapModel.floor)
+		record("commit-window-no-overflow", finalModel.floor == gapModel.floor)
+
+		rapidEBWaitCount(tb, rec, len(finalWants))
+		rapidEBWait(tb, "commit-window deliveries to settle", func() bool {
+			fs := rapidEBSubFullState(bus, "rapid/startup")
+			return fs.ok && fs.delivered == finalModel.delivered && fs.nextSeq == finalModel.nextSeq &&
+				fs.floor == finalModel.floor && fs.pending == 0 && !fs.inflight && fs.gap == nil
+		})
+		got := rec.snapshot()
+		if len(got) != len(finalWants) {
+			tb.Fatalf("commit-window deliveries = %d, want %d", len(got), len(finalWants))
+		}
+		for i, want := range finalWants {
+			rapidEBCompareDelivery(tb, i, got[i], want)
+		}
+		rapidEBWait(tb, "final persisted state", func() bool {
+			state, ok := store.state("rapid/startup")
+			return ok && state.delivered == finalModel.delivered && state.nextSeq == finalModel.nextSeq &&
+				state.floor == finalModel.floor && len(state.pending) == 0
+		})
+		st.mu.Lock()
+		done, buffered, dropped, topics := st.done, len(st.buffered), st.dropped, len(st.topics)
+		st.mu.Unlock()
+		if !done || buffered != 0 || dropped != 0 || topics != 0 {
+			tb.Fatalf("after commit: done=%v buffered=%d dropped=%d topics=%d, want done and empty",
+				done, buffered, dropped, topics)
+		}
+		if entry := startupEntry(bus, "rapid/startup"); entry != nil {
+			tb.Fatal("starting entry leaked after commit")
+		}
+		if got := bus.DurableSubscriptions(); got != 1 {
+			tb.Fatalf("DurableSubscriptions() = %d, want 1", got)
+		}
+		record("commit", true)
+		bus.Close()
+	}
+
+	mk := func(topic, tag string) rapidEBPublished {
+		return rapidEBPublished{topic: topic, tag: tag}
+	}
+	witnesses := []rapidEBCommitSchedule{
+		{
+			capacity: 2, subTopics: []string{topic0, topic1},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0"), mk(topic1, "b1-1")},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "ok",
+			commitWin: []rapidEBPublished{
+				mk(topic0, "c-0"), mk(nonMatch0, "c-x"), mk("rapid.not-a-host-topic", "c-y"), mk(topic1, "c-1"),
+			},
+		},
+		{
+			capacity: 1, subTopics: []string{topic0},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 5,
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "ok",
+			commitWin:   []rapidEBPublished{mk(topic0, "c-0")},
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			restored: true, delivered: 1, floor: 4, head: true, tailCount: 1,
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "ok",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "error",
+		},
+		{
+			capacity: 1, subTopics: []string{topic0},
+			restored: true, delivered: 0, floor: 0, tailCount: 3,
+			burst1:      []rapidEBPublished{mk(topic0, "b1-0")},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "error",
+		},
+		{
+			capacity: 2, subTopics: []string{topic0},
+			burst2:      []rapidEBPublished{mk(topic0, "b2-0")},
+			saveOutcome: "error",
+		},
+	}
+	for _, sch := range witnesses {
+		check(t, sch)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		subTopics, nonMatch := rapidEBDrawTopics(rt, hostTopics)
+		capacity := rapid.IntRange(1, 4).Draw(rt, "capacity")
+		sch := rapidEBCommitSchedule{capacity: capacity, subTopics: subTopics}
+		sch.restored = rapid.Bool().Draw(rt, "restored")
+		if sch.restored {
+			sch.delivered = rapid.Uint64Range(0, 4).Draw(rt, "delivered")
+			floorDelta := rapid.IntRange(0, 3).Draw(rt, "floorDelta")
+			sch.floor = sch.delivered + uint64(floorDelta)
+			sch.head = floorDelta >= 2 && rapid.Bool().Draw(rt, "head")
+			sch.tailCount = rapid.IntRange(0, capacity+3).Draw(rt, "tailCount")
+		}
+		n1 := rapid.IntRange(0, capacity+2).Draw(rt, "burst1N")
+		for i := range n1 {
+			sch.burst1 = append(sch.burst1, rapidEBDrawPublish(rt, fmt.Sprintf("b1-%d", i), subTopics, nonMatch))
+		}
+		// The first Save-phase event always matches so the commit drain persists.
+		sch.burst2 = append(sch.burst2, rapidEBPublished{topic: subTopics[0], tag: "b2-0"})
+		n2 := rapid.IntRange(0, capacity+2).Draw(rt, "burst2Extra")
+		for i := range n2 {
+			sch.burst2 = append(sch.burst2, rapidEBDrawPublish(rt, fmt.Sprintf("b2-%d", i+1), subTopics, nonMatch))
+		}
+		sch.saveOutcome = rapid.SampledFrom([]string{"ok", "ok", "ok", "error"}).Draw(rt, "saveOutcome")
+		if sch.saveOutcome == "ok" {
+			n3 := rapid.IntRange(0, capacity+3).Draw(rt, "commitWindowN")
+			for i := range n3 {
+				sch.commitWin = append(sch.commitWin, rapidEBDrawPublish(rt, fmt.Sprintf("c-%d", i), subTopics, nonMatch))
+			}
+		}
+		check(rt, sch)
+	})
+	for _, name := range []string{
+		"save-ok", "save-error", "cap-one", "cap-more", "restored", "fresh", "head",
+		"restored-over-capacity", "restored-within-capacity",
+		"commit-window-matching", "commit-window-nonmatching",
+		"commit-window-overflow", "commit-window-no-overflow",
+		"gap-returned", "no-gap-returned", "retry-gap", "retry-no-gap",
+		"nonmatch-host", "nonhost", "commit",
+	} {
+		if hits[name] == 0 {
+			t.Fatalf("commit-window generator missed branch %q: %v", name, hits)
+		}
+	}
 }

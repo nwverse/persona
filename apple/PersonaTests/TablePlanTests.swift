@@ -163,6 +163,10 @@ struct TablePlanTests {
         func least(_ cell: String) -> CGFloat { MarkdownTableText.measure("| t |\n| --- |\n| 看 \(cell) |", fontSize: 15).minimum[0] }
         let name = least("[notes.md](persona-path:/w/notes.md)"), withIcon = least("[\(PathMarkdown.mark)notes.md](persona-path:/w/notes.md)")
         #expect(withIcon > name + 12)
+        // The first of a cell's line too: only the space behind a break is not drawn, not the icon's room.
+        func whole(_ cell: String) -> CGFloat { MarkdownTableText.measure("| t |\n| --- |\n| \(cell) |", fontSize: 15).natural[0] }
+        let file = "[\(PathMarkdown.mark)notes.md](persona-path:/w/notes.md)"
+        #expect(whole("a<br> \(file)") == whole(file) && whole("a<br>\(file)") == whole(file))
     }
 
     @Test func rowsOfMarkdown() {

@@ -44,6 +44,7 @@ type syncWorld struct {
 	hubLoseAt string // lose every answer to a write whose path holds this
 	hubDown   bool
 	untold    map[string]bool
+	noModule  bool // the hub's optional personal to-dos module is off: none of its routes exist
 
 	projects   map[string]*syncProject
 	directions map[string]*fakeDirection
@@ -473,6 +474,13 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.Path
 	const items = "/api/v1/modules/personal-todos/items"
+	if w.noModule && strings.HasPrefix(path, "/api/v1/modules/personal-todos/") {
+		http.NotFound(rw, r)
+		return
+	}
+	if w.noModule && path == "/api/v1/todos/from-source" {
+		path = "/api/v1/modules/personal-todos/from-source" // the core route of the same command
+	}
 	switch {
 	case r.Method == http.MethodGet && path == "/api/v1/todos":
 		rows := []any{}
@@ -504,7 +512,7 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 		answer(map[string]any{"leader": d})
 	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/api/v1/todos/"):
 		row := w.todos[strings.TrimPrefix(path, "/api/v1/todos/")]
-		if w.noMove {
+		if _, moves := body["direction_id"]; moves && w.noMove {
 			fail(http.StatusBadRequest, "invalid_request")
 			return
 		}
@@ -512,9 +520,15 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 			fail(http.StatusConflict, "version_conflict")
 			return
 		}
-		for _, k := range []string{"direction_id", "item_type"} {
+		for _, k := range []string{"direction_id", "item_type", "title"} {
 			if v, ok := body[k]; ok {
 				row[k] = v
+			}
+		}
+		if done, ok := body["done"].(bool); ok {
+			row["done_at"] = nil
+			if done {
+				row["done_at"] = w.now.Format(time.RFC3339)
 			}
 		}
 		v, _ := row["state_revision"].(float64)

@@ -1030,6 +1030,31 @@ describe("foreground work after a background task wakes the Assistant", () => {
     expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
   });
 
+  it("keeps Stop and Esc for the live tool when a late duration names the previous input", async () => {
+    const lateDuration: Item = {
+      id: "d0#0", seq: 8, role: "system", kind: "turn_duration" as Item["kind"],
+      turn_duration: { duration_ms: 1000, source: "test", user_item_id: "u1#0" },
+    } as Item;
+    await draw(wake, newTool, lateDuration);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("keeps Stop and Esc when a wake is still queued inside the running turn", async () => {
+    const queuedWake: Item = { ...wake, id: "wq#0", seq: 8, queued: true };
+    await draw(newTool, queuedWake);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
   it("uses the wake time to wait for a lagging session status", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(wakeAt) + 1_000);
     transcript.streamEnded = true;

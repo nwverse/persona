@@ -1533,6 +1533,9 @@ Use an invalidation revision as the task key and handle the flag after completio
   inside code (fences under list items and in quotes included) or a formula, and a bracket only with its partner: moving the `）` of
   `**方案（推荐）：**` alone bolded half a bracket. Check a parsing claim against cmark-gfm itself (the swift-cmark checkout builds
   `cmark-gfm-bin`), not against the spec from memory.
+- MarkdownUI 2.4.1 with `markdownSoftBreakMode(.lineBreak)` drops the spaces the next *text* starts with after a line break, not those of the next line: a
+  line that starts with bold, code or a link lost the space behind it ("**Check** landscape" read "Checklandscape"). After a hard break it drops none. Parse such a page's Markdown with
+  `MarkdownContent(lines:)`, never `MarkdownContent(_:)`, and never on a page that draws a line break as a space.
 - Link endings have one rule (`Links`): stop at whitespace or any non-ASCII (Chinese / fullwidth punctuation), strip trailing `.,;:!?` and unmatched `)` / `]`.
   MarkdownUI cmark-gfm autolinks stop only at whitespace, swallowing Chinese paragraphs after URLs (2026-10-30). Run all MarkdownUI text through
   `Links.markdown` (bare links become `<url>`): replies, plans, files, Lark messages, knowledge. `FilePaths` also stops at non-ASCII.

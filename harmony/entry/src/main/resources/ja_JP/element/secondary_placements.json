@@ -2,6 +2,8 @@
   "string": [
     {"name": "conversation_layout_conversation_list", "value": "会話リスト"},
     {"name": "conversation_layout_direction_badge", "value": "方向アイコン"},
+    {"name": "conversation_layout_chat_chrome", "value": "会話バー"},
+    {"name": "conversation_layout_prompt_cache_notice", "value": "プロンプトキャッシュ期限切れ通知"},
     {"name": "conversation_layout_tasks", "value": "タスク"},
     {"name": "conversation_layout_inbox_list", "value": "受信トレイの一覧"},
     {"name": "conversation_layout_inbox_detail", "value": "受信トレイの詳細"},

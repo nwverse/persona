@@ -3,6 +3,7 @@ package exttools
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/codemode"
@@ -17,6 +18,18 @@ type fakeAccessProvider struct {
 func (f *fakeAccessProvider) ToolAccess(name string) (bool, bool) {
 	k := f.known[name]
 	return k, f.readOnly[name]
+}
+
+func (f *fakeAccessProvider) ConnectorTool(name string) bool {
+	return f.known[name]
+}
+
+func (f *fakeAccessProvider) AgentTools(context.Context, bool) ([]proto.Tool, []proto.Tool) {
+	return nil, nil
+}
+
+func (f *fakeAccessProvider) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
+	return proto.ToolResult{}, false
 }
 
 func TestAccessForAuthorityFirstAndFailClosed(t *testing.T) {
@@ -160,5 +173,57 @@ func TestCodeWriteOfferAcceptsAdvertisedTaskUpdateAndLegacyAlias(t *testing.T) {
 				t.Fatalf("CodeWriteOffer(%q) = %q, %v", name, digest, err)
 			}
 		})
+	}
+}
+
+func TestCodeWriteTargetNamesProjectsOnlyOfferableWrites(t *testing.T) {
+	p := &fakeAccessProvider{
+		known:    map[string]bool{"connector_write": true, "connector_read": true},
+		readOnly: map[string]bool{"connector_read": true},
+	}
+	tools := []proto.Tool{
+		{Name: "task_update", Access: proto.ToolAccessWrite},
+		{Name: "todo_update", Access: proto.ToolAccessWrite},
+		{Name: "message_send", Access: proto.ToolAccessWrite},
+		{Name: "persona_settings", Access: proto.ToolAccessWrite},
+		{Name: "connector_write", Access: proto.ToolAccessWrite},
+		{Name: "connector_read", Access: proto.ToolAccessRead},
+		{Name: "kb_update", Access: proto.ToolAccessWrite},
+		{Name: "kb_search", Access: proto.ToolAccessRead},
+	}
+	got := CodeWriteTargetNames(p, tools)
+	want := []string{"connector_write", "message_send", "persona_settings", "task_update", "todo_update"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CodeWriteTargetNames = %v, want %v", got, want)
+	}
+
+	// A nil provider still projects the built-in offers and never panics.
+	if got := CodeWriteTargetNames(nil, []proto.Tool{{Name: "task_update", Access: proto.ToolAccessWrite}}); !slices.Equal(got, []string{"task_update"}) {
+		t.Fatalf("nil provider targets = %v", got)
+	}
+}
+
+func TestCodeWriteTargetsForReplyOnlyOnWriteLevels(t *testing.T) {
+	tools := []proto.Tool{{Name: "task_update", Access: proto.ToolAccessWrite}}
+	for _, level := range []codemode.Level{codemode.LevelOff, codemode.LevelRead} {
+		out := map[string]any{CodeModeLevelWireKey: level}
+		CodeWriteTargetsForReply(out, nil, tools)
+		if _, ok := out[CodeModeWriteToolsWireKey]; ok {
+			t.Fatalf("level %q must omit write targets", level)
+		}
+	}
+
+	out := map[string]any{CodeModeLevelWireKey: codemode.LevelWrite}
+	CodeWriteTargetsForReply(out, nil, tools)
+	got, ok := out[CodeModeWriteToolsWireKey].([]string)
+	if !ok || !slices.Equal(got, []string{"task_update"}) {
+		t.Fatalf("write reply targets = %#v", out[CodeModeWriteToolsWireKey])
+	}
+	// The manager always writes a non-nil slice, including the empty case, so an
+	// older MCP process can distinguish an empty target set from an old manager.
+	out = map[string]any{CodeModeLevelWireKey: codemode.LevelWrite}
+	CodeWriteTargetsForReply(out, nil, nil)
+	if _, ok := out[CodeModeWriteToolsWireKey].([]string); !ok {
+		t.Fatalf("empty targets must be a non-nil slice: %#v", out)
 	}
 }

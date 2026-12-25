@@ -6,8 +6,8 @@ import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementID, UIPlacementOp, UIPlacementPatch, UIPlacementVisibility } from '../models/UIPlacementsWire';
 
-export type SecondaryPlacementGroup = 'sidebar' | 'inbox' | 'tasks' | 'agents' | 'terminal' | 'files';
-export type SecondaryPlacementSection = 'sidebarConversations' | 'inboxList' | 'inboxDetail' | 'taskBoard' | 'taskDetail' |
+export type SecondaryPlacementGroup = 'chat' | 'sidebar' | 'inbox' | 'tasks' | 'agents' | 'terminal' | 'files';
+export type SecondaryPlacementSection = 'conversationChrome' | 'sidebarConversations' | 'inboxList' | 'inboxDetail' | 'taskBoard' | 'taskDetail' |
   'agentDirectory' | 'agentRow' | 'worktree' | 'agentHistory' | 'terminal' | 'filePreview' | 'fileBrowser' | 'workspaceTabs';
 
 interface SecondaryOption extends UIPlacementOption {
@@ -37,6 +37,9 @@ function region(section: SecondaryPlacementSection, group: SecondaryPlacementGro
 // Bundled positions keep the native arrangement before a Hub accepts the catalog binding.
 // The Manager recommendation supplies the live binding inventory and accepted edits.
 const regions: SecondaryRegion[] = [
+  region('conversationChrome', 'chat', 'core/conversation.chrome', 'conversation_layout_chat_chrome', [
+    option('core/conversation.prompt-cache-notice', 'conversation_layout_prompt_cache_notice', 'hidden'),
+  ]),
   region('sidebarConversations', 'sidebar', 'core/navigation.sidebar-conversations', 'conversation_layout_conversation_list', [
     option('core/navigation.conversation-row-direction-badge', 'conversation_layout_direction_badge', 'hidden'),
   ]),
