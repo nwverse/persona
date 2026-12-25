@@ -255,6 +255,7 @@ type assistantProc struct {
 	// (workingLocked). turns: which turn it runs, as its reader sees its lines (the reports of turnStarted).
 	lifecycle bool
 	turns     runtimeextras.TurnState
+	work      turnend.Work // what the running turn has done, for the line about one that ends with no reply
 
 	// owner routes via the stable Resident Router: one shared per resident process, rebound on reconnect, or private per proc standalone (#4259); zero in synthetic tests.
 	owner resident.Owner[*Node]
@@ -2616,6 +2617,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				resumed := !p.busy
 				p.busy = true
 				p.turns.Began() // a message taken in now joins this turn, whoever started it
+				p.work.Stopped("")
 				p.finalMessage = false
 				p.lastActive = time.Now()
 				first, plausible, background := false, false, p.round || p.model.SupervisionRole == assistantwire.SupervisionRoleBackground
@@ -2663,6 +2665,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				if ev.Event.Delta.StopReason != "" {
 					p.mu.Lock()
 					p.finalMessage = ev.Event.Delta.StopReason == "end_turn"
+					p.work.Stopped(ev.Event.Delta.StopReason)
 					p.lastActive = time.Now()
 					p.mu.Unlock()
 				}
@@ -2675,6 +2678,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				n.emitDelta(p.id, text)
 			}
 		case "assistant":
+			p.mu.Lock()
+			p.work.Message(line, time.Now())
+			p.mu.Unlock()
 			// Claude Code reports local command output here, then sends a successful result with no text.
 			if ev.LocalCommand == claudeCompactionCanceled {
 				p.mu.Lock()
@@ -2729,12 +2735,17 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					p.turnError, p.turnErrorKind = lost, proto.TurnErrorUser
 				}
 			}
+			endedWell := !recovering && ev.Subtype == "success" && !ev.IsError && p.turnError == "" && !steerrest.InterruptedResult(ev.Result)
 			if p.supervisionDecisions.Active() {
-				p.supervisionDecisions.Finish(!recovering && ev.Subtype == "success" && !ev.IsError && p.turnError == "" && !steerrest.InterruptedResult(ev.Result))
+				p.supervisionDecisions.Finish(endedWell)
 			}
+			unanswered := p.work.End(endedWell && ev.InterruptAt == "" && !reportCompaction, len(p.tasks) > 0, cmp.Or(p.launcher, "claude"), p.model.Model, p.replyModel, ev.Result, time.Now())
 			p.lastActive = time.Now()
 			p.partial.Reset()
 			p.mu.Unlock()
+			if unanswered != "" {
+				n.logger.Printf("assistant %s: %s", short(p.id), unanswered)
+			}
 			n.clearAssistantExitError(p.id)
 			if contextTokens > 0 {
 				n.recordIdleCompactionContext(p.id, contextTokens)

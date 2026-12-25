@@ -478,5 +478,5 @@ export function createPromptRetries(options: {
     }
   }
 
-  return { promptRetries, withoutRetriedInputs, retryPrompt };
+  return { promptRetries, promptSteps, withoutRetriedInputs, retryPrompt };
 }

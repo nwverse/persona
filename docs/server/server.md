@@ -258,6 +258,23 @@ Session-start refusals are logged every time.
 
 `journalctl -u jarvisd | grep "rpc call"` lists them; filter on `result=` and `method=`.
 
+## A turn that ended without a reply (#41315)
+
+The page says "No response returned" for a turn that ended with no words after its last tool call. When the turn had done
+work, the node (Claude Code) or the Antigravity companion writes one line about it, with counts and names only:
+
+`turn_end_without_text runtime=claude launcher=… asked_model=… reported_model=… stop=end_turn tools=4 last_step=tool_use runtime_text_chars=0 background=false elapsed_ms=64000`
+
+- `runtime_text_chars`: the length of the reply the runtime itself reports. Above 0, Persona lost it. 0, the model wrote none.
+- `stop`: the model's stop reason. `none`: the last message was cut off before it gave one; `other`: one Persona does not know.
+- `background=true`: the turn left background work running, which wakes it for another turn.
+
+In front of it is the short id of the conversation. `launcher` is the channel the conversation runs on: a managed channel's
+own name, or the launcher's when it runs on its own sign-in.
+
+There is no line for a turn that was stopped, failed with an error or did nothing, for a compaction, or for a round that has
+nothing to say by design (a silent finish, a quiet scheduled run). Agents in a terminal pane have no such line.
+
 ## Connecting to herdr
 
 - Node directly uses herdr Unix socket (`$HERDR_SOCKET_PATH`, otherwise `$XDG_CONFIG_HOME/herdr/herdr.sock`, default `~/.config/herdr/herdr.sock`). Each call opens a connection, writes one `{"id","method","params"}` line, reads one response; 64 MB line cap, 10-second timeout. Herdr CLI is a thin client for the same API, with an extra ping per call; result shape identical. Socket failure or old herdr unknown method (`invalid_request` + `unknown variant`) falls back to CLI. Method names follow `herdr api schema --json`; pane run = `pane.send_input` + `keys:["Enter"]`; `pane.process_info` requires `pane_id`, since target would return focused pane.
