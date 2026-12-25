@@ -105,7 +105,8 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		if managerID == "" {
 			managerID = assistantwire.AssistantID
 		}
-		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, &healthManager)
+		healthSource := &healthMigrationManagerForwarder{current: &healthManager}
+		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource)
 	}
 	// The Health builtin-space policy is composed here; extmgr itself stays domain-neutral. The Manager is created
 	// after the closures, so the policy binds to the live Manager through this forwarder.

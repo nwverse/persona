@@ -212,7 +212,9 @@ type briefTodoPort struct{ s *Service }
 func (p briefTodoPort) InventoryLoaded() bool             { return p.s.todosLoaded() }
 func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
 func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
-	return kernel.NewWorkspaceLeadAuthority(workspaceConfigPort{s: p.s}, p.s.sameMachine)
+	authority := kernel.NewWorkspaceLeadAuthority(workspaceConfigPort{s: p.s}, p.s.sameMachine)
+	store, _ := p.s.store().(schedule.MergeProofStore)
+	return schedule.NewMergeConfig(authority, store, p.s.mergeDirection)
 }
 
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {

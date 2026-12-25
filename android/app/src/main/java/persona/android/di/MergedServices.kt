@@ -877,6 +877,7 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         mainSender = states[chosen].mainSender,
         creationPreferences = states.firstNotNullOfOrNull { it.creationPreferences },
         archives = mergedAgentArchives(list, states.map { it.archives }),
+        bots = mergedAgentBots(states.mapNotNull { it.bots }),
         agentShares = agentShares,
     )
 }

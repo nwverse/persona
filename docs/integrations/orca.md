@@ -318,6 +318,39 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 - **Live checks** (2026-11-05, Orca 1.4.246, newly created test sessions closed afterward): `setOption`, `send` (same operation ID resend does not send twice),
   Bash approval card content and deny (file not created), answering an already answered approval, `cancel` (working → stopped), and `close` all matched the behavior above.
 
+## Inline visuals (#41194)
+
+An agent in an Orca chat can show an HTML page in its reply: a chart, a diagram, a table. It writes the page into the chat's own folder under Orca's
+profile and names the file on a line by itself:
+
+`::orca-visual{file="latency-by-region.html" title="Latency by region"}`
+
+Persona takes the line out of the reply and adds a `visualization` item after it, the kind Codex's pages have ([codex.md](codex.md), "Visualize"). When a client opens
+the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 1.4.284 and 1.4.322.
+
+- **Reading the line** (`server/internal/transcript/orca_visual.go`), by Orca's rules: outside fenced code, at most three spaces before it, at most 512 characters.
+  `file` is a bare name ending in `.html` (at most 128 characters: letters, digits, `.`, `_` and `-`, a letter or digit first, no `..`, no name Windows keeps for a
+  device), `title` has at most 120. Attributes are quoted, without a backslash, none twice; one Persona does not know is passed over. The first eight lines of a reply count. Any other line
+  stays in the text as it was written.
+- **In which chats.** In a Claude transcript only on lines written in an Orca chat (Claude Code records `"entrypoint":"orca"` on each); elsewhere the text is about the
+  feature and stays. A Codex rollout names its client once, at its start, which a read of its end does not see, so Codex replies are read the same whoever ran them.
+  Transcripts of other agents keep the line. So does what is read from Orca's journal, the chats of other agents (`orcaItems`) and the bots' log: their pages come with
+  the rest of what the journal has (#41189).
+- **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
+  Persona opens no path itself. The chat is the one Orca lists for the session or, once it is closed, the one the bridge's book has, so a closed chat's pages can be read
+  for as long as Orca keeps them.
+- **Pictures** a page shows with `<img src>` from the chat's folder are put into it as data URLs (`agentSession.readVisualImage` with `sharedCopy`, which reads that
+  folder only; Orca 1.4.292 and later). A large one is made smaller first, and what does not fit into 1 MiB is left out. Pictures named in CSS or by a script are not
+  filled in, and nothing is loaded from the web: a page keeps the sandbox and the network rules every visualization has.
+- **Colors.** A page asks for Orca's theme variables (`--background`, `--muted-foreground`, `--chart-1`…). The node gives each the value of Persona's `--p-*` token for the
+  same role (`orcaTheme`), so the page follows the app's light or dark theme; the names meet nowhere else, and no color is Orca's. A client may also give its chart colors,
+  `--p-chart-1` to `--p-chart-5`; without them the role colors stand in. The web gives them, lets a script read them with `getComputedStyle`, and starts the page
+  again when the theme changes.
+- **No page.** A page or chat Orca no longer has is `not_found` and an Orca without the method `unsupported`; the card keeps the title and offers Retry. While Orca is not
+  running the refusal is `runtime_away` with the reason `orca_away_page`, and the card says to open Orca there.
+- **Where only words are shown** the page is named instead: at the end of the reply for an app that does not draw the item (`visualizations`, [protocol.md](../protocol/protocol.md)
+  "Pages in a reply (`visualizations`)") and for the assistant's reads of a chat, and in a preview or notification of a reply that is a page alone.
+
 ## Registered bot endpoints (#12610)
 
 The bot list shows only explicit manager-owned registrations in **Agents → Bots**. It does not infer bots from structured sessions, create a second transcript store, or add a `/api/v1/bots` chat API. Registration is a `bots.endpoints` entry in the manager's 0600 `manager.json` (`docs/operations/config.md`, "manager.json"); there is deliberately no browser link/add form in this phase. A registration has a stable public endpoint ID and title plus an exact machine and Orca session binding. Its public session ID is `bot_<endpoint id>:endpoint`, never Orca's structured-session identity.
