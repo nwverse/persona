@@ -120,20 +120,19 @@ function overlapBytes(value: unknown, limit: number, depth = 0): number {
 /** Where a followed chat's window starts: about its newest 128 items, from the beginning of a turn. Nothing after an
  *  item that still needs its place is cut: a queued send, an open fold, a subagent that has not finished or whose
  *  report is in the window. The window then starts at that item's turn, so it stays one piece and an older page goes
- *  on from its start. `outOfView`: whether enough is drawn between a message and the newest turn's (`running`) to let go
- *  of all before the first. Only whole turns go: one cut in two loses its cards, and a short rest pages the cut part in
- *  again. They go some at a time, so a chat does not change between a window of rows and all of them at every turn. */
+ *  on from its start. `viewsDown`: how far down the row named after a message's block is, in views of the chat; none when
+ *  there is no such row. One view of turns stays above the newest one drawn. Only whole turns go: one cut in two loses
+ *  its cards, and a short rest pages the cut part in again. They go some at a time, so a chat does not change between a
+ *  window of rows and all of them at every turn. */
 function followingWindowStart(
-  rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>, outOfView?: (message: string, running: string) => boolean,
+  rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>, viewsDown?: (block: string) => number | undefined,
 ): number {
   if (rows.length <= FOLLOWING_WINDOW_ITEMS) return 0;
-  const startsTurn = (row: Item) => row.kind === "text" && isUserInput(row) && !row.queued && !row.wake && !injectedOf(row);
+  const startsTurn = (row: Item) => isUserInput(row) && !row.queued && !row.wake && !injectedOf(row);
   const lineStart = (at: number) => {
     while (at > 0 && rows[at - 1].seq === rows[at].seq) at--;
     return at;
   };
-  // The first block drawn names the row: a picture comes before the words, and view errors alone are not drawn.
-  const opener = (at: number) => (rows.slice(lineStart(at), at + 1).find((row) => isUserInput(row) && !viewFeedbackOnly(row)) ?? rows[at]).id;
   const cutsExpanded = (start: number) => {
     const first = rows[start].seq;
     for (const fold of expanded.values()) {
@@ -141,14 +140,17 @@ function followingWindowStart(
     }
     return false;
   };
-  let start = -1, turns = 0, running = "";
-  const last = outOfView ? 1 : rows.length - FOLLOWING_WINDOW_ITEMS;
+  let start = -1, turns = 0, newest: number | undefined;
+  const last = viewsDown ? 1 : rows.length - FOLLOWING_WINDOW_ITEMS;
   for (let at = rows.length - 1; start < 0 && at >= last; at--) {
     if (!startsTurn(rows[at])) continue;
-    if (++turns < 2) running = opener(at);
-    else if (rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(opener(at), running) ?? true)) start = lineStart(at);
+    const from = lineStart(at), blocks = rows.slice(from, at + 1).filter(isUserInput);
+    const down = viewsDown ? blocks.map((row) => viewsDown(row.id)).find((views) => views !== undefined) : -turns++;
+    if (newest === undefined) newest = down;
+    else if (down !== undefined && newest - down >= 1 && rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2) start = from;
+    at = from;
   }
-  if (start <= 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
+  if (start <= 0 && viewsDown && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
   if (start <= 0) { // no safe turn boundary (for example one very long turn): a hard newest window
     start = rows.length - FOLLOWING_WINDOW_ITEMS;
     if (cutsExpanded(start)) return 0;
@@ -163,7 +165,7 @@ function followingWindowStart(
     const first = rows[start].seq;
     const needed = rows.findIndex((row, at) => at < start && (row.queued || (row.fold && row.fold.through_seq >= first) ||
       (startsSubagent(row) && (!row.tool_use_id || !finished!.has(row.tool_use_id) || reported.has(row.tool_use_id)))));
-    if (needed < 0) return outOfView && start < FOLLOWING_WINDOW_ITEMS / 2 && rows.length <= FOLLOWING_LIMIT_ITEMS ? 0 : start;
+    if (needed < 0) return viewsDown && start < FOLLOWING_WINDOW_ITEMS / 2 && rows.length <= FOLLOWING_LIMIT_ITEMS ? 0 : start;
     for (start = needed; start > 0 && !startsTurn(rows[start]);) start--;
     start = lineStart(start);
   }
@@ -467,8 +469,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   onNewestItemsRequested?: () => void;
   onFirstItemsRead?: () => void;
   isFollowing?: () => boolean;
-  /** Whether all before a message can go while the turn of `running` is the newest (`followingWindowStart`). */
-  outOfView?: (message: string, running: string) => boolean;
+  /** How far down the row named after a message's block is (`followingWindowStart`). */
+  viewsDown?: (block: string) => number | undefined;
 } = {}): Transcript {
   const foldBackground = Boolean(opts.foldBackground);
   const foldKey = transcriptFoldKey(foldBackground, opts.timeline);
@@ -567,8 +569,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   itemsRef.current = items;
   const following = useRef(opts.isFollowing);
   following.current = opts.isFollowing;
-  const outOfView = useRef(opts.outOfView);
-  outOfView.current = opts.outOfView;
+  const viewsDown = useRef(opts.viewsDown);
+  viewsDown.current = opts.viewsDown;
   const pendingInput = useRef(opts.pendingInput);
   pendingInput.current = opts.pendingInput;
   const idleRef = useRef(Boolean(opts.idle));
@@ -1112,7 +1114,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       trimAfterPush.current = false;
       if (!ready || !authoritative || partialPage || replacing.current || earlierInFlight.current || foldReads.current.size || expandedClear.current ||
           !following.current?.() || pendingGapFill || gapTimer.current !== undefined || pageHub.reading.size) return;
-      const start = followingWindowStart(rows, expanded.current, outOfView.current);
+      const start = followingWindowStart(rows, expanded.current, viewsDown.current);
       if (!start) return;
       const tail = withoutOldest(rows, start);
       const first = tail[0].seq;
