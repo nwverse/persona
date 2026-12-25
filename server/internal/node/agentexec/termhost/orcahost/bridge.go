@@ -661,16 +661,19 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes b
 		for _, p := range ps {
 			key := orcaPromptKey(orca, p)
 			live[key] = true
+			var next *orcaAsk
+			var withdraw string
 			b.mu.Lock()
 			a := b.asks[key]
 			due := a == nil || !a.retryAt.IsZero() && !b.now().Before(a.retryAt)
 			if a != nil && a.toRead == takes { // who takes its answer was learned meanwhile: another card
 				if a.cancel != nil {
 					a.cancel()
+				} else if !a.retryAt.IsZero() {
+					withdraw = orcaPromptCardID(key, a.attempt, a.toRead)
 				}
 				a, due = &orcaAsk{attempt: a.attempt + 1}, true
 			}
-			var next *orcaAsk
 			if due {
 				next = &orcaAsk{orca: orca, toRead: !takes}
 				if a != nil { // offered again: a new card, saying why when Orca did not take the last answer
@@ -679,13 +682,16 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes b
 				b.asks[key] = next
 			}
 			b.mu.Unlock()
+			if withdraw != "" {
+				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: withdraw})
+			}
 			if due {
 				b.ask(ctx, key, next, persona, p)
 			}
 		}
 	}
+	var gone []string
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for key, a := range b.asks {
 		_, stillWaiting := waiting[a.orca]
 		if live[key] || stillWaiting && !read[a.orca] {
@@ -693,8 +699,14 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes b
 		}
 		if a.cancel != nil {
 			a.cancel() // the goroutine takes the card off the phone
+		} else if !a.retryAt.IsZero() {
+			gone = append(gone, orcaPromptCardID(key, a.attempt, a.toRead))
 		}
 		delete(b.asks, key)
+	}
+	b.mu.Unlock()
+	for _, id := range gone {
+		_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: id})
 	}
 }
 
@@ -718,7 +730,7 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 	if toRead {
 		orcaToRead(ix)
 	}
-	ix.ID = orcaCardID(key, attempt)
+	ix.ID = orcaPromptCardID(key, attempt, toRead)
 	// again has the prompt offered again as set by change, unless it is gone meanwhile (another card may stand for it now).
 	again := func(change func(a *orcaAsk)) {
 		b.mu.Lock()
@@ -775,6 +787,15 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 			_ = b.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: persona, From: from, To: res.Mode, Actor: res.ModeActor})
 		}
 	}()
+}
+
+// orcaPromptCardID is a chat prompt's card id: a card to read gets its own id namespace so an Orca update during a node
+// restart never reattaches a card to read onto an earlier answerable card still in hub resumeGrace.
+func orcaPromptCardID(key string, attempt int, toRead bool) string {
+	if toRead {
+		key = "read/" + key
+	}
+	return orcaCardID(key, attempt)
 }
 
 // orcaCardID is the card id of a prompt's attempt-th time on the phone: the first one's is the prompt's alone (the

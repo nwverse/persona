@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,6 +92,6 @@ func cardKey(runtime string, ix proto.Interaction) string {
 	}
 	questions, _ := json.Marshal(ix.Questions)
 	form, _ := json.Marshal(ix.Elicitation)
-	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form)}))
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form), strconv.FormatBool(ix.TerminalOnly), string(ix.AnswerIn)}))
 	return hex.EncodeToString(sum[:])
 }

@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -47,7 +48,7 @@ func (b *Bridge) takesAnswers(ctx context.Context) bool {
 	switch {
 	case err != nil:
 		b.mu.Lock()
-		b.answers = orcaAnswers{runtime: b.c.RuntimeID(), asked: b.now()}
+		b.answers = orcaAnswers{runtime: cmp.Or(b.c.RuntimeID(), id), asked: b.now()}
 		b.mu.Unlock()
 		return true
 	case !takes:
