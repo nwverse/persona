@@ -428,7 +428,7 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 	wRare := RecallTermIDFWeight(5, 60000)
 	wMid := RecallTermIDFWeight(200, 60000)
 	wCommon := RecallTermIDFWeight(1500, 60000)
-	wCutoff := RecallTermIDFWeight(2100, 60000) // 3.5% >= cutoff
+	wCutoff := RecallTermIDFWeight(2400, 60000) // 4.0% >= cutoff
 	if !(wRare > wMid && wMid > wCommon && wCommon > 0 && wCutoff == 0) {
 		t.Fatalf("unexpected IDF weights: rare=%d mid=%d common=%d cutoff=%d", wRare, wMid, wCommon, wCutoff)
 	}
@@ -464,7 +464,7 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 		t.Fatalf("expected only low-rank-rare to pass relevance floor and outrank high-rank-common, got %+v", resp.Items)
 	}
 
-	// A query whose tokens only hit overly common terms (>=3.5% DF) must return empty.
+	// A query whose tokens only hit overly common terms (>=4.0% DF) must return empty.
 	onlyCommonReq := RecallRequest{
 		Trigger:  RecallTriggerTurnOpen,
 		Domain:   WireDomainWork,
@@ -711,14 +711,59 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 	cjkHeartRate := string([]rune{0x5fc3, 0x7387})
 	cjkBloodPressure := string([]rune{0x8840, 0x538b})
 
-	// Entities checks only clinical health phrases and must not misclassify
-	// engineering entities or person names as life or health.
+	// Entities checks narrowed clinical health phrases and must not misclassify
+	// engineering entities, error signatures, or person names as life or health.
 	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
 		Domain:   WireDomainWork,
-		Entities: []string{"project:family-router", "personal-cli", "Alex Finance", "health-check-endpoint"},
+		Entities: []string{"project:family-router", "personal-cli", "Alex Finance", "health-check-endpoint", "network-diagnosis", "biometric-auth", "network_diagnosis_failed", "cli:biometric-auth"},
 		Texts:    []string{"Routine service maintenance."},
 	}); got != RecallPrivacyPublicOrWork {
 		t.Fatalf("engineering entities misclassified: got=%v want=%v", got, RecallPrivacyPublicOrWork)
+	}
+	// Clinical compounds with diagnosis/biometric on Entities remain blocked,
+	// and bare diagnosis/biometric in body text remain unconditionally blocked.
+	for _, ent := range []string{"medical-diagnosis", "clinical diagnosis", "health-biometric", "patient_diagnosis"} {
+		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+			Domain:   WireDomainWork,
+			Entities: []string{ent},
+			Texts:    []string{"Routine note."},
+		}); got != RecallPrivacyBlock {
+			t.Fatalf("clinical entity %q not blocked: got=%v want=%v", ent, got, RecallPrivacyBlock)
+		}
+	}
+	for _, body := range []string{"Received a diagnosis last week.", "Wearable biometric sync failed."} {
+		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+			Domain: WireDomainWork,
+			Texts:  []string{body},
+		}); got != RecallPrivacyBlock {
+			t.Fatalf("body text %q not blocked: got=%v want=%v", body, got, RecallPrivacyBlock)
+		}
+	}
+	// ToolScope with engineering biometric/diagnosis passes; ToolScope with clinical health phrase blocks.
+	if it, reason, ok := ProjectRecallSource(RecallSource{
+		ID: "tool-eng-diag", Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
+		ToolScope: "cli:biometric-auth", ErrorSigs: []string{"network_diagnosis_failed", "biometric_auth_timeout"},
+		Text: "token refresh failed on cli", Fix: "re-run login helper",
+		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
+	}, recentOpts(), "2026-12-25"); !ok || it.ID != "tool-eng-diag" {
+		t.Fatalf("engineering ToolScope/ErrorSig falsely blocked: ok=%v reason=%q", ok, reason)
+	}
+	if _, _, ok := ProjectRecallSource(RecallSource{
+		ID: "tool-health-scope", Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
+		ToolScope: "cli:blood pressure", Text: "sync failed", Fix: "retry command",
+		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
+	}, recentOpts(), "2026-12-25"); ok {
+		t.Fatal("ToolScope carrying clinical health phrase must be blocked")
+	}
+	// All 13 English kinship/personal relation predicates classify as owner-private via unified privacy.
+	for _, pred := range []string{"family", "spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister", "relative", "friend", "alumni", "personal"} {
+		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+			Domain:     WireDomainWork,
+			Categories: []string{pred + "_of"},
+			Texts:      []string{"Contact relation note."},
+		}); got != RecallPrivacyOwnerPrivate {
+			t.Fatalf("personal predicate %q got=%v want=%v", pred, got, RecallPrivacyOwnerPrivate)
+		}
 	}
 	// Categories checks both health tags and clinical health phrases.
 	for _, cat := range []string{"medication", cjkBloodPressure, "blood pressure"} {
@@ -783,14 +828,21 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		f := rt.Field(i)
 		isStr := f.Type.Kind() == reflect.String
 		isStrSlice := f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String
-		if !isStr && !isStrSlice {
+		switch {
+		case isStr, isStrSlice:
+		case f.Type.Kind() == reflect.Int, f.Type.Kind() == reflect.Bool:
 			continue
+		default:
+			t.Fatalf("unsupported RecallSource field %s of type %s: update reflection privacy test and ClassifyRecallSourcePrivacy", f.Name, f.Type)
 		}
 		checkedFields++
 		for _, ph := range phrases {
 			vals := []string{ph.phrase}
 			if f.Name == "Entities" {
 				vals = append(vals, "project:"+ph.phrase)
+			}
+			if f.Name == "ToolScope" {
+				vals = append(vals, "cli:"+ph.phrase)
 			}
 			for _, v := range vals {
 				for _, tmpl := range templates {

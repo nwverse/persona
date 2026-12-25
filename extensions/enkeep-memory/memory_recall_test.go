@@ -1773,3 +1773,266 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 		}
 	}
 }
+
+func TestLiveRecall_UnifiedMatchFieldsAndAliases(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+	st := &store.State{
+		Exits: &entry.Exits{
+			Projects: []entry.KBProject{
+				{ID: "obj-proj", Name: "Orbital Router", Aliases: []string{"orbital-alias"}},
+				{ID: "subj-proj", Name: "Solstice Mesh", Aliases: []string{"solstice-alias"}},
+				{ID: "tgt-proj", Name: "Tundra Proxy", Aliases: []string{"tundra-alias"}},
+				{ID: "imp-proj", Name: "Impulse Cache", Aliases: []string{"impulse-alias"}},
+			},
+		},
+		Entries: map[string]*entry.Entry{
+			"e-pitfall": {
+				ID: "e-pitfall", Facet: entry.Tools, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "cli:git", Pitfall: "detached-head-pitfall wipes staged patch",
+				Text: "Check branch before rebasing.", Fix: "Create a backup branch first.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-subject": {
+				ID: "e-subject", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Subject: "subj-proj", Text: "Handles ingress failover.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-target": {
+				ID: "e-target", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Target: "tgt-proj", Text: "Receives canary telemetry.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-impact": {
+				ID: "e-impact", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Impact: entry.Impact{Object: "imp-proj"}, Text: "Requires restart after schema change.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-obj-alias": {
+				ID: "e-obj-alias", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "obj-proj", Text: "Uses staged rollout windows.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-pitfall-health": {
+				ID: "e-pitfall-health", Facet: entry.Tools, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "cli:git", Pitfall: "blood pressure tracker token expired",
+				Text: "Refresh token manually.", Fix: "Re-authenticate.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+		},
+	}
+	in := RecallProjectionInputs{State: st}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name, query, wantID string
+	}{
+		{"pitfall", "detached-head-pitfall staged", "e-pitfall"},
+		{"subject_alias", "solstice-alias failover", "e-subject"},
+		{"target_alias", "tundra-alias telemetry", "e-target"},
+		{"impact_object_alias", "impulse-alias restart", "e-impact"},
+		{"object_alias", "orbital-alias rollout", "e-obj-alias"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork, Query: tc.query}
+			extras, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+			resp := memsrc.SelectRecallWithStats(req, nil, extras, stats, nil, now)
+			var found bool
+			for _, it := range resp.Items {
+				if it.ID == tc.wantID {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("live lookup missed %s for %q, got %+v", tc.wantID, tc.query, resp.Items)
+			}
+		})
+	}
+
+	// Health phrase inside Pitfall must never leak through live lookup or hot index.
+	reqHealth := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainLife,
+		IsOwnerPrivateSpace: true, Query: "blood pressure tracker token",
+	}
+	extras, stats := QueryLiveRecallCandidatesFromInputs(in, reqHealth, opts)
+	resp := memsrc.SelectRecallWithStats(reqHealth, BuildRecallIndexFromInputs(in, opts), extras, stats, nil, now)
+	for _, it := range resp.Items {
+		if it.ID == "e-pitfall-health" {
+			t.Fatalf("health phrase in Pitfall leaked: %+v", it)
+		}
+	}
+}
+
+func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
+	a := newApp()
+	defer a.Close()
+
+	st1 := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:p1": {Person: "person:p1", Name: "Casey Old", Aliases: []string{"casey-v1"}},
+		},
+	}
+	ov1 := &overview.State{Patterns: map[string]*overview.Pattern{
+		"ov-1": {ID: "ov-1", Facet: string(entry.Judgement), Kind: overview.KindPrinciple, Lifecycle: overview.Core, Text: "Alpha rule.", SourcesCount: 3, ScenesCount: 2, LastEvidence: "2026-12-20"},
+	}}
+	pt1 := &portrait.Portrait{Sections: []portrait.DimensionSection{{
+		Dimension: entry.PortraitDimThinkingDecision,
+		Claims:    []portrait.PortraitClaim{{ID: "pt-1", Dimension: entry.PortraitDimThinkingDecision, Status: entry.PortraitStatusConfirmed, Text: "Prefer concrete benchmarks."}},
+	}}}
+	led1 := &ledger.State{Rules: map[string]*ledger.LedgerRule{
+		"r-1": {ID: "r-1", Kind: ledger.KindRule, Status: ledger.StatusHard, ConfirmedBy: "user", Text: "Verify schema before merge.", EvidenceCount: 2, LastEvidenceAt: "2026-12-20"},
+	}}
+	stances1 := []entry.StanceExportView{{
+		ID: "st-1", Layer: "stance", Domain: memsrc.WireDomainWork, Topic: "ci", Text: "Keep CI green.",
+		Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high", UpdatedAt: "2026-12-20T00:00:00Z",
+	}}
+
+	in := RecallProjectionInputs{State: st1, Overview: ov1, Portrait: pt1, Ledger: led1, Stances: stances1}
+	d1 := a.recallDerivedFor(in, 1)
+	d2 := a.recallDerivedFor(in, 1)
+	if d1 != d2 {
+		t.Fatal("expected identical snapshot inputs to reuse cached recallSnapshotDerived pointer")
+	}
+	if names := d1.entityNames["person:p1"]; len(names) < 2 || names[1] != "casey-v1" {
+		t.Fatalf("unexpected cached entityNames: %+v", d1.entityNames)
+	}
+
+	// 1. State snapshot change invalidates cache and refreshes entityNames.
+	st2 := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:p1": {Person: "person:p1", Name: "Casey New", Aliases: []string{"casey-v2"}},
+		},
+	}
+	in2 := in
+	in2.State = st2
+	dState := a.recallDerivedFor(in2, 1)
+	if dState == d1 {
+		t.Fatal("state snapshot change did not invalidate recallDerived cache")
+	}
+	if names := dState.entityNames["person:p1"]; len(names) < 2 || names[1] != "casey-v2" {
+		t.Fatalf("stale entityNames after state swap: %+v", names)
+	}
+
+	// 2. Overview snapshot change invalidates cache.
+	inOv := in2
+	inOv.Overview = &overview.State{}
+	dOv := a.recallDerivedFor(inOv, 1)
+	if dOv == dState {
+		t.Fatal("overview snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 3. Portrait snapshot change invalidates cache.
+	inPt := inOv
+	inPt.Portrait = &portrait.Portrait{}
+	dPt := a.recallDerivedFor(inPt, 1)
+	if dPt == dOv {
+		t.Fatal("portrait snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 4. Ledger snapshot change invalidates cache.
+	inLed := inPt
+	inLed.Ledger = &ledger.State{}
+	dLed := a.recallDerivedFor(inLed, 1)
+	if dLed == dPt {
+		t.Fatal("ledger snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 5. Stances generation change invalidates cache.
+	dStance := a.recallDerivedFor(inLed, 2)
+	if dStance == dLed {
+		t.Fatal("stances generation change did not invalidate recallDerived cache")
+	}
+
+	// 6. Tombstones change invalidates cache.
+	inTomb := inLed
+	inTomb.Tombstones = []entry.LineageTombstone{{LedgerRef: "r-1", MarkedAt: "2026-12-25"}}
+	dTomb := a.recallDerivedFor(inTomb, 2)
+	if dTomb == dStance {
+		t.Fatal("tombstones change did not invalidate recallDerived cache")
+	}
+
+	// 7. invalidateLocalMemoryCaches (memGen bump) invalidates cache even with same pointers.
+	a.invalidateLocalMemoryCaches()
+	dInv := a.recallDerivedFor(inTomb, 2)
+	if dInv == dTomb {
+		t.Fatal("invalidateLocalMemoryCaches did not invalidate recallDerived cache")
+	}
+}
+
+func TestExplicitLiveIDs_LineageKeyLookupAndPersonalPredicates(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+	st := &store.State{
+		Entries: map[string]*entry.Entry{
+			"e-work-lin": {
+				ID: "e-work-lin", LedgerRef: "lr-work-42", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, Text: "Declarative gateway routing invariant.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-life-lin": {
+				ID: "e-life-lin", LedgerRef: "lr-life-99", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainLife, Text: "Personal travel itinerary note.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-health-lin": {
+				ID: "e-health-lin", LedgerRef: "lr-health-77", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainHealth, Text: "Clinic visit blood pressure record.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+		},
+		Graph: &store.Graph{
+			Nodes: map[string]*store.Node{
+				"n-p1": {ID: "n-p1", Type: "person", Name: "Morgan", Status: "active"},
+				"n-p2": {ID: "n-p2", Type: "person", Name: "Riley", Status: "active"},
+			},
+			Assertions: map[string]*store.Assertion{
+				"a-spouse": {
+					ID: "a-spouse", S: "n-p1", P: "spouse_of", O: "n-p2",
+					Status: "active", Source: "user", Confidence: "high",
+				},
+			},
+		},
+	}
+	led := &ledger.State{Rules: map[string]*ledger.LedgerRule{
+		"r-lin-1": {
+			ID: "r-lin-1", Kind: ledger.KindRule, Status: ledger.StatusHard, ConfirmedBy: "user",
+			Text: "Always verify migration rollback path.", EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+		},
+	}}
+	in := RecallProjectionInputs{State: st, Ledger: led}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	// Work space miss_retry by lineage keys returns work entry + ledger sidecar, blocks life and health.
+	reqWork := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerMissRetry, Domain: memsrc.WireDomainWork,
+		ItemIDs: []string{"lr-work-42", "r-lin-1", "lr-life-99", "lr-health-77", "a-spouse"},
+	}
+	extrasWork, _ := QueryLiveRecallCandidatesFromInputs(in, reqWork, opts)
+	respWork := memsrc.SelectRecallWithStats(reqWork, &memsrc.RecallIndex{}, extrasWork, nil, nil, now)
+	gotWork := map[string]bool{}
+	for _, it := range respWork.Items {
+		gotWork[it.ID] = true
+	}
+	if !gotWork["e-work-lin"] || !gotWork["led:r-lin-1"] || gotWork["e-life-lin"] || gotWork["e-health-lin"] || gotWork["graph:a-spouse"] {
+		t.Fatalf("work lineage lookup mismatch: got=%v", gotWork)
+	}
+
+	// Owner private space allows life entry and spouse_of graph relation by lineage, still blocks health.
+	reqPriv := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerMissRetry, Domain: memsrc.WireDomainLife, IsOwnerPrivateSpace: true,
+		ItemIDs: []string{"lr-life-99", "lr-health-77", "a-spouse"},
+	}
+	extrasPriv, _ := QueryLiveRecallCandidatesFromInputs(in, reqPriv, opts)
+	respPriv := memsrc.SelectRecallWithStats(reqPriv, &memsrc.RecallIndex{}, extrasPriv, nil, nil, now)
+	gotPriv := map[string]bool{}
+	for _, it := range respPriv.Items {
+		gotPriv[it.ID] = true
+	}
+	if !gotPriv["e-life-lin"] || !gotPriv["graph:a-spouse"] || gotPriv["e-health-lin"] {
+		t.Fatalf("private lineage lookup mismatch: got=%v", gotPriv)
+	}
+}
