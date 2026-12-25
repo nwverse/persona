@@ -693,6 +693,39 @@ func TestNotePersonUpgradesExistingDerivedMemberJoiningHighPriorityGroup(t *test
 	if !strings.Contains(sum, "P1") || !strings.Contains(sum, "64") || !strings.Contains(sum, "Executive Launch Group") {
 		t.Fatalf("summary.md did not reflect upgraded tier and new group: %s", sum)
 	}
+
+	// A Locked: true member joining the same high-priority scored group links the chat and refreshes summary.md
+	// without overwriting their locked importance, relevance, or TaggedAt.
+	lockedPID := PersonID("chatapp", "u-locked-existing")
+	if err := st.PutPerson(&Person{
+		ID:       lockedPID,
+		Source:   "chatapp",
+		SourceID: "u-locked-existing",
+		Name:     "Locked Member",
+		Chats:    []string{lowGroup.ID},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P3", Relevance: 12, TaggedAt: baseAt, Locked: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(lockedPID)
+	e.notePerson(highGroup, "chatapp", SourceMessage{
+		ID:         "m-join-high-locked",
+		At:         baseAt.Add(20 * time.Minute),
+		SenderID:   "u-locked-existing",
+		SenderName: "Locked Member",
+		Text:       "Locked member joining launch group",
+	})
+	lockedAfter, ok := st.Person(lockedPID)
+	if !ok {
+		t.Fatal("locked member missing")
+	}
+	if lockedAfter.Importance != "P3" || lockedAfter.Relevance != 12 || !lockedAfter.TaggedAt.Equal(baseAt) || !lockedAfter.Locked {
+		t.Fatalf("notePerson overwrote locked member's derived score: %+v", lockedAfter)
+	}
+	if !strings.Contains(st.Summary(KindPerson, lockedPID), "Executive Launch Group") {
+		t.Fatalf("locked member summary.md missing newly joined group: %s", st.Summary(KindPerson, lockedPID))
+	}
 }
 
 func TestPersonZeroTaggedAtFirstTagPersists(t *testing.T) {
@@ -752,6 +785,69 @@ func TestPersonZeroTaggedAtFirstTagPersists(t *testing.T) {
 	}
 	if written || st.MutationVersion() != verAfterFirst {
 		t.Fatalf("subsequent TaggedAt-only refresh was not decoupled: written=%v ver=%d->%d", written, verAfterFirst, st.MutationVersion())
+	}
+
+	// Missing tagged_at key on disk must not be decoupled: a real TaggedAt must persist.
+	metaPath := st.path(KindPerson, pid, "meta.json")
+	var rawMap map[string]json.RawMessage
+	rawBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	delete(rawMap, "tagged_at")
+	withoutKey, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, withoutKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingTagAt := firstTagAt.Add(3 * time.Hour)
+	verMissing := st.MutationVersion()
+	_, written, err = st.updatePerson(pid, false, nil, func(p *Person) bool {
+		p.TaggedAt = missingTagAt
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !written || st.MutationVersion() <= verMissing {
+		t.Fatalf("missing tagged_at key was swallowed: written=%v ver=%d->%d", written, verMissing, st.MutationVersion())
+	}
+	if got, _ := st.Person(pid); !got.TaggedAt.Equal(missingTagAt) {
+		t.Fatalf("missing tagged_at key did not persist new timestamp: %+v", got)
+	}
+
+	// Malformed tagged_at string on disk must fail JSON time parse safely without decoupling and persist a valid time.
+	rawMap["tagged_at"] = json.RawMessage(`"not-a-timestamp"`)
+	badTimeBytes, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, badTimeBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repairedTagAt := firstTagAt.Add(4 * time.Hour)
+	verBad := st.MutationVersion()
+	repairedPerson := &Person{
+		ID:       pid,
+		Source:   "chatapp",
+		SourceID: "u-zero-tag",
+		Name:     "Zero Tagged Contact",
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P2", Relevance: 45, TaggedAt: repairedTagAt},
+	}
+	if written, err := st.putEntityWritten(KindPerson, pid, repairedPerson, &repairedPerson.Tagging, false); err != nil || !written {
+		t.Fatalf("invalid tagged_at string did not self-heal: written=%v err=%v", written, err)
+	}
+	if st.MutationVersion() <= verBad {
+		t.Fatalf("invalid tagged_at repair did not advance MutationVersion: before=%d after=%d", verBad, st.MutationVersion())
+	}
+	if got, _ := st.Person(pid); !got.TaggedAt.Equal(repairedTagAt) {
+		t.Fatalf("invalid tagged_at string did not persist repaired timestamp: %+v", got)
 	}
 }
 
@@ -954,5 +1050,274 @@ func TestSaveArchivedGroupRenameManualOverrideAndProfileEdgeCases(t *testing.T) 
 	}
 	if _, exists := st.profiles(pid)["ext:clean"]; exists {
 		t.Fatal("empty putProfile left writer profile behind")
+	}
+}
+
+func TestExistingContactsJoiningNewUnpersistedGroupAppearInSummary(t *testing.T) {
+	model := &scriptModel{replies: []string{
+		`{"summary":"Archive group v1","one_line":"Kickoff","importance":"P2","relevance":55,"tags":["ops"]}`,
+		`{"summary":"Archive group v2","one_line":"Status check","importance":"P2","relevance":55,"tags":["ops"]}`,
+		`{"summary":"Ingest group v1","one_line":"Kickoff","importance":"P2","relevance":55,"tags":["ops"]}`,
+		`{"summary":"Ingest group v2","one_line":"Status check","importance":"P2","relevance":55,"tags":["ops"]}`,
+	}}
+	e := testEngine(t, model)
+	st := e.Store
+	baseAt := time.Now().UTC().Add(-2 * time.Hour)
+
+	dmPID := PersonID("lark", "u-dm-existing")
+	lockedPID := PersonID("lark", "u-locked-existing")
+	p1PID := PersonID("lark", "u-p1-existing")
+	allPIDs := []string{dmPID, lockedPID, p1PID}
+
+	// Seed existing DM and high-priority group so all three contacts already have summary.md on disk.
+	dmChat := &Chat{
+		ID:       ChatID("lark", "dm-existing"),
+		Source:   "lark",
+		SourceID: "dm-existing",
+		Kind:     "dm",
+		Name:     "Direct Partner",
+		Mine:     true,
+		People:   []string{dmPID},
+		Created:  baseAt,
+		LastAt:   baseAt,
+		Tagging:  Tagging{Importance: "P0", Relevance: 92, TaggedAt: baseAt},
+	}
+	highGroup := &Chat{
+		ID:       ChatID("lark", "grp-p1-existing"),
+		Source:   "lark",
+		SourceID: "grp-p1-existing",
+		Kind:     "group",
+		Name:     "Existing Core Group",
+		Mine:     true,
+		People:   []string{p1PID},
+		Created:  baseAt,
+		LastAt:   baseAt,
+		Tagging:  Tagging{Importance: "P1", Relevance: 85, TaggedAt: baseAt},
+	}
+	if err := st.PutChat(dmChat); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutChat(highGroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       dmPID,
+		Source:   "lark",
+		SourceID: "u-dm-existing",
+		Name:     "Direct Partner",
+		Chats:    []string{dmChat.ID},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P0", Relevance: 92, TaggedAt: baseAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       lockedPID,
+		Source:   "lark",
+		SourceID: "u-locked-existing",
+		Name:     "Locked Contact",
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P3", Relevance: 10, TaggedAt: baseAt, Locked: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       p1PID,
+		Source:   "lark",
+		SourceID: "u-p1-existing",
+		Name:     "Core Lead",
+		Chats:    []string{highGroup.ID},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P1", Relevance: 63, TaggedAt: baseAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range allPIDs {
+		e.WritePersonSummary(pid)
+	}
+
+	// Path A: brand-new unpersisted group created via archiveChat + first Compress + second unchanged Compress.
+	archSC := SourceChat{
+		ID:        "grp-new-archive",
+		Kind:      "group",
+		Name:      "Brand New Archive Group",
+		UpdatedAt: baseAt.Add(10 * time.Minute),
+	}
+	archSrc := &fakeSource{
+		chats: []SourceChat{archSC},
+		msgs: map[string][]SourceMessage{
+			archSC.ID: {
+				{ID: "a-1", Position: "1", At: baseAt.Add(8 * time.Minute), SenderID: "u-dm-existing", SenderName: "Direct Partner", Text: "Hello archive group"},
+				{ID: "a-2", Position: "2", At: baseAt.Add(9 * time.Minute), SenderID: "u-locked-existing", SenderName: "Locked Contact", Text: "Checking in"},
+				{ID: "a-3", Position: "3", At: baseAt.Add(10 * time.Minute), SenderID: "u-p1-existing", SenderName: "Core Lead", Text: "Ready to track"},
+			},
+		},
+	}
+	if _, err := e.archiveChat(context.Background(), archSrc, archSC); err != nil {
+		t.Fatal(err)
+	}
+	archCID := ChatID("lark", archSC.ID)
+	for _, pid := range allPIDs {
+		if !strings.Contains(st.Summary(KindPerson, pid), "Brand New Archive Group") {
+			t.Fatalf("after archiveChat, %s summary.md missing new group: %s", pid, st.Summary(KindPerson, pid))
+		}
+	}
+	archChat, ok := st.Chat(archCID)
+	if !ok {
+		t.Fatal("archived new group missing")
+	}
+	// Simulate stale summary.md before first Compress to verify prevTaggedAt.IsZero() safety net as well.
+	if err := st.PutSummary(KindPerson, lockedPID, "# Locked Contact\n\nStale before first compress\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Compress(context.Background(), archChat); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range allPIDs {
+		if !strings.Contains(st.Summary(KindPerson, pid), "Brand New Archive Group") {
+			t.Fatalf("after first Compress, %s summary.md missing new group: %s", pid, st.Summary(KindPerson, pid))
+		}
+	}
+	if err := ageFiles(st.Dir, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	_ = updateIndex(t, e)
+	metaBefore := map[string]fileTime{}
+	sumBefore := map[string]fileTime{}
+	for _, pid := range allPIDs {
+		metaBefore[pid] = statFile(st.path(KindPerson, pid, "meta.json"))
+		sumBefore[pid] = statFile(st.path(KindPerson, pid, "summary.md"))
+	}
+	// Second unchanged compression must perform zero rewrites on all three contacts.
+	if err := st.AppendMessages(archChat, []Line{{At: baseAt.Add(20 * time.Minute), Sender: "Core Lead", Text: "Routine update"}}); err != nil {
+		t.Fatal(err)
+	}
+	archChat, _ = st.Chat(archCID)
+	archChat.Pending++
+	archChat.LastAt = baseAt.Add(20 * time.Minute)
+	if err := st.PutChat(archChat); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Compress(context.Background(), archChat); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range allPIDs {
+		if got := statFile(st.path(KindPerson, pid, "meta.json")); got != metaBefore[pid] {
+			t.Errorf("second unchanged archive group Compress rewrote %s meta.json: before=%+v after=%+v", pid, metaBefore[pid], got)
+		}
+		if got := statFile(st.path(KindPerson, pid, "summary.md")); got != sumBefore[pid] {
+			t.Errorf("second unchanged archive group Compress rewrote %s summary.md: before=%+v after=%+v", pid, sumBefore[pid], got)
+		}
+	}
+
+	// Path B: brand-new unpersisted group created via Ingest + first Compress + second unchanged Compress.
+	ingSC := SourceChat{
+		ID:        "grp-new-ingest",
+		Kind:      "group",
+		Name:      "Brand New Ingest Group",
+		UpdatedAt: baseAt.Add(30 * time.Minute),
+	}
+	ingSrc := &fakeSource{}
+	ingMsgs := []SourceMessage{
+		{ID: "i-1", At: baseAt.Add(28 * time.Minute), SenderID: "u-dm-existing", SenderName: "Direct Partner", Text: "Hello ingest group"},
+		{ID: "i-2", At: baseAt.Add(29 * time.Minute), SenderID: "u-locked-existing", SenderName: "Locked Contact", Text: "Ingest check-in"},
+		{ID: "i-3", At: baseAt.Add(30 * time.Minute), SenderID: "u-p1-existing", SenderName: "Core Lead", Text: "Tracking via ingest"},
+	}
+	if n, err := e.Ingest(context.Background(), ingSrc, ingSC, ingMsgs); err != nil || n != 3 {
+		t.Fatalf("Ingest failed: n=%d err=%v", n, err)
+	}
+	ingCID := ChatID("lark", ingSC.ID)
+	for _, pid := range allPIDs {
+		if !strings.Contains(st.Summary(KindPerson, pid), "Brand New Ingest Group") {
+			t.Fatalf("after Ingest, %s summary.md missing new group: %s", pid, st.Summary(KindPerson, pid))
+		}
+	}
+	ingChat, ok := st.Chat(ingCID)
+	if !ok {
+		t.Fatal("ingested new group missing")
+	}
+	if err := e.Compress(context.Background(), ingChat); err != nil {
+		t.Fatal(err)
+	}
+	if err := ageFiles(st.Dir, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range allPIDs {
+		metaBefore[pid] = statFile(st.path(KindPerson, pid, "meta.json"))
+		sumBefore[pid] = statFile(st.path(KindPerson, pid, "summary.md"))
+	}
+	if err := st.AppendMessages(ingChat, []Line{{At: baseAt.Add(40 * time.Minute), Sender: "Core Lead", Text: "Routine ingest follow-up"}}); err != nil {
+		t.Fatal(err)
+	}
+	ingChat, _ = st.Chat(ingCID)
+	ingChat.Pending++
+	ingChat.LastAt = baseAt.Add(40 * time.Minute)
+	if err := st.PutChat(ingChat); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Compress(context.Background(), ingChat); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range allPIDs {
+		if got := statFile(st.path(KindPerson, pid, "meta.json")); got != metaBefore[pid] {
+			t.Errorf("second unchanged ingest group Compress rewrote %s meta.json: before=%+v after=%+v", pid, metaBefore[pid], got)
+		}
+		if got := statFile(st.path(KindPerson, pid, "summary.md")); got != sumBefore[pid] {
+			t.Errorf("second unchanged ingest group Compress rewrote %s summary.md: before=%+v after=%+v", pid, sumBefore[pid], got)
+		}
+	}
+}
+
+func TestNonArchiveGroupNameChangesRefreshMemberSummaries(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	baseAt := time.Now().UTC().Add(-time.Hour)
+	pid := PersonID("lark", "u-rename-member")
+	cid := ChatID("lark", "grp-unnamed-sync")
+
+	// Start with an unnamed group chat and an existing member summary.md on disk.
+	if err := st.PutChat(&Chat{
+		ID:       cid,
+		Source:   "lark",
+		SourceID: "grp-unnamed-sync",
+		Kind:     "group",
+		Name:     "",
+		People:   []string{pid},
+		Created:  baseAt,
+		LastAt:   baseAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       pid,
+		Source:   "lark",
+		SourceID: "u-rename-member",
+		Name:     "Rename Member",
+		Chats:    []string{cid},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P2", Relevance: 45, TaggedAt: baseAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	// Path 1: align_gateway repairLarkSyncSenders (nameFilled / Ingest needChatNameFill) refreshes member summary.md.
+	if err := e.repairLarkSyncSenders(&fakeSource{}, SourceChat{
+		ID:   "grp-unnamed-sync",
+		Kind: "group",
+		Name: "Gateway Filled Group",
+	}, baseAt.Add(-24*time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(st.Summary(KindPerson, pid), "Gateway Filled Group") {
+		t.Fatalf("repairLarkSyncSenders nameFilled did not refresh member summary.md: %s", st.Summary(KindPerson, pid))
+	}
+
+	// Path 2: manual Update(KindChat) renaming the group refreshes member summary.md.
+	if _, err := e.Apply(KindChat, cid, Update{Name: "Manually Renamed Group"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(st.Summary(KindPerson, pid), "Manually Renamed Group") {
+		t.Fatalf("manual Update(KindChat) rename did not refresh member summary.md: %s", st.Summary(KindPerson, pid))
 	}
 }

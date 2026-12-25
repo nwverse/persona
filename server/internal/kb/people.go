@@ -95,6 +95,16 @@ func (e *Engine) WritePersonSummary(pid string) {
 	_ = e.writePersonSummary(pid)
 }
 
+// refreshGroupMemberSummaries updates existing summary.md files for people in a group whose name or presence on disk
+// just changed. Callers must not hold chatMu or personMu.
+func (e *Engine) refreshGroupMemberSummaries(people []string) {
+	for _, pid := range people {
+		if fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			e.WritePersonSummary(pid)
+		}
+	}
+}
+
 func (e *Engine) writePersonSummary(pid string) error {
 	p, ok, err := e.Store.PersonStrict(pid)
 	if err != nil {

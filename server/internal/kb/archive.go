@@ -447,15 +447,11 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	}
 	*c = *cur
 	people := slices.Clone(c.People)
-	renamedGroup := ok && c.Kind == "group" && c.Name != "" && c.Name != prevName
+	refreshGroupMembers := c.Kind == "group" && c.Name != "" && (!ok || c.Name != prevName)
 	e.Store.chatMu.Unlock()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
-	if renamedGroup {
-		for _, pid := range people {
-			if fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
-				e.WritePersonSummary(pid)
-			}
-		}
+	if refreshGroupMembers {
+		e.refreshGroupMemberSummaries(people)
 	}
 	return nil
 }

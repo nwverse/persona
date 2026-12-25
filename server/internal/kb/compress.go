@@ -425,7 +425,7 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		}
 	}
 	for _, pid := range c.People {
-		if c.Kind == "group" && !dirtyPeople[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+		if c.Kind == "group" && !prevTaggedAt.IsZero() && !dirtyPeople[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
 			continue
 		}
 		e.WritePersonSummary(pid)
