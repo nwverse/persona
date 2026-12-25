@@ -85,6 +85,7 @@ type W122SegmentRetireDeps interface {
 	W122RuntimeState(id string) W122SegmentRuntimeState
 	W122MarkRetired(ctx context.Context, id string, epoch int64, process any) error
 	W122CancelRecovery(id string)
+	W122SendHeld(ctx context.Context, id string)
 	W122SegmentClearRetired(ctx context.Context, id string, epoch int64) error
 }
 
@@ -145,6 +146,7 @@ func W122SegmentRetire(d W122SegmentRetireDeps, ctx context.Context, id string, 
 		return nil, err
 	}
 	d.W122CancelRecovery(id)
+	d.W122SendHeld(ctx, id) // it takes none any more: the owner is told of those that still waited
 	return map[string]bool{"ok": true}, nil
 }
 

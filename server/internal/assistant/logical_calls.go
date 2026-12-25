@@ -592,7 +592,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
 		}
-		if method == "session.interrupt" {
+		if method == "session.interrupt" || method == assistantwire.DeviceSessionRewind && p["stop"] == true {
 			sideEffect = true
 			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
 				return err
@@ -602,7 +602,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalSwitchingRefusal(ctx, current)
 		}
 		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
-			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, s.convswitch(), s.conversationSwitchBusy); err != nil {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, logicalhistory.RewindOverQueue(p), s.convswitch(), s.conversationSwitchBusy); err != nil {
 				return err
 			}
 		}
@@ -727,7 +727,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				physical[key] = source
 			}
 		}
-		if method == assistantwire.DeviceSessionRewind {
+		if method == assistantwire.DeviceSessionRewind || method == assistantwire.DeviceSessionRewindPreview {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
 				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
@@ -860,7 +860,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	// Control replies may contain the physical session row. Only the public root
 	// is returned to the application; source references stay inside the manager.
-	return publicLogicalReply(out, c), true, nil
+	return s.logicalHistory().PublicRewindPreview(ctx, method, machine, id, active, publicLogicalReply(out, c)), true, nil
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {

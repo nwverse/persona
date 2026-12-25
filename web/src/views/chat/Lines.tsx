@@ -7,6 +7,7 @@ import { useExpanded } from "./expanded";
 import { useReveal } from "./search-reveal";
 import { ago, clock } from "../../lib/format";
 import { retryable, compactResendKind, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE, type APIErrorInfo } from "../../lib/api-errors";
+import type { RefusedTurn } from "./RefusalNotice";
 import type { RecoveryExhaustedView } from "../../lib/model-fallback";
 import { runAction, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
@@ -34,6 +35,7 @@ import { summarizeBackgroundRound } from "./background-round-summary";
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
 export const RefusalUpdatesPausedLine = lazyPage(() => import("./RefusalUpdatesPausedLine").then((m) => m.RefusalUpdatesPausedLine));
+const RefusedTurnRecovery = lazy(() => import("./RefusalNotice").then((m) => ({ default: m.RefusedTurnRecovery })));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
 const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
@@ -137,6 +139,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           fix={assistant ? (fix ?? turnErrorFix(line.info.code, launcher)) : null}
           turnErrorCode={turnErrorCode}
           exhausted={assistant && (fix ?? turnErrorFix(line.info.code, launcher)) ? null : exhausted}
+          refused={{ itemId: line.item.id }}
         />
       );
     }
@@ -353,7 +356,7 @@ export const errorKey = (line: APIErrorLine) => `${line.id}#${line.count}`;
 
 /** The error the chat stopped on, over the composer (cindy's ErrorBanner, #5313): the card the chat would draw, with what
  *  can be done about it now (Fix it, Retry, Edit last message) and ✕. While it is here the chat leaves the line out. */
-export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCode, exhausted, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, onDismiss, pausedUpdates }: {
+export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCode, exhausted, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, refused, onDismiss, pausedUpdates }: {
   line: APIErrorLine;
   assistant?: boolean;
   /** The session's launcher keeps a text-derived fallback fix scoped when the hub has no turn_error_code. */
@@ -375,6 +378,8 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   onCompactAndResend?: () => void;
   /** Compaction-before-resend is currently running. */
   compactingToResend?: boolean;
+  /** Where "Rewind to before this turn" goes when the error is a refusal. */
+  refused?: RefusedTurn;
   onDismiss: () => void;
   /** When automatic deliveries to this conversation are paused after a safety refusal, renders one compact status line. */
   pausedUpdates?: { session: Session; canEdit: boolean; offline: boolean } | null;
@@ -407,6 +412,7 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
         onEditLastMessage={!assistant && line.info.code === "safeguards" ? onEditLastMessage : undefined}
         onCompactAndResend={compactKind ? onCompactAndResend : undefined}
         compactingToResend={compactingToResend}
+        refused={refused}
         onDismiss={onDismiss}
       />
       {pausedLine}
@@ -423,7 +429,7 @@ function UsageLimitLine({ text, onDismiss }: { text: string; onDismiss?: () => v
 /** A model API error (cindy's error notice): why, in words, whether it passes by itself under it, then its actions; the
  *  ids, the status code, how many times in a row and the original are under "Error details". One the user must fix (not
  *  signed in, a wrong key, a model that is not there) says so instead, with "Fix it" (docs/assistant/onboarding.md 4.4). */
-function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted }: { info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted, refused }: { refused?: RefusedTurn; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
   const compactKind = compactResendKind(info.code, turnErrorCode);
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");
@@ -500,6 +506,7 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
               {t("rewind.edit_last")}
             </Button>
           )}
+          {info.code === "safeguards" && <Suspense fallback={null}><RefusedTurnRecovery {...refused} /></Suspense>}
         </>
       }
       details={

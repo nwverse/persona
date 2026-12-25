@@ -108,8 +108,15 @@ func (s *Engine) CollabLease(ctx context.Context, t *a2aTask) bool {
 		s.a2aWakes.groups.Live(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
 }
 
+// CollabListening says whether t's message already went out when the owner took the turn back, so its answer may still
+// be read for a while. Every send checks CollabLease again.
+func (s *Engine) CollabListening(ctx context.Context, t *a2aTask) bool {
+	return t.State != a2aQueued && len(t.Events) > 0 && t.Events[0].Delivery != a2aQueued &&
+		s.a2aWakes.groups.Listening(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
+}
+
 func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask) error {
-	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) {
+	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) && !s.CollabListening(ctx, t) {
 		t.Fail("The collaboration turn is no longer authorized.", false)
 		return s.A2ASave(ctx, st, t)
 	}
@@ -572,6 +579,10 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 			defer cancel()
 			if !s.CollabLease(wakeCtx, t) {
 				s.a2aWakes.abort(to, senderKey, now)
+				// Nothing went out: say so, or the task would hold the recipient's queue as if it might have.
+				if err := s.A2AReceipt(wakeCtx, st, taskID, seq, a2aQueued, ""); err != nil {
+					s.logf("A2A withdraw %s: %v", taskID, err)
+				}
 				s.A2ASignal()
 				return
 			}
