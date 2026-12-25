@@ -64,16 +64,30 @@ func MemoryRecallEnabled(getenv func(string) string) bool {
 // SpaceOwnership captures the verified authorization and space provenance facts
 // used to compute is_owner_private_space truthfully.
 type SpaceOwnership struct {
-	OwnerPersonal bool
-	SpaceKnown    bool
-	Guest         bool
-	Visitor       bool
-	Background    bool
-	Outward       bool
-	CrossSpace    bool
-	Space         string
-	Domain        string
+	ownerPersonal bool
+	spaceKnown    bool
+	guest         bool
+	visitor       bool
+	background    bool
+	outward       bool
+	crossSpace    bool
+	space         string
+	domain        string
 }
+
+// NewSpaceOwnership builds a conservative SpaceOwnership (all private flags
+// default to false).
+func NewSpaceOwnership(space, domain string) SpaceOwnership {
+	return SpaceOwnership{space: space, domain: domain}
+}
+
+func (o SpaceOwnership) WithOwnerPersonal(v bool) SpaceOwnership { o.ownerPersonal = v; return o }
+func (o SpaceOwnership) WithSpaceKnown(v bool) SpaceOwnership    { o.spaceKnown = v; return o }
+func (o SpaceOwnership) WithGuest(v bool) SpaceOwnership         { o.guest = v; return o }
+func (o SpaceOwnership) WithVisitor(v bool) SpaceOwnership       { o.visitor = v; return o }
+func (o SpaceOwnership) WithBackground(v bool) SpaceOwnership    { o.background = v; return o }
+func (o SpaceOwnership) WithOutward(v bool) SpaceOwnership       { o.outward = v; return o }
+func (o SpaceOwnership) WithCrossSpace(v bool) SpaceOwnership    { o.crossSpace = v; return o }
 
 // IsOwnerPrivateSpace returns true ONLY when the current session is
 // affirmatively verified as belonging to the owner's own private personal
@@ -81,11 +95,11 @@ type SpaceOwnership struct {
 // runs, outward-facing conversations, cross-space requests, health spaces and
 // any unknown ownership ALWAYS return false.
 func IsOwnerPrivateSpace(in SpaceOwnership) bool {
-	if !in.OwnerPersonal || !in.SpaceKnown || in.Guest || in.Visitor || in.Background || in.Outward || in.CrossSpace {
+	if !in.ownerPersonal || !in.spaceKnown || in.guest || in.visitor || in.background || in.outward || in.crossSpace {
 		return false
 	}
-	space := strings.ToLower(strings.TrimSpace(in.Space))
-	domain := strings.ToLower(strings.TrimSpace(in.Domain))
+	space := strings.ToLower(strings.TrimSpace(in.space))
+	domain := strings.ToLower(strings.TrimSpace(in.domain))
 	if space == "health" || domain == "health" || domain == "work" {
 		return false
 	}
@@ -171,27 +185,57 @@ func hasAnySignal(text string, signals ...string) bool {
 // UnifiedRecallInput holds the platform-resolved request context for one
 // turn_open or phase_shift recall attempt.
 type UnifiedRecallInput struct {
-	Enabled   bool
-	SessionID wire.MemoryBriefSessionID
-	Query     string
-	TaskType  wire.MemoryRecallTaskType
-	Projects  []string
-	Ownership SpaceOwnership
-	MaxBytes  int
-	Timeout   time.Duration
+	enabled   bool
+	sessionID wire.MemoryBriefSessionID
+	query     string
+	taskType  wire.MemoryRecallTaskType
+	projects  []string
+	ownership SpaceOwnership
+	maxBytes  int
+	timeout   time.Duration
+}
+
+// NewUnifiedRecallInput constructs a UnifiedRecallInput for turn_open or
+// phase_shift recall.
+func NewUnifiedRecallInput(enabled bool, sessionID wire.MemoryBriefSessionID, query string, ownership SpaceOwnership) UnifiedRecallInput {
+	return UnifiedRecallInput{
+		enabled:   enabled,
+		sessionID: sessionID,
+		query:     query,
+		ownership: ownership,
+	}
+}
+
+func (in UnifiedRecallInput) WithTaskType(v wire.MemoryRecallTaskType) UnifiedRecallInput {
+	in.taskType = v
+	return in
+}
+func (in UnifiedRecallInput) WithProjects(v []string) UnifiedRecallInput { in.projects = v; return in }
+func (in UnifiedRecallInput) WithMaxBytes(v int) UnifiedRecallInput      { in.maxBytes = v; return in }
+func (in UnifiedRecallInput) WithTimeout(v time.Duration) UnifiedRecallInput {
+	in.timeout = v
+	return in
 }
 
 // UnifiedRecallOutcome reports the bounded rendered lines and whether the
 // caller should fall back to legacy memory.entries assembly.
 type UnifiedRecallOutcome struct {
-	Lines          []string
-	ItemIDs        []wire.MemoryRecallItemID
-	Trigger        wire.MemoryRecallTrigger
-	TaskType       wire.MemoryRecallTaskType
-	Called         bool
-	FallbackLegacy bool
-	Degraded       bool
+	lines          []string
+	itemIDs        []wire.MemoryRecallItemID
+	trigger        wire.MemoryRecallTrigger
+	taskType       wire.MemoryRecallTaskType
+	called         bool
+	fallbackLegacy bool
+	degraded       bool
 }
+
+func (o UnifiedRecallOutcome) Lines() []string                     { return o.lines }
+func (o UnifiedRecallOutcome) ItemIDs() []wire.MemoryRecallItemID  { return o.itemIDs }
+func (o UnifiedRecallOutcome) Trigger() wire.MemoryRecallTrigger   { return o.trigger }
+func (o UnifiedRecallOutcome) TaskType() wire.MemoryRecallTaskType { return o.taskType }
+func (o UnifiedRecallOutcome) Called() bool                        { return o.called }
+func (o UnifiedRecallOutcome) FallbackLegacy() bool                { return o.fallbackLegacy }
+func (o UnifiedRecallOutcome) Degraded() bool                      { return o.degraded }
 
 // ExecuteUnifiedRecall invokes read-only memory.recall for turn_open or
 // phase_shift turns with strict timeout fail-open, truthful ownership flags,
@@ -206,25 +250,25 @@ func ExecuteUnifiedRecall(
 	isUnsupported func(error) bool,
 	norm func(string) string,
 ) UnifiedRecallOutcome {
-	if !in.Enabled || caller == nil {
-		return UnifiedRecallOutcome{FallbackLegacy: true}
+	if !in.enabled || caller == nil {
+		return UnifiedRecallOutcome{fallbackLegacy: true}
 	}
-	query := strings.TrimSpace(in.Query)
+	query := strings.TrimSpace(in.query)
 	if query == "" {
 		return UnifiedRecallOutcome{}
 	}
-	domain, ok := ResolveRecallDomain(in.Ownership.Space, in.Ownership.Domain)
+	domain, ok := ResolveRecallDomain(in.ownership.space, in.ownership.domain)
 	if !ok {
 		return UnifiedRecallOutcome{}
 	}
-	taskType := wire.MemoryRecallTaskType(strings.TrimSpace(string(in.TaskType)))
+	taskType := wire.MemoryRecallTaskType(strings.TrimSpace(string(in.taskType)))
 	if taskType == "" {
-		taskType = ClassifyTaskType(query, string(domain), in.Ownership.Space)
+		taskType = ClassifyTaskType(query, string(domain), in.ownership.space)
 	}
-	session := strings.TrimSpace(string(in.SessionID))
+	session := strings.TrimSpace(string(in.sessionID))
 	trigger, excludeIDs, shouldCall := ledger.PlanUnifiedRecall(session, taskType)
 	if !shouldCall {
-		return UnifiedRecallOutcome{TaskType: taskType}
+		return UnifiedRecallOutcome{taskType: taskType}
 	}
 
 	maxBytes := UnifiedRecallTurnOpenMaxBytes
@@ -233,24 +277,24 @@ func ExecuteUnifiedRecall(
 		maxBytes = UnifiedRecallPhaseShiftMaxBytes
 		timeout = UnifiedRecallPhaseShiftTimeout
 	}
-	if in.MaxBytes > 0 && in.MaxBytes < maxBytes {
-		maxBytes = in.MaxBytes
+	if in.maxBytes > 0 && in.maxBytes < maxBytes {
+		maxBytes = in.maxBytes
 	}
-	if in.Timeout > 0 {
-		timeout = in.Timeout
+	if in.timeout > 0 {
+		timeout = in.timeout
 	}
-	isPrivate := IsOwnerPrivateSpace(in.Ownership)
+	isPrivate := IsOwnerPrivateSpace(in.ownership)
 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	params := wire.MemoryRecallParams{
-		SessionID:           in.SessionID,
+		SessionID:           in.sessionID,
 		Trigger:             trigger,
 		Domain:              domain,
-		Space:               strings.TrimSpace(in.Ownership.Space),
+		Space:               strings.TrimSpace(in.ownership.space),
 		IsOwnerPrivateSpace: isPrivate,
-		Projects:            slices.Clone(in.Projects),
+		Projects:            slices.Clone(in.projects),
 		Query:               TruncateUTF8Bytes(query, unifiedRecallQueryBytesMost),
 		TaskType:            taskType,
 		ExcludeIds:          excludeIDs,
@@ -261,20 +305,20 @@ func ExecuteUnifiedRecall(
 	res, err := caller.MemoryRecall(callCtx, "", params)
 	if err != nil {
 		if isUnsupported != nil && isUnsupported(err) {
-			return UnifiedRecallOutcome{Trigger: trigger, TaskType: taskType, Called: true, FallbackLegacy: true}
+			return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, fallbackLegacy: true}
 		}
-		return UnifiedRecallOutcome{Trigger: trigger, TaskType: taskType, Called: true, Degraded: true}
+		return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, degraded: true}
 	}
 
 	lines, acceptedIDs := selectUnifiedRecallLines(res.Items, isPrivate, maxBytes, dedup, norm)
 	ledger.CommitUnifiedRecall(session, taskType, acceptedIDs)
 	return UnifiedRecallOutcome{
-		Lines:    lines,
-		ItemIDs:  acceptedIDs,
-		Trigger:  trigger,
-		TaskType: taskType,
-		Called:   true,
-		Degraded: res.Degraded,
+		lines:    lines,
+		itemIDs:  acceptedIDs,
+		trigger:  trigger,
+		taskType: taskType,
+		called:   true,
+		degraded: res.Degraded,
 	}
 }
 

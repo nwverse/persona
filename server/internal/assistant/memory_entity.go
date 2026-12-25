@@ -166,14 +166,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
 			continue
 		}
-		hits = append(hits, memoryapp.StyleHit{
-			Category:   kb.KindPerson,
-			Slug:       p.ID,
-			Name:       p.Name,
-			Style:      style,
-			LongestHit: hitLen,
-			Relevance:  p.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindPerson, p.ID, p.Name, style, hitLen, p.Relevance))
 	}
 
 	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
@@ -217,14 +210,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
 			continue
 		}
-		hits = append(hits, memoryapp.StyleHit{
-			Category:   kb.KindChat,
-			Slug:       c.ID,
-			Name:       c.Name,
-			Style:      style,
-			LongestHit: hitLen,
-			Relevance:  c.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindChat, c.ID, c.Name, style, hitLen, c.Relevance))
 	}
 
 	return memoryapp.FormatStyleHits(hits, memoryMainKBStyleMaxCount, lang)

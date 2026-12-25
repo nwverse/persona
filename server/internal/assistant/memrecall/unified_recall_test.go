@@ -67,26 +67,27 @@ func TestMemoryRecallEnabledSwitch(t *testing.T) {
 }
 
 func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(true)
 	cases := []struct {
 		name string
 		in   memrecall.SpaceOwnership
 		want bool
 	}{
 		{name: "zero value defaults false", in: memrecall.SpaceOwnership{}, want: false},
-		{name: "owner main personal space", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "", Domain: "general"}, want: true},
-		{name: "owner main empty domain", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "", Domain: ""}, want: true},
-		{name: "owner explicit life space", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "life", Domain: "life"}, want: true},
-		{name: "named work space is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "team-alpha", Domain: "work"}, want: false},
-		{name: "named space unknown domain is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "shared-room", Domain: ""}, want: false},
-		{name: "unknown space fails closed", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: false, Space: "", Domain: "general"}, want: false},
-		{name: "guest session is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Guest: true}, want: false},
-		{name: "visitor session is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Visitor: true}, want: false},
-		{name: "background session is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Background: true}, want: false},
-		{name: "outward session is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Outward: true}, want: false},
-		{name: "cross space is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, CrossSpace: true}, want: false},
-		{name: "non-owner device is false", in: memrecall.SpaceOwnership{OwnerPersonal: false, SpaceKnown: true}, want: false},
-		{name: "health space is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "health", Domain: "health"}, want: false},
-		{name: "work domain on empty space is false", in: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "", Domain: "work"}, want: false},
+		{name: "owner main personal space", in: ownerPrivate, want: true},
+		{name: "owner main empty domain", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
+		{name: "owner explicit life space", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
+		{name: "named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "named space unknown domain is false", in: memrecall.NewSpaceOwnership("shared-room", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "unknown space fails closed", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(true).WithSpaceKnown(false), want: false},
+		{name: "guest session is false", in: ownerPrivate.WithGuest(true), want: false},
+		{name: "visitor session is false", in: ownerPrivate.WithVisitor(true), want: false},
+		{name: "background session is false", in: ownerPrivate.WithBackground(true), want: false},
+		{name: "outward session is false", in: ownerPrivate.WithOutward(true), want: false},
+		{name: "cross space is false", in: ownerPrivate.WithCrossSpace(true), want: false},
+		{name: "non-owner device is false", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(false).WithSpaceKnown(true), want: false},
+		{name: "health space is false", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "work domain on empty space is false", in: memrecall.NewSpaceOwnership("", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,14 +124,11 @@ func TestUnifiedRecallPassesThroughAllTaskTypesWithoutAllowlist(t *testing.T) {
 			if domain == "" {
 				domain = "work"
 			}
-			out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-				Enabled:   true,
-				SessionID: wire.MemoryBriefSessionID("sess-" + tc.name),
-				Query:     tc.query,
-				TaskType:  tc.explicit,
-				Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "team-a", Domain: domain},
-			}, nil, nil)
-			if !out.Called {
+			own := memrecall.NewSpaceOwnership("team-a", domain).WithOwnerPersonal(true).WithSpaceKnown(true)
+			in := memrecall.NewUnifiedRecallInput(true, wire.MemoryBriefSessionID("sess-"+tc.name), tc.query, own).
+				WithTaskType(tc.explicit)
+			out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(), in, nil, nil)
+			if !out.Called() {
 				t.Fatalf("case %d: expected memory.recall call for task_type %q", i, tc.want)
 			}
 			calls := caller.snapshot()
@@ -142,15 +140,13 @@ func TestUnifiedRecallPassesThroughAllTaskTypesWithoutAllowlist(t *testing.T) {
 }
 
 func TestUnifiedRecallTurnOpenPhaseShiftAndLegacyFallback(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true)
+
 	t.Run("disabled switch makes zero calls", func(t *testing.T) {
 		caller := &fakeRecallCaller{}
-		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled:   false,
-			SessionID: "sess-off",
-			Query:     "Debug failing unit test",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true},
-		}, nil, nil)
-		if out.Called || !out.FallbackLegacy || len(caller.snapshot()) != 0 {
+		in := memrecall.NewUnifiedRecallInput(false, "sess-off", "Debug failing unit test", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if out.Called() || !out.FallbackLegacy() || len(caller.snapshot()) != 0 {
 			t.Fatalf("disabled switch called extension: out=%+v calls=%d", out, len(caller.snapshot()))
 		}
 	})
@@ -174,28 +170,24 @@ func TestUnifiedRecallTurnOpenPhaseShiftAndLegacyFallback(t *testing.T) {
 			}, nil
 		}
 		ledger := memrecall.NewTurnRecallLedger(8)
-		own := memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true}
 
-		out1 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled: true, SessionID: "sess-flow", Query: "Debug a crash in the worker", Ownership: own,
-		}, nil, nil)
-		if out1.Trigger != wire.MemoryRecallTriggerTurnOpen || len(out1.Lines) != 1 {
+		out1 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-flow", "Debug a crash in the worker", ownerPrivate), nil, nil)
+		if out1.Trigger() != wire.MemoryRecallTriggerTurnOpen || len(out1.Lines()) != 1 {
 			t.Fatalf("turn 1 unexpected outcome: %+v", out1)
 		}
 
 		// Same phase skips redundant recall RPC.
-		out2 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled: true, SessionID: "sess-flow", Query: "Still debugging the same crash error", Ownership: own,
-		}, nil, nil)
-		if out2.Called {
+		out2 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-flow", "Still debugging the same crash error", ownerPrivate), nil, nil)
+		if out2.Called() {
 			t.Fatalf("steady phase should not issue redundant recall: %+v", out2)
 		}
 
 		// Phase shift fires with max_bytes=600 and previous item-1 in exclude_ids.
-		out3 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled: true, SessionID: "sess-flow", Query: "Now design the architecture proposal and schema", Ownership: own,
-		}, nil, nil)
-		if !out3.Called || out3.Trigger != wire.MemoryRecallTriggerPhaseShift || len(out3.Lines) != 1 {
+		out3 := memrecall.ExecuteUnifiedRecall(t.Context(), caller, ledger, memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-flow", "Now design the architecture proposal and schema", ownerPrivate), nil, nil)
+		if !out3.Called() || out3.Trigger() != wire.MemoryRecallTriggerPhaseShift || len(out3.Lines()) != 1 {
 			t.Fatalf("phase_shift unexpected outcome: %+v", out3)
 		}
 		calls := caller.snapshot()
@@ -217,13 +209,10 @@ func TestUnifiedRecallTurnOpenPhaseShiftAndLegacyFallback(t *testing.T) {
 				return wire.MemoryRecallResult{}, errUndeclared
 			},
 		}
-		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled:   true,
-			SessionID: "sess-legacy",
-			Query:     "Discuss roadmap trade-offs",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true},
-		}, func(err error) bool { return errors.Is(err, errUndeclared) }, nil)
-		if !out.FallbackLegacy || len(out.Lines) != 0 {
+		in := memrecall.NewUnifiedRecallInput(true, "sess-legacy", "Discuss roadmap trade-offs", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in,
+			func(err error) bool { return errors.Is(err, errUndeclared) }, nil)
+		if !out.FallbackLegacy() || len(out.Lines()) != 0 {
 			t.Fatalf("legacy fallback failed: %+v", out)
 		}
 	})
@@ -236,14 +225,10 @@ func TestUnifiedRecallTurnOpenPhaseShiftAndLegacyFallback(t *testing.T) {
 			},
 		}
 		start := time.Now()
-		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), memrecall.UnifiedRecallInput{
-			Enabled:   true,
-			SessionID: "sess-timeout",
-			Query:     "Design a new protocol contract",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true},
-			Timeout:   25 * time.Millisecond,
-		}, nil, nil)
-		if !out.Degraded || len(out.Lines) != 0 {
+		in := memrecall.NewUnifiedRecallInput(true, "sess-timeout", "Design a new protocol contract", ownerPrivate).
+			WithTimeout(25 * time.Millisecond)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Degraded() || len(out.Lines()) != 0 {
 			t.Fatalf("timeout did not fail open: %+v", out)
 		}
 		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
@@ -273,14 +258,11 @@ func TestUnifiedRecallDedupsStandingAndFiltersNonPrivateItems(t *testing.T) {
 	}
 	dedup := memrecall.NewTurnDedup()
 	dedup.Add("memory-extension:dup-1", "already injected standing rule.")
-	out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, memrecall.UnifiedRecallInput{
-		Enabled:   true,
-		SessionID: "sess-filter",
-		Query:     "Coordinate build rollout in team space",
-		Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "team-ops", Domain: "work"},
-		MaxBytes:  128,
-	}, nil, nil)
-	if len(out.Lines) != 1 || out.Lines[0] != "Run targeted tests on remote CI." {
-		t.Fatalf("unexpected filtered lines: %+v", out.Lines)
+	workOwn := memrecall.NewSpaceOwnership("team-ops", "work").WithOwnerPersonal(true).WithSpaceKnown(true)
+	in := memrecall.NewUnifiedRecallInput(true, "sess-filter", "Coordinate build rollout in team space", workOwn).
+		WithMaxBytes(128)
+	out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, in, nil, nil)
+	if len(out.Lines()) != 1 || out.Lines()[0] != "Run targeted tests on remote CI." {
+		t.Fatalf("unexpected filtered lines: %+v", out.Lines())
 	}
 }

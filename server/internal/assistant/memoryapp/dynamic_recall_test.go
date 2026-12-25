@@ -41,9 +41,9 @@ func TestSceneDynamicWithRecallMergesAndDedupsWithinBudget(t *testing.T) {
 
 func TestFormatStyleHitsDeterministicOrderAndCap(t *testing.T) {
 	hits := []memoryapp.StyleHit{
-		{Category: "person", Slug: "p2", Name: "Jordan", Style: "concise", LongestHit: 4, Relevance: 10},
-		{Category: "person", Slug: "p1", Name: "Alex", Style: "direct", LongestHit: 6, Relevance: 5},
-		{Category: "chat", Slug: "c1", Name: "Ops Room", Style: "bulleted", LongestHit: 6, Relevance: 9},
+		memoryapp.NewStyleHit("person", "p2", "Jordan", "concise", 4, 10),
+		memoryapp.NewStyleHit("person", "p1", "Alex", "direct", 6, 5),
+		memoryapp.NewStyleHit("chat", "c1", "Ops Room", "bulleted", 6, 9),
 	}
 	lines := memoryapp.FormatStyleHits(hits, 2, "en")
 	if len(lines) != 2 {

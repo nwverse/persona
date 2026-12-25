@@ -11,15 +11,13 @@ import (
 )
 
 func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true)
+	workOwn := memrecall.NewSpaceOwnership("team-a", "work").WithOwnerPersonal(true).WithSpaceKnown(true)
+
 	t.Run("disabled switch makes zero calls", func(t *testing.T) {
 		caller := &fakeRecallCaller{}
-		reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.ToolErrorInput{
-			Enabled:   false,
-			SessionID: "sess-1",
-			ToolScope: "cli:git",
-			ErrorSig:  "fatal_not_a_git_repository",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true},
-		})
+		in := memrecall.NewToolErrorInput(false, "sess-1", "cli:git", "fatal_not_a_git_repository", ownerPrivate)
+		reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), in)
 		if reply.Antidote != "" || len(caller.snapshot()) != 0 {
 			t.Fatalf("disabled switch produced reply=%+v calls=%d", reply, len(caller.snapshot()))
 		}
@@ -42,19 +40,11 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 			},
 		}
 		ledger := memrecall.NewTurnRecallLedger(8)
-		in := memrecall.ToolErrorInput{
-			Enabled:   true,
-			SessionID: "sess-err",
-			ToolScope: "cli:git",
-			ErrorSig:  "fatal_not_a_git_repository",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true, Space: "team-a", Domain: "work"},
-		}
+		in := memrecall.NewToolErrorInput(true, "sess-err", "cli:git", "fatal_not_a_git_repository", workOwn)
 		first := memrecall.ExecuteToolErrorRecall(t.Context(), caller, ledger, in)
 		if first.ItemID != "pitfall-git-1" || first.Antidote == "" || len(first.Antidote) > memrecall.ToolErrorAntidoteMaxBytes {
 			t.Fatalf("first reply invalid: id=%q len=%d text=%q", first.ItemID, len(first.Antidote), first.Antidote)
 		}
-		// Second identical error in the same session deduplicates pitfall-git-1; pitfall-git-2 could be returned only if caller returns it,
-		// so test single-item repeat directly.
 		caller.handle = func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
 			if len(p.ExcludeIds) != 1 || p.ExcludeIds[0] != "pitfall-git-1" {
 				t.Fatalf("exclude_ids missing prior item: %+v", p.ExcludeIds)
@@ -72,8 +62,8 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 		}
 
 		// A fresh session still receives the antidote once.
-		in.SessionID = "sess-other"
-		other := memrecall.ExecuteToolErrorRecall(t.Context(), caller, ledger, in)
+		otherIn := memrecall.NewToolErrorInput(true, "sess-other", "cli:git", "fatal_not_a_git_repository", workOwn)
+		other := memrecall.ExecuteToolErrorRecall(t.Context(), caller, ledger, otherIn)
 		if other.ItemID != "pitfall-git-1" || other.Antidote == "" {
 			t.Fatalf("other session should still receive antidote: %+v", other)
 		}
@@ -87,14 +77,9 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 			},
 		}
 		start := time.Now()
-		reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.ToolErrorInput{
-			Enabled:   true,
-			SessionID: "sess-slow",
-			ToolScope: "cli:go",
-			ErrorSig:  "exit_status_1",
-			Ownership: memrecall.SpaceOwnership{OwnerPersonal: true, SpaceKnown: true},
-			Timeout:   20 * time.Millisecond,
-		})
+		in := memrecall.NewToolErrorInput(true, "sess-slow", "cli:go", "exit_status_1", ownerPrivate).
+			WithTimeout(20 * time.Millisecond)
+		reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), in)
 		if reply.Antidote != "" || time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("slow tool_error did not fail open promptly: reply=%+v elapsed=%s", reply, time.Since(start))
 		}

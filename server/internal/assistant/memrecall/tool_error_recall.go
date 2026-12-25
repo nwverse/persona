@@ -20,14 +20,29 @@ const (
 // ToolErrorInput holds the verified session context and normalized error
 // coordinates for one local shell/CLI tool_error recall request.
 type ToolErrorInput struct {
-	Enabled   bool
-	SessionID wire.MemoryBriefSessionID
-	ToolScope string
-	ErrorSig  string
-	Projects  []string
-	Ownership SpaceOwnership
-	Timeout   time.Duration
+	enabled   bool
+	sessionID wire.MemoryBriefSessionID
+	toolScope string
+	errorSig  string
+	projects  []string
+	ownership SpaceOwnership
+	timeout   time.Duration
 }
+
+// NewToolErrorInput constructs a ToolErrorInput for one PostToolUseFailure
+// recall attempt.
+func NewToolErrorInput(enabled bool, sessionID wire.MemoryBriefSessionID, toolScope, errorSig string, ownership SpaceOwnership) ToolErrorInput {
+	return ToolErrorInput{
+		enabled:   enabled,
+		sessionID: sessionID,
+		toolScope: toolScope,
+		errorSig:  errorSig,
+		ownership: ownership,
+	}
+}
+
+func (in ToolErrorInput) WithProjects(v []string) ToolErrorInput     { in.projects = v; return in }
+func (in ToolErrorInput) WithTimeout(v time.Duration) ToolErrorInput { in.timeout = v; return in }
 
 // ExecuteToolErrorRecall invokes O(1) memory.recall(trigger="tool_error"),
 // returning at most one <= 256 B antidote deduplicated once per (session_id, item_id).
@@ -39,36 +54,36 @@ func ExecuteToolErrorRecall(
 	ledger *TurnRecallLedger,
 	in ToolErrorInput,
 ) assistantwire.ToolErrorRecallReply {
-	if !in.Enabled || caller == nil {
+	if !in.enabled || caller == nil {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	session := strings.TrimSpace(string(in.SessionID))
-	scope := strings.TrimSpace(in.ToolScope)
-	sig := strings.TrimSpace(in.ErrorSig)
+	session := strings.TrimSpace(string(in.sessionID))
+	scope := strings.TrimSpace(in.toolScope)
+	sig := strings.TrimSpace(in.errorSig)
 	if session == "" || scope == "" || sig == "" {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	domain, ok := ResolveRecallDomain(in.Ownership.Space, in.Ownership.Domain)
+	domain, ok := ResolveRecallDomain(in.ownership.space, in.ownership.domain)
 	if !ok {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	isPrivate := IsOwnerPrivateSpace(in.Ownership)
+	isPrivate := IsOwnerPrivateSpace(in.ownership)
 
 	timeout := ToolErrorRecallTimeout
-	if in.Timeout > 0 {
-		timeout = in.Timeout
+	if in.timeout > 0 {
+		timeout = in.timeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	excludeIDs := ledger.ToolErrorSeenIDs(session)
 	params := wire.MemoryRecallParams{
-		SessionID:           in.SessionID,
+		SessionID:           in.sessionID,
 		Trigger:             wire.MemoryRecallTriggerToolError,
 		Domain:              domain,
-		Space:               strings.TrimSpace(in.Ownership.Space),
+		Space:               strings.TrimSpace(in.ownership.space),
 		IsOwnerPrivateSpace: isPrivate,
-		Projects:            in.Projects,
+		Projects:            in.projects,
 		ToolScopes:          []string{scope},
 		ErrorSig:            sig,
 		ExcludeIds:          excludeIDs,
