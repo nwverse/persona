@@ -282,7 +282,7 @@ func TestEveryHeldMessageEndsOnce(t *testing.T) {
 							if len(restarts) > 0 && w.since() >= restarts[0] {
 								restarts = restarts[1:]
 								w.end()
-								time.Sleep(tc.away)
+								time.Sleep(tc.away) // sleep-ok: advances only the synctest virtual clock
 								w.live()
 							} else if asked && sent == 0 { // the manager tries it again and again
 								if err := w.send(); err == nil {

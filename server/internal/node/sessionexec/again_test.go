@@ -24,7 +24,7 @@ func TestAgainRunsUntilDone(t *testing.T) {
 		}
 		a.Run(t.Context(), "k", try)
 		a.Run(t.Context(), "k", try)
-		time.Sleep(time.Hour)
+		time.Sleep(time.Hour) // sleep-ok: advances only the synctest virtual clock
 		synctest.Wait()
 		want := []time.Duration{5, 15, 35, 65, 95, 125, 155}
 		if len(tries) != len(want) {
@@ -51,14 +51,16 @@ func TestAgainEndsWithTheConnection(t *testing.T) {
 		a.Run(old, "k", func() bool { olds++; return false })
 		end()
 		a.Run(next, "k", func() bool { nexts++; return nexts == 2 })
-		time.Sleep(time.Minute)
+		time.Sleep(time.Minute) // sleep-ok: advances only the synctest virtual clock
+		synctest.Wait()
 		if olds != 0 || nexts != 2 {
 			t.Fatalf("tried %d and %d times", olds, nexts)
 		}
 		stop()
 		a.Run(next, "k", func() bool { t.Error("on a connection that ended"); return true })
 		a.Run(nil, "k", func() bool { t.Error("without a connection"); return true })
-		time.Sleep(time.Minute)
+		time.Sleep(time.Minute) // sleep-ok: advances only the synctest virtual clock
+		synctest.Wait()
 	})
 }
 
