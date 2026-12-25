@@ -41,6 +41,30 @@ fixed or stopped for maintainers, never waived. The super rules in `docs/SUPER_R
   in `docs/architecture/core-ui-governance.md` and the manifests under `spec/ui-governance/`; this
   guide points there and does not restate them. Guard evasion through renamed callbacks, lazy mounts
   or unregistered controls is P1.
+- **U7 [P1] Chat timeline causal ordering and convergence.** One inline chat timeline merges the hub
+  feed and the node transcript under a single causal order; the shared cross-client contract data is
+  `spec/fixtures/chat-timeline/README.md`. `U7-CAUSAL-PRECEDENCE`: a card causally anchored to turn
+  `T` renders at `pos(u_T) < pos(c) < pos(u_{T+1})` when turn `T` exists in the visible transcript.
+  `U7-UNANCHORED-HOLD`: a card with no resolvable anchor is held while the transcript is unanchored
+  or its `after_item_id` is outside the loaded window. `U7-ANCHOR-RESOLUTION`: an explicit
+  `after_item_id` resolves only when that anchor item is visible; otherwise the client waits for the
+  history page that contains it. `U7-MONOTONIC-STABILITY`: a card placed after a user message never
+  jumps before it without an authoritative rewrite. `U7-CONVERGENCE`: reconnect, non-resume
+  catch-up, out-of-order WebSocket delivery and history pagination converge to the same causal
+  order with deduplicated IDs and the clear floor honored. `U7-PRECISION`: one ordering key per
+  sort or clip. Causally keyed entries order by `(causal_seq, role_rank, time_bucket,
+  time_value_ns, id)` with `role_rank` user `0`, assistant `1`, card `2`; entries without a causal
+  key and legacy-hub fallback entries order by
+  `(time_bucket, time_value_ns, id)`. `time_bucket` is `0` when `at_ns > 0` or `at_ms > 0`, else
+  `1` (`Unknown`: missing, null, `<= 0` or invalid, never `Epoch` or `0`). `time_value_ns` is
+  `at_ns` when `at_ns > 0`, else `at_ms * 1_000_000` when `at_ms > 0`, else `0` (sorted after
+  every known time). Nanoseconds are never banded ahead of millisecond-only values.
+  `U7-SETTLED-LIVENESS`: holds resolve
+  deterministically to a settled fallback so no card deadlocks forever, and a fallback card never
+  jumps before a known user item. `U7-BACKWARD-COMPAT`: an older hub without causal fields falls
+  back safely without fabricated anchors, and historical branch `after_item_id` semantics are
+  unchanged. `U7-OUT-OF-BAND-SEPARATION`: Dock, Tray, Decision and fixed Plan surfaces do not prove
+  inline order, and each feed ID occupies at most one inline position.
 
 ### Performance budgets
 

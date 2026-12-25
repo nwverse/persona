@@ -94,7 +94,7 @@ func (p *Pusher) resumeWrites() {
 			}
 		}()
 	}
-	p.web.resumeWrites()
+	p.webPusher().ResumeWrites()
 }
 
 func (p *Pusher) reconcileDevices(parent context.Context) error {

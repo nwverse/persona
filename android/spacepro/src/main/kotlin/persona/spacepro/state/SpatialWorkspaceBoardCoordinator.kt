@@ -77,7 +77,13 @@ class SpatialWorkspaceBoardCoordinator(
         }
         try {
             val settings = withContext(ioDispatcher) { api.readSettings() }
-            val board = withContext(ioDispatcher) { api.readBoard() }
+            val board = when {
+                settings is WorkspaceBoardSettingResult.Loaded && !settings.settings.enabled ->
+                    persona.core.contracts.api.WorkspaceBoardReadResult.Loaded(
+                        persona.core.contracts.WorkspaceBoardState(revision = 0L, canWrite = false),
+                    )
+                else -> withContext(ioDispatcher) { api.readBoard() }
+            }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider() || seq != refreshSeq || startCommitSeq != mutationCommitSeq) {
                     if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
@@ -131,6 +137,11 @@ class SpatialWorkspaceBoardCoordinator(
         if (!claimed) return false
         return try {
             val result = withContext(ioDispatcher) { api.putSettings(enabled) }
+            val reloadedBoard = if (result is WorkspaceBoardSettingResult.Loaded && result.settings.enabled) {
+                runCatching { withContext(ioDispatcher) { api.readBoard() } }.getOrNull()
+            } else {
+                null
+            }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return false
                 val nextBusy = _state.value.busyKeys - SpatialWorkspaceBoardPolicy.BUSY_SETTINGS
@@ -138,7 +149,16 @@ class SpatialWorkspaceBoardCoordinator(
                     is WorkspaceBoardSettingResult.Loaded -> {
                         mutationCommitSeq += 1L
                         refreshSeq += 1L
-                        _state.value = _state.value.copy(busyKeys = nextBusy, settings = result.settings)
+                        _state.value = if (reloadedBoard != null) {
+                            SpatialWorkspaceBoardReducer.applyLoaded(
+                                _state.value.copy(busyKeys = nextBusy),
+                                hubGen,
+                                result,
+                                reloadedBoard,
+                            )
+                        } else {
+                            _state.value.copy(busyKeys = nextBusy, settings = result.settings)
+                        }
                         true
                     }
                     is WorkspaceBoardSettingResult.Unsupported -> {

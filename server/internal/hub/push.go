@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,10 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-// errCredentialRevoked is returned when a push registration, prefs update, or web push subscription
-// races with or follows revocation of its authenticating credential.
-var errCredentialRevoked = errors.New("credential revoked")
 
 // Device is an iPhone, a Mac or a Watch that wants push notifications.
 type Device = db.Device
@@ -285,7 +280,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	d.RelayURL = strings.TrimRight(d.RelayURL, "/")
 	if d.RelayURL != "" && !validRelayURL(d.RelayURL) {
@@ -318,7 +313,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	// A failed enrollment must not expose an unpersisted APNs target to sends.
 	if err := p.writeDeviceIn(ctx, d); err != nil {
 		if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-			return errCredentialRevoked
+			return pushapp.ErrCredentialRevoked
 		}
 		return err
 	}
@@ -342,7 +337,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 			p.changed()
 		}
 		p.deleteRow(d)
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	d.Registering = false
 	defer p.changed() // after mu is let go
@@ -534,15 +529,15 @@ func (p *Pusher) signedOut(credential string) {
 		}
 	}
 	p.saveMu.Unlock()
-	p.web.signedOut(credential)
+	p.webPusher().SignedOut(credential)
 }
 
-// webPusher is p's Web Push (nil for a nil Pusher).
-func (p *Pusher) webPusher() *webPusher {
-	if p == nil {
+// webPusher is p's Web Push runtime (nil for a nil Pusher or unwired Web Push).
+func (p *Pusher) webPusher() *pushapp.WebPusher {
+	if p == nil || p.web == nil {
 		return nil
 	}
-	return p.web
+	return p.web.WebPusher
 }
 
 // forget drops a device, whatever token it has now (signedOut), with all of its push bookkeeping: a push accepted
@@ -716,7 +711,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(credential) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	if p.store != nil {
 		release, ok := p.writeGate().Acquire(parent)
@@ -729,7 +724,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 		cancel()
 		if err != nil {
 			if p.isRevoked(credential) {
-				return errCredentialRevoked
+				return pushapp.ErrCredentialRevoked
 			}
 			return err
 		}
@@ -765,7 +760,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 		if deleteDB {
 			p.deleteRow(Device{DeviceID: id, Name: id})
 		}
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1012,9 +1007,9 @@ func (h *Hub) pushReady() bool {
 		}
 	}
 	w := h.push.webPusher()
-	if key := w.currentKey(); key != "" {
-		for _, s := range w.list() {
-			if s.Key == key && !w.isRevoked(s.Credential) {
+	if key := w.CurrentKey(); key != "" {
+		for _, s := range w.List() {
+			if s.Key == key && !w.IsRevoked(s.Credential) {
 				return true
 			}
 		}

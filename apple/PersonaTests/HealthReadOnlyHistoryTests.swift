@@ -288,7 +288,7 @@ struct HealthReadOnlyHistoryTests {
         hub.on("GET", "/api/v1/assistant/memory") { req in
             #expect(req.headers[APIClient.managerHeader] == nil)
             if currentDefault == "mgr-a" {
-                return Data(#"{"files":[{"name":"MEMORY.md","content":"- [A](a.md)"},{"name":"a.md","content":"---\ntitle: Mem A\n---\nBody A"}]}"#.utf8)
+                return Data(#"{"files":[{"name":"MEMORY.md","content":"- [Mem A](a.md)"},{"name":"a.md","content":"---\ntitle: Mem A\n---\nBody A"}]}"#.utf8)
             }
             return Data(#"{"files":[]}"#.utf8)
         }

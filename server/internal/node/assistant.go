@@ -3072,7 +3072,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
-				s.Goal = m.goal
+				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -3106,7 +3106,6 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		}
 		liveCodex := p.agent == "codex" && p.cx != nil
 		if liveCodex {
-			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
 			threadID := p.cx.threadID

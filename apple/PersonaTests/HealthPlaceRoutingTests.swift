@@ -347,7 +347,7 @@ struct HealthPlaceRoutingTests {
         model.connectOnly(ServerConfig(url: hub.url, token: "synthetic"))
         model.handle(.hello(HubHello(features: ["modules", "extension_ui_slots"])), group: "")
         let rosterJSON = #"{"default":"mgr-default","managers":[{"id":"mgr-default","name":"Main"},{"id":"mgr-secondary","name":"Work"}]}"#
-        let roster = try JSON.decoder.decode(ManagerRoster.self, from: Data(rosterJSON.utf8))
+        let roster = ManagerRoster(try JSON.decoder.decode(APIClient.ManagerList.self, from: Data(rosterJSON.utf8)))
         model.managerRosters[""] = roster
         model.assistantPicks[""] = "mgr-secondary"
         #expect(model.assistantManagerID == "mgr-secondary")

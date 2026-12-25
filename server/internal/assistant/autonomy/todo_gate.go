@@ -66,6 +66,9 @@ func EvaluateTodoManage(caller TrustDecision, ix proto.Interaction, todoID strin
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
 	}
+	if tool == "todo_complete" && (ix.DecisionClass == proto.DecisionIrreversible || ix.DecisionClass == proto.DecisionMoney || ix.DecisionClass == proto.DecisionInPerson) {
+		return denyGate("hard_protected_question")
+	}
 	if isPhysicalSecretOrForm(ix) {
 		return denyGate("physical_secret_or_form")
 	}
