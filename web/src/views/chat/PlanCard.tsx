@@ -4,15 +4,18 @@
 // (PlanPill, after cindy's TodoListCard) and opens the same list (PlanReveal). Both load on demand, off the chat's first
 // screen (WorkGroup and ChatView take them lazily); what the chat reads on every render (which plan is the newest,
 // whether its chip is in view, Close Plan) is in latest-plan.ts.
-import { cloneElement, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
+import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { spinStyle } from "../../lib/busy-motion";
-import { isPlanOfTwo, planProgress, type PlanList, type Todo, type WorkGroupNode } from "../../lib/work-groups";
+import type { Segment } from "../../lib/turns";
+import { isPlanOfTwo, planProgress, type PlanList, type PlanStepAnchor, type Todo, type WorkGroupNode } from "../../lib/work-groups";
 import { cx, EASE, EXIT_MS, useExit } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { MOVE_MS } from "../../ui/motion";
 import { useEscapeClose } from "../../ui/overlay";
+import { useChatContext } from "./chat-context";
+import { landOnStepDom, planStepAnchors } from "./plan-step-anchors";
 import type { WorkProps } from "./WorkGroup";
 
 // ── the marks (cindy's Circle, CircleCheck and loader arc: the icon library's circle, circle-check, loader-circle) ──
@@ -169,7 +172,17 @@ interface Trigger {
  *  non-modal dialog on the overlay Escape stack (Esc closes only the topmost overlay, and the chat's Esc, which stops a
  *  running turn, leaves it be: ChatView looks for one). `onClose` adds the flyout's ✕ (Close Plan). `live`: the turn
  *  runs, so the step in progress turns. */
-function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: Todo[]; live?: boolean; onClose?: () => void; anchor: "column" | "trigger"; hover?: boolean; children: (trigger: Trigger) => ReactNode }) {
+function PlanReveal({ todos, anchors, canJumpPlan, onSelectStep, live, onClose, anchor, hover, children }: {
+  todos: Todo[];
+  anchors?: ReadonlyArray<PlanStepAnchor | undefined>;
+  canJumpPlan?: boolean;
+  onSelectStep?: (anchor: PlanStepAnchor, origin: HTMLElement | null) => void;
+  live?: boolean;
+  onClose?: () => void;
+  anchor: "column" | "trigger";
+  hover?: boolean;
+  children: (trigger: Trigger) => ReactNode;
+}) {
   const flyoutId = useId();
   const triggerId = `${flyoutId}-trigger`;
   const wrap = useRef<HTMLDivElement>(null);
@@ -195,18 +208,41 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
     return () => document.removeEventListener("pointerdown", down, true);
   }, [pinned]);
 
-  // The flyout is drawn on the body, so the browser's Tab order would reach its ✕ only at the end of the page: Tab goes
-  // from the trigger to the ✕ while it shows, and from the ✕ on to what comes after the trigger (cindy's DOM order).
+  // The flyout is drawn on the body, so the browser's Tab order would reach its buttons only at the end of the page:
+  // Tab goes from the trigger through the flyout's focusable controls (✕ and jumpable steps) and back to the trigger
+  // so advancing past the last one lands on whatever follows the trigger in document order.
+  const focusables = () => [...(flyout.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
   const tabIn = (e: KeyboardEvent) => {
-    if (e.key !== "Tab" || e.shiftKey || !revealed || !closeButton.current) return;
+    if (e.key !== "Tab" || e.shiftKey || !revealed) return;
+    const first = focusables()[0];
+    if (!first) return;
     e.preventDefault();
-    closeButton.current.focus();
+    first.focus();
   };
-  const tabOut = (e: KeyboardEvent) => {
+  const onFlyoutKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== "Tab") return;
-    // back to the trigger; going forward the browser then moves on from it, as if the ✕ came right after it
-    trigger.current?.focus();
-    if (e.shiftKey) e.preventDefault();
+    const buttons = focusables();
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (e.shiftKey && e.currentTarget === first) {
+      e.preventDefault();
+      trigger.current?.focus();
+    } else if (!e.shiftKey && e.currentTarget === last) {
+      // back to the trigger without preventDefault so the browser moves on from it
+      trigger.current?.focus();
+    }
+  };
+  const onExpand = (stepAnchor: PlanStepAnchor) => {
+    setMode("closed");
+    onSelectStep?.(stepAnchor, trigger.current);
+  };
+  const onStepKeyDown = (stepAnchor: PlanStepAnchor) => (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onExpand(stepAnchor);
+      return;
+    }
+    onFlyoutKeyDown(e);
   };
   const spatial = () => document.documentElement.classList.contains("is-spatial");
   return (
@@ -243,7 +279,7 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
                     ref={closeButton}
                     type="button"
                     onClick={onClose}
-                    onKeyDown={tabOut}
+                    onKeyDown={onFlyoutKeyDown}
                     aria-label={t("chat-plancard.close")}
                     title={t("chat-plancard.close")}
                     className="absolute top-2 right-2 z-10 flex size-7 items-center justify-center rounded-full text-tool-ink transition-colors hover:bg-tool-hover hover:text-ink active:scale-[0.98]"
@@ -252,13 +288,37 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
                     <Icon name="x" size={14} stroke={2} />
                   </button>
                 )}
-                <div className={cx("flex max-h-70 flex-col gap-0.5 overflow-y-auto overscroll-contain py-2.5 pl-3.5", onClose ? "pr-10" : "pr-3.5")} data-plan-list>
-                  {todos.map((todo, i) => (
-                    <div key={i} className="flex h-7.5 items-center gap-2.5" data-todo={todo.status}>
-                      <TodoMark status={todo.status} live={live} />
-                      <span className={cx("mt-px min-w-0 truncate text-[length:var(--chat-secondary)]", todoText(todo.status))}>{todo.content}</span>
-                    </div>
-                  ))}
+                <div className={cx("flex max-h-70 flex-col gap-0.5 overflow-y-auto overscroll-contain py-2.5 pl-2", onClose ? "pr-9" : "pr-2")} data-plan-list>
+                  {todos.map((todo, i) => {
+                    const stepAnchor = anchors?.[i] ?? todo.anchor;
+                    const jumpable = Boolean(onSelectStep && stepAnchor && (stepAnchor.call || (stepAnchor.planId && canJumpPlan)));
+                    if (jumpable && stepAnchor) {
+                      const jumpLabel = t("chat-plancard.jump_step", { step: todo.content });
+                      return (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => onExpand(stepAnchor)}
+                          onKeyDown={onStepKeyDown(stepAnchor)}
+                          aria-label={jumpLabel}
+                          title={jumpLabel}
+                          className="flex h-7.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[8px] px-1.5 text-left transition-colors duration-150 hover:bg-tool-hover focus-visible:bg-tool-hover focus-visible:outline-offset-[-2px] active:bg-hover motion-reduce:transition-none"
+                          data-todo={todo.status}
+                          data-plan-step-jump="true"
+                          data-plan-anchor={stepAnchor.call ?? stepAnchor.planId}
+                        >
+                          <TodoMark status={todo.status} live={live} />
+                          <span className={cx("mt-px min-w-0 truncate text-[length:var(--chat-secondary)]", todoText(todo.status))}>{todo.content}</span>
+                        </button>
+                      );
+                    }
+                    return (
+                      <div key={i} className="flex h-7.5 min-w-0 items-center gap-2.5 px-1.5" data-todo={todo.status}>
+                        <TodoMark status={todo.status} live={live} />
+                        <span className={cx("mt-px min-w-0 truncate text-[length:var(--chat-secondary)]", todoText(todo.status))}>{todo.content}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -277,18 +337,30 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
  *  under it (over it where the window has no room). It says the plan's progress while the turn runs (`live`); a turn
  *  cut short with steps left keeps it in secondary ink. `id`: the call it is of, which the pill above the composer
  *  watches (latest-plan.ts usePlanOutOfView). */
-export function PlanChip({ id, plan, live }: { id: string; plan: PlanList; live: boolean }) {
+export function PlanChip({ id, plan, live, segs }: { id: string; plan: PlanList; live: boolean; segs?: readonly Segment[] }) {
+  const { scope, jumpToCall } = useChatContext();
   // the chip comes (with PlanHead, after the watch started) and goes in place of a header of the same size: say so
   useEffect(() => {
     chipMoved();
     return chipMoved;
   }, [id]);
+  const anchors = useMemo(() => (segs ? planStepAnchors(segs, { ...plan, id }) : undefined), [segs, plan, id]);
+  const onSelectStep = useCallback(
+    (stepAnchor: PlanStepAnchor, origin: HTMLElement | null) => {
+      if (stepAnchor.call && jumpToCall) {
+        jumpToCall(stepAnchor.call);
+        return;
+      }
+      void landOnStepDom({ anchor: stepAnchor, scope, origin });
+    },
+    [jumpToCall, scope],
+  );
   if (!plan.todos.length) return null;
   const own = planProgress(plan.todos);
   const total = plan.total || own.total;
   const step = plan.step ?? own.step;
   return (
-    <PlanReveal todos={plan.todos} live={live} anchor="trigger">
+    <PlanReveal todos={plan.todos} anchors={anchors} canJumpPlan onSelectStep={onSelectStep} live={live} anchor="trigger">
       {(tr) => (
         <button
           ref={tr.ref}
@@ -331,7 +403,7 @@ export function PlanHead({ head, g, p, collapse }: { head: ReactElement; g: Work
   return (
     <div data-work-head className="flex min-w-0 items-center gap-2.5">
       {head.type === "button" ? cloneElement(head as ReactElement<{ style?: CSSProperties }>, { style: { width: "auto" } }) : head}
-      <PlanChip id={plan.id} plan={plan} live={live} />
+      <PlanChip id={plan.id} plan={plan} live={live} segs={p.planSegs} />
       {collapse && (
         <button type="button" onClick={collapse} data-work-collapse className="ml-auto hidden shrink-0 items-center gap-1 pl-3 text-[length:var(--chat-secondary)] text-ink-3">
           {t("ui-disclosure.collapse")}
@@ -446,14 +518,44 @@ function watchByScroll(sc: Element, find: () => Element | null, setOut: (out: bo
  *  Hovering opens the whole list in a flyout above it and leaving closes it; a click pins it open (PlanReveal). The
  *  flyout's ✕ (Close Plan, `onClose`) hides the pill for this plan; the agent's plan itself is untouched. `live`: the
  *  turn runs, so the step in progress turns. */
-export function PlanPill({ todos, total, step, live, onClose }: { todos: Todo[]; total?: number; step?: number; live?: boolean; onClose?: () => void }) {
+export function PlanPill({ todos, total, step, live, onClose, planId, segs, scope, onJumpCall, onJumpPlan, hasPlanChip }: {
+  todos: Todo[];
+  total?: number;
+  step?: number;
+  live?: boolean;
+  onClose?: () => void;
+  planId?: string;
+  segs?: readonly Segment[];
+  scope?: string;
+  onJumpCall?: (call: string) => void;
+  onJumpPlan?: (planId: string) => void;
+  hasPlanChip?: boolean;
+}) {
+  const anchors = useMemo(
+    () => (segs ? planStepAnchors(segs, { id: planId, todos, done: 0, total: total ?? todos.length }) : undefined),
+    [segs, planId, todos, total],
+  );
+  const onSelectStep = useCallback(
+    (stepAnchor: PlanStepAnchor, origin: HTMLElement | null) => {
+      if (stepAnchor.call && onJumpCall) {
+        onJumpCall(stepAnchor.call);
+        return;
+      }
+      if (stepAnchor.planId && onJumpPlan) {
+        onJumpPlan(stepAnchor.planId);
+        return;
+      }
+      void landOnStepDom({ anchor: stepAnchor, scope, origin });
+    },
+    [onJumpCall, onJumpPlan, scope],
+  );
   if (!todos.length) return null;
   // the hub's count where it sent one; the step comes from the items unless only the counts say it (an older node)
   const own = planProgress(todos);
   const p = { total: total ?? own.total, step: step ?? own.step };
   return (
     <div className="flex justify-center">
-      <PlanReveal todos={todos} live={live} onClose={onClose} anchor="column" hover>
+      <PlanReveal todos={todos} anchors={anchors} canJumpPlan={Boolean(hasPlanChip)} onSelectStep={onSelectStep} live={live} onClose={onClose} anchor="column" hover>
         {(tr) => (
           <button
             ref={tr.ref}

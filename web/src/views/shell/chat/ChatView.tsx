@@ -4134,7 +4134,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       for (const line of linesNow.current) {
         const segs = line.kind === "segment" ? [line.seg]
           : line.kind === "supervision" ? line.lines.flatMap((child) => child.kind === "segment" ? [child.seg] : []) : [];
-        if (segs.some((seg) => seg.steps.some((step) => step.kind === "tool" && step.use.tool_use_id === call))) {
+        if (segs.some((seg) => seg.steps.some((step) =>
+          (step.kind === "tool" && step.use.tool_use_id === call) ||
+          (step.kind === "fold" && step.item.fold?.tasks?.some((task) => task.source_tool_use_id === call))
+        ))) {
           pinLineFor(line.id, 6000);
           break;
         }
@@ -4148,6 +4151,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [mid, sid, follow, expandFold, landRow, setView, beginNavigation, pinLineFor],
   );
   const jump = useCallback((call: string) => void jumpToCall(call), [jumpToCall]);
+  const jumpToPlanChip = useCallback((planId: string) => {
+    const current = beginNavigation();
+    if (viewNow.current === "term") setView("chat");
+    const targetLine = linesNow.current.findLast((line) => line.kind === "segment")?.id;
+    if (targetLine) pinLineFor(targetLine, 6000);
+    void import("../../chat/plan-step-anchors").then(({ landOnPlanChip }) =>
+      landOnPlanChip({ planId, scope: `${mid}/${sid}:`, current, scroller: () => scroller.current, start: () => follow(false), land: landRow }),
+    );
+  }, [mid, sid, follow, landRow, setView, beginNavigation, pinLineFor]);
   // A link to one of its subagents' conversations (#5030, lib/subagent-link.ts): that subagent's card in view, opened; a
   // workflow agent's, its run's card. Once the chat and its subagents are in; a subagent no longer listed: just the chat.
   const linkedAgent = useSubagentLink(mid, sid);
@@ -4535,7 +4547,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the same plan as its last exchange's header chip (SegmentView `plan`): unless a later message of the user's started
   // another turn
   const headPlan = plan && !plan.superseded ? plan : undefined;
-  const planLine = headPlan && lines.findLast((l) => l.kind === "segment")?.id;
+  const planSegLine = headPlan ? lines.findLast((l) => l.kind === "segment") : undefined;
+  const planLine = planSegLine?.id;
+  const hasPlanChip = Boolean(headPlan && planSegLine && (planSegLine.live || (planSegLine.seg.cut && headPlan.done < headPlan.total)));
   // Close Plan in the pill's flyout hides it until the plan changes (cindy's PinnedPlanPanel)
   const [planClosed, closePlan] = usePlanClosed(`${mid}/${sid}`, plan);
   const lastLine = lines[lines.length - 1];
@@ -4854,7 +4868,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
     <Suspense key={plan.id} fallback={null}>
-      <PlanPill todos={plan.todos} total={plan.total} step={plan.step} live={lastLive} onClose={closePlan} />
+      <PlanPill
+        planId={plan.id}
+        todos={plan.todos}
+        total={plan.total}
+        step={plan.step}
+        live={lastLive}
+        onClose={closePlan}
+        segs={segs}
+        scope={`${mid}/${sid}:`}
+        onJumpCall={jump}
+        onJumpPlan={jumpToPlanChip}
+        hasPlanChip={hasPlanChip}
+      />
     </Suspense>
   ) : null;
   // Persona's own chats too (#3654), and from the moment the message is in, not from the hub's next push
@@ -5750,6 +5776,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
                           liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                           plan={!viewingHistory && d.line.id === planLine ? headPlan : undefined}
+                          planSegs={!viewingHistory && d.line.id === planLine ? segs : undefined}
                         />
                       ));
                     }
@@ -5784,6 +5811,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
                             liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                             plan={!viewingHistory && row.line.id === planLine ? headPlan : undefined}
+                            planSegs={!viewingHistory && row.line.id === planLine ? segs : undefined}
                           />
                         ));
                       }
