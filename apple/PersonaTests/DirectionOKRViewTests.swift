@@ -60,6 +60,61 @@ struct DirectionOKRViewTests {
         #expect(DirectionOKRFormat.changeRate(0.0) == "0%")
     }
 
+    @Test func formattingHandlesExtremeFiniteDoublesWithoutTrapping() {
+        // Large finite ratios exceeding Int.max must format safely without trapping on Int(_:).
+        let hugePositive = DirectionOKRFormat.percent(1e20)
+        #expect(hugePositive != nil)
+        #expect(hugePositive?.hasSuffix("%") == true)
+        #expect(hugePositive?.contains("−") == false && hugePositive?.hasPrefix("-") == false)
+
+        let hugeNegative = DirectionOKRFormat.percent(-1e20)
+        #expect(hugeNegative != nil)
+        #expect(hugeNegative?.hasSuffix("%") == true)
+        #expect(hugeNegative?.hasPrefix("-") == true || hugeNegative?.hasPrefix("−") == true)
+
+        // Multiplying Double.greatestFiniteMagnitude by 100 overflows to infinity -> gracefully returns nil.
+        #expect(DirectionOKRFormat.percent(.greatestFiniteMagnitude) == nil)
+        #expect(DirectionOKRFormat.percent(-.greatestFiniteMagnitude) == nil)
+        #expect(DirectionOKRFormat.percent(.nan) == nil)
+        #expect(DirectionOKRFormat.percent(.infinity) == nil)
+
+        // Small negative values that round to -0.0 must render as "0%", never "-0%".
+        #expect(DirectionOKRFormat.percent(-0.0001) == "0%")
+        #expect(DirectionOKRFormat.percent(-0.0) == "0%")
+        #expect(DirectionOKRFormat.percent(0.0) == "0%")
+
+        // Other formatters also guard against overflow and negative zero.
+        #expect(DirectionOKRFormat.changeRate(.greatestFiniteMagnitude) == nil)
+        #expect(DirectionOKRFormat.changeRate(-.greatestFiniteMagnitude) == nil)
+        #expect(DirectionOKRFormat.value(-0.0, unit: "ms") == "0 ms")
+        #expect(DirectionOKRFormat.value(-0.001, unit: "ms") == "0 ms")
+        #expect(DirectionOKRFormat.clampedProgress(.greatestFiniteMagnitude) == 1.0)
+        #expect(DirectionOKRFormat.clampedProgress(-.greatestFiniteMagnitude) == 0.0)
+    }
+
+    @Test func mainActorChipLookHelpersMapStatusesCleanly() {
+        if case .tint = DirectionOKRFormat.targetStatusLook(.achieved) {
+            // expected
+        } else {
+            Issue.record("Expected tinted look for achieved target status")
+        }
+        if case .neutral = DirectionOKRFormat.targetStatusLook(.notAchieved) {
+            // expected
+        } else {
+            Issue.record("Expected neutral look for notAchieved target status")
+        }
+        if case .tint = DirectionOKRFormat.budgetStatusLook(.exceeded) {
+            // expected
+        } else {
+            Issue.record("Expected tinted look for exceeded budget status")
+        }
+        if case .tint = DirectionOKRFormat.freshnessLook(freshness: .stale, trust: .provisional) {
+            // expected
+        } else {
+            Issue.record("Expected tinted look for provisional/stale freshness")
+        }
+    }
+
     @Test func missingMeasurementDisplaysPlaceholderInsteadOfBaselineFallback() throws {
         let missingJSON = #"""
         {
