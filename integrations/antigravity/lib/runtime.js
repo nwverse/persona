@@ -1924,9 +1924,11 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     else queuedTurns.delete(pid);
   }
   function recordDispatch(rawId, entry, turn, ordinal = turn.inputCount) {
-    const pid = toPersonaId(rawId), running = () => promptTurns.get(pid) === turn;
+    const pid = toPersonaId(rawId), { seq } = turn;
+    // agy can take the message as long as its turn runs, or a request of it is still open after a hand-over.
+    const running = () => promptTurns.get(pid)?.seq === seq || !!activeTurns.get(pid)?.nativePrompt?.open;
     if (!entry.input) {
-      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? [], running);
+      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? [], running, entry);
       return;
     }
     storeQueue(pid, "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax, running));

@@ -577,11 +577,12 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   const checked = new WeakMap<State, CheckedEntry>();
   const ordinalIndex = new WeakMap<State, Map<number, Receipt<Echo>>>();
   // What Antigravity may not have taken yet: the sends of the last minute, and those into a turn that still runs.
-  let lately: { rawId: string; words: string; at: number; images: number; input?: QueuedInput; running: () => boolean }[] = [];
+  let lately: { rawId: string; words: string; at: number; images: number; by?: object; running: () => boolean }[] = [];
   // A message goes out. A step that reads like it can now be the record of any send of the same words.
-  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, input?: QueuedInput) {
+  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, by?: object, input?: QueuedInput) {
     const words = wordsOf(text, images);
     if (!words) return;
+    if (by && lately.some(sent => sent.by === by)) return; // written once more after a refusal that delivered nothing
     const markers = new Map<QueuedInput, Dispatch>();
     const add = (to: QueuedInput, others: OtherSend[]) => {
       const known = to.dispatch!.others ?? [];
@@ -593,11 +594,10 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     const recent = (sent: { at: number }) => at - sent.at <= CLAIM_WINDOW_MS + 1_000;
     lately = lately.filter(sent => recent(sent) || sent.running());
     if (input?.dispatch) {
-      // A message that was refused goes out again as itself.
-      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words && sent.input !== input)
+      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) })));
     }
-    lately.push({ rawId, words, at, images: images.length, input, running });
+    lately.push({ rawId, words, at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
     if (markers.size) try { journal.remark(rawId, markers); } catch {}
   }
@@ -1898,11 +1898,11 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       if (input.dispatch) return; // written once more after a refusal that delivered nothing
       const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
-      noteSend(rawId, input.text, input.images, at, running, input);
+      noteSend(rawId, input.text, input.images, at, running, input, input);
     },
     /** A message goes out directly, not from the queue. */
-    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false) {
-      noteSend(rawId, text, images, Date.now(), running);
+    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false, by?: object) {
+      noteSend(rawId, text, images, Date.now(), running, by);
     },
     contains: (rawId: string, input: QueuedInput) => journal.state(rawId)?.inputs.includes(input),
     hasDispatch: (rawId: string) => journal.state(rawId)?.inputs.some(input => input.dispatch),

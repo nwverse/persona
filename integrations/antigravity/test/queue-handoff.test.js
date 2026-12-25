@@ -781,6 +781,18 @@ test('a message that was refused and written again is no other send of itself', 
   assert.deepEqual(await q.reconcile(SESSION, [recorded(11)], () => false), [])
 })
 
+test('a direct message that was refused and written again counts once', async t => {
+  const { q, queue, recorded, pass } = lostMessage(t)
+  const direct = {}
+  q.sentDirectly(SESSION, 'Go on', [], () => true, direct)
+  pass(400)
+  q.sentDirectly(SESSION, 'Go on', [], () => true, direct)
+  const steps = [recorded(11)]
+  pass(5_000)
+  queue('queued', 2, 11)
+  assert.deepEqual(await q.reconcile(SESSION, [...steps, recorded(12)], () => false), [])
+})
+
 test('two direct messages at the same moment do not confirm a lost one with the same words', async t => {
   const { q, queue, recorded } = lostMessage(t)
   queue('lost', 1, 10)
