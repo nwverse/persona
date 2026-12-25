@@ -869,8 +869,8 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		o.Set("blocked", aBashRequest)
 		w := &answersWorld{
 			TB: t, o: o, runs: true, personOnly: true,
-			clock: time.UnixMilli(1795756224333).UTC(),
-			reqs:  []ansRequest{{itemID: "it-1", revision: 2, kind: "approval"}},
+			clock:  time.UnixMilli(1795756224333).UTC(),
+			reqs:   []ansRequest{{itemID: "it-1", revision: 2, kind: "approval"}},
 			probes: map[string]int{}, inOrcaLearned: map[string]bool{},
 			sawReqs: map[string]ansRequest{}, lastCardForReq: map[string]string{},
 		}
@@ -909,8 +909,8 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		o := onlyInOrca(t)
 		w := &answersWorld{
 			TB: t, o: o, runs: true, personOnly: true, dropProbe: true,
-			clock: time.UnixMilli(1795756224333).UTC(),
-			reqs:  []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
+			clock:  time.UnixMilli(1795756224333).UTC(),
+			reqs:   []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
 			probes: map[string]int{}, inOrcaLearned: map[string]bool{},
 			sawReqs: map[string]ansRequest{}, lastCardForReq: map[string]string{},
 		}
@@ -946,8 +946,8 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		o := onlyInOrca(t)
 		w := &answersWorld{
 			TB: t, o: o, runs: true, personOnly: true,
-			clock: time.UnixMilli(1795756224333).UTC(),
-			reqs:  []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
+			clock:  time.UnixMilli(1795756224333).UTC(),
+			reqs:   []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
 			probes: map[string]int{}, inOrcaLearned: map[string]bool{},
 			sawReqs: map[string]ansRequest{}, lastCardForReq: map[string]string{},
 		}
@@ -992,8 +992,8 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		o := orcaisotest.NewChats(t)
 		w := &answersWorld{
 			TB: t, o: o, runs: true, personOnly: false,
-			clock: time.UnixMilli(1795756224333).UTC(),
-			reqs:  []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
+			clock:  time.UnixMilli(1795756224333).UTC(),
+			reqs:   []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
 			probes: map[string]int{}, inOrcaLearned: map[string]bool{},
 			sawReqs: map[string]ansRequest{}, lastCardForReq: map[string]string{},
 		}
