@@ -8,7 +8,7 @@ import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
 import { recoverUnsentDraft, splitQuotes } from "./drafts";
-import { conversationKey } from "./assistant-chat";
+import { conversationKey, pickedLauncher, pickedModel } from "./assistant-chat";
 import { showLauncherNote } from "./assistant-start";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
 import { activityOf, sessionCan, uuid } from "./format";
@@ -1054,6 +1054,30 @@ export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: s
   return retryOutboxEntry(mid, sid, id, clearDraft).sent;
 }
 
+/** Resolves the launcher/model a retried outbox entry should send: on a hub that keeps conversation picks
+ *  (`assistant_model_pick`), assistant chats let the hub's current `model_pick` / defaults apply instead of replaying
+ *  a stale launcher frozen when the send failed; on older hubs, a current page-local pick overrides the failed one,
+ *  and a launcher-missing refusal drops the stale launcher when the page returned to defaults. */
+function retrySelection(mid: string, sid: string, e: Pick<OutboxEntry, "launcher" | "model" | "code">): { launcher?: string; model?: string } {
+  const st = getState();
+  const key = outboxKey(mid, sid);
+  const row = st.sessions?.[mid]?.find((s) => s.session_id === sid)
+    ?? st.assistant?.conversations?.find((s) => s.machine_id === mid && s.session_id === sid);
+  const isAssistant = Boolean(row?.assistant || (st.assistant?.main && st.assistant.main === sid && st.assistant.machine_id === mid));
+  if (st.features?.includes("assistant_model_pick") && isAssistant) {
+    return { launcher: undefined, model: undefined };
+  }
+  const currentLauncher = pickedLauncher(key);
+  const currentModel = pickedModel(key);
+  if (currentLauncher || currentModel) {
+    return { launcher: currentLauncher, model: currentModel };
+  }
+  if (e.code === "launcher_missing" || e.code === "launcher_out_of_scope" || e.code === "launcher_own_service") {
+    return { launcher: undefined, model: undefined };
+  }
+  return { launcher: e.launcher, model: e.model };
+}
+
 /** retryOutbox, also naming the entry the retry is (a new id only after a definite answer). */
 export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraft?: string, resendDelivered = false): { id: string; sent: Promise<boolean> } {
   const key = outboxKey(mid, sid);
@@ -1064,7 +1088,9 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   if (e.inDoubt && !resend) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied" || result === "unread") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
-  const next: OutboxEntry = { ...e, ...clearFailure, id: resend || e.newId ? uuid() : e.id, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const retryId = resend || e.newId ? uuid() : e.id;
+  const selection = retryId !== e.id ? retrySelection(mid, sid, e) : { launcher: e.launcher, model: e.model };
+  const next: OutboxEntry = { ...e, ...clearFailure, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));

@@ -2838,8 +2838,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       });
       const queueing = initialPlan.queueing;
       const key = outboxKey(mid, sid);
-      const launcher = assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined;
-      const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
+      const hubKeepsPick = Boolean(assistant && hubHas(getState().features, "assistant_model_pick"));
+      const launcher = assistant && !hubKeepsPick ? pickedLauncher(conversationKey(mid, sid)) : undefined;
+      const model = assistant && !hubKeepsPick ? pickedModel(conversationKey(mid, sid)) : undefined;
       const recovery: EchoInput = {};
       const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, queueing, recovery,
         launcher, model, meta,
