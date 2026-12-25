@@ -172,6 +172,14 @@ extension AppModel {
         return true
     }
 
+    /// The words of a failed message came into the chat. The hub has it: they were its copy, and the bubble goes. Anything else:
+    /// the bubble stays as it is, and sending it again is the user's call (`retry`, which asks first).
+    func askAboutFailed(_ key: SessionKey, _ id: UUID) async {
+        guard features(key.group).contains("client_ops"), let state = try? await api(key.group)?.opRecord(id), state == "done",
+              let store = existingChat(key), store.pending.contains(where: { $0.id == id && $0.state == .failed }) else { return }
+        store.settleSeen(id)
+    }
+
     /// How the send of a message ended whose bubble a line with its words had taken while its request was out
     /// (`echoed`). It went: that line, or its copy when it comes, is the message. It surely did not: the bubble is
     /// back, with the reason and its Retry. Nobody knows: the bubble is back too, waiting, and the hub is asked before

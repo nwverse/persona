@@ -746,8 +746,8 @@ final class ChatStore {
         onArrivedMessages?([p])
         return p
     }
-    /// A line with its words and no `client_msg_id` took the bubble of a message whose request was still out: how the send ends
-    /// says whether that was its copy (`AppModel.echoed`).
+    /// A line with its words and no `client_msg_id` came in. It took the bubble of a message whose request was still out: how the
+    /// send ends says whether that was its copy (`AppModel.echoed`). A failed one keeps its bubble (`AppModel.askAboutFailed`).
     @ObservationIgnored var onEchoed: ((PendingMessage) -> Void)?
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
@@ -1617,9 +1617,10 @@ final class ChatStore {
                 if let i = pending.firstIndex(where: {
                     ($0.wordsSeen != true || PendingMessage.tied(it, to: $0.id) == true) && PendingMessage.arrived($0, as: it)
                 }) {
-                    if it.clientMsgID == nil, pending[i].state == .waiting, pending[i].dispatched == true, hubKeepsReceipts?() == true {
+                    if it.clientMsgID == nil, pending[i].onlyHere, pending[i].dispatched == true, hubKeepsReceipts?() == true {
                         pending[i].wordsSeen = true
                         saysSeen = true
+                        if pending[i].state == .failed { onEchoed?(pending[i]) }
                         continue
                     }
                     let p = pending.remove(at: i)

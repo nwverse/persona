@@ -3375,7 +3375,10 @@ final class AppModel {
         ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
         #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
-        c.onEchoed = { [weak self] message in self?.echoed[key, default: []].append(message) }
+        c.onEchoed = { [weak self] message in
+            guard message.state == .failed else { self?.echoed[key, default: []].append(message); return }
+            Task { await self?.askAboutFailed(key, message.id) }
+        }
         c.hubKeepsReceipts = { [weak self] in self?.hubKeepsNoReceipts(key.group) == false }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
@@ -6655,7 +6658,8 @@ final class AppModel {
         guard allowSend(key, forMessage: true) else { return }
         let store = chat(key)
         guard let i = store.pending.firstIndex(where: { $0.id == msg.id }) else { return }
-        if store.pending[i].wordsSeen == true { // the hub is asked first, now
+        // The hub is asked first, now. One whose bubble says that it may have gone is asked about below: this tap is the answer.
+        if store.pending[i].wordsSeen == true, store.pending[i].state == .waiting || store.pending[i].mayHaveArrived != true {
             store.pending[i].state = .waiting
             store.pending[i].stalledSince = nil
             flushOutbox()
@@ -6700,16 +6704,27 @@ final class AppModel {
             // First ask the hub what became of the old id (`GET /api/v1/ops/{id}`): done means it went, and a resend
             // would type it twice; pending means the first try is still running: the same id again waits for its
             // answer. Anything else (failed, still unknown, no receipt) is the user's call, which they made: as a new
-            // message (the old id would be answered from its first try).
-            let state = try? await api(key.group)?.opState(msg.id)
+            // message (the old id would be answered from its first try). No answer is none of these: it stays failed under
+            // its old id. It went under a new one, and both arrived.
+            let answer: String?
+            do { answer = try await api(key.group)?.opRecord(msg.id) } catch {
+                answer = nil
+                show(error)
+            }
             guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else {
                 settleSend(key, msg.id, .waiting) // its words came into the chat meanwhile: checked as any other (`settleEchoed`)
+                return
+            }
+            guard let state = answer else {
+                settleSend(key, msg.id, .failed)
                 return
             }
             if state == "done" {
                 chat(key).pending[j].mayHaveArrived = nil
                 agentSwitch.noteSendEchoed(key, id: msg.id)
+                let copyShown = chat(key).pending[j].wordsSeen == true
                 settleSend(key, msg.id, .sent)
+                if copyShown { chat(key).settleSeen(msg.id) }
                 return
             }
             if state == "pending" {
@@ -6720,6 +6735,7 @@ final class AppModel {
             agentSwitch.clearUncertainSending(key, id: msg.id)
             chat(key).pending[j].id = UUID()
             chat(key).pending[j].mayHaveArrived = nil
+            chat(key).pending[j].wordsSeen = nil
             #if canImport(PersonaAgentSwitch)
             rebindSwitchIntentForRotatedID(&chat(key).pending[j])
             #endif
@@ -6741,6 +6757,7 @@ final class AppModel {
             return
         }
         let gone = store.pending.remove(at: i)
+        agentSwitch.clearUncertainSending(key, id: gone.id) // one that went with an Agent switch held up those after it
         saveOutbox()
         toast = .messageDeleted { [weak self] in self?.undoDiscard(key, gone, at: i) }
     }

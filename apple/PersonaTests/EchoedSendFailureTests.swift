@@ -219,13 +219,87 @@ struct EchoedSendFailureTests {
         model.chat(key).pending = [later]
         model.writeOutbox()
         await CacheWrites.drain()
-        let next = AppModel(stateFolder: model.stateFolder)
-        next.restoreOutbox()
-        #expect(next.chat(key).pending.map(\.id) == [sent.id, later.id], "in the order they were written")
-        #expect(next.chat(key).pending.first?.state == .waiting && next.chat(key).pending.map(\.wordsSeen) == [true, nil])
-        gate.open = true
+        let restored = AppModel(stateFolder: model.stateFolder)
+        restored.restoreOutbox()
+        #expect(restored.chat(key).pending.map(\.id) == [sent.id, later.id], "in the order they were written")
+        #expect(restored.chat(key).pending.first?.state == .waiting && restored.chat(key).pending.map(\.wordsSeen) == [true, nil])
         finish(model)
-        finish(next)
+
+        // The hub has the first: it is not sent again, and the one after it goes.
+        gate.open = true
+        let posts = hub.sent("POST", messages).count
+        hub.on("GET", op(sent.id), json: #"{"state":"done"}"#)
+        let (next, _) = try await connected(hub, gate, folder: model.stateFolder)
+        defer { finish(next) }
+        next.flushOutbox()
+        try await until { next.chat(key).pending.map(\.state) == [.sent] }
+        #expect(!hub.sent("GET", op(sent.id)).isEmpty, "nobody asked the hub")
+        #expect(next.chat(key).pending.map(\.id) == [later.id])
+        let after = hub.sent("POST", messages).dropFirst(posts).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(after == [later.id.uuidString.lowercased()])
+    }
+
+    /// The failure came first and the older words after it: they do not take the failed bubble, unless the hub has the message.
+    /// Retry then asks once more, and sends it as a new message only because the person says so.
+    @Test(arguments: ["done", "unknown", "out of reach"]) func wordsThatComeAfterTheFailureDoNotTakeItsBubble(hubSays: String) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.error = Self.unknown
+        gate.open = true
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "继续"))
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let failed = try #require(model.chat(key).pending.first)
+        try #require(failed.state == .failed && failed.mayHaveArrived == true)
+        if hubSays == "out of reach" {
+            hub.on("GET", op(failed.id)) { _ in throw URLError(.notConnectedToInternet) }
+        } else {
+            hub.on("GET", op(failed.id), json: #"{"state":"\#(hubSays)"}"#)
+        }
+
+        try await line(1, model, socket, gate)
+        try await until { !hub.sent("GET", op(failed.id)).isEmpty }
+        #expect(hub.sent("GET", op(failed.id)).count == 1, "nobody asked the hub")
+        if hubSays == "done" {
+            try await until { model.chat(key).pending.isEmpty }
+            #expect(model.chat(key).pending.isEmpty && hub.sent("POST", messages).count == 1)
+            return
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(model.chat(key).pending.map(\.id) == [failed.id] && model.chat(key).pending.first?.state == .failed)
+        #expect(hub.sent("POST", messages).count == 1, "sent without the person")
+        guard hubSays == "unknown" else { return }
+        gate.error = nil
+        model.retry(key, try #require(model.chat(key).pending.first))
+        try await until { model.chat(key).pending.first?.state == .sent }
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts.count == 2 && posts.first == failed.id.uuidString.lowercased() && Set(posts).count == 2)
+    }
+
+    /// Retry on a message that may have gone, and the hub cannot be asked: it stays failed under its id. It went as a new
+    /// message, and the first one had arrived.
+    @Test func aRetryTheHubDoesNotAnswerSendsNothing() async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.error = Self.unknown
+        gate.open = true
+        let (model, _) = try await connected(hub, gate)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "继续"))
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let failed = try #require(model.chat(key).pending.first)
+        gate.error = nil
+        hub.on("GET", op(failed.id)) { _ in throw URLError(.notConnectedToInternet) }
+        model.retry(key, failed)
+        try await until { !hub.sent("GET", op(failed.id)).isEmpty && model.chat(key).pending.first?.state == .failed }
+        #expect(!hub.sent("GET", op(failed.id)).isEmpty, "nobody asked the hub")
+        #expect(model.chat(key).pending.map(\.id) == [failed.id] && model.chat(key).pending.first?.state == .failed)
+        #expect(model.chat(key).pending.first?.mayHaveArrived == true && model.chat(key).pending.first?.failure?.isEmpty == false)
+        #expect(hub.sent("POST", messages).count == 1, "typed a second time")
+
+        hub.on("GET", op(failed.id), json: #"{"state":"done"}"#) // it had gone
+        model.retry(key, try #require(model.chat(key).pending.first))
+        try await until { model.chat(key).pending.first?.state == .sent }
+        #expect(model.chat(key).pending.map(\.id) == [failed.id] && hub.sent("POST", messages).count == 1)
     }
 
     /// Retry asks the hub about the first try, and the same words come in again meanwhile: checked, not forgotten.
