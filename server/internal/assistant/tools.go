@@ -2701,7 +2701,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var badgeCards []proto.Interaction
 	for _, ix := range res.Interactions {
 		if orcaOwnerItemCard(ix) {
-			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
+			continue // the owner answers this themselves; listing its id invites an answer that is refused
 		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
 			continue
