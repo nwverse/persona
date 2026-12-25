@@ -973,3 +973,70 @@ func TestLiveActivitiesPhoneLeftAndWidgets(t *testing.T) {
 		t.Fatalf("widget wakes after IntakeSent = %d, want 1", wakeCount)
 	}
 }
+
+func TestLiveActivitiesEndCredentialClearsDeliveryMapsAndPreservesTimers(t *testing.T) {
+	h := newFakeLAHost(t)
+	prefs := app.LiveActivityPrefs{LiveActivity: true, IslandLeft: app.IslandSlotStatus, IslandRight: app.IslandSlotStatus}
+	la := h.newRuntime()
+	t0 := h.now()
+	emptyAt, doneSince, answeredAt := t0, t0.Add(time.Second), t0.Add(2*time.Second)
+	state := assistantwire.FleetState{Phase: "needsYou", NeedsYou: 1}
+	la.SeedSharedStateForTest(state, 3, emptyAt, doneSince, answeredAt)
+	for _, id := range []string{"phone", "tablet", "idle", "unreachable", "other"} {
+		cred := "dev_revoked"
+		if id == "other" {
+			cred = "dev_other"
+		}
+		h.register(db.Device{DeviceID: id, Name: id, APNSToken: id + "-apns", Credential: cred, CredentialID: cred}, prefs)
+		la.Update(id, func(v *db.LiveActivity) {
+			v.PushToStartToken, v.StartedAt = id+"-start", t0
+			if id != "idle" {
+				v.ActivityID, v.PushToken = id+"-act", id+"-tok"
+			}
+		})
+		la.SeedDeviceDeliveryForTest(id, []byte("previous state"), t0, 3)
+	}
+	if rowsN, sentN, sentAtN, startedN := la.DeliveryCounts(); rowsN != 5 || sentN != 5 || sentAtN != 5 || startedN != 5 ||
+		la.SentCount() != 5 || la.SentAtCount() != 5 || la.StartedCount() != 5 {
+		t.Fatalf("unexpected pre-revocation counts: %d/%d/%d/%d", rowsN, sentN, sentAtN, startedN)
+	}
+	wantOther, ok := la.Row("other")
+	if !ok {
+		t.Fatal("missing seeded other row")
+	}
+
+	h.revoke("dev_revoked")
+	la.EndCredential("dev_revoked")
+
+	gotLast, gotEp, gotEmpty, gotDone, gotAns := la.SharedState()
+	if gotLast.Phase != state.Phase || gotLast.NeedsYou != state.NeedsYou || gotEp != 3 ||
+		gotEmpty.IsZero() || !gotEmpty.Equal(emptyAt) ||
+		gotDone.IsZero() || !gotDone.Equal(doneSince) ||
+		gotAns.IsZero() || !gotAns.Equal(answeredAt) {
+		t.Fatalf("shared state mutated: last=%+v ep=%d empty=%v done=%v ans=%v", gotLast, gotEp, gotEmpty, gotDone, gotAns)
+	}
+	if rowsN, sentN, sentAtN, startedN := la.DeliveryCounts(); rowsN != 1 || sentN != 1 || sentAtN != 1 || startedN != 1 ||
+		la.SentCount() != 1 || la.SentAtCount() != 1 || la.StartedCount() != 1 {
+		t.Fatalf("revoked device delivery maps not cleared: %d/%d/%d/%d", rowsN, sentN, sentAtN, startedN)
+	}
+	if gotOther, ok := la.Row("other"); !ok || gotOther != wantOther {
+		t.Fatalf("other row changed: ok=%v got=%+v want=%+v", ok, gotOther, wantOther)
+	}
+	if sent, sentAt, ok := la.SentState("other"); !ok || string(sent) != "previous state" || !sentAt.Equal(t0) {
+		t.Fatalf("other sent state changed: ok=%v sent=%q at=%v", ok, string(sent), sentAt)
+	}
+	if ep, ok := la.StartedEpisode("other"); !ok || ep != 3 {
+		t.Fatalf("other started episode changed: ok=%v ep=%d", ok, ep)
+	}
+	for _, id := range []string{"phone", "tablet", "idle", "unreachable"} {
+		if _, ok := la.Row(id); ok {
+			t.Fatalf("revoked device %s still has row", id)
+		}
+		if sent, _, ok := la.SentState(id); ok || len(sent) != 0 {
+			t.Fatalf("revoked device %s still has sent state: ok=%v sent=%q", id, ok, string(sent))
+		}
+		if _, ok := la.StartedEpisode(id); ok {
+			t.Fatalf("revoked device %s still has started episode", id)
+		}
+	}
+}

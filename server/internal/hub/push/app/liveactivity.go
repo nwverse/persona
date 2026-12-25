@@ -1565,6 +1565,61 @@ func (la *LiveActivities) SentCount() int {
 	return len(la.sent)
 }
 
+// SentAtCount reports how many devices have a recorded sent timestamp.
+func (la *LiveActivities) SentAtCount() int {
+	if la == nil {
+		return 0
+	}
+	la.mu.Lock()
+	defer la.mu.Unlock()
+	return len(la.sentAt)
+}
+
+// DeliveryCounts reports the current counts of rows, sent payloads, sent timestamps, and started episodes.
+func (la *LiveActivities) DeliveryCounts() (rows, sent, sentAt, started int) {
+	if la == nil {
+		return 0, 0, 0, 0
+	}
+	la.mu.Lock()
+	defer la.mu.Unlock()
+	return len(la.rows), len(la.sent), len(la.sentAt), len(la.started)
+}
+
+// SeedSharedStateForTest seeds shared fleet episode and timer state for deterministic tests.
+func (la *LiveActivities) SeedSharedStateForTest(last assistantwire.FleetState, episode int, emptyAt, doneSince, answeredAt time.Time) {
+	if la == nil {
+		return
+	}
+	la.mu.Lock()
+	la.last = last
+	la.episode = episode
+	la.emptyAt = emptyAt
+	la.doneSince = doneSince
+	la.answeredAt = answeredAt
+	la.mu.Unlock()
+}
+
+// SeedDeviceDeliveryForTest seeds per-device sent, sentAt, and started entries for deterministic tests.
+func (la *LiveActivities) SeedDeviceDeliveryForTest(device string, sent []byte, sentAt time.Time, startedEpisode int) {
+	if la == nil {
+		return
+	}
+	la.mu.Lock()
+	if la.sent == nil {
+		la.sent = map[string][]byte{}
+	}
+	if la.sentAt == nil {
+		la.sentAt = map[string]time.Time{}
+	}
+	if la.started == nil {
+		la.started = map[string]int{}
+	}
+	la.sent[device] = slices.Clone(sent)
+	la.sentAt[device] = sentAt
+	la.started[device] = startedEpisode
+	la.mu.Unlock()
+}
+
 // StartedEpisode reports the episode in which device was push-started, if any.
 func (la *LiveActivities) StartedEpisode(device string) (int, bool) {
 	if la == nil {
