@@ -1,6 +1,5 @@
 package persona.feature.settings
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.view.View
 import android.webkit.WebView
@@ -69,7 +68,6 @@ internal fun ReplyHtmlPage(title: String, html: String, fullScreen: Boolean, onF
 }
 
 /** The page in its own WebView over all the room it is given; [onHeight] is told how tall what it draws is. */
-@SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun RunningPage(html: String, fills: Boolean = false, paused: Boolean = false, onHeight: (Int) -> Unit = {}) {
     val palette = PersonaTheme.palette
