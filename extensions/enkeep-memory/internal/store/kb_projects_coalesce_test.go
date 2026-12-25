@@ -1,19 +1,26 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-func kbTestCache(tag string) *KBProjectsCache {
+func kbTestCache(tag, fullAt, fetchedAt string) *KBProjectsCache {
 	return &KBProjectsCache{
-		FullReconciledAt: "2026-12-25T01:00:00Z",
+		FullReconciledAt: fullAt,
 		Entries: []KBProjectCacheEntry{
-			{ID: "proj-1", Name: "Synthetic " + tag, ListUpdatedAt: "2026-12-25T01:00:00Z", FetchedAt: "2026-12-25T01:00:01Z"},
+			{
+				ID:            "proj-1",
+				Name:          "Synthetic " + tag,
+				Aliases:       []string{"syn-" + tag},
+				Dirs:          []string{"/work/" + tag},
+				ListUpdatedAt: "2026-12-25T01:00:00Z",
+				FetchedAt:     fetchedAt,
+			},
 		},
 	}
 }
@@ -23,10 +30,10 @@ func kbLedgerPath(t *testing.T, dir string) string {
 	return filepath.Join(dir, LedgerKBProjectsFile)
 }
 
-// TestKBProjectsNoChangeShortCircuits verifies identical
-// content performs exactly one atomic replacement; later no-change calls do
-// not write again.
-func TestKBProjectsNoChangeShortCircuits(t *testing.T) {
+// TestKBProjectsTimestampOnlyRefreshShortCircuits verifies that changing only
+// refresh timestamps (FullReconciledAt / FetchedAt) does not rewrite disk, while
+// real business-field changes write immediately and obey txnActive.
+func TestKBProjectsTimestampOnlyRefreshShortCircuits(t *testing.T) {
 	dir := buildLazyTestSplitStore(t, nil)
 	st, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
@@ -34,8 +41,8 @@ func TestKBProjectsNoChangeShortCircuits(t *testing.T) {
 	}
 	defer st.Close()
 
-	cache := kbTestCache("first")
-	changed, err := st.UpdateKBProjectsFile(nil, cache)
+	cache1 := kbTestCache("first", "2026-12-25T01:00:00.000000001Z", "2026-12-25T01:00:01.000000001Z")
+	changed, err := st.UpdateKBProjectsFile(nil, cache1)
 	if err != nil || !changed {
 		t.Fatalf("first update changed=%v err=%v", changed, err)
 	}
@@ -47,138 +54,165 @@ func TestKBProjectsNoChangeShortCircuits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, err = st.UpdateKBProjectsFile(nil, cloneKBProjectsCache(cache))
+	// Only FullReconciledAt and FetchedAt change: must short-circuit with zero writes.
+	cache2 := kbTestCache("first", "2026-12-25T02:00:00.999999999Z", "2026-12-25T02:00:01.999999999Z")
+	changed, err = st.UpdateKBProjectsFile(nil, cache2)
 	if err != nil || changed {
-		t.Fatalf("identical update changed=%v err=%v", changed, err)
+		t.Fatalf("timestamp-only update changed=%v err=%v, want false, nil", changed, err)
 	}
 	if got := st.KBProjectsWriteCount(); got != 1 {
-		t.Fatalf("writes after identical update = %d, want 1", got)
+		t.Fatalf("writes after timestamp-only update = %d, want 1", got)
 	}
 	info2, _ := os.Stat(kbLedgerPath(t, dir))
 	if info2.ModTime() != info1.ModTime() {
-		t.Fatal("ledger rewritten despite identical content")
+		t.Fatal("ledger rewritten despite timestamp-only change")
 	}
+	// On-disk timestamps must not have advanced either.
+	loaded, err := LoadKBProjectsFile(dir)
+	if err != nil || loaded.Cache == nil || loaded.Cache.FullReconciledAt != cache1.FullReconciledAt {
+		t.Fatalf("on-disk timestamp drifted: %+v err=%v", loaded, err)
+	}
+
+	// Changing a real business field writes immediately outside a transaction.
+	cache3 := kbTestCache("renamed", "2026-12-25T03:00:00Z", "2026-12-25T03:00:01Z")
+	changed, err = st.UpdateKBProjectsFile(nil, cache3)
+	if err != nil || !changed {
+		t.Fatalf("business change update changed=%v err=%v", changed, err)
+	}
+	if got := st.KBProjectsWriteCount(); got != 2 {
+		t.Fatalf("writes after business change = %d, want 2", got)
+	}
+
+	// Active transaction must reject out-of-band cache writes with ErrTxnActive.
+	st.Lock()
+	st.BeginTxn()
+	st.Unlock()
+	if _, err := st.UpdateKBProjectsFile(nil, kbTestCache("during-txn", "2026-12-25T04:00:00Z", "2026-12-25T04:00:01Z")); !errors.Is(err, ErrTxnActive) {
+		t.Fatalf("update during txn err=%v, want ErrTxnActive", err)
+	}
+	if got := st.KBProjectsWriteCount(); got != 2 {
+		t.Fatalf("txnActive write leaked to disk: writes=%d", got)
+	}
+	st.Lock()
+	st.AbortTxn()
+	st.Unlock()
 }
 
-// TestKBProjectsCoalescesBurstAndFlushesOnClose verifies
-// multiple changes inside the bounded window collapse to one replacement, and
-// Close persists the latest payload.
-func TestKBProjectsCoalescesBurstAndFlushesOnClose(t *testing.T) {
+// TestKBProjectsRebuildFileIdempotentWithTrailingNewline verifies RebuildKBProjectsFile
+// trims trailing newlines on both sides and performs no write when content is unchanged.
+func TestKBProjectsRebuildFileIdempotentWithTrailingNewline(t *testing.T) {
 	dir := buildLazyTestSplitStore(t, nil)
 	st, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.EnableKBProjectsCoalescing(120 * time.Millisecond)
+	defer st.Close()
 
-	for i := 0; i < 5; i++ {
-		if _, err := st.UpdateKBProjectsFile(nil, kbTestCache("burst-"+itoa(i))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// No immediate replacement while the window is open.
-	if got := st.KBProjectsWriteCount(); got != 0 {
-		t.Fatalf("coalesced burst wrote %d times before window", got)
-	}
+	projects := []entry.KBProject{{ID: "proj-1", Name: "Alpha"}, {ID: "proj-2", Name: "Beta"}}
+	cache := kbTestCache("alpha", "2026-12-25T01:00:00Z", "2026-12-25T01:00:01Z")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if st.KBProjectsWriteCount() == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	changed, err := st.RebuildKBProjectsFile(projects, cache)
+	if err != nil || !changed {
+		t.Fatalf("first rebuild changed=%v err=%v", changed, err)
 	}
 	if got := st.KBProjectsWriteCount(); got != 1 {
-		t.Fatalf("expected exactly one coalesced write, got %d", got)
-	}
-	f, err := LoadKBProjectsFile(dir)
-	if err != nil || f.Cache == nil || len(f.Cache.Entries) != 1 || f.Cache.Entries[0].Name != "Synthetic burst-4" {
-		t.Fatalf("coalesced latest payload wrong: %+v err=%v", f.Cache, err)
+		t.Fatalf("writes after first rebuild = %d, want 1", got)
 	}
 
-	// A later change followed by Close must flush without waiting for the window.
-	if _, err := st.UpdateKBProjectsFile(nil, kbTestCache("closing")); err != nil {
-		t.Fatal(err)
+	// Repeating with identical content must short-circuit even though encoded JSON ends with '\n'.
+	changed, err = st.RebuildKBProjectsFile(projects, cloneKBProjectsCache(cache))
+	if err != nil || changed {
+		t.Fatalf("idempotent rebuild changed=%v err=%v, want false, nil", changed, err)
 	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
+	if got := st.KBProjectsWriteCount(); got != 1 {
+		t.Fatalf("writes after idempotent rebuild = %d, want 1", got)
 	}
-	got := st.KBProjectsWriteCount()
-	if got != 2 {
-		t.Fatalf("Close flush produced writes=%d, want 2", got)
+
+	// Repeating with timestamp-only cache changes must also short-circuit.
+	changed, err = st.RebuildKBProjectsFile(projects, kbTestCache("alpha", "2026-12-25T09:00:00Z", "2026-12-25T09:00:01Z"))
+	if err != nil || changed {
+		t.Fatalf("timestamp-only rebuild changed=%v err=%v, want false, nil", changed, err)
 	}
-	f, err = LoadKBProjectsFile(dir)
-	if err != nil || f.Cache == nil || f.Cache.Entries[0].Name != "Synthetic closing" {
-		t.Fatalf("Close did not persist latest payload: %+v err=%v", f.Cache, err)
+	if got := st.KBProjectsWriteCount(); got != 1 {
+		t.Fatalf("writes after timestamp-only rebuild = %d, want 1", got)
 	}
 }
 
-// TestKBProjectsRebuildAfterMissingOrTruncatedFile verifies
-// a missing or truncated ledger loads as empty and is rebuilt consistently
-// from authoritative project data without error.
-func TestKBProjectsRebuildAfterMissingOrTruncatedFile(t *testing.T) {
-	dir := t.TempDir()
+// TestSplitStoreKBProjectsMissingOrCorruptDegradesAndRebuilds exercises a real
+// split store when ledger/kb-projects.json is deleted or truncated before restart.
+func TestSplitStoreKBProjectsMissingOrCorruptDegradesAndRebuilds(t *testing.T) {
+	dir := buildLazyTestSplitStore(t, nil)
 	projects := []entry.KBProject{{ID: "proj-1", Name: "Recovered One"}, {ID: "proj-2", Name: "Recovered Two"}}
 
-	st, err := Open(dir)
+	st, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RebuildKBProjectsFile(projects, kbTestCache("rebuild")); err != nil {
+	if _, err := st.RebuildKBProjectsFile(projects, kbTestCache("rebuild", "2026-12-25T01:00:00Z", "2026-12-25T01:00:01Z")); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate a crashed/lost ledger on restart.
+	// Case 1: missing ledger/kb-projects.json must not block split-store startup.
 	path := kbLedgerPath(t, dir)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(dir)
+	reopened, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("split OpenWithOptions failed on missing kb-projects.json: %v", err)
 	}
-	loaded, err := LoadKBProjectsFile(dir)
-	if err != nil {
-		t.Fatalf("missing file must load as empty, got %v", err)
+	if !reopened.KBProjectsNeedsRebuild() {
+		t.Fatal("expected KBProjectsNeedsRebuild() == true after missing file startup")
 	}
-	if len(loaded.Projects) != 0 {
-		t.Fatalf("expected empty projects for missing file, got %d", len(loaded.Projects))
+	if len(reopened.S.Exits.Projects) != 0 {
+		t.Fatalf("expected degraded empty projects, got %+v", reopened.S.Exits.Projects)
 	}
-	changed, err := reopened.RebuildKBProjectsFile(projects, kbTestCache("rebuild2"))
+	changed, err := reopened.RebuildKBProjectsFile(projects, kbTestCache("rebuild2", "2026-12-25T02:00:00Z", "2026-12-25T02:00:01Z"))
 	if err != nil || !changed {
 		t.Fatalf("rebuild after missing changed=%v err=%v", changed, err)
+	}
+	if reopened.KBProjectsNeedsRebuild() {
+		t.Fatal("KBProjectsNeedsRebuild() should clear after successful rebuild")
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Truncate and reopen again: tolerant load plus rebuild.
+	// Case 2: truncated/corrupt ledger/kb-projects.json must degrade to empty and rebuild cleanly.
 	if err := os.WriteFile(path, []byte(`{"projects":[{"id":"broke`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reopened2, err := Open(dir)
+	reopened2, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
-		t.Fatalf("open after truncated ledger: %v", err)
+		t.Fatalf("split OpenWithOptions failed on corrupt kb-projects.json: %v", err)
 	}
 	defer reopened2.Close()
-	loaded, err = LoadKBProjectsFile(dir)
+	if !reopened2.KBProjectsNeedsRebuild() {
+		t.Fatal("expected KBProjectsNeedsRebuild() == true after corrupt file startup")
+	}
+	if len(reopened2.S.Exits.Projects) != 0 {
+		t.Fatalf("expected degraded empty projects on corrupt file, got %+v", reopened2.S.Exits.Projects)
+	}
+	if _, err := reopened2.RebuildKBProjectsFile(projects, kbTestCache("rebuild3", "2026-12-25T03:00:00Z", "2026-12-25T03:00:01Z")); err != nil {
+		t.Fatalf("rebuild after corruption: %v", err)
+	}
+	if reopened2.KBProjectsNeedsRebuild() {
+		t.Fatal("KBProjectsNeedsRebuild() should clear after corrupt rebuild")
+	}
+
+	// Reopening after rebuild loads the authoritative projects and updated manifest cleanly.
+	reopened3, err := OpenWithOptions(dir, OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
-		t.Fatalf("truncated file must self-heal to empty, got %v", err)
+		t.Fatalf("reopen after rebuild: %v", err)
 	}
-	if loaded == nil || len(loaded.Projects) != 0 {
-		t.Fatalf("truncated load not empty: %+v", loaded)
+	defer reopened3.Close()
+	if reopened3.KBProjectsNeedsRebuild() {
+		t.Fatal("clean reopen should not request rebuild")
 	}
-	if _, err := reopened2.RebuildKBProjectsFile(projects, nil); err != nil {
-		t.Fatalf("rebuild after truncation: %v", err)
-	}
-	final, err := LoadKBProjectsFile(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(final.Projects) != 2 || final.Projects[1].Name != "Recovered Two" {
-		t.Fatalf("rebuilt projects mismatch: %+v", final.Projects)
+	if len(reopened3.S.Exits.Projects) != 2 || reopened3.S.Exits.Projects[1].Name != "Recovered Two" {
+		t.Fatalf("reopened projects mismatch: %+v", reopened3.S.Exits.Projects)
 	}
 }

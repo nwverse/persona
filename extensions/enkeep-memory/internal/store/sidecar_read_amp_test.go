@@ -3,8 +3,10 @@ package store
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
@@ -34,6 +36,13 @@ func buildEvidenceHeavySplitStore(t *testing.T, n int) (string, []*entry.Entry) 
 			Status: entry.Stable, Origin: entry.Behavior,
 			Text: "Synthetic entry " + itoa(i), First: "2026-12-01", Last: "2026-12-20",
 			Count: 3, Evidence: ev,
+			ActiveDays: []string{"2026-12-01", "2026-12-20"},
+			Pitfall:    "Initial pitfall " + itoa(i),
+			MemberSummary: &entry.MemberSummary{
+				Resolved:          i + 1,
+				DeadMembers:       []string{"dead-" + itoa(i)},
+				ColdClaimsVersion: entry.ColdClaimsSummaryVersion,
+			},
 		})
 	}
 	return buildLazyTestSplitStore(t, ents), ents
@@ -113,38 +122,173 @@ func TestEvidenceLookupWindowStaysWithinOneBlock(t *testing.T) {
 	}
 }
 
-// TestReadThroughCacheSingleReadPerID verifies repeated page builds
-// resolve each lazy id from the unified cache after the first sidecar read.
-func TestReadThroughCacheSingleReadPerID(t *testing.T) {
-	dir, ents := buildEvidenceHeavySplitStore(t, 40)
+// TestReadThroughCacheSingleReadPerIDAllFourDomains verifies evidence,
+// member_summary, cold_fields, and quotes all share one readCache budget and
+// serve repeated reads with zero additional sidecar reads.
+func TestReadThroughCacheSingleReadPerIDAllFourDomains(t *testing.T) {
+	dir, ents := buildEvidenceHeavySplitStore(t, 20)
+	// Also write a real quotes-v3.jsonl sidecar and attach it to the store.
+	quotePath := filepath.Join(dir, QuotesSidecarFile)
+	qRef := entry.QuoteRefFor("Synthetic external quote text")
+	qRec, err := json.Marshal(QuoteRecord{K: qRef, Q: "Synthetic external quote text"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(quotePath, append(qRec, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	st := openLazyServe(t, dir)
+	st.S.AttachQuoteSidecar(quotePath)
 	state := st.S
 
-	first := make([][]entry.Evidence, len(ents))
-	for i, e := range ents {
-		first[i] = state.EntryEvidence(state.Entries[e.ID])
-		if len(first[i]) == 0 {
-			t.Fatalf("evidence missing for %s", e.ID)
+	// First pass populates all four domains through the shared cache.
+	for _, e := range ents {
+		live := state.Entries[e.ID]
+		if ev := state.EntryEvidence(live); len(ev) != 3 {
+			t.Fatalf("evidence missing for %s: len=%d", e.ID, len(ev))
+		}
+		if ms := state.MemberSummaryOf(live); ms == nil || ms.Resolved == 0 {
+			t.Fatalf("member summary missing for %s: %+v", e.ID, ms)
+		}
+		if pit, _ := state.EntryPitfallFix(live); pit == "" {
+			t.Fatalf("cold field pitfall missing for %s", e.ID)
 		}
 	}
-	readsAfterFirst := st.S.evSidecar.ReadCount()
-	if readsAfterFirst == 0 {
-		t.Fatal("expected sidecar reads on first pass")
+	if q := state.QuoteOf(entry.Evidence{QuoteRef: qRef}); q != "Synthetic external quote text" {
+		t.Fatalf("quote lookup = %q, want synthetic quote", q)
 	}
 
-	for i, e := range ents {
-		got := state.EntryEvidence(state.Entries[e.ID])
-		if !reflect.DeepEqual(got, first[i]) {
+	evReads1 := state.evSidecar.ReadCount()
+	msReads1 := state.msSidecar.ReadCount()
+	hotReads1 := state.hotSidecar.ReadCount()
+	if evReads1 == 0 || msReads1 == 0 || hotReads1 == 0 {
+		t.Fatalf("expected sidecar reads on first pass: ev=%d ms=%d hot=%d", evReads1, msReads1, hotReads1)
+	}
+	hitsBefore := state.ServeReadCacheStats().Hits
+
+	// Second pass must hit the shared readCache for all four domains with zero extra sidecar reads.
+	for _, e := range ents {
+		live := state.Entries[e.ID]
+		if ev := state.EntryEvidence(live); len(ev) != 3 {
 			t.Fatalf("cached evidence mismatch for %s", e.ID)
 		}
+		if ms := state.MemberSummaryOf(live); ms == nil || ms.Resolved == 0 {
+			t.Fatalf("cached member summary mismatch for %s", e.ID)
+		}
+		if pit, _ := state.EntryPitfallFix(live); pit == "" {
+			t.Fatalf("cached cold field mismatch for %s", e.ID)
+		}
 	}
-	if readsAfterSecond := st.S.evSidecar.ReadCount(); readsAfterSecond != readsAfterFirst {
-		t.Fatalf("second pass added %d sidecar reads (total %d -> %d)",
-			readsAfterSecond-readsAfterFirst, readsAfterFirst, readsAfterSecond)
+	if q := state.QuoteOf(entry.Evidence{QuoteRef: qRef}); q != "Synthetic external quote text" {
+		t.Fatalf("cached quote mismatch: %q", q)
+	}
+
+	if state.evSidecar.ReadCount() != evReads1 {
+		t.Fatalf("evidence second pass added reads: %d -> %d", evReads1, state.evSidecar.ReadCount())
+	}
+	if state.msSidecar.ReadCount() != msReads1 {
+		t.Fatalf("member summary second pass added reads: %d -> %d", msReads1, state.msSidecar.ReadCount())
+	}
+	if state.hotSidecar.ReadCount() != hotReads1 {
+		t.Fatalf("hot cold-fields second pass added reads: %d -> %d", hotReads1, state.hotSidecar.ReadCount())
 	}
 	stats := state.ServeReadCacheStats()
-	if stats.Bytes <= 0 || stats.Bytes > ServeReadCacheMaxBytes {
-		t.Fatalf("cache bytes out of range: %+v", stats)
+	if stats.Hits <= hitsBefore || stats.Bytes <= 0 || stats.Bytes > ServeReadCacheMaxBytes {
+		t.Fatalf("unexpected shared cache stats: %+v", stats)
+	}
+}
+
+// TestSameGenAppendEvictsReadCacheForAllSidecars verifies that updating or
+// deleting entries via real Save() same-generation appends evicts stale entries
+// from the shared readCache across evidence, hot (cold_fields), and member_summary.
+func TestSameGenAppendEvictsReadCacheForAllSidecars(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 12)
+	st := openLazyServe(t, dir)
+
+	idUpdate := "synth-ev-1"
+	idDelete := "synth-ev-2"
+
+	// Warm the shared readCache on the initial published snapshot.
+	st.Lock()
+	snap1 := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	if ev := snap1.EntryEvidence(snap1.Entries[idUpdate]); len(ev) != 3 {
+		t.Fatalf("initial evidence len = %d, want 3", len(ev))
+	}
+	if ms := snap1.MemberSummaryOf(snap1.Entries[idUpdate]); ms == nil || ms.Resolved != 2 {
+		t.Fatalf("initial member summary = %+v", ms)
+	}
+	if pit, _ := snap1.EntryPitfallFix(snap1.Entries[idUpdate]); pit != "Initial pitfall 1" {
+		t.Fatalf("initial pitfall = %q", pit)
+	}
+	if ev := snap1.EntryEvidence(snap1.Entries[idDelete]); len(ev) != 3 {
+		t.Fatalf("initial delete-target evidence len = %d, want 3", len(ev))
+	}
+
+	evGenBefore := st.S.evSidecar.currentGen()
+	hotGenBefore := st.S.hotSidecar.currentGen()
+	msGenBefore := st.S.msSidecar.currentGen()
+
+	// Mutate one entry and delete another, then Save() (same-generation append).
+	st.Lock()
+	e := st.MutateEntry(idUpdate)
+	e.Evidence = append(e.Evidence, entry.Evidence{
+		Source: entry.SrcChat, Ref: "chats/updated", Day: "2026-12-25", N: 9,
+		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
+		Quote: "Updated evidence row",
+	})
+	e.Pitfall = "Updated pitfall 1"
+	e.MemberSummary = &entry.MemberSummary{
+		Resolved:          99,
+		DeadMembers:       []string{"dead-updated"},
+		ColdClaimsVersion: entry.ColdClaimsSummaryVersion,
+	}
+	delete(st.S.Entries, idDelete)
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("Save after mutate/delete: %v", err)
+	}
+	// Dehydrate and publish a fresh snapshot sharing the same readCache.
+	snap2 := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	// Confirm the test exercised same-generation append (no compaction).
+	if st.S.evSidecar.currentGen() != evGenBefore ||
+		st.S.hotSidecar.currentGen() != hotGenBefore ||
+		st.S.msSidecar.currentGen() != msGenBefore {
+		t.Fatalf("expected same-gen append; gens ev=%d->%d hot=%d->%d ms=%d->%d",
+			evGenBefore, st.S.evSidecar.currentGen(),
+			hotGenBefore, st.S.hotSidecar.currentGen(),
+			msGenBefore, st.S.msSidecar.currentGen())
+	}
+
+	// The updated entry must not serve stale cached values from the shared readCache.
+	if _, ok := snap2.readCacheGet(ReadCacheEvidence, evGenBefore, idUpdate); ok {
+		t.Fatal("stale evidence cache entry survived same-gen append")
+	}
+	if _, ok := snap2.readCacheGet(ReadCacheColdFields, hotGenBefore, idUpdate); ok {
+		t.Fatal("stale cold_fields cache entry survived same-gen append")
+	}
+	if _, ok := snap2.readCacheGet(ReadCacheMemberSummary, msGenBefore, idUpdate); ok {
+		t.Fatal("stale member_summary cache entry survived same-gen append")
+	}
+	if _, ok := snap2.readCacheGet(ReadCacheEvidence, evGenBefore, idDelete); ok {
+		t.Fatal("deleted entry evidence cache survived same-gen append")
+	}
+
+	// Reading through the fresh snapshot returns the updated data on disk.
+	gotEv := snap2.EntryEvidence(snap2.Entries[idUpdate])
+	if len(gotEv) != 4 || gotEv[3].Quote != "Updated evidence row" {
+		t.Fatalf("updated evidence mismatch: %+v", gotEv)
+	}
+	gotMS := snap2.MemberSummaryOf(snap2.Entries[idUpdate])
+	if gotMS == nil || gotMS.Resolved != 99 {
+		t.Fatalf("updated member summary mismatch: %+v", gotMS)
+	}
+	if gotPit, _ := snap2.EntryPitfallFix(snap2.Entries[idUpdate]); gotPit != "Updated pitfall 1" {
+		t.Fatalf("updated pitfall = %q, want Updated pitfall 1", gotPit)
 	}
 }
 
@@ -169,12 +313,17 @@ func TestAcquireServeTransientNeverStreamsWholeFiles(t *testing.T) {
 	release()
 }
 
-// TestEvidencePersistentFDAndIncrementalTail verifies point lookups
-// reuse one reader fd, and an appended tail record is picked up incrementally
-// without reopening the fd or dropping sparse state.
+// TestEvidencePersistentFDAndIncrementalTail verifies point lookups reuse one
+// reader fd, real same-generation appends fold new tail bytes without reopening
+// the fd, and Store.Close releases the persistent fd.
 func TestEvidencePersistentFDAndIncrementalTail(t *testing.T) {
 	dir, ents := buildEvidenceHeavySplitStore(t, 10)
-	st := openLazyServe(t, dir)
+	st, err := OpenWithOptions(dir, OpenOptions{
+		LazyEvidence: true, LazyLedgers: true, LazyMemberSummary: true, SlimServeEntries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	es := st.S.evSidecar
 	if _, _, err := es.lookup(ents[0].ID); err != nil {
 		t.Fatal(err)
@@ -187,41 +336,29 @@ func TestEvidencePersistentFDAndIncrementalTail(t *testing.T) {
 		t.Fatal("persistent reader fd missing")
 	}
 
-	// Append a new committed record, mimicking the writer path.
+	// Real write through Store.Save appends a new record to the same generation.
 	newID := "synth-ev-tail-new"
-	rec := evidenceRecord{ID: newID, Ev: []entry.Evidence{{
-		Source: entry.SrcChat, Ref: "chats/tail-new", Day: "2026-12-25", N: 1,
-		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "tail quote",
-	}}}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		t.Fatal(err)
+	st.Lock()
+	st.PutNewEntry(&entry.Entry{
+		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Type: "rule",
+		Status: entry.Stable, Origin: entry.Behavior,
+		Text: "Appended tail entry", First: "2026-12-25", Last: "2026-12-25", Count: 2,
+		ActiveDays: []string{"2026-12-25"},
+		Pitfall:    "Appended pitfall",
+		Evidence: []entry.Evidence{
+			{Source: entry.SrcChat, Ref: "chats/tail-1", Day: "2026-12-25", N: 1, Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "tail quote 1"},
+			{Source: entry.SrcChat, Ref: "chats/tail-2", Day: "2026-12-25", N: 2, Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "tail quote 2"},
+		},
+		MemberSummary: &entry.MemberSummary{Resolved: 7, ColdClaimsVersion: entry.ColdClaimsSummaryVersion},
+	})
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("Save new tail entry: %v", err)
 	}
-	line = append(line, '\n')
-	path := evidenceGenPath(dir, es.gen)
-	es.ioMu.Lock()
-	wf, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		es.ioMu.Unlock()
-		t.Fatal(err)
-	}
-	if _, err := wf.Write(line); err != nil {
-		_ = wf.Close()
-		es.ioMu.Unlock()
-		t.Fatal(err)
-	}
-	if err := wf.Sync(); err != nil {
-		_ = wf.Close()
-		es.ioMu.Unlock()
-		t.Fatal(err)
-	}
-	_ = wf.Close()
-	es.size += int64(len(line))
-	es.records++
-	es.ioMu.Unlock()
+	st.Unlock()
 
 	got, ok, err := es.lookup(newID)
-	if err != nil || !ok || len(got) != 1 {
+	if err != nil || !ok || len(got) != 2 {
 		t.Fatalf("incremental tail lookup ok=%v len=%d err=%v", ok, len(got), err)
 	}
 	if es.OpenCount() != opens {
@@ -230,42 +367,140 @@ func TestEvidencePersistentFDAndIncrementalTail(t *testing.T) {
 	if es.dataFile == nil {
 		t.Fatal("reader fd dropped after incremental scan")
 	}
+
+	// Store.Close must close evidenceSidecar's persistent reader fd.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Store.Close: %v", err)
+	}
+	es.lazyMu.Lock()
+	closedFD := es.dataFile == nil
+	es.lazyMu.Unlock()
+	if !closedFD {
+		t.Fatal("Store.Close left evidenceSidecar.dataFile open")
+	}
 }
 
-// TestEntrySidecarsKeepFDAndBlocksAcrossTailDirty verifies the same incremental
-// reset contract for hot-entry and member-summary sidecars.
-func TestEntrySidecarsKeepFDAndBlocksAcrossTailDirty(t *testing.T) {
+// TestEntrySidecarsKeepFDAndReadRealAppendedTail verifies hot-entry and
+// member-summary sidecars retain their persistent reader fds across a real
+// Save() append and incrementally read back the newly appended records.
+func TestEntrySidecarsKeepFDAndReadRealAppendedTail(t *testing.T) {
 	dir, ents := buildEvidenceHeavySplitStore(t, 10)
 	st := openLazyServe(t, dir)
 
 	hs := st.S.hotSidecar
+	ms := st.S.msSidecar
 	if _, _, err := hs.lookup(ents[0].ID); err != nil {
 		t.Fatalf("hot lookup: %v", err)
 	}
-	if hs.dataFile == nil || len(hs.blocks) == 0 {
-		t.Fatal("hot reader fd or blocks missing")
-	}
-	hotFD := hs.dataFile
-	hotOpens := hs.OpenCount()
-	hs.markTailDirtyLocked()
-	if hs.dataFile != hotFD || hs.OpenCount() != hotOpens {
-		t.Fatal("hot sidecar reopened or replaced fd on tail dirty")
-	}
-
-	ms := st.S.msSidecar
-	if ms == nil {
-		t.Fatal("member-summary sidecar missing")
-	}
-	if _, _, err := ms.lookup("synth-ms-missing"); err != nil {
+	if _, _, err := ms.lookup(ents[0].ID); err != nil {
 		t.Fatalf("ms lookup: %v", err)
 	}
-	if ms.dataFile == nil {
-		t.Fatal("ms reader fd missing after lookup")
+	if hs.dataFile == nil || len(hs.blocks) == 0 || ms.dataFile == nil {
+		t.Fatal("sidecar reader fds or blocks missing")
 	}
-	msFD := ms.dataFile
+	hotOpens := hs.OpenCount()
 	msOpens := ms.OpenCount()
-	ms.markTailDirtyLocked()
-	if ms.dataFile != msFD || ms.OpenCount() != msOpens {
-		t.Fatal("member-summary sidecar reopened or replaced fd on tail dirty")
+
+	// Real Save() appends a new entry to both hot and member-summary sidecars.
+	newID := "synth-entry-tail-real"
+	st.Lock()
+	st.PutNewEntry(&entry.Entry{
+		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Type: "rule",
+		Status: entry.Stable, Origin: entry.Behavior,
+		Text: "Real appended entry", First: "2026-12-25", Last: "2026-12-25", Count: 1,
+		Pitfall:       "Real tail pitfall",
+		MemberSummary: &entry.MemberSummary{Resolved: 42, ColdClaimsVersion: entry.ColdClaimsSummaryVersion},
+	})
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("Save: %v", err)
+	}
+	st.Unlock()
+
+	gotHot, ok, err := hs.lookup(newID)
+	if err != nil || !ok || gotHot == nil || gotHot.Pitfall != "Real tail pitfall" {
+		t.Fatalf("hot incremental tail lookup failed: got=%+v ok=%v err=%v", gotHot, ok, err)
+	}
+	gotMS, ok, err := ms.lookup(newID)
+	if err != nil || !ok || gotMS == nil || gotMS.Resolved != 42 {
+		t.Fatalf("ms incremental tail lookup failed: got=%+v ok=%v err=%v", gotMS, ok, err)
+	}
+	if hs.OpenCount() != hotOpens {
+		t.Fatalf("hot sidecar reopened fd on append: %d -> %d", hotOpens, hs.OpenCount())
+	}
+	if ms.OpenCount() != msOpens {
+		t.Fatalf("ms sidecar reopened fd on append: %d -> %d", msOpens, ms.OpenCount())
+	}
+}
+
+// TestSidecarTailScanPartialLineDoesNotAdvancePastParsed verifies that when an
+// incomplete (non-newline-terminated) tail fragment is encountered, tailScanned
+// advances only to the end of the last complete line and picks up the line once
+// completed.
+func TestSidecarTailScanPartialLineDoesNotAdvancePastParsed(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 4)
+	st := openLazyServe(t, dir)
+	es := st.S.evSidecar
+	if err := es.ensureLazy(); err != nil {
+		t.Fatal(err)
+	}
+
+	fullRec := evidenceRecord{
+		ID: "synth-partial-id",
+		Ev: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/p", Day: "2026-12-25", N: 1, Who: entry.WhoSelf, Role: "user", Quote: "completed quote"}},
+	}
+	line, err := json.Marshal(fullRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line = append(line, '\n')
+	half := len(line) / 2
+
+	path := evidenceGenPath(dir, es.gen)
+	es.ioMu.Lock()
+	baseSize := es.size
+	wf, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		es.ioMu.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := wf.Write(line[:half]); err != nil {
+		_ = wf.Close()
+		es.ioMu.Unlock()
+		t.Fatal(err)
+	}
+	_ = wf.Close()
+	es.size = baseSize + int64(half)
+	es.ioMu.Unlock()
+
+	if _, ok, err := es.lookup("synth-partial-id"); err != nil || ok {
+		t.Fatalf("partial line lookup ok=%v err=%v, want false, nil", ok, err)
+	}
+	es.lazyMu.Lock()
+	scannedAfterHalf := es.tailScanned
+	es.lazyMu.Unlock()
+	if scannedAfterHalf != baseSize {
+		t.Fatalf("tailScanned advanced past partial line: got %d, want %d", scannedAfterHalf, baseSize)
+	}
+
+	// Write the second half including '\n'; the next lookup must now parse the full line.
+	es.ioMu.Lock()
+	wf, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		es.ioMu.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := wf.Write(line[half:]); err != nil {
+		_ = wf.Close()
+		es.ioMu.Unlock()
+		t.Fatal(err)
+	}
+	_ = wf.Close()
+	es.size = baseSize + int64(len(line))
+	es.ioMu.Unlock()
+
+	got, ok, err := es.lookup("synth-partial-id")
+	if err != nil || !ok || len(got) != 1 || got[0].Quote != "completed quote" {
+		t.Fatalf("completed line lookup failed: got=%+v ok=%v err=%v", got, ok, err)
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -996,6 +997,9 @@ type splitRuntime struct {
 	// graphPtr and graphRev are the sealed graph (and its revision) the graph file was last written from.
 	graphPtr *Graph
 	graphRev uint64
+	// kbProjectsNeedsRebuild is set when startup degraded a missing or corrupt
+	// ledger/kb-projects.json to empty so the first refresh rebuilds it.
+	kbProjectsNeedsRebuild bool
 }
 
 func newSplitRuntime(dir string) *splitRuntime {
@@ -1238,6 +1242,14 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 		}
 		b, err := os.ReadFile(splitPath(dir, d.file))
 		if err != nil {
+			if d.file == LedgerKBProjectsFile && opts.manifestPath == "" {
+				log.Printf("enkeep-memory: state split: %s unavailable (%v); degrading to empty and scheduling rebuild", d.file, err)
+				if st.Exits != nil {
+					st.Exits.Projects = nil
+				}
+				rt.kbProjectsNeedsRebuild = true
+				continue
+			}
 			return nil, fmt.Errorf("state split: %s: %w", d.file, err)
 		}
 		if d.file == LedgerRunsIndexFile && opts.lazyLedgers {
@@ -1252,6 +1264,14 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 			}
 		} else {
 			if err := d.decode(b, st, dir); err != nil {
+				if d.file == LedgerKBProjectsFile && opts.manifestPath == "" {
+					log.Printf("enkeep-memory: state split: %s corrupt (%v); degrading to empty and scheduling rebuild", d.file, err)
+					if st.Exits != nil {
+						st.Exits.Projects = nil
+					}
+					rt.kbProjectsNeedsRebuild = true
+					continue
+				}
 				return nil, fmt.Errorf("state split: %s: %w", d.file, err)
 			}
 		}
@@ -1400,7 +1420,7 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 	if st.transient == nil {
 		st.transient = &serveTransientCache{}
 	}
-	st.ensureReadCache()
+	st.ensureReadCacheLocked()
 	st.wireReadCacheToSidecars()
 	st.MinReaderVersion = mark.BaseMinReaderVersion
 	st.splitMark = nil
@@ -1937,7 +1957,7 @@ func (rt *splitRuntime) writeSidecarsToManifestCtx(ctx context.Context, p *SaveS
 			}
 			if dom.file == LedgerKBProjectsFile {
 				if p.st.stagedKBCache != nil {
-					b = mergeKBProjectsCache(b, p.st.stagedKBCache)
+					b = mergeKBProjectsCachePreservingUnchanged(rt.dir, b, p.st.stagedKBCache)
 				} else {
 					b = preserveKBProjectsCacheOnSave(rt.dir, b)
 				}
@@ -1974,8 +1994,11 @@ func (rt *splitRuntime) writeSidecarsToManifestCtx(ctx context.Context, p *SaveS
 					return false, fmt.Errorf("state split: write %s: %w", dom.file, err)
 				}
 			}
-			if dom.file == LedgerKBProjectsFile && p.st.stagedKBCache != nil && upgradeStaged == nil {
-				p.st.stagedKBCache = nil // written (or already identical): Stage 5 consumed it
+			if dom.file == LedgerKBProjectsFile && upgradeStaged == nil {
+				if p.st.stagedKBCache != nil {
+					p.st.stagedKBCache = nil // written (or already identical): Stage 5 consumed it
+				}
+				p.st.kbNeedsRebuild.Store(false)
 			}
 			if c {
 				changed = true
@@ -2486,6 +2509,9 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 		if upgrading {
 			_ = os.Remove(pending)
 			_ = os.Remove(pendingMan)
+			if rt.ev != nil && rt.ev != prevRT.ev {
+				_ = rt.ev.Close()
+			}
 			if rt.hot != nil {
 				_ = rt.hot.Close()
 			}
@@ -2674,7 +2700,7 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	if s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
-	s.S.ensureReadCache()
+	s.S.ensureReadCacheLocked()
 	s.S.wireReadCacheToSidecars()
 	if !upgrading {
 		s.initLedgerSlotsLocked(rt, false)
@@ -3126,6 +3152,9 @@ func RehydrateSplitWithOptions(dir string, opts SplitRehydrateOptions) (*SplitRe
 	}
 	_ = SyncDir(dir)
 	if rt != nil {
+		if rt.ev != nil {
+			_ = rt.ev.Close()
+		}
 		if rt.hot != nil {
 			_ = rt.hot.Close()
 		}

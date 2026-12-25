@@ -196,3 +196,30 @@ func TestRunPostBuildScavengeInvokesConvergence(t *testing.T) {
 		t.Fatalf("timer-driven post-build pass did not converge: %d MiB", got/MiB)
 	}
 }
+
+// TestReclaimCriticalAndPostBuildScavengeRaceSafe exercises concurrent updates
+// to reclaimGCFn alongside ReclaimCritical and defaultPostBuildScavenge under -race.
+func TestReclaimCriticalAndPostBuildScavengeRaceSafe(t *testing.T) {
+	const soft = 512 * MiB
+	const base = 256 * MiB
+	stagePolicyGlobals(t, soft, base, uint64(220*MiB), uint64(18*MiB))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 40; i++ {
+			mu.Lock()
+			if i%2 == 0 {
+				reclaimGCFn = func() (uint64, uint64) { return uint64(220 * MiB), uint64(18 * MiB) }
+			} else {
+				reclaimGCFn = func() (uint64, uint64) { return uint64(230 * MiB), uint64(18 * MiB) }
+			}
+			mu.Unlock()
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		ReclaimCritical("race:commit")
+		defaultPostBuildScavenge("race:pool")
+	}
+	<-done
+}

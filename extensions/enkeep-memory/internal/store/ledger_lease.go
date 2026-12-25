@@ -841,7 +841,7 @@ func (s *Store) bindSplitSidecarsLocked() {
 	if (hot != nil || ms != nil) && s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
-	s.S.ensureReadCache()
+	s.S.ensureReadCacheLocked()
 	s.S.wireReadCacheToSidecars()
 }
 
@@ -1380,6 +1380,9 @@ func LoadReadOnlyLedgers(dir string, base *State, domains ...LedgerDomain) (*Sta
 		}
 		if dom == LedgerDomainGraph && out.Graph != nil {
 			out.Graph.init()
+		}
+		if dom == LedgerDomainProposals {
+			out.proposalsSlimmed = false
 		}
 	}
 	return &out, nil

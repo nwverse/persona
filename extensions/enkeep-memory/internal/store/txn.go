@@ -296,6 +296,7 @@ func (s *Store) ReloadFromDiskLocked() error {
 	}
 	fresh.replayHistoryStageLocked()
 	fresh.S.quotes = s.quoteSidecar
+	fresh.S.wireReadCacheToSidecars()
 	s.S = fresh.S
 	if s.publishedGen > 0 {
 		// The state read is shared with no snapshot yet: its domains may be changed in place until the next
@@ -311,6 +312,9 @@ func (s *Store) ReloadFromDiskLocked() error {
 	s.histStageMu.Unlock()
 	s.saveMu.Lock()
 	if s.split != nil {
+		if s.split.ev != nil {
+			_ = s.split.ev.Close()
+		}
 		if s.split.hot != nil {
 			_ = s.split.hot.Close()
 		}
@@ -320,6 +324,7 @@ func (s *Store) ReloadFromDiskLocked() error {
 	}
 	s.split = fresh.split
 	s.splitOn.Store(fresh.split != nil)
+	s.kbNeedsRebuild.Store(fresh.kbNeedsRebuild.Load())
 	if fresh.saveSeq > s.saveSeq {
 		s.saveSeq = fresh.saveSeq
 	}

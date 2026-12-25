@@ -524,6 +524,9 @@ type State struct {
 
 	// readOnlyProjection is set on immutable CoW snapshots returned by Store.ReadProjection.
 	readOnlyProjection bool
+	// proposalsSlimmed is set on serving projections where proposals were cleared
+	// or stripped to lightweight display summaries without Change/Detail/Evidence/ApplyLog.
+	proposalsSlimmed bool
 	// typeRenames lazily caches per-facet TypeDef rename maps on this State
 	// instance (pointer keeps State value-copyable; GC'd with State).
 	typeRenames *typeRenameCache
@@ -556,6 +559,12 @@ type State struct {
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.
 func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
+}
+
+// ProposalsSlimmed reports whether s is a serving projection whose Proposals
+// were cleared or reduced to lightweight display summaries without full payloads.
+func (s *State) ProposalsSlimmed() bool {
+	return s != nil && s.proposalsSlimmed
 }
 
 // AttachQuoteSidecar attaches a read-only QuoteSidecar at path to s (used by offline loaders so QuoteOf resolves
@@ -811,19 +820,9 @@ type Store struct {
 	stateFileBytes atomic.Int64
 	// stagedKBCache is the daily pass's project-cache update, consumed once by the Stage 5 ledger write.
 	// Guarded by saveMu, like split.
-	stagedKBCache *KBProjectsCache
-	// Coalescing state for out-of-band ledger/kb-projects.json cache updates.
-	// kbMu guards the pending payload/timer; the actual file write and split
-	// manifest row update run under saveMu. kbWindow <= 0 means every accepted
-	// update is written immediately (default/test behaviour).
-	kbMu            sync.Mutex
-	kbWindow        time.Duration
-	kbDirty         bool
-	kbPending       []byte
-	kbPendingN      int
-	kbLastCanonical []byte
-	kbTimer         *time.Timer
-	kbWrites        atomic.Int64
+	stagedKBCache  *KBProjectsCache
+	kbNeedsRebuild atomic.Bool
+	kbWrites       atomic.Int64
 	// evidenceScrubSeq counts scrubs (forgotten sources, redacted secrets): the next split save compacts the evidence
 	// sidecar so no superseded record keeps what was removed.
 	evidenceScrubSeq atomic.Uint64
@@ -966,7 +965,7 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	}
 	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
 	st.S.quotes = st.quoteSidecar
-	st.S.ensureReadCache()
+	st.S.ensureReadCacheLocked()
 	st.S.wireReadCacheToSidecars()
 	if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
 		st.liveDelta = ld
@@ -1038,6 +1037,7 @@ func (s *Store) loadStateLocked() error {
 			s.saveSeq = rt.man.Seq
 		}
 		s.splitOn.Store(true)
+		s.kbNeedsRebuild.Store(rt.kbProjectsNeedsRebuild)
 		s.initLedgerSlotsLocked(rt, s.openOpts.LazyLedgers)
 		// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
 		// one behind (it may hold what a forget removed): delete it now.
@@ -1051,6 +1051,7 @@ func (s *Store) loadStateLocked() error {
 	} else {
 		s.split = nil
 		s.splitOn.Store(false)
+		s.kbNeedsRebuild.Store(false)
 		s.initLedgerSlotsLocked(nil, false)
 		// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
 		// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
@@ -1264,18 +1265,17 @@ func (s *State) Clone(now time.Time) (*State, error) {
 func (s *Store) Lock()   { s.mu.Lock() }
 func (s *Store) Unlock() { s.mu.Unlock() }
 
-// Close releases any long-lived sidecar file handles held by the store (such as QuoteSidecar and entries sidecars).
+// Close releases any long-lived sidecar file handles held by the store (such as QuoteSidecar and entries/evidence sidecars).
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
 	var firstErr error
 	s.saveMu.Lock()
-	// Persist any coalesced project-cache update before releasing sidecars.
-	if err := s.flushKBProjectsLocked(); err != nil && firstErr == nil {
-		firstErr = err
-	}
 	if s.split != nil {
+		if s.split.ev != nil {
+			_ = s.split.ev.Close()
+		}
 		if s.split.hot != nil {
 			_ = s.split.hot.Close()
 		}

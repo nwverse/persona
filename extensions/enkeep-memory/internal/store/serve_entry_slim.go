@@ -278,7 +278,7 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 	if len(missing) == 0 {
 		return
 	}
-	batch, err := s.evSidecar.lookupBatch(missing)
+	batch, batchGen, err := s.evSidecar.lookupBatchWithGen(missing)
 	if err != nil {
 		log.Printf("enkeep-memory: evidence sidecar prefetch batch (%d ids) failed: %v", len(missing), err)
 	}
@@ -286,7 +286,7 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 		return
 	}
 	for id, ev := range batch {
-		s.readCachePut(ReadCacheEvidence, gen, id, ev[:len(ev):len(ev)])
+		s.readCachePut(ReadCacheEvidence, batchGen, id, ev[:len(ev):len(ev)])
 	}
 }
 
@@ -340,11 +340,11 @@ func (s *State) MemberSummaryOf(e *entry.Entry) *entry.MemberSummary {
 			return ms
 		}
 	}
-	ms, ok, err := s.msSidecar.lookup(e.ID)
+	ms, gen, ok, err := s.msSidecar.lookupWithGen(e.ID)
 	if err != nil || !ok {
 		return nil
 	}
-	s.readCachePut(ReadCacheMemberSummary, s.msSidecar.currentGen(), e.ID, ms)
+	s.readCachePut(ReadCacheMemberSummary, gen, e.ID, ms)
 	return ms
 }
 
@@ -434,12 +434,12 @@ func (s *State) lookupColdFields(e *entry.Entry) (coldEntryFields, bool) {
 			return f, true
 		}
 	}
-	diskE, ok, err := s.hotSidecar.lookup(e.ID)
+	diskE, gen, ok, err := s.hotSidecar.lookupWithGen(e.ID)
 	if err != nil || !ok || diskE == nil {
 		return coldEntryFields{}, false
 	}
 	f := projectColdEntryFields(diskE)
-	s.readCachePut(ReadCacheColdFields, s.hotSidecar.currentGen(), e.ID, f)
+	s.readCachePut(ReadCacheColdFields, gen, e.ID, f)
 	return f, true
 }
 

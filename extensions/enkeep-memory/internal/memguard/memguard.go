@@ -1069,8 +1069,8 @@ func Reclaim(phase string) bool {
 // Reclaim calls remain cooldown-protected. It does not advance the ordinary
 // reclaim timestamp, so the cooldown guard for routine calls is unchanged.
 func ReclaimCritical(phase string) bool {
-	rfn := reclaimGCFn
 	mu.Lock()
+	rfn := reclaimGCFn
 	if rfn == nil {
 		rfn = defaultReclaimAndSample
 	}
@@ -1082,8 +1082,8 @@ func ReclaimCritical(phase string) bool {
 }
 
 func defaultPostBuildScavenge(phase string) {
-	rfn := reclaimGCFn
 	mu.Lock()
+	rfn := reclaimGCFn
 	if rfn == nil {
 		rfn = defaultReclaimAndSample
 	}

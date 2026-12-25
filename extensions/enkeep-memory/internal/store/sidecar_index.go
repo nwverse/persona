@@ -601,10 +601,9 @@ type QuoteSidecar struct {
 	lru quoteLRU
 
 	// readCache optionally routes decoded quote values through the shared
-	// byte-bounded read-through budget. When attached, the local entry LRU
-	// stays as a tiny staging structure but no longer holds the hot working
-	// set independently.
-	readCache *serveReadCache
+	// byte-bounded read-through budget. Stored atomically so cache wiring never
+	// races with concurrent quote lookups.
+	readCache atomic.Pointer[serveReadCache]
 
 	redMu     sync.RWMutex
 	redLoaded bool
@@ -616,9 +615,7 @@ func (qs *QuoteSidecar) attachReadCache(c *serveReadCache) {
 	if qs == nil || c == nil {
 		return
 	}
-	qs.mu.Lock()
-	qs.readCache = c
-	qs.mu.Unlock()
+	qs.readCache.Store(c)
 }
 
 // NewQuoteSidecar creates a QuoteSidecar backed by path (quotes-v3.jsonl) and a companion
@@ -1172,12 +1169,13 @@ func (qs *QuoteSidecar) cachedQuote(ref string) (string, bool) {
 	if qs == nil || ref == "" {
 		return "", false
 	}
-	if qs.readCache != nil {
-		if v, ok := qs.readCache.get(ReadCacheQuotes, int(qs.idxGen), ref); ok {
+	if rc := qs.readCache.Load(); rc != nil {
+		if v, ok := rc.get(ReadCacheQuotes, int(qs.idxGen), ref); ok {
 			if s, ok := v.(string); ok {
 				return s, true
 			}
 		}
+		return "", false
 	}
 	return qs.lru.get(ref)
 }
@@ -1188,8 +1186,8 @@ func (qs *QuoteSidecar) cacheQuote(ref, val string) {
 	if qs == nil {
 		return
 	}
-	if qs.readCache != nil {
-		qs.readCache.put(ReadCacheQuotes, int(qs.idxGen), ref, val)
+	if rc := qs.readCache.Load(); rc != nil {
+		rc.put(ReadCacheQuotes, int(qs.idxGen), ref, val)
 		return
 	}
 	qs.lru.put(ref, val)
@@ -1207,8 +1205,8 @@ func (qs *QuoteSidecar) invalidateValueCacheLocked() {
 	qs.lru.tail = nil
 	qs.lru.curBytes = 0
 	qs.lru.mu.Unlock()
-	if qs.readCache != nil {
-		qs.readCache.resetDomain(ReadCacheQuotes)
+	if rc := qs.readCache.Load(); rc != nil {
+		rc.resetDomain(ReadCacheQuotes, int(qs.idxGen))
 	}
 }
 

@@ -222,6 +222,8 @@ func (a *app) listPage(t tr, s page) *wire.View {
 			st, done = a.readWithLedgers(store.LedgerDomainProposals)
 		case tabReports:
 			st, done = a.readWithLedgers(store.LedgerDomainApplied, store.LedgerDomainTelemetry)
+		case "fact", "practice", "knowledge":
+			st, done = a.readWithItems()
 		default:
 			st, done = a.read()
 		}
@@ -423,7 +425,7 @@ func nodeName(g *store.Graph, id string) string {
 }
 
 func (a *app) itemPage(s page) *wire.View {
-	st, done := a.read()
+	st, done := a.readWithItems()
 	defer done()
 	it := st.Items[s.Open]
 	if it == nil && a.c != nil && a.c.St != nil && a.c.St.HasItemsSidecar() {
@@ -763,7 +765,7 @@ func (a *app) today(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
 		return &wire.View{Sections: []wire.Section{{Items: []wire.Component{secondary("还没准备好")}}}}, nil
 	}
 	t := a.lang(r)
-	st, done := a.read()
+	st, done := a.readWithLedgers(store.LedgerDomainProposals)
 	defer done()
 	return a.todayCard(t, st, r.UIVersion), nil
 }

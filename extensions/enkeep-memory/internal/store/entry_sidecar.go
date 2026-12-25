@@ -348,6 +348,7 @@ type hotEntrySeen struct {
 
 type hotEntriesDiff struct {
 	lines       [][]byte
+	changedIDs  []string
 	sums        map[string][32]byte
 	seen        map[string]hotEntrySeen
 	replaced    int
@@ -388,10 +389,18 @@ type hotEntriesSidecar struct {
 	tail           map[string]entryTailLoc
 
 	// readCache is the shared byte-bounded read-through cache hub (optional in
-	// standalone tests); tailScanned tracks incremental tail progress across
-	// appends so reader fds and sparse blocks stay open.
-	readCache   *serveReadCache
+	// standalone tests), stored atomically so concurrent writers and readers
+	// never race on cache attachment; tailScanned tracks incremental tail
+	// progress across appends so reader fds and sparse blocks stay open.
+	readCache   atomic.Pointer[serveReadCache]
 	tailScanned int64
+}
+
+func (hs *hotEntriesSidecar) attachReadCache(c *serveReadCache) {
+	if hs == nil || c == nil {
+		return
+	}
+	hs.readCache.Store(c)
 }
 
 // OpenCount reports how many persistent reader fds have been opened.
@@ -480,8 +489,8 @@ func (hs *hotEntriesSidecar) lazyReset() {
 	hs.lazyMu.Lock()
 	hs.closeFilesLocked()
 	hs.lazyMu.Unlock()
-	if hs.readCache != nil {
-		hs.readCache.resetDomain(ReadCacheColdFields)
+	if rc := hs.readCache.Load(); rc != nil {
+		rc.resetDomain(ReadCacheColdFields, hs.gen)
 	}
 }
 
@@ -642,7 +651,7 @@ func (hs *hotEntriesSidecar) diffCtx(
 		linesCount int
 		linesBytes int64
 	)
-	recordLine := func(line []byte) {
+	recordLine := func(id string, line []byte) {
 		linesCount++
 		linesBytes += int64(len(line))
 		if d.mustCompact {
@@ -651,9 +660,11 @@ func (hs *hotEntriesSidecar) diffCtx(
 		if hs.wouldCompact(d.replaced, d.dels, linesCount, linesBytes) {
 			d.mustCompact = true
 			d.lines = nil
+			d.changedIDs = nil
 			return
 		}
 		d.lines = append(d.lines, line)
+		d.changedIDs = append(d.changedIDs, id)
 	}
 	for i, id := range ids {
 		if i&0xff == 0 {
@@ -684,7 +695,7 @@ func (hs *hotEntriesSidecar) diffCtx(
 			d.encoded++
 			hs.lastEncoded = d.encoded
 			d.sums[id] = sha256.Sum256(line)
-			recordLine(line)
+			recordLine(id, line)
 			continue
 		}
 		evCnt, evExt := effectiveEvidenceState(e, evLazy)
@@ -714,7 +725,7 @@ func (hs *hotEntriesSidecar) diffCtx(
 		} else if ok {
 			d.replaced++
 		}
-		recordLine(line)
+		recordLine(id, line)
 	}
 	var gone []string
 	for id := range hs.sums {
@@ -738,7 +749,7 @@ func (hs *hotEntriesSidecar) diffCtx(
 		if err != nil {
 			return nil, err
 		}
-		recordLine(line)
+		recordLine(id, line)
 	}
 	return d, nil
 }
@@ -790,7 +801,6 @@ func (hs *hotEntriesSidecar) applyCtx(
 	}
 	hs.ioMu.Lock()
 	defer hs.ioMu.Unlock()
-	hs.markTailDirtyLocked()
 	path := hotEntriesGenPath(hs.dataDir, hs.gen)
 	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
 	if err != nil {
@@ -837,6 +847,10 @@ func (hs *hotEntriesSidecar) applyCtx(
 	hs.garbage += d.replaced + d.dels
 	hs.sums = d.sums
 	hs.seen = d.seen
+	hs.markTailDirtyLocked()
+	if rc := hs.readCache.Load(); rc != nil && len(d.changedIDs) > 0 {
+		rc.evict(ReadCacheColdFields, hs.gen, d.changedIDs...)
+	}
 	return nil
 }
 
@@ -1092,19 +1106,22 @@ func (hs *hotEntriesSidecar) ensureLazyRLocked() error {
 		// Index unavailable or corrupt: scan the whole committed file into tail so lookups remain lossless.
 		scanStart = 0
 	}
+	scanned := hs.size
 	if hs.size > scanStart {
-		if err := hs.scanTailWindowLocked(df, scanStart, hs.size); err != nil {
+		var serr error
+		scanned, serr = hs.scanTailWindowLocked(df, scanStart, hs.size)
+		if serr != nil {
 			_ = df.Close()
 			if idxf != nil {
 				_ = idxf.Close()
 			}
-			return err
+			return serr
 		}
 	}
 	hs.dataFile = df
 	hs.idxFile = idxf
 	hs.blocks = blocks
-	hs.tailScanned = hs.size
+	hs.tailScanned = scanned
 	hs.lazyErr = nil
 	hs.lazyReady = true
 	return nil
@@ -1123,16 +1140,18 @@ func (hs *hotEntriesSidecar) scanTailIncrementalLocked() error {
 	if start < hs.sortedBytes {
 		start = hs.sortedBytes
 	}
-	if err := hs.scanTailWindowLocked(hs.dataFile, start, hs.size); err != nil {
+	off, err := hs.scanTailWindowLocked(hs.dataFile, start, hs.size)
+	if err != nil {
 		return err
 	}
-	hs.tailScanned = hs.size
+	hs.tailScanned = off
 	return nil
 }
 
-// scanTailWindowLocked parses record heads in [start,end) and upserts tail
-// locations. It does not close f. Caller holds lazyMu.
-func (hs *hotEntriesSidecar) scanTailWindowLocked(f *os.File, start, end int64) error {
+// scanTailWindowLocked parses complete newline-terminated record heads in [start,end)
+// and returns the offset immediately after the last complete line parsed.
+// It does not close f. Caller holds lazyMu.
+func (hs *hotEntriesSidecar) scanTailWindowLocked(f *os.File, start, end int64) (int64, error) {
 	if hs.tail == nil {
 		hs.tail = map[string]entryTailLoc{}
 	}
@@ -1152,25 +1171,31 @@ func (hs *hotEntriesSidecar) scanTailWindowLocked(f *os.File, start, end int64) 
 		}
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
-				return rerr
+				return off, rerr
 			}
 			break
 		}
 	}
-	return nil
+	return off, nil
 }
 
 func (hs *hotEntriesSidecar) lookup(id string) (*entry.Entry, bool, error) {
+	e, _, ok, err := hs.lookupWithGen(id)
+	return e, ok, err
+}
+
+func (hs *hotEntriesSidecar) lookupWithGen(id string) (*entry.Entry, int, bool, error) {
 	if hs == nil || id == "" {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	hs.ioMu.RLock()
 	defer hs.ioMu.RUnlock()
 	if hs.gen <= 0 {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	hs.reads.Add(1)
-	return hs.lookupRLocked(id)
+	e, ok, err := hs.lookupRLocked(id)
+	return e, hs.gen, ok, err
 }
 
 func (hs *hotEntriesSidecar) lookupNoCount(id string) (*entry.Entry, bool, error) {
@@ -1253,6 +1278,7 @@ type memberSummarySeen struct {
 
 type memberSummaryDiff struct {
 	lines       [][]byte
+	changedIDs  []string
 	sums        map[string][32]byte
 	seen        map[string]memberSummarySeen
 	replaced    int
@@ -1293,10 +1319,18 @@ type memberSummarySidecar struct {
 	tail           map[string]entryTailLoc
 
 	// readCache is the shared byte-bounded read-through cache hub (optional in
-	// standalone tests); tailScanned tracks incremental tail progress across
-	// appends so reader fds and sparse blocks stay open.
-	readCache   *serveReadCache
+	// standalone tests), stored atomically so concurrent writers and readers
+	// never race on cache attachment; tailScanned tracks incremental tail
+	// progress across appends so reader fds and sparse blocks stay open.
+	readCache   atomic.Pointer[serveReadCache]
 	tailScanned int64
+}
+
+func (ms *memberSummarySidecar) attachReadCache(c *serveReadCache) {
+	if ms == nil || c == nil {
+		return
+	}
+	ms.readCache.Store(c)
 }
 
 // OpenCount reports how many persistent reader fds have been opened.
@@ -1384,8 +1418,8 @@ func (ms *memberSummarySidecar) lazyReset() {
 	ms.lazyMu.Lock()
 	ms.closeFilesLocked()
 	ms.lazyMu.Unlock()
-	if ms.readCache != nil {
-		ms.readCache.resetDomain(ReadCacheMemberSummary)
+	if rc := ms.readCache.Load(); rc != nil {
+		rc.resetDomain(ReadCacheMemberSummary, ms.gen)
 	}
 }
 
@@ -1534,7 +1568,7 @@ func (ms *memberSummarySidecar) diffCtx(
 		linesCount int
 		linesBytes int64
 	)
-	recordLine := func(line []byte) {
+	recordLine := func(id string, line []byte) {
 		linesCount++
 		linesBytes += int64(len(line))
 		if d.mustCompact {
@@ -1543,9 +1577,11 @@ func (ms *memberSummarySidecar) diffCtx(
 		if ms.wouldCompact(d.replaced, d.dels, linesCount, linesBytes) {
 			d.mustCompact = true
 			d.lines = nil
+			d.changedIDs = nil
 			return
 		}
 		d.lines = append(d.lines, line)
+		d.changedIDs = append(d.changedIDs, id)
 	}
 	for i, id := range ids {
 		if i&0xff == 0 {
@@ -1574,7 +1610,7 @@ func (ms *memberSummarySidecar) diffCtx(
 			d.encoded++
 			ms.lastEncoded = d.encoded
 			d.sums[id] = sha256.Sum256(line)
-			recordLine(line)
+			recordLine(id, line)
 			continue
 		}
 		if e.MemberSummary == nil {
@@ -1606,7 +1642,7 @@ func (ms *memberSummarySidecar) diffCtx(
 		} else if ok {
 			d.replaced++
 		}
-		recordLine(line)
+		recordLine(id, line)
 	}
 	var gone []string
 	for id := range ms.sums {
@@ -1630,7 +1666,7 @@ func (ms *memberSummarySidecar) diffCtx(
 		if err != nil {
 			return nil, err
 		}
-		recordLine(line)
+		recordLine(id, line)
 	}
 	return d, nil
 }
@@ -1681,7 +1717,6 @@ func (ms *memberSummarySidecar) applyCtx(
 	}
 	ms.ioMu.Lock()
 	defer ms.ioMu.Unlock()
-	ms.markTailDirtyLocked()
 	path := memberSummaryGenPath(ms.dataDir, ms.gen)
 	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
 	if err != nil {
@@ -1728,6 +1763,10 @@ func (ms *memberSummarySidecar) applyCtx(
 	ms.garbage += d.replaced + d.dels
 	ms.sums = d.sums
 	ms.seen = d.seen
+	ms.markTailDirtyLocked()
+	if rc := ms.readCache.Load(); rc != nil && len(d.changedIDs) > 0 {
+		rc.evict(ReadCacheMemberSummary, ms.gen, d.changedIDs...)
+	}
 	return nil
 }
 
@@ -1983,19 +2022,22 @@ func (ms *memberSummarySidecar) ensureLazyRLocked() error {
 	if idxf == nil && ms.sortedBytes > 0 {
 		scanStart = 0
 	}
+	scanned := ms.size
 	if ms.size > scanStart {
-		if err := ms.scanTailWindowLocked(df, scanStart, ms.size); err != nil {
+		var serr error
+		scanned, serr = ms.scanTailWindowLocked(df, scanStart, ms.size)
+		if serr != nil {
 			_ = df.Close()
 			if idxf != nil {
 				_ = idxf.Close()
 			}
-			return err
+			return serr
 		}
 	}
 	ms.dataFile = df
 	ms.idxFile = idxf
 	ms.blocks = blocks
-	ms.tailScanned = ms.size
+	ms.tailScanned = scanned
 	ms.lazyErr = nil
 	ms.lazyReady = true
 	return nil
@@ -2013,15 +2055,17 @@ func (ms *memberSummarySidecar) scanTailIncrementalLocked() error {
 	if start < ms.sortedBytes {
 		start = ms.sortedBytes
 	}
-	if err := ms.scanTailWindowLocked(ms.dataFile, start, ms.size); err != nil {
+	off, err := ms.scanTailWindowLocked(ms.dataFile, start, ms.size)
+	if err != nil {
 		return err
 	}
-	ms.tailScanned = ms.size
+	ms.tailScanned = off
 	return nil
 }
 
-// scanTailWindowLocked parses record heads in [start,end) and upserts tail locations.
-func (ms *memberSummarySidecar) scanTailWindowLocked(f *os.File, start, end int64) error {
+// scanTailWindowLocked parses complete newline-terminated record heads in [start,end)
+// and returns the offset immediately after the last complete line parsed.
+func (ms *memberSummarySidecar) scanTailWindowLocked(f *os.File, start, end int64) (int64, error) {
 	if ms.tail == nil {
 		ms.tail = map[string]entryTailLoc{}
 	}
@@ -2041,25 +2085,31 @@ func (ms *memberSummarySidecar) scanTailWindowLocked(f *os.File, start, end int6
 		}
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
-				return rerr
+				return off, rerr
 			}
 			break
 		}
 	}
-	return nil
+	return off, nil
 }
 
 func (ms *memberSummarySidecar) lookup(id string) (*entry.MemberSummary, bool, error) {
+	m, _, ok, err := ms.lookupWithGen(id)
+	return m, ok, err
+}
+
+func (ms *memberSummarySidecar) lookupWithGen(id string) (*entry.MemberSummary, int, bool, error) {
 	if ms == nil || id == "" {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	ms.ioMu.RLock()
 	defer ms.ioMu.RUnlock()
 	if ms.gen <= 0 {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	ms.reads.Add(1)
-	return ms.lookupRLocked(id)
+	m, ok, err := ms.lookupRLocked(id)
+	return m, ms.gen, ok, err
 }
 
 func (ms *memberSummarySidecar) lookupNoCount(id string) (*entry.MemberSummary, bool, error) {

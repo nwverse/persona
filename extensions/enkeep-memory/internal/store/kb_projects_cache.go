@@ -6,7 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"time"
+	"slices"
+	"sort"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
@@ -37,7 +38,9 @@ type KBProjectsFile struct {
 	Cache    *KBProjectsCache  `json:"cache,omitempty"`
 }
 
-// LoadKBProjectsFile reads the project ledger file. A missing or empty file is an empty value.
+// LoadKBProjectsFile reads the project ledger file. A missing, empty, or
+// truncated/corrupt file is treated as empty so startup and refreshes can
+// rebuild it from the knowledge base.
 func LoadKBProjectsFile(dir string) (*KBProjectsFile, error) {
 	f := &KBProjectsFile{}
 	if dir == "" {
@@ -54,73 +57,64 @@ func LoadKBProjectsFile(dir string) (*KBProjectsFile, error) {
 		return f, nil
 	}
 	if err := json.Unmarshal(b, f); err != nil {
-		// A truncated or corrupt ledger (crash mid-append, lost file) is treated
-		// as empty and rebuilt from the knowledge base on the next refresh;
-		// atomic replacement makes a torn file the only expected corruption.
 		return &KBProjectsFile{}, nil
 	}
 	return f, nil
 }
 
-// KBProjectsCoalesceWindow bounds how long consecutive out-of-band project
-// cache updates wait before a single atomic replacement. The payload is
-// rebuildable metadata, and graceful shutdown flushes immediately.
-const KBProjectsCoalesceWindow = 30 * time.Second
-
-// UpdateKBProjectsFile updates only the performance cache in the project ledger. The authoritative Projects slice is
-// always preserved: source refreshes that do not hold the store lock must never change it. It writes neither
-// state.json nor the authoritative project list, and synchronizes the split manifest's hash row after the write.
-//
-// Identical canonical content short-circuits before any atomic replacement. When a coalescing window is enabled the
-// changed payload is marked dirty and flushed after the bounded window (or synchronously by FlushKBProjectsFile /
-// Close); otherwise it is written immediately. Callers must hold no store lock; saveMu serializes the write.
-func (s *Store) UpdateKBProjectsFile(_ []entry.KBProject, cache *KBProjectsCache) (bool, error) {
-	if s == nil || s.Dir == "" || cache == nil {
-		return false, nil
+// kbProjectsCacheBusinessEqual reports whether two caches carry identical
+// business metadata, ignoring refresh-only timestamps (FullReconciledAt and
+// per-entry FetchedAt) and input slice order.
+func kbProjectsCacheBusinessEqual(a, b *KBProjectsCache) bool {
+	if a == nil && b == nil {
+		return true
 	}
-	s.saveMu.Lock()
-	defer s.saveMu.Unlock()
-	if s.txnActive.Load() {
-		return false, ErrTxnActive
+	if a == nil || b == nil {
+		return false
 	}
-	b, n, err := s.encodeKBProjectsUpdateLocked(cache)
-	if err != nil || b == nil {
-		return false, err
+	if len(a.Entries) != len(b.Entries) {
+		return false
 	}
-
-	s.kbMu.Lock()
-	window := s.kbWindow
-	if window <= 0 {
-		s.kbMu.Unlock()
-		if err := s.commitKBProjectsWriteLocked(b, n); err != nil {
-			return true, err
+	ae := make([]KBProjectCacheEntry, len(a.Entries))
+	be := make([]KBProjectCacheEntry, len(b.Entries))
+	copy(ae, a.Entries)
+	copy(be, b.Entries)
+	sort.Slice(ae, func(i, j int) bool { return ae[i].ID < ae[j].ID })
+	sort.Slice(be, func(i, j int) bool { return be[i].ID < be[j].ID })
+	for i := range ae {
+		if ae[i].ID != be[i].ID ||
+			ae[i].Name != be[i].Name ||
+			ae[i].MergedInto != be[i].MergedInto ||
+			ae[i].ListUpdatedAt != be[i].ListUpdatedAt ||
+			!slices.Equal(ae[i].Aliases, be[i].Aliases) ||
+			!slices.Equal(ae[i].Dirs, be[i].Dirs) {
+			return false
 		}
-		return true, nil
 	}
-	// Coalesce consecutive refreshes inside the bounded window onto the newest
-	// canonical payload; one timer flushes the latest state.
-	s.kbDirty = true
-	s.kbPending = append([]byte(nil), b...)
-	s.kbPendingN = n
-	s.kbLastCanonical = append([]byte(nil), b...)
-	if s.kbTimer == nil {
-		s.kbTimer = time.AfterFunc(window, func() {
-			_ = s.FlushKBProjectsFile()
-		})
-	}
-	s.kbMu.Unlock()
-	return true, nil
+	return true
 }
 
-// EnableKBProjectsCoalescing sets the bounded merge window for out-of-band
-// project-cache writes. A non-positive window restores immediate writes.
-func (s *Store) EnableKBProjectsCoalescing(window time.Duration) {
-	if s == nil {
-		return
+// kbProjectsBusinessEqual reports whether two authoritative project lists carry
+// identical business fields regardless of input order.
+func kbProjectsBusinessEqual(a, b []entry.KBProject) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	s.kbMu.Lock()
-	defer s.kbMu.Unlock()
-	s.kbWindow = window
+	ap := make([]entry.KBProject, len(a))
+	bp := make([]entry.KBProject, len(b))
+	copy(ap, a)
+	copy(bp, b)
+	sort.Slice(ap, func(i, j int) bool { return ap[i].ID < ap[j].ID })
+	sort.Slice(bp, func(i, j int) bool { return bp[i].ID < bp[j].ID })
+	for i := range ap {
+		if ap[i].ID != bp[i].ID ||
+			ap[i].Name != bp[i].Name ||
+			!slices.Equal(ap[i].Aliases, bp[i].Aliases) ||
+			!slices.Equal(ap[i].Dirs, bp[i].Dirs) {
+			return false
+		}
+	}
+	return true
 }
 
 // KBProjectsWriteCount reports the number of actual atomic ledger replacements
@@ -132,88 +126,60 @@ func (s *Store) KBProjectsWriteCount() int64 {
 	return s.kbWrites.Load()
 }
 
-// FlushKBProjectsFile synchronously writes any coalesced pending project cache
-// payload and its manifest row. It is safe to call with nothing pending.
-func (s *Store) FlushKBProjectsFile() error {
+// KBProjectsNeedsRebuild reports whether split-store startup encountered a
+// missing or corrupt ledger/kb-projects.json and degraded to empty until the
+// next full knowledge-base refresh rebuilds it.
+func (s *Store) KBProjectsNeedsRebuild() bool {
 	if s == nil {
-		return nil
+		return false
+	}
+	return s.kbNeedsRebuild.Load()
+}
+
+// UpdateKBProjectsFile updates only the performance cache in the project ledger.
+// The authoritative Projects slice is always preserved: source refreshes that do
+// not hold the store lock must never change it. It obeys txnActive, short-circuits
+// without writing when business fields are unchanged (timestamp-only refreshes do
+// not rewrite disk), and synchronizes the split manifest row when a write occurs.
+// Callers must hold no store lock; saveMu serializes the write.
+func (s *Store) UpdateKBProjectsFile(_ []entry.KBProject, cache *KBProjectsCache) (bool, error) {
+	if s == nil || s.Dir == "" || cache == nil {
+		return false, nil
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	return s.flushKBProjectsLocked()
-}
-
-func (s *Store) flushKBProjectsLocked() error {
-	s.kbMu.Lock()
-	if !s.kbDirty || len(s.kbPending) == 0 {
-		s.kbDirty = false
-		s.kbPending = nil
-		if s.kbTimer != nil {
-			s.kbTimer.Stop()
-			s.kbTimer = nil
-		}
-		s.kbMu.Unlock()
-		return nil
+	if s.txnActive.Load() {
+		return false, ErrTxnActive
 	}
-	b := append([]byte(nil), s.kbPending...)
-	n := s.kbPendingN
-	s.kbDirty = false
-	s.kbPending = nil
-	if s.kbTimer != nil {
-		s.kbTimer.Stop()
-		s.kbTimer = nil
-	}
-	s.kbMu.Unlock()
-	return s.commitKBProjectsWriteLocked(b, n)
-}
-
-// encodeKBProjectsUpdateLocked merges cache into the latest ledger content and
-// returns canonical bytes only when they differ from the last persisted or
-// pending content. The caller holds saveMu.
-func (s *Store) encodeKBProjectsUpdateLocked(cache *KBProjectsCache) ([]byte, int, error) {
 	path := splitPath(s.Dir, LedgerKBProjectsFile)
-	f := &KBProjectsFile{}
-	var raw []byte
-
-	s.kbMu.Lock()
-	pending := s.kbPending
-	lastCanonical := s.kbLastCanonical
-	s.kbMu.Unlock()
-
-	if len(pending) > 0 {
-		raw = pending
-	} else {
-		bytesOnDisk, err := os.ReadFile(path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, 0, err
-		}
-		raw = bytesOnDisk
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, f); err != nil {
-			// Atomic replacement makes a torn file unlikely; a malformed one is
-			// rebuilt from the authoritative projects/cache refresh.
-			f = &KBProjectsFile{}
+	existing := &KBProjectsFile{}
+	fileValid := false
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if uerr := json.Unmarshal(raw, existing); uerr == nil {
+			fileValid = true
+		} else {
+			existing = &KBProjectsFile{}
 		}
 	}
-	if cache != nil {
-		f.Cache = cache
+	if fileValid && !s.kbNeedsRebuild.Load() && kbProjectsCacheBusinessEqual(existing.Cache, cache) {
+		return false, nil
 	}
-	b, err := encodeJSONValue(f)
+	existing.Cache = cache
+	b, err := encodeJSONValue(existing)
 	if err != nil {
-		return nil, 0, err
+		return false, err
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(lastCanonical) > 0 && bytes.Equal(bytes.TrimSpace(lastCanonical), bytes.TrimSpace(b)) {
-		return nil, len(f.Projects), nil
+	if fileValid && !s.kbNeedsRebuild.Load() && bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(b)) {
+		return false, nil
 	}
-	if len(lastCanonical) == 0 && bytes.Equal(trimmed, bytes.TrimSpace(b)) {
-		s.kbMu.Lock()
-		s.kbLastCanonical = append([]byte(nil), b...)
-		s.kbMu.Unlock()
-		return nil, len(f.Projects), nil
+	if err := s.commitKBProjectsWriteLocked(b, len(existing.Projects)); err != nil {
+		return true, err
 	}
-	return b, len(f.Projects), nil
+	return true, nil
 }
 
 // commitKBProjectsWriteLocked atomically replaces the project ledger and
@@ -227,9 +193,6 @@ func (s *Store) commitKBProjectsWriteLocked(b []byte, records int) error {
 		return err
 	}
 	s.kbWrites.Add(1)
-	s.kbMu.Lock()
-	s.kbLastCanonical = append([]byte(nil), b...)
-	s.kbMu.Unlock()
 
 	if s.split == nil {
 		return nil
@@ -259,8 +222,9 @@ func (s *Store) commitKBProjectsWriteLocked(b []byte, records int) error {
 
 // RebuildKBProjectsFile rewrites the project ledger from authoritative project
 // data (typically re-fetched from the knowledge base after the file is missing
-// or unusable). It is idempotent: identical content performs no replacement.
-// The caller must hold no store lock; saveMu is acquired internally.
+// or unusable). It obeys txnActive and is idempotent when the file is already
+// valid and business-equivalent. The caller must hold no store lock; saveMu is
+// acquired internally.
 func (s *Store) RebuildKBProjectsFile(projects []entry.KBProject, cache *KBProjectsCache) (bool, error) {
 	if s == nil || s.Dir == "" {
 		return false, nil
@@ -270,41 +234,39 @@ func (s *Store) RebuildKBProjectsFile(projects []entry.KBProject, cache *KBProje
 	if s.txnActive.Load() {
 		return false, ErrTxnActive
 	}
-	f := &KBProjectsFile{Projects: projects, Cache: cache}
-	if cache == nil {
-		// Recovery of the authoritative list must not discard a cache that a
-		// concurrent refresh just rebuilt.
-		if old, err := LoadKBProjectsFile(s.Dir); err == nil && old != nil {
-			f.Cache = old.Cache
-		}
-	}
-	b, err := encodeJSONValue(f)
-	if err != nil {
-		return false, err
-	}
 	path := splitPath(s.Dir, LedgerKBProjectsFile)
 	raw, rerr := os.ReadFile(path)
 	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		return false, rerr
 	}
-	if bytes.Equal(bytes.TrimSpace(raw), b) {
-		s.kbMu.Lock()
-		s.kbLastCanonical = append([]byte(nil), b...)
-		s.kbMu.Unlock()
-		return false, nil
+	existing := &KBProjectsFile{}
+	fileValid := false
+	if rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if uerr := json.Unmarshal(raw, existing); uerr == nil {
+			fileValid = true
+		} else {
+			existing = &KBProjectsFile{}
+		}
 	}
-	// Discard any coalesced cache-only payload: the rebuild is authoritative.
-	s.kbMu.Lock()
-	s.kbDirty = false
-	s.kbPending = nil
-	if s.kbTimer != nil {
-		s.kbTimer.Stop()
-		s.kbTimer = nil
+	f := &KBProjectsFile{Projects: projects, Cache: cache}
+	if cache == nil && fileValid {
+		// Recovery of the authoritative list preserves a valid cache when no new cache was supplied.
+		f.Cache = existing.Cache
 	}
-	s.kbMu.Unlock()
+	b, err := encodeJSONValue(f)
+	if err != nil {
+		return false, err
+	}
+	if fileValid && !s.kbNeedsRebuild.Load() {
+		if bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(b)) ||
+			(kbProjectsBusinessEqual(existing.Projects, f.Projects) && kbProjectsCacheBusinessEqual(existing.Cache, f.Cache)) {
+			return false, nil
+		}
+	}
 	if err := s.commitKBProjectsWriteLocked(b, len(projects)); err != nil {
 		return true, err
 	}
+	s.kbNeedsRebuild.Store(false)
 	return true, nil
 }
 
@@ -342,6 +304,20 @@ func preserveKBProjectsCacheOnSave(dir string, b []byte) []byte {
 		return b
 	}
 	return mergeKBProjectsCache(b, old.Cache)
+}
+
+// mergeKBProjectsCachePreservingUnchanged merges staged into b while keeping the
+// existing on-disk cache timestamps when business fields did not change, so
+// ordinary state saves do not churn ledger/kb-projects.json on timestamp-only refreshes.
+func mergeKBProjectsCachePreservingUnchanged(dir string, b []byte, staged *KBProjectsCache) []byte {
+	if staged == nil {
+		return preserveKBProjectsCacheOnSave(dir, b)
+	}
+	if old, err := LoadKBProjectsFile(dir); err == nil && old != nil && old.Cache != nil &&
+		kbProjectsCacheBusinessEqual(old.Cache, staged) {
+		return mergeKBProjectsCache(b, old.Cache)
+	}
+	return mergeKBProjectsCache(b, staged)
 }
 
 func mergeKBProjectsCache(b []byte, cache *KBProjectsCache) []byte {

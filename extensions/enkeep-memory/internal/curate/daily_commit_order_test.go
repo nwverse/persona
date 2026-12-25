@@ -16,14 +16,32 @@ func storeOpenForCommitTest(t *testing.T) (*store.Store, error) {
 	return store.Open(t.TempDir())
 }
 
-// TestDailyS5CommitOrderAndSlimPublish verifies the post-save ordering:
-// Save/stage1 finishes, ledger leases are released under St.Lock (refs zero),
-// Publish runs with a slim projection, then the lock is released and the
-// post-commit reclaim runs.
+// TestDailyS5CommitOrderAndSlimPublish verifies the post-save ordering on a
+// real lazy split store: Save/stage1 finishes, ledger leases are released under
+// St.Lock (refs zero), Publish runs with a slim serving projection, then the
+// lock is released and the post-commit reclaim runs.
 func TestDailyS5CommitOrderAndSlimPublish(t *testing.T) {
 	dir := t.TempDir()
 	mdl := newCkptStepModel(ckptClock())
 	c := openCkptCurator(t, dir, mdl, ckptClock(), true)
+	c.St.Lock()
+	if _, err := c.St.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		c.St.Unlock()
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	c.St.Unlock()
+	_ = c.St.Close()
+
+	lazySt, err := store.OpenWithOptions(dir, store.OpenOptions{
+		LazyEvidence: true,
+		LazyLedgers:  true,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = lazySt.Close() })
+	lazySt.Now = c.Now
+	c.St = lazySt
 	c.Live = &Live{}
 
 	var events []string
@@ -78,11 +96,12 @@ func TestDailyS5CommitOrderAndSlimPublish(t *testing.T) {
 	if st.Items != nil {
 		t.Fatal("published snapshot carries Items")
 	}
-	if len(st.Proposals) != 0 {
-		for _, p := range st.Proposals {
-			if len(p.Change) != 0 {
-				t.Fatal("published proposal summary carried the heavy change payload")
-			}
+	if !st.ProposalsSlimmed() {
+		t.Fatal("published snapshot must mark ProposalsSlimmed() in lazy mode")
+	}
+	for _, p := range st.Proposals {
+		if len(p.Change) != 0 {
+			t.Fatal("published proposal summary carried the heavy change payload")
 		}
 	}
 }
@@ -95,6 +114,7 @@ func TestTwoPhaseHookSkipsPublishOnStage1Error(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	c := &Curator{St: st, Logf: func(string, ...any) {}}
 	hookCalls := 0
 	stageErr := errCommitStageFailed

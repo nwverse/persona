@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -353,9 +354,6 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		a.serveLock = nil
 		return nil, err
 	}
-	// Merge consecutive out-of-band project-metadata cache refreshes into one
-	// bounded write; Close and explicit flush still persist the latest state.
-	st.EnableKBProjectsCoalescing(store.KBProjectsCoalesceWindow)
 	deferSplitMigration := false
 	if info.DataDir != "" && !a.readOnly {
 		need, reason := needsStateSplitMigration(st, dir)
@@ -4335,6 +4333,28 @@ func buildServeGraphHotIndex(st *store.State) *store.GraphHotIndex {
 
 const readWithLedgersMaxWait = 250 * time.Millisecond
 
+func domainsContain(domains []store.LedgerDomain, want store.LedgerDomain) bool {
+	for _, d := range domains {
+		if d == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDegradedProposalFallback strips slimmed proposal summaries when a
+// caller explicitly requested LedgerDomainProposals but ledger hydration failed,
+// so stripped proposals (Change == nil) are never fed to proposalDirection or
+// batchConfirmSections.
+func sanitizeDegradedProposalFallback(st *store.State, domains []store.LedgerDomain) *store.State {
+	if st == nil || !domainsContain(domains, store.LedgerDomainProposals) || !st.ProposalsSlimmed() {
+		return st
+	}
+	cp := *st
+	cp.Proposals = nil
+	return &cp
+}
+
 // readWithLedgersChecked acquires a read projection populated with domains, waiting briefly
 // for Store.mu so short lock contention never silently returns empty ledgers. When Store.mu
 // stays busy past the bounded deadline, it reports busy=true (and for read-only callers still
@@ -4354,12 +4374,12 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, err := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if err == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if err != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): disk fallback failed after lock timeout: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	rel, err := a.c.St.AcquireLedger(domains...)
 	if err != nil {
@@ -4367,14 +4387,14 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, rerr := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if rerr == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if rerr != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed (%v) and disk fallback failed: %v", domains, err, rerr)
 		} else {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	st := a.c.St.ReadProjection(time.Now())
 	rel()
@@ -4385,4 +4405,52 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 func (a *app) readWithLedgers(domains ...store.LedgerDomain) (*store.State, func()) {
 	st, done, _ := a.readWithLedgersChecked(domains...)
 	return st, done
+}
+
+// readWithItems acquires a read projection populated with legacy v3 Items on
+// demand when lazy ledgers or the items sidecar omit Items from the published
+// serving snapshot. Non-lazy stores without an items sidecar use a.read() directly.
+func (a *app) readWithItems() (*store.State, func()) {
+	if a.c == nil || a.c.St == nil || (!a.c.St.LazyLedgersActive() && !a.c.St.HasItemsSidecar()) {
+		return a.read()
+	}
+	deadline := time.Now().Add(readWithLedgersMaxWait)
+	locked := a.c.St.TryLock()
+	for !locked && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		locked = a.c.St.TryLock()
+	}
+	if !locked {
+		st, done := a.read()
+		if a.c.St.HasItemsSidecar() {
+			if items, err := store.LoadReadOnlyItems(a.c.St.Dir); err == nil {
+				cp := *st
+				cp.Items = items
+				return &cp, done
+			}
+		}
+		return st, done
+	}
+	if a.c.St.HasItemsSidecar() {
+		rel, err := a.c.St.AcquireItems()
+		if err != nil {
+			a.c.St.Unlock()
+			st, done := a.read()
+			if items, rerr := store.LoadReadOnlyItems(a.c.St.Dir); rerr == nil {
+				cp := *st
+				cp.Items = items
+				return &cp, done
+			}
+			return st, done
+		}
+		items := maps.Clone(a.c.St.S.Items)
+		st := a.c.St.ReadProjection(time.Now())
+		rel()
+		a.c.St.Unlock()
+		st.Items = items
+		return st, func() {}
+	}
+	st := a.c.St.ReadProjection(time.Now())
+	a.c.St.Unlock()
+	return st, func() {}
 }

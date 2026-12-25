@@ -427,6 +427,7 @@ func (s *Store) PublishedGen() uint64 {
 // duplicating cold historical domains. Call with the store's lock held.
 func (s *Store) ReadProjection(now time.Time) *State {
 	s.publishedGen++
+	s.S.ensureReadCacheLocked()
 	out := s.S.ReadProjection(now)
 	out.readOnlyProjection = true
 	if out.Graph != nil {
@@ -440,16 +441,22 @@ func (s *Store) ReadProjection(now time.Time) *State {
 }
 
 // ReadServeProjection returns the immutable snapshot published to serving
-// readers. It enforces the heavy-ledger boundary: the full graph and items
-// table are never pinned, and proposals are reduced to lightweight display
-// summaries (the large change payloads stay on the proposal ledger, loaded
-// on demand by the review pages). The resident graphHot index and the
-// sidecar read-through cache keep serving the same data. Call with the store
-// lock held.
+// readers. When lazy ledgers are active, it enforces the heavy-ledger boundary:
+// the hot graph index is refreshed before clearing the full graph, items are
+// omitted, and proposals are reduced to lightweight display summaries marked as
+// slimmed (review pages load full proposals on demand). Non-lazy stores keep
+// the full ReadProjection behavior unchanged. Call with the store lock held.
 func (s *Store) ReadServeProjection(now time.Time) *State {
+	if !s.LazyLedgersActive() {
+		return s.ReadProjection(now)
+	}
+	if s.S.Graph != nil && s.openOpts.BuildGraphHotIndex != nil {
+		s.refreshGraphHotIndexFromLoadedLocked()
+	}
 	out := s.ReadProjection(now)
 	out.Graph = nil
 	out.Items = nil
+	out.proposalsSlimmed = true
 	if len(out.Proposals) > 0 {
 		summaries := make([]*Proposal, len(out.Proposals))
 		for i, p := range out.Proposals {
@@ -686,7 +693,7 @@ func (s *State) ReadProjection(now time.Time) *State {
 		msLazy:                  s.msLazy,
 		coldLazy:                s.coldLazy,
 		transient:               &serveTransientCache{},
-		readCache:               s.ensureReadCache(),
+		readCache:               s.readCache,
 		graphHot:                s.graphHot,
 		latestFunnelDay:         s.latestFunnelDay,
 		latestFunnelToks:        maps.Clone(s.latestFunnelToks),

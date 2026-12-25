@@ -69,24 +69,9 @@ func TestMainPageAndCardDuringARun(t *testing.T) {
 			prop = p.ID
 		}
 	}
-	// The published projection omits the items ledger; read an item id from the
-	// store's items sidecar the same way the fact page does on demand.
-	a.c.St.Lock()
-	if a.c.St.HasItemsSidecar() {
-		if releaseItems, err := a.c.St.AcquireItems(); err == nil {
-			for id := range a.c.St.S.Items {
-				item = id
-				break
-			}
-			releaseItems()
-		}
-	} else {
-		for id := range a.c.St.S.Items {
-			item = id
-			break
-		}
+	for id := range snap.Items {
+		item = id
 	}
-	a.c.St.Unlock()
 	run = snap.Runs[len(snap.Runs)-1].ID
 	if prop == "" || item == "" {
 		t.Fatalf("the first run left no proposal (%q) or item (%q)", prop, item)

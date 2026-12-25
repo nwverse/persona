@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona/sdk/go/ext"
+)
+
+func buildLazyServePageApp(t *testing.T) (*app, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Lock()
+	st.S.Items = map[string]*store.Item{
+		"it-fact-1": {
+			ID: "it-fact-1", Class: store.Fact, Claim: "Synthetic fact claim alpha",
+			Status: "confirmed", FirstSeen: "2026-12-20", LastSeen: "2026-12-25", Sources: 2,
+		},
+		"it-prac-1": {
+			ID: "it-prac-1", Class: store.Practice, Claim: "Synthetic practice claim beta",
+			Status: "confirmed", FirstSeen: "2026-12-20", LastSeen: "2026-12-25", Sources: 2,
+		},
+		"it-know-1": {
+			ID: "it-know-1", Class: store.Knowledge, Claim: "Synthetic knowledge claim gamma",
+			Status: "confirmed", FirstSeen: "2026-12-20", LastSeen: "2026-12-25", Sources: 2,
+		},
+	}
+	profileChange, err := json.Marshal(curate.Change{
+		Profile: &kbsrc.PersonProfile{
+			Facts: []kbsrc.ProfileItem{{Text: "Synthetic engineering lead", Sources: []string{"chats/s1"}}},
+		},
+	})
+	if err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.S.Proposals = []*store.Proposal{
+		{
+			ID:     "P-CARD-1",
+			Kind:   "person_card",
+			Status: "pending",
+			Risk:   "high",
+			Title:  "Synthetic person profile update",
+			Detail: "Synthetic detailed rationale",
+			Target: "people/synth-1",
+			Change: profileChange,
+		},
+	}
+	st.S.Graph = &store.Graph{
+		Nodes: map[string]*store.Node{
+			"n-1": {ID: "n-1", Type: entry.ScopeProject, Name: "Synthetic Project", Status: "active"},
+		},
+		Assertions: map[string]*store.Assertion{},
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+	_ = st.Close()
+
+	lazySt, err := store.OpenWithOptions(dir, store.OpenOptions{
+		LazyEvidence:       true,
+		LazyLedgers:        true,
+		LazyMemberSummary:  true,
+		SlimServeEntries:   true,
+		BuildGraphHotIndex: buildServeGraphHotIndex,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lazySt.Close() })
+
+	a := newApp()
+	a.c = &curate.Curator{
+		St:   lazySt,
+		Cfg:  curate.Defaults(),
+		Loc:  time.UTC,
+		Live: &curate.Live{},
+	}
+	a.c.St.Lock()
+	a.c.Publish()
+	a.c.St.Unlock()
+	return a, dir
+}
+
+// TestLazyServeTodayAndItemPagesRenderData verifies that in LazyLedgers mode
+// where the published snapshot omits Items and Proposals, today() still reports
+// the real priority proposal count and fact/practice/knowledge list and item
+// pages still render their items.
+func TestLazyServeTodayAndItemPagesRenderData(t *testing.T) {
+	a, _ := buildLazyServePageApp(t)
+	ctx := context.Background()
+
+	// Sanity check: the published snapshot itself is slimmed.
+	snap, done := a.read()
+	done()
+	if !snap.ProposalsSlimmed() || snap.Items != nil || snap.Graph != nil {
+		t.Fatalf("expected slim lazy snapshot, got slim=%v items=%v graph=%v", snap.ProposalsSlimmed(), snap.Items != nil, snap.Graph != nil)
+	}
+
+	// today() overview card must show count 1 (matching pending high-risk proposal), not 0.
+	card, err := a.today(ctx, &ext.UIRequest{})
+	if err != nil {
+		t.Fatalf("today(): %v", err)
+	}
+	rawCard, _ := json.Marshal(card)
+	if !strings.Contains(string(rawCard), `"value":"1"`) {
+		t.Fatalf("today() priority count is not 1 in lazy mode: %s", rawCard)
+	}
+
+	// fact, practice, and knowledge tabs must list their respective items.
+	for tab, wantClaim := range map[string]string{
+		"fact":      "Synthetic fact claim alpha",
+		"practice":  "Synthetic practice claim beta",
+		"knowledge": "Synthetic knowledge claim gamma",
+	} {
+		v := a.listPage(tr{en: true}, page{Tab: tab})
+		raw, _ := json.Marshal(v)
+		if !strings.Contains(string(raw), wantClaim) {
+			t.Fatalf("tab %q missing %q in lazy mode: %s", tab, wantClaim, raw)
+		}
+	}
+
+	// itemPage must also render the item in lazy mode.
+	iv := a.itemPage(page{Tab: "fact", Open: "it-fact-1"})
+	rawItem, _ := json.Marshal(iv)
+	if !strings.Contains(string(rawItem), "Synthetic fact claim alpha") {
+		t.Fatalf("itemPage missing item in lazy mode: %s", rawItem)
+	}
+}
+
+// TestDegradedProposalReadNeverPassesSlimmedProposalsToReview verifies that
+// when Store.mu is held past the timeout and the read-only disk fallback fails,
+// slimmed proposals (Change == nil) are never passed to proposalDirection or
+// batchConfirmSections (preventing a write profile from rendering as withdraw).
+func TestDegradedProposalReadNeverPassesSlimmedProposalsToReview(t *testing.T) {
+	a, dir := buildLazyServePageApp(t)
+
+	// Re-publish while a proposal lease is held so the published snapshot carries
+	// a slimmed person_card summary (Change == nil), then simulate lock contention
+	// combined with a broken on-disk ledger/proposals.json fallback.
+	a.c.St.Lock()
+	rel, err := a.c.St.AcquireLedger(store.LedgerDomainProposals)
+	if err != nil {
+		a.c.St.Unlock()
+		t.Fatal(err)
+	}
+	a.c.Publish()
+	rel()
+	// Keep Store.mu held to trigger readWithLedgersChecked timeout, and corrupt
+	// proposals.json so LoadReadOnlyLedgers fails.
+	defer a.c.St.Unlock()
+
+	snap, done := a.read()
+	done()
+	if !snap.ProposalsSlimmed() || len(snap.Proposals) != 1 || len(snap.Proposals[0].Change) != 0 {
+		t.Fatalf("expected slimmed person_card summary on snapshot, got %+v", snap.Proposals)
+	}
+	if err := os.WriteFile(filepath.Join(dir, store.LedgerProposalsFile), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// readWithLedgersChecked must strip slimmed proposals when fallback fails.
+	st, relRead, busy := a.readWithLedgersChecked(store.LedgerDomainProposals)
+	defer relRead()
+	if !busy || !st.ProposalsSlimmed() || len(st.Proposals) != 0 {
+		t.Fatalf("degraded read leaked slimmed proposals: busy=%v slim=%v len=%d", busy, st.ProposalsSlimmed(), len(st.Proposals))
+	}
+
+	// reviewPage must never mislabel the write-profile person_card as "Withdraw profile".
+	v := a.reviewPage(tr{en: true}, &page{Tab: tabReview}, 2)
+	rawReview, _ := json.Marshal(v)
+	if strings.Contains(string(rawReview), "Withdraw profile") {
+		t.Fatalf("degraded reviewPage mislabeled write profile as withdraw: %s", rawReview)
+	}
+
+	// batchConfirmSections must refuse a slimmed state instead of running fingerprint checks.
+	secs, shown := a.batchConfirmSections(tr{en: true}, snap, page{Tab: tabReview, Batch: reviewBatchConfirm})
+	if len(secs) != 0 || len(shown) != 0 {
+		t.Fatalf("batchConfirmSections accepted slimmed state: secs=%d shown=%d", len(secs), len(shown))
+	}
+}
