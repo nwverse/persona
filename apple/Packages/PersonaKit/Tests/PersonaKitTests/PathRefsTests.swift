@@ -394,7 +394,7 @@ struct ProtectedRangesTests {
         func links(_ text: String) throws -> [URL] {
             try AttributedString(markdown: text, options: .init(interpretedSyntax: .full)).runs.compactMap { $0.link }
         }
-        #expect(try links(out) == links(md) && links(md).count == 3) // all still links, `[笔记][]` too, whose words are its name
+        #expect(try links(out) == links(md) && links(md).count == 3) // all still links, the one whose words are its name too
     }
 
     @Test func aReferenceIsReadAsMarkdownDoes() throws {

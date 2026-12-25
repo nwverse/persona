@@ -545,7 +545,7 @@ public nonisolated struct PathMarkdown: Sendable {
     }
 
     /// The spots whose links leave the text's bold, italics and strikethrough as they are. Markdown opens and closes emphasis by the
-    /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**里` would
+    /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**x` would
     /// show its asterisks. No rule of ours says which marks pair up: the parser reads the paragraph with the links and without,
     /// and a path whose link changes anything stays words.
     ///
