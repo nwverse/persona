@@ -65,6 +65,8 @@ type Fake struct {
 	modes       map[string]string
 	phones      map[string]bool
 	autoRestore any
+	// visuals are the files in the chats' own folders, by chat and name (SetVisual, SetVisualImage).
+	visuals map[string]map[string]fakeVisual
 }
 
 // fakeFit is a fit on a terminal: the client that made it and the size the terminal had before the first one.
@@ -266,6 +268,8 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 		return f.status
 	case "agentSession.agents":
 		return Fail{"method_not_found"} // an Orca before 1.4.277 (Handle answers as a newer one)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return f.visualLocked(method, p)
 	case "terminal.getAutoRestoreFit":
 		return map[string]any{"ms": f.autoRestore}
 	case "terminal.resizeForClient", "terminal.restoreFit":
@@ -814,6 +818,37 @@ func validate(method string, p map[string]any) string {
 		return first(str("sessionId", true), str("name", true))
 	case "agentSession.rewind":
 		return first(envelopeOf(p), str("itemId", true), str("expectedEpoch", true))
+	case "agentActivity.marks":
+		if epoch, ok := p["epoch"]; ok {
+			if s, ok := epoch.(string); !ok || len(s) > 64 {
+				return "invalid epoch"
+			}
+		}
+		if v, ok := p["sinceRevision"]; ok {
+			if n, ok := v.(float64); !ok || n < 0 || n != float64(int64(n)) {
+				return "invalid sinceRevision"
+			}
+		}
+		return ""
+	case "agentActivity.setRead":
+		keys, _ := p["paneKeys"].([]any)
+		if len(keys) < 1 || len(keys) > 500 {
+			return "invalid paneKeys"
+		}
+		for _, k := range keys {
+			if s, ok := k.(string); !ok || s == "" || len(s) > 512 {
+				return "invalid pane key"
+			}
+		}
+		if _, ok := p["read"].(bool); !ok {
+			return "missing read flag"
+		}
+		if v, ok := p["upToTimestamp"]; ok {
+			if n, ok := v.(float64); !ok || n <= 0 {
+				return "invalid upToTimestamp"
+			}
+		}
+		return ""
 	case "agentSession.acknowledgeAttention":
 		cursor, isObject := p["observedCursor"].(map[string]any)
 		epoch, _ := cursor["epoch"].(string)
@@ -824,6 +859,8 @@ func validate(method string, p map[string]any) string {
 		return str("sessionId", true)
 	case "agentSession.cancel":
 		return envelopeOf(p)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return visualInvalid(method, p)
 	case "preflight.installedAgents":
 		return ""
 	case "agentSession.createSupport":

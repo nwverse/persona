@@ -56,6 +56,11 @@ type Component struct {
 // New is the recovery on h.
 func New(h Host) *Component { return &Component{host: h} }
 
+// emptyNudgeSettings resolves the effective budget from the persisted assistant profile.
+func (c *Component) emptyNudgeSettings(ctx context.Context) EmptyNudgeSettings {
+	return LoadEmptyNudgeSettings(ctx, c.host.Store())
+}
+
 // edges are the root-only capabilities the recovery needs beyond platform.Base and SessionLookup.
 type edges struct {
 	started        time.Time

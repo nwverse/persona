@@ -35,13 +35,15 @@ var (
 )
 
 const (
-	// The consumer is slower than the current rate by this factor: the link (or the loaded host) is backing up.
-	transferBackpressureFactor = 1.5
+	// A lag below the current target rate means the consumer/link is backing up. Require this on consecutive reads so
+	// one scheduling jitter chunk on a fast link does not lower the rate. Comparing the measured capacity directly with
+	// the rate (instead of a multiplicative threshold) leaves no dead zone when the rate is just above capacity.
+	transferBacklogConfirmations = 2
 	// The consumer keeps up much faster than the current rate: raise the rate.
 	transferHealthyFactor = 0.5
 	transferRateDecrease  = 0.5
 	transferRateIncrease  = 1.5
-	// On backpressure the stream is held to this share of the estimated bottleneck capacity, leaving headroom for the
+	// On backlog the stream is held to this share of the estimated bottleneck capacity, leaving headroom for the
 	// interactive connection and its pings.
 	transferCapacityShare = 0.7
 )
@@ -61,9 +63,10 @@ type transferPacer struct {
 
 	// Consumer drain measurement: handedAt is when the previous Read returned n bytes; the next entry's lag is how
 	// long ssh took to call Read again after absorbing them.
-	handedAt    time.Time
-	handedN     int
-	totalHanded int64
+	handedAt      time.Time
+	handedN       int
+	totalHanded   int64
+	backlogStreak int
 }
 
 func newTransferPacer(ctx context.Context, src io.Reader) *transferPacer {
@@ -130,30 +133,45 @@ func (p *transferPacer) adapt(now time.Time) {
 	if gap <= 0 {
 		return
 	}
-	p.rate = nextTransferRate(p.rate, gap, p.handedN,
-		float64(deployTransferRateFloor), float64(deployTransferRateCeiling))
+	gapSec := gap.Seconds()
+	expectedSec := float64(p.handedN) / p.rate
+	capacity := drainCapacity(p.handedN, gap)
+	if capacity > 0 && capacity < p.rate {
+		// The observed drain capacity is below the target rate: the bulk stream is filling the queue. Confirm on
+		// consecutive reads before moving, so an isolated jitter chunk on a fast link does not slow the transfer.
+		p.backlogStreak++
+		if p.backlogStreak < transferBacklogConfirmations {
+			return
+		}
+		p.rate = nextTransferRateOnBacklog(p.rate, capacity,
+			float64(deployTransferRateFloor), float64(deployTransferRateCeiling))
+		p.backlogStreak = 0
+		return
+	}
+	p.backlogStreak = 0
+	if gapSec <= transferHealthyFactor*expectedSec {
+		p.rate = clampFloat(p.rate*transferRateIncrease,
+			float64(deployTransferRateFloor), float64(deployTransferRateCeiling))
+	}
 }
 
-// nextTransferRate is the pure rate policy: back off on lag, ramp up on clear headroom, hold otherwise.
-func nextTransferRate(rate float64, gap time.Duration, n int, minRate, maxRate float64) float64 {
-	if rate <= 0 || n <= 0 || gap <= 0 {
-		return rate
+// drainCapacity estimates the consumer/link capacity from one chunk's drain lag: n bytes handed, then Read called again
+// after gap. The child's stdin pipe absorbs the first chunks regardless of the network; warmup excludes them.
+func drainCapacity(n int, gap time.Duration) float64 {
+	if n <= 0 || gap <= 0 {
+		return 0
 	}
-	gapSec := gap.Seconds()
-	expectedSec := float64(n) / rate
-	switch {
-	case gapSec >= transferBackpressureFactor*expectedSec:
-		next := rate * transferRateDecrease
-		if capacity := float64(n) / gapSec; capacity > 0 && capacity < rate {
-			// Keep a share of the estimated capacity; the child pipe buffer makes this a conservative estimate.
-			next = min(next, capacity*transferCapacityShare)
-		}
-		return clampFloat(next, minRate, maxRate)
-	case gapSec <= transferHealthyFactor*expectedSec:
-		return clampFloat(rate*transferRateIncrease, minRate, maxRate)
-	default:
-		return rate
+	return float64(n) / gap.Seconds()
+}
+
+// nextTransferRateOnBacklog lowers the rate to a share of the measured capacity, while never jumping above the
+// multiplicative halving step and staying within the configured bounds.
+func nextTransferRateOnBacklog(rate, capacity, minRate, maxRate float64) float64 {
+	next := rate * transferRateDecrease
+	if capacity > 0 {
+		next = min(next, capacity*transferCapacityShare)
 	}
+	return clampFloat(next, minRate, maxRate)
 }
 
 func (p *transferPacer) Read(b []byte) (int, error) {

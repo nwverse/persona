@@ -145,7 +145,10 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 	if old != nil {
 		e.Persona = old.Persona
 		e.Provider = firstOf(e.Provider, old.Provider)
-		e.Title = firstOf(e.Title, old.Title)
+		e.Title, e.Named = firstOf(e.Title, old.Title), firstOf(e.Named, old.Named)
+		if e.Bot == "" { // not told whose chat it is (the bots are not read yet): what is known stands
+			e.Bot, e.Home = old.Bot, old.Home
+		}
 		e.Updated = max(e.Updated, old.Updated)
 	} else {
 		e.Persona = PersonaID(e.Orca, e.Agent, e.Provider)
@@ -154,6 +157,13 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		}
 	}
 	e.Seen = now.UnixMilli()
+	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
+		for _, o := range b.byOrca {
+			if o.Home && o.Space == e.Space && o.Orca != e.Orca {
+				o.Home, b.dirty = false, true
+			}
+		}
+	}
 	if old == nil || *old != e {
 		// Seen alone moving is not worth a write: it only orders the closed chats, and an hour does not change that.
 		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || EntryChanged(*old, e) {
@@ -163,6 +173,16 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		b.byOrca[e.Orca] = &c
 	}
 	return e
+}
+
+// Name records the name somebody gave a chat in Persona. It stays the chat's after Orca has its title from it, so a
+// title that reads like one Orca gives by itself is still known for a given one.
+func (b *Book) Name(orca, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e := b.byOrca[orca]; e != nil && name != "" && (e.Title != name || e.Named != name) {
+		e.Title, e.Named, b.dirty = name, name, true
+	}
 }
 
 // EntryChanged reports whether a and b differ in more than when they were last seen.
@@ -217,6 +237,39 @@ func (b *Book) Entry(orca string) (Entry, bool) {
 		return *e, true
 	}
 	return Entry{}, false
+}
+
+// ChatOf is the Orca session id of the chat a Persona session is, "" when none is known: one the bridge lists now
+// (listed: Orca session id → Persona session id), else one of the book at path; of several, as when a chat was closed and
+// its agent's session opened again in another, the one seen last. ids are the session's id and, where it has one, its
+// agent's own: a chat no longer listed is found by its agent's session too, which is what its transcript goes by then.
+func ChatOf(listed map[string]string, path string, ids ...string) string {
+	book := OpenBook(path).byOrca
+	mine := func(id string) bool { return id != "" && slices.Contains(ids, id) }
+	best, last := "", int64(0)
+	take := func(chat string) {
+		seen := int64(0)
+		if e := book[chat]; e != nil {
+			seen = e.Seen
+		}
+		if best == "" || seen > last || seen == last && chat > best {
+			best, last = chat, seen
+		}
+	}
+	for chat, persona := range listed {
+		if mine(persona) {
+			take(chat)
+		}
+	}
+	if best != "" {
+		return best
+	}
+	for chat, e := range book {
+		if mine(e.Persona) || mine(e.Provider) {
+			take(chat)
+		}
+	}
+	return best
 }
 
 // Flush writes the book when it changed, at most every few seconds (any time when force), keeping the BookMax chats

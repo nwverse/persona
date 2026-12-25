@@ -2,6 +2,7 @@ package runtimeextras
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,5 +50,29 @@ func TestStartRefused(t *testing.T) {
 		if got := StartRefused(err); got != want {
 			t.Errorf("%v: %v", err, got)
 		}
+	}
+}
+
+func TestSendSeenChecksTurn(t *testing.T) {
+	row := proto.Session{SourceKind: proto.SourceRuntime, Status: proto.StatusDone, Hierarchy: &proto.SessionHierarchy{RuntimeReadTurn: "current"}}
+	lookup := func(id string) (proto.Session, bool) { return row, id == "chat" }
+	var sent []proto.RuntimeSeen
+	send := func(method string, params any) (json.RawMessage, error) {
+		if method != "session.seen" {
+			t.Fatal(method)
+		}
+		sent = append(sent, params.(proto.RuntimeSeen))
+		return nil, nil
+	}
+	for _, receipt := range []proto.RuntimeSeen{
+		{SessionID: "gone", Turn: "current"}, {SessionID: "chat", Turn: "previous"},
+		{SessionID: "chat", Turn: "current"}, {SessionID: "legacy"},
+	} {
+		if err := SendSeen(receipt, lookup, send); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 2 || sent[0].Turn != "current" || sent[0].SessionID != "chat" || sent[1].SessionID != "legacy" || sent[1].Turn != "" {
+		t.Fatalf("sent %+v", sent)
 	}
 }

@@ -356,7 +356,10 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
 - Seen in the App reaches a runtime that keeps an unread mark of its own (`caps.seen`, #6299): while the runtime lists the session
   `done`, the manager tells the node (`session.seen`) and the runtime clears its mark, so the session is not unread in the runtime's own
   app either. Paseo clears `requiresAttention`; T3 Code's thread is visited, which moves its read watermark
-  (`docs/integrations/engines.md`, "T3 Code"). Best effort, in the background.
+  (`docs/integrations/engines.md`, "T3 Code"). Orca chats use the pane's read mark for the finished turn
+  (`docs/integrations/orca.md`, "Structured sessions"). A runtime can mark its current finished turn explicitly
+  unread again (`runtime_marked_unread` with `runtime_read_turn`, #41291), overriding a prior receipt until the
+  runtime clears the reminder. Archive and pending requests keep their precedence. Receipts run in the background.
 - A parent and the side sessions folded into it (`docs/protocol/protocol.md` "Session hierarchy") are seen separately: the parent's row shows Unread while one of its sides is
   (`children.sides_unread`), and viewing the parent records only the parent. The web (`docs/web/web.md`
   "Side sessions live in their parent's chat", #13496), Android (`docs/android/android.md` "Aligning the Agents list and the Machines page (#3038)", #13524), and Apple clients (`docs/apple/ios.md` "Side sessions (#7944)", #13524) name that side on the parent's row and open it in one tap/click; a seen mark on the parent leaves the row Unread while a side is.
@@ -607,7 +610,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;
-  of several with none named after the folder, none, since which one is the folder's is not known.
+  one of Orca's folder workspaces is the folder's under whatever name it has in Orca; of several with none named after
+  the folder, none, since which one is the folder's is not known.
 - **Else the folder's own space**: `codex-project:<physical folder>`, named as the Codex App names its project there and
   numbered by its place in the App's sidebar, else by the folder's name.
 

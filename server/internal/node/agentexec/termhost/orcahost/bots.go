@@ -114,10 +114,13 @@ type orcaItemAsk struct {
 	answer *orcawire.BotAnswer
 }
 
+// botChatMeta is what the bots' list last said of their chats, by Orca session: the bot's name and id, the chat's own
+// title, and which one is the bot's open Home Chat.
 type botChatMeta struct {
 	names  map[string]string
 	titles map[string]string
 	botIDs map[string]proto.OrcaRef
+	homes  map[string]bool
 }
 
 func (m *botChatMeta) botNameFor(orca string) (string, bool) {
@@ -134,6 +137,8 @@ func (m *botChatMeta) titleFor(orca string) string {
 	}
 	return m.titles[orca]
 }
+
+func (m *botChatMeta) isHome(orca string) bool { return m != nil && m.homes[orca] }
 
 // orcaBotsState is the bridge's part for the bots.
 type orcaBotsState struct {
@@ -181,7 +186,7 @@ func (st *orcaBotsState) noteRename(orca, title string) {
 	} else {
 		titles[orca] = trimmed
 	}
-	st.meta = &botChatMeta{names: st.meta.names, titles: titles, botIDs: st.meta.botIDs}
+	st.meta = &botChatMeta{names: st.meta.names, titles: titles, botIDs: st.meta.botIDs, homes: st.meta.homes}
 }
 
 // botsTick starts a read of the bots when orcaBotsPoll has passed since the last one and none runs: off the refresh
@@ -235,7 +240,8 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	}
 	prev := b.bots.botMeta()
 	homes := &BotHomes{keep: map[string]bool{}}
-	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{}}
+	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{},
+		homes: map[string]bool{}}
 	live := map[string]bool{} // the questions waiting now, and whether a chat Persona lists can hold their card
 	read := map[string]bool{} // the bots whose items were read
 	for i := range bots {
@@ -257,7 +263,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 			}
 			home := string(bot.HomeSessionID)
 			if home != "" {
-				meta.botIDs[home] = bot.BotID
+				meta.botIDs[home], meta.homes[home] = bot.BotID, true
 				if botName != "" {
 					meta.names[home] = botName
 				}
@@ -273,7 +279,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 				if owner != bot.BotID {
 					continue
 				}
-				meta.botIDs[id] = owner
+				meta.botIDs[id], meta.homes[id] = owner, prev.homes[id]
 				if name, ok := prev.names[id]; ok {
 					meta.names[id] = name
 				}
