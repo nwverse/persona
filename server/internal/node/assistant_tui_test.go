@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit/tuisubmittest"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -98,6 +99,15 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 	})
 	t.Run("exit", func(t *testing.T) { _, s, submit := setup(t); s.CheckWaitingSurvives(submit) })
 	t.Run("failed replay", func(t *testing.T) { _, s, submit := setup(t); s.CheckFailedReplay(submit) })
+	t.Run("abandoned resend", func(t *testing.T) {
+		n, s, submit := setup(t)
+		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
+		s.CheckAbandonedResend(&p.stdin, func(id, words string) error {
+			return p.writeInput(assistantInput{recoverID: id, content: []map[string]any{{"type": "text", "text": words}}})
+		}, func() { _ = n.assistantInterrupt(sidA) }, func() {
+			_, _ = tuisubmit.FlushInputReports(t.Context(), p.inputJournal, func(context.Context, devicewire.ModelInputReport) error { return nil })
+		}, submit)
+	})
 	t.Run("fallback", func(t *testing.T) {
 		n, s, _ := setup(t)
 		t.Setenv("PATH", t.TempDir()) // no tmux

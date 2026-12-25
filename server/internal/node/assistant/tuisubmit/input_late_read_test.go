@@ -5,6 +5,8 @@ package tuisubmit
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"slices"
 	"testing"
@@ -44,6 +46,24 @@ func (f *inputFixture) row(v map[string]any) []byte {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	return raw
+}
+
+// resend is the owner sending message id again under the same delivery ID, which the node gives a reference of its own.
+func (f *inputFixture) resend(id, token string) []byte {
+	f.t.Helper()
+	line := f.line(id, token)
+	if err := AcceptInput(f.journal, line); err != nil {
+		f.t.Fatal(err)
+	}
+	return line
+}
+
+func withContent(line []byte) []byte {
+	var m map[string]any
+	_ = json.Unmarshal(line, &m)
+	m["type"], m["message"] = "user", map[string]any{"content": "words"}
+	raw, _ := json.Marshal(m)
 	return raw
 }
 
@@ -181,13 +201,7 @@ func TestTUICancelledIsKeptForADay(t *testing.T) {
 // Keeping the entry must not swallow what the owner sends again under the same delivery ID, or lose the earlier read
 // when that one is stopped too.
 func TestTUIOwnerResendAfterCancelled(t *testing.T) {
-	again := func(f *inputFixture) []byte {
-		line := f.line("one", "token-again")
-		if err := AcceptInput(f.journal, line); err != nil {
-			t.Fatal(err)
-		}
-		return line
-	}
+	again := func(f *inputFixture) []byte { return f.resend("one", "token-again") }
 	t.Run("typed", func(t *testing.T) {
 		f := cancelled(t, "stop", true)
 		f.queue(again(f), false)
@@ -224,4 +238,118 @@ func TestTUIOwnerResendAfterCancelled(t *testing.T) {
 			f.want(f.recover(true), "read one")
 		})
 	}
+}
+
+// The owner was told that a new send did not go in and may send the words again, so that attempt never goes in later.
+// The attempt before it, typed under the same delivery ID, can still turn out read.
+func TestTUIAbandonedResendIsNotReplayed(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome string
+		prior         func(*testing.T) *inputFixture
+	}{
+		{"after a cancelled attempt", "unconfirmed one", func(t *testing.T) *inputFixture { return cancelled(t, "stop", true) }},
+		{"after a cancellation the hub does not have", "unconfirmed one", func(t *testing.T) *inputFixture { return cancelled(t, "stop", false) }},
+		{"after an unconfirmed attempt", "", func(t *testing.T) *inputFixture {
+			f := newInputFixture(t)
+			f.queue(f.accept("one"), false)
+			f.want(f.recover(false), "unconfirmed one")
+			f.reports("unconfirmed one")
+			return f
+		}},
+		{"after a read", "read one", func(t *testing.T) *inputFixture {
+			f := newInputFixture(t)
+			f.queue(f.accept("one"), false)
+			f.read("one")
+			f.want(f.recover(true), "read one")
+			return f
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.prior(t)
+			ahead, again := f.accept("ahead"), f.resend("one", "token-again")
+			waiting := make(chan []byte, 1)
+			waiting <- withContent(again)
+			j, told := f.open(), 0
+			s := NewSubmitter(j, f.journal, CaptureInputPane(41)).
+				Typing(t.TempDir(), func(context.Context, string) error { return errors.New("the paste failed") }, func() string { return f.session }).
+				Telling(io.Discard, func([]devicewire.ModelInputReport) {}, func(_ error, count int) { told = count })
+			if s.answer(t.Context(), s.Submit(t.Context(), withContent(ahead), 1, false), [][]byte{withContent(ahead)}, waiting) || told != 2 {
+				t.Fatalf("told the owner about %d messages, want 2", told)
+			}
+			_ = j.Close()
+			want := []string{"unconfirmed ahead"}
+			if tc.outcome != "" {
+				want = append([]string{tc.outcome}, want...)
+			}
+			f.reports(want...)
+			for range 2 { // restarts
+				f.want(f.recover(true), "")
+			}
+			j = f.open()
+			if _, send, _ := j.StageLine(again, f.session, CaptureInputPane(41), true); send {
+				t.Fatal("the attempt the owner was told about went in")
+			}
+			_ = j.Close()
+			if tc.outcome != "read one" {
+				f.read("one")
+				f.want(f.recover(true), "read one")
+				f.reports("read one")
+			}
+			if files, _ := os.ReadDir(acceptedDir(f.journal)); len(files) != 0 {
+				t.Fatalf("still accepted: %v", files)
+			}
+		})
+	}
+}
+
+func TestTUIEarlierAttemptTurnsOutRead(t *testing.T) {
+	again := func(t *testing.T, tokens ...string) *inputFixture {
+		f := cancelled(t, "stop", true)
+		for _, token := range tokens {
+			f.queue(f.resend("one", token), false)
+		}
+		return f
+	}
+	t.Run("after a restart", func(t *testing.T) {
+		f := again(t, "token-second")
+		f.read("one")
+		f.want(f.recover(true), "read one") // and the second attempt is not replayed
+		f.reports("read one")
+	})
+	t.Run("by the running process", func(t *testing.T) {
+		f := again(t, "token-second")
+		j := f.open()
+		defer j.Close()
+		row := f.row(map[string]any{"type": "user", "uuid": "read-one", "message": map[string]any{"content": tuiDeliveryMarker("token-one")}})
+		if got := j.Observe(row); len(got) != 1 || got[0].State != tuiInputRead || got[0].ModelLine != "read-one" {
+			t.Fatalf("the earlier attempt's read: %v", got)
+		}
+	})
+	t.Run("the replay keeps it", func(t *testing.T) {
+		f := again(t)
+		second := f.resend("one", "token-second")
+		f.queue(second, false)
+		f.want(f.recover(true), "replay one")
+		f.queue(second, true)
+		f.read("one")
+		f.want(f.recover(true), "read one")
+	})
+	t.Run("not read, the second attempt is replayed", func(t *testing.T) {
+		f := again(t, "token-second")
+		f.want(f.recover(true), "replay one")
+	})
+	t.Run("a few attempts are kept", func(t *testing.T) {
+		f := again(t)
+		for _, token := range []string{"a", "b", "c", "d", "e", "f"} {
+			f.queue(f.resend("one", token), false)
+			f.stop()
+			f.recover(true)
+			f.report()
+		}
+		j := f.open()
+		defer j.Close()
+		if got := len(j.inputs[0].Earlier); len(j.inputs) != 1 || got != earlierKeep {
+			t.Fatalf("%d entries, %d earlier attempts, want 1 and %d", len(j.inputs), got, earlierKeep)
+		}
+	})
 }

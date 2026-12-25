@@ -3,6 +3,7 @@ package tuisubmit
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -47,7 +48,12 @@ type tuiPendingInput struct {
 	Waiting   bool            `json:"waiting,omitempty"` // accepted, never typed
 	Status    tuiInputStatus  `json:"status,omitempty"`
 	ModelLine string          `json:"model_line,omitempty"`
+	// Earlier attempts typed under the same delivery ID, newest first: only where their read would show.
+	Earlier []tuiPendingInput `json:"earlier,omitempty"`
 }
+
+// earlierKeep bounds the earlier attempts of one message.
+const earlierKeep = 4
 
 // A bridge holds the session lock for its lifetime. Its child must also be
 // gone before a replacement can conclude that the transcript stopped growing.
@@ -218,10 +224,13 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 		}
 		in.Waiting = true
 		if i >= 0 {
-			in = next[i].orUntyped(in)
+			in = in.after(next[i])
 		}
 		in.Status, in.Line = tuiInputCancelled, nil
 	} else {
+		if i >= 0 {
+			in.Earlier = in.after(next[i]).Earlier
+		}
 		in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
 		in.Offset, in.Anchor = tuiTranscriptAnchor(path)
 	}
@@ -304,9 +313,6 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 			moved = append(moved, in.ID)
 			continue
 		case j.stopped(in):
-			if i >= 0 {
-				in = next[i].orUntyped(in)
-			}
 			in.Status = tuiInputCancelled
 		case !settled || late(in):
 			in.Status = tuiInputUnconfirmed
@@ -316,7 +322,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		}
 		in.Line, changed, moved = nil, true, append(moved, in.ID)
 		if i >= 0 {
-			next[i] = in
+			next[i] = in.after(next[i])
 		} else {
 			next = append(next, in)
 		}
@@ -341,17 +347,44 @@ func (j *InputJournal) sentAgain(prior, in tuiPendingInput) bool {
 		prior.Status == tuiInputCancelled && reportedInputs(j.path)(prior))
 }
 
-// orUntyped is in when it was typed, since its read can still show in the transcript, and the untyped later otherwise.
-func (in tuiPendingInput) orUntyped(later tuiPendingInput) tuiPendingInput {
-	if in.Waiting {
-		return later
+// after is in, which takes the place of prior, with what can still show that prior or an attempt before it was read. A
+// copy of prior is still the same attempt.
+func (in tuiPendingInput) after(prior tuiPendingInput) tuiPendingInput {
+	if in.Token == prior.Token {
+		return prior
 	}
+	in.Earlier = slices.Clone(prior.Earlier)
+	if !prior.Waiting {
+		typed := tuiPendingInput{ID: prior.ID, Token: prior.Token, Sent: prior.Sent, Path: prior.Path, Offset: prior.Offset, Anchor: prior.Anchor}
+		in.Earlier = slices.Insert(in.Earlier, 0, typed)
+	}
+	in.Earlier = in.Earlier[:min(len(in.Earlier), earlierKeep)]
 	return in
 }
 
-// lateRead says a read of the settled in can still show: it was typed, and no read was found yet.
+// lateRead says a read of the settled in can still show: it or an attempt before it was typed, and no read was found yet.
 func (in tuiPendingInput) lateRead() bool {
-	return in.Status == tuiInputUnconfirmed || in.Status == tuiInputCancelled && !in.Waiting
+	return in.Status == tuiInputUnconfirmed || in.Status == tuiInputCancelled && (!in.Waiting || len(in.Earlier) != 0)
+}
+
+// modelLine is the row's ID when it is the model input of any attempt.
+func (in tuiPendingInput) modelLine(row tuiDeliveryRow) string {
+	id := row.modelLine("Persona delivery reference: " + in.Token)
+	for _, e := range in.Earlier {
+		id = cmp.Or(id, e.modelLine(row))
+	}
+	return id
+}
+
+// inspect looks for the attempt in, and for a read of the ones before it.
+func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
+	read, cancelled, queued = in.inspectAttempt()
+	for _, e := range in.Earlier {
+		if read == "" {
+			read, _, _ = e.inspectAttempt()
+		}
+	}
+	return read, cancelled, queued
 }
 
 type inputEvidence struct {
@@ -469,9 +502,9 @@ func tuiModelTextHasMarker(raw json.RawMessage, marker string) bool {
 	return false
 }
 
-// inspect requires a complete transcript tail from before the paste. Enqueue
+// inspectAttempt requires a complete transcript tail from before the paste. Enqueue
 // is evidence of waiting only until a queue mutation or a model input takes it.
-func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
+func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued bool) {
 	if in.Offset < 0 {
 		return "", false, false
 	}
@@ -557,7 +590,7 @@ func (j *InputJournal) observe(line []byte) []tuiPendingInput {
 		if in.Status == tuiInputRead { // final; a cancelled one can still turn out read
 			continue
 		}
-		if id := row.modelLine("Persona delivery reference: " + in.Token); id != "" {
+		if id := in.modelLine(row); id != "" {
 			in.Status, in.ModelLine, in.Line = tuiInputRead, id, nil
 			next[i] = in
 			outcomes = append(outcomes, in)

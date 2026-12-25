@@ -1,6 +1,7 @@
 package tuisubmittest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -206,6 +207,71 @@ func (s *Session) CheckFailedReplay(submit func(context.Context, *Bridge)) {
 	slices.Sort(got)
 	s.want(strings.Join(got, ", "), "read third, unconfirmed first, unconfirmed second")
 }
+
+// CheckAbandonedResend: a message was typed and stopped, and the owner's second send of it waits behind one that does not
+// go in. The owner is told and writes the words again, so they go in once. write makes the node write a message.
+func (s *Session) CheckAbandonedResend(stdin *io.WriteCloser, write func(id, words string) error, stop, report func(), submit func(context.Context, *Bridge)) {
+	s.t.Helper()
+	send := func(id, words string) []byte {
+		out := &written{}
+		*stdin = out
+		if err := write(id, words); err != nil || !bytes.Contains(out.line, []byte(words)) {
+			s.t.Fatalf("the process got %q: %v", out.line, err)
+		}
+		return out.line
+	}
+	run := func(typeText func(context.Context, string) error, told func(), messages ...[2]string) {
+		ctx, cancel := context.WithTimeout(s.t.Context(), 20*time.Second)
+		defer cancel()
+		started := time.Now()
+		var lines [][]byte
+		for _, m := range messages {
+			lines = append(lines, send(m[0], m[1]))
+		}
+		b := s.open(nil, lines...)
+		defer b.Journal.Close()
+		b.Replay = tuisubmit.SentBefore(b.Replay, started) // the rest comes on stdin
+		b.TypeText = func(ctx context.Context, text string) error {
+			if len(b.Lines) == 0 {
+				defer cancel()
+			}
+			return typeText(ctx, text)
+		}
+		b.Notice = func(text string) {
+			if strings.Contains(text, "did not get") {
+				told()
+				cancel()
+			}
+		}
+		submit(ctx, b)
+	}
+	run(func(_ context.Context, text string) error { s.queue(text); return nil }, func() {}, [2]string{"one", "do once"})
+	stop()
+	s.want(s.recovered(), "cancelled one")
+	report()
+	s.want(s.recovered(), "")
+	told := 0
+	run(func(context.Context, string) error { return errors.New("the paste failed") }, func() { told++ }, [2]string{"ahead", "ahead"}, [2]string{"one", "do once"})
+	if told != 1 {
+		s.t.Fatalf("the owner was told %d times", told)
+	}
+	report()
+	var typed []string
+	run(func(_ context.Context, text string) error {
+		typed = append(typed, strings.SplitN(text, "\n", 2)[0])
+		return nil
+	}, func() {}, [2]string{"manual", "do once"})
+	s.want(strings.Join(typed, ", "), "do once")
+}
+
+type written struct{ line []byte }
+
+func (w *written) Write(line []byte) (int, error) {
+	w.line = append(w.line, line...)
+	return len(line), nil
+}
+
+func (w *written) Close() error { return nil }
 
 // CheckFallback: Claude Code's interactive screen does not start, so claude -p takes the new message. run runs the
 // bridge, started now, with it on stdin.
