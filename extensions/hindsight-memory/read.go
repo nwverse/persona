@@ -15,6 +15,12 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+// Both registered rulebooks and fact reads use the installation dataset.
+// Model reads have a separate explicit request and never enter fact pages.
+func (e *engine) configuredPartition(space string) partition {
+	return partition{OwnerID: e.cfg.OwnerID, SpaceID: space, DatasetID: e.cfg.DatasetID}
+}
+
 type providerMemory struct {
 	ID          string            `json:"id"`
 	Text        string            `json:"text"`
@@ -544,7 +550,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if len(p.Layers) > 0 && !slices.Contains(p.Layers, "fact") {
 		return out, nil
 	}
-	a := access{partition: partition{OwnerID: e.cfg.OwnerID, SpaceID: spaceID, DatasetID: e.cfg.DatasetID}, Visibility: []string{"shared_with_workers"}}
+	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared_with_workers"}}
 	if v2 && mainSpaceGranted && env.IncludeAssistantOnly {
 		a.Visibility = []string{"shared_with_workers", "assistant_only"}
 	}
