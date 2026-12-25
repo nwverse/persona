@@ -3,8 +3,8 @@
 //  - Discovers available models from `opencode models --verbose` (and merges ACP session configOptions)
 //  - Starts new Agent sessions (`session.start`) and Persona Assistant conversations (`assistant: true`) via `opencode acp`
 //  - Loads `AGENTS.md` natively from the requested working directory (`~/.persona/assistant` for Assistant chats)
-//  - Runs an Assistant conversation's Persona tools in a process of its own (`personad mcp`), and gives the ordinary
-//    Agents, which share one process, theirs through a private loopback HTTP MCP proxy (`lib/mcp.js`), with strict
+//  - Runs an Assistant conversation's Persona tools in a process of its own (`personad mcp`, withTools), and gives the
+//    ordinary Agents, which share one process, theirs through a private loopback HTTP MCP proxy (`lib/mcp.js`), with strict
 //    assistant vs. ordinary Agent tool scoping and command-gate enforcement
 //  - Reads existing sessions from `opencode.db` (both 1.x `session`/`message`/`part` and 2.x `session_v2`/`session_message`),
 //    listing sessions not owned by this companion as `offline` so a live `opencode serve` plugin wins (`prefer_running`)
@@ -15,16 +15,17 @@
 // version/config/ACP self-check must pass before supervision is advertised.
 
 import { assistantPreview } from '../../runtime-sdk/lib/assistant-preview.js'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { createRuntime, interactionId, light, page, RpcError, snippet } from '../../runtime-sdk/index.js'
 import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { OpencodeAcpClient, opencodeCliMajorOf, privateAcpArgs } from './acp.js'
 import { createAssistantWorkers } from './assistant-workers.js'
 import { isMemoryWritePath } from './memory-write.js'
-import { createSupervisionStore, policyFingerprint, supportsSystemPrompt } from './supervision.js'
+import { createSupervisionStore, policyEnvironment, policyFingerprint, supportsSystemPrompt } from './supervision.js'
 import { DB_MISSING, DB_READ_ERROR, defaultDbPath, defaultPtyDir, isDbNotFoundError, openReadOnly } from './db.js'
 import {
   COMPACT_NOTICE,
@@ -238,6 +239,8 @@ export function createOpencodeCompanion(options = {}) {
   const policyStore = options.policyStore || createSupervisionStore({ home, bin, env: acpOptions.env, directory: options.policyDir })
   let supervisionReady = null
   let nativesError = null
+  // On Windows the node cannot tell a caller's process, so every conversation's tools stay with the proxy.
+  const ownTools = process.platform !== 'win32'
   const sharedAcp = options.acp || new OpencodeAcpClient(acpOptions)
   // ACP speaks native session ids; Persona keeps a conversation's first one after a policy rotation (rotateNative).
   const nativeOwner = new Map()
@@ -335,17 +338,6 @@ export function createOpencodeCompanion(options = {}) {
     log,
   })
 
-  // The tools of an Assistant conversation: a process below the conversation's own, by which the node knows whose they
-  // are, listing every tool by its own name. undefined on Windows, where the node cannot tell a caller's process.
-  function conversationTools(id) {
-    if (process.platform === 'win32') return undefined
-    const root = stateDir(home, env)
-    const command = options.personadBin || ['persona-node', 'personad'].map((name) => join(root, 'bin', name)).find(existsSync)
-    if (!command) throw new RpcError('The Persona program was not found on this computer. Nothing was sent.', 'unsupported')
-    const variables = { SESSION_ID: id, ASSISTANT: '1', HOME: root, MCP_PLAIN: '1' }
-    return [{ name: 'persona', command, args: ['mcp'], env: Object.entries(variables).map(([name, value]) => ({ name: 'PERSONA_' + name, value })) }]
-  }
-
   const initialLaunchers = launcherName
     ? [buildLauncher({ name: launcherName, displayName, models: catalog, defaultModel: displayDefaultModel })]
     : undefined
@@ -403,11 +395,17 @@ export function createOpencodeCompanion(options = {}) {
     now,
     async create(worker, session) {
       const config = { ...acpOptions, args: privateAcpArgs(acpOptions.args), processGroup: true }
+      let allocated
       try {
+        if (session && !session.mcpRoute && !ownTools) {
+          session.mcpRoute = allocated = await mcpProxy.allocate({ session, sessionId: session.id, assistant: true })
+        }
         if (session?.policyRecord) {
           if (!supervisionReady) throw new RpcError('OpenCode follow-up instructions are unavailable', SUPERVISION_ERROR_CODE)
-          const checkedEnv = await policyStore.verify(session.policyRecord, true)
-          if (supervisionReady.channel !== 'append') config.env = checkedEnv
+          const checkedEnv = await policyStore.verify(session.policyRecord, session.mcpRoute ?? {})
+          config.env = supervisionReady.channel === 'append'
+            ? policyEnvironment(acpOptions.env, null, session.mcpRoute ?? {})
+            : checkedEnv
         }
         const client = options.assistantAcpFactory ? options.assistantAcpFactory(config) : new OpencodeAcpClient(config)
         if (client === sharedAcp || [...assistantWorkers.workers].some((other) => other !== worker && other.acp === client)) {
@@ -415,6 +413,7 @@ export function createOpencodeCompanion(options = {}) {
         }
         return connectAcp(client, worker)
       } catch (error) {
+        if (allocated) { allocated.release(); session.mcpRoute = null }
         if (session?.policyRecord) throw new RpcError('OpenCode follow-up instruction self-check failed. Nothing was sent.', SUPERVISION_ERROR_CODE)
         throw error
       }
@@ -1066,6 +1065,7 @@ export function createOpencodeCompanion(options = {}) {
       tail: Promise.resolve(),
       abort: null,
       mcpRoute: null,
+      toolsPid: 0,
       liveItems: [],
       liveSeq: 0,
       pushedSeq: 0,
@@ -1923,7 +1923,7 @@ export function createOpencodeCompanion(options = {}) {
   // A new native session for a conversation whose policy changed on the rotate channel. Its system prompt carries the
   // new policy (none after a demotion); the earlier native sessions stay on disk and are read as one transcript.
   async function rotateNative(s, acp) {
-    const created = await acp.newSession({ cwd: s.cwd, mcpServers: s.tools })
+    const created = await acp.newSession({ cwd: s.cwd, mcpServers: s.mcpRoute ? [s.mcpRoute.acpServer] : [] })
     const native = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
     if (!native || native === s.native || live.has(native) || nativeOwner.has(native)) throw new RpcError('OpenCode did not start a new session. Nothing was sent.', SUPERVISION_ERROR_CODE)
     assertSessionOpen(s.id)
@@ -1933,7 +1933,35 @@ export function createOpencodeCompanion(options = {}) {
     s.snapshot = snapshot
     s.rotating = false
     s.history = `opencode:${s.id}:${native}`
+    if (!s.mcpRoute) await withTools(s, acp)
     return created
+  }
+
+  // Loads an Assistant conversation with its tools: a process of its own below it, by which the node knows whose they
+  // are. OpenCode answers once they are listed, or without a word when they could not be, so the process leaves its pid
+  // in a file when it has listed them. One that does not (missing, broken or older than this) leaves them to the proxy.
+  async function withTools(s, acp) {
+    const load = (server) => acp.resumeSession({ sessionId: s.native, cwd: s.cwd, mcpServers: [server], ...nativePolicy(s) })
+    if (!s.mcpRoute) {
+      await gates.refresh()
+      const root = stateDir(home, env), file = join(tmpdir(), `persona-${randomUUID()}`)
+      const command = [options.personadBin, join(root, 'bin', 'persona-node'), join(root, 'bin', 'personad')].find((path) => path && existsSync(path)) || root
+      const variables = { SESSION_ID: s.id, ASSISTANT: '1', HOME: root, MCP_PLAIN: file }
+      try {
+        await writeFile(file, '', { mode: 0o600, flag: 'wx' })
+        const res = await load({ name: 'persona', command, args: ['mcp'], env: Object.entries(variables).map(([name, value]) => ({ name: 'PERSONA_' + name, value })) })
+        s.toolsPid = Number(await readFile(file))
+        if (isPidAlive(s.toolsPid)) return res
+      } finally { await rm(file, { force: true }) }
+      log(`persona: opencode: ${command} does not run a conversation's tools; the companion does`)
+      const route = await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
+      if (stopped || closedSessions.has(s.id)) {
+        route.release()
+        throw new RpcError('opencode 会话已关闭', 'closed')
+      }
+      s.mcpRoute = route
+    }
+    return load(s.mcpRoute.acpServer)
   }
 
   async function ensureLoaded(s, acp, { isCancelled } = {}) {
@@ -1944,10 +1972,10 @@ export function createOpencodeCompanion(options = {}) {
     verifyWorkerPolicy(s, initialized)
     if (!s.rotating && s.loadedGeneration === acp.generation && acp.loadedSessions.has(s.native)) return
     const desiredMode = s.mode
-    if (s.assistant) await gates.refresh()
-    s.tools = s.assistant && conversationTools(s.id)
-    if (!s.tools && !s.mcpRoute) {
-      const route = await mcpProxy.forSession(s)
+    if (!s.mcpRoute && !(s.assistant && ownTools)) {
+      const route = s.assistant
+        ? await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
+        : await mcpProxy.forSession(s)
       if (stopped || closedSessions.has(s.id)) {
         route?.release()
         throw new RpcError('opencode 会话已关闭', 'closed')
@@ -1957,17 +1985,14 @@ export function createOpencodeCompanion(options = {}) {
       } else {
         s.mcpRoute = route
       }
+      if (isCancelled?.()) return
     }
-    if (isCancelled?.()) return
-    s.tools ||= [s.mcpRoute.acpServer]
     const desired = { model: s.model, effort: s.effort, permission_mode: desiredMode }
     const wasTempDirty = Boolean(s.tempModelDirty)
     const dirtyTempModel = s.dirtyTempModel || ''
     const dirtyTempEffort = s.dirtyTempEffort || ''
-    const res = s.rotating ? await rotateNative(s, acp) : await (s.assistant ? acp.resumeSession({
-      sessionId: s.native, cwd: s.cwd, mcpServers: s.tools, ...nativePolicy(s),
-    }) : acp.loadSession({
-      sessionId: s.native, cwd: s.cwd, mcpServers: s.tools,
+    const res = s.rotating ? await rotateNative(s, acp) : await (s.assistant ? withTools(s, acp) : acp.loadSession({
+      sessionId: s.native, cwd: s.cwd, mcpServers: [s.mcpRoute.acpServer],
     }))
     if (stopped || closedSessions.has(s.id)) {
       s.mcpRoute?.release()
@@ -2324,18 +2349,18 @@ export function createOpencodeCompanion(options = {}) {
     }
 
     const isAsst = assistantEnabled && (params.assistant === true || isAssistantDir(cwd, home))
-    if (isAsst) await gates.refresh({ throwOnError: rt.hubConnected })
+    if (isAsst) await gates.ensure()
     if (initialPolicy && !isAsst) throw new RpcError('Follow-up instructions require an Assistant conversation', SUPERVISION_ERROR_CODE)
-    let worker, record
+    let worker, record, seed
     let acp = sharedAcp
     let route
     let sessionId = ''
     let createdState
     if (!worker) cancelAcpIdleStop()
     try {
-      if (!isAsst || !conversationTools('')) route = await mcpProxy.allocate({ assistant: isAsst })
+      if (!isAsst || !ownTools) route = await mcpProxy.allocate({ assistant: isAsst })
       record = isAsst ? await policyStore.create(initialPolicy) : null
-      const seed = { policy: initialPolicy, policyRecord: record }
+      seed = { policy: initialPolicy, policyRecord: record, mcpRoute: route }
       worker = isAsst ? await assistantWorkers.reserve(seed) : null
       acp = worker?.acp || sharedAcp
       const initialized = await acp.ensureStarted()
@@ -2344,7 +2369,7 @@ export function createOpencodeCompanion(options = {}) {
       sessionId = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
       if (!sessionId) throw new RpcError('opencode ACP 没有返回新会话 ID', 'opencode')
       // The process of a conversation's tools is told its id, so they join it once it has one.
-      if (!route) await acp.resumeSession({ sessionId, cwd, mcpServers: conversationTools(sessionId), ...nativePolicy(seed) })
+      if (!route) await withTools(Object.assign(seed, { id: sessionId, native: sessionId, cwd }), acp)
       await policyStore.bind(record, sessionId)
 
       const initialTitle = typeof params.prompt === 'string' && params.prompt.trim()
@@ -2370,8 +2395,9 @@ export function createOpencodeCompanion(options = {}) {
         rt.assistantPid(s.id, acp.pid)
       }
       s.loadedGeneration = acp.generation
-      s.mcpRoute = route
-      route?.bind(s)
+      s.toolsPid = seed.toolsPid
+      s.mcpRoute = seed.mcpRoute
+      s.mcpRoute?.bind(s)
       onSessionId?.(sessionId)
       applyConfigOptions(s, created.configOptions, { preserveMode: Boolean(reqMode) })
 
@@ -2411,7 +2437,7 @@ export function createOpencodeCompanion(options = {}) {
       scheduleAcpIdleStop()
       return { session: liveRow(s) }
     } catch (err) {
-      route?.release()
+      ;(seed?.mcpRoute || route)?.release()
       if (createdState && live.get(sessionId) === createdState) {
         live.delete(sessionId)
         await acp.closeSession(sessionId).catch(() => {})
@@ -2650,6 +2676,7 @@ export function createOpencodeCompanion(options = {}) {
             finishPrePromptCancel()
             return
           }
+          if (isAsst && !s.mcpRoute && !isPidAlive(s.toolsPid)) s.loadedGeneration = 0 // its tools have ended
           await ensureLoaded(s, turnAcp, { isCancelled: cancelledBeforePrompt })
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()

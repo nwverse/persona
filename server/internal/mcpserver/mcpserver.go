@@ -466,6 +466,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
 			flag.Store(snapshot.OpIDDedup)
 		}
+		sayListed()
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
 		}
@@ -1185,7 +1186,16 @@ func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
 
 // plain: the program that started this server takes the tools as the node lists them, each under its own name, and results
 // whole (PERSONA_MCP_PLAIN, OpenCode's conversations): nothing is folded, added or cut here.
-func plain() bool { return identity.Getenv("PERSONA_MCP_PLAIN") == "1" }
+func plain() bool { return identity.Getenv("PERSONA_MCP_PLAIN") != "" }
+
+// sayListed leaves this process's id in the file PERSONA_MCP_PLAIN names, while that file is there: whoever made it reads
+// that the tools are listed, plain, and by which process. It makes no file: nobody would read it.
+func sayListed() {
+	if f, err := os.OpenFile(identity.Getenv("PERSONA_MCP_PLAIN"), os.O_WRONLY|os.O_TRUNC, 0); err == nil {
+		_, _ = fmt.Fprint(f, os.Getpid())
+		_ = f.Close()
+	}
+}
 
 // mcpScope names a scoped MCP server registration (PERSONA_MCP_SCOPE: "desktop" for Antigravity Desktop).
 func mcpScope() string { return strings.TrimSpace(identity.Getenv("PERSONA_MCP_SCOPE")) }
