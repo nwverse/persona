@@ -31,7 +31,7 @@ func TestEmbeddedPluginIsTheRepositorysOne(t *testing.T) {
 	}
 	for _, f := range b.Files {
 		if filepath.Dir(f.Path) == "tests" || f.Path == "README.md" {
-			t.Fatalf("a file only the repository needs is carried: %s", f.Path)
+			t.Fatalf("a file only the repository needs is carried: %s (made by an older build? run go generate)", f.Path)
 		}
 	}
 	if _, ok := b.marketFiles()[".claude-plugin/marketplace.json"]; !ok {
