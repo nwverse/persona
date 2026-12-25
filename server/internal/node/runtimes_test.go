@@ -1085,6 +1085,50 @@ func TestRuntimeAskAlwaysKeysOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+// A row takes the queue's actions away from its own session (#41192: an Orca without the methods); one that says nothing
+// keeps what the runtime declared. A working Claude session lists its transcript's queue only where the runtime keeps none.
+func TestRuntimeRowNarrowsItsQueue(t *testing.T) {
+	n, _ := runtimeNode(t)
+	path := sdkTranscript(t, n, sdkSession, "Working on it.")
+	appendLine(t, path, `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-04T10:00:06Z","content":"typed into Claude Code"}`)
+	hello := paseoHello()
+	hello["caps"].(map[string]any)["queue_edit"] = true
+	hello["caps"].(map[string]any)["queue_send_now"] = true
+	h := dialRuntime(t, n, hello)
+	row := func(caps map[string]any) map[string]any {
+		return map[string]any{"session_id": "paseo-a1", "transcript": sdkSession, "agent": "claude", "status": "working", "cwd": "/w/app",
+			"queued": []string{"waits in the runtime"}, "capabilities": caps}
+	}
+	for _, tc := range []struct {
+		caps          map[string]any
+		edit, sendNow bool
+		queued        string
+	}{
+		{nil, true, true, "waits in the runtime"},
+		{map[string]any{"queue_edit": false}, false, true, "waits in the runtime"},
+		{map[string]any{"queue_edit": false, "queue_send_now": false}, false, false, "typed into Claude Code"},
+	} {
+		_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row(tc.caps)}})
+		var s proto.Session
+		waitFor(t, fmt.Sprintf("the row with %v", tc.caps), func() bool {
+			freshOffline()
+			s = listed(t, n)["paseo-a1"]
+			c := s.Capabilities
+			return c != nil && c.QueueEdit != nil && *c.QueueEdit == tc.edit && c.QueueSendNow != nil && *c.QueueSendNow == tc.sendNow
+		})
+		if !slices.Equal(s.Queued, []string{tc.queued}) {
+			t.Errorf("%v: the row lists %q, want %q", tc.caps, s.Queued, tc.queued)
+		}
+	}
+	// What the app shows goes along with an edit, so a runtime can tell that the queue changed.
+	if _, err := nodeCall(t, n, "session.queue.edit", map[string]any{"session_id": "paseo-a1", "keep": []int{}, "expected_queue": []string{"a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := h.got("session.queue.edit"); len(calls) != 1 || string(calls[0]) != `{"expected_queue":["a"],"keep":[],"session_id":"paseo-a1"}` {
+		t.Fatalf("the runtime got %s", calls)
+	}
+}
+
 func TestRuntimeSendOmitsEmptyImagesOnWire(t *testing.T) {
 	n, _ := runtimeNode(t)
 	hello := map[string]any{

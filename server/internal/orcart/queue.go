@@ -1,0 +1,132 @@
+package orcart
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// A chat's queue (#41192): a message sent while the chat's agent works waits in Orca, which starts the waiting ones in
+// order, one turn each. The newest history page lists them (Client.Head), and each can be taken out, moved, or sent
+// ahead of the running turn's end. Nothing on the local socket says that a queue changed. Checked on Orca 1.4.277 to
+// 1.4.322 (docs/integrations/orca.md "Structured sessions").
+
+// The capabilities (Status.Capabilities) of a chat's queue: a host without one has no such methods.
+const (
+	// CapChatQueue: a waiting message can be taken out (DropQueued) and sent now (SendQueued).
+	CapChatQueue = "agent-session.queued-messages.v2"
+	// CapChatQueueOrder: and moved (MoveQueued).
+	CapChatQueueOrder = "agent-session.queued-message-reorder.v1"
+)
+
+// What Options.Steering says a chat does with a message sent for its running turn: its agent takes the message into the
+// turn, or cannot, and Orca holds the message until the turn ends.
+const (
+	SteerInject = "inject"
+	SteerQueue  = "queue"
+)
+
+// queuePage is what a history page says of the chat's queue.
+type queuePage struct {
+	QueuedMessages []struct {
+		MessageID string `json:"messageId"`
+		// Unattended: no person typed it here (another agent's mail, a scheduled run). Origin says so too, for a message
+		// Orca wrote for a person (a bot's first one, a card's answer).
+		Unattended bool `json:"unattended"`
+		Body       struct {
+			JournalBody
+			Origin string `json:"origin"`
+		} `json:"body"`
+	} `json:"queuedMessages"`
+	Submissions []struct {
+		QueuedMessageID string `json:"queuedMessageId"`
+		DispatchState   string `json:"dispatchState"`
+	} `json:"submissions"`
+}
+
+// waiting are the messages people typed that wait, in the order Orca sends them.
+func (p queuePage) waiting() []JournalItem {
+	var out []JournalItem
+	for _, m := range p.QueuedMessages {
+		if m.MessageID != "" && !m.Unattended && m.Body.Origin == "" {
+			out = append(out, JournalItem{ItemID: m.MessageID, Body: m.Body.JournalBody})
+		}
+	}
+	return out
+}
+
+// taken are the messages Orca took out of the queue that the agent does not have yet.
+func (p queuePage) taken() []string {
+	var out []string
+	for _, s := range p.Submissions {
+		if s.QueuedMessageID != "" && s.DispatchState == "pending" {
+			out = append(out, s.QueuedMessageID)
+		}
+	}
+	return out
+}
+
+// SendChat is agentSession.send: text and images (files on this machine) as the user's next message. While a turn runs it
+// waits in the chat's queue, or, with steer, goes into that turn when the agent can take it there (SteerInject). queued:
+// Orca put it in the queue, where w.OperationID names it. Orca answers once it took the message, before the agent does.
+func (c *Client) SendChat(ctx context.Context, w Write, text string, images []string, steer bool) (queued bool, err error) {
+	var blocks []any
+	if t := strings.TrimRight(text, " \t\r\n"); t != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": t})
+	}
+	for _, p := range images {
+		blocks = append(blocks, map[string]any{"type": "image-ref", "path": p})
+	}
+	if len(blocks) == 0 {
+		return false, fmt.Errorf("orca agentSession.send: nothing to send")
+	}
+	fields := map[string]any{"body": map[string]any{"kind": "message", "role": "user", "blocks": blocks}}
+	if !steer {
+		fields["delivery"] = "queue-if-active"
+	}
+	var sent struct {
+		Queued *struct {
+			State string `json:"state"`
+		} `json:"queued"`
+	}
+	err = c.mutate(ctx, "agentSession.send", "agentSession.send", w, fields, &sent)
+	// A message sent again after it was taken out of the queue answers as withdrawn: it waits no more.
+	return err == nil && sent.Queued != nil && sent.Queued.State != "withdrawn", err
+}
+
+// SendSession is SendChat behind the running turn, for a caller that does not ask whether the message waits.
+func (c *Client) SendSession(ctx context.Context, w Write, text string, images []string) error {
+	_, err := c.SendChat(ctx, w, text, images, false)
+	return err
+}
+
+// DropQueued is agentSession.queuedMessageDelete: the waiting message id leaves the queue. false: Orca took it out for
+// the agent already, and it stays where it went. One nobody finds there any more has left.
+func (c *Client) DropQueued(ctx context.Context, w Write, id string) (bool, error) {
+	var res struct {
+		Disposition string `json:"disposition"`
+	}
+	err := c.mutate(ctx, "agentSession.queuedMessageDelete", "agentSession.queuedMessageDelete", w, map[string]any{"messageId": id}, &res)
+	return err == nil && res.Disposition != "dispatched", err
+}
+
+// MoveQueued is agentSession.queuedMessageMove: the waiting message id goes right before the message before, or to the
+// queue's end (""). false: one of the two does not wait any more, and nothing moved.
+func (c *Client) MoveQueued(ctx context.Context, w Write, id, before string) (bool, error) {
+	fields := map[string]any{"messageId": id, "beforeMessageId": nil}
+	if before != "" {
+		fields["beforeMessageId"] = before
+	}
+	var res struct {
+		Status string `json:"status"`
+	}
+	err := c.mutate(ctx, "agentSession.queuedMessageMove", "agentSession.queuedMessageMove", w, fields, &res)
+	return err == nil && res.Status == "moved", err
+}
+
+// SendQueued is agentSession.queuedMessageSend: the waiting message id goes to the agent now, into the running turn where
+// the agent takes one there; a chat whose agent does not (SteerQueue) has it as soon as the turn ends. The rest of the
+// queue follows in order, also one Orca had paused (after a stop, or while the chat was closed).
+func (c *Client) SendQueued(ctx context.Context, w Write, id string) error {
+	return c.mutate(ctx, "agentSession.queuedMessageSend", "agentSession.queuedMessageSend", w, map[string]any{"messageId": id}, nil)
+}

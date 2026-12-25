@@ -368,7 +368,10 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
+	// A runtime that keeps a queue of its own lists what waits in it (Orca, T3 Code): Claude Code has not seen those
+	// messages, so its transcript cannot say.
+	if c := s.Capabilities; (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) &&
+		!(c != nil && (c.QueueEdit != nil && *c.QueueEdit || c.QueueSendNow != nil && *c.QueueSendNow)) {
 		s.Queued = m.queue
 	}
 	own := s.Background

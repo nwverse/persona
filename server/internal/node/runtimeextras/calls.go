@@ -369,8 +369,10 @@ func SessionQueueEditParams(sessionID string, params json.RawMessage) (map[strin
 		return nil, err
 	}
 	editParams := map[string]any{"session_id": sessionID}
+	if edit.ExpectedQueue != nil || edit.ExpectedUnconfirmed != nil {
+		editParams["expected_queue"] = edit.ExpectedQueue // the queue as the app shows it, when it says so
+	}
 	if edit.ExpectedUnconfirmed != nil {
-		editParams["expected_queue"] = edit.ExpectedQueue
 		editParams["expected_unconfirmed"] = edit.ExpectedUnconfirmed
 	}
 	if keep := bytes.TrimSpace(edit.Keep); len(keep) > 0 && !bytes.Equal(keep, []byte("null")) {

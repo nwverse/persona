@@ -641,7 +641,8 @@ func fnv32(b []byte) uint32 {
 }
 
 // validate checks a request's params the way Orca's zod schemas do (src/shared/rpc-contract), for the methods Persona
-// calls: "" when valid, else the reason (answered as invalid_argument). Unknown keys pass, as zod strips them.
+// calls: "" when valid, else the reason (answered as invalid_argument). Unknown keys pass, as zod strips them, except
+// where the schema is strict (only).
 func validate(method string, p map[string]any) string {
 	str := func(k string, required bool) string {
 		v, ok := p[k]
@@ -818,6 +819,19 @@ func validate(method string, p map[string]any) string {
 		return str("sessionId", true)
 	case "agentSession.cancel":
 		return envelopeOf(p)
+	case "agentSession.queuedMessageDelete", "agentSession.queuedMessageSend":
+		return first(only(p, "envelope", "messageId"), envelopeOf(p), str("messageId", true))
+	case "agentSession.queuedMessageMove": // before another message (null: at the end), or after one
+		before, hasBefore := p["beforeMessageId"]
+		_, hasAfter := p["afterMessageId"]
+		if hasBefore == hasAfter {
+			return "Name one of beforeMessageId and afterMessageId"
+		}
+		if hasBefore && before == nil {
+			return first(only(p, "envelope", "messageId", "beforeMessageId"), envelopeOf(p), str("messageId", true))
+		}
+		return first(only(p, "envelope", "messageId", "beforeMessageId", "afterMessageId"), envelopeOf(p), str("messageId", true),
+			str("beforeMessageId", hasBefore), str("afterMessageId", hasAfter))
 	case "preflight.installedAgents":
 		return ""
 	case "agentSession.createSupport":
@@ -827,21 +841,11 @@ func validate(method string, p map[string]any) string {
 	case "agentSession.create":
 		return createInvalid(p)
 	case "agentSession.send":
-		if r := envelopeOf(p); r != "" {
-			return r
-		}
-		body, ok := p["body"].(map[string]any)
-		if !ok || body["kind"] != "message" || body["role"] != "user" {
-			return "body must be a user message"
-		}
-		blocks, ok := body["blocks"].([]any)
-		if !ok || len(blocks) == 0 || len(blocks) > 64 {
-			return "body.blocks must contain 1–64 blocks"
-		}
 		if delivery, ok := p["delivery"]; ok && delivery != "queue-if-active" {
 			return "delivery must be queue-if-active"
 		}
-		return ""
+		return first(only(p, "envelope", "body", "delivery", "options", "selection", "optionsAgent", "targetSelection", "retryUnknown",
+			"usageLimitContinuationOfTurnItemId", "usageLimitContinuation"), envelopeOf(p), userMessage(p["body"]))
 	case "terminal.create":
 		if v, ok := p["env"]; ok {
 			env, isObj := v.(map[string]any)
@@ -963,14 +967,38 @@ func stringMap(v any, name string) string {
 	return ""
 }
 
-// userMessage checks a user message body as agentSession.send and agentSession.create take it.
+// userMessage checks a user message body as agentSession.send and agentSession.create take it: text and pictures, each a
+// file or an address.
 func userMessage(v any) string {
 	body, ok := v.(map[string]any)
 	if !ok || body["kind"] != "message" || body["role"] != "user" {
 		return "body must be a user message"
 	}
-	if blocks, ok := body["blocks"].([]any); !ok || len(blocks) == 0 || len(blocks) > 64 {
+	blocks, ok := body["blocks"].([]any)
+	if !ok || len(blocks) == 0 || len(blocks) > 64 {
 		return "body.blocks must contain 1–64 blocks"
+	}
+	for _, v := range blocks {
+		block, _ := v.(map[string]any)
+		_, isText := block["text"].(string)
+		path, _ := block["path"].(string)
+		url, _ := block["url"].(string)
+		switch {
+		case block["type"] == "text" && isText && only(block, "type", "text") == "":
+		case block["type"] == "image-ref" && (path != "") != (url != "") && only(block, "type", "path", "url", "alt") == "":
+		default:
+			return "body.blocks must be text or image-ref blocks"
+		}
+	}
+	return only(body, "kind", "role", "blocks", "skills")
+}
+
+// only checks that p has no key but these, for a method whose schema refuses unknown ones ("" when it has none).
+func only(p map[string]any, keys ...string) string {
+	for k := range p {
+		if !slices.Contains(keys, k) {
+			return "Unrecognized key: \"" + k + "\""
+		}
 	}
 	return ""
 }

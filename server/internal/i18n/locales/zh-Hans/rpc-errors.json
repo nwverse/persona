@@ -263,6 +263,8 @@
   "terminal_unsupported": "这个会话不支持终端，请打开对话。",
   "engine_unsupported": "这台电脑上的 {engine} 做不了这件事，更新它也许可以。",
   "orca_unsupported": "这个 Orca 对话做不了这件事，什么都没有改。",
+  "orca_queue_changed": "排队消息在此期间已有变化，因此没有进行任何更改。请查看最新的排队消息后再试。",
+  "orca_queue_taken": "Agent 已经收到这条消息，无法再撤回。",
   "launcher_incompatible": "该启动器不支持运行此类对话。请在设置 › 模型配置中选择兼容的启动器。",
   "runtime_launcher_switch_unsupported": "这个会话无法切换启动器。要使用其他启动器，请新建对话。",
   "assistant_agent_switch_new_conversation": "换到另一种 Agent 需要新建对话。",

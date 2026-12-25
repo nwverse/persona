@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -165,6 +166,18 @@ func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
+
+// Pictures reads back the pictures of a waiting message, files on this computer, for the app's message box; one that is
+// gone, too large or no picture is left out.
+func (orcaBridgeLocal) Pictures(paths []string) []proto.Image {
+	var out []proto.Image
+	for _, path := range paths {
+		if img := nodeassistant.LoadCodexQueueImage(path); img != nil && strings.HasPrefix(img.Mime, "image/") {
+			out = append(out, *img)
+		}
+	}
+	return out
+}
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }

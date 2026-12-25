@@ -41,16 +41,19 @@ type chatErrorData struct {
 
 // runtimeHelloCaps is the caps object of runtime.hello.
 type runtimeHelloCaps struct {
-	CheckIdle bool `json:"check_idle"`
-	Send      bool `json:"send"`
-	Interrupt bool `json:"interrupt"`
-	Close     bool `json:"close"`
-	Modes     bool `json:"modes"`
-	Model     bool `json:"model"`
-	Rename    bool `json:"rename"`
-	Rewind    bool `json:"rewind"`
-	Seen      bool `json:"seen"`
-	Start     bool `json:"start"`
+	CheckIdle    bool `json:"check_idle"`
+	Send         bool `json:"send"`
+	Steer        bool `json:"steer"`
+	Interrupt    bool `json:"interrupt"`
+	QueueEdit    bool `json:"queue_edit"`
+	QueueSendNow bool `json:"queue_send_now"`
+	Close        bool `json:"close"`
+	Modes        bool `json:"modes"`
+	Model        bool `json:"model"`
+	Rename       bool `json:"rename"`
+	Rewind       bool `json:"rewind"`
+	Seen         bool `json:"seen"`
+	Start        bool `json:"start"`
 }
 
 // runtimeHello is the runtime.hello call's params.
@@ -73,9 +76,10 @@ type interactionCancelParams struct {
 	ID string `json:"id"`
 }
 
-// okResult is the common {"ok":true} reply.
+// okResult is the common {"ok":true} reply; queued says that a message sent only waits behind the running turn.
 type okResult struct {
-	OK bool `json:"ok"`
+	OK     bool `json:"ok"`
+	Queued bool `json:"queued,omitempty"`
 }
 
 // rewindReply is session.rewind's success answer.
@@ -96,6 +100,7 @@ type BridgeLocal interface {
 	PublishBotHomes(*BotHomes)
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
+	Pictures(paths []string) []proto.Image
 	ToolSummary(string, json.RawMessage) string
 	ReadonlyStartUnsupported() error
 	RealPath(string) string
@@ -125,13 +130,15 @@ type Bridge struct {
 	mu              sync.Mutex
 	treesID         string
 	trees           []orcart.Worktree
-	orcaOf          map[string]string    // Persona session id → Orca's session id, of every chat listed (closed ones too)
-	closed          map[string]bool      // Persona session ids of the chats listed closed (from the book)
-	heads           map[string]*orcaHead // by Orca session id
-	asks            map[string]*orcaAsk  // by orcaPromptKey
-	sends           map[string]time.Time // client_msg_id → when it was first sent (its operation id's time: a retry replays)
-	pushed          string               // the rows last pushed
-	tabs            []orcart.Worktree    // the chats among the tabs last read (orcaTabsPoll), by worktree
+	orcaOf          map[string]string     // Persona session id → Orca's session id, of every chat listed (closed ones too)
+	closed          map[string]bool       // Persona session ids of the chats listed closed (from the book)
+	heads           map[string]*orcaHead  // by Orca session id
+	asks            map[string]*orcaAsk   // by orcaPromptKey
+	sends           map[string]orcaSend   // client_msg_id → how it was first sent (a retry replays that operation)
+	queues          map[string]*orcaQueue // by Orca session id (bridge_queue.go)
+	wake            chan struct{}         // asks for a refresh now
+	pushed          string                // the rows last pushed
+	tabs            []orcart.Worktree     // the chats among the tabs last read (orcaTabsPoll), by worktree
 	tabTitles       map[string]string
 	tabCustomTitles map[string]string
 	tabsAt          time.Time // when they were read; zero: read them next refresh
@@ -167,6 +174,12 @@ type orcaHead struct {
 	optsRev  int64 // the row's updatedAt when opts was read
 }
 
+// orcaSend is how a message was first sent: when (its operation id's time), and whether for the running turn.
+type orcaSend struct {
+	at    time.Time
+	steer bool
+}
+
 // orcaAsk is one of Orca's prompts put on the phone.
 type orcaAsk struct {
 	orca    string
@@ -179,7 +192,8 @@ type orcaAsk struct {
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
 	return &Bridge{c: c, conn: conn, logf: logf, local: local, orcaOf: map[string]string{}, closed: map[string]bool{},
-		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]time.Time{}}
+		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
+		wake: make(chan struct{}, 1)}
 }
 
 // Run says hello and keeps the list current until the connection or ctx ends.
@@ -195,24 +209,32 @@ func (b *Bridge) Run(ctx context.Context, version, instance string, poll, tabsPo
 	go func() { served <- b.peer.Serve(ctx, b.conn) }()
 	hello := runtimeHello{Runtime: proto.EngineOrca, Name: proto.EngineNames[proto.EngineOrca], Agent: "claude",
 		Version: version, Instance: instance,
-		Caps: runtimeHelloCaps{CheckIdle: true, Send: true, Interrupt: true, Close: true, Modes: true, Model: true, Rename: true,
-			Rewind: true, Seen: true, Start: true}}
+		Caps: runtimeHelloCaps{CheckIdle: true, Send: true, Steer: true, Interrupt: true, QueueEdit: true, QueueSendNow: true,
+			Close: true, Modes: true, Model: true, Rename: true, Rewind: true, Seen: true, Start: true}}
 	if err := b.peer.Call(ctx, "runtime.hello", hello, nil); err != nil {
 		return fmt.Errorf("hello: %w", err)
 	}
-	t := time.NewTicker(poll)
+	t, queues := time.NewTicker(poll), time.NewTicker(orcaQueuePoll)
 	defer t.Stop()
+	defer queues.Stop()
 	for {
 		b.refresh(ctx)
-		select {
-		case err := <-served:
-			if err == nil {
-				err = errors.New("the runtime host closed the connection")
+		for due := false; !due; {
+			select {
+			case err := <-served:
+				if err == nil {
+					err = errors.New("the runtime host closed the connection")
+				}
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+				due = true
+			case <-b.wake:
+				due = true
+			case <-queues.C:
+				due = b.queuesMoved(ctx)
 			}
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
 		}
 	}
 }
@@ -258,7 +280,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	opts := map[string][]*orcart.Options{} // the open chats' options, by provider: their launchers' models
 	for _, c := range chats {
 		open[c.orca] = true
-		h := b.head(ctx, c.orca, c.rev)
+		h := b.head(ctx, c.orca, c.rev, b.queueDue(c, st))
 		if h == nil {
 			continue
 		}
@@ -268,6 +290,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 		}
 		row := b.orcaRow(c, h, persona, title, updated)
 		orcaControls(row, c.agent, h.opts, st)
+		b.queueRow(row, c.orca, st)
 		if launches && slices.Contains(agents, c.agent) && slices.Contains(orcaChatProviders, c.agent) {
 			row.Launcher = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
 		}
@@ -301,6 +324,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.mu.Lock()
 	b.orcaOf, b.closed = orcaOf, closed
+	maps.DeleteFunc(b.queues, func(orca string, _ *orcaQueue) bool { return !open[orca] })
 	if b.repush {
 		b.pushed, b.repush = "", false
 	}
@@ -437,9 +461,9 @@ func resolveChatTitle(c orcaChat, tabTitle, tabCustomTitle string, meta *botChat
 
 // head is a session's provider session and fence (read from its history; again while it has no provider session and
 // the row changed or orcaHeadRetry passed, and at most every orcaHeadRetry while the row changes, as a rewind or a
-// cleared context moves a Claude chat to another Claude session) and options (read again after the row changed); nil
-// while its history cannot be read.
-func (b *Bridge) head(ctx context.Context, orca string, rev int64) *orcaHead {
+// cleared context moves a Claude chat to another Claude session; at once when fresh is set, for its queue) and options
+// (read again after the row changed); nil while its history cannot be read.
+func (b *Bridge) head(ctx context.Context, orca string, rev int64, fresh bool) *orcaHead {
 	var h orcaHead // a copy: the stored one is replaced, never changed
 	known := false
 	b.mu.Lock()
@@ -448,12 +472,13 @@ func (b *Bridge) head(ctx context.Context, orca string, rev int64) *orcaHead {
 	}
 	b.mu.Unlock()
 	changed, due := h.readRev != rev, time.Since(h.readAt) >= orcaHeadRetry
-	read := !known || h.provider == "" && (changed || due) || changed && due
+	read := fresh || !known || h.provider == "" && (changed || due) || changed && due
 	if read && !known && !h.failedAt.IsZero() && time.Since(h.failedAt) < orcaHeadRetry {
 		return nil
 	}
 	if read {
 		hd, err := b.c.Head(ctx, orca)
+		b.noteQueue(orca, hd)
 		switch {
 		case err != nil && !known:
 			if ctx.Err() == nil {
@@ -879,13 +904,13 @@ func (b *Bridge) write(orca, key string) orcart.Write {
 	}
 	at := time.Now()
 	if key != "" {
-		if first, ok := b.sends[key]; ok && time.Since(first) < 12*time.Hour {
-			at = first
+		if first, ok := b.sends[key]; ok && time.Since(first.at) < 12*time.Hour {
+			at = first.at
 		} else {
-			b.sends[key] = at
+			b.sends[key] = orcaSend{at: at}
 			if len(b.sends) > 500 {
-				for k, t := range b.sends {
-					if time.Since(t) > time.Hour {
+				for k, s := range b.sends {
+					if time.Since(s.at) > time.Hour {
 						delete(b.sends, k)
 					}
 				}
@@ -906,6 +931,9 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		Text           string        `json:"text"`
 		Images         []proto.Image `json:"images"`
 		ClientMsgID    string        `json:"client_msg_id"`
+		Steer          bool          `json:"steer"`
+		Keep           []int         `json:"keep"`
+		ExpectedQueue  []string      `json:"expected_queue"`
 		PermissionMode string        `json:"permission_mode"`
 		Effort         string        `json:"effort"`
 		orcaItemsParams
@@ -944,8 +972,16 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 			if key != "" {
 				key = orca + "/" + key
 			}
-			err = b.c.SendSession(ctx, b.write(orca, key), p.Text, paths)
+			ok.Queued, err = b.send(ctx, orca, key, p.Text, paths, p.Steer)
 		}
+	case "session.queue.edit", "session.queue.send_now":
+		if closed {
+			return nil, orcaChatErr("unsupported", "orca_closed", nil, "")
+		}
+		if method == "session.queue.edit" {
+			return b.editQueue(ctx, orca, p.Keep, p.ExpectedQueue)
+		}
+		return b.sendQueuedNow(ctx, orca)
 	case "session.interrupt":
 		if closed {
 			return ok, nil // nothing runs in a closed chat
