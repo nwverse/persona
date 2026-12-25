@@ -4,8 +4,10 @@
 package kbtoolstest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,7 +17,24 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// AssertMemoryOffTools checks discovery against the original localized search contract.
+func AssertMemoryOffTools(t testing.TB, assistant, worker []proto.Tool, search proto.Tool) {
+	t.Helper()
+	if slices.ContainsFunc(assistant, func(tool proto.Tool) bool { return tool.Name == "memory_remember" }) {
+		t.Fatal("disabled writer listed")
+	}
+	i := slices.IndexFunc(worker, func(tool proto.Tool) bool { return tool.Name == search.Name })
+	if i < 0 {
+		t.Fatalf("missing worker tool %s", search.Name)
+	}
+	got := worker[i]
+	if got.Description != search.Description || !bytes.Equal(got.InputSchema, search.InputSchema) || bytes.Contains(got.InputSchema, []byte(`"memory"`)) {
+		t.Fatal("default worker search changed")
+	}
+}
 
 type WorkerReader struct {
 	platformtest.GuestExt

@@ -75,15 +75,8 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 	}
 
 	t.Run("disabled memory preserves tool discovery and arguments", func(t *testing.T) {
-		if slices.ContainsFunc(s.Tools(ctx), func(tool proto.Tool) bool { return tool.Name == "memory_remember" }) {
-			t.Fatal("disabled writer listed")
-		}
-		tools := s.sessionMCPTools(ctx, "mac", "worker", false, false)
-		i := slices.IndexFunc(tools, func(tool proto.Tool) bool { return tool.Name == assistantwire.KBAgentSearch })
 		base := localizedMCPTools(toolsNamed([]string{assistantwire.KBAgentSearch}), s.toolLanguage(ctx))[0]
-		if i < 0 || tools[i].Description != base.Description || string(tools[i].InputSchema) != string(base.InputSchema) || strings.Contains(string(tools[i].InputSchema), `"memory"`) {
-			t.Fatal("default worker search changed")
-		}
+		kbtoolstest.AssertMemoryOffTools(t, s.Tools(ctx), s.sessionMCPTools(ctx, "mac", "worker", false, false), base)
 		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "extra": "ignored"}), `{"paths":[],"truncated":false}`)
 	})
 
