@@ -2,6 +2,7 @@ package orcart
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -88,7 +89,15 @@ type botChat struct {
 	Title          string `json:"title"`
 	LastActivityAt int64  `json:"lastActivityAt"`
 	Home           bool   `json:"home"`
-	Closed         bool   `json:"closed"`
+	// HomeOf says whose Home Chat a Home Chat is: "owner", or the account a bot was shared with. Older versions, which
+	// share no bots, leave it out.
+	HomeOf json.RawMessage `json:"homeOf"`
+	Closed bool            `json:"closed"`
+}
+
+// owners: the chat is the bot's Home Chat for its owner, the one its replies and items are read in.
+func (ch botChat) owners() bool {
+	return ch.Home && (len(ch.HomeOf) == 0 || string(ch.HomeOf) == "null" || string(ch.HomeOf) == `"owner"`)
 }
 
 // BotHome is the bot's open Home Chat (bots.chats): its Orca session, title and last activity; an empty session while
@@ -126,7 +135,7 @@ func (c *Client) BotChatTitles(ctx context.Context, bot *proto.OrcaBot) ([]proto
 		if title := strings.TrimSpace(ch.Title); title != "" {
 			titles[ref] = title
 		}
-		if ch.Home && bot.HomeSessionID == "" {
+		if ch.owners() && bot.HomeSessionID == "" {
 			bot.HomeSessionID, bot.HomeTitle, bot.LastActiveMs = ref, ch.Title, ch.LastActivityAt
 		}
 	}

@@ -15,14 +15,14 @@ items:
         status: shipped
         note: Rows are made from the roster the manager read last, so a list asks no computer.
       web:
-        status: gap
-        note: "In work: #41197."
+        status: shipped
+        note: The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
       ios:
         status: gap
         note: "In work: #41199."
       android:
-        status: gap
-        note: "In work: #41195, which also adds the list of bots."
+        status: shipped
+        note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
       harmony:
         status: gap
         note: Lists the rows and opens their own messages; reads none of `bot`.

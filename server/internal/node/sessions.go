@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -881,7 +882,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.listAgySwarms(out, agyConversations, now) // a Swarm's working workers, its coordinator's background work (agyswarm.go)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
 	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
-		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
+		if out = desktop.FoldEarlier(out, folds.earlier, folds.before, n.alwaysListed()); len(out) == 0 {
 			n.foregroundStall.observe(nil, now, nil)
 			return nil // as above
 		}
@@ -900,7 +901,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 	}
 	parents, origins := n.offlineDesktop()
-	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
+	desktop.LinkSideSessions(out, parents)     // the desktop app's side sessions under the sessions that started them (#5935)
 	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(),

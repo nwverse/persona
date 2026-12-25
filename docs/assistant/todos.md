@@ -724,7 +724,7 @@ Automatic linking first updates assistant memory and reports to hub immediately 
 Previously hub linked it itself and included the association in that same session-list push; now it waits for the next push after assistant reports back (one bus round trip).
 Automatic linking stops when a to-do is completed and resumes when reopened.
 
-For renames through hub (shared with pin/mute's rename API), hub tells assistant (`todos.space_renamed`), migrating the space name in `todo_spaces` and corresponding `via` in `todo_agents` together. Assistant writes database first, then memory and broadcasts `{"type":"todos"}`. If the new name is already linked to another to-do (unique-index conflict), this project's old to-do link is invalidated and cleaned up, with a log entry. No migration if assistant is disconnected (same as "Known limitations", item 1).
+When a workspace gets another name, through hub (shared with pin/mute's rename API) or at its computer (hub sees it in the computer's list, [protocol.md](../protocol/protocol.md) ("Renamed workspaces")), hub tells assistant (`todos.space_renamed`), migrating the space name in `todo_spaces` and corresponding `via` in `todo_agents` together. Assistant writes database first, then memory and broadcasts `{"type":"todos"}`. If the new name is already linked to another to-do (unique-index conflict), this project's old to-do link is invalidated and cleaned up, with a log entry. A name no to-do is linked to changes nothing. No migration if assistant is disconnected ("Known limitations", item 5).
 
 ## Following spawned Agents
 
@@ -2833,7 +2833,7 @@ Existing historical successor chains are still guarded against duplicate continu
 
 ## Known limitations
 
-1. **Direct renames inside herdr**: renaming workspace in herdr terminal rather than hub API acts as a new project; previously linked Agents remain, but later Agents in that workspace will not auto-link.
+1. **Renames at the computer without a session to tell by**: a workspace renamed in herdr, Orca or another host keeps its link when a session that was in it still is ([protocol.md](../protocol/protocol.md) ("Renamed workspaces")). Otherwise, or when another workspace has the new name too, it acts as a new project; previously linked Agents remain, but later Agents in that workspace will not auto-link until it is linked again.
 2. **Marker overwrite across multi-hub groups**: a computer's persistent node serves only one long-lived connection at a time. If independent hubs in different linked-hub groups connect alternately to one node, later hub's expected markers overwrite earlier hub's.
 3. **Empty-workspace rename does not migrate**: when renaming through hub with no active sessions, hub cannot resolve old workspace name; `todo_spaces` does not automatically migrate, like pin/mute.
 4. **`/clear` recreates session**: Agent `/clear` creates a new session uuid underneath; new session does not auto-link to old to-do, and original session row stays listed.
