@@ -53,6 +53,68 @@ struct PhoneToolReadTests {
         }
     }
 
+    /// "This and all later ones" from an occurrence that was changed on its own reaches later ones EventKit moves by the
+    /// wrong amount: it is refused, and the card says the same instead of a scope the write does not have.
+    @Test func laterOnesAreNeverChangedFromAnOccurrenceChangedOnItsOwn() throws {
+        let moved = target(recurring: false, detached: true)
+        let refusal = try #require(CalendarTool.spanRefusal(moved, future: true))
+        #expect(refusal.kind == .invalidArgument)
+        #expect(refusal.message.contains("span \"this\"") && refusal.message.contains("ordinary occurrence"))
+        let conclusion = String(localized: "This occurrence was changed on its own, so later ones can't be changed or deleted from it. Nothing will be changed.")
+        for card in [CalendarTool.changeSummary(moved, change: rename, future: true), CalendarTool.deleteSummary(moved, future: true)] {
+            #expect(card.contains(conclusion) && !card.contains("Renamed"), "\(card)")
+            #expect(!card.contains(String(localized: "This and all future occurrences")))
+        }
+    }
+
+    @Test func theCardForAnOccurrenceChangedOnItsOwnSaysOnlyThatOne() {
+        let moved = target(recurring: false, detached: true)
+        #expect(CalendarTool.spanRefusal(moved, future: false) == nil)
+        for card in [CalendarTool.changeSummary(moved, change: rename, future: false), CalendarTool.deleteSummary(moved, future: false)] {
+            #expect(card.contains(String(localized: "Only this occurrence")), "\(card)")
+        }
+    }
+
+    /// From an ordinary occurrence EventKit deletes the later ones that were moved, and leaves a change made on one alone.
+    @Test func theCardSaysWhatHappensToLaterOccurrencesChangedOnTheirOwn() {
+        let ordinary = target(recurring: true, detached: false)
+        #expect(CalendarTool.spanRefusal(ordinary, future: true) == nil)
+        let all = String(localized: "This and all future occurrences")
+        let change = CalendarTool.changeSummary(ordinary, change: rename, future: true)
+        #expect(change.contains(all) && change.contains(String(localized: "Later occurrences changed on their own keep those changes")))
+        let delete = CalendarTool.deleteSummary(ordinary, future: true)
+        #expect(delete.contains(all) && delete.contains(String(localized: "Later occurrences moved to another time are deleted too")))
+        let single = CalendarTool.deleteSummary(target(recurring: false, detached: false), future: true)
+        #expect(!single.contains(all), "an event that never repeats has no scope")
+    }
+
+    /// A write that can't be done as asked is refused before the card, not after the user allowed it.
+    @Test func aRefusedWriteNeverAsksTheUser() async throws {
+        var asked = 0
+        let tool = PhoneTool(spec: ToolSpec(name: "phone_example", description: "", inputSchema: .object([:])), source: .calendar,
+                             confirmation: { _ in "card" },
+                             refusal: { $0["span"]?.string == "future" ? ToolFailure(.invalidArgument, "not from here") : nil },
+                             run: { _ in [] })
+        let refused = await tool.consent(.object(["span": .string("future")])) { _ in asked += 1; return true }
+        #expect(refused?.contains("not from here") == true && asked == 0)
+        let allowed = await tool.consent(.object([:])) { _ in asked += 1; return true }
+        #expect(allowed == nil && asked == 1)
+        let declined = await tool.consent(.object([:])) { _ in false }
+        #expect(declined == "The user declined on the phone.")
+        for name in ["phone_calendar_update_event", "phone_calendar_delete_event"] {
+            let write = try #require(CalendarTool.tools.first { $0.spec.name == name })
+            #expect(write.refusal != nil, "\(name) asks before it knows")
+        }
+    }
+
+    private let rename = CalendarTool.EventChange(title: "Renamed")
+
+    private func target(recurring: Bool, detached: Bool) -> CalendarTool.EventTarget {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        return .init(title: "Demo", start: start, end: start.addingTimeInterval(1800), allDay: false, calendar: "Home", location: nil,
+                     recurring: recurring, detached: detached)
+    }
+
     // MARK: - Maps
 
     private func mapKit(_ code: MKError.Code, under: (any Error)? = nil) -> NSError {

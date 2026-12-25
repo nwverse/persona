@@ -325,7 +325,7 @@ struct RootView: View {
 
 /// Which window asks the user about a phone write (`PhoneConfirmations`). The call screen covers the app in a window of
 /// its own (`CallWindow`), so an alert of the app's window is under it: unseen, and the write waits until the hub gives
-/// up. While the call screen is up, that window asks instead; exactly one of the two asks at any time.
+/// up. While the call screen is up, that window asks instead; never both (`PhoneConfirmationPlace`).
 nonisolated enum PhoneConfirmationHost: Equatable, Sendable {
     /// The app's own window (`RootView`).
     case app
@@ -336,10 +336,6 @@ nonisolated enum PhoneConfirmationHost: Equatable, Sendable {
     /// Only the full call screen covers the app: the bar leaves the app's window in view, and a refusal's alert goes
     /// away by itself and leaves the app's alert behind it.
     static func make(_ mode: CallWindowMode) -> PhoneConfirmationHost { mode == .screen ? .call : .app }
-
-    @MainActor static var current: PhoneConfirmationHost { make(CallWindow.shared.state.mode) }
-    #else
-    @MainActor static var current: PhoneConfirmationHost { .app }
     #endif
 }
 
@@ -347,16 +343,23 @@ nonisolated enum PhoneConfirmationHost: Equatable, Sendable {
 private struct PhoneConfirmationAlert: ViewModifier {
     let confirmations: PhoneConfirmations
     let host: PhoneConfirmationHost
+    private let place = PhoneConfirmationPlace.shared
+
+    init(confirmations: PhoneConfirmations, host: PhoneConfirmationHost) {
+        self.confirmations = confirmations
+        self.host = host
+    }
 
     func body(content: Content) -> some View {
-        let shown = PhoneConfirmationHost.current == host ? confirmations.current : nil
+        let shown = place.host == host ? confirmations.current : nil
         content.alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
             get: { shown != nil },
             // Gone without an answer: Deny for the one this alert showed. Its own button may have answered it already,
             // and the next one may be on screen by the time this comes: that one is not touched (#4456). Nor is one
-            // that only moved to the other window, as the call screen came up or went.
+            // that only moved to the other window, as the call screen came up or went: neither window asks until the
+            // old alert is gone.
             set: { [id = shown?.id] in
-                if !$0, let id, PhoneConfirmationHost.current == host { confirmations.answer(id, false) }
+                if !$0, let id, place.host == host { confirmations.answer(id, false) }
             }
         ), presenting: shown) { c in
             Button("Allow [Notification Actions ce7ef2]") { confirmations.answer(c.id, true) }

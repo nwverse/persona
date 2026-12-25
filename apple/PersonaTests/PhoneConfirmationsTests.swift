@@ -15,6 +15,29 @@ struct PhoneConfirmationsTests {
     }
     #endif
 
+    /// The call screen coming and going quickly: nobody asks until the last change is over, so the closing alert's late
+    /// dismissal finds no window it could deny for.
+    @Test func nobodyAsksWhileTheWindowsAreChanging() async {
+        let place = PhoneConfirmationPlace(handoff: .milliseconds(300))
+        #expect(place.host == .app)
+        place.move(to: .app)
+        #expect(place.host == .app, "no change, no wait")
+        for window in [PhoneConfirmationHost.call, .app, .call, .app] {
+            place.move(to: window)
+            #expect(place.host == nil)
+        }
+        await settled(place)
+        #expect(place.host == .app)
+        place.move(to: .call)
+        #expect(place.host == nil)
+        await settled(place)
+        #expect(place.host == .call)
+    }
+
+    private func settled(_ place: PhoneConfirmationPlace) async {
+        for _ in 0..<500 where place.host == nil { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
     /// Starts `ask` and waits until it is on screen or queued.
     private func asking(_ q: PhoneConfirmations, _ summary: String, answers: AnswerBox) {
         Task { @MainActor in answers.got[summary] = await q.ask(summary) }

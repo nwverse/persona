@@ -113,7 +113,7 @@ See `docs/android/android.md` ("App shell and direct page entry," the Integratio
 | `phone_contacts_search {query, limit?}` | Contacts | No | Fuzzy search by name, company, job title, email, or phone number (numbers may contain spaces/dashes); returns name, company, job title, labeled phone numbers and emails, and birthday (`--MM-DD` if no year) |
 | `phone_calendar_events {start?, end?, query?, limit?}` | Calendar (full access) | No | Defaults to midnight today through 7 days later; returns id, title, start/end, all-day flag, calendar name, location, first 300 characters of notes, and attendees. An occurrence changed on its own is listed at its new time with an id of its own, in place of the one it replaced |
 | `phone_calendar_create_event {title, start, end, location?, notes?, all_day?, calendar?}` | Calendar (Add Events Only is enough) | **Yes** | Creates an event, selects a calendar by name, falls back to the default calendar |
-| `phone_calendar_update_event {id, occurrence_start?, span?, title?, start?, end?, location?, notes?, all_day?}` | Calendar | **Yes** | Changes or reschedules an event (#2276); a new start alone keeps the length. A repeating event (`recurring: true` in `phone_calendar_events`) needs `occurrence_start`, and `span` `this` (default) or `future`; without it the tool refuses rather than guess. The card shows before → after |
+| `phone_calendar_update_event {id, occurrence_start?, span?, title?, start?, end?, location?, notes?, all_day?}` | Calendar | **Yes** | Changes or reschedules an event (#2276); a new start alone keeps the length. A repeating event (`recurring: true` in `phone_calendar_events`) needs `occurrence_start`, and `span` `this` (default) or `future`; without it the tool refuses rather than guess. The card shows before → after and which occurrences change ("Repeating events" below) |
 | `phone_calendar_delete_event {id, occurrence_start?, span?}` | Calendar | **Yes** | Deletes (cancels) an event or one occurrence, same rules |
 | `phone_reminders_list {list?, include_completed?, limit?}` | Reminders | No | Defaults to incomplete only; returns id, title, due date, completion, priority, list, and first 300 characters of notes |
 | `phone_reminders_create {title, due?, notes?, list?, priority?, location?}` | Reminders | **Yes** | Creates a reminder; priority 0/1–4/5/6–9. `location {title, latitude, longitude, radius_meters?, trigger: arrive\|leave}` makes it go off on arriving at or leaving a place (#6564, "Reminders by place" below) |
@@ -348,8 +348,11 @@ if Claude calls again, it asks again.
 
 - **One at a time** (#4456, `PhoneConfirmations`): a write that comes while another is on screen waits behind it and shows once that one is answered.
   Each answer goes to the confirmation it names: dismissing the dialog denies only the one it showed, and an answer counts once.
-- **Over the call screen** (`PhoneConfirmationHost`): the call screen covers the app in a window of its own, so while it is up that window shows the
-  dialog, and the app's window does the rest of the time. A dialog that moves from one to the other is not an answer.
+- **Over the call screen** (`PhoneConfirmationHost`, `PhoneConfirmationPlace`): the call screen covers the app in a window of its own, so while it is
+  up that window shows the dialog, and the app's window does the rest of the time. A dialog that moves from one to the other is not an answer: for
+  a second after the window in view changes neither asks, because SwiftUI reports a closed dialog late, and with the call screen coming and going
+  quickly that report was taken as Deny (seen on the Simulator at 16–400 ms between changes). Call Details open on the call screen closes for the dialog.
+- **Refused before asking** (`PhoneTool.refusal`): a write known to be impossible as asked answers the model at once, without a dialog.
 - **How long the hub waits** (`phoneConfirmWait` in `server/internal/hub/hub.go`, #4427): a confirmed write waits up to 30 minutes, other phone calls 2 minutes.
   Past the 2 minutes a call that changes what plays (`phone_media_play`, `phone_media_control` but `status`) is told it may have been done, to check `status` first (#38337).
   The clock starts when the hub sends the `tool_call` to the phone (after waking it, if it had to), not when the dialog shows: a write queued behind another
@@ -517,9 +520,23 @@ Android's `phone_health_summary` (implemented in #278, omitted when #632 merged 
 so settings can show "Only some data allowed," and unauthorized metrics appear in `not_granted`; if none are granted, return an error rather than an empty result.
 Health Connect is built into Android 14 and later; on 8–13 it must be installed separately (usually absent on phones without Google services), in which case the tool returns "This phone has no Health Connect."
 
+### Repeating events
+
+What EventKit does with a change or a deletion, measured on iOS 27.2 with a local calendar and a daily event, one occurrence of which was changed
+on its own. Such an occurrence has `isDetached` true, `hasRecurrenceRules` false and an id of its own (the series' id and `/RID=…`):
+
+| Event given | `span: this` | `span: future`, change | `span: future`, delete |
+| --- | --- | --- | --- |
+| An ordinary occurrence | only it | it and the later ones; one changed on its own keeps what was changed on it (its time, its title) and takes the rest | it and the later ones of the series, those moved to another time included, even to before it |
+| One changed on its own | only it | also the later ordinary ones, which take its time; for one moved to another day they shift by days | also the later ones |
+
+So `future` from an occurrence changed on its own is refused before the card (`CalendarTool.spanRefusal`), and the write checks again: use `this`, or an
+ordinary occurrence of the series. The card names the scope for both kinds of occurrence, and for `future` says what happens to later
+ones changed on their own.
+
 ### Location when Persona isn't open
 
-`phone_location_current` reaches a phone that is not in front through the hub's silent push ("iOS limitations"). With
+`phone_location_current` (and `phone_maps_search_nearby` around the phone, which reads the location the same way, `LocationTool.fix`) reaches a phone that is not in front through the hub's silent push ("iOS limitations"). With
 While Using, iOS gives an app its location only while it is in use: in front, and a few seconds after it leaves, so a
 push-woken read usually fails. With Always it works (#13200, `apple/Persona/PhoneTools/BackgroundLocation.swift`):
 
@@ -570,7 +587,7 @@ push-woken read usually fails. With Always it works (#13200, `apple/Persona/Phon
 - **The app must be connected to the hub**: the hub can send `tool_call` only to a phone that has sent `register_phone`. In the foreground or just after entering the background, the WebSocket
   remains available to receive calls; when iOS suspends the iPhone app, the hub first sends a silent push to wake it in the background and waits up to 20 seconds for connection (`hub.go`, `wakePhone`). Only the most recently registered device is woken; if it was woken within 30 seconds, skip the push but still wait 20 seconds. Hub push configuration is required; Android is not woken.
   If waking fails, return an error asking the model to have the user open Persona and retry. The clipboard tools are never woken for: they answer that at once ("Foreground restrictions"). A call waits at most 2 minutes for the phone (a confirmed write 30 minutes, see "Confirmation flow"); timeout also returns an error.
-- **Location outside the foreground needs Always**: with While Using, a push-woken `phone_location_current` usually gets no fix. Always is asked only after the owner agrees ("Location when Persona isn't open").
+- **Location outside the foreground needs Always**: with While Using, a push-woken `phone_location_current` or nearby search usually gets no fix. Always is asked only after the owner agrees ("Location when Persona isn't open").
 - **Calendar set to Add Events Only**: EventKit then answers every read with nothing and no error, so reading, changing and deleting events are
   refused as a permission problem (`CalendarAccess.eventsRefusal`); adding an event still works.
 - **Clipboard reads trigger a system prompt**: when reading content copied in another app, iOS asks "Allow Paste?" and the user must allow it.
