@@ -70,6 +70,10 @@ const LIST_CACHE = 3000
 const MODELS_EVERY = 5 * 60_000
 const VALID_MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 const VALID_EFFORTS = new Set(PERSONA_EFFORTS)
+// A visitor's conversation runs under the id its start gives; OpenCode's own never look like it. Its tools run in its own
+// process or it is refused: the companion serves it none.
+const isGiven = (id) => typeof id === 'string' && /^opencode-[\w.-]{1,110}$/.test(id)
+const noVisitor = () => new RpcError("OpenCode runs a visitor's conversation only with tools in its own process. Nothing was sent.", 'visitor_unsupported', { delivered: 'none' })
 const SUPERVISION_ERROR_CODE = 'assistant_supervision_runtime'
 const INTERRUPT_SETTLE_MS = 10_000
 const THOUGHT_PUSH_MS = 150
@@ -396,6 +400,7 @@ export function createOpencodeCompanion(options = {}) {
     async create(worker, session) {
       const config = { ...acpOptions, args: privateAcpArgs(acpOptions.args), processGroup: true }
       let allocated
+      if (isGiven(session?.id)) config.before = await rt.visitorRun(session.id)
       try {
         if (session && !session.mcpRoute && !ownTools) {
           session.mcpRoute = allocated = await mcpProxy.allocate({ session, sessionId: session.id, assistant: true })
@@ -411,6 +416,8 @@ export function createOpencodeCompanion(options = {}) {
         if (client === sharedAcp || [...assistantWorkers.workers].some((other) => other !== worker && other.acp === client)) {
           throw new Error('Assistant execution needs a dedicated ACP client')
         }
+        // The node tells by this process whose a request from below it is.
+        client.on('process', (pid) => { if (session?.id) rt.sessionPid(session.id, pid) })
         return connectAcp(client, worker)
       } catch (error) {
         if (allocated) { allocated.release(); session.mcpRoute = null }
@@ -936,7 +943,7 @@ export function createOpencodeCompanion(options = {}) {
         const ordinalBase = users
         const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
         if (!data) {
-          if (native === id) return null
+          if (native === id && !isGiven(id)) return null
           continue
         }
         const items = data.items.map((it) => {
@@ -1015,7 +1022,7 @@ export function createOpencodeCompanion(options = {}) {
       for (const native of chain) {
         const meta = await readDbSessionSnapshotMeta(native)
         if (!meta) {
-          if (native === id) return null
+          if (native === id && !isGiven(id)) return null
           continue
         }
         found = true
@@ -1030,6 +1037,13 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   // ---- live session state ----
+
+  // rows of OpenCode's sessions, a visitor's conversation under the id it was given.
+  function named(rows) {
+    const given = new Map()
+    for (const id of policyStore.absorbed().values()) if (isGiven(id)) given.set(policyStore.chainOf(id)[1], id)
+    return given.size ? rows.map((r) => (given.has(r.id) ? { ...r, id: given.get(r.id) } : r)) : rows
+  }
 
   function createLiveState(id, cwd, { assistant = false, title = '', model = '', mode = 'default', effort = '', startedByPersona = false, liveMode = false } = {}) {
     const s = {
@@ -1342,7 +1356,7 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   function liveRow(s) {
-    const status = s.asks.size > 0
+    const status = isGiven(s.id) && !s.worker?.acp.pid ? 'offline' : s.asks.size > 0 // a visitor's runs in its worker or not at all
       ? 'blocked'
       : (s.running || s.queued > 0 ? 'working' : (s.hasAssistant || s.liveItems.length > 0 ? 'done' : 'idle'))
     const efforts = effortsForModel(s)
@@ -1392,6 +1406,7 @@ export function createOpencodeCompanion(options = {}) {
       if (err === DB_READ_ERROR) rows = listCache.rows
       else if (err !== DB_MISSING) throw err
     }
+    rows = named(rows)
     listCache = { at: now(), rows }
     return rows
   }
@@ -1578,7 +1593,7 @@ export function createOpencodeCompanion(options = {}) {
         // catalog is not proven complete.
         complete = false
       } else {
-        const historyRows = historyDbRows(d)
+        const historyRows = named(historyDbRows(d))
         const supNativeIds = historyRows.length > 0 ? await supervisionNativeSessionIds(d) : null
         for (const r of historyRows) {
           if (!r?.id || seenIds.has(r.id) || absorbed.has(r.id) || checkSessions.has(r.id)) continue
@@ -1957,7 +1972,8 @@ export function createOpencodeCompanion(options = {}) {
         if (toolsRun(s)) return res
         why = `${command} did not list them`
       } finally { await rm(file, { force: true }).catch(() => {}) }
-      log(`persona: opencode: the companion serves a conversation's tools: ${why}`)
+      log(`persona: opencode: a conversation has no tools of its own: ${why}`)
+      if (isGiven(s.id)) throw noVisitor()
       const route = await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
       if (stopped || closedSessions.has(s.id)) {
         route.release()
@@ -1971,6 +1987,12 @@ export function createOpencodeCompanion(options = {}) {
   // The tools' process runs, and is this user's: one that may not be signalled is another's.
   function toolsRun(s) {
     try { return s.toolsPid > 0 && process.kill(s.toolsPid, 0) } catch { return false }
+  }
+
+  // Loads s for a message, again when its tools have ended.
+  function loadWithTools(s, acp, options) {
+    if (s.assistant && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0
+    return ensureLoaded(s, acp, options)
   }
 
   // Loads of one conversation follow one another, so each sees what the one before it left.
@@ -2364,6 +2386,8 @@ export function createOpencodeCompanion(options = {}) {
     }
 
     const isAsst = assistantEnabled && (params.assistant === true || isAssistantDir(cwd, home))
+    const given = isGiven(params.session_id) ? params.session_id : undefined
+    if (given && !(isAsst && ownTools)) throw noVisitor()
     if (isAsst) await gates.ensure()
     if (initialPolicy && !isAsst) throw new RpcError('Follow-up instructions require an Assistant conversation', SUPERVISION_ERROR_CODE)
     let worker, record, seed
@@ -2375,25 +2399,26 @@ export function createOpencodeCompanion(options = {}) {
     try {
       if (!isAsst || !ownTools) route = await mcpProxy.allocate({ assistant: isAsst })
       record = isAsst ? await policyStore.create(initialPolicy) : null
-      seed = { policy: initialPolicy, policyRecord: record, mcpRoute: route }
+      seed = { id: given, policy: initialPolicy, policyRecord: record, mcpRoute: route }
       worker = isAsst ? await assistantWorkers.reserve(seed) : null
       acp = worker?.acp || sharedAcp
       const initialized = await acp.ensureStarted()
       verifyWorkerPolicy(seed, initialized)
       const created = await acp.newSession({ cwd, mcpServers: route ? [route.acpServer] : [], ...(isAsst ? nativePolicy(seed) : {}) })
-      sessionId = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
-      if (!sessionId) throw new RpcError('opencode ACP 没有返回新会话 ID', 'opencode')
+      const native = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
+      if (!native) throw new RpcError('opencode ACP 没有返回新会话 ID', 'opencode')
+      sessionId = given ?? native
       // The process of a conversation's tools is told its id, so they join it once it has one.
-      if (!route) await withTools(Object.assign(seed, { id: sessionId, native: sessionId, cwd }), acp)
+      if (!route) await withTools(Object.assign(seed, { id: sessionId, native, cwd }), acp)
       await policyStore.bind(record, sessionId)
 
       const initialTitle = typeof params.prompt === 'string' && params.prompt.trim()
         ? snippet(visibleUserText(params.prompt))
         : ''
       // Leave model empty until ACP reports its actual currentValue or setConfigOption succeeds.
-      if (live.has(sessionId) || closedSessions.has(sessionId) || nativeOwner.has(sessionId)) throw new Error('ACP returned an already-owned session')
+      if (live.has(sessionId) || closedSessions.has(sessionId) || nativeOwner.has(native)) throw new Error('ACP returned an already-owned session')
       // The rotate channel compares later policies with the one this session was created with, across restarts.
-      if (isAsst && supervisionReady?.channel === 'rotate') await policyStore.setNative(sessionId, sessionId, policyFingerprint(initialPolicy))
+      if (given || isAsst && supervisionReady?.channel === 'rotate') await policyStore.setNative(sessionId, native, policyFingerprint(initialPolicy))
       const s = createLiveState(sessionId, cwd, {
         assistant: isAsst,
         title: initialTitle,
@@ -2408,6 +2433,7 @@ export function createOpencodeCompanion(options = {}) {
       if (worker) {
         assistantWorkers.bind(worker, s)
         rt.assistantPid(s.id, acp.pid)
+        rt.sessionPid(s.id, acp.pid)
       }
       s.loadedGeneration = acp.generation
       s.toolsPid = seed.toolsPid
@@ -2455,7 +2481,7 @@ export function createOpencodeCompanion(options = {}) {
       ;(seed?.mcpRoute || route)?.release()
       if (createdState && live.get(sessionId) === createdState) {
         live.delete(sessionId)
-        await acp.closeSession(sessionId).catch(() => {})
+        await acp.closeSession(createdState.native).catch(() => {})
       }
       if (worker) await assistantWorkers.discard(worker)
       else scheduleAcpIdleStop()
@@ -2488,7 +2514,7 @@ export function createOpencodeCompanion(options = {}) {
     if (!dbData) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
     const cwd = dbData.meta.directory || home
     s = createLiveState(id, cwd, {
-      assistant: assistantEnabled && isAssistantDir(cwd, home),
+      assistant: isGiven(id) || assistantEnabled && isAssistantDir(cwd, home),
       title: dbData.meta.title || basename(cwd) || 'opencode',
       model: dbData.model || '',
       mode: 'default',
@@ -2511,7 +2537,7 @@ export function createOpencodeCompanion(options = {}) {
       throw new RpcError('消息是空的', 'bad_request')
     }
 
-    const isAsst = assistantEnabled && (params.assistant === true || s.assistant)
+    const isAsst = isGiven(id) || assistantEnabled && (params.assistant === true || s.assistant)
     if (isAsst && !s.assistant && (s.running || s.queued || s.asks.size || s.admitting)) throw new RpcError('Wait for the Agent turn to finish before changing its role', 'busy')
     if (isAsst && !s.assistant && sharedAcp.loadedSessions.has(s.native)) {
       throw new RpcError('Start a new assistant conversation instead of sharing an Agent execution process', 'busy')
@@ -2555,6 +2581,9 @@ export function createOpencodeCompanion(options = {}) {
       const shown = visibleUserText(rawText)
       const isCompact = images.length === 0 && isCompactCommand(rawPromptText)
       const promptText = isCompact ? rawPromptText.trim() : rawPromptText
+
+      // A visitor is told why at once, before the message is taken.
+      if (isGiven(id) && !wasBusy) await loadWithTools(s, acp)
 
       // Validate model/mode/effort upfront when idle so invalid requests fail immediately instead of asynchronously.
       if (!wasBusy) {
@@ -2691,8 +2720,7 @@ export function createOpencodeCompanion(options = {}) {
             finishPrePromptCancel()
             return
           }
-          if (isAsst && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0 // its tools have ended
-          await ensureLoaded(s, turnAcp, { isCancelled: cancelledBeforePrompt })
+          await loadWithTools(s, turnAcp, { isCancelled: cancelledBeforePrompt })
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()
             return

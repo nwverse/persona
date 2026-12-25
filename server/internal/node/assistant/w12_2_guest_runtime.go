@@ -95,6 +95,7 @@ type W122GuestVisitorAccountDeps interface {
 	RuntimeVisitorRow(id string) (h any, listed bool)
 	RuntimeSupportsGuest(h any) bool
 	RuntimeRunsIn(id, kept string) string
+	RuntimeRunsAlone(id string) bool
 	RuntimeConnPID(h any) int
 	RuntimeConnID(h any) string
 	RuntimePIDOf(runtime string) int
@@ -110,8 +111,8 @@ func W122GuestVisitorsNow(d W122GuestVisitorAccountDeps) (at nodekit.VisitorProc
 	for _, st := range d.VisitorRecords() {
 		id := st.ID()
 		h, listed := d.RuntimeVisitorRow(id)
-		if live = live || listed; listed && d.RuntimeSupportsGuest(h) {
-			continue // its worker has a process of its own
+		if live = live || listed; listed && (d.RuntimeSupportsGuest(h) || d.RuntimeConnID(h) == "opencode" && d.RuntimeRunsAlone(id)) {
+			continue // its worker has a process of its own; what else is below OpenCode's companion is the owner's
 		}
 		if pid, alone := nodekit.VisitorProcessRunning(d.RuntimeRunsIn(id, st.Process())); pid > 0 {
 			live = true

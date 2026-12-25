@@ -638,9 +638,10 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 
 ### Visitor sessions
 
-A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
-conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
-visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+A private-chat visitor's session can run on Hermes, Kiro and OpenCode (`proto.RuntimeTakesSessionID`): Agents on Hermes
+and Kiro, conversations on Kiro and OpenCode. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` (for OpenCode
+`visitor_opencode_v1`; `proto.VisitorRuntimeCapability`) refuses a
 start that would go to another runtime, or to one the start does not name (`visitor_unsupported`, nothing started), and saves the visitor mark and the process the session will run in before it
 asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
 The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
@@ -654,7 +655,9 @@ These runtimes run each session in a process of its own and tell the node which:
 and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
 session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
 was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
-gets Persona's tools only when it names that session.
+gets Persona's tools only when it names that session. On OpenCode the owner's Agents share a process that is not told. A
+visitor's conversation there runs in its own process or not at all, so while that process is known, what else runs below
+the companion keeps its tools ([opencode.md](opencode.md)).
 
 On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
 refused there (`visitor_system_unsupported`). The visitor is told why in their language.

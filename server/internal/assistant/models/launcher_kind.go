@@ -150,7 +150,7 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 
 // VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
 // takes the id it is given it answers that runtime as the agent.
-func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding, given bool) (string, string, bool) {
+func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding bool, announced func(capability string) bool) (string, string, bool) {
 	if name == "pi" || name == "pi-web" {
 		if piStart && !old {
 			picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
@@ -168,8 +168,8 @@ func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, eng
 	agent := c.LauncherAgent(ctx, machine, name)
 	if agent != "agy" {
 		source := c.LauncherRuntimeSource(ctx, machine, name)
-		if proto.RuntimeTakesSessionID(source) {
-			return source, engine, old || !given
+		if capability := proto.VisitorRuntimeCapability(source); capability != "" {
+			return source, engine, old || !announced(capability)
 		}
 		return agent, engine, old || name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
 	}
