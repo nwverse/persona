@@ -72,11 +72,14 @@ struct SDKOperationsTests {
     /// Under the floor a landing is counted, not recorded; past the cap it is counted as over it; a window holds a minute.
     @Test func landingsAreCollectedAMinuteAtATimeWithAFloorAndACap() throws {
         var c = SDKOperations.Collector()
-        #expect(c.take(landing(0, main: 2, render: 3)) == nil, "5 ms: counted only")
-        #expect(c.take(landing(1, main: 6, render: 2, land: "Ann's secret kind")) == nil, "8 ms: recorded")
+        let first = c.take(landing(0, main: 2, render: 3))
+        #expect(first == nil, "5 ms: counted only")
+        let second = c.take(landing(1, main: 6, render: 2, land: "Ann's secret kind"))
+        #expect(second == nil, "8 ms: recorded")
         for i in 0..<250 { _ = c.take(landing(2 + Double(i) / 10, main: 20)) }
         #expect(c.children.count == SDKOperations.landCap)
-        let window = try #require(c.take(landing(61, main: 1)))
+        let closed = c.take(landing(61, main: 1))
+        let window = try #require(closed)
         let d = window.data
         #expect(d["landings"] as? Double == 252 && d["recorded"] as? Double == 200 && d["over_cap"] as? Double == 51)
         #expect(d["by_kind.other"] as? Double == 1 && d["by_kind.sessions"] as? Double == 251)
@@ -86,7 +89,8 @@ struct SDKOperationsTests {
         #expect(window.children.first?.data["land"] as? String == "other", "the span's own data is closed too")
         #expect(c.start == t0.addingTimeInterval(61) && c.children.isEmpty, "the landing that closed it opens the next")
         var empty = SDKOperations.Collector()
-        #expect(empty.close(at: t0) == nil)
+        let none = empty.close(at: t0)
+        #expect(none == nil)
     }
 
     @Test func aLandingCarriesItsStoresAsFlags() {
