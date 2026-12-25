@@ -87,7 +87,9 @@ func rapidOrcaReply(t *rapid.T) rapidReply {
 			}
 			r.add(line)
 		case 3:
-			r.add(rapidSpoiled(t))
+			for range rapid.IntRange(1, 4).Draw(t, "spoiled ones") {
+				r.add(rapidSpoiled(t))
+			}
 		case 4: // an example in a code block, with a shorter fence inside that does not end it
 			if r.code { // a fence in here could end the block that is open
 				continue
