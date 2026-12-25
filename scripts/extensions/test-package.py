@@ -117,6 +117,36 @@ class PackageJunkTests(unittest.TestCase):
         for rel in JUNK:
             self.assertTrue((self.tmp / 'extensions' / EXT_ID / rel).is_file(), rel)
 
+    def test_package_version_override_updates_both_manifests_and_archive_name(self):
+        source_manifest = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertNotEqual(source_manifest['version'], '0.1.99')
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '0.1.99'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        tarball = self.tmp / 'dist' / f'{EXT_ID}-0.1.99.tar.gz'
+        self.assertTrue(tarball.is_file())
+        with tarfile.open(tarball, 'r:gz') as t:
+            for member_name in (manifest.NEW, manifest.OLD):
+                member = t.extractfile(f'{EXT_ID}/{member_name}')
+                packaged = json.loads(member.read().decode('utf-8'))
+                self.assertEqual(packaged['version'], '0.1.99')
+                self.assertNotIn('tags', packaged)
+        # The tracked source manifest is untouched; the override is build-time only.
+        unchanged = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertEqual(unchanged['version'], source_manifest['version'])
+
+    def test_invalid_package_version_override_is_rejected_before_packaging(self):
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '1.2'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.tmp / 'dist' / f'{EXT_ID}-1.2.tar.gz').exists())
+
 
 class MontereyPackageTests(unittest.TestCase):
     def test_darwin_hook_manager_and_worker_use_a_monterey_toolchain(self):

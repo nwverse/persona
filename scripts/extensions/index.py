@@ -21,6 +21,51 @@ def git(*args):
     return result.stdout
 
 
+# Test-only paths do not change the shipped extension: Python/Go/JS unit tests and test fixtures are
+# excluded so a test-only commit cannot trigger an automatic patch release.
+TEST_PATH = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|test|spec)(?:/|$)"
+    r"|(?:^|/)test_[^/]+(?:\.py)$"
+    r"|(?:^|/)[^/]+_test\.go$"
+    r"|(?:^|/)[^/]+\.(?:test|spec)\.(?:ts|js|mjs|cjs)$"
+)
+# The source manifest is compared structurally (manifest core + tags/icon/replaces), so a version-only
+# or metadata edit must not also count as a tree change.
+SOURCE_MANIFESTS = ("persona-extension.json", "persona-plugin.json")
+
+
+def publishable_changed_ids(source_commit, head_sha):
+    """Extension ids with non-test shipped files changed between two trusted commits.
+
+    Returns None when git history is unavailable (a shallow clone, missing commit or git failure);
+    callers then degrade to manifest comparison instead of failing the publication.
+    """
+    full_sha(source_commit)
+    full_sha(head_sha)
+    try:
+        result = subprocess.run(
+            ["git", "-C", ROOT, "diff", "--name-only", "--no-renames", "-z",
+             source_commit, head_sha, "--", "extensions"],
+            capture_output=True, timeout=60,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    changed = set()
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        path = raw.decode("utf-8", "replace")
+        parts = path.split("/")
+        if len(parts) < 3 or parts[0] != "extensions" or parts[2] in SOURCE_MANIFESTS:
+            continue
+        if TEST_PATH.search(path):
+            continue
+        changed.add(parts[1])
+    return changed
+
+
 def full_sha(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
         raise ValueError("trusted base must be a full commit SHA")
@@ -94,9 +139,17 @@ def check_source(generation, base_ref, body, *, base_catalog=None, prior_payload
         if not frozen or any("releases" in entry for entry in entries):
             raise ValueError("bootstrap requires the frozen Release catalog without releases")
         return
+    # Recompute the same deterministic resolution the publisher used: an automatic patch keeps the
+    # tracked manifest version, so the catalog inventory is the resolved target, not the raw tree.
+    prior_generation = catalog.loads(prior_payload).get("generation") or {}
+    previous_source = prior_generation.get("source_commit", "")
+    changed_ids = (publishable_changed_ids(previous_source, source)
+                   if isinstance(previous_source, str) and re.fullmatch(r"[0-9a-f]{40}", previous_source)
+                   else None)
+    expected = catalog.expected_catalog_inventory(source_inventory, prior, changed_ids)
     current = sorted((catalog.entry_inventory(entry) for entry in entries), key=lambda e: e["manifest"]["id"])
-    if catalog.inventory_hash(current) != inventory_hash:
-        raise ValueError("generated catalog does not match complete source inventory")
+    if catalog.canonical_json(current) != catalog.canonical_json(expected):
+        raise ValueError("generated catalog does not match deterministically resolved source inventory")
     for entry in entries:
         extension_id = entry["manifest"]["id"]
         previous = prior.get(extension_id)
