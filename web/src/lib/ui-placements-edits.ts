@@ -753,7 +753,43 @@ export function planRegionGroupedAdopt(
         .findLast((entry) => entry.id === id && entry.visibility !== undefined)?.visibility;
       if (baseVis === undefined && !recVisAllowed) continue;
       const seededVis = baseVis ?? recEntry.visibility!;
+
+      // Legacy writers could leave a visibility-only override for an entry with no binding. The projection drops
+      // such an entry, so it looks unadopted even though the override still masks the recommendation. Merge the
+      // override layers in inheritance order (ancestors first, exact scope last) to recover that explicit intent.
+      const overrideVisibilityRecords: {
+        scope: UIPlacementScope;
+        visibility: NonNullable<UIPlacementEntry["visibility"]>;
+      }[] = [];
+      for (const bucket of [...ancestorOverrides, ...exactOverrides].sort(
+        (a, b) => scopes.indexOf(a.scope) - scopes.indexOf(b.scope),
+      )) {
+        for (const entry of bucket.entries ?? []) {
+          if (entry.id !== id || entry.visibility === undefined) continue;
+          if (!UIPLACEMENT_VISIBILITIES.includes(entry.visibility)) continue;
+          overrideVisibilityRecords.push({ scope: bucket.scope, visibility: entry.visibility });
+        }
+      }
+      const overrideScopes = [...new Set(overrideVisibilityRecords.map((record) => record.scope))];
+      // Only an actionable, recommendation-different override can be cleared by this adoption. A value equal to
+      // the recommendation keeps the safe binding-only path; locked/unoffered visibility is left untouched.
+      const overrideVis =
+        recVisAllowed && !visLocked?.has(id) ? overrideVisibilityRecords.at(-1)?.visibility : undefined;
+      const visibilityConflict = overrideVis !== undefined && overrideVis !== recEntry.visibility;
+
       const confirmations: RegionAdoptionConfirmation[] = [{ target: { region_id: regionId, id }, leaf: "binding" }];
+      if (visibilityConflict) {
+        // Every layer carrying an explicit visibility override must be adopted and cleared; removing only the
+        // highest-precedence record would let a lower-priority hidden record keep masking the entry.
+        for (const overrideScope of overrideScopes) {
+          const target: LocalTarget = { region_id: regionId, id };
+          if (overrideScope !== scope) {
+            target.scope = overrideScope;
+            confirmations.push({ target: { ...target }, leaf: "binding" });
+          }
+          confirmations.push({ target, leaf: "visibility" });
+        }
+      }
       if (unified && recEntry.slot && choices?.slots?.includes(recEntry.slot)) {
         confirmations.push({ target: { region_id: regionId, id }, leaf: "slot" });
       }
@@ -766,9 +802,9 @@ export function planRegionGroupedAdopt(
         entryId: id,
         leaf: "binding",
         confirmations,
-        currentValue: undefined,
-        recommendedValue: seededVis,
-        overwritesUserOverride: false,
+        currentValue: overrideVis,
+        recommendedValue: visibilityConflict ? recEntry.visibility! : seededVis,
+        overwritesUserOverride: visibilityConflict,
       });
       continue;
     }

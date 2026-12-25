@@ -275,8 +275,9 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if agent == "" && rec != nil {
 		agent = rec.Agent
 	}
+	isAgy := agent == "agy" || proto.IsAgyAccountLauncher(launcher)
 	agyModel := ""
-	if (agent == "agy" || proto.IsAgyAccountLauncher(launcher)) && r.Model != "" {
+	if isAgy && r.Model != "" {
 		agyModel = "model:" + strings.ToLower(r.Model)
 		families = []string{agyModel}
 	}
@@ -321,11 +322,21 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	}
 	// A native agy turn under another account (#36260: the scopes differ only by the account folded in) is as old
 	// as it is: a model success since supersedes it, and a turn of an earlier account is not this one's, whatever
-	// scope it now carries (earlierAgyAccountTurn).
-	if agyModel != "" && rec != nil && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
-		((scopeMatches || nativeAgyScope(launcher, rec.QuotaScope) && nativeAgyScope(launcher, r.Scope)) && !at.After(rec.ModelSucceededAt[stripNUL(agyModel)]) ||
-			rec.earlierAgyAccountTurn(r.Scope, at)) {
-		return keep(false)
+	// scope it now carries (earlierAgyAccountTurn). An unmodeled agy session limit carries no model family and
+	// would fail the whole launcher, so it must also not undo a newer passing check or overwrite a newer active
+	// usage-limit record.
+	if isAgy && rec != nil && r.Source == HealthSourceSession && kind == ErrKindUsageLimit {
+		sameNative := scopeMatches || nativeAgyScope(launcher, rec.QuotaScope) && nativeAgyScope(launcher, r.Scope)
+		switch {
+		case rec.earlierAgyAccountTurn(r.Scope, at):
+			return keep(false)
+		case agyModel != "":
+			if sameNative && !at.After(rec.ModelSucceededAt[stripNUL(agyModel)]) {
+				return keep(false)
+			}
+		case sameNative && !at.After(rec.CheckedAt) && (rec.State == HealthOK && rec.Source != "" || rec.Kind == ErrKindUsageLimit && rec.Failing()):
+			return keep(false)
+		}
 	}
 	if o := r.Observed; o != nil {
 		stale := false
