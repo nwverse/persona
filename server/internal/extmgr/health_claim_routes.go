@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,6 +25,7 @@ type ClaimMigrationService interface {
 	Import(context.Context, string) error
 	Verify(context.Context, string) (*db.HealthMigrationVerificationReadback, error)
 	Claim(context.Context, string, [32]byte) (db.HealthAuthority, error)
+	Resume(context.Context, string) (*db.HealthMigrationRun, error)
 	Recovery(context.Context, string) (db.HealthMigrationRecoveryManifest, error)
 	Abort(context.Context, string) (db.HealthMigrationRecoveryManifest, error)
 	CurrentRun(context.Context) (*db.HealthMigrationRun, error)
@@ -109,6 +110,7 @@ func (h *Manager) healthClaimRoutes(api *http.ServeMux,
 	api.HandleFunc("GET "+base+"/preflight", owner(h.healthClaimPreflight))
 	api.HandleFunc("GET "+base+"/recovery", owner(h.healthClaimRecovery))
 	api.HandleFunc("POST "+base, owner(h.healthClaimExecute))
+	api.HandleFunc("POST "+base+"/resume", owner(h.healthClaimResume))
 	api.HandleFunc("POST "+base+"/abort", owner(h.healthClaimAbort))
 }
 
@@ -121,10 +123,7 @@ func (h *Manager) healthClaimPolicy(id string) (modapi.ClaimedModulePolicy, bool
 }
 
 func (h *Manager) healthClaimManagerID() string {
-	if h.opts.ManagerID != "" {
-		return h.opts.ManagerID
-	}
-	return "assistant"
+	return h.opts.ManagerID
 }
 
 func (h *Manager) buildHealthClaimView(ctx context.Context, id string, includePreflight bool,
@@ -171,16 +170,9 @@ func (h *Manager) buildHealthClaimView(ctx context.Context, id string, includePr
 		}
 	}
 
-	view.Available = h.opts.ClaimMigration != nil &&
-		ownership.State == modapi.ModuleOwnershipLegacy && ownership.Epoch > 0 &&
-		view.Installation != nil && healthInstallationReady(view.Installation)
-	if view.Installation != nil && !healthInstallationReady(view.Installation) {
-		view.Blockers = append(view.Blockers, healthInstallationBlockers(view.Installation)...)
-	}
-	if h.opts.ClaimMigration == nil {
-		view.Blockers = append(view.Blockers, "migration_service_unavailable")
-	}
-
+	// Availability is recomputed from the current authority, installation and preflight report. A stale true value
+	// from an earlier successful read must never survive a failed preflight or a terminal authority transition.
+	view.Available = false
 	if h.opts.ClaimMigration != nil {
 		if run, runErr := h.opts.ClaimMigration.CurrentRun(ctx); runErr == nil && run != nil {
 			view.Run = healthClaimRunFromDB(run)
@@ -192,6 +184,16 @@ func (h *Manager) buildHealthClaimView(ctx context.Context, id string, includePr
 			}
 		}
 	}
+	if view.Installation != nil && !healthInstallationReady(view.Installation) {
+		view.Blockers = append(view.Blockers, healthInstallationBlockers(view.Installation)...)
+	}
+	if h.opts.ClaimMigration == nil {
+		view.Blockers = append(view.Blockers, "migration_service_unavailable")
+	}
+	if h.opts.ClaimMigration != nil && ownership.State == modapi.ModuleOwnershipLegacy && ownership.Epoch > 0 &&
+		healthInstallationReady(view.Installation) {
+		view.Available = true
+	}
 
 	if includePreflight {
 		if ownership.State != modapi.ModuleOwnershipLegacy {
@@ -201,8 +203,10 @@ func (h *Manager) buildHealthClaimView(ctx context.Context, id string, includePr
 			return view, errHealthClaimMigrationUnavailable
 		}
 		input.Epoch = ownership.Epoch
+		view.Available = false
 		report, preflightErr := h.opts.ClaimMigration.Preflight(ctx, input)
 		if preflightErr != nil {
+			view.Available = false
 			view.Blockers = append(view.Blockers, report.FailedChecks...)
 			if report.Digest != "" {
 				view.Preflight = &report
@@ -308,9 +312,9 @@ func (h *Manager) healthClaimStatus(w http.ResponseWriter, r *http.Request, p *e
 }
 
 func (h *Manager) healthClaimPreflight(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
-	input, err := healthClaimPreflightInput(r)
+	input, err := h.healthClaimPreflightInput(r)
 	if err != nil {
-		writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
+		writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "capacity_unavailable", err)
 		return
 	}
 	id := r.PathValue("id")
@@ -327,16 +331,14 @@ func (h *Manager) healthClaimPreflight(w http.ResponseWriter, r *http.Request, p
 	writeExtensionJSON(w, r, view)
 }
 
-func healthClaimPreflightInput(r *http.Request) (db.HealthMigrationPreflightInput, error) {
+func (h *Manager) healthClaimPreflightInput(r *http.Request) (db.HealthMigrationPreflightInput, error) {
 	q := r.URL.Query()
 	in := db.HealthMigrationPreflightInput{}
-	if raw := q.Get("available_bytes"); raw != "" {
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || n < 0 {
-			return in, errors.New("invalid available_bytes")
-		}
-		in.AvailableBytes = n
+	available, err := h.healthClaimAvailableBytes()
+	if err != nil {
+		return in, err
 	}
+	in.AvailableBytes = available
 	if q.Get("backup_id") != "" || q.Get("backup_digest") != "" {
 		in.Backup = db.HealthMigrationBackupEvidence{
 			ID: q.Get("backup_id"), Digest: q.Get("backup_digest"),
@@ -345,6 +347,13 @@ func healthClaimPreflightInput(r *http.Request) (db.HealthMigrationPreflightInpu
 		}
 	}
 	return in, nil
+}
+
+func (h *Manager) healthClaimAvailableBytes() (int64, error) {
+	if h.healthClaimFreeBytes != nil {
+		return h.healthClaimFreeBytes()
+	}
+	return healthClaimDiskFreeBytes(h.dataDirOrTemp())
 }
 
 func (h *Manager) healthClaimRecovery(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
@@ -397,7 +406,12 @@ func (h *Manager) healthClaimExecute(w http.ResponseWriter, r *http.Request, p *
 			errors.New("preflight digest and an explicit, bounded owner confirmation are required"))
 		return
 	}
-	input := db.HealthMigrationPreflightInput{AvailableBytes: req.AvailableBytes}
+	availableBytes, err := h.healthClaimAvailableBytes()
+	if err != nil {
+		writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "capacity_unavailable", err)
+		return
+	}
+	input := db.HealthMigrationPreflightInput{AvailableBytes: availableBytes}
 	if req.Backup != nil {
 		input.Backup = *req.Backup
 	}
@@ -468,17 +482,66 @@ func (h *Manager) healthClaimExecute(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 
-	status, err := h.buildHealthClaimView(r.Context(), id, false, input)
+	h.writeHealthClaimCompleted(w, r, authority, run.MigrationID)
+}
+
+func (h *Manager) healthClaimResume(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
+	id := r.PathValue("id")
+	if _, ok := h.healthClaimPolicy(id); !ok {
+		writeExtensionResponseError(w, r, http.StatusConflict, "not_claimed_module", errHealthClaimNotModule)
+		return
+	}
+	if h.opts.ClaimMigration == nil {
+		writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "migration_unavailable",
+			errors.New("health claim migration service is unavailable"))
+		return
+	}
+	var req struct {
+		MigrationID string `json:"migration_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
+		return
+	}
+
+	run, err := h.opts.ClaimMigration.Resume(r.Context(), req.MigrationID)
+	if err != nil {
+		h.writeHealthClaimError(w, r, err)
+		return
+	}
+	if err := h.opts.ClaimMigration.Import(r.Context(), run.MigrationID); err != nil {
+		h.writeClaimFailure(w, r, run.MigrationID, err)
+		return
+	}
+	readback, err := h.opts.ClaimMigration.Verify(r.Context(), run.MigrationID)
+	if err != nil {
+		h.writeClaimFailure(w, r, run.MigrationID, err)
+		return
+	}
+	authority, err := h.opts.ClaimMigration.Claim(r.Context(), run.MigrationID, healthVerificationDigest(readback))
+	if err != nil {
+		h.writeClaimFailure(w, r, run.MigrationID, err)
+		return
+	}
+	h.writeHealthClaimCompleted(w, r, authority, run.MigrationID)
+}
+
+func (h *Manager) writeHealthClaimCompleted(w http.ResponseWriter, r *http.Request,
+	authority db.HealthAuthority, migrationID string) {
+	status, err := h.buildHealthClaimView(r.Context(), r.PathValue("id"), false,
+		db.HealthMigrationPreflightInput{})
 	if err != nil {
 		// The claim committed; report the durable authority even if the follow-up read failed.
 		writeExtensionJSON(w, r, map[string]any{
 			"ok": true, "state": authority.State, "epoch": authority.Epoch,
-			"migration_id": run.MigrationID, "warning": err.Error(),
+			"migration_id": migrationID, "warning": err.Error(),
 		})
 		return
 	}
-	status.Run = healthClaimRunFromDB(run)
 	status.State, status.Epoch = authority.State, authority.Epoch
+	status.Available = false
+	// buildHealthClaimView re-reads CurrentRun after the commit. Do not overwrite it with the pre-claim run snapshot;
+	// the response must show the latest CLAIMED phase and recomputed unavailable state.
 	status.Recovery = nil
 	status.Guidance = nil
 	writeExtensionJSON(w, r, map[string]any{"ok": true, "claim": status})
@@ -501,16 +564,13 @@ func (h *Manager) healthClaimAbort(w http.ResponseWriter, r *http.Request, p *ex
 	if !readExtensionJSON(w, r, &req) {
 		return
 	}
-	if req.MigrationID == "" && h.opts.ClaimMigration != nil {
+	if req.MigrationID == "" {
 		if run, err := h.opts.ClaimMigration.CurrentRun(r.Context()); err == nil && run != nil {
 			req.MigrationID = run.MigrationID
 		}
 	}
-	if req.MigrationID == "" {
-		writeExtensionResponseError(w, r, http.StatusBadRequest, "migration_id_required",
-			errors.New("migration_id is required for abort"))
-		return
-	}
+	// An empty id is valid for the narrow crash window after FreezeHealthMigration but before BeginHealthMigration.
+	// The service re-reads authority and refuses if an active run exists; it then safely restores LEGACY.
 	manifest, err := h.opts.ClaimMigration.Abort(r.Context(), req.MigrationID)
 	if err != nil {
 		h.writeClaimFailure(w, r, req.MigrationID, err)
