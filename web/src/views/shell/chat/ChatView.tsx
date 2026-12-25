@@ -52,10 +52,10 @@ import { buildSessionTaskIndex, loopCadence, loopNext, stableSubagents, subagent
 import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
 import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
-import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
+import { echoed, knownCopies, taggedSeen, type Known, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
-import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
+import { acceptOutgoing, asksQuietly, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, keepOutcome, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
 import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
@@ -65,7 +65,7 @@ import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
 import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
@@ -529,9 +529,22 @@ interface Pending extends QueueCandidate {
   model?: string;
   /** Edit/rewind identity needed if this pending send degrades into the outbox. */
   meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean };
+  /** The messages with its words that the chat held when it was sent. */
+  known?: Known[];
+  /** The page had not caught up with the chat then, so `known` can miss some: until the hub answers, only an id finds
+   *  its copy. */
+  behind?: boolean;
 }
 
-const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at });
+const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at, known: p.known, idOnly: p.behind && p.posting });
+
+/** A send of this page as the outbox keeps it (lib/outbox.ts). */
+const ownSent = (out: Pick<Outgoing, "text" | "images">, p: Pending, meta?: Pending["meta"]) => ({
+  id: p.id, text: out.text, images: out.images, at: p.at, launcher: p.launcher, model: p.model, known: p.known,
+  editGroupId: p.meta?.editGroupId ?? meta?.editGroupId,
+  reuseImagesFromItemId: p.meta?.reuseImagesFromItemId ?? meta?.reuseImagesFromItemId,
+  afterRewind: p.meta?.afterRewind ?? meta?.afterRewind,
+});
 
 /** How many times a message held back for an ultracode change goes again before it is taken as not sent. */
 const ULTRACODE_SEND_TRIES = 4;
@@ -1096,7 +1109,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const visibleOutbox = useMemo(() => {
     // the message itself, in the same render: never next to its own bubble, whatever the store settles after
     const shown = new Set(live.items.map((it) => it.client_msg_id));
-    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id)), session?.queued);
+    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id) && !asksQuietly(e)), session?.queued);
     if (!withdrawnQueuedIds?.length) return deduped;
     const withdrawn = new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     return withdrawn.size ? deduped.filter((entry) => !withdrawn.has(entry.id.toLowerCase())) : deduped;
@@ -1589,10 +1602,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     ...segs.flatMap((seg) => seg.user && !seg.user.injected ? [seg.user] : []),
     ...taggedSeen(live.items),
   ], [segs, live.items]);
+  const echoesNow = useRef(deliveryEchoes);
+  echoesNow.current = deliveryEchoes;
+  // Sends still without an answer whose bubble went to a copy with only the same words: their outcome is still to come.
+  const copied = useRef(new Set<string>());
+  const caughtUp = useRef(false);
+  caughtUp.current = live.firstRead && !live.replacing && outboxConnected;
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
-    if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, pending.map((p) => p.id));
+    if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, [...pending.map((p) => p.id), ...copied.current]);
     observeMessageItems(mid, sid, live.items);
     const users = deliveryEchoes();
     users.forEach((user) => acknowledgeLaunch(mid, sid, user));
@@ -1606,11 +1625,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
   const claimed = useRef(new Set<string>());
-  // Only a transcript update answers this page's own sends: at any other change (another message's outbox entry), an
-  // earlier message with the same words would take the new one's bubble and hide that its send failed.
   useLayoutEffect(() => {
     if (!pending.length) return;
     const shown = echoed(pending, deliveryEchoes(), pendingSent, claimed.current, (p, user) => {
+      if (p.posting && user.client_msg_id !== p.id) copied.current.add(p.id);
       if (!user.id) return;
       if (p.recovery) {
         p.recovery.inputId = user.id;
@@ -1624,12 +1642,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const drop = new Set([...shown].map((p) => p.id));
     const key = outboxKey(mid, sid);
     for (const id of drop) {
-      forgetOutgoing(key, id);
-      settleMessageEcho(mid, sid, id);
+      const byWords = copied.current.has(id);
+      if (!byWords) forgetOutgoing(key, id);
+      settleMessageEcho(mid, sid, id, false, byWords);
     }
     setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
+  }, [deliveryEchoes, live.firstRead, refusedNoRow, pending]); // pending: an answer can come after the transcript
 
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
@@ -1661,6 +1680,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             editGroupId: p.meta?.editGroupId,
             reuseImagesFromItemId: p.meta?.reuseImagesFromItemId,
             afterRewind: p.meta?.afterRewind,
+            known: p.known,
           });
         }
       }
@@ -2842,8 +2862,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
       const recovery: EchoInput = {};
       const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, queueing, recovery,
-        launcher, model, meta,
+        launcher, model, meta, behind: !caughtUp.current,
         msg: { id: `pending:${id}`, ...parseUserText(out.text), images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })) } };
+      p.known = knownCopies({ ...pendingSent(p), idOnly: false }, echoesNow.current());
       // a new try: an earlier failure's card no longer applies (its bubble stays, with Retry)
       setSendFailure(null);
       noteWritten(id, p.at);
@@ -2862,6 +2883,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       keepOutgoing(key, {
         id, text: out.text, images: out.images, at: p.at, launcher, model,
         editGroupId: meta?.editGroupId, reuseImagesFromItemId: meta?.reuseImagesFromItemId, afterRewind: meta?.afterRewind,
+        known: p.known,
       });
       if (queueing) cancelBeforePost.current.set(id, () => {
         cancelBeforePost.current.delete(id);
@@ -2925,7 +2947,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
         flight.finish(reply?.queued ? "queued" : "delivered");
         const acceptedAt = Date.now();
-        acceptOutgoing(key, id, acceptedAt);
+        if (copied.current.delete(id)) {
+          forgetOutgoing(key, id);
+          settleMessageEcho(mid, sid, id);
+        } else acceptOutgoing(key, id, acceptedAt);
         setPending((ps) => ps.map((x) => {
           if (x.id !== id) return x;
           if (x.handoff) return { ...x, posting: false, acceptedAt };
@@ -2955,12 +2980,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
         return true;
       } catch (e) {
-        if (flight.current() && !flight.echoed() && flight.accepted()) {
+        if (flight.current() && !flight.tied() && flight.queued()) {
           flight.finish("queued");
           setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
           return true;
         }
-        if (!flight.current() || flight.echoed()) return true;
+        if (flight.tied() && copied.current.delete(id)) forgetOutgoing(key, id); // tied after its words took the bubble
+        if (!flight.current() || flight.tied()) return true;
         flight.finish("failed");
         // An ultracode change waits for the turn (docs/protocol/protocol.md "Claude Code ultracode"): the node holds messages back
         // so the next turn cannot overtake it. The bubble stays and says so, the box is free (and its stop button there),
@@ -2972,7 +2998,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             if (through) {
               forgetOutgoing(key, id);
               void deliver(out, uuid(), clearDraft, attempt + 1, false, meta);
-            } else failed(e, out, p, meta);
+            } else failed(e, out, p, meta, flight.echoed());
           });
           return true;
         }
@@ -2991,7 +3017,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             quote: Boolean(out.quoteReply || out.restoreCommentDraft),
           });
           if (!canRecoverDraft) {
-            failed(e, out, p, meta);
+            failed(e, out, p, meta, flight.echoed());
             toast(errorText(e), "error");
             return true;
           }
@@ -3013,7 +3039,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           toast(errorText(e), "error");
           return false;
         }
-        failed(e, out, p, meta);
+        failed(e, out, p, meta, flight.echoed());
         return true;
       } finally {
         flight.finish(); // release the request even if an early echo made its late HTTP error irrelevant
@@ -3027,15 +3053,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
    *  (lib/outbox.ts keepFailed; as in the apps, #1122). The bubble says why (lib/outbox.ts failureText), so no toast
    *  repeats it; what needs you more gets more: the computer's draft (a dialog that can clear it), the main
    *  conversation's setup (a card above the composer with what to do). */
-  function failed(e: unknown, out: Outgoing, p: Pending, meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean }) {
-    keepFailed(mid, sid, {
-      id: p.id, text: out.text, images: out.images, at: p.at,
-      launcher: p.launcher,
-      model: p.model,
-      editGroupId: p.meta?.editGroupId ?? meta?.editGroupId,
-      reuseImagesFromItemId: p.meta?.reuseImagesFromItemId ?? meta?.reuseImagesFromItemId,
-      afterRewind: p.meta?.afterRewind ?? meta?.afterRewind,
-    }, e);
+  function failed(e: unknown, out: Outgoing, p: Pending, meta?: Pending["meta"], echoed = false) {
+    // words that match are no failure's end, whether or not they took this view's bubble (one left and opened again)
+    (copied.current.delete(p.id) || echoed ? keepOutcome : keepFailed)(mid, sid, ownSent(out, p, meta), e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
     } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown" || isEdgeAuthError(e)))) {
@@ -4612,6 +4632,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [deliver, mid, sid]);
   const emptyExplained = lastLine?.kind === "segment" && Boolean(lastLine.seg.emptyResponse) && hasRestartNotice(feed, lastLine.seg.user);
   const emptyAction = canDirectSend && !working && !waitingOnUser && !stateUnknown && !gate.blocked ? retryEmpty : undefined;
+  // After the hub's bounded auto-nudges are spent, the original owner segment keeps emptyResponse but is no longer
+  // the last line (the injected nudge segments are). The exhaustion feed notice re-anchors Retry to that owner row.
+  const exhaustedEmptyOwners = useMemo(() => exhaustedEmptyOwnerIds(taskFeed), [taskFeed]);
+  const emptyRetryFor = useCallback((line: ChatLine) => (
+    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners) ? emptyAction : undefined
+  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners]);
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
   const [retriedOn, setRetried] = useState<{ chat: string; reason?: string }>();
@@ -5807,7 +5833,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                           busy={!viewingHistory && d.line.id === busySegment || undefined}
-                          retryEmpty={!detached && !viewingHistory && d.line.kind === "segment" && d.line.seg.emptyResponse && d.line.id === lastLine?.id ? emptyAction : undefined}
+                          retryEmpty={emptyRetryFor(d.line)}
                           dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
                           liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                           plan={!viewingHistory && d.line.id === planLine ? headPlan : undefined}
@@ -5842,7 +5868,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             bare
                             latestReplyId={!viewingHistory && row.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                             busy={!viewingHistory && row.line.id === busySegment || undefined}
-                            retryEmpty={!detached && !viewingHistory && row.line.kind === "segment" && row.line.seg.emptyResponse && row.line.id === lastLine?.id ? emptyAction : undefined}
+                            retryEmpty={emptyRetryFor(row.line)}
                             dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
                             liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                             plan={!viewingHistory && row.line.id === planLine ? headPlan : undefined}

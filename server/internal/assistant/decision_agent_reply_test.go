@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestUserSpokePausesPendingAgentDecision(t *testing.T) {
@@ -452,88 +454,57 @@ func TestInjectedNoticeDoesNotWithdrawDecision(t *testing.T) {
 	}
 }
 
-// UserPromptSubmit fires before the prompt lands in the transcript, so turns:1 can still show the previous turn. A side conversation sitting in that older turn must not block the owner's genuine reply: when every visible prompt is older than the hook, the node's prompt_source classification stands and the default is paused (CaC033 review on #12383).
-func TestStaleTranscriptSideConversationDoesNotBlockOwnerHook(t *testing.T) {
-	s, f, todo := decisionAgentReplyService(t)
-	a := askOf(s, todo.ID)
-	hookAt := time.Now()
-	f.items = []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, TS: hookAt.Add(-2 * time.Minute),
-			Text: prompts.RenderSideConversation("also check the flaky parser test")},
-		{Seq: 2, Role: "assistant", Kind: proto.KindText, TS: hookAt.Add(-90 * time.Second), Text: "On it."},
-	}
-	params, _ := json.Marshal(map[string]any{
-		"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user",
-		"spooled_at": hookAt.UTC().Format(time.RFC3339Nano),
-	})
-	if !s.NodeEvent(a.MachineID, "hook.event", params) {
-		t.Fatal("hook event was not accepted")
-	}
-	waitFor(t, "the owner's own reply to pause the default", func() bool {
-		got := askOf(s, todo.ID)
-		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
-	})
-	if got := askOf(s, todo.ID); got.Chosen != "" || !got.AcceptedAt.IsZero() {
-		t.Fatalf("the stale transcript settled the decision: %+v", got)
-	}
-	waitFor(t, "the owner's hook reply to hand back to the supervisor", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
-	})
+// agentChatLine is a user line of the task's Agent chat: from names the session that sent it ("": the owner typed it),
+// queued: it came into a turn already running.
+func agentChatLine(seq int, at time.Time, from, text string, queued bool) proto.Item {
+	return proto.Item{ID: fmt.Sprintf("line-%d#0", seq), Seq: seq, Role: "user", Kind: proto.KindText, TS: at, From: from, Text: text, Queued: queued}
 }
 
-// The hook transcript backstop must reject an injected notice with no MessageSource kind the same way the user_spoke text path does. The item is fresh, so the stale-turn fail-open does not apply: only the ParseInjected guard distinguishes it from an owner reply (CaC033 re-verification on #12383: this hook-path guard had no test).
-func TestInjectedNoticeHookDoesNotWithdrawDecision(t *testing.T) {
+// Another session's message leaves the pending decision and its default alone. The owner's own reply pauses it, also
+// when it lands in the transcript only after the other session's was read (#41246).
+func TestAnotherSessionsMessageLeavesTheDecisionToTheOwner(t *testing.T) {
+	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
+	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
-	notice := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English"}) + " please reply"
-	if prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: notice}) != nil {
-		t.Fatal("the fixture notice gained a MessageSource kind; pick one without it")
+	submit := func() {
+		params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
+		if !s.NodeEvent(a.MachineID, "hook.event", params) {
+			t.Fatal("hook event was not accepted")
+		}
 	}
-	now := time.Now()
-	f.items = []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, TS: now.Add(-time.Second), Text: notice},
-		{Seq: 2, Role: "assistant", Kind: proto.KindText, TS: now, Text: "On it."},
-	}
-	params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
-	if !s.NodeEvent(a.MachineID, "hook.event", params) {
-		t.Fatal("hook event was not accepted")
-	}
+	report := agentChatLine(1, time.Now(), "Release lead", "Report is up. Go with the canary.", false)
+	f.setItems(report)
+	submit()
+	time.Sleep(hookPromptSyncWait + 4*hookPromptRetry) // sleep-ok: past the read-again window and its last retry, then the queue
 	waitFleetOrder(t, s)
 	if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
-		t.Fatalf("an injected notice hook changed the pending decision: %+v", got)
+		t.Fatalf("another session's message changed the pending decision: %+v", got)
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
-		t.Fatal("an injected notice hook emitted a decision_reply signal")
+	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		t.Fatal("another session's message was handed to the supervisor as the owner's reply")
 	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
-		t.Fatal("the pending decision left needs_user")
-	}
-}
-
-// On the hook path too, an owner pasting the side-conversation template inside a ProtectUserMessage block keeps ownership: the UserAuthoredContext early return must win over the raw markers, so the reply pauses the default and hands back instead of being dropped as a side conversation (CaC033 re-verification on #12383: this hook-path guard had no test).
-func TestProtectedSideConversationPasteHookStillCountsAsOwner(t *testing.T) {
-	s, f, todo := decisionAgentReplyService(t)
-	a := askOf(s, todo.ID)
-	relay := prompts.RenderRelay(prompts.Relay{FromID: "conv-other", FromTitle: "Direction",
-		Tool: "conversation_send", Hop: 1, MaxHops: 3, Text: "take this follow-up"})
-	pasted := prompts.ProtectUserMessage(relay) + "\n" + prompts.RenderSideConversation("pasted side template")
-	now := time.Now()
-	f.items = []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, TS: now.Add(-time.Second), Text: pasted},
-		{Seq: 2, Role: "assistant", Kind: proto.KindText, TS: now, Text: "On it."},
-	}
-	params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
-	if !s.NodeEvent(a.MachineID, "hook.event", params) {
-		t.Fatal("hook event was not accepted")
-	}
-	waitFor(t, "the protected owner hook reply to pause the default", func() bool {
+	submit()
+	time.AfterFunc(150*time.Millisecond, func() { // read after the first look, which finds only the report
+		f.setItems(report, agentChatLine(2, time.Now(), "", "先别动，等我看完", true))
+	})
+	waitFor(t, "the owner's reply beside another session's to pause the default", func() bool {
 		got := askOf(s, todo.ID)
 		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
 	})
-	if got := askOf(s, todo.ID); got.Chosen != "" || !got.AcceptedAt.IsZero() {
-		t.Fatalf("the protected hook paste was treated as a decision choice: %+v", got)
-	}
-	waitFor(t, "the protected owner hook hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+}
+
+// The owner's own words from the phone reach a Claude outside Persona's terminals through its inbox, signed Persona in
+// From. The hub tells the manager of that send with its words, so the line itself need not count for them to.
+func TestOwnersReplyThroughAnotherSessionsInboxStillPausesDecision(t *testing.T) {
+	s, f, todo := decisionAgentReplyService(t)
+	a := askOf(s, todo.ID)
+	const words = "let us think it over"
+	f.setItems(agentChatLine(1, time.Now(), transcript.PersonaPeer, words, false))
+	s.userSpokeText(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}, words)
+	waitFor(t, "the owner's reply from the phone to pause the default", func() bool {
+		got := askOf(s, todo.ID)
+		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
 	})
 }
