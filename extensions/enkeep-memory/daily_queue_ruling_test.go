@@ -16,11 +16,11 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-func newQueueRulingApp(t *testing.T, now time.Time) *app {
+func newQueueRulingApp(t *testing.T, now *time.Time) *app {
 	t.Helper()
 	a, _ := toolApp(t)
 	a.c.Live = &curate.Live{}
-	a.c.Now = func() time.Time { return now }
+	a.c.Now = func() time.Time { return *now }
 	a.c.Loc = time.UTC
 	a.c.Cfg.DailyAt = ""
 	a.c.Cfg.WeeklyAt = ""
@@ -29,6 +29,15 @@ func newQueueRulingApp(t *testing.T, now time.Time) *app {
 	a.c.Cfg.RerunRange = ""
 	a.hubLoc = time.UTC
 	return a
+}
+
+func seedDailyBackoff(a *app, day string, failures int, nextTry time.Time) {
+	a.mu.Lock()
+	if a.dailyBackoff == nil {
+		a.dailyBackoff = map[string]dailyBackoffState{}
+	}
+	a.dailyBackoff[day] = dailyBackoffState{failures: failures, nextTry: nextTry}
+	a.mu.Unlock()
 }
 
 func seedValidCompletedDailyRun(a *app, day string, started time.Time) {
@@ -49,7 +58,7 @@ func failAllReads(a *app) *toggleFailSource {
 
 func TestCompletedDayRerunFailureWaitsForBackoff(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	const day = "2026-12-04"
 	seedValidCompletedDailyRun(a, day, time.Date(2026, 12, 5, 4, 0, 0, 0, time.UTC))
 	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
@@ -79,7 +88,7 @@ func TestCompletedDayRerunFailureWaitsForBackoff(t *testing.T) {
 
 func TestYesterdayForcedFailureGetsBackoff(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	const day = "2026-12-06"
 	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), true); err != nil {
 		t.Fatal(err)
@@ -96,15 +105,13 @@ func TestOldForcedBackoffDoesNotBlockYesterdayOrWeekly(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
 	const oldDay = "2026-12-05"
 	t.Run("yesterday", func(t *testing.T) {
-		a := newQueueRulingApp(t, now)
+		a := newQueueRulingApp(t, &now)
 		a.c.Cfg.DailyAt = "03:30"
 		writeAppCheckpointMeta(t, a.c.St.Dir, oldDay, curate.DailyStageS2)
 		if _, err := a.c.QueueRerun(oldDay, oldDay, now.Format("2006-01-02"), true); err != nil {
 			t.Fatal(err)
 		}
-		a.mu.Lock()
-		a.dailyBackoff[oldDay] = dailyBackoffState{failures: 1, nextTry: now.Add(time.Hour)}
-		a.mu.Unlock()
+		seedDailyBackoff(a, oldDay, 1, now.Add(time.Hour))
 		a.tick(context.Background())
 		if !a.attempted("2026-12-06") {
 			t.Fatal("yesterday's formal run did not start behind the blocked old day")
@@ -112,14 +119,12 @@ func TestOldForcedBackoffDoesNotBlockYesterdayOrWeekly(t *testing.T) {
 		waitUntilIdle(t, a, 15*time.Second)
 	})
 	t.Run("weekly", func(t *testing.T) {
-		a := newQueueRulingApp(t, now)
+		a := newQueueRulingApp(t, &now)
 		a.c.Cfg.DailyAt = "03:30"
 		a.c.Cfg.WeeklyAt = "05:30"
 		seedValidCompletedDailyRun(a, "2026-12-06", time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC))
 		writeAppCheckpointMeta(t, a.c.St.Dir, oldDay, curate.DailyStageS2)
-		a.mu.Lock()
-		a.dailyBackoff[oldDay] = dailyBackoffState{failures: 1, nextTry: now.Add(time.Hour)}
-		a.mu.Unlock()
+		seedDailyBackoff(a, oldDay, 1, now.Add(time.Hour))
 		a.tick(context.Background())
 		lastWeek := curate.ISOWeek("2026-12-06")
 		if !a.attempted("weekly@" + lastWeek) {
@@ -131,7 +136,7 @@ func TestOldForcedBackoffDoesNotBlockYesterdayOrWeekly(t *testing.T) {
 
 func TestAlternatingDailyFailuresKeepIndependentCounts(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	days := []string{"2026-12-03", "2026-12-04"}
 	for _, day := range days {
 		writeAppCheckpointMeta(t, a.c.St.Dir, day, curate.DailyStageS2)
@@ -160,15 +165,13 @@ func TestAlternatingDailyFailuresKeepIndependentCounts(t *testing.T) {
 
 func TestHistoryYieldStopsDuringBackoffAndResumesAfterExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	const day = "2026-12-05"
 	writeAppCheckpointMeta(t, a.c.St.Dir, day, curate.DailyStageS2)
 	if !a.historyYieldsForDailyResume(now) {
 		t.Fatal("runnable unfinished day should yield history")
 	}
-	a.mu.Lock()
-	a.dailyBackoff[day] = dailyBackoffState{failures: 1, nextTry: now.Add(5 * time.Minute)}
-	a.mu.Unlock()
+	seedDailyBackoff(a, day, 1, now.Add(5*time.Minute))
 	if a.historyYieldsForDailyResume(now) {
 		t.Fatal("backing-off day must not yield history")
 	}
@@ -179,7 +182,7 @@ func TestHistoryYieldStopsDuringBackoffAndResumesAfterExpiry(t *testing.T) {
 
 func TestForcedFailureResumeKeepsCheckpointIdentity(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	const day = "2026-12-05"
 	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), true); err != nil {
 		t.Fatal(err)
@@ -205,7 +208,7 @@ func TestForcedFailureResumeKeepsCheckpointIdentity(t *testing.T) {
 
 func TestS6YieldWaitsFirstTierWithoutFailureCount(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, now)
+	a := newQueueRulingApp(t, &now)
 	const day = "2026-12-06"
 	dir := curate.DailyCheckpointDir(a.c.St.Dir, day)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

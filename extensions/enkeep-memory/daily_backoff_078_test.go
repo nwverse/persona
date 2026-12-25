@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -632,6 +634,11 @@ func TestDailyBackoffExclusionsResetAndWeeklyDeferral078(t *testing.T) {
 			failErr:  errors.New("synthetic rerun failure"),
 		}
 		const pastDay = "2026-12-01"
+		// Block checkpoint creation so this remains the legacy rerun failure
+		// with no durable unfinished day to back off.
+		if err := os.WriteFile(filepath.Join(a.c.St.Dir, curate.DailyCheckpointRoot), []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if !a.start(t.Context(), "daily", pastDay) {
 			t.Fatal("expected rerun start to succeed")
 		}
