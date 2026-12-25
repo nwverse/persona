@@ -336233,6 +336233,121 @@
           }
         }
       }
+    },
+    "Agent Reply Wakes Me": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Reply Wakes Me"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 普通回复叫醒我"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent の返信で通知する"
+          }
+        }
+      }
+    },
+    "Wake at Once": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wake at Once"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即叫醒"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すぐに通知"
+          }
+        }
+      }
+    },
+    "Hold and Combine": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold and Combine"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合并等待"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留してまとめる"
+          }
+        }
+      }
+    },
+    "Do Not Wake": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Do Not Wake"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不叫醒"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知しない"
+          }
+        }
+      }
+    },
+    "These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake default applies only when you send an Agent a message on a task it supervises without choosing a wake mode; explicit choices and completion, failure, question and interruption signals still wake you at once. Hold and Combine keeps the fixed 10-minute merge window; Do Not Wake leaves the reply for you to read with agent_read.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake default applies only when you send an Agent a message on a task it supervises without choosing a wake mode; explicit choices and completion, failure, question and interruption signals still wake you at once. Hold and Combine keeps the fixed 10-minute merge window; Do Not Wake leaves the reply for you to read with agent_read."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些跟进和等待选项默认关闭。主对话督办关闭时，后台主管跟进 Persona 派出的任务。跟进每个 Agent 也覆盖主对话之外启动的 Agent，会产生额外模型调用。允许持久等待后，开启该功能的执行 Agent 可以等待外部条件而不是轮询。回复叫醒默认值只在你给督办任务的 Agent 发消息且未选择叫醒方式时生效；显式选择以及完成、失败、提问和被打断信号仍会立即叫醒你。“合并等待”沿用固定 10 分钟合并窗口；“不叫醒”会保留回复，由你用 agent_read 读取。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これらのフォローアップと待機オプションは既定でオフです。メインチャットの監督がオフの場合、バックグラウンドの監督者が Persona が割り当てたタスクをフォローします。すべての Agent をフォローすると、メインチャット外で開始した Agent も対象になり、追加のモデル呼び出しが発生します。永続待機を許可すると、対象の実行 Agent はポーリングせずに外部条件を待てます。返信の通知既定値は、監督対象タスクの Agent に通知方法を指定せずメッセージを送る場合にだけ適用されます。明示指定と、完了・失敗・質問・中断の各信号は引き続きすぐに通知します。「保留してまとめる」は固定の 10 分間のまとめ窓を使い、「通知しない」は返信を agent_read で読むまで保持します。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

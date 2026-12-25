@@ -62,6 +62,53 @@ func (s *Service) waitAgentReply(ctx context.Context, receipt, inputID string, w
 	text, _ := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, target, questionSummary)
 	return text
 }
+
+// agentReplyWakeDefaultOf resolves the stored default to a valid policy name,
+// falling back to immediate for an empty or unknown value.
+func agentReplyWakeDefaultOf(cfg Settings) string {
+	return agentwait.DefaultPolicy(cfg.AgentReplyWakeDefault).Mode().String()
+}
+
+// senderSupervisedTask reports whether the target session runs an open task whose
+// supervisor is the sending conversation. It uses the same ownership resolution as
+// trackAgentSendReplyWaitWithPolicy so the default reply policy applies exactly where
+// a reply wake has a supervised task to route to.
+func (s *Service) senderSupervisedTask(ctx context.Context, self, machine, session string) (Todo, bool) {
+	t, ok := s.taskOf(ctx, machine, session)
+	if !ok {
+		return Todo{}, false
+	}
+	cfg := s.settings(ctx)
+	if s.effectiveSupervisor(ctx, cfg, t) != self {
+		return Todo{}, false
+	}
+	return t, true
+}
+
+// replyWakeReceiptNote tells the sender how this send's ordinary replies reach it.
+// Immediate stays silent to keep the long-standing receipt byte-for-byte; only a
+// deferred or suppressed policy adds a line. When the policy came from the default
+// setting rather than an explicit reply_wake, it names the advanced send that can
+// force immediate wake-up.
+func replyWakeReceiptNote(policy agentwait.ReplyWakePolicy, omitted bool) string {
+	switch policy.Mode() {
+	case agentwait.ReplyWakeDeferred:
+		note := "Its reply batch is held for the fixed merge window, then wakes you."
+		if omitted {
+			note += " To wait for this answer immediately, send via agent_send_advanced with reply_wake mode immediate."
+		}
+		return note
+	case agentwait.ReplyWakeNone:
+		note := "Its reply will not wake you; read it with agent_read."
+		if omitted {
+			note += " To be woken for this answer, send via agent_send_advanced with reply_wake mode immediate."
+		}
+		return note
+	default:
+		return ""
+	}
+}
+
 func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine string, pre proto.Session, sentAt time.Time, inputIDs ...string) {
 	s.trackAgentSendReplyWaitWithPolicy(ctx, self, machine, pre, sentAt, agentwait.NewReplyWakePolicy(agentwait.ReplyWakeImmediate), inputIDs...)
 }

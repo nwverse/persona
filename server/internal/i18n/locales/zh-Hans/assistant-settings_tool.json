@@ -56,6 +56,8 @@
   "change_readonly_mode": "只读任务保护：{before} -> {after}。sandbox 保持现有保护（Codex 使用只读沙箱，Claude 使用指令约束）；prompt 只靠指令约束，不是安全隔离，仍遵循启动器原有权限。对新启动和重试的任务生效，不改变正在运行的任务。改回 sandbox 可恢复默认行为。",
   "title_task_workspace_preference": "派发任务时优先使用",
   "change_task_workspace_preference": "派发任务时优先使用：{before} → {after}",
+  "title_agent_reply_wake_default": "Agent 普通回复默认怎么叫醒主管",
+  "change_agent_reply_wake_default": "Agent 普通回复默认叫醒方式：{before} → {after}。只对新发送、且 Agent 挂着你督办的未结任务生效；显式指定 reply_wake 以及做完、卡住、提问、失败、离线等紧急情况仍立即叫醒。",
   "title_workspace_profile": "任务工作区配置",
   "change_workspace_profile": "为之后的任务使用这些命名规则和工作区偏好。详情中可查看当前值和拟修改的值。",
   "title_workspace_digest": "常规通知汇总窗口",

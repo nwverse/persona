@@ -171,6 +171,17 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },
   {
     tab: "persona",
+    group: t("settings-assistantsettings.reply_wake_default"),
+    hint: words(
+      t("settings-assistantsettings.reply_wake_default_hint"),
+      t("settings-assistantsettings.reply_wake_immediate"),
+      t("settings-assistantsettings.reply_wake_deferred"),
+      t("settings-assistantsettings.reply_wake_none"),
+    ),
+    anchor: "reply-wake-default",
+  },
+  {
+    tab: "persona",
     group: t("settings-assistantsettings.workspace_cleanup_retention"),
     hint: words(
       t("settings-assistantsettings.workspace_cleanup_retention_hint"),

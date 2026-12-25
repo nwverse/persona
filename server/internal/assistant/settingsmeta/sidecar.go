@@ -153,6 +153,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, medium, "empty:object", settings.ReportLinesKey)
 	add(account, advanced, medium, "empty:object", settings.QuotaRoutingKey)
 	assistant(advanced, medium, "choice:prefer-existing", "task_workspace_preference")
+	assistant(advanced, medium, "choice:immediate", "agent_reply_wake_default")
 	assistant(basic, high, "int:14", "recording_audio_days")
 	add(account, basic, high, off, settings.RecordingDayAudioUploadKey)
 	assistant(basic, high, "int:0", "recording_text_days", "minutes_days")

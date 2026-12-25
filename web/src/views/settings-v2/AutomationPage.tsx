@@ -72,6 +72,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
   tasks_kernel?: boolean;
   agent_tasks?: boolean;
@@ -697,6 +698,33 @@ function AutomationPageInner({
             >
               <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
+            </select>
+          </Row>
+          <Row
+            anchor="reply-wake-default"
+            label={t("settings-assistantsettings.reply_wake_default")}
+            hint={t("settings-assistantsettings.reply_wake_default_hint")}
+            wrapHint
+            stackOnNarrow
+          >
+            <select
+              aria-label={t("settings-assistantsettings.reply_wake_default")}
+              value={info.agent_reply_wake_default ?? "immediate"}
+              disabled={readOnly || busyField === "agent_reply_wake_default"}
+              className={cx(settingsFieldClass, "w-full sm:w-auto")}
+              onChange={(e) => {
+                const val = e.target.value as "immediate" | "deferred" | "none";
+                void patchConfirmed(
+                  "agent_reply_wake_default",
+                  { agent_reply_wake_default: val },
+                  (r) => r.agent_reply_wake_default === val,
+                  "settings-assistantsettings.reply_wake_unconfirmed",
+                );
+              }}
+            >
+              <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+              <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+              <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
             </select>
           </Row>
           <WorkspaceCleanupRetentionRow

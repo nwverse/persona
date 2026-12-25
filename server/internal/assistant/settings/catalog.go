@@ -573,6 +573,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new",
 		},
+		"assistant.agent_reply_wake_default": {
+			Title: "Default wake for Agent replies",
+			About: "What happens when a supervisor sends an Agent a message without choosing reply_wake, while that Agent works on a task the sender supervises. immediate (default) wakes the supervisor as soon as the ordinary reply batch settles, as before. deferred merges replies for the same task into one wake after a fixed 600-second window, reducing interruptions; a reply may arrive up to that window later. none keeps replies available for agent_read but never wakes the supervisor for them, so an answer that must be waited for needs an explicit reply_wake immediate on that send. Explicit reply_wake always wins, and completion, review, failure, blocked, question, ask, decision, needs-you, interrupted and offline outcomes still wake immediately. Handoff sends stay immediate. The policy is fixed when each send is made; changing this setting does not change already-queued waits.",
+			Value: `"immediate", "deferred" or "none" (default "immediate")`,
+		},
 		"assistant.recording_audio_days": {
 			Title: "Keep recording audio",
 			About: "how many days recording audio is kept: the phone and watch delete their local recordings (audio and their " +
@@ -1511,6 +1516,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
 	"assistant.prioritize_owner_requests":           "title_prioritize_owner_requests",
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
+	"assistant.agent_reply_wake_default":            "title_agent_reply_wake_default",
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",

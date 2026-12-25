@@ -455,6 +455,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := settings.ValidateOptions(
 		settings.OptionalString(in.OutboundComposeMode, []string{"off", "shadow", "enforce"}, "outbound_compose_mode must be off, shadow or enforce"),
 		settings.OptionalString(in.OutboundDocBriefMode, []string{"off", "shadow", "enforce"}, "outbound_doc_brief_mode must be off, shadow or enforce"),
+		settings.StringOption(in.AgentReplyWakeDefault, []string{"immediate", "deferred", "none"}, "agent_reply_wake_default must be immediate, deferred or none"),
 		settings.OptionalString(in.DeliveryGate, deliveryGates, "delivery_gate must be off, merged or live"),
 		settings.StringOption(in.AutoSupervisionMode, supervisionModes, "auto_supervision_mode must be all, outcomes or off"),
 		settings.StringOption(in.AgentCardSupervision, agentCardSupervisionScopes, "agent_card_supervision must be off, main_only, supervised or all"),
@@ -727,6 +728,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TaskWorkspacePreference != "" {
 			v.TaskWorkspacePreference = in.TaskWorkspacePreference
+		}
+		if in.AgentReplyWakeDefault != "" {
+			v.AgentReplyWakeDefault = in.AgentReplyWakeDefault
 		}
 		if in.Readonly != nil {
 			v.ReadonlyMode = in.ReadonlyMode
