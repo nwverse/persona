@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestUserSpokePausesPendingAgentDecision(t *testing.T) {
@@ -560,4 +562,128 @@ func TestProtectedSideConversationPasteHookStillCountsAsOwner(t *testing.T) {
 	waitFor(t, "the protected owner hook hand-off", func() bool {
 		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
 	})
+}
+
+// agentChatLine is a user line of the task's Agent chat: from names the session that sent it ("": the owner typed it),
+// queued: it came into a turn already running.
+func agentChatLine(seq int, at time.Time, from, text string, queued bool) proto.Item {
+	return proto.Item{ID: fmt.Sprintf("line-%d#0", seq), Seq: seq, Role: "user", Kind: proto.KindText, TS: at, From: from, Text: text, Queued: queued}
+}
+
+// A line that names its sender in From is another session's (a Claude's message, another Agent's), so it is read but
+// never the owner's answer, whatever its words quote. The owner's own line in the same turn is, whoever wrote beside
+// it (#41246).
+func TestHookPromptOfAnotherSessionIsNotTheOwners(t *testing.T) {
+	s, f, todo := decisionAgentReplyService(t)
+	a, at := askOf(s, todo.ID), time.Now()
+	const other = "Release lead"
+	earlier := at.Add(-time.Minute)
+	batch := agentChatLine(1, at, "", "Go with the canary.", false) // the same line of the transcript as its neighbour
+	batch.ID = "line-1#1"
+	quoted := prompts.ProtectUserMessage(prompts.RenderRelay(prompts.Relay{FromID: "conv-other", FromTitle: "Direction",
+		Tool: "conversation_send", Hop: 1, MaxHops: 3, Text: "take this follow-up"}))
+	if !prompts.UserAuthoredContext(quoted) {
+		t.Fatal("the fixture does not quote the owner's own paste")
+	}
+	for _, tc := range []struct {
+		name        string
+		items       []proto.Item
+		allow, seen bool
+	}{
+		{"another session's message", []proto.Item{agentChatLine(1, at, other, "Go with the canary.", false)}, false, true},
+		{"another session quoting the owner", []proto.Item{agentChatLine(1, at, other, quoted, false)}, false, true},
+		{"the owner's own", []proto.Item{agentChatLine(1, at, "", "Go with the canary.", false)}, true, true},
+		{"the owner's after another session's", []proto.Item{agentChatLine(1, at, other, "Report is up.", false), agentChatLine(2, at, "", "Go with the canary.", true)}, true, true},
+		{"another session's after the owner's", []proto.Item{agentChatLine(1, at, "", "Go with the canary.", false), agentChatLine(2, at, other, "Report is up.", true)}, true, true},
+		{"both in one line", []proto.Item{agentChatLine(1, at, other, "Report is up.", false), batch}, true, true},
+		{"another session's in a turn the owner opened before", []proto.Item{agentChatLine(1, earlier, "", "Start the rollout.", false), agentChatLine(2, at, other, "Report is up.", true)}, false, true},
+		{"the owner's in a turn another session opened before", []proto.Item{agentChatLine(1, earlier, other, "Report is up.", false), agentChatLine(2, at, "", "Go with the canary.", true)}, true, true},
+		{"not synced: the owner's turn before", []proto.Item{agentChatLine(1, earlier, "", "Start the rollout.", false)}, true, false},
+		{"not synced: another session's turn before", []proto.Item{agentChatLine(1, earlier, other, "Report is up.", false)}, true, false},
+		{"nothing read", nil, true, false},
+	} {
+		f.setItems(tc.items...)
+		allow, seen := s.hookPromptAllowsDecision(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}, at)
+		if allow != tc.allow || seen != tc.seen {
+			t.Errorf("%s: allow %v, seen %v; want %v, %v", tc.name, allow, seen, tc.allow, tc.seen)
+		}
+	}
+}
+
+// Another session's message leaves the pending decision and its default alone. The owner's own reply pauses it, also
+// when it lands in the transcript only after the other session's was read (#41246).
+func TestAnotherSessionsMessageLeavesTheDecisionToTheOwner(t *testing.T) {
+	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
+	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	s, f, todo := decisionAgentReplyService(t)
+	a := askOf(s, todo.ID)
+	submit := func() {
+		params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
+		if !s.NodeEvent(a.MachineID, "hook.event", params) {
+			t.Fatal("hook event was not accepted")
+		}
+	}
+	report := agentChatLine(1, time.Now(), "Release lead", "Report is up. Go with the canary.", false)
+	f.setItems(report)
+	submit()
+	time.Sleep(hookPromptSyncWait + 4*hookPromptRetry) // sleep-ok: past the read-again window and its last retry, then the queue
+	waitFleetOrder(t, s)
+	if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
+		t.Fatalf("another session's message changed the pending decision: %+v", got)
+	}
+	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		t.Fatal("another session's message was handed to the supervisor as the owner's reply")
+	}
+	submit()
+	time.AfterFunc(150*time.Millisecond, func() { // read after the first look, which finds only the report
+		f.setItems(report, agentChatLine(2, time.Now(), "", "先别动，等我看完", true))
+	})
+	waitFor(t, "the owner's reply beside another session's to pause the default", func() bool {
+		got := askOf(s, todo.ID)
+		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
+	})
+}
+
+// The owner's own words from the phone reach a Claude outside Persona's terminals through its inbox, signed Persona in
+// From. The hub tells the manager of that send with its words, so the line itself need not count for them to.
+func TestOwnersReplyThroughAnotherSessionsInboxStillPausesDecision(t *testing.T) {
+	s, f, todo := decisionAgentReplyService(t)
+	a := askOf(s, todo.ID)
+	const words = "let us think it over"
+	f.setItems(agentChatLine(1, time.Now(), transcript.PersonaPeer, words, false))
+	s.userSpokeText(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}, words)
+	waitFor(t, "the owner's reply from the phone to pause the default", func() bool {
+		got := askOf(s, todo.ID)
+		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
+	})
+}
+
+// The other reader of a decision's answer, by the transcript alone, agrees with the hook's: another session's line is
+// no reply, before or after the owner's (#41246).
+func TestDecisionTranscriptReplyIsNeverAnotherSessions(t *testing.T) {
+	asked := time.Now().UTC()
+	other := func(seq int) proto.Item {
+		return agentChatLine(seq, asked.Add(time.Duration(seq)*time.Second), "Release lead", "Go with the canary.", false)
+	}
+	mine := func(seq int) proto.Item {
+		return agentChatLine(seq, asked.Add(time.Duration(seq)*time.Second), "", "Wait for the report.", false)
+	}
+	for _, tc := range []struct {
+		name  string
+		items []proto.Item
+		want  string
+	}{
+		{"another session's only", []proto.Item{other(1)}, ""},
+		{"another session's after the owner's", []proto.Item{mine(1), other(2)}, "Wait for the report."},
+		{"the owner's after another session's", []proto.Item{other(1), mine(2)}, "Wait for the report."},
+	} {
+		text := ""
+		if reply := decisionTranscriptReply(tc.items, asked); reply != nil {
+			text = reply.Text
+		}
+		if text != tc.want {
+			t.Errorf("%s: reply %q, want %q", tc.name, text, tc.want)
+		}
+	}
 }
