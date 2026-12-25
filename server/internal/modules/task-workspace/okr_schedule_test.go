@@ -2,6 +2,7 @@ package taskworkspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -10,17 +11,38 @@ import (
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
+type retireCall struct {
+	key    string
+	taskID modapi.OwnedScheduleID
+}
+
 type fakeSchedulePort struct {
 	tasks      map[string]modapi.OwnedSchedule
 	enabled    map[string]bool
 	retired    []retireCall
 	ensureErrs map[string]error
 	setErrs    map[string]error
+
+	consumers    map[string]modapi.ScheduleConsumer
+	authorized   map[string]modapi.CollectorSpec
+	runPayload   json.RawMessage
+	runErr       error
+	runUnknown   bool
+	busy         bool
+	runCalls     []fakeManualRun
+	authorizeErr error
+
+	// holdAfterDispatch is closed once the consumer has accepted admission;
+	// RunOwnedManual blocks until releaseArtifact is closed, letting tests
+	// observe the durable execution state without sleeping.
+	holdAfterDispatch chan struct{}
+	releaseArtifact   chan struct{}
 }
 
-type retireCall struct {
-	key    string
-	taskID modapi.OwnedScheduleID
+type fakeManualRun struct {
+	key       string
+	requestID string
+	runID     string
 }
 
 func newFakeSchedulePort() *fakeSchedulePort {
@@ -29,10 +51,15 @@ func newFakeSchedulePort() *fakeSchedulePort {
 		enabled:    map[string]bool{},
 		ensureErrs: map[string]error{},
 		setErrs:    map[string]error{},
+		consumers:  map[string]modapi.ScheduleConsumer{},
+		authorized: map[string]modapi.CollectorSpec{},
 	}
 }
 
-func (p *fakeSchedulePort) RegisterSlot(string, modapi.ScheduleConsumer) error { return nil }
+func (p *fakeSchedulePort) RegisterSlot(slot string, consumer modapi.ScheduleConsumer) error {
+	p.consumers[slot] = consumer
+	return nil
+}
 
 func (p *fakeSchedulePort) EnsureTask(_ context.Context, spec modapi.OwnedTaskSpec) (modapi.OwnedSchedule, error) {
 	if err := p.ensureErrs[spec.Key]; err != nil {
@@ -84,6 +111,67 @@ func (p *fakeSchedulePort) Retire(_ context.Context, key string, taskID modapi.O
 	return nil
 }
 
+func (p *fakeSchedulePort) AuthorizeCollector(_ context.Context, key string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	if p.authorizeErr != nil {
+		return modapi.OwnedSchedule{}, p.authorizeErr
+	}
+	cur, ok := p.tasks[key]
+	if !ok {
+		cur = modapi.OwnedSchedule{OwnerKey: key, TaskID: modapi.OwnedScheduleID("task-" + key), Generation: 1, Activation: 1, Approved: true}
+	}
+	cur.Collector = modapi.CollectorGrant{
+		Approved:    true,
+		AllowManual: spec.AllowManual,
+		Consumer:    okrCollectionSlot,
+		Generation:  cur.Generation,
+	}
+	p.tasks[key] = cur
+	p.authorized[key] = spec
+	return cur, nil
+}
+
+func (p *fakeSchedulePort) RunOwnedManual(ctx context.Context, key, requestID string) (modapi.OwnedManualRun, error) {
+	if p.busy {
+		return modapi.OwnedManualRun{RunID: modapi.ScheduleRunID("run-busy")}, modapi.ErrOwnedRunBusy
+	}
+	runID := "run-" + requestID
+	p.runCalls = append(p.runCalls, fakeManualRun{key: key, requestID: requestID, runID: runID})
+	consumer, ok := p.consumers[okrCollectionSlot]
+	if !ok {
+		return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
+	}
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey:  key,
+		TaskID:    modapi.OwnedScheduleID(p.tasks[key].TaskID),
+		RunID:     modapi.ScheduleRunID(runID),
+		RequestID: modapi.ManualRequestID(requestID),
+	}
+	if err := consumer.DispatchSchedule(ctx, occurrence); err != nil {
+		return modapi.OwnedManualRun{RunID: occurrence.RunID}, err
+	}
+	if p.holdAfterDispatch != nil {
+		close(p.holdAfterDispatch)
+		select {
+		case <-p.releaseArtifact:
+		case <-ctx.Done():
+			return modapi.OwnedManualRun{RunID: occurrence.RunID}, ctx.Err()
+		}
+	}
+	if p.runErr != nil {
+		return modapi.OwnedManualRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, p.runErr
+	}
+	if p.runPayload != nil {
+		artifact, ok := consumer.(modapi.ScheduleArtifactConsumer)
+		if !ok {
+			return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
+		}
+		if err := artifact.DispatchArtifact(ctx, occurrence, p.runPayload); err != nil {
+			return modapi.OwnedManualRun{RunID: occurrence.RunID}, err
+		}
+	}
+	return modapi.OwnedManualRun{RunID: occurrence.RunID}, nil
+}
+
 type reconcileDirectionLister struct {
 	seat modapi.WorkspaceDirection
 	dirs []modapi.WorkspaceDirection
@@ -113,6 +201,9 @@ func reconcileFixture(t *testing.T, status okrwire.CycleStatus) (*okrStore, *fak
 	s.directionLister = lister
 	s.schedules = port
 	s.owned = port
+	if err := port.RegisterSlot(okrCollectionSlot, s); err != nil {
+		t.Fatal(err)
+	}
 	return s, port, lister, b
 }
 

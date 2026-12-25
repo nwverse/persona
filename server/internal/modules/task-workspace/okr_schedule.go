@@ -51,6 +51,14 @@ func (s *okrStore) DispatchSchedule(ctx context.Context, occurrence modapi.Sched
 		}
 		return err
 	}
+	if occurrence.RequestID != "" {
+		if err := s.markManualExecution(ctx, b, occurrence); err != nil {
+			if errors.Is(err, errOKRForbidden) {
+				return modapi.ErrScheduleNotEligible
+			}
+			return err
+		}
+	}
 	// Eligible: the scheduler has already recorded the durable occurrence and
 	// the ledger is the measurement authority. Reports arrive through the
 	// guarded artifact path; this slice starts no model work and sends no

@@ -658,7 +658,7 @@ func (h *runtimeConn) supportsChannelScope() bool {
 
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {
 	if h == nil || h.agent() != agyAgent {
-		return nil
+		return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, false, false, params)
 	}
 	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
 	if enforceRO && !n.runtimeSupportsEnforcedReadonly(h) {
@@ -683,7 +683,7 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 		params["enforce_readonly"] = true
 		params["readonly_sandbox"] = sb
 	}
-	return nil
+	return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), params)
 }
 
 func (b *runtimeRegistry) supportsEnforcedReadonly(agent string) bool {

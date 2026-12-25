@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -72,6 +73,7 @@ func (b OwnedScheduleBackend) project(moduleID string, t Task) (modapi.OwnedSche
 		Activation: activation,
 		Enabled:    t.Enabled,
 		Approved:   approved,
+		Collector:  b.svc.schedule().collectorGrant(t),
 	}, nil
 }
 
@@ -91,7 +93,19 @@ func (b OwnedScheduleBackend) InspectOwnedTask(ctx context.Context, moduleID mod
 	if !ok {
 		return modapi.OwnedSchedule{}, modapi.ErrScheduleNotEligible
 	}
-	return b.project(string(moduleID), t)
+	current, err := b.project(string(moduleID), t)
+	if err != nil {
+		return modapi.OwnedSchedule{}, err
+	}
+	current.LastAttemptAt = t.LastRun
+	if current.Enabled && current.Approved {
+		scheduler := b.svc.schedule()
+		now, loc := scheduler.scheduleNow(), scheduler.location(ctx)
+		if t.NextRunActive(now, loc, false) {
+			current.NextRunAt = schedulebackoff.ClampNext(true, t.Next(now, loc), t.FailureBackoffUntil, now)
+		}
+	}
+	return current, nil
 }
 
 func (b OwnedScheduleBackend) SetOwnedTaskEnabled(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, enabled bool) (modapi.OwnedSchedule, error) {
@@ -104,6 +118,18 @@ func (b OwnedScheduleBackend) SetOwnedTaskEnabled(ctx context.Context, moduleID 
 
 func (b OwnedScheduleBackend) RetireOwnedTask(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, taskID modapi.OwnedScheduleID) error {
 	return b.svc.schedule().RetireOwnedTask(ctx, string(moduleID), ownerKey, taskID)
+}
+
+func (b OwnedScheduleBackend) AuthorizeOwnedCollector(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	t, err := b.svc.schedule().AuthorizeOwnedScript(ctx, string(moduleID), ownerKey, spec)
+	if err != nil {
+		return modapi.OwnedSchedule{}, err
+	}
+	return b.project(string(moduleID), t)
+}
+
+func (b OwnedScheduleBackend) RunOwnedManual(ctx context.Context, moduleID modapi.ModuleID, ownerKey, requestID string) (modapi.OwnedManualRun, error) {
+	return b.svc.schedule().RunOwnedManual(ctx, string(moduleID), ownerKey, requestID)
 }
 
 // OwnedRecordBackend wraps the module record engine with the host commit
