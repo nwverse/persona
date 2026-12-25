@@ -1098,7 +1098,15 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
-func (s *Service) call(ctx context.Context, device, method string, params, out any) (sendErr error) {
+func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	var pass *safetyrefusal.Pass
+	if method == DeviceAssistantSend || a2aDeliveryMethod(method) { // first, so that a message that has to wait leaves nothing written
+		var err error
+		if pass, err = s.relays.refusals.Admit(ctx, params, func(id string) bool { return s.refused(ctx, device, id) }); err != nil {
+			return err
+		}
+		defer pass.Close()
+	}
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1372,13 +1380,6 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	if method == DeviceAssistantSend || a2aDeliveryMethod(method) {
-		done, err := s.relays.refusals.Admit(ctx, params, func(id string) bool { return s.refused(ctx, device, id) }, relayInDoubt)
-		if err != nil {
-			return err
-		}
-		defer done(&sendErr)
-	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
@@ -1410,7 +1411,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
 		attempted.Store(true)
 	}
-	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) { return s.callDevice(cctx, p) })
+	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
+		res, err := s.callDevice(cctx, p)
+		pass.Used(err == nil || relayInDoubt(err) || sendUnknown(err))
+		return res, err
+	})
 	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused (larkxdm/visitor_starts.go; FirstMessage: a waiting Codex's first message, the owner's start)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {

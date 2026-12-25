@@ -114,4 +114,23 @@ describe("RefusalUpdatesPausedLine", () => {
     expect(host.querySelector<HTMLButtonElement>('[data-testid="resume-updates"]')?.disabled).toBe(true);
     act(() => root.unmount());
   });
+
+  it("tells an answer that comes late only in the conversation it belongs to", async () => {
+    const answers: { resolve: (v: unknown) => void; reject: (e: Error) => void }[] = [];
+    apiMock.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const button = () => host.querySelector<HTMLButtonElement>('[data-testid="resume-updates"]')!;
+    act(() => root.render(<RefusalUpdatesPausedLine session={baseSession()} />));
+    await act(async () => button().click());
+    act(() => root.render(<RefusalUpdatesPausedLine session={baseSession({ session_id: "conv_other" })} />));
+    await act(async () => button().click()); // the other conversation's button is not busy
+    expect(apiMock).toHaveBeenLastCalledWith("/assistant/conversations/conv_other/relays/deliver", { method: "POST" });
+    await act(async () => answers[0].reject(new Error("late")));
+    expect(toastMock).not.toHaveBeenCalled();
+    act(() => root.unmount());
+    await act(async () => answers[1].resolve({ queued_count: 1 }));
+    expect(toastMock).not.toHaveBeenCalled();
+  });
 });

@@ -1535,8 +1535,7 @@ func TestA2AWaitsOutsideRefusedConversation(t *testing.T) {
 		h.mu.Unlock()
 	}
 	refuse("The model's safeguards flagged this request.")
-	wh := wakeHubOn(t, s, h, false, nil, nil)
-	task := startWake(t, s, st, cfg, caller, parent, wh, "refused", "Automatic message.")
+	task := startWake(t, s, st, cfg, caller, parent, wakeHubOn(t, s, h, false, nil, nil), "refused", "Automatic message.")
 	a2aProcessOne(t, s, st, cfg, task.ID)
 	if v, err := decodeA2A(st.A2AGet(t.Context(), task.ID)); err != nil || v.Events[0].Delivery != a2aQueued || !v.Events[0].WaitingSince.IsZero() || len(h.sentCalls()) != 0 {
 		t.Fatalf("%+v %v, %d sent", v, err, len(h.sentCalls()))

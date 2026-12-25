@@ -1,6 +1,6 @@
 // Single compact status line shown over the composer when automatic deliveries to an assistant conversation are
 // paused after a provider safety refusal. Loaded lazily so non-refused conversations pay no initial bundle cost.
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, enc } from "../../lib/api";
 import type { Session } from "../../lib/types";
@@ -17,23 +17,33 @@ export function RefusalUpdatesPausedLine({
   offline?: boolean;
 }) {
   const [resuming, setResuming] = useState(false);
+  // The conversation shown now: an answer that comes after the owner moved on is not told in another conversation.
+  const shown = useRef<string | null>(null);
+  useEffect(() => {
+    shown.current = session.session_id;
+    setResuming(false);
+    return () => {
+      shown.current = null;
+    };
+  }, [session.session_id]);
   if (!session.assistant || !session.updates_paused) return null;
   const count = Math.max(0, session.updates_paused_count ?? 0);
   const pausedLabel = t("chat-refusal.updates_paused");
   const waitingLabel = count > 0 ? t("chat-refusal.updates_waiting", { count }) : "";
   const recover = async () => {
     if (resuming) return;
+    const asked = session.session_id;
     setResuming(true);
     try {
       await api<{ queued_count: number }>(
-        `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
+        `/assistant/conversations/${enc(asked)}/relays/deliver`,
         { method: "POST" },
       );
-      toast(t("chat-refusal.updates_resumed"), "ok");
+      if (shown.current === asked) toast(t("chat-refusal.updates_resumed"), "ok");
     } catch {
-      toast(t("chat-refusal.updates_resume_failed"), "error");
+      if (shown.current === asked) toast(t("chat-refusal.updates_resume_failed"), "error");
     } finally {
-      setResuming(false);
+      if (shown.current === asked) setResuming(false);
     }
   };
   return (

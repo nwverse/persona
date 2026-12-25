@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -238,6 +239,12 @@ func (c *Component) unregisterBusyWaiter(key [2]string, w *busyWake) {
 			delete(c.busyWaiters, key)
 		}
 	}
+}
+
+// defers reports whether a send that failed with err is tried again later under its durable wait: the target was busy,
+// or the message has to wait outside a refused conversation (safetyrefusal), which holds for an automatic retry too.
+func (tr *scheduledDispatchTracker) defers(err error) bool {
+	return tr.busyDeferrable && scheduledrun.IsBusyRefusal(err) || tr.waitID != "" && errors.Is(err, safetyrefusal.ErrWaits)
 }
 
 // markBusy records a busy target and its confirmed unsent occurrence.

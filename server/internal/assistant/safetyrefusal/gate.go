@@ -103,23 +103,40 @@ func Automatic(ctx context.Context) context.Context {
 	return context.WithValue(ctx, automaticKey{}, true)
 }
 
-// Admit is the one place that decides about an automatic message as it is really sent into the conversation params name.
-// While refused, the message goes in only on the conversation's resume, which it takes: of two at once, the other gets
-// ErrWaits. done gives the resume back when the send started no turn: it failed, and not in doubt.
-func (g *Gate) Admit(ctx context.Context, params any, refused func(id string) bool, inDoubt func(error) bool) (done func(*error), err error) {
+// Admit is the one place that decides about an automatic message as it is sent into the conversation params name. While
+// refused, the message goes in only on the conversation's resume, which it takes: of two at once, the other gets
+// ErrWaits. The caller closes the pass when the send has returned.
+func (g *Gate) Admit(ctx context.Context, params any, refused func(id string) bool) (*Pass, error) {
 	p, _ := params.(map[string]any)
 	id, _ := p["session_id"].(string)
 	if ctx.Value(automaticKey{}) == nil || !refused(id) {
-		return func(*error) {}, nil
+		return nil, nil
 	}
 	if !g.Take(id) {
 		return nil, ErrWaits
 	}
-	return func(err *error) {
-		if *err != nil && !inDoubt(*err) {
-			g.Resume(id)
-		}
-	}, nil
+	return &Pass{gate: g, id: id}, nil
+}
+
+// Pass is a resume a message has taken. A nil Pass is a message that needed none.
+type Pass struct {
+	gate *Gate
+	id   string
+	used bool
+}
+
+// Used notes the node's answer: started is false only when it certainly started no turn.
+func (p *Pass) Used(started bool) {
+	if p != nil {
+		p.used = started
+	}
+}
+
+// Close gives the resume back unless the node was asked and may have started a turn.
+func (p *Pass) Close() {
+	if p != nil && !p.used {
+		p.gate.Resume(p.id)
+	}
 }
 
 // Over forgets the unused resume and the notice of each session of list that rests on a turn that ended normally. A row

@@ -1390,6 +1390,7 @@ func TestRewindOutOfRefusalWaitsForOwner(t *testing.T) {
 		row := node.sessions["server/main-chat"]
 		row.TurnError = turnError
 		node.sessions["server/main-chat"] = row
+		s.relays.refusals.Resume("main-chat") // clicked before, and no message has gone in on it
 		look := func(when string) {
 			s.relays.mu.Lock()
 			defer s.relays.mu.Unlock()

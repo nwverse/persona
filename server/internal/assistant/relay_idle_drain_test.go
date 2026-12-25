@@ -483,8 +483,7 @@ func TestResumeWaitsForARunThatIsSent(t *testing.T) {
 		tries.Add(1)
 		return nil, &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}
 	})
-	now := time.Now().UTC()
-	late, armed := now.Add(-45*time.Minute), now.Add(-2*time.Hour)
+	now, late, armed := time.Now().UTC(), time.Now().Add(-45*time.Minute), time.Now().Add(-2*time.Hour)
 	setTasks(s, schedule.Task{ID: "late", Prompt: "p", Repeat: schedule.RepeatDaily, Time: late.In(s.location(t.Context())).Format("15:04"), MachineID: "server", SessionID: "side", Enabled: true, ArmedAt: armed},
 		schedule.Task{ID: "hourly", Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 60, At: now.Add(-time.Minute), MachineID: "server", SessionID: "side", Enabled: true, ArmedAt: armed})
 	go s.schedule().ScheduleLoop(t.Context())

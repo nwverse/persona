@@ -185,6 +185,9 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 			return slices.ContainsFunc(items, func(item relayMsg) bool { return sameKept(m, item) })
 		}) {
 			b.mu.Unlock()
+			if s.refused(ctx, machine, id) {
+				return 0, nil // they go in with that delivery, which waits for Resume updates itself (safetyrefusal)
+			}
 			return 0, &rpc.Error{Code: "conflict", Message: "kept relays are reserved by another delivery"}
 		}
 	}

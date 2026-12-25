@@ -1348,7 +1348,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					Session string `json:"session_id"`
 				}
 				_ = json.Unmarshal(p.Params, &of)
-				if s.refusalCloses(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
+				if s.refused(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
 					s.userSpoke(of.Session) // also when the node lists the rewound conversation before it answers
 					defer s.userSpoke(of.Session)
 				}

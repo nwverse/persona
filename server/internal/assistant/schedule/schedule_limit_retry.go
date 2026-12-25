@@ -212,6 +212,10 @@ func (s *Component) DispatchScheduledLimitRetry(ctx context.Context, cur Task, w
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
 		return
 	}
+	if tracker.busyDeferred && w.Claim != "" { // another message took the owner's Resume updates: the retry waits for its turn
+		s.rearmScheduledWait(ctx, w, true, tracker.busyErr)
+		return
+	}
 	// A delivered retry owns this wait until watchScheduledRun settles it. Only a run that returned without a watcher
 	// (a confirmed pre-delivery failure or an already-recorded unknown send) completes it here.
 	if tracker.waitID != "" && !tracker.watching {

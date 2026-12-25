@@ -642,6 +642,36 @@ func TestRunsWaitOutsideRefusedConversation(t *testing.T) {
 	}
 }
 
+// The automatic retry of a one-off waits too when the refusal is only noticed as it is sent, and then goes in once.
+func TestOneOffRetryWaitsOutsideRefusedConversation(t *testing.T) {
+	due := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	task := Task{ID: "fu-retry", Title: "Follow up", Prompt: "follow up", Repeat: RepeatOnce, At: due, LastRun: due, MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant"}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
+	failed := ScheduleRun{ID: "failed", RefID: task.ID, Due: due, At: due, Of: due, Status: RunFailed}
+	c.sched.Tasks, c.sched.Runs = []Task{task}, []ScheduleRun{failed}
+	h.sendFn = func(busyCallRecord) error {
+		if h.refused.CompareAndSwap(false, true) {
+			return safetyrefusal.ErrWaits
+		}
+		return nil
+	}
+	wait := DelayedWait{ID: "oneoff", Kind: DelayedOneOffRetry, At: due, OneOff: &oneOffRetryWait{Run: failed}}
+	if err := c.PersistScheduledRetry(t.Context(), wait); err != nil {
+		t.Fatal(err)
+	}
+	c.RunScheduledLimitRetry(t.Context(), wait, true)
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 1 || len(runs) != 1 {
+		t.Fatalf("while it waits: sends=%d runs=%+v", h.sendCount(), runs)
+	}
+	h.sendFn = func(busyCallRecord) error { return nil }
+	h.refused.Store(false)
+	waitForBusyCondition(t, 10*time.Second, "the retry in the open conversation", func() bool { return len(busyTaskRuns(c, task.ID)) == 2 })
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || runs[1].Status != RunOK {
+		t.Fatalf("sends=%d runs=%+v", h.sendCount(), runs)
+	}
+}
+
 // A run that was not taken at first waits when the conversation's turn is then refused, past the busy budget, and
 // goes in once when the conversation is open again.
 func TestDeferredRunWaitsOutsideRefusedConversation(t *testing.T) {

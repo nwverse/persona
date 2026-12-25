@@ -67,40 +67,45 @@ func TestOneTurnForEachResume(t *testing.T) {
 	})
 }
 
-// Only an automatic message into a refused conversation needs a resume, takes it, and gives it back when it started
-// no turn.
+// Only an automatic message into a refused conversation needs a resume, takes it, and gives it back unless the node may
+// have started a turn.
 func TestAdmitTakesAResumeOnce(t *testing.T) {
 	params := map[string]any{"session_id": "c"}
-	doubtful, failed := errors.New("in doubt"), errors.New("busy")
-	inDoubt := func(err error) bool { return errors.Is(err, doubtful) }
 	refused := func(string) bool { return true }
 	auto := Automatic(t.Context())
-	for _, c := range []struct {
-		err  error
+	for name, c := range map[string]struct {
+		send func(*Pass)
 		left bool
-	}{{nil, false}, {doubtful, false}, {failed, true}} {
+	}{
+		"stopped before the node":  {func(*Pass) {}, true},
+		"the node started nothing": {func(p *Pass) { p.Used(false) }, true},
+		"a turn may have started":  {func(p *Pass) { p.Used(true) }, false},
+	} {
 		var g Gate
-		if _, err := g.Admit(auto, params, refused, inDoubt); !errors.Is(err, ErrWaits) {
+		if _, err := g.Admit(auto, params, refused); !errors.Is(err, ErrWaits) {
 			t.Fatalf("without a resume: %v", err)
 		}
 		g.Resume("c")
-		if done, err := g.Admit(t.Context(), params, refused, inDoubt); err != nil || !g.Resumed("c") {
-			t.Fatalf("a person's message: %v, resume left %v", err, g.Resumed("c"))
-		} else if done(&failed); !g.Resumed("c") {
-			t.Fatal("a person's failed message took the resume")
+		for from, pass := range map[string]func() (*Pass, error){
+			"a person's message":        func() (*Pass, error) { return g.Admit(t.Context(), params, refused) },
+			"into an open conversation": func() (*Pass, error) { return g.Admit(auto, params, func(string) bool { return false }) },
+		} {
+			p, err := pass()
+			p.Used(true)
+			if p.Close(); p != nil || err != nil || !g.Resumed("c") {
+				t.Fatalf("%s: %v %v, resume left %v", from, p, err, g.Resumed("c"))
+			}
 		}
-		if _, err := g.Admit(auto, params, func(string) bool { return false }, inDoubt); err != nil || !g.Resumed("c") {
-			t.Fatalf("into an open conversation: %v, resume left %v", err, g.Resumed("c"))
-		}
-		done, err := g.Admit(auto, params, refused, inDoubt)
+		p, err := g.Admit(auto, params, refused)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Admit(auto, params, refused, inDoubt); !errors.Is(err, ErrWaits) {
+		if _, err := g.Admit(auto, params, refused); !errors.Is(err, ErrWaits) {
 			t.Fatalf("a second one while the first is sent: %v", err)
 		}
-		if done(&c.err); g.Resumed("c") != c.left {
-			t.Fatalf("after %v: resume left %v, want %v", c.err, g.Resumed("c"), c.left)
+		c.send(p)
+		if p.Close(); g.Resumed("c") != c.left {
+			t.Fatalf("%s: resume left %v, want %v", name, g.Resumed("c"), c.left)
 		}
 	}
 }

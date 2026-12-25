@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,8 +157,10 @@ func (e *refusalEnv) seed(key string, value any) {
 	}
 }
 
-func (e *refusalEnv) start() {
-	e.svc = assistant.New(assistant.Options{Hub: e.hub, Store: func() assistant.Store { return e.pg }, RelayNow: e.clock.Now, Logf: func(string, ...any) {}})
+func (e *refusalEnv) start() { e.startWith(e.hub, e.pg) }
+
+func (e *refusalEnv) startWith(hub assistant.Hub, store assistant.Store) {
+	e.svc = assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, RelayNow: e.clock.Now, Logf: func(string, ...any) {}})
 	e.t.Cleanup(e.svc.Close)
 }
 
@@ -204,6 +207,14 @@ func (e *refusalEnv) turns(n int, turnError string) {
 		e.rests(proto.StatusWorking, "")
 		e.clock.Advance(10 * time.Minute)
 		e.rests(proto.StatusDone, turnError)
+	}
+}
+
+// says has the main conversation send side a message.
+func (e *refusalEnv) says(args string) {
+	e.t.Helper()
+	if res := e.svc.Tool(e.t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv_main", Name: "conversation_send", Arguments: json.RawMessage(args)}); res.IsError {
+		e.t.Fatal(toolResultText(res))
 	}
 }
 
@@ -526,5 +537,115 @@ func TestResumeUpdatesLetsOneOfManyIn(t *testing.T) {
 			t.Fatalf("round %d: %d wait in the open conversation", round, len(e.waiting()))
 		}
 		e.turns(1, refusedTurn)
+	}
+}
+
+// lateRefusal is a node whose conversation side turns out refused at the n-th look at it.
+type lateRefusal struct {
+	*refusalHub
+	e    *refusalEnv
+	left atomic.Int32
+}
+
+func (h *lateRefusal) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistant.DeviceSessionGet && strings.Contains(string(call.Params), "side") && h.left.Add(-1) == 0 {
+		h.e.row(proto.StatusDone, refusedTurn)
+	}
+	return h.refusalHub.DeviceCall(ctx, call)
+}
+
+// The refusal becomes known at any moment of a send. The message that has to wait then has reserved nothing: also after
+// a restart, "Resume updates" goes through, and what was kept for the conversation goes in once.
+func TestWaitingMessageReservesNothing(t *testing.T) {
+	stopped := 0
+	for look := range 12 {
+		t.Run(fmt.Sprint("look ", look+1), func(t *testing.T) {
+			e := newRefusalEnv(t, "")
+			e.says(`{"id":"side","text":"MSG-0","wake":false}`)
+			hub := &lateRefusal{refusalHub: e.hub, e: e}
+			e.svc.Close()
+			e.startWith(hub, e.pg)
+			hub.left.Store(int32(look + 1))
+			e.says(`{"id":"side","text":"MSG-1"}`)
+			if e.wentIn() != "" {
+				return // the refusal was not looked at before the message went in
+			}
+			stopped++
+			if _, sends, err := e.pg.LoadRelayLater(t.Context()); err != nil || len(sends) != 0 {
+				t.Errorf("%d messages reserve what is kept, %v", len(sends), err)
+			}
+			e.row(proto.StatusDone, refusedTurn)
+			e.restart()
+			e.rests(proto.StatusDone, refusedTurn)
+			e.resume()
+			e.turns(4, "")
+			if got := strings.Fields(e.wentIn()); len(got) != 2 || !slices.Contains(got, "MSG-0") || !slices.Contains(got, "MSG-1") {
+				t.Fatalf("%q went in, %d wait", got, len(e.waiting()))
+			}
+		})
+	}
+	if stopped < 2 { // before the send, and as it is sent
+		t.Fatalf("the refusal stopped the message at %d looks", stopped)
+	}
+}
+
+// A message whose answer was lost keeps what it carried reserved while it waits. That does not stand in the way of
+// "Resume updates".
+func TestResumeUpdatesPastAReservation(t *testing.T) {
+	e := newRefusalEnv(t, "")
+	e.says(`{"id":"side","text":"MSG-0","wake":false}`)
+	e.hub.next = []string{"lost"}
+	e.says(`{"id":"side","text":"MSG-1"}`)
+	e.rests(proto.StatusDone, refusedTurn)
+	e.clock.Advance(10 * time.Minute)
+	e.resume()
+	e.turns(4, "")
+	if got := strings.Fields(e.wentIn()); len(got) != 2 || len(e.waiting()) != 0 {
+		t.Fatalf("%q went in, %d wait", got, len(e.waiting()))
+	}
+}
+
+// slowStore times out on the next reservations.
+type slowStore struct {
+	*db.DB
+	left atomic.Int32
+}
+
+func (s *slowStore) PutRelayLaterSend(ctx context.Context, row db.RelayLaterSendRow) error {
+	if s.left.Add(-1) >= 0 {
+		return context.DeadlineExceeded
+	}
+	return s.DB.PutRelayLaterSend(ctx, row)
+}
+
+// A send that stops before it reaches the node gives the go-ahead back, although its error alone could mean a lost
+// answer. A lost answer keeps it.
+func TestStoppedSendGivesResumeUpdatesBack(t *testing.T) {
+	for name, c := range map[string]struct {
+		slow int32
+		next []string
+		want int // turns started on one Resume updates
+	}{
+		"the store times out":          {1, nil, 1},
+		"the node's answer is lost":    {0, []string{"lost"}, 1},
+		"the node is busy, then takes": {0, []string{"busy"}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRefusalEnv(t, refusedTurn, relayed(1), relayed(2))
+			store := &slowStore{DB: e.pg}
+			e.svc.Close()
+			e.startWith(e.hub, store)
+			e.rests(proto.StatusDone, refusedTurn)
+			store.left.Store(c.slow)
+			e.hub.next = c.next
+			e.resume()
+			for range 8 {
+				e.clock.Advance(10 * time.Minute)
+				e.rests(proto.StatusDone, refusedTurn)
+			}
+			if n := len(e.hub.attemptsFor("side")); n != c.want {
+				t.Fatalf("%d turns started, %d wait", n, len(e.waiting()))
+			}
+		})
 	}
 }
