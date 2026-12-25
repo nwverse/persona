@@ -197,7 +197,7 @@ func TestCloseForTaskAndTaskReviewSettleActivePipelines(t *testing.T) {
 
 	completed := testPipeline(t, 2)
 	completed.State = assistantwire.RolePipelineCompleted
-	for _, verdict := range []string{TaskReviewParked, TaskReviewClosed, TaskReviewTakenOver} {
+	for _, verdict := range []string{TaskReviewParked, TaskReviewClosed, TaskReviewTakenOver, TaskReviewCancelled} {
 		if res := SyncTaskReviewDetailed(completed, verdict, "", now); res.Changed || completed.State != assistantwire.RolePipelineCompleted {
 			t.Fatalf("%s touched completed pipeline: %+v", verdict, completed)
 		}

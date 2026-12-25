@@ -425,13 +425,10 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		}
 		return TaskReviewSync{}
 	case "cancelled":
-		p.PersonalTurn = nil
-		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
-		p.State = assistantwire.RolePipelineCancelled
-		p.ClosedReason, p.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
-		p.UpdatedAt = now
-		return TaskReviewSync{Changed: true}
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskCancelled, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
 	case TaskReviewStartFailed:
 		if p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
 			return TaskReviewSync{}
