@@ -545,6 +545,9 @@ func TestDailyBackoffExclusionsResetAndWeeklyDeferral078(t *testing.T) {
 		if _, fails, ok := a.dailyBackoffUntil(day); ok || fails != 0 {
 			t.Fatalf("ErrBackgroundPaused must not enter dailyBackoff: ok=%v fails=%d", ok, fails)
 		}
+		if a.attempted(day) {
+			t.Fatal("background pause must clear the day's process-local attempt marker")
+		}
 	})
 
 	t.Run("update_config_daily_at_or_unpause_clears_backoff", func(t *testing.T) {
@@ -554,16 +557,23 @@ func TestDailyBackoffExclusionsResetAndWeeklyDeferral078(t *testing.T) {
 
 		a.mu.Lock()
 		a.recordDailyFailureLocked(day, monday6am, false)
+		a.tried = []string{day, "synth@2026-12-06"}
 		a.mu.Unlock()
 		if _, fails, ok := a.dailyBackoffUntil(day); !ok || fails != 1 {
 			t.Fatalf("expected seeded backoff, got ok=%v fails=%d", ok, fails)
 		}
-		// Changing daily_at clears dailyBackoff.
+		// Changing daily_at clears dailyBackoff and bare daily attempt keys only.
 		if err := a.UpdateConfig(json.RawMessage(`{"daily_at":"04:00","pause_background":false}`)); err != nil {
 			t.Fatalf("UpdateConfig(daily_at): %v", err)
 		}
 		if _, fails, ok := a.dailyBackoffUntil(day); ok || fails != 0 {
 			t.Fatalf("changing daily_at must clear dailyBackoff, got ok=%v fails=%d", ok, fails)
+		}
+		if a.attempted(day) {
+			t.Fatal("changing daily_at must clear the daily attempt marker")
+		}
+		if !a.attempted("synth@2026-12-06") {
+			t.Fatal("changing daily_at must not clear another kind's attempt marker")
 		}
 
 		// Unpausing pause_background (true -> false) also clears dailyBackoff.

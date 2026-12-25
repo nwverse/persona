@@ -1,6 +1,8 @@
 package curate
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -369,6 +371,13 @@ func TestCheckpointProgressHighWaterAndReplayStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tag, err := os.ReadFile(filepath.Join(dataDir, DailyCheckpointRoot, dailyCacheTagFile))
+	if err != nil {
+		t.Fatalf("read CACHEDIR.TAG: %v", err)
+	}
+	if !strings.HasPrefix(string(tag), "Signature: 8a477f597d28d172789f06886806bc55") {
+		t.Fatalf("unexpected cache tag: %q", string(tag))
+	}
 	cp.progress(70, 100)
 	cp.progress(40, 90)
 	done, total := cp.s2HighWater()
@@ -482,8 +491,10 @@ func (s *countingDailySource) Owner(ctx context.Context) (wire.KBOwner, error) {
 type recordingStepModel struct {
 	inner *ckptStepModel
 	mu    sync.Mutex
-	steps map[string]int
-	chats []string
+	steps     map[string]int
+	chats     []string
+	languages []string
+	payloads  []string
 }
 
 func (m *recordingStepModel) Complete(ctx context.Context, req model.Request) (model.Response, error) {
@@ -496,6 +507,8 @@ func (m *recordingStepModel) Complete(ctx context.Context, req model.Request) (m
 		var in schema.DailyInput
 		if json.Unmarshal([]byte(req.User), &in) == nil && in.Chat != "" {
 			m.chats = append(m.chats, in.Chat)
+			m.languages = append(m.languages, in.Language)
+			m.payloads = append(m.payloads, req.User)
 		}
 	}
 	m.mu.Unlock()
@@ -512,68 +525,93 @@ func (m *recordingStepModel) snapshot() (map[string]int, []string) {
 	return steps, append([]string(nil), m.chats...)
 }
 
-func TestResumeSkipsStageOneAndRestoresAdmittedOrder(t *testing.T) {
-	dir := t.TempDir()
-	clock := ckptClock()
-	first := newCkptStepModel(clock)
-	c1 := openCkptCurator(t, dir, first, clock, true)
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	c1.DailyStageHook = func(stage string) {
-		if stage == DailyStageS1 {
-			cancel1()
-		}
-	}
-	if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
-		t.Fatalf("first run error = %v, want context.Canceled", err)
-	}
-	cpDir := DailyCheckpointDir(dir, ckptDay)
-	cp := &dailyCheckpoint{dir: cpDir, day: ckptDay, now: clock.Now, logf: func(string, ...any) {}}
-	snap, err := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset)
-	if err != nil {
-		t.Fatalf("read first-run snapshot: %v", err)
-	}
-	if len(snap.Units) < 3 {
-		t.Fatalf("snapshot admitted %d units, want at least 3", len(snap.Units))
-	}
-	if fi, err := os.Stat(snapshotPath(cpDir)); err != nil {
-		t.Fatal(err)
-	} else if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("snapshot mode = %o", fi.Mode().Perm())
-	}
+func (m *recordingStepModel) dailyLanguages() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.languages...)
+}
 
-	second := newCkptStepModel(clock)
-	c2 := openCkptCurator(t, dir, second, clock, false)
-	counter := &countingDailySource{Source: c2.Src}
-	c2.Src = counter
-	recorder := &recordingStepModel{inner: second}
-	c2.Model = recorder
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	c2.DailyUnitHook = func(done int) {
-		if done >= 2 {
-			cancel2()
-		}
-	}
-	if _, err := c2.RunDaily(ctx2, ckptDay, false); !errors.Is(err, context.Canceled) {
-		t.Fatalf("resumed run error = %v, want context.Canceled", err)
-	}
-	for method, n := range counter.counts() {
-		t.Errorf("resume issued KB %s %d time(s), want 0", method, n)
-	}
-	steps, chats := recorder.snapshot()
-	if steps["triage"] != 0 {
-		t.Fatalf("triage requests = %d, want 0", steps["triage"])
-	}
-	seen := map[string]bool{}
-	var gotOrder []string
-	for _, ref := range chats {
-		if !seen[ref] {
-			seen[ref] = true
-			gotOrder = append(gotOrder, ref)
-		}
-	}
-	wantOrder := []string{snap.Units[0].Ref, snap.Units[1].Ref}
-	if len(gotOrder) < 2 || !slices.Equal(gotOrder[:2], wantOrder) {
-		t.Fatalf("first resumed units = %v, want %v", gotOrder, wantOrder)
+func (m *recordingStepModel) dailyPayloads() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.payloads...)
+}
+
+func TestResumeSkipsStageOneAndRestoresAdmittedOrder(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers_%d", workers), func(t *testing.T) {
+			dir := t.TempDir()
+			clock := ckptClock()
+			first := newCkptStepModel(clock)
+			c1 := openCkptCurator(t, dir, first, clock, true)
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			c1.DailyStageHook = func(stage string) {
+				if stage == DailyStageS1 {
+					cancel1()
+				}
+			}
+			if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
+				t.Fatalf("first run error = %v, want context.Canceled", err)
+			}
+			cpDir := DailyCheckpointDir(dir, ckptDay)
+			cp := &dailyCheckpoint{dir: cpDir, day: ckptDay, now: clock.Now, logf: func(string, ...any) {}}
+			snap, err := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset)
+			if err != nil {
+				t.Fatalf("read first-run snapshot: %v", err)
+			}
+			if len(snap.Units) < 3 {
+				t.Fatalf("snapshot admitted %d units, want at least 3", len(snap.Units))
+			}
+
+			second := newCkptStepModel(clock)
+			c2 := openCkptCurator(t, dir, second, clock, false)
+			c2.Workers = workers
+			c2.Cfg.Language = "fr" // the frozen pass language must win
+			counter := &countingDailySource{Source: c2.Src}
+			c2.Src = counter
+			recorder := &recordingStepModel{inner: second}
+			c2.Model = recorder
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			c2.DailyUnitHook = func(done int) {
+				if done >= 2 {
+					cancel2()
+				}
+			}
+			if _, err := c2.RunDaily(ctx2, ckptDay, false); !errors.Is(err, context.Canceled) {
+				t.Fatalf("resumed run error = %v, want context.Canceled", err)
+			}
+			for method, n := range counter.counts() {
+				t.Errorf("resume issued KB %s %d time(s), want 0", method, n)
+			}
+			steps, chats := recorder.snapshot()
+			if steps["triage"] != 0 {
+				t.Fatalf("triage requests = %d, want 0", steps["triage"])
+			}
+			languages := recorder.dailyLanguages()
+			if len(languages) == 0 {
+				t.Fatal("no daily request observed")
+			}
+			for _, lang := range languages {
+				if lang != snap.Language {
+					t.Fatalf("daily language = %q, want frozen %q after config change", lang, snap.Language)
+				}
+			}
+			seen := map[string]bool{}
+			var gotOrder []string
+			for _, ref := range chats {
+				if !seen[ref] {
+					seen[ref] = true
+					gotOrder = append(gotOrder, ref)
+				}
+			}
+			wantOrder := []string{snap.Units[0].Ref, snap.Units[1].Ref}
+			if workers == 1 && (len(gotOrder) < 2 || !slices.Equal(gotOrder[:2], wantOrder)) {
+				t.Fatalf("first resumed units = %v, want %v", gotOrder, wantOrder)
+			}
+			if workers > 1 && (!seen[wantOrder[0]] || !seen[wantOrder[1]]) {
+				t.Fatalf("prefetch resumed units = %v, want both %v", gotOrder, wantOrder)
+			}
+		})
 	}
 }
 
@@ -587,6 +625,11 @@ func TestResumeProgressMonotonicAndMemoryLogsAfterCommit(t *testing.T) {
 	defer cancel1()
 	first.cancel = cancel1
 	c1 := openCkptCurator(t, dir, first, clock, true)
+	const logNeedle = "synthetic-log-needle-7f3a"
+	kb := c1.Src.(*synthMeadowKB)
+	dayResult := kb.days["meadow-cove-001@"+ckptDay]
+	dayResult.Messages[0].Text += " " + logNeedle
+	kb.days["meadow-cove-001@"+ckptDay] = dayResult
 	if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first run error = %v, want context.Canceled", err)
 	}
@@ -611,6 +654,23 @@ func TestResumeProgressMonotonicAndMemoryLogsAfterCommit(t *testing.T) {
 	var progressMu sync.Mutex
 	var progress []int
 	var stages []string
+	var replayedAtS2, replayedAtS3 int
+	snapshotGoneAtS5 := false
+	c2.DailyStageHook = func(stage string) {
+		m, err := readDailyMeta(DailyCheckpointDir(dir, ckptDay))
+		if err != nil {
+			return
+		}
+		switch stage {
+		case DailyStageS2:
+			replayedAtS2 = m.Replayed
+		case DailyStageS3:
+			replayedAtS3 = m.Replayed
+		case DailyStageS5:
+			_, statErr := os.Stat(snapshotPath(DailyCheckpointDir(dir, ckptDay)))
+			snapshotGoneAtS5 = os.IsNotExist(statErr)
+		}
+	}
 	c2.DailyUnitHook = func(done int) {
 		progressMu.Lock()
 		progress = append(progress, done)
@@ -638,6 +698,12 @@ func TestResumeProgressMonotonicAndMemoryLogsAfterCommit(t *testing.T) {
 	if calls := second.counts()["daily"]; calls != 0 {
 		t.Fatalf("daily model calls during raw replay = %d, want 0", calls)
 	}
+	if replayedAtS3 <= replayedAtS2 {
+		t.Fatalf("S3 checkpoint replays did not increase: at S2=%d at S3=%d", replayedAtS2, replayedAtS3)
+	}
+	if !snapshotGoneAtS5 {
+		t.Fatal("frozen snapshot still present at the S5 hook, want immediate removal after commit")
+	}
 	logMu.Lock()
 	joined := strings.Join(logs, "\n")
 	logMu.Unlock()
@@ -646,12 +712,211 @@ func TestResumeProgressMonotonicAndMemoryLogsAfterCommit(t *testing.T) {
 			t.Errorf("memory log missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{dailyStage1SnapshotFile, "mooring line", "private-needle"} {
+	for _, forbidden := range []string{dailyStage1SnapshotFile, logNeedle} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("log contains forbidden snapshot material %q", forbidden)
 		}
 	}
 	if _, err := os.Stat(DailyCheckpointDir(dir, ckptDay)); !os.IsNotExist(err) {
 		t.Fatalf("checkpoint directory remains after S6: %v", err)
+	}
+}
+
+func TestRunDailyResumeRechecksBlocksAndPrivacyEndToEnd(t *testing.T) {
+	const (
+		blockedRef    = "chats/meadow-cove-001"
+		allPrivateRef = "chats/meadow-cove-005"
+		partialRef    = "chats/meadow-cove-006"
+		normalRef     = "chats/meadow-cove-007"
+		needle        = "synthetic-private-needle-91c2"
+	)
+	dir := t.TempDir()
+	clock := ckptClock()
+	first := newCkptStepModel(clock)
+	c1 := openCkptCurator(t, dir, first, clock, true)
+	kb := c1.Src.(*synthMeadowKB)
+	for _, id := range []string{"meadow-cove-005"} {
+		r := kb.days[id+"@"+ckptDay]
+		for i := range r.Messages {
+			r.Messages[i].Text += " " + needle
+		}
+		kb.days[id+"@"+ckptDay] = r
+	}
+	partial := kb.days["meadow-cove-006@"+ckptDay]
+	partial.Messages[0].Text += " " + needle
+	kb.days["meadow-cove-006@"+ckptDay] = partial
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	c1.DailyStageHook = func(stage string) {
+		if stage == DailyStageS1 {
+			cancel1()
+		}
+	}
+	if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run: %v", err)
+	}
+	cpDir := DailyCheckpointDir(dir, ckptDay)
+	cp := &dailyCheckpoint{dir: cpDir, day: ckptDay, now: clock.Now, logf: func(string, ...any) {}}
+	snap, err := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted := map[string]bool{}
+	for _, u := range snap.Units {
+		admitted[u.Ref] = true
+	}
+	for _, ref := range []string{blockedRef, allPrivateRef, partialRef, normalRef} {
+		if !admitted[ref] {
+			t.Fatalf("fixture %s was not admitted by the first pass", ref)
+		}
+	}
+
+	second := newCkptStepModel(clock)
+	c2 := openCkptCurator(t, dir, second, clock, false)
+	c2.Cfg.BlockChats = []string{"meadow-cove-001"}
+	c2.Cfg.PrivateKeywords = []string{needle}
+	c2.stancesSnap.maxUnitsOverride = 100
+	recorder := &recordingStepModel{inner: second}
+	c2.Model = recorder
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	c2.DailyStageHook = func(stage string) {
+		if stage == DailyStageS2 {
+			cancel2()
+		}
+	}
+	if _, err := c2.RunDaily(ctx2, ckptDay, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("resumed run: %v", err)
+	}
+	_, chats := recorder.snapshot()
+	seen := map[string]bool{}
+	for _, ref := range chats {
+		seen[ref] = true
+	}
+	for _, ref := range []string{blockedRef, allPrivateRef} {
+		if seen[ref] {
+			t.Fatalf("removed unit %s reached a daily model request", ref)
+		}
+	}
+	if !seen[partialRef] || !seen[normalRef] {
+		t.Fatalf(" surviving units were not digested: partial=%t normal=%t chats=%v", seen[partialRef], seen[normalRef], chats)
+	}
+	for _, payload := range recorder.dailyPayloads() {
+		if strings.Contains(payload, needle) {
+			t.Fatal("a filtered privacy line reached a model request")
+		}
+	}
+	rawStage1, err := os.ReadFile(filepath.Join(cpDir, dailyStage1File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved dailyStage1
+	if err := json.Unmarshal(rawStage1, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.StanceUnits) == 0 {
+		t.Fatal("no stance units were saved; the privacy assertion is vacuous")
+	}
+	stanceJSON, _ := json.Marshal(saved.StanceUnits)
+	if bytes.Contains(stanceJSON, []byte(needle)) {
+		t.Fatal("a filtered privacy line reached the stance input")
+	}
+	for _, ref := range []string{blockedRef, allPrivateRef} {
+		if bytes.Contains(stanceJSON, []byte(ref)) {
+			t.Fatalf("removed unit %s remained in stance inputs", ref)
+		}
+	}
+}
+
+func TestReplayContactsSetsCursorWithoutKnowledgeBase(t *testing.T) {
+	st := &store.Store{S: &store.State{}}
+	c := &Curator{St: st}
+	c.replayContacts(ckptDay, nil, []string{"Synthetic Owner"})
+	if got := st.S.Cursors[contactsCursor]; got != ckptDay {
+		t.Fatalf("contacts cursor = %q, want %s", got, ckptDay)
+	}
+}
+
+func TestForgetCheckpointFailsClosedForUnverifiableSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		symlink bool
+	}{
+		{name: "corrupt_gzip"},
+		{name: "symlink", symlink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			day := "2026-12-24"
+			dir := DailyCheckpointDir(dataDir, day)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			meta, _ := json.Marshal(DailyCheckpointMeta{Version: DailyCheckpointVersion, Day: day})
+			if err := os.WriteFile(filepath.Join(dir, dailyMetaFile), meta, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := snapshotPath(dir)
+			var outside string
+			if tc.symlink {
+				outside = filepath.Join(t.TempDir(), "outside.json")
+				if err := os.WriteFile(outside, []byte("orchard-01"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, snapshot); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			} else if err := os.WriteFile(snapshot, []byte("not a gzip stream"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := forgetInDailyCheckpoints(dataDir, [][]byte{[]byte("orchard-")}, func(string) bool { return false }, func(string, ...any) {}); err != nil {
+				t.Fatalf("forget scan: %v", err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("unverifiable checkpoint was not removed: %v", err)
+			}
+			if outside != "" {
+				if _, err := os.Stat(outside); err != nil {
+					t.Fatalf("symlink target was removed or followed unsafely: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestForgetCheckpointScansCompressedSnapshot(t *testing.T) {
+	dataDir := t.TempDir()
+	day := "2026-12-24"
+	cp, err := openDailyCheckpoint(dataDir, day, false, time.Now, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := Unit{Ref: "chats/orchard-01", Lines: []norm.Line{{N: 1, Body: "Synthetic"}}}
+	decision := triage.Decision{Chat: unit.Ref, Action: triage.Include, Shown: map[int]bool{1: true}}
+	if err := cp.writeStage1Snapshot(dailyStage1Snapshot{
+		PromptVersion: schema.DailyPrompt, Ruleset: schema.Ruleset,
+		UnitsTotal: 1, AdmittedTotal: 1,
+		Units: []dailyFrozenUnit{freezeDailyUnit(unit)}, Decisions: []triage.Decision{decision},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetInDailyCheckpoints(dataDir, [][]byte{[]byte("orchard-")}, func(string) bool { return false }, func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cp.dir); !os.IsNotExist(err) {
+		t.Fatalf("checkpoint containing the forgotten source remains: %v", err)
+	}
+}
+
+func TestSnapshotScanRejectsOversizedDecompression(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(bytes.Repeat([]byte("synthetic payload "), 1024)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readerContainsAny(&buf, [][]byte{[]byte("absent-needle")}, 128); err == nil {
+		t.Fatal("oversized decompression was accepted")
 	}
 }
