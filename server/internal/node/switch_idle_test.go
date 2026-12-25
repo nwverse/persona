@@ -1,9 +1,15 @@
 package node
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 func TestSwitchRejectsMissingAuthorityAndUnlistedRuntime(t *testing.T) {
@@ -47,5 +53,48 @@ func TestSwitchIgnoresOnlyQuiescentPackageOnlyConnections(t *testing.T) {
 	c.hello.Caps.CheckIdle = true
 	if p := b.switchPeers(); len(p) != 1 || p[c] != c.peer {
 		t.Fatal("ready peer omitted")
+	}
+}
+
+// A computer whose herdr is not running has no terminals and can say it is idle. herdr gives the same answer when only
+// its socket file is gone: a claude still at work in one of its panes keeps the computer from saying so.
+func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
+	for _, tc := range []struct {
+		name, claude string // what Claude Code's own record says of the claude in the pane; "" is no claude
+		idle         bool
+	}{
+		{"nothing runs", "", true},
+		{"a claude at rest", "idle", true},
+		{"a claude at work", "busy", false},
+		{"a claude waiting for an answer", "waiting", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, cwd := codexHistoryNode(t)
+			n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr},
+				snapshotErr: host.ErrNotRunning, listErr: host.ErrNotRunning})
+			n.stateReady = make(chan struct{})
+			close(n.stateReady)
+			n.runtimes = newRuntimeRegistry()
+			n.eng.botmuxSaid.Store(true)
+			n.resetSignals()
+			if tc.claude != "" {
+				pid := os.Getpid()
+				writeTranscript(t, n.home, cwd, sidA, time.Now(), `{"type":"custom-title","customTitle":"x"}`)
+				dir := mkdir(t, filepath.Join(n.home, ".claude", "sessions"))
+				writeFile(t, filepath.Join(dir, fmt.Sprintf("%d.json", pid)), fmt.Sprintf(
+					`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","status":%q,"statusUpdatedAt":%d}`,
+					pid, sidA, cwd, tc.claude, time.Now().UnixMilli()))
+				paneEnvOfPID = func(got int) map[string]string { // herdrNode puts it back
+					if got == pid {
+						return map[string]string{nodeclient.HerdrPaneEnv: "w1:p1"}
+					}
+					return nil
+				}
+				n.hostAgents = map[string][]host.Agent{host.Herdr: {claudeIn("w1:p1", sidA, tc.claude)}}
+			}
+			if got := n.verifySwitchIdle(t.Context()); got != tc.idle {
+				t.Fatalf("idle = %t, want %t", got, tc.idle)
+			}
+		})
 	}
 }

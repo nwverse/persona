@@ -33,17 +33,29 @@ func (h *Host) Snapshot(ctx context.Context) (*host.Layout, error) {
 }
 
 // SnapshotStrictAll takes a complete fresh snapshot of the own server and every running named session, failing
-// closed if any running named session is busy, times out, or errors instead of falling back to lastLayout.
+// closed if any running named session is busy, times out, or errors instead of falling back to lastLayout. With no
+// server at all, or no herdr on this computer, it is host.ErrNotRunning, as for herdr-core and Orca: there are no
+// terminals. A server that runs and cannot be asked stays an error of its own.
 func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 	if h.named == nil {
-		return layoutOf(ctx, h.c, "", true)
+		l, err := layoutOf(ctx, h.c, "", true)
+		if h.c.NoServer(ctx, err) {
+			return nil, host.Mark(err, host.ErrNotRunning)
+		}
+		return l, err
 	}
 	sessions, err := h.named.switchSessions(ctx)
 	if err != nil {
+		if !h.named.tracked() && h.c.NoServer(ctx, err) {
+			return nil, host.Mark(err, host.ErrNotRunning)
+		}
 		return nil, err
 	}
 	l, err := layoutOf(ctx, h.c, "", true)
-	if err != nil {
+	down := h.c.NoServer(ctx, err)
+	if down {
+		l = &host.Layout{} // the named servers may still run
+	} else if err != nil {
 		return nil, err
 	}
 	for _, ns := range sessions {
@@ -53,14 +65,24 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 		}
 		MergeLayout(l, nl)
 	}
-	again, err := h.named.switchSessions(ctx)
-	if err != nil {
-		return nil, err
+	again, listErr := h.named.switchSessions(ctx)
+	if listErr != nil {
+		return nil, listErr
 	}
 	if !slices.Equal(sessions, again) {
 		return nil, errors.New("herdr: session inventory changed during switch check")
 	}
+	if down && len(sessions) == 0 && ctx.Err() == nil {
+		return nil, host.Mark(err, host.ErrNotRunning)
+	}
 	return l, ctx.Err()
+}
+
+// tracked reports whether a named session was running at the last look.
+func (s *Sessions) tracked() bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	return len(s.Sessions) > 0
 }
 
 // switchSessions compares the display cache to a synchronous list in both

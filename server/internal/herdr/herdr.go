@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -226,6 +228,27 @@ func (c *Client) clock() time.Time {
 func serverNotRunning(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && he.Code == "server_not_running"
+}
+
+// NoServer reports whether err, from a call of c, means c has no herdr server: herdr said none runs, or herdr is not
+// installed and nothing listens on its socket. A server that is there and cannot be asked (a socket it may not open,
+// no answer in time, an answer cut short) gives another error, so NoServer is false.
+func (c *Client) NoServer(ctx context.Context, err error) bool {
+	if serverNotRunning(err) {
+		return true
+	}
+	if !errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
+	if c.Socket == "" {
+		return true
+	}
+	conn, err := dialSocket(ctx, c.Socket)
+	if err == nil {
+		_ = conn.Close()
+		return false
+	}
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // cliBackoff is how long the CLI is not run again after it found no server: the gap doubles from cliBackoffFirst to

@@ -412,7 +412,11 @@ Ordinary automatic/manual updates wait for the shared Hub idle check before back
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
+A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
+runs but cannot be asked (no answer, no permission, a truncated reply) has not confirmed that it is idle and holds the update.
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
+When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
+the assistant and Agents were busy.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch
