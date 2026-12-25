@@ -27,6 +27,9 @@ nonisolated struct PersonalAgentSession: Codable, Identifiable, Hashable, Sendab
     var quota: PersonalAgentQuota?
     /// The model the conversation last used, as its source saw it; nil from a source that does not say.
     var model: String?
+    /// What an Orca bot is doing and the chat that is its own (`PersonalAgentBot`); nil for every other row, from an older
+    /// hub, and for an object this version cannot read.
+    @OddIsNil var bot: PersonalAgentBot? = nil
 
     var rankTime: Date { Date(timeIntervalSince1970: Double(rankTimeMs) / 1000) }
 }

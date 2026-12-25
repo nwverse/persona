@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Opens the personal agents page from the Agents tab.
+/// Opens the Bots page from the Agents tab.
 struct PersonalAgentsRoute: Hashable {}
 
-/// The Lark gateway's personal agents (grok_bot, muse, …) with a view menu like the Lark gateway's (Group By / Sort By / Display /
-/// New Group / Reset to Default / View All), search, and in a row's long-press menu pins, custom sections and Remove from
-/// List, with a folded Removed (N) section at the end (#138). Prefs are shared with the web through the hub. Re-pulls on the hub's
-/// `agents` events.
+/// The Bots page: the Lark gateway's personal agents (grok_bot, muse, …) and the computers' Orca bots (`PersonalAgentBot`) with
+/// a view menu like the Lark gateway's (Group By / Sort By / Display / New Group / Reset to Default / View All), search, and in a
+/// row's long-press menu pins, custom sections and Remove from List, with a folded Removed (N) section at the end (#138).
+/// Prefs are shared with the web through the hub. Re-pulls on the hub's `agents` events.
 struct PersonalAgentListView: View {
     @Environment(AppModel.self) private var model
     @State private var list = PersonalAgentListModel()
@@ -21,6 +21,8 @@ struct PersonalAgentListView: View {
     @State private var newSection = ""
     @State private var showRemoved = false
     private var store: PersonalAgentPrefsStore { .shared }
+    /// The hub group this page reads through (the hub-level pages' group).
+    private var group: String { model.hub?.group ?? "" }
 
     private var prefs: PersonalAgentPrefs { store.prefs }
     private var listQuery: SessionListQuery {
@@ -61,7 +63,7 @@ struct PersonalAgentListView: View {
             // missing ones don't go unnoticed, as on the web (#3098). An empty list shows the same hints on their own, below.
             if loaded && shownError == nil && !sessions.isEmpty && !sourceHints.isEmpty {
                 Section {
-                    NoticeBanner(text: ([String(localized: "Some personal agents can't be listed right now")] + sourceHints).joined(separator: "\n"),
+                    NoticeBanner(text: ([String(localized: "Some bots can't be listed right now")] + sourceHints).joined(separator: "\n"),
                                  lineLimit: nil)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
@@ -72,8 +74,10 @@ struct PersonalAgentListView: View {
                 Section {
                     ForEach(g.sessions) { s in
                         // No swipe actions (the owner asked, #138): pin, groups and Remove from List are in the long-press menu.
-                        NavigationLink(value: s) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id)) }
-                            .contextMenu { rowMenu(s) }
+                        PersonalAgentLink(session: s, group: group) {
+                            PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id))
+                        }
+                        .contextMenu { rowMenu(s) }
                     }
                 } header: {
                     if !g.label.isEmpty {
@@ -94,7 +98,7 @@ struct PersonalAgentListView: View {
             }
             if loaded && sessions.isEmpty && error == nil {
                 if sourceHints.isEmpty {
-                    Text("No personal agent sessions").foregroundStyle(.secondary)
+                    Text("No bot chats yet").foregroundStyle(.secondary)
                 } else {
                     ForEach(sourceHints, id: \.self) { hint in
                         Label(hint, systemImage: Theme.Icon.info).foregroundStyle(.secondary)
@@ -105,7 +109,7 @@ struct PersonalAgentListView: View {
             }
             if !list.removed.isEmpty { removedSection }
         }
-        .navigationTitle("Personal Agents")
+        .navigationTitle("Bots")
         .pageSearchable(text: $query, prompt: String(localized: "Search Chats [Personal Agent List View feb955]"))
         .pageToolbar {
             ToolbarItem(placement: .primaryAction) { viewMenu }
@@ -275,26 +279,46 @@ struct PersonalAgentListView: View {
     }
 }
 
+/// A row: an Orca bot's says what matters now under its name (`PersonalAgentBot.line`) and counts its items that need the
+/// user; any other's says when it was last active.
 private struct PersonalAgentRow: View {
     let session: PersonalAgentSession
     var pinned = false
 
     var body: some View {
+        if session.bot == nil {
+            row
+        } else {
+            row.accessibilityElement(children: .combine) // name, state and count, read as one
+        }
+    }
+
+    private var row: some View {
         HStack(spacing: Theme.Space.m) {
             if pinned { ThemedIcon(Theme.Icon.pinned).imageScale(.small).foregroundStyle(.orange).accessibilityLabel("Pinned [Personal Agent List View fb47db]") }
             PersonalAgentAvatar(session: session, size: 32)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Text(session.title.isEmpty ? session.sessionKey : session.title).lineLimit(1)
-                Text(session.rankTime, format: .relative(presentation: .named))
-                    .font(Theme.Font.label).foregroundStyle(.secondary)
+                if let bot = session.bot {
+                    if let line = bot.line(preview: session.previewText) {
+                        Text(line).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                } else {
+                    Text(session.rankTime, format: .relative(presentation: .named))
+                        .font(Theme.Font.label).foregroundStyle(.secondary)
+                }
             }
             .padding(.leading, session.parentSessionKey == nil ? 0 : Theme.Space.l)
             Spacer(minLength: Theme.Space.s)
-            if !session.canSend {
-                ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
-            }
-            if session.unreadCount > 0 {
-                CountBadge(count: session.unreadCount, look: .tone(StatusPalette.unread))
+            if let bot = session.bot, bot.needsYou > 0 {
+                CountBadge(count: bot.needsYou, look: .needs, label: StateName.count(.needsYou, bot.needsYou))
+            } else {
+                if !session.canSend {
+                    ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
+                }
+                if session.unreadCount > 0 {
+                    CountBadge(count: session.unreadCount, look: .tone(StatusPalette.unread))
+                }
             }
         }
     }

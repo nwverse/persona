@@ -30,6 +30,7 @@ READING_FILES = {
     "Views/Inbox/InboxEventViews.swift": "an assistant Inbox row's Markdown text in its detail (#9041)",
     "Views/Interactions/InteractionViews.swift": "a plan awaiting approval",
     "Views/Interactions/CardFold.swift": "a plan's first lines in its approval card (CardPlan, #6605)",
+    "Views/Agents/PersonalAgentSessionView.swift": "a personal Agent's replies and the user's own words (#41199)",
     "Views/Mail/MailViews.swift": "an email's body",
     "Views/Mail/MailStoredView.swift": "a mail's stored body while its module is off (#15995)",
     "Views/Knowledge/KnowledgeView.swift": "a knowledge page's body",

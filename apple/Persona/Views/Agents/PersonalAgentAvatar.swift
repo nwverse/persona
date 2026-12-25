@@ -9,7 +9,7 @@ extension PersonalAgentSession {
 }
 
 /// A personal agent's avatar loaded with the hub's bearer auth through LarkMedia, else its provider's mark, else the
-/// title's first letter.
+/// title's first letter; an Orca bot's letter on a hue of its own, the same on every client (`Theme.Hue.avatarIndex`).
 struct PersonalAgentAvatar: View {
     let session: PersonalAgentSession
     var size: CGFloat = 32
@@ -18,15 +18,17 @@ struct PersonalAgentAvatar: View {
     @State private var image: UIImage?
 
     var body: some View {
+        let hue: Color? = session.bot == nil ? nil : Theme.Hue.avatars[Theme.Hue.avatarIndex(session.id)]
         ZStack {
-            Circle().fill(Color.secondary.opacity(0.15))
+            Circle().fill((hue ?? Color.secondary).opacity(0.15))
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else if let brand = PersonalAgentArrange.providerBrand(session.provider) {
                 // No avatar of its own: its product's mark (Gemini for gemini_app, #31778), as the web's account heading.
                 BrandMark(brand, side: size * 0.55).foregroundStyle(.secondary)
             } else {
-                Text(initial).font(.system(size: size * 0.45, weight: .medium)).foregroundStyle(.secondary)
+                Text(initial).font(.system(size: size * 0.45, weight: .medium))
+                    .foregroundStyle(hue.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
             }
         }
         .frame(width: size, height: size)
