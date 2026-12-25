@@ -2,7 +2,6 @@ package publicshare
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -44,41 +42,6 @@ type sharingSiteValue struct {
 // sharingSiteState holds the web-set origin, canonical, or nil.
 type sharingSiteState struct {
 	value atomic.Pointer[sharingSiteValue]
-}
-
-// firstShareEnrollStore lets the owner of a single-owner hub share from their own device on first use.
-type firstShareEnrollStore interface {
-	AutoEnrollFirstShareDevice(ctx context.Context, issuer, hash, defaultLabel string) (*db.OwnerFirstShareEnrollment, error)
-}
-
-func (h *Sharing) firstShareEnrollStore() FirstShareEnrollStore { return h.host.FirstShareEnroll() }
-
-// enrollOnFirstShare binds the caller's credential to the hub's sole owner (creating the owner with a default name on
-// a hub that has none) when the hub has at most one owner. Hubs with two or more owners, member hubs and credentials
-// that can never share are left alone: their devices still need an administrator (Hub Admin › Devices).
-func (h *Sharing) enrollOnFirstShare(ctx context.Context, r *http.Request, tokenHash string) bool {
-	if h.host.IsMember() {
-		return false
-	}
-	s := h.host.FirstShareEnroll()
-	if s == nil || tokenHash == "" {
-		return false
-	}
-	label := i18n.T(h.host.RequestLang(r), "sharing.default_owner_name")
-	res, err := s.AutoEnrollFirstShareDevice(ctx, h.host.HubID(), tokenHash, label)
-	if err != nil {
-		h.host.Logf("sharing: first-share enrollment: %v", err)
-		return false
-	}
-	if res == nil {
-		return false
-	}
-	if res.CreatedSubject {
-		h.host.Logf("sharing: device %s shared first on this hub; it is now the owner's (audited)", res.Binding.CredentialID)
-	} else {
-		h.host.Logf("sharing: device %s joined the hub's owner on its first share (audited)", res.Binding.CredentialID)
-	}
-	return true
 }
 
 // loadSharingSite reads the web-set sharing site at start; one that no longer passes the checks (hub.json changed
@@ -324,54 +287,17 @@ type sharingSiteView struct {
 // sharingSiteEditor reports whether the caller may set the sharing site: on a primary hub with at most one owner,
 // an ordinary full credential that is (or, with enroll, becomes) the owner's. Anything else is an administrator's
 // job, as before.
-func (h *Sharing) sharingSiteEditor(ctx context.Context, r *http.Request, enroll bool) (bool, string) {
+func (h *Sharing) sharingSiteEditor(ctx context.Context, r *http.Request, enroll bool) (string, bool, string) {
 	if h.host.IsMember() {
-		return false, "member_hub"
+		return "", false, "member_hub"
 	}
 	if h.host.Config() != nil && h.host.Config().PrivateNetworkOnly {
-		return false, "private_network"
+		return "", false, "private_network"
 	}
 	if _, source := h.configuredSharingOrigin(); source == "config" {
-		return false, "config"
+		return "", false, "config"
 	}
-	pid, role, kind, _ := h.host.Principal(r.Context())
-	if role != roleFullShare {
-		return false, "needs_admin"
-	}
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		return false, "needs_admin"
-	}
-	hash := hashToken(strings.TrimPrefix(auth, "Bearer "))
-	owners := h.host.OwnerAuth()
-	fence := h.host.SingleOwnerClaim()
-	if owners == nil || fence == nil {
-		return false, "unavailable"
-	}
-	subjects, err := owners.OwnerSubjects(ctx, h.host.HubID())
-	if err != nil {
-		return false, "unavailable"
-	}
-	if len(subjects) > 1 {
-		return false, "needs_admin"
-	}
-	binding, release, err := owners.AdmitOwner(ctx, h.host.HubID(), hash)
-	if err != nil && enroll && h.enrollOnFirstShare(ctx, r, hash) {
-		binding, release, err = owners.AdmitOwner(ctx, h.host.HubID(), hash)
-	}
-	if err != nil {
-		if errors.Is(err, db.ErrOwnerAdmission) && !enroll && FirstShareEligible(pid, role, kind) {
-			// Not the owner's yet, but its first share or this change makes it so (the write decides, under locks).
-			return true, ""
-		}
-		return false, "needs_admin"
-	}
-	defer release()
-	sole, err := fence.IsSoleOwnerSubject(ctx, h.host.HubID(), *binding.Subject)
-	if err != nil || !sole {
-		return false, "needs_admin"
-	}
-	return true, ""
+	return h.host.AdmitSoleOwnerSiteEditor(ctx, r, enroll)
 }
 
 func (h *Sharing) sharingSiteView(ctx context.Context, r *http.Request) sharingSiteView {
@@ -386,7 +312,7 @@ func (h *Sharing) sharingSiteView(ctx context.Context, r *http.Request) sharingS
 		PrivateNetwork: (h.host.Config() != nil && h.host.Config().PrivateNetworkOnly) ||
 			(origin == "" && def == "" && !h.host.IsMember()),
 	}
-	v.CanEdit, v.Reason = h.sharingSiteEditor(ctx, r, false)
+	_, v.CanEdit, v.Reason = h.sharingSiteEditor(ctx, r, false)
 	return v
 }
 
@@ -409,7 +335,8 @@ func (h *Sharing) SitePut(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if ok, reason := h.sharingSiteEditor(ctx, r, true); !ok {
+	setBy, ok, reason := h.sharingSiteEditor(ctx, r, true)
+	if !ok {
 		status := http.StatusForbidden
 		if reason == "unavailable" {
 			status = http.StatusServiceUnavailable
@@ -431,7 +358,7 @@ func (h *Sharing) SitePut(w http.ResponseWriter, r *http.Request) {
 		Origin:     origin,
 		SameOrigin: sameOrigin,
 		SetAt:      time.Now().UTC(),
-		SetBy:      principalID(h.host, r.Context()),
+		SetBy:      setBy,
 	}
 	if err := h.host.PutSetting(ctx, sharingSiteSetting, rec); err != nil {
 		h.host.Logf("sharing site: save: %v", err)

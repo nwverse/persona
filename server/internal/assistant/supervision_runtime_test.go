@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -424,12 +425,11 @@ func TestCapableRuntimeSideChatSupervisesOwnTasks(t *testing.T) {
 		t.Fatalf("capable runtime side chat could not review its own task: %v", err)
 	}
 	failSupervisionIf(t, todoNow(s, task.ID).DoneAt == nil, "the capable runtime side chat's review did not close the task")
-	// Once its last open task closes, ordinary follow-ups receive empty supervision_instructions so the runtime clears the role.
-	if got := mustSupervisionInstructions(t, s, ctx, "server", side.SessionID); got != "" {
-		t.Fatalf("closed-task side chat retained supervision policy (%d bytes)", len(got))
+	// Closing the last task keeps the fixed safety instruction and side role stable; later calls are re-checked live (#41245).
+	if got := mustSupervisionInstructions(t, s, ctx, "server", side.SessionID); got != prompts.RenderSupervisionSafety() {
+		t.Fatalf("closed-task side chat lost the fixed safety instruction (%d bytes)", len(got))
 	}
 }
-
 // A capable runtime leader keeps its own supervision signals (not diverted to the background supervisor), and a
 // capable runtime background supervisor stays recognized by backgroundThere and reviews main-chat tasks with policy.
 func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {

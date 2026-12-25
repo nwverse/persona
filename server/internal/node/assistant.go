@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -664,7 +663,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return "", err
 		}
-		n.sendHeld(ctx, id)
 	}
 	strictRuntime := n.strictRuntimeSession(id, executionOption(options).Strict)
 	if id != "" && !validID(id) && !n.runtimeAssistant(id) && !strictRuntime {
@@ -686,7 +684,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	var previousStopAt int64
 	if id != "" {
-		release, err := n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
+		release, err := n.beginInput(ctx, id)
 		if err != nil {
 			return "", err
 		}
@@ -1716,7 +1714,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor || p.model.IsRouter() != router
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
-		roleChanged := policyChanged && !sameRoleRevision
+		roleChanged := policyChanged && !sameRoleRevision && !(execution.SupervisionRole != assistantwire.SupervisionRoleNone && nodeassistant.FirstRegistrationBaseline(p.model.SupervisionRole, p.model.SupervisionInstructions))
 		styleWas := p.model.StyleInstructions
 		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
 		// deliberately not a turn, see the system/init reader below). Count it here so a restart condition that
@@ -2283,6 +2281,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			} else {
 				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
 			}
+			_, in.turn = in.turn.MessageID("") // a held message's own id is for the first attempt only
 			if werr == nil {
 				if n.commitModelChoice(id, execution); !wasBusy {
 					n.ttft.arm(id, sentAt, "")
@@ -2398,7 +2397,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err := finishExternalStartup(ctx); err != nil {
 		return "", err
 	}
-	_ = os.Remove(rewindBackupPath) // "" when there is none
 	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
 	commit()
 	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
@@ -2916,7 +2914,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 			lost[id] = st
 		}
 		if len(st.RewindHeld) > 0 {
-			go n.sendHeld(ctx, id)
+			go n.sendHeld(context.WithoutCancel(ctx), id)
 		}
 	}
 	n.state.mu.Unlock()

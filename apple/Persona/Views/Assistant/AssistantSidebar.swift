@@ -1111,7 +1111,7 @@ struct AssistantSidebar: View {
 
 #if os(iOS)
 /// The box of a Sidebar layout section heading's name (#6332, #10551): Pages, Persona Chats and Agents all take it, so the
-/// three are as tall and as far apart whatever a heading carries beside its name (Agents' ⋯, Personal Agents and +, in
+/// three are as tall and as far apart whatever a heading carries beside its name (Agents' ⋯, Bots and +, in
 /// a box of their own that never sets the row's height). A sidebar row's height and padding, and `above` over it.
 struct SidebarHeadingBox: ViewModifier {
     /// The room over each heading, inside its row.

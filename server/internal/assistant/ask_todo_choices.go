@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -303,7 +304,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 		s.todoDecisionEvent(row)
 		s.parkDecided(context.WithoutCancel(ctx), row)
 		if postable(row) {
-			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionLine(row)})
+			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})
 		}
 	}
 	s.todoRowSet(ctx, doneKeys)

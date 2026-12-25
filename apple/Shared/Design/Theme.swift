@@ -1231,6 +1231,10 @@ nonisolated enum Theme {
         /// A meeting's summary card (#6563): the four topic tints a group's cards share, by the group's place (the first
         /// group the first). They only tell groups apart: never a state's color (red, orange, green, yellow) or the AI's.
         static let minutesGroups: [Color] = [blue, teal, pink, slate]
+        /// The avatars that color tells apart (the assistants, the bots), the same on every client: an id's is at the sum of
+        /// its UTF-8 bytes modulo the five (docs/design/DESIGN_SYSTEM.md 3.8).
+        static let avatars: [Color] = [blue, green, orange, pink, indigo]
+        static func avatarIndex(_ id: String) -> Int { id.utf8.reduce(0) { $0 + Int($1) } % avatars.count }
     }
 
     /// A permission mode's tone where the Agents header shows it (#3719), by how much the agent does without asking.

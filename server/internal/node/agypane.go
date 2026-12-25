@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -50,7 +51,7 @@ func (n *Node) agyBindEnv(rootFor func(string) string) panebind.Env {
 // hooks report too (agyhooks.go): agyReportedLocked is the two together.
 func reportedAgyConversation(a host.Agent) string {
 	s := a.AgentSession
-	if a.Agent == agyAgent && s != nil && (s.Source == "herdr:antigravity_cli" || s.Source == agyPresenceSource) &&
+	if a.Agent == agyAgent && s != nil && (s.Source == "herdr:antigravity_cli" || s.Source == panebind.PresenceSource) &&
 		s.Agent == agyAgent && s.Kind == "id" && uuidRe.MatchString(s.Value) {
 		return s.Value
 	}
@@ -327,7 +328,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			if n.agyShown == nil {
 				n.agyShown = make(map[string]agyShown)
 			}
-			n.agyShown[id] = agyShown{conversation: conversation, at: time.Now()}
+			n.agyShown[id] = panebind.NewShownPane(conversation, time.Now())
 		},
 
 		RootFor:      n.agyRootFor,
@@ -364,7 +365,9 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		},
 		OKResult: okResult,
 
-		MediaImage:        agyMediaImage,
+		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
+			return agytranscript.MediaImage(media, brain, openNoBlock, openKnowledgeFile)
+		},
 		ReadVisualization: secgate.ReadAgyBrain,
 		ReadFile:          agyReadFile,
 		ToolOutput:        agyToolOutput,

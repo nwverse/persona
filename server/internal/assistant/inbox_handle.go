@@ -611,7 +611,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 		return
 	}
 	// Prepare on a copy. A blocked send must leave the current suggestion and its clocks usable.
-	last, seq, gen := it.Last, it.SuggestSeq, b.mark[it.ID]
+	last, seq, gen := it.Last, it.SuggestSeq, b.markOf(it.ID)
 	prior, told, batch := a.ProcessingTurn, a.told, slices.Clone(a.Pending)
 	attempt, turn := it.timing.Prepare(it.Last, it.ArrivedOf, it.ArrivedAt, it.open(), seq)
 	b.mu.Unlock()
@@ -623,7 +623,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 	texts := inboxcontext.MapStrings(notes, func(n inboxNote) string { return renderNoteIn(n, owner, language) })
 	prompt := inboxProcessingPrompt(turn, strings.Join(texts, "\n\n---\n\n"))
 	b.mu.Lock()
-	if b.items[it.ID] != it || b.mark[it.ID] != gen || it.Last != last || it.SuggestSeq != seq || it.open() != (turn != "") ||
+	if !b.sameMark(it, gen) || it.Last != last || it.SuggestSeq != seq || it.open() != (turn != "") ||
 		it.Agent != a || a.MachineID != machine || a.SessionID != sid || a.savingRetry || a.ProcessingTurn != prior ||
 		a.told != told || !slices.Equal(a.Pending, batch) || (b.filing[it.ID] != nil && b.holdsFiling(b.filing[it.ID])) ||
 		!attempt.Commit(ctx, &it.timing) {

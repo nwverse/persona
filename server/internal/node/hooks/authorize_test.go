@@ -180,3 +180,39 @@ func TestAuthorizeWaitingCallbackReportsOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestWithdrawNotifiesAndHandlesNilPeer(t *testing.T) {
+	createdAt := time.Unix(1_700_000_000, 500_000_000).UTC()
+	ix := proto.Interaction{ID: "ix-withdraw", CreatedAt: createdAt}
+	if err := Withdraw(nil, ix); !errors.Is(err, rpc.ErrClosed) {
+		t.Fatalf("Withdraw(nil) = %v, want %v", err, rpc.ErrClosed)
+	}
+
+	hubEnd, nodeEnd := net.Pipe()
+	hub, node := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
+	got := make(chan occurrence, 1)
+	hub.OnEvent = func(event string, params json.RawMessage) {
+		if event != "interaction.cancel" {
+			return
+		}
+		var o occurrence
+		if json.Unmarshal(params, &o) == nil {
+			got <- o
+		}
+	}
+	go func() { _ = hub.Serve(t.Context(), hubEnd) }()
+	go func() { _ = node.Serve(t.Context(), nodeEnd) }()
+	t.Cleanup(func() { _ = hubEnd.Close(); _ = nodeEnd.Close() })
+
+	if err := Withdraw(node, ix); err != nil {
+		t.Fatalf("Withdraw(live) = %v", err)
+	}
+	select {
+	case o := <-got:
+		if o.ID != ix.ID || !o.CreatedAt.Equal(createdAt) {
+			t.Fatalf("interaction.cancel = %+v, want {ID:%s CreatedAt:%s}", o, ix.ID, createdAt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for interaction.cancel")
+	}
+}

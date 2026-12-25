@@ -82,23 +82,21 @@ func (h convSwitchHost) Refusal(ctx context.Context, code string) error {
 	return h.convSwitchPorts.Refusal(ctx, code)
 }
 
-// RegisterConvSwitch registers batch and logical-switch routes and the conversations_switch tool. The logical switch
-// callback stays in the root because it binds execution models and starts the same switch operation as the app paths.
-func RegisterConvSwitch(reg *seam.Registry, component *convswitch.Component,
-	begin func(context.Context, string, string, convswitch.LogicalSwitchRequest) (*convswitch.Receipt, error)) {
-	reg.Register(convSwitchModule{component: component, begin: begin})
+// RegisterConvSwitch registers batch and logical-switch routes and the conversations_switch tool.
+// Explicit switch starts and operation receipts go through Host.ConversationSwitch().
+func RegisterConvSwitch(reg *seam.Registry, component *convswitch.Component) {
+	reg.Register(convSwitchModule{component: component})
 }
 
 type convSwitchModule struct {
 	component *convswitch.Component
-	begin     func(context.Context, string, string, convswitch.LogicalSwitchRequest) (*convswitch.Receipt, error)
 }
 
 func (m convSwitchModule) Name() seam.ModuleName { return seam.NewModuleName("conversation-switch") }
 func (m convSwitchModule) Register(k seam.Kernel) {
 	routes := kernelRoutes{k}
 	m.component.RoutesOn(routes)
-	m.component.LogicalRoutesOn(routes, m.begin)
+	m.component.LogicalRoutesOn(routes)
 	k.Tool(seam.NewTool("conversations_switch", func(ctx context.Context, raw json.RawMessage) (string, error) {
 		machine, session := platform.ToolCallerFromContext(ctx)
 		return m.component.Tool(ctx, machine, session, raw)

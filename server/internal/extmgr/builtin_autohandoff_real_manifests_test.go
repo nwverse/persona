@@ -5,12 +5,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// autohandoffMarketIDs are the same 14 published standard extensions as in
+// autohandoffMarketIDs are the same 15 published standard extensions as in
 // server/internal/modules/all/autohandoff_test.go. The extmgr white-box test
 // registers the real server/extensions/<id>/manifest.json through the same
 // addStandardBuiltin path the composition root uses and feeds the published
@@ -27,6 +28,7 @@ var autohandoffMarketIDs = []string{
 	"openai-speech",
 	"outbound-style",
 	"proposal-brief",
+	recordingExtensionID,
 	"second-opinion",
 	"volc",
 	"web-publishing",
@@ -54,13 +56,18 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 	t.Helper()
 	h, _, _ = marketHub(t)
 	h.SyncModules(moduleswitch.Set{})
+	if id == recordingExtensionID {
+		h.opts.RecordingRuntime = meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)
+	}
 	store := &marketTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	h.opts.Store = store
 	reg := extension.NewRegistry(h.extensions.root, h.store.(extension.Store), nil, h.build.Number)
 	reg.PlanGuard = h.guardExtensionPlan
 	reg.OnChange = h.extensions.changed
+	h.extensions.mu.Lock()
 	h.extensions.reg = reg
+	h.extensions.mu.Unlock()
 
 	raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
 	if err != nil {

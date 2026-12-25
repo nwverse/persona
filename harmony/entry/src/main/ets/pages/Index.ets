@@ -84,7 +84,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { RemoteDocumentPage } from '../components/RemoteDocumentPage';
 import { TodoWorkspacePage } from '../components/TodoWorkspacePage';
 import { KnowledgeWorkspacePage } from '../components/KnowledgeWorkspacePage';
-import { HealthWorkspacePage } from '../components/HealthWorkspacePage';
+import { HealthRoutePage } from '../components/health/HealthRoutePage';
 import { NavigationContext } from '../models/NavigationContext';
 import type { StarredSnapshot } from '../core/StarredMessages';
 import { starredStore } from '../models/StarredStore';
@@ -1648,6 +1648,29 @@ struct Index {
   }
   private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
   @Monitor('workstation.breakpoint', 'workstation.collapsed', 'look.phoneNavigation') extensionConversationViewportChanged(): void { this.extensionConversation.syncViewport(); }
+  private healthExtensionNavigate(name: string, param: Object, owner: ClientModel, effect: ExtensionUINavigationEffect): void {
+    if (this.activeChild !== this.childKey(name, param)) return;
+    const navRow = new ResourceRow('health', 'Health', 'extension');
+    navRow.group = owner.profile.id;
+    navRow.manager = owner.profile.manager;
+    if (owner.profile.id === this.model.profile.id && owner.profile.manager === this.model.profile.manager) {
+      navRow.raw = JSON.stringify(Wire.payload(['navigation_extension', 'navigation_ui'], ['health', 'home']));
+    }
+    runIndexExtensionNavigate({
+      model: this.model,
+      detailModel: owner,
+      openRow: (row: ResourceRow, animate: boolean): void => this.openRow(row, animate),
+      openPhoneConnectorSettings: (): void => this.routes.openPhoneConnectorSettings(),
+      openExtension: (targetOwner: ClientModel, extId: string, uiId: string, title: string, state: string,
+        context: Record<string, Object>, navExt: string, navUi: string): void => {
+        this.routes.openExtension(targetOwner, extId, uiId, title, state, context, navExt, navUi);
+      },
+      openPickedChat: (row: ResourceRow): void => this.openPickedChat(row),
+      openLinkedResource: (row: ResourceRow): void => { void this.openLinkedResource(row); },
+      handoffComposeToAssistant: (targetOwner: ClientModel, draftText: string): Promise<void> => this.routes.handoffComposeToAssistant(targetOwner, draftText),
+      showToast: (message: string): void => this.showRouteToast(message)
+    }, JSON.stringify(navRow), effect);
+  }
   private extensionNavigate(name: string, param: Object, effect: ExtensionUINavigationEffect): void {
     if (this.activeChild !== this.childKey(name, param) || !this.routes.applicationAllowed(param)) return;
     runIndexExtensionNavigate({
@@ -3621,7 +3644,19 @@ struct Index {
           onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onChat: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address) })
         else this.targetLoading(name, param)
       } else if (name === 'resources' && param === 'health') {
-        HealthWorkspacePage({ model: this.model, onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onChat: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address) })
+        HealthRoutePage({
+          model: this.model,
+          applications: this.applications,
+          active: this.activeChild === this.childKey(name, param),
+          conversationHost: this.extensionConversation.host,
+          refreshRevision: this.extensionRefreshRevision,
+          onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row),
+          onChat: (row: ResourceRow) => this.openFrom(name, param, row),
+          onLink: (address: string) => this.openReader(address),
+          onOpenHealthSettings: () => { if (this.activeChild === this.childKey(name, param)) this.routes.openHealthSettings(); },
+          onExtensionNavigate: (owner: ClientModel, effect: ExtensionUINavigationEffect) => this.healthExtensionNavigate(name, param, owner, effect),
+          onBack: () => { if (this.activeChild === this.childKey(name, param)) this.phoneBack(); }
+        })
       } else if (name === 'resources' || name === 'resource') {
         if (name === 'resources' || this.targetReady(name, param)) ResourcePage({ model: name === 'resources' ? this.model : this.detailModel, onLink: (address: string) => this.openReader(address), kind: name === 'resources' ? param as string : this.routeRow(param).kind, list: name === 'resources', onOpen: (row: ResourceRow) => this.openFrom(name, param, row),
           onHandoff: (row: ResourceRow) => this.routes.handoffResource(row) })

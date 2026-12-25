@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/peercount"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,6 +38,12 @@ type CenterStore interface {
 	ImportDeviceTokens(ctx context.Context, list []db.ExportedToken) (int, error)
 	RevokedAppTokens(ctx context.Context) ([]db.ExportedToken, error)
 	ApplyRevokedTokens(ctx context.Context, list []db.ExportedToken) ([]string, error)
+}
+
+// RecordStore persists mesh topology epochs and records in the hub settings store.
+type RecordStore interface {
+	Setting(ctx context.Context, key string, dst any) (bool, error)
+	PutSetting(ctx context.Context, key string, v any) error
 }
 
 // Host is the root Hub as the peer subsystem sees it. The root federationPort
@@ -78,6 +82,7 @@ type Host interface {
 	StoreDB() *db.DB
 	PeerStore() PeerStore
 	CenterStore() CenterStore
+	RecordStore() RecordStore
 
 	IsDeviceRevoked(id string) bool
 	ForgetToken(id string)
@@ -85,27 +90,21 @@ type Host interface {
 	RevokePeerAuth(list []db.ExportedToken)
 	Revoked(id string)
 
-	Group() Group
-	CenterID() string
-	IsCenter() bool
-	IsMember() bool
-	LeftGroup()
 	FleetRegroup()
-	InstallGroup(cur, next Group, why string)
-	ProposeGroupLocked(cur, g Group, promote bool) (Group, error)
+	GroupChanged(oldCenter, newCenter string)
 	DRSelfFenced() bool
+	DRInstance() string
 	DRCenterInstance() string
+	EnterDRSelfFence(ctx context.Context, localTerm, observedTerm int64, observedFrom, reason string)
 	RememberDRCenterInstance(hubID, instance string)
 	CheckDRPeerHello(peerHubID string, hello Hello) error
 	ApplyDRPeerHello(l *Link) error
 
-	MeshTouch()
+	BuildRecord() *Record
 	MeshRebuild()
-	MeshPublish(force bool)
-	MeshPersist(force bool)
-	MeshRecord(from *Link, rec *Record)
+	BeginMeshPersist(onDefer func()) (end func(), ok bool)
+	MaybeSyncCenterRevocations(from *Link, rec *Record)
 	View() View
-	RecordOf(id string) *Record
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
 	// RouteMachines is the local-computer rows of the admin routing picture, with their reported paths.
@@ -127,11 +126,5 @@ type Host interface {
 	MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	MarkTunnelGraceful()
-	SetTunnelHandler(h http.Handler)
-	HasMeshMembers() bool
 	StopHandoverRetry()
-	DecodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
-	WriteBodyErr(w http.ResponseWriter, err, bad error)
-	PersistGroup(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row, self string, g Group, promote bool) (Group, error)
 }

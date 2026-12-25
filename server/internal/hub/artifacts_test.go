@@ -981,8 +981,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	center.public.mu.Lock()
 	center.public.id = "center-hub"
 	center.public.mu.Unlock()
-	center.mesh.running = true
-	center.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	center.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-hub", Term: 1})
 
 	// Publish one site on center Hub.
 	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
@@ -1037,8 +1036,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		store:  newMeshStore(),
 	})
 	member.public.id = "member-hub"
-	member.mesh.running = true
-	member.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	member.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-hub", Term: 1})
 	setAdmin(member, AdminConfig{Access: accessAny})
 	link := &peerLink{H: member, HubID: "center-hub", Ctx: ctx}
 	member.setupPeerHTTP(link)
@@ -1047,7 +1045,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		center.servePeerHTTP(rw, req)
 		return rw.Result(), nil
 	})
-	member.mesh.links = map[string]*peerLink{"center-hub": link}
+	member.peerComponent().SetLink("center-hub", link)
 	member.mesh.view.Store(&meshView{self: "member-hub", hubs: map[string]*viewHub{"center-hub": {next: "center-hub", reachable: true}}})
 	memberHandler := member.routes()
 

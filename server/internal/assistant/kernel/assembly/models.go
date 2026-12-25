@@ -59,7 +59,6 @@ type modelsPorts struct {
 	SavedEffectiveLauncher     func(ctx context.Context) (string, bool)
 	SavedLauncher              func(ctx context.Context) (string, bool)
 	SecretRefs                 func() models.LauncherSecrets
-	SendOnPick                 func(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error
 	Settings                   func(ctx context.Context) models.SettingsView
 	SettleDelay                func(ctx context.Context) time.Duration
 	SpaceDispatchDefaults      func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
@@ -265,10 +264,6 @@ func (h modelsHost) SavedLauncher(ctx context.Context) (string, bool) {
 }
 
 func (h modelsHost) SecretRefs() models.LauncherSecrets { return h.modelsPorts.SecretRefs() }
-
-func (h modelsHost) SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error {
-	return h.modelsPorts.SendOnPick(ctx, machine, sid, p, pick, lang)
-}
 
 func (h modelsHost) Settings(ctx context.Context) models.SettingsView {
 	return h.modelsPorts.Settings(ctx)

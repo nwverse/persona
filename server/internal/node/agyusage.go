@@ -399,7 +399,7 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.Apply(s)
-		n.applyAgyActivity(s, u.Turn()) // the newest landed step, as a transcript row's activity (#26900)
+		agytranscript.ApplyActivity(s, u.Turn(), n.live.agyOff.Load()) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.Model() != "" {
 			s.Model = u.Model()
 		}

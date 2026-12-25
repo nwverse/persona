@@ -178,6 +178,10 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
               onWindowChromeChange: () => () => {},
               setSurfaceStyle: () => {},
               setThemeSource: () => {},
+              onLocateInSidebar: (handler: () => void) => {
+                (window as { __personaOnLocateInSidebar?: () => void }).__personaOnLocateInSidebar = handler;
+                return () => {};
+              },
             };
           } else {
             delete (window as { personaDesktop?: unknown }).personaDesktop;

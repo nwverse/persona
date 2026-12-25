@@ -108,14 +108,12 @@ func newRelayOwnerTestEnv(t *testing.T, storeOverride busStore, payload string) 
 			},
 		},
 	})
-	h.mesh.links = map[string]*peerLink{
-		"hub-member": {
-			H:         h,
-			HubID:     "hub-member",
-			Ctx:       linkCtx,
-			Transport: transport,
-		},
-	}
+	h.peerComponent().SetLink("hub-member", &peerLink{
+		H:         h,
+		HubID:     "hub-member",
+		Ctx:       linkCtx,
+		Transport: transport,
+	})
 	env.h = h
 
 	mux := http.NewServeMux()

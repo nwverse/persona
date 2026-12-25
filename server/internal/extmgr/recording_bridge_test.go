@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -429,7 +428,7 @@ func TestRecordingCaptureTokenOnlyOnTrustedDeclaredAPI(t *testing.T) {
 func stringPointer(v string) *string { return &v }
 
 type recordingStartupCapture struct {
-	recordinghost.Capture
+	recordingwire.Capture
 	captureHostProvider
 }
 
@@ -439,7 +438,7 @@ func TestRecordingBridgesStartAndCloseWithManager(t *testing.T) {
 	capture := &recordingStartupCapture{captureHostProvider: provider}
 	manager := New(Options{
 		Dir:              shortTempDir(t),
-		RecordingCapture: func() recordinghost.Capture { return capture },
+		RecordingCapture: func() recordingwire.Capture { return capture },
 	})
 	manager.startRecordingBridges()
 	if manager.audioBridge == nil || manager.transcriptionBridge == nil || manager.sessionBridge == nil {

@@ -135,7 +135,7 @@ func (s *historySnapshotStore) PutSetting(ctx context.Context, key string, value
 func TestMeshSeenAndSnapshotRetention(t *testing.T) {
 	s := &historySnapshotStore{meshStore: newMeshStore()}
 	h := historyHub("self", s)
-	p := h.mesh.peers["other"]
+	p, _ := h.pairedWith("other")
 	meshNoError(t, s.SavePeer(t.Context(), p))
 	for i := range 64 {
 		r := &hubRecord{HubID: "other", Name: "office", Rev: int64(i), Neighbors: []recNeighbor{{HubID: "self", RTTMS: 1 + i%3}}, Endpoints: []string{"https://office.example.test"}}
@@ -144,19 +144,19 @@ func TestMeshSeenAndSnapshotRetention(t *testing.T) {
 	}
 	meshEqual(t, "peer metadata writes", s.writes, 1)
 	// R17: a removal survives a failed save and an idle retry. Pairing persists independently.
-	h.mesh.records["old"] = &hubRecord{HubID: "old"}
-	h.mesh.seenAt["old"] = time.Now().Add(-meshRecordKeep - time.Second)
-	h.mesh.seenAt["orphan"] = h.mesh.seenAt["old"]
+	expired := time.Now().Add(-meshRecordKeep - time.Second)
+	h.peerComponent().SetRecord("old", &hubRecord{HubID: "old"}, expired)
+	h.peerComponent().SetSeenAt("orphan", expired)
 	s.fail = true
 	h.meshPersist(false)
-	if !h.mesh.dirty {
+	if !h.peerComponent().Dirty() {
 		t.Fatal("failed write cleared pending snapshot")
 	}
 	s.fail = false
 	h.meshPersist(false)
 	var kept map[string]keptRecord
 	ok, err := s.Setting(t.Context(), "mesh.records", &kept)
-	if err != nil || !ok || kept["other"].Record == nil || h.mesh.records["old"] != nil || kept["old"].Record != nil || !h.mesh.seenAt["old"].IsZero() || !h.mesh.seenAt["orphan"].IsZero() {
+	if err != nil || !ok || kept["other"].Record == nil || h.recordOf("old") != nil || kept["old"].Record != nil || !h.peerComponent().SeenAt("old").IsZero() || !h.peerComponent().SeenAt("orphan").IsZero() {
 		t.Fatalf("retention after retry: %+v, err %v", kept, err)
 	}
 	if _, ok := h.pairedWith("other"); !ok {
