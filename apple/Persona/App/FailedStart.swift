@@ -83,7 +83,9 @@ final class FailedStart {
     /// doubt; the assistant restarting, say, refuses before anybody looks for the id.
     nonisolated static func mayHaveStarted(_ error: Error, before: Bool = false) -> Bool {
         if InboxHandOffModel.mayHaveGone(error) { return true } // a proxy's error without a word from the hub too
-        if let e = error as? APIError, e.code != nil || (400..<500).contains(e.status) { return before && e.status != 400 && e.status != 409 }
+        if let e = error as? APIError, e.code != nil || (400..<500).contains(e.status) {
+            return before && (e.status != 400 && e.status != 409 || e.hubCompat != nil)
+        }
         return before || error.isGap || error.isOffline || error.isTimeout
     }
 
@@ -111,13 +113,13 @@ final class FailedStart {
     /// may have gone would open a second conversation.
     nonisolated static func canGoAgain(_ m: Message, features: Set<String>) -> Bool { !m.mayHaveStarted || !features.isEmpty }
 
-    /// Whether a Resend with the old id (`op`) got an answer that the hub keeps as "unknown" and gives for the id from now on
-    /// (`Message.triedAgain`): its own 5xx or unknown receipt. The assistant restarting, a start still running, a request that
-    /// found nobody or an error from something in front of the hub are none.
+    /// Whether a Resend with the old id (`op`) got an answer about the start, which the hub may give for the id from now on
+    /// (`Message.triedAgain`), whatever its status: an unclear start comes as a 409 too. The assistant restarting, a start still
+    /// running, a caller not let in, a request that found nobody or an error from something in front of the hub are none.
     nonisolated static func triedAgain(_ error: Error, op: UUID, resending: Message?) -> Bool? {
         guard let resending, resending.op == op else { return nil }
-        guard let e = error as? APIError, e.code != nil || e.fields["delivered"] != nil, e.status >= 500 || e.code == OpReceipt.unknownCode,
-              !CodedFailure.passesBySelf(e) else { return resending.triedAgain }
+        guard let e = error as? APIError, e.code != nil || e.fields["delivered"] != nil, e.code != OpReceipt.pendingCode,
+              e.status != 401, e.status != 403, e.hubCompat == nil, !CodedFailure.passesBySelf(e) else { return resending.triedAgain }
         return true
     }
 }

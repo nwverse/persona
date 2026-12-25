@@ -93,6 +93,7 @@ struct FailedStartTests {
         #expect(FailedStart.mayHaveStarted(offline, before: true) && !FailedStart.mayHaveStarted(offline))
         #expect(!FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "launcher_missing"]), before: true))
         #expect(!FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "op_id_reused"]), before: true), "its own id is no use")
+        #expect(FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "app_too_old"]), before: true), "nobody looked for the id")
     }
 
     @Test func resendAsksTheHubOnlyWhenItMayHaveStarted() async {

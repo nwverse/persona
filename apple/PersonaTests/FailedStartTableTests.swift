@@ -13,8 +13,9 @@ struct FailedStartTableTests {
         case refused, neverArrived, started, running
         /// It started and the manager's reply got lost: a manager that finds it again under its id, and an older one that cannot.
         case inDoubt, inDoubtForGood
-        /// It started and its computer dropped: a hub before v0.21.0 says so without a word of delivery.
-        case computerDropped
+        /// It started and its computer dropped: a hub before v0.21.0 says so without a word of delivery. / Its computer answered with
+        /// an error that says nothing of delivery: a 409 whose end is not known.
+        case computerDropped, computerUnclear
         /// It started, and something in front of the hub answered with an error of its own.
         case proxyError
         /// It started, the answer got lost, and the assistant was restarting for every try after that in the same send.
@@ -54,6 +55,7 @@ struct FailedStartTableTests {
                 case "failed"?: throw Self.refusal
                 case "unknown"? where first == .inDoubtForGood: throw Self.inDoubt
                 case "unknown"? where first == .computerDropped: throw Self.dropped
+                case "unknown"? where first == .computerUnclear: throw Self.unclear
                 case "pending"?:
                     defer { askedWhileRunning = true }
                     guard askedWhileRunning else { return Data(#"{"state":"pending"}"#.utf8) }
@@ -71,13 +73,14 @@ struct FailedStartTableTests {
             case .neverArrived: break
             case .started, .proxyError, .startedThenOffline: kept[id] = "done"
             case .running: kept[id] = "pending"
-            case .inDoubt, .inDoubtForGood, .computerDropped: kept[id] = "unknown"
+            case .inDoubt, .inDoubtForGood, .computerDropped, .computerUnclear: kept[id] = "unknown"
             }
             if first != .refused, first != .neverArrived { opened.append(id) }
             switch first {
             case .refused: throw Self.refusal
             case .inDoubt, .inDoubtForGood: throw Self.inDoubt
             case .computerDropped: throw Self.dropped
+            case .computerUnclear: throw Self.unclear
             case .startedThenOffline:
                 assistantOffline = true
                 throw URLError(.timedOut)
@@ -89,6 +92,7 @@ struct FailedStartTableTests {
         static let refusal = APIError(status: 409, message: "That launcher isn't on the computer", fields: ["code": "launcher_missing"])
         static let inDoubt = APIError(status: 502, message: "The assistant restarted", fields: ["code": "assistant_in_doubt", "delivered": "unknown"])
         static let dropped = APIError(status: 502, message: "The computer didn't answer", fields: ["code": "node_unreachable"])
+        static let unclear = APIError(status: 409, message: "Writing is not allowed there", fields: ["code": "write_boundary", "delivered": "unknown"])
         static let offline = APIError(status: 503, message: "The assistant is restarting", fields: ["code": "assistant_offline"])
         static let session = Data(#"{"session":{"machine_id":"m","session_id":"new","title":"t","cwd":"/tmp/p","status":"idle","state":"idle"}}"#.utf8)
     }
@@ -117,7 +121,7 @@ struct FailedStartTableTests {
         hub.asksFail = moment == .askFails
         hub.away = moment == .away
         hub.assistantOffline = moment == .assistantOffline
-        let forGood = fate == .inDoubtForGood || fate == .computerDropped
+        let forGood = fate == .inDoubtForGood || fate == .computerDropped || fate == .computerUnclear
         var taps = 0, left: FailedStart.Message? = failed
         while let message = left, taps < 5 {
             taps += 1
