@@ -390,11 +390,8 @@ func TestUnrestrictedFullSessionStartsWithoutVisitorMark(t *testing.T) {
 
 	w.hub.vmu.Lock()
 	var send map[string]any
-	for _, candidate := range w.hub.starts {
-		if _, ok := candidate["new_session_id"]; ok {
-			send = candidate
-			break
-		}
+	if len(w.hub.guests) > 0 {
+		send = w.hub.guests[0]
 	}
 	w.hub.vmu.Unlock()
 	if send == nil {
