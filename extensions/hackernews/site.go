@@ -66,7 +66,7 @@ type reading struct {
 
 func newSite(base string) *site {
 	// The default transport, so the proxy a sandboxed extension is given still applies.
-	return &site{base: base, http: &http.Client{Timeout: 15 * time.Second}, gate: make(chan struct{}, parallel), cache: map[string]cached{}}
+	return &site{base: base, http: ext.NewSafeHTTPClient(15 * time.Second), gate: make(chan struct{}, parallel), cache: map[string]cached{}}
 }
 
 func listPath(endpoint string) string { return "/" + endpoint + ".json" }
