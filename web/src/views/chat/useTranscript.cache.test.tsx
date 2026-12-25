@@ -41,15 +41,15 @@ const item = (id: string, seq: number, text = id, role: Item["role"] = "assistan
 const saved = (patch: Partial<FeedCache> = {}): FeedCache => ({
   machineID: "m", sessionID: "main", items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")], hasMore: true, history: "v1", ...patch,
 });
-function Probe({ sid = "main", main = true, manager = "", isFollowing, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
-  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; readOnly?: boolean;
+function Probe({ sid = "main", main = true, manager = "", isFollowing, outOfView, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
+  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; outOfView?: (message: string) => boolean; readOnly?: boolean;
   updatedAt?: string; rev?: number; clearFloorSeq?: number; cachedAssistant?: boolean; cacheMain?: boolean;
   foldBackground?: boolean; timeline?: TranscriptTimelineRead; skipCacheSave?: boolean;
 }) {
   const cache = cachedAssistant ? { scope, manager, main: false }
     : cacheMain !== undefined ? { scope, manager, main: cacheMain }
     : main ? { scope, manager } : undefined;
-  shown = useTranscript("m", sid, { cache, isFollowing, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
+  shown = useTranscript("m", sid, { cache, isFollowing, outOfView, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
   renders.push({ loading: shown.loading, ids: shown.items.map((row) => row.id) });
   histories.push(shown.history);
   return <div>{shown.items.map((row) => row.text).join("|")}</div>;
@@ -241,6 +241,33 @@ describe("main conversation first-screen cache", () => {
     push({ history: "v1", items: [item("next", 141)], from_seq: 140, to_seq: 141 });
     expect(shown.items).toHaveLength(128);
     expect(shown.hasMore).toBe(true);
+  });
+
+  it("lets older turns go only whole, from the newest one that is out of view", async () => {
+    const out = new Set<string>(), asked: string[] = [];
+    render({ isFollowing: () => true, outOfView: (message) => { asked.push(message); return out.has(message); } });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    const turn = (n: number, steps: number, wake = false) => [{ ...item(`ask-${n}`, 0, "Question", "user"), ...(wake && { wake }) }, ...Array.from({ length: steps }, (_, step) => item(`step-${n}-${step}`, 0))];
+    const rows = [...turn(1, 30), ...turn(2, 60), ...turn(3, 20, true), ...turn(4, 90)].map((row, index) => ({ ...row, seq: index + 2 }));
+    push({ history: "v1", items: rows, from_seq: 1, to_seq: rows.at(-1)!.seq });
+    // No turn is out of view: nothing goes, and the scheduled check (3) is no place to start from.
+    expect(shown.items).toHaveLength(rows.length + 1);
+    expect(asked).toEqual(["ask-2", "ask-1"]);
+
+    out.add("ask-1").add("ask-2");
+    const last = rows.at(-1)!.seq;
+    push({ history: "v1", items: [item("next", last + 1, "Next", "user")], from_seq: last, to_seq: last + 1 });
+    expect(shown.items[0]!.id).toBe("ask-2");
+    expect(shown.hasMore).toBe(true);
+  });
+
+  it("cuts inside a turn of more than 2,048 items, wherever it is", async () => {
+    render({ isFollowing: () => true, outOfView: () => false });
+    await answer({ history: "v1", items: [item("ask", 1, "Question", "user")], to_seq: 1, has_more: false });
+    push({ history: "v1", items: Array.from({ length: 2047 }, (_, index) => item(`step-${index}`, index + 2)), from_seq: 1, to_seq: 2048 });
+    expect(shown.items).toHaveLength(2048);
+    push({ history: "v1", items: [item("next", 2049, "Next", "user")], from_seq: 2048, to_seq: 2049 });
+    expect(shown.items).toHaveLength(128);
   });
 
   it("keeps a reader's window when new turns first cross the limit", async () => {

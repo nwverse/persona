@@ -11,6 +11,17 @@
   differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
   sides replay.
 
+## Release older messages where nobody sees it (#41697)
+
+- A followed chat was cut to its newest 128 items at every batch. Scheduled checks are no turns, so after one or two of
+  them the cut fell inside the exchange before: its card went (it is older than the first item left) while its answer
+  stayed. The rest was often under 300 px above the view, so older pages loaded by themselves, and the next batch cut
+  them off again. The two rules were right one by one and fought each other on the screen.
+- Cut only by whole exchanges, from a message at least a view's height and those 300 px above the view (`outOfView`).
+  When there is none, keep everything: a turn of 2,000 folded steps costs no more per batch than cutting did.
+- Test it by what the reader sees: the list of rows must not change at all while the answer goes on
+  (`e2e/ui/chat-follow-window.spec.ts`).
+
 ## Take only what changed when a chat's history gets a new token (#41375)
 
 - The newest page was compared with the loaded rows as a whole, and one differing step in its last turn threw all of them

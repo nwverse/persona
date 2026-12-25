@@ -71,6 +71,8 @@ const MAX_OVERLAP_FRAMES = 64;
 const MAX_OVERLAP_ITEMS = 2048;
 const MAX_OVERLAP_BYTES = 256 * 1024;
 const FOLLOWING_WINDOW_ITEMS = 128;
+/** One turn this long is cut inside, wherever it is on the screen. */
+const FOLLOWING_LIMIT_ITEMS = 2048;
 const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 
 type RetiredPreview = { text: string; prior?: Item };
@@ -118,8 +120,11 @@ function overlapBytes(value: unknown, limit: number, depth = 0): number {
 /** Where a followed chat's window starts: about its newest 128 items, from the beginning of a turn. Nothing after an
  *  item that still needs its place is cut: a queued send, an open fold, a subagent that has not finished or whose
  *  report is in the window. The window then starts at that item's turn, so it stays one piece and an older page goes
- *  on from its start. */
-function followingWindowStart(rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>): number {
+ *  on from its start. `outOfView`: whether the turn of a message is well above what is on the screen. Only what is
+ *  goes, by whole turns: a turn cut in two loses its cards, and a short rest pages the cut part in again. */
+function followingWindowStart(
+  rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>, outOfView?: (message: string) => boolean,
+): number {
   if (rows.length <= FOLLOWING_WINDOW_ITEMS) return 0;
   const startsTurn = (row: Item) => row.kind === "text" && isUserInput(row) && !row.queued && !row.wake && !injectedOf(row);
   const lineStart = (at: number) => {
@@ -134,9 +139,11 @@ function followingWindowStart(rows: Item[], expanded: ReadonlyMap<string, { seq:
     return false;
   };
   let start = -1, turns = 0;
-  for (let at = rows.length - 1; start < 0 && at >= rows.length - FOLLOWING_WINDOW_ITEMS; at--) {
-    if (startsTurn(rows[at]) && ++turns >= 2 && rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2) start = lineStart(at);
+  const last = outOfView ? 1 : rows.length - FOLLOWING_WINDOW_ITEMS;
+  for (let at = rows.length - 1; start < 0 && at >= last; at--) {
+    if (startsTurn(rows[at]) && ++turns >= 2 && rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(rows[at].id) ?? true)) start = lineStart(at);
   }
+  if (start < 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
   if (start < 0) { // no safe turn boundary (for example one very long turn): a hard newest window
     start = rows.length - FOLLOWING_WINDOW_ITEMS;
     if (cutsExpanded(start)) return 0;
@@ -455,6 +462,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   onNewestItemsRequested?: () => void;
   onFirstItemsRead?: () => void;
   isFollowing?: () => boolean;
+  /** Whether the turn of a message is well above what is on the screen (`followingWindowStart`). */
+  outOfView?: (message: string) => boolean;
 } = {}): Transcript {
   const foldBackground = Boolean(opts.foldBackground);
   const foldKey = transcriptFoldKey(foldBackground, opts.timeline);
@@ -553,6 +562,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   itemsRef.current = items;
   const following = useRef(opts.isFollowing);
   following.current = opts.isFollowing;
+  const outOfView = useRef(opts.outOfView);
+  outOfView.current = opts.outOfView;
   const pendingInput = useRef(opts.pendingInput);
   pendingInput.current = opts.pendingInput;
   const idleRef = useRef(Boolean(opts.idle));
@@ -1096,7 +1107,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       trimAfterPush.current = false;
       if (!ready || !authoritative || partialPage || replacing.current || earlierInFlight.current || foldReads.current.size || expandedClear.current ||
           !following.current?.() || pendingGapFill || gapTimer.current !== undefined || pageHub.reading.size) return;
-      const start = followingWindowStart(rows, expanded.current);
+      const start = followingWindowStart(rows, expanded.current, outOfView.current);
       if (!start) return;
       const tail = withoutOldest(rows, start);
       const first = tail[0].seq;
