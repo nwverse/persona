@@ -101,6 +101,25 @@ for (const warm of [false, true]) test(`an older page while reading up${warm ? "
   expect(Math.abs(await place(page) - before - up)).toBeLessThanOrEqual(2);
 });
 
+for (const by of [-60, 60]) test(`a scroll of ${by} px the page has not heard of yet when the window takes over`, async ({ openApp }) => {
+  const { page, hub } = await openReading(openApp, true), asked = hub.older;
+  let go = () => {};
+  const held = new Promise<void>((resolve) => { go = resolve; });
+  await page.route(`**/sessions/${MACHINE.id}/${MAIN_ID}/items?**before_seq=**`, async (route) => { await held; await route.fallback(); });
+  await page.mouse.move(500, 300);
+  await page.mouse.wheel(0, 200 - await page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop));
+  await page.waitForTimeout(700); // near the top, with the older page on its way
+  const before = await place(page);
+  await page.evaluate((px) => {
+    addEventListener("scroll", (event) => { if (!document.querySelector("[data-virtual-transcript]")) event.stopImmediatePropagation(); }, true);
+    document.querySelector("[data-chat-scroll]")!.scrollTop += px;
+  }, by);
+  go();
+  await expect.poll(() => hub.older).toBeGreaterThan(asked);
+  await takenOver(page);
+  expect(Math.abs(await place(page) - before + by)).toBeLessThanOrEqual(2);
+});
+
 test("older pages one after another, for the search", async ({ openApp }) => {
   const { page, hub } = await openReading(openApp), before = await place(page);
   await page.locator("header").getByRole("button", { name: /more/i }).last().click();

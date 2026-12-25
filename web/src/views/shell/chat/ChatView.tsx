@@ -4922,11 +4922,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
-  // The window put the reading line back at its offset: that scroll is nobody's movement.
-  const keepAnchorsHere = useCallback(() => {
-    const top = scroller.current?.scrollTop ?? 0, reading = readingAnchor.current;
-    if (semanticAnchor.current) semanticAnchor.current.scrollTop = top;
-    if (reading) reading.contentTop = reading.offset + top;
+  // The window put the reading line back at `offset`: that scroll is nobody's movement. What the reader scrolled just
+  // before, with no event yet to tell, is in the offset, and the anchors take it over.
+  const keepAnchorsHere = useCallback((line: string, offset: number) => {
+    const top = scroller.current?.scrollTop ?? 0, reading = readingAnchor.current, semantic = semanticAnchor.current;
+    const moved = reading?.line === line ? offset - reading.offset : 0;
+    if (semantic) {
+      semantic.offset += moved;
+      semantic.scrollTop = top;
+    }
+    if (reading) {
+      reading.offset += moved;
+      reading.contentTop = reading.offset + top;
+      if (reading.block) reading.block.offset += moved;
+    }
   }, []);
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);

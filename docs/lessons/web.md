@@ -26,6 +26,7 @@
   the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
 - A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
   or the next layout takes it for reading on and gives it back.
+  What the reader scrolled just before, with no event yet to tell, has to move the anchors too, or it is given back.
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 
