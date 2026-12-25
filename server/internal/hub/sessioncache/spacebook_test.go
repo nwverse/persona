@@ -43,7 +43,7 @@ func listed(b *SpaceBook, lists ...[]proto.Session) []string {
 func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 	home := func(s *proto.Session) { s.SpaceRole = proto.SessionSpaceHome }
 	archived := func(s *proto.Session) { s.Archived = true }
-	herdr := func(s *proto.Session) { s.SpaceKind = "herdr" }
+	herdr, app := func(s *proto.Session) { s.SpaceKind = "herdr" }, func(s *proto.Session) { s.SpaceKind = "codex_app" }
 	type list = []proto.Session
 	for _, c := range []struct {
 		name  string
@@ -54,6 +54,8 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 		{"said once", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "b")}, {in("s1", "w1", "b")}, {in("s1", "w1", "b"), in("s2", "w1", "b")}}, []string{"", "a→b"}},
 		{"renamed back", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "b")}, {in("s1", "w1", "a")}}, []string{"", "a→b", "b→a"}},
 		{"one of its sessions is enough", []list{{in("s1", "w1", "a"), in("s2", "w1", "a")}, {in("s2", "w1", "b"), in("s3", "w1", "b")}}, []string{"", "a→b"}},
+		{"sessions of several kinds are in it", []list{{in("s1", "w1", "a"), with(in("s2", "w1", "a"), app)}, {with(in("s2", "w1", "b"), app), in("s1", "w1", "b")}}, []string{"", "a→b"}},
+		{"two hosts use one id", []list{{in("s1", "w1", "a"), with(in("s2", "w1", "b"), herdr)}, {with(in("s2", "w1", "b"), herdr), in("s1", "w1", "c")}}, []string{"", "a→c"}},
 		{"several at once, in the list's order", []list{{in("s1", "w1", "a"), in("s2", "w2", "b"), in("s3", "w3", "c")}, {in("s3", "w3", "z"), in("s2", "w2", "b"), in("s1", "w1", "x")}}, []string{"", "c→z a→x"}},
 
 		{"first list", []list{{in("s1", "w1", "a")}}, nil},
@@ -64,7 +66,7 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 		{"a session moved to a new workspace", []list{{in("s1", "w1", "a")}, {in("s1", "w2", "b")}}, nil},
 		{"the host gave the id to another workspace", []list{{in("s1", "w1", "a"), in("s2", "w2", "b")}, {in("s2", "w1", "b")}}, nil},
 		{"and a session of the first is opened there later", []list{{in("s1", "w1", "a"), in("s2", "w2", "b")}, {in("s2", "w1", "b")}, {in("s2", "w1", "b"), in("s1", "w1", "b")}}, nil},
-		{"the same id at another host", []list{{in("s1", "w1", "a")}, {with(in("s1", "w1", "b"), herdr)}}, nil},
+		{"a session moved to another host with that id", []list{{in("s1", "w1", "a")}, {with(in("s1", "w1", "b"), herdr)}}, nil},
 		{"another workspace still has the old name", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}}, nil},
 		{"and it stays that way when that one goes", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}, {in("s1", "w1", "fix")}}, nil},
 		{"the home space has the old name", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "b"), with(in("s2", "w0", "a"), home)}}, nil},
@@ -80,6 +82,7 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 
 		{"an empty list between", []list{{in("s1", "w1", "a")}, {}, {in("s1", "w1", "b")}}, []string{"", "", "a→b"}},
 		{"a list without that host between", []list{{in("s1", "w1", "a"), in("s2", "w2", "k")}, {in("s2", "w2", "k")}, {in("s2", "w2", "k"), in("s1", "w1", "b")}}, []string{"", "", "a→b"}},
+		{"a list with only what another app has in it between", []list{{in("s1", "w1", "a")}, {with(in("s2", "w1", "b"), app)}, {in("s1", "w1", "b"), with(in("s2", "w1", "b"), app)}}, []string{"", "", "a→b"}},
 		{"a list without its names between", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "")}, {in("s1", "", "")}, {in("s1", "w1", "b")}}, []string{"", "", "", "a→b"}},
 		{"half of it is behind", []list{{in("s1", "w1", "a"), in("s2", "w1", "a")}, {in("s1", "w1", "b"), in("s2", "w1", "a")}, {in("s1", "w1", "b")}}, []string{"", "", "a→b"}},
 		{"half of it is behind, for good", []list{{in("s1", "w1", "a"), in("s2", "w1", "a")}, {in("s1", "w1", "b"), in("s2", "w1", "a")}, {in("s2", "w1", "a"), in("s1", "w1", "b")}}, nil},
@@ -149,7 +152,7 @@ func TestSpaceBookForgetsWhatIsGone(t *testing.T) {
 	for _, c := range []struct {
 		after time.Duration
 		want  int
-	}{{spaceMemory - time.Hour, 1}, {spaceMemory + time.Hour, 0}} {
+	}{{placeMemory - time.Hour, 1}, {placeMemory + time.Hour, 0}} {
 		var b SpaceBook
 		was, without, now := []proto.Session{in("s1", "w1", "a"), in("s2", "w2", "k")}, []proto.Session{in("s2", "w2", "k")}, []proto.Session{in("s1", "w1", "b")}
 		b.Take("studio", was, bookedAt)
@@ -161,18 +164,19 @@ func TestSpaceBookForgetsWhatIsGone(t *testing.T) {
 	}
 }
 
-// Whatever the lists are: a name is given up only for one it was seen to change to, in the workspace it was of, when nobody else has either;
-// and the same list again says nothing.
+// Whatever the lists are: a name is given up only for the one a session's workspace has now, that session having been in it under the old one,
+// and only when no workspace has the old name and no other the new one. The same list again says nothing.
 func TestSpaceBookLists(t *testing.T) {
 	row := rapid.Custom(func(t *rapid.T) proto.Session {
 		s := in(rapid.SampledFrom([]string{"s1", "s2", "s3", "s4"}).Draw(t, "session"), rapid.SampledFrom([]string{"w1", "w2", "w3"}).Draw(t, "space"),
 			rapid.SampledFrom([]string{"a", "b", "c", ""}).Draw(t, "name"))
+		s.SpaceKind = rapid.SampledFrom([]string{"orca", "herdr"}).Draw(t, "kind")
 		s.Archived = rapid.IntRange(0, 9).Draw(t, "archived") == 0
 		return s
 	})
 	rapid.Check(t, func(t *rapid.T) {
 		var b SpaceBook
-		seen := map[string]bool{} // "session space name", in any list so far
+		seen := map[string]bool{} // a session, its kind, its workspace and that one's name, in any list so far
 		for i, list := range rapid.SliceOfN(rapid.SliceOfN(row, 0, 5), 1, 6).Draw(t, "lists") {
 			for _, r := range b.Take("studio", list, bookedAt.Add(time.Duration(i)*time.Second)) {
 				proof := false
@@ -186,9 +190,7 @@ func TestSpaceBookLists(t *testing.T) {
 					}
 					if s.SpaceName == r.New {
 						spaces[s.SpaceID] = true
-						for _, o := range list {
-							proof = proof || o.SpaceID == s.SpaceID && seen[fmt.Sprint(o.SessionID, s.SpaceID, r.Old)]
-						}
+						proof = proof || seen[fmt.Sprint(s.SessionID, s.SpaceKind, s.SpaceID, r.Old)]
 					}
 				}
 				if !proof || len(spaces) != 1 {
@@ -196,13 +198,7 @@ func TestSpaceBookLists(t *testing.T) {
 				}
 			}
 			for _, s := range list {
-				if !s.Archived {
-					for _, o := range list { // a workspace half behind counts with all its sessions
-						if o.SpaceID == s.SpaceID {
-							seen[fmt.Sprint(s.SessionID, s.SpaceID, o.SpaceName)] = true
-						}
-					}
-				}
+				seen[fmt.Sprint(s.SessionID, s.SpaceKind, s.SpaceID, s.SpaceName)] = seen[fmt.Sprint(s.SessionID, s.SpaceKind, s.SpaceID, s.SpaceName)] || !s.Archived
 			}
 			if again := b.Take("studio", list, bookedAt); again != nil {
 				t.Fatalf("the same list again: %v", again)

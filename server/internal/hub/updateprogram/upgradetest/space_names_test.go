@@ -245,12 +245,13 @@ func (f *spaceNamesHub) choose(name string) {
 	f.forget()
 }
 
-// spaceNamesRows is studio's list with its bot's workspace called name: two chats in it, one in another workspace, one in none.
+// spaceNamesRows is studio's list with its bot's workspace called name: two chats in it, the second in another app, one in
+// another workspace and one in none.
 func spaceNamesRows(name string) []proto.Session {
-	row := func(id, space, name string) proto.Session {
-		return proto.Session{MachineID: "studio", SessionID: id, Agent: "claude", Cwd: "/home/example/work", SpaceKind: "orca", SpaceID: space, SpaceName: name}
+	row := func(id, kind, space, name string) proto.Session {
+		return proto.Session{MachineID: "studio", SessionID: id, Agent: "claude", Cwd: "/home/example/work", SpaceKind: kind, SpaceID: space, SpaceName: name}
 	}
-	return []proto.Session{row("chat-1", "folder:w1", name), row("other", "folder:w2", "notes"), row("chat-2", "folder:w1", name), row("loose", "", "")}
+	return []proto.Session{row("chat-1", "orca", "folder:w1", name), row("other", "orca", "folder:w2", "notes"), row("chat-2", "codex_app", "folder:w1", name), row("loose", "", "", "")}
 }
 
 // Renamed at the computer, a workspace keeps its pin, its mute, the chat turned back on in it and its to-dos, and everybody hears of it

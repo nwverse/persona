@@ -5,13 +5,17 @@
 To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
 on the path that matters, an update of the hub and its computers together: the hub starts with the list the stopped one
 left, the node's first list comes before its terminal host has answered and has none of that host's sessions, and only
-the next one has the new names, all of them new compared with the list before. `sessioncache.SpaceBook` keeps each
-workspace as the last list that showed it had it, and gives that to the next hub process, for computers that are away
-too. The hub's hand-over of the lists themselves covers only computers that are online, for two minutes.
+the next one has the new names, all of them new compared with the list before. `sessioncache.SpaceBook` keeps where
+each session was in the last list that showed its workspace, and gives that to the next hub process, for computers that
+are away too. The hub's hand-over of the lists themselves covers only computers that are online, for two minutes.
 
-The workspace's id does not say that it is the same one, since a host may give an id out again; a session that was in it
-and still is does. What is kept by name cannot follow to a name that another workspace has as well: that one would be
-pinned, muted or linked with it.
+- The workspace's id does not say that it is the same one, since a host may give an id out again; a session that was in
+  it and still is does.
+- `space_kind` is what a session runs in, not a part of the workspace's identity: a folder's workspace has the Codex
+  App's and the runtimes' chats beside its terminal host's (`joinFolderSpaces`), each with its own kind. Counted by kind
+  and id, one workspace with a new name is two workspaces that share it.
+- What is kept by name cannot follow to a name that another workspace has as well: that one would be pinned, muted or
+  linked with it. Git worktrees go by their branch, so several share a name on nearly every computer.
 
 ## Every build that starts counts the guards an earlier start left (2026-12-25, #40946)
 

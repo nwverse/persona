@@ -1,7 +1,6 @@
 package sessioncache
 
 import (
-	"cmp"
 	"encoding/json"
 	"slices"
 	"sync"
@@ -11,136 +10,118 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// spaceMemory is how long a workspace that no list shows any more is remembered.
-const spaceMemory = 30 * 24 * time.Hour
+// placeMemory is how long a session is remembered in a workspace that no list shows any more.
+const placeMemory = 30 * 24 * time.Hour
 
-// SpaceBook knows every computer's workspaces as the last list that showed each of them had it: what it was called and
-// which sessions were in it. Pins, mutes and to-do links know a workspace by "machine/name", so one renamed at its
-// computer (in herdr, Orca or another host) loses them unless somebody notices: Take does, and CarryOver has them
-// carried over.
+// SpaceBook knows which workspace each computer's sessions are in, and what that was called, as the last list that showed
+// the workspace had it. Pins, mutes and to-do links know a workspace by "machine/name", so one renamed at its computer (in
+// herdr, Orca or another host) loses them unless somebody notices: Take does, and CarryOver has them carried over.
 //
 // The zero SpaceBook is empty and ready to use. As JSON it goes to the next hub process.
 type SpaceBook struct {
 	mu       sync.Mutex
-	machines map[string]*bookedMachine
+	machines map[string]*placedSessions
 	carried  chan struct{} // closed once the renames handed to CarryOver last are done; nil before any
 }
 
-type bookedMachine struct {
-	spaces map[spaceKey]*bookedSpace
-	at     map[string]*bookedSpace // the workspace of each session the last list had in one
+// placedSessions are one computer's, by id.
+type placedSessions struct {
+	at     map[string]place
+	listed int // how many of them the last list has in a workspace; the others' workspaces are not in it
 }
 
-// spaceKey is a workspace of a computer. Its id is its host's own, and another host of the computer may use it too.
-type spaceKey struct{ kind, id string }
+// place is a session's workspace. Kind is what the session runs in: a workspace (an ID) can hold sessions of several
+// kinds, and two hosts of a computer can use one ID.
+type place struct {
+	Kind string    `json:"kind,omitempty"`
+	ID   string    `json:"id"`
+	Name string    `json:"name"`
+	Home bool      `json:"home,omitempty"` // the computer's home space, which has no name people chose
+	Gone time.Time `json:"gone,omitzero"`  // since when no list shows the workspace; zero while the last one did
+}
 
-type bookedSpace struct {
-	key      spaceKey
-	name     string
-	sessions []string
-	home     bool      // the computer's home space, which has no name people chose
-	gone     time.Time // since when no list shows it; zero while the last one did
+// placeOf is false for a row that names no workspace, and for an archived one, which says where its session was then.
+func placeOf(row *proto.Session) (place, bool) {
+	return place{Kind: row.SpaceKind, ID: row.SpaceID, Name: row.SpaceName, Home: row.SpaceRole == proto.SessionSpaceHome},
+		row.SpaceID != "" && row.SpaceName != "" && !row.Archived
 }
 
 // Take keeps machine's new list and says which of its workspaces were renamed since the last list that showed them, in
 // the list's order.
 //
-// A workspace was renamed when it has another name than it had, a session that was in it still is, and no workspace of
-// the list has the old name. Its id alone proves nothing, as a host may give it to another workspace. When another
-// workspace has the new name as well it is not said to be renamed: what people chose for this one would be the other
-// one's too. A list that does not show the workspace changes nothing: its host may not have answered since the node
-// started.
-func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) []assistantwire.TodoSpaceRenamed {
+// A workspace was renamed when a session is in it, by its id, now as then but under another name, and no workspace of the
+// list has the old name. The id alone proves nothing, as a host may give it to another workspace. When another workspace
+// has the new name as well it is not said to be renamed: what people chose for this one would be the other one's too. A
+// list that does not show the workspace changes nothing: its host may not have answered since the node started.
+func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (renamed []assistantwire.TodoSpaceRenamed) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	m := b.machines[machine]
-	if m == nil {
-		if b.machines == nil {
-			b.machines = map[string]*bookedMachine{}
-		}
-		m = &bookedMachine{spaces: map[spaceKey]*bookedSpace{}}
-		b.machines[machine] = m
-	}
-	if m.holds(list) {
+	last := b.machines[machine]
+	if last == nil {
+		last = &placedSessions{}
+	} else if last.holds(list) {
 		return nil // as nearly every list
 	}
-	for key, was := range m.spaces {
-		if was.gone.IsZero() {
-			was.gone = now // unless the list shows it (below)
-		} else if now.Sub(was.gone) > spaceMemory {
-			delete(m.spaces, key)
-		}
-	}
-	m.at = make(map[string]*bookedSpace, len(list))
-	spaces, names, named := listedSpaces(list)
-	var renamed []assistantwire.TodoSpaceRenamed
-	for i, s := range spaces {
-		for _, id := range s.sessions {
-			m.at[id] = s
-		}
-		if s.home {
+	next := placedSessions{at: make(map[string]place, len(list))}
+	names, spaces := map[string][]string{}, map[string][]string{} // the names of each workspace, the workspaces of each name
+	shown := map[place]bool{}                                     // the workspaces by Kind and ID alone
+	for i := range list {                                         // by index: a range value copies every (large) session it passes
+		p, ok := placeOf(&list[i])
+		if !ok {
 			continue
 		}
-		if was := m.spaces[s.key]; was != nil {
-			if slices.Contains(names[i], was.name) {
-				s.name = was.name // part of what the node lists is behind: not renamed until nothing has the old name
-			}
-			if s.name != was.name && named[was.name] == 0 && named[s.name] == 1 &&
-				slices.ContainsFunc(s.sessions, func(id string) bool { return slices.Contains(was.sessions, id) }) {
-				renamed = append(renamed, assistantwire.TodoSpaceRenamed{MachineID: machine, Old: was.name, New: s.name})
+		shown[place{Kind: p.Kind, ID: p.ID}] = true
+		if !slices.Contains(names[p.ID], p.Name) {
+			names[p.ID], spaces[p.Name] = append(names[p.ID], p.Name), append(spaces[p.Name], p.ID)
+		}
+	}
+	for i := range list {
+		id := list[i].SessionID
+		p, ok := placeOf(&list[i])
+		if !ok {
+			continue
+		}
+		if was := last.at[id]; was.ID == p.ID && was.Kind == p.Kind && was.Name != p.Name && !was.Home && !p.Home {
+			r := assistantwire.TodoSpaceRenamed{MachineID: machine, Old: was.Name, New: p.Name}
+			if slices.Contains(names[p.ID], was.Name) {
+				p.Name = was.Name // part of what the node lists is behind: not renamed until nothing in it has the old name
+			} else if len(spaces[r.Old]) == 0 && len(spaces[r.New]) == 1 && !slices.Contains(renamed, r) {
+				renamed = append(renamed, r)
 			}
 		}
-		m.spaces[s.key] = s
+		next.at[id] = p
 	}
+	next.listed = len(next.at)
+	for id, was := range last.at {
+		if _, listed := next.at[id]; listed || shown[place{Kind: was.Kind, ID: was.ID}] {
+			continue // the list says where it is, or that it is not where it was
+		}
+		if was.Gone.IsZero() {
+			was.Gone = now
+		}
+		if now.Sub(was.Gone) <= placeMemory {
+			next.at[id] = was
+		}
+	}
+	if b.machines == nil {
+		b.machines = map[string]*placedSessions{}
+	}
+	b.machines[machine] = &next
 	return renamed
 }
 
-// inSpace: row says which workspace its session is in. An archived one says which it was in when it was archived.
-func inSpace(row *proto.Session) bool {
-	return row.SpaceID != "" && row.SpaceName != "" && !row.Archived
-}
-
-// holds: every session of list is in the workspace the last list had it in, under the same name, and none is new or gone.
-func (m *bookedMachine) holds(list []proto.Session) bool {
+// holds: list has the sessions of the last one that are in a workspace, each where it was.
+func (s *placedSessions) holds(list []proto.Session) bool {
 	n := 0
-	for i := range list { // by index: a range value copies every (large) session it passes
-		row := &list[i]
-		if !inSpace(row) {
-			continue
-		}
-		s := m.at[row.SessionID]
-		if s == nil || s.name != row.SpaceName || s.key.id != row.SpaceID || s.key.kind != row.SpaceKind || s.home != (row.SpaceRole == proto.SessionSpaceHome) {
-			return false
-		}
-		n++
-	}
-	return n == len(m.at)
-}
-
-// listedSpaces are the workspaces list shows, in its order, each with the names its sessions give it (more than one while
-// some of them are behind; the first is its name), and how many workspaces go by each name.
-func listedSpaces(list []proto.Session) (spaces []*bookedSpace, names [][]string, named map[string]int) {
-	at, named := map[spaceKey]int{}, map[string]int{}
 	for i := range list {
-		row := &list[i]
-		if !inSpace(row) {
-			continue
-		}
-		key := spaceKey{row.SpaceKind, row.SpaceID}
-		n, ok := at[key]
-		if !ok {
-			n = len(spaces)
-			at[key] = n
-			spaces = append(spaces, &bookedSpace{key: key, name: row.SpaceName, home: row.SpaceRole == proto.SessionSpaceHome})
-			names = append(names, nil)
-		}
-		spaces[n].sessions = append(spaces[n].sessions, row.SessionID)
-		if !slices.Contains(names[n], row.SpaceName) {
-			names[n] = append(names[n], row.SpaceName)
-			named[row.SpaceName]++
+		if p, ok := placeOf(&list[i]); ok {
+			if s.at[list[i].SessionID] != p {
+				return false
+			}
+			n++
 		}
 	}
-	return spaces, names, named
+	return n == s.listed
 }
 
 // CarryOver calls carry for each of renamed, off the caller's goroutine and after those of the calls before. One that
@@ -183,48 +164,28 @@ func SpaceNameOf(list []proto.Session, id string) string {
 	return inWorkspace
 }
 
-// spaceRecord is a workspace of the book as JSON.
-type spaceRecord struct {
-	Kind     string    `json:"kind,omitempty"`
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Sessions []string  `json:"sessions"`
-	Gone     time.Time `json:"gone,omitzero"`
-}
-
-// MarshalJSON is the book by computer.
+// MarshalJSON is each computer's sessions by id, with their places.
 func (b *SpaceBook) MarshalJSON() ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make(map[string][]spaceRecord, len(b.machines))
-	for machine, m := range b.machines {
-		records := make([]spaceRecord, 0, len(m.spaces))
-		for key, s := range m.spaces {
-			records = append(records, spaceRecord{Kind: key.kind, ID: key.id, Name: s.name, Sessions: s.sessions, Gone: s.gone})
-		}
-		slices.SortFunc(records, func(a, b spaceRecord) int { return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID)) })
-		out[machine] = records
+	out := make(map[string]map[string]place, len(b.machines))
+	for machine, s := range b.machines {
+		out[machine] = s.at
 	}
 	return json.Marshal(out)
 }
 
 // UnmarshalJSON takes up what MarshalJSON wrote. The book stays as it is when raw does not read.
 func (b *SpaceBook) UnmarshalJSON(raw []byte) error {
-	var in map[string][]spaceRecord
+	var in map[string]map[string]place
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return err
 	}
-	machines := make(map[string]*bookedMachine, len(in))
-	for machine, records := range in {
-		m := &bookedMachine{spaces: make(map[spaceKey]*bookedSpace, len(records))}
-		for _, r := range records {
-			key := spaceKey{r.Kind, r.ID}
-			m.spaces[key] = &bookedSpace{key: key, name: r.Name, sessions: r.Sessions, gone: r.Gone}
-		}
-		machines[machine] = m
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.machines = machines
+	b.machines = make(map[string]*placedSessions, len(in))
+	for machine, at := range in {
+		b.machines[machine] = &placedSessions{at: at}
+	}
 	return nil
 }
