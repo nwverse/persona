@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.11.0 - 2026-12-25
+
+- Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.
+
 ## 0.10.1 - 2026-12-25
 
 - Include the indexed topic lookup and guarded inbox settlement from 0.9.8 in the visitor release.

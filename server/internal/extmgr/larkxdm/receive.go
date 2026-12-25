@@ -18,6 +18,8 @@ import (
 func parseConfig(raw json.RawMessage) config {
 	var in struct {
 		guestPolicy
+		People        ruleRows      `json:"guest_sender_rules"`
+		Rooms         ruleRows      `json:"guest_group_rules"`
 		Enabled       bool          `json:"guest_dm_enabled"`
 		Mode          string        `json:"guest_dm_mode"`
 		Senders       []string      `json:"guest_dm_allowed_senders"`
@@ -54,6 +56,10 @@ func parseConfig(raw json.RawMessage) config {
 		guestPrompt: strings.TrimSpace(in.GuestPrompt),
 		holdNotice:  strings.TrimSpace(in.HoldNotice), hourly: in.Hourly, daily: in.Daily,
 		questionMax: in.QuestionMax, answerMax: in.AnswerMax, idleHours: in.IdleHours}
+	if !c.rules.load(in.People, in.Rooms) ||
+		(c.rules.active() && (len(in.Senders) > 32 || !validIDs(in.Chats) || !validIDs(in.Excluded) || !validIDs(in.Groups) || !slices.Contains([]string{"", "off", "allowlist", "all_except"}, in.Scope))) {
+		return config{mode: modeOff}
+	}
 	for _, id := range in.Senders {
 		if id = strings.TrimSpace(id); id != "" {
 			c.senders[id] = true
@@ -155,7 +161,18 @@ func (p guestPolicy) groupAllowed(chat string) bool {
 	return false
 }
 
+func (c config) forMessage(m message) config {
+	if m.Guest == nil {
+		return c
+	}
+	return c.resolve(m.Guest.SenderID, m.ChatID, m.ChatKind == string(channel.ChatKindGroup))
+}
+
 func admission(c config, m message) string {
+	return c.forMessage(m).validate(m)
+}
+
+func (c config) validate(m message) string {
 	if !c.enabled || c.mode == "" || c.mode == modeOff {
 		return "off"
 	}
@@ -167,11 +184,14 @@ func admission(c config, m message) string {
 		return "not_guest_dm"
 	}
 	g := m.Guest
+	if g.Version == 3 && !c.rules.active() {
+		return "bad_descriptor"
+	}
 	if group {
-		if g.Version != 2 || g.Trigger != "mention" || strings.TrimSpace(m.TopicRoot) != m.TopicRoot || m.TopicRoot == "" || m.TopicRoot == "0" || len(m.TopicRoot) > 256 || strings.ContainsAny(m.TopicRoot, ":\r\n") {
+		if (g.Version != 2 && g.Version != 3) || g.Trigger != "mention" || strings.TrimSpace(m.TopicRoot) != m.TopicRoot || m.TopicRoot == "" || m.TopicRoot == "0" || len(m.TopicRoot) > 256 || strings.ContainsAny(m.TopicRoot, ":\r\n") {
 			return "bad_descriptor"
 		}
-	} else if (g.Version != guestVersion && g.Version != 2) || (g.Trigger != "agent" && g.Trigger != "mention" && !(g.Version == 2 && c.policy.Plain && g.Trigger == "plain")) {
+	} else if (g.Version != guestVersion && g.Version != 2 && g.Version != 3) || (g.Trigger != "agent" && g.Trigger != "mention" && !(g.Version >= 2 && c.policy.Plain && g.Trigger == "plain")) {
 		return "bad_descriptor"
 	}
 	if m.ID == "" || g.RequestID != m.ID || g.ChatID != m.ChatID || m.ChatID == "" || g.SenderID == "" || g.SenderID == "me" {
@@ -284,9 +304,9 @@ func (s *Service) HourlyCount(key string) int {
 	return len(s.hours[key])
 }
 
-// A v2 refusal must not open the connector's local answer guard.
+// A guarded refusal must not open the connector's local answer guard.
 func (m message) refused() error {
-	if m.Guest != nil && m.Guest.Version == 2 {
+	if m.Guest != nil && m.Guest.Version >= 2 {
 		return &rpc.Error{Code: assistantwire.CodeGuestIgnored, Message: "not_admitted"}
 	}
 	return nil
@@ -299,8 +319,8 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return true, err
 	}
-	cfg := parseConfig(h.ConfigRaw())
-	if why := admission(cfg, m); why != "" {
+	cfg := parseConfig(h.ConfigRaw()).forMessage(m)
+	if why := cfg.validate(m); why != "" {
 		if why != "off" && why != "sender_not_allowed" && why != "not_guest_dm" {
 			h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		}
