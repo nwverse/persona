@@ -10,9 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func coordinatorSession(_ string) (proto.Session, bool) {
-	return proto.Session{SessionID: "s1", Assistant: true}, true
-}
+func coordinatorSession(sid string) bool { return sid == "s1" }
 
 func coordinatorCall() ManagerCall {
 	return func(_ context.Context, req assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
@@ -27,7 +25,7 @@ func coordinatorCall() ManagerCall {
 func newTestCoordinator(t *testing.T, node NodeCall) (*ReplyCoordinator, *[]json.RawMessage) {
 	t.Helper()
 	var sent []json.RawMessage
-	c := NewReplyCoordinator("box",
+	c := NewReplyCoordinator("box", coordinatorSession,
 		func(string, string) string { return "manager" },
 		func(string) ManagerCall { return coordinatorCall() },
 		func(string, string) bool { return true },
@@ -42,14 +40,14 @@ func newTestCoordinator(t *testing.T, node NodeCall) (*ReplyCoordinator, *[]json
 
 func TestReplyCoordinatorIncrementalAndRefresh(t *testing.T) {
 	c, sent := newTestCoordinator(t, nil)
-	c.Record(coordinatorSession, "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+	c.Record("s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
 
-	got := c.MarkIncremental(t.Context(), coordinatorSession, "s1", []proto.Item{pendingPlaceholder()}, "")
+	got := c.MarkIncremental(t.Context(), "s1", []proto.Item{pendingPlaceholder()}, "")
 	if len(got) != 1 || got[0].Kind != proto.KindNotice {
 		t.Fatalf("incremental=%+v", got)
 	}
 
-	c.Record(coordinatorSession, "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+	c.Record("s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
 	c.Refresh(t.Context(), "s1", "u1#0")
 	if len(*sent) != 1 {
 		t.Fatalf("frames=%d, want one", len(*sent))
@@ -58,8 +56,8 @@ func TestReplyCoordinatorIncrementalAndRefresh(t *testing.T) {
 
 func TestReplyCoordinatorEmptyDeltaUsesRegisteredOwner(t *testing.T) {
 	c, _ := newTestCoordinator(t, nil)
-	c.Record(coordinatorSession, "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
-	got := c.MarkIncremental(t.Context(), coordinatorSession, "s1", nil, "")
+	c.Record("s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+	got := c.MarkIncremental(t.Context(), "s1", nil, "")
 	if len(got) != 1 || got[0].ID != "a1#0" || got[0].Kind != proto.KindNotice {
 		t.Fatalf("items=%+v", got)
 	}
@@ -76,7 +74,7 @@ func TestReplyCoordinatorDeclaredIDResolvesOwner(t *testing.T) {
 		return nil
 	}
 	c, _ := newTestCoordinator(t, node)
-	got := c.MarkIncremental(t.Context(), coordinatorSession, "s1", nil, "a1#0")
+	got := c.MarkIncremental(t.Context(), "s1", nil, "a1#0")
 	if nodeCalls != 1 || len(got) != 1 || got[0].Kind != proto.KindNotice {
 		t.Fatalf("nodeCalls=%d items=%+v", nodeCalls, got)
 	}

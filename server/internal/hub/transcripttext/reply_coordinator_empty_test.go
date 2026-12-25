@@ -11,7 +11,7 @@ import (
 
 func TestReplyCoordinatorEmptyDeltaWithoutCandidateMakesNoCall(t *testing.T) {
 	calls := 0
-	c := NewReplyCoordinator("box", func(string, string) string { return "manager" },
+	c := NewReplyCoordinator("box", coordinatorSession, func(string, string) string { return "manager" },
 		func(string) ManagerCall {
 			return func(context.Context, assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
 				calls++
@@ -22,7 +22,7 @@ func TestReplyCoordinatorEmptyDeltaWithoutCandidateMakesNoCall(t *testing.T) {
 			}
 		}, func(string, string) bool { return true }, nil, func(json.RawMessage) {},
 		func(string, proto.Item) (json.RawMessage, error) { return []byte(`{}`), nil })
-	got := c.MarkIncremental(t.Context(), coordinatorSession, "s1", nil, "")
+	got := c.MarkIncremental(t.Context(), "s1", nil, "")
 	if calls != 0 || len(got) != 0 {
 		t.Fatalf("calls=%d items=%+v", calls, got)
 	}

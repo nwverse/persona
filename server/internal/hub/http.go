@@ -724,7 +724,6 @@ func (h *Hub) refreshSettledReplyProjection(sid, ownerID string) {
 }
 
 // sessionItems serves lazy images only when requested.
-
 func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	q, queryErr := url.ParseQuery(r.URL.RawQuery)
 	if h.sessionNavigation(w, r, m, q, queryErr) {
@@ -823,13 +822,10 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	latestPage := !q.Has("after_seq") && atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
 	rows := res.Items()
-	if latestPage || q.Has("after_seq") {
-		m.replyPending.Record(m.session, sid, rows)
-	}
 	if latestPage {
-		rows = m.replyPending.MarkLatest(r.Context(), m.session, sid, rows)
+		rows = m.replyPending.MarkLatest(r.Context(), sid, rows)
 	} else if q.Has("after_seq") {
-		rows = m.replyPending.MarkIncremental(r.Context(), m.session, sid, rows, q.Get("pending_reply"))
+		rows = m.replyPending.MarkIncremental(r.Context(), sid, rows, q.Get("pending_reply"))
 	}
 	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
@@ -2824,13 +2820,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		}
 		latestPage := page == 0 && since == 0
 		items := res.Items()
-		if latestPage || since > 0 {
-			m.replyPending.Record(m.session, sid, items)
-		}
 		if latestPage {
-			items = m.replyPending.MarkLatest(ctx, m.session, sid, items)
+			items = m.replyPending.MarkLatest(ctx, sid, items)
 		} else if since > 0 {
-			items = m.replyPending.MarkIncremental(ctx, m.session, sid, items, pendingReply)
+			items = m.replyPending.MarkIncremental(ctx, sid, items, pendingReply)
 		}
 		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {

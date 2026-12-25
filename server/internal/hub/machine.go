@@ -192,7 +192,10 @@ func (m *Machine) ownerOrCarrier() string {
 func newMachine(h *Hub, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, hub: h, watchers: map[string]int{}, lastSeq: map[string]int{}, lastHistory: map[string]string{}}
 	m.replyPending = transcripttext.NewReplyCoordinator(cfg.ID,
-		func(mid, sid string) string { return h.sessionOwner(mid, sid) },
+		func(sid string) bool {
+			row, ok := m.session(sid)
+			return ok && m.isAssistant(row)
+		}, h.sessionOwner,
 		func(id string) transcripttext.ManagerCall { return transcripttext.Caller(h.managerCaller(id)) },
 		func(mid, sid string) bool {
 			h.mu.Lock()
@@ -893,9 +896,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		m.mu.Unlock()
 		row, listed := m.session(p.SessionID)
-		if listed && row.Assistant && row.PaneID == "" {
-			m.replyPending.Record(m.session, p.SessionID, p.Items)
-		}
+		m.replyPending.Record(p.SessionID, p.Items)
 		m.hub.sessionCache.ApplyPushFrame(sessioncache.NewKey(m.cfg.ID, p.SessionID),
 			sessioncache.NewSession(listed, listed && row.Assistant && row.PaneID == "",
 				m.conversationDeleted(p.SessionID) || listed && row.IsDeleted(), row.Rev),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,7 +15,7 @@ func pendingOwner() proto.Item {
 }
 
 func pendingPlaceholder() proto.Item {
-	return proto.Item{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+	return proto.Item{ID: "a1#0", Seq: 2, TS: time.Unix(1700000000, 0).UTC(), Role: "assistant", Kind: proto.KindText,
 		Text: "No response requested.", RuntimePlaceholder: true}
 }
 
@@ -42,16 +43,16 @@ func TestReplyPlaceholderStateEmptyDeltaAppendsCachedUpdate(t *testing.T) {
 	state := NewReplyPlaceholderState()
 	state.Record("box", "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
 	got := MarkIncremental(t.Context(), state, "box", "s1", nil, "", pendingCall(), nil)
-	if len(got) != 1 || got[0].ID != "a1#0" || got[0].Kind != proto.KindNotice {
+	if len(got) != 1 || got[0].ID != "a1#0" || got[0].Kind != proto.KindNotice ||
+		got[0].Seq != pendingPlaceholder().Seq || got[0].TS != pendingPlaceholder().TS {
 		t.Fatalf("got=%+v, want one cached placeholder update", got)
 	}
 }
 
 func TestReplyPlaceholderStateDeclaredIDResolvesOwner(t *testing.T) {
 	state := NewReplyPlaceholderState()
-	read := func(context.Context, string, string) (proto.Item, bool) {
+	read := func(context.Context, string) {
 		state.Record("box", "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
-		return state.Owner("box", "s1", "a1#0")
 	}
 	got := MarkIncremental(t.Context(), state, "box", "s1", nil, "a1#0", pendingCall(), read)
 	if len(got) != 1 || got[0].Kind != proto.KindNotice {

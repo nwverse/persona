@@ -15,9 +15,8 @@ type ReplyPlaceholderState struct {
 }
 
 type replyPlaceholder struct {
-	itemID string
-	seq    int
-	owner  proto.Item
+	item  proto.Item
+	owner proto.Item
 }
 
 func NewReplyPlaceholderState() *ReplyPlaceholderState {
@@ -48,7 +47,7 @@ func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []prot
 			continue
 		}
 		s.mu.Lock()
-		s.byKey[key] = replyPlaceholder{itemID: it.ID, seq: it.Seq, owner: owner}
+		s.byKey[key] = replyPlaceholder{item: it, owner: owner}
 		s.mu.Unlock()
 		found = true
 	}
@@ -59,25 +58,12 @@ func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []prot
 	defer s.mu.Unlock()
 	if old, ok := s.byKey[key]; ok {
 		for _, it := range items {
-			if it.Seq > old.seq {
+			if it.Seq > old.item.Seq {
 				delete(s.byKey, key)
 				break
 			}
 		}
 	}
-}
-
-func (s *ReplyPlaceholderState) Owner(machineID, sessionID, itemID string) (proto.Item, bool) {
-	if s == nil || itemID == "" {
-		return proto.Item{}, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, ok := s.byKey[[2]string{machineID, sessionID}]
-	if !ok || p.itemID != itemID {
-		return proto.Item{}, false
-	}
-	return p.owner, true
 }
 
 func (s *ReplyPlaceholderState) Latest(machineID, sessionID string) (replyPlaceholder, bool) {
@@ -95,7 +81,7 @@ func (s *ReplyPlaceholderState) LatestID(machineID, sessionID string) string {
 	if !ok {
 		return ""
 	}
-	return p.itemID
+	return p.item.ID
 }
 
 func (s *ReplyPlaceholderState) Remove(machineID, sessionID, itemID string) {
@@ -105,13 +91,13 @@ func (s *ReplyPlaceholderState) Remove(machineID, sessionID, itemID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := [2]string{machineID, sessionID}
-	if p, ok := s.byKey[key]; ok && p.itemID == itemID {
+	if p, ok := s.byKey[key]; ok && p.item.ID == itemID {
 		delete(s.byKey, key)
 	}
 }
 
-// LatestPageOwner resolves a declared placeholder owner from one authoritative latest-turn page.
-type LatestPageOwner func(ctx context.Context, sessionID, itemID string) (proto.Item, bool)
+// ReadLatest records pending replies from one authoritative latest-turn page.
+type ReadLatest func(ctx context.Context, sessionID string)
 
 // MarkIncremental settles placeholders in an incremental batch and can answer an empty cached reopen from the
 // remembered candidate or a client declaration.
@@ -122,25 +108,27 @@ func MarkIncremental(
 	rows []proto.Item,
 	pendingID string,
 	call ManagerCall,
-	readLatest LatestPageOwner,
+	readLatest ReadLatest,
 ) []proto.Item {
 	if state == nil || call == nil {
 		return rows
 	}
-	declaredOwner := proto.Item{}
-	declaredOK := false
-	declaredTried := false
-	if pendingID != "" {
-		declaredOwner, declaredOK = state.Owner(machineID, sessionID, pendingID)
-		if !declaredOK && readLatest != nil {
-			declaredTried = true
-			declaredOwner, declaredOK = readLatest(ctx, sessionID, pendingID)
+	// Resolve the item and its owner together, even after the hub loses its index.
+	read := false
+	resolve := func(id string) (replyPlaceholder, bool) {
+		p, ok := state.Latest(machineID, sessionID)
+		if id == "" {
+			return p, ok
 		}
+		if (!ok || p.item.ID != id) && !read && readLatest != nil {
+			read = true
+			readLatest(ctx, sessionID)
+			p, ok = state.Latest(machineID, sessionID)
+		}
+		return p, ok && p.item.ID == id
 	}
 
-	changed := false
 	sawPlaceholder := false
-	ownerResolved := false
 	out := append([]proto.Item(nil), rows...)
 	for i := range out {
 		it := out[i]
@@ -148,80 +136,36 @@ func MarkIncremental(
 			continue
 		}
 		sawPlaceholder = true
-		owner, ok := state.Owner(machineID, sessionID, it.ID)
-		if !ok && !ownerResolved && readLatest != nil {
-			ownerResolved = true
-			if resolved, found := readLatest(ctx, sessionID, it.ID); found {
-				owner, ok = resolved, true
-			}
-		}
+		pending, ok := resolve(it.ID)
 		if !ok {
 			continue
 		}
-		marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, it, owner, call)
+		marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, it, pending.owner, call)
 		if !settled {
 			continue
 		}
 		out[i] = marked
-		changed = true
 		state.Remove(machineID, sessionID, it.ID)
 	}
-	if changed || sawPlaceholder {
+	if sawPlaceholder {
 		// A row already present in this batch is updated in place. An unresolved or unknown owner must not be
 		// appended as a second item with the same ID.
 		return out
 	}
 
-	candidateID := pendingID
-	var owner proto.Item
-	ok := false
-	if candidateID != "" {
-		if candidateID == pendingID && declaredOK {
-			owner, ok = declaredOwner, true
-		} else {
-			owner, ok = state.Owner(machineID, sessionID, candidateID)
-			if !ok && readLatest != nil && !(candidateID == pendingID && declaredTried) {
-				owner, ok = readLatest(ctx, sessionID, candidateID)
-			}
-		}
-	} else {
-		var candidate replyPlaceholder
-		candidate, ok = state.Latest(machineID, sessionID)
-		if ok {
-			owner = candidate.owner
-			candidateID = candidate.itemID
-		}
-	}
-	if !ok || candidateSuperseded(state, machineID, sessionID, candidateID, rows) {
+	candidate, ok := resolve(pendingID)
+	if !ok || candidate.item.ID == "" {
 		return rows
 	}
-	marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, placeholderItem(candidateID), owner, call)
+	for _, it := range rows {
+		if it.ID == candidate.item.ID || it.Seq > candidate.item.Seq {
+			return rows
+		}
+	}
+	marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, candidate.item, candidate.owner, call)
 	if !settled {
 		return rows
 	}
-	state.Remove(machineID, sessionID, candidateID)
+	state.Remove(machineID, sessionID, candidate.item.ID)
 	return append(out, marked)
-}
-
-func candidateSuperseded(state *ReplyPlaceholderState, machineID, sessionID, itemID string, rows []proto.Item) bool {
-	if state == nil || itemID == "" || len(rows) == 0 {
-		return false
-	}
-	candidate, ok := state.Latest(machineID, sessionID)
-	if !ok || candidate.itemID != itemID {
-		return false
-	}
-	for _, it := range rows {
-		if it.Seq > candidate.seq && it.ID != itemID {
-			return true
-		}
-	}
-	return false
-}
-
-func placeholderItem(id string) proto.Item {
-	return proto.Item{
-		ID: id, Role: "assistant", Kind: proto.KindText,
-		Text: "No response requested.", RuntimePlaceholder: true,
-	}
 }
