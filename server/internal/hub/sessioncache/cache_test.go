@@ -207,6 +207,21 @@ func TestAfterSeqLinesWrittenAgainLeaveNoHole(t *testing.T) {
 	}
 }
 
+// The same of a pushed frame.
+func TestPushedLinesWrittenAgainLeaveNoHole(t *testing.T) {
+	var c Cache
+	k, s := keyOf("m", "s"), Session{listed: true, rev: 2}
+	c.Store(k, s, Query{limit: 2}, Page{items: []proto.Item{assistantItem(99, "a"), assistantItem(100, "building")}, hasMore: true, span: Span{history: "h", toSeq: ptr(100)}})
+	c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(100), toSeq: ptr(103)}, false, []proto.Item{assistantItem(40, "far"), assistantItem(100, "built"), assistantItem(103, "b")})
+	got, ok := c.Lookup(k, s, Query{limit: 3})
+	if !ok || len(got.Items()) != 3 || got.Items()[0].Seq != 99 || got.Items()[1].Text != "built" || got.Items()[2].Seq != 103 {
+		t.Fatalf("served %v: %+v", ok, got.Items())
+	}
+	if _, ok := c.Lookup(k, s, Query{limit: 4}); ok {
+		t.Fatal("a page that goes back past what the cache has came from it")
+	}
+}
+
 func TestPushWriteThroughAndRewriteInvalidation(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")

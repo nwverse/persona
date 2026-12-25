@@ -42,8 +42,8 @@ func (r *chatRecord) before(place, limit int) ([]proto.Item, bool) {
 	return all[start:], start > 0
 }
 
-// Whatever pages of a chat the cache was given, from its end or on from any place, and however often lines were written
-// again in between, a page it serves is the page the computer itself would give: every line of it, as it is now, with
+// Whatever the cache was given of a chat, pages from its end or on from any place and pushes, and however often lines were
+// written again in between, a page it serves is the page the computer itself would give: every line of it, as it is now, with
 // none left out between two others.
 func TestRapidServedPagesAreInOnePiece(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
@@ -70,6 +70,29 @@ func TestRapidServedPagesAreInOnePiece(t *testing.T) {
 				t.Fatalf("%+v\n served %q\nthe chat has %q", q, lines(got), lines(want))
 			}
 		}
+		// asked: an app, or somebody through the hub's API, asks for pages before the chat goes on.
+		asked := func(t *rapid.T) {
+			for range 3 {
+				q := Query{limit: rapid.IntRange(1, 8).Draw(t, "limit")}
+				place := r.events + 1
+				if r.events > 0 && rapid.Bool().Draw(t, "an older one") {
+					q.beforeSeq = rapid.IntRange(1, r.events+1).Draw(t, "before")
+					place = q.beforeSeq
+				}
+				got, ok := c.Lookup(k, session(), q)
+				if !ok {
+					continue
+				}
+				want, more := r.before(place, q.limit)
+				if same(t, q, got.Items(), want); more && !got.HasMore() {
+					t.Fatalf("%+v: served as the chat's start, with lines before it", q)
+				}
+			}
+			q := Query{after: true, afterSeq: rapid.IntRange(0, r.events).Draw(t, "after")}
+			if got, ok := c.Lookup(k, session(), q); ok {
+				same(t, q, got.Items(), r.items(func(l recordLine) bool { return l.last > q.afterSeq }))
+			}
+		}
 		t.Repeat(map[string]func(*rapid.T){
 			"the chat goes on": func(t *rapid.T) {
 				for range rapid.IntRange(1, 4).Draw(t, "events") {
@@ -86,6 +109,7 @@ func TestRapidServedPagesAreInOnePiece(t *testing.T) {
 				q := Query{limit: rapid.IntRange(1, 6).Draw(t, "limit")}
 				items, more := r.before(r.events+1, q.limit)
 				c.Store(k, session(), q, page(items, more))
+				asked(t)
 			},
 			"what happened since is read": func(t *rapid.T) {
 				q := Query{after: true, afterSeq: rapid.IntRange(0, r.events).Draw(t, "after")}
@@ -94,30 +118,17 @@ func TestRapidServedPagesAreInOnePiece(t *testing.T) {
 				p := page(items, false)
 				p.span.fromSeq = ptr(q.afterSeq)
 				c.Store(k, session(), q, p)
+				asked(t)
 			},
-			"a page is asked for": func(t *rapid.T) {
-				q := Query{limit: rapid.IntRange(1, 8).Draw(t, "limit")}
-				place := r.events + 1
-				if r.events > 0 && rapid.Bool().Draw(t, "an older one") {
-					q.beforeSeq = rapid.IntRange(1, r.events+1).Draw(t, "before")
-					place = q.beforeSeq
+			"what happened since is pushed": func(t *rapid.T) {
+				from := rapid.IntRange(0, r.events).Draw(t, "after")
+				var committed *int
+				if again {
+					committed = ptr(r.events)
 				}
-				got, ok := c.Lookup(k, session(), q)
-				if !ok {
-					return
-				}
-				want, more := r.before(place, q.limit)
-				if same(t, q, got.Items(), want); more && !got.HasMore() {
-					t.Fatalf("%+v: served as the chat's start, with lines before it", q)
-				}
-			},
-			"a catch-up is asked for": func(t *rapid.T) {
-				q := Query{after: true, afterSeq: rapid.IntRange(0, r.events).Draw(t, "after")}
-				got, ok := c.Lookup(k, session(), q)
-				if !ok {
-					return
-				}
-				same(t, q, got.Items(), r.items(func(l recordLine) bool { return l.last > q.afterSeq }))
+				c.ApplyPushFrame(k, session(), Span{history: "h", fromSeq: &from, toSeq: ptr(r.events)}, false, false, committed,
+					r.items(func(l recordLine) bool { return l.last > from }))
+				asked(t)
 			},
 		})
 	})

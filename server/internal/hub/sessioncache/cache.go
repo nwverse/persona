@@ -1342,7 +1342,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, b
 		newer = to
 	}
 	oldCoveredTo := e.coveredTo
-	e.items = mergeItems(e.items, raw, e.coveredTo)
+	e.items = mergeItems(e.items, itemsAfter(raw, min(from, e.coveredFrom)), e.coveredTo)
 	if newer > e.coveredTo {
 		e.coveredTo = newer
 	}
@@ -1461,9 +1461,9 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 	return cloneItems(all[start:end]), start > 0
 }
 
-// itemsAfter are the items of an after_seq page an entry covering what follows from can hold. The page may also bring
-// lines from before that place, written again since (a call of an Orca chat that has ended, #41364); the entry has nothing
-// of what lies between, and would serve them as the lines right before its own.
+// itemsAfter are the items an entry covering what follows from can hold of an after_seq page or a pushed frame. Either may
+// also bring lines from before that place, written again since (a call of an Orca chat that has ended, #41364); the entry
+// has nothing of what lies between, and would serve them as the lines right before its own.
 func itemsAfter(items []proto.Item, from int) []proto.Item {
 	return slices.DeleteFunc(items, func(it proto.Item) bool { return it.Seq <= from })
 }
