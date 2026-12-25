@@ -181,6 +181,11 @@ const KindConcern = "concern"
 // DoneReason.
 const DoneByReported = "reported"
 
+// DoneByAskerClosed marks a question-to-do retired by the conversation that asked it, after it verified the
+// question was answered or overtaken. It is not a user decision: no todo_decisions row is written and the
+// owner can reopen it. DoneReason holds the asker's evidence.
+const DoneByAskerClosed = "asker_closed"
+
 // ErrConcernUnreported: a concern can only be closed by reporting its outcome to the owner (ReportConcern).
 var ErrConcernUnreported = errors.New("a concern closes only once its outcome was reported to the owner")
 
@@ -563,7 +568,9 @@ type TodoEdit struct {
 	ExpectedVersion *int64
 	// DoneReason optionally records the owner's evidence summary when Done is true; existing edits leave it empty.
 	DoneReason *string
-	Quiet      *bool
+	// DoneBy optionally overrides the completion actor when Done is true; nil keeps the legacy "" user close.
+	DoneBy *string
+	Quiet  *bool
 	// CloseGuard reads the caller's current in-memory close protections while the edit can still be rolled back.
 	// It must not access the database.
 	CloseGuard func() error
@@ -637,11 +644,14 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 	if e.Done != nil {
 		if *e.Done {
 			if cur.DoneAt == nil || cur.StartError != "" {
-				reason := ""
+				reason, by := "", ""
 				if e.DoneReason != nil {
 					reason = *e.DoneReason
 				}
-				cur.projectCompletion(&at, "", reason, "")
+				if e.DoneBy != nil {
+					by = *e.DoneBy
+				}
+				cur.projectCompletion(&at, by, reason, "")
 			}
 		} else {
 			if cur.DoneAt != nil || e.RestartWorkAt != nil {

@@ -107,8 +107,7 @@ func (h *Hub) finishNotify(owner, kind string, build localized, fn func(NotifyPr
 	var ws wsReach
 	if held == "" {
 		ws = h.notifyWSFrom(owner, kind, build, fn, quiet, features...)
-		tracker.setLiveDelivered(ws.liveDelivered)
-		h.push.settleBurst(burstRes, selected+ws.selected > 0)
+		h.push.settleDelivery(tracker, burstRes, ws.liveDelivered, selected+ws.selected > 0)
 	}
 	return pushOutcome{devices: selected + ws.selected, reachable: reachable + ws.reachable, kept: ws.kept, held: held}
 }
@@ -326,7 +325,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			reach.kept++
 		}
 	}
-	browsers := web.list()
+	browsers := web.List()
 	var open map[string]bool
 	if len(browsers) != 0 {
 		open = h.openWebDevicesLocked()
@@ -347,25 +346,13 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			h.logf("web push %s: %v", cmp.Or(s.Browser, s.Device), err)
 			continue
 		}
-		if !web.dispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
+		if !web.DispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
 			continue
 		}
 		reach.selected++
 		reach.liveDelivered = true
 	}
 	return reach
-}
-
-// Retirement and replacement publish under mu. Reserve the subscription's FIFO
-// position before either can invalidate this notification decision.
-func (w *webPusher) dispatchCurrent(s webSub, plain []byte, msg webpush.Message) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.currentLocked(s) {
-		return false
-	}
-	w.dispatch(s, plain, msg)
-	return true
 }
 
 func (c *client) takesNotify(required string) bool {
@@ -402,10 +389,7 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 		return b
 	}
 	var reach wsReach
-	var web *webPusher
-	if h.push != nil {
-		web = h.push.webPusher()
-	}
+	web := h.push.webPusher()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	replaySockets := map[string]bool{}
@@ -456,7 +440,7 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 		reach.liveDelivered = len(live) != 0
 		return reach
 	}
-	browsers := web.list()
+	browsers := web.List()
 	var open map[string]bool
 	if len(browsers) != 0 {
 		open = h.openWebDevicesLocked()
@@ -476,7 +460,7 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 			h.logf("web push %s: %v", cmp.Or(s.Browser, s.Device), err)
 			continue
 		}
-		if !web.dispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
+		if !web.DispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
 			continue
 		}
 		reach.selected++

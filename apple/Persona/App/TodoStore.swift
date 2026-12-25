@@ -19,7 +19,7 @@ private nonisolated struct CoreDetailOutcome: Sendable {
 /// Supports 404 gracefully (older hubs without todos support: hides entrance, no error).
 @MainActor @Observable
 final class TodoStore {
-    static let shared = TodoStore(managers: .live, pushes: .live, followsScene: true)
+    static let shared = TodoStore(managers: .live, pushes: .live, openReads: .live, followsScene: true)
     /// The app's own store once made, told when the tab in front changes (`frontChanged`) without being made for it.
     private static weak var sceneStore: TodoStore?
 
@@ -89,6 +89,19 @@ final class TodoStore {
     /// How a push is answered (`pushed`): the app's store waits between them, asks the revision first, and waits for the
     /// pages while they are not in front; a test's own store reads at once unless it says otherwise.
     @ObservationIgnored private let pushes: Pushes
+    @ObservationIgnored private let openReads: OpenReads
+    /// The last read the hub answered (the list, or 304 for the tag sent): when, on which connection of the event socket,
+    /// after which return to the front, from which hub and account. A conversation opening within `OpenReads.fresh` of it
+    /// reads nothing (`conversationOpened`).
+    @ObservationIgnored private var lastAnswered: (at: ContinuousClock.Instant, scope: OpenScope, hub: ServerConfig)?
+    /// The last read failed: the next opening reads.
+    @ObservationIgnored private var lastReadFailed = false
+    /// The connection and return to the front the last opening read on: the first opening on a new one reads.
+    @ObservationIgnored private var openedOn: OpenScope?
+    /// When a notification, a widget or the lock screen last brought the person in (`openedFromOutside`).
+    @ObservationIgnored private var outsideOpenAt: ContinuousClock.Instant?
+    /// Counts the app's returns to the front (`cameToFront`).
+    @ObservationIgnored private var frontReturns = 0
     /// A push came after the pushed reads' loop last looked: it reads once more.
     @ObservationIgnored private var pushDirty = false
     @ObservationIgnored private var pushAPI: APIClient?
@@ -130,6 +143,11 @@ final class TodoStore {
     /// after that is at least as new, when its answer names none of its own.
     @ObservationIgnored private var revisionAsked: (tag: String, readsBefore: Int)?
     @ObservationIgnored private var mutationRevision = 0
+    /// The last read whose answer was thrown away for a change made here while it was out, and the last read that landed
+    /// (their `readsBegun` numbers): `pushedRead` reads its push again only when a read begun for it or after it was
+    /// thrown away and no read begun after the push landed.
+    @ObservationIgnored private var lastThrownByChange = 0
+    @ObservationIgnored private var lastLanded = 0
     @ObservationIgnored private var activeReadRevision: Int?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var lastPushed: [String: TodoItem]
@@ -338,9 +356,10 @@ final class TodoStore {
          hubListChanged: @escaping @MainActor () -> Void = {
         AppModel.shared.summariesChanged() // its questions name their tasks
     }, managers: Managers = .one, read: @escaping Read = { try await $0.todos(etag: $1) }, v1: V1 = .live,
-         pushes: Pushes = .immediate, followsScene: Bool = false) {
+         pushes: Pushes = .immediate, openReads: OpenReads = OpenReads(), followsScene: Bool = false) {
         self.read = read
         self.pushes = pushes
+        self.openReads = openReads
         self.managers = managers
         self.v1 = v1
         viewSaver = Throttle(first: v1.timing.saveFirst, gap: v1.timing.saveGap)
@@ -521,6 +540,12 @@ final class TodoStore {
         listReadEnded = nil
         pushUrgent = false
         ownerReadAt = nil
+        lastAnswered = nil
+        lastThrownByChange = 0
+        lastLanded = 0
+        lastReadFailed = false
+        openedOn = nil
+        outsideOpenAt = nil
         pushCoveredAfter = nil
         pushDirty = false
         pushAPI = nil
@@ -635,6 +660,58 @@ final class TodoStore {
         reads.invalidate { [self] in await fetch(api: api) }
     }
 
+    /// When opening a Persona conversation reads the list again (`conversationOpened`, #41256): the list is the hub's, not
+    /// the conversation's, and while the event socket is connected its pushes keep it current.
+    struct OpenReads {
+        /// How long after an answered read an opening reads nothing.
+        var fresh: Duration = .seconds(30)
+        /// How long after a notification, a widget or the lock screen brought the person in an opening still reads.
+        var outside: Duration = .seconds(10)
+        /// The hub-level event socket's connection while it is connected and not stalled (its generation); nil otherwise.
+        var connection: @MainActor () -> Int? = { nil }
+
+        /// The app's.
+        static var live: OpenReads {
+            .init(connection: {
+                let model = AppModel.shared
+                // A stalled socket (a ping unanswered) is not one: its pushes are not arriving, and the title says Connecting….
+                guard let live = model.link(model.hub?.group ?? "")?.live, live.state == .connected, !live.stalled else { return nil }
+                return live.generation
+            })
+        }
+    }
+
+    /// A connection of the event socket and a return to the front.
+    struct OpenScope: Equatable {
+        var connection: Int
+        var front: Int
+    }
+
+    /// A Persona conversation came up (`TasksStore.load`). The list is read again, as a read of the app's own (it opens
+    /// no owner window, so the pushes' cooldown stays), unless all of these hold: the event socket is connected; the last
+    /// read was answered on this connection, after the last return to the front, by this hub and account, within
+    /// `fresh`; an opening already read on this connection since that return; the last read did not fail; and no
+    /// notification, widget or lock screen brought the person in just now (they come for what just appeared).
+    func conversationOpened(api: APIClient? = nil) {
+        let now = pushes.now()
+        let outside = outsideOpenAt.map { now - $0 < openReads.outside } ?? false
+        if !outside, !lastReadFailed, let connection = openReads.connection(),
+           let hub = (api ?? AppModel.shared.api)?.config, let last = lastAnswered, now - last.at < openReads.fresh,
+           last.hub == hub, last.scope == OpenScope(connection: connection, front: frontReturns),
+           openedOn == last.scope {
+            return
+        }
+        outsideOpenAt = nil
+        openedOn = openReads.connection().map { OpenScope(connection: $0, front: frontReturns) }
+        automaticReload(api: api)
+    }
+
+    /// A notification, a widget or the lock screen brought the person in: the next conversation opening reads the list.
+    func openedFromOutside() { outsideOpenAt = pushes.now() }
+
+    /// The app came back to the front: the first conversation opening after it reads the list.
+    func cameToFront() { frontReturns += 1 }
+
     /// The hub pushed `todos`, or the assistant's feed brought a task, receipt, review or report (`TasksStore`): the
     /// list may have changed. Answered by `pushes`: a push more than `cooldown` after the last pushed read (of the list,
     /// or of its revision) ended reads at once; one sooner waits for the cooldown to pass (only `ownerFloor` within a
@@ -724,7 +801,15 @@ final class TodoStore {
             default: break
             }
         }
+        let begunBefore = readsBegun
         await automaticReload(api: injected).value // a push's read: no owner window
+        // A read begun for this push or after it was thrown away for a change made here meanwhile (a rename, a tick), and
+        // none begun after the push landed (a write's confirmation would bring what the push said): the push is still
+        // unread, so it is read again at once. Openings used to cover it by reading the list each time (#41256).
+        if generation == requested, lastThrownByChange > begunBefore, lastLanded <= begunBefore {
+            pushDirty = true
+            pushUrgent = true
+        }
     }
 
     /// Manual refresh shares an eligible read; `afterCurrent` starts another read when an older one is in flight.
@@ -803,6 +888,9 @@ final class TodoStore {
         // this read took over: it goes again (`coveredPushSettled`).
         func discarded() {
             if generation == requestedGeneration { coveredPushSettled(by: readNumber, succeeded: false) }
+            if generation == requestedGeneration, mutationRevision != requestedRevision {
+                lastThrownByChange = max(lastThrownByChange, readNumber)
+            }
         }
         activeReadRevision = requestedRevision
         loading = true
@@ -854,6 +942,8 @@ final class TodoStore {
             for row in list {
                 routesByID[row.id] = api.manager(managers.naming(row.manager)).taskRouteFeatures
             }
+            let landing = SDKOperations.beginLanding("read", "todos")
+            let revisionsBefore = (todosRevision, viewsRevision)
             let prepared = Self.prepareCoreRows(list, previousByID: previousByID, previousViews: previousViews,
                                                 pageViews: page.views, routesByID: routesByID,
                                                 interactions: interactions)
@@ -870,8 +960,13 @@ final class TodoStore {
             // offline says the time the hub last answered, not the last time a view changed.
             if readAtKept.map({ at.timeIntervalSince($0) >= 60 }) ?? true { persistView() }
             recount()
+            SDKOperations.endLanding(landing, changed: Set([todosRevision != revisionsBefore.0 ? "todos" : nil,
+                                                            viewsRevision != revisionsBefore.1 ? "views" : nil].compactMap { $0 }),
+                                     rows: rows.count)
             error = nil
             viewsRead = true
+            answered(api)
+            lastLanded = max(lastLanded, readNumber)
             coveredPushSettled(by: readNumber, succeeded: true)
             // The Core list carries narrow summaries. Active and pending-review rows get their rich detail row on first
             // load or when `updatedAt` changes, fetched off the main actor with bounded concurrency and cached by version.
@@ -925,12 +1020,22 @@ final class TodoStore {
             if due != nil { due = nil }
             error = nil
             viewsRead = true
+            lastLanded = max(lastLanded, readNumber)
             coveredPushSettled(by: readNumber, succeeded: true)
         } catch {
             guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             if let shown = error.shown { self.error = shown }
             viewsRead = true
+            lastReadFailed = true
             coveredPushSettled(by: readNumber, succeeded: false) // a push it took over is read again
+        }
+    }
+
+    /// The hub answered a read (`conversationOpened`).
+    private func answered(_ api: APIClient) {
+        lastReadFailed = false
+        lastAnswered = openReads.connection().map {
+            (pushes.now(), OpenScope(connection: $0, front: frontReturns), api.config)
         }
     }
 

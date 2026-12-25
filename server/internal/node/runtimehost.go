@@ -25,7 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimerelay"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -91,7 +93,7 @@ func (rh *RuntimeHost) waitDone() {
 // NewRuntimeHost takes the node's data directory and the runtime endpoint address. Attach starts it.
 func NewRuntimeHost(version, dataDir, path string) *RuntimeHost {
 	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version, logger: log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
-	rh.reg.logf = rh.logger.Printf
+	rh.reg.logf, rh.reg.cards = rh.logger.Printf, resident.NewCardTimes(dataDir)
 	rh.registerBridges()
 	return rh
 }
@@ -198,8 +200,7 @@ func (rh *RuntimeHost) current() runtimeEndpoint {
 // attach makes n the Node serving the hub: it lists and drives the runtimes' sessions from now on. What the last hub
 // connection watched is forgotten (the new one watches afresh); runtimes hear that a hub is there.
 func (rh *RuntimeHost) attach(n runtimeEndpoint) func() {
-	release := n.gateReleaser()
-	initialKeep := n.keptSessionList()
+	release, initialKeep, peer := n.gateReleaser(), n.keptSessionList(), n.runtimePeer()
 	rh.mu.Lock()
 	n.useRuntimeHost(rh)
 	if rh.hub.Load() != n {
@@ -207,22 +208,22 @@ func (rh *RuntimeHost) attach(n runtimeEndpoint) func() {
 	}
 	binding := rh.hub.Bind(n)
 	rh.hubGate.upLocked()
-	rh.hubSeq++
-	rh.hubEpoch++
+	rh.hubSeq, rh.hubEpoch = rh.hubSeq+1, rh.hubEpoch+1
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	var keepSeq uint64
 	var keepList []string
 	if len(initialKeep) > 0 && !slices.Equal(rh.keepSessions, initialKeep) {
-		rh.keepSessions = initialKeep
-		rh.keepSeq++
+		rh.keepSessions, rh.keepSeq = initialKeep, rh.keepSeq+1
 		keepSeq, keepList = rh.keepSeq, slices.Clone(rh.keepSessions)
 	}
 	rh.reg.setHostOff(n.engineHostOff)
+	rh.reg.cards.SetPeer(peer)
 	rh.reg.resetWatches()
 	if release != nil {
 		rh.releaseGates = release
 	}
 	rh.mu.Unlock()
+	rh.reg.cards.Flush(peer)
 	rh.notifyHub(seq, epoch, true)
 	if keepSeq > 0 {
 		rh.notifyKeep(keepSeq, keepList)
@@ -242,6 +243,7 @@ func (rh *RuntimeHost) detach(binding *sessionexec.Binding[runtimeEndpoint]) {
 		rh.releaseGates = release
 	}
 	rh.reg.setHostOff(nil)
+	rh.reg.cards.SetPeer(nil)
 	rh.hubGate.downLocked(time.Now())
 	rh.hubSeq++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
@@ -738,7 +740,7 @@ func (rh *RuntimeHost) serve(ctx context.Context, c net.Conn) {
 
 // serveConn is serve for any stream: a socket connection, or a daemon's link (daemon: its id in daemons.json).
 func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daemon, relayExt string) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(hooks.WithNodeLife(ctx, rh.ctx))
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()

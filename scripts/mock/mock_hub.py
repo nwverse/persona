@@ -3127,6 +3127,7 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     # prefers (#3659); fixing unhelpful session names (#4965): on, at most once, no regular updates.
                     # Left out with MOCK_LEGACY_HUB (Agent Follow-Up, #7005).
                     "start_requested_tasks": True, "task_workspace_preference": "prefer-existing",
+                    "agent_reply_wake_default": "immediate",
                     # New conversations without an explicit choice start in Ask First until the owner changes this.
                     "default_permission_mode": "default",
                     "agent_auto_naming": True, "agent_auto_naming_max": 1, "agent_auto_naming_interval_hours": 0,
@@ -3179,6 +3180,7 @@ def assistant_state(space="", archived=False):
                    auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
                    claude_interactive=cfg["claude_interactive"],
                    start_requested_tasks=cfg["start_requested_tasks"], task_workspace_preference=cfg["task_workspace_preference"],
+                   agent_reply_wake_default=cfg.get("agent_reply_wake_default", "immediate"),
                    default_permission_mode=cfg["default_permission_mode"],
                    interject_background=cfg["interject_background"],
                    agent_auto_naming=cfg["agent_auto_naming"], agent_auto_naming_max=cfg["agent_auto_naming_max"],
@@ -30532,6 +30534,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "%s must be %d–%d" % (key, low, high)}, 400)
             if "task_workspace_preference" in body and body["task_workspace_preference"] not in ("prefer-existing", "prefer-new"):
                 return self.send_json({"error": "task_workspace_preference must be prefer-existing or prefer-new"}, 400)
+            if "agent_reply_wake_default" in body and body["agent_reply_wake_default"] not in ("immediate", "deferred", "none"):
+                return self.send_json({"error": "agent_reply_wake_default must be immediate, deferred or none"}, 400)
             if "default_permission_mode" in body:
                 mode = body["default_permission_mode"]
                 if mode not in ("default", "acceptEdits", "plan", "auto", "bypassPermissions"):
@@ -30547,7 +30551,7 @@ class H(BaseHTTPRequestHandler):
             for key in ("start_requested_tasks", "agent_auto_naming"):
                 if isinstance(body.get(key), bool):
                     ASSISTANT_CONFIG[key] = body[key]
-            for key in ("agent_auto_naming_max", "agent_auto_naming_interval_hours", "task_workspace_preference"):
+            for key in ("agent_auto_naming_max", "agent_auto_naming_interval_hours", "task_workspace_preference", "agent_reply_wake_default"):
                 if key in body:
                     ASSISTANT_CONFIG[key] = body[key]
             if isinstance(body.get("agent_tasks"), bool):

@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Check compact token counts against the shared fixtures and a real budget ratio (#41765).
+  Trimming zeros from a formatted number turned 10K out of 100K into 1K out of 1K while the
+  percentage still said 10%. Let the formatter omit unused decimal places.
+
 - Atomic replacement keeps JSON readable but can still lose a budget edit (#40966). The assistant and
   the running extension open separate handles. Lock a stable file before reading, keep the lock through
   the rename, and record sent alerts in the same operation that selects them. Test with separate handles.

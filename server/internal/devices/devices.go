@@ -221,8 +221,9 @@ type Devices struct {
 	ownMu   sync.Mutex
 	ownSaid string // the last trouble keeping the list said (ownMu)
 	// ownHeld: the list running is the own list, held as its own in manager.json (reported: States.OwnList).
-	ownHeld bool
-	ownWait time.Duration // ownListWait as New found it
+	ownHeld   bool
+	ownWait   time.Duration // ownListWait as New found it
+	noteStall time.Duration // for this instance only, set before any notes are queued
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
@@ -1335,18 +1336,9 @@ func (d *Devices) CurrentConnectionListed(id string) bool {
 	if m == nil {
 		return false
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.peer == nil || !m.online || !m.sessionsListed || now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
-		return false
-	}
-	select {
-	case <-m.peer.Done():
-		return false
-	default:
-		return true
-	}
+	return m.currentConnectionListedLocked(time.Now())
 }
 
 // CurrentConnectionListComplete reports whether id has a live node connection
@@ -1550,6 +1542,15 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 	return m.sessionList(), true
 }
 
+// SessionDeltaSince returns the merged SessionDelta since sinceRev for machine id; false when no such machine exists.
+func (d *Devices) SessionDeltaSince(id string, sinceRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	return m.sessionDeltaSince(sinceRev), true
+}
+
 // SessionsSnapshot returns machine id's sessions together with whether that exact snapshot
 // is complete enough to prune absent state marks, read under the same machine lock.
 func (d *Devices) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
@@ -1581,6 +1582,18 @@ func (d *Devices) AppendSessionsSnapshot(dst []proto.Session, id string) ([]prot
 	}
 	list, complete := m.appendSessionListSnapshot(dst, time.Now())
 	return list, true, complete
+}
+
+// AppendSessionsSnapshotState appends machine id's sessions to dst and returns whether that exact
+// snapshot was supplied by the current live connection outside warm/reload grace (listed) and
+// whether it is complete enough to prune absent state marks (complete), read under one machine lock.
+func (d *Devices) AppendSessionsSnapshotState(dst []proto.Session, id string) ([]proto.Session, bool, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return dst, false, false, false
+	}
+	list, listed, complete := m.appendSessionListState(dst, time.Now())
+	return list, true, listed, complete
 }
 
 // SessionsWhere are those of a machine's sessions keep accepts, copied out without the rest; false when there is no

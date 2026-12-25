@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -274,7 +273,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
-		r = h.sharing().CaptureHumanSubmission(r, text)
+		r = h.captureHumanSubmission(r, text)
 	}
 	stripReservedSendFields(p)
 	var start freshStart
@@ -367,36 +366,21 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if p["steer"] == false {
 			p["interject_background"] = false
 		}
-		asSent = clientop.KeepableMessage(p)
+		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
 		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
 				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
-				if delStore := h.shareDelegationStore(); delStore != nil {
-					shareTurnTok := rand.Text() + rand.Text()
-					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
-						ManagerID:           expectedOwner,
-						ConversationMachine: m.cfg.ID,
-						ConversationSession: sid,
-						ClientMsgID:         clientMsgID,
-						Issuer:              caller.Issuer,
-						CredentialID:        string(caller.CredentialID),
-						OwnerSubject:        caller.OwnerSubject,
-						BindingRevision:     caller.BindingRevision,
-						AdmissionID:         string(caller.AdmissionID),
-						MaxClaims:           shareDelegationMaxClaims,
-						ExpiresAt:           time.Now().UTC().Add(shareDelegationTurnTTL),
-					}); putErr == nil {
-						tokToRevoke := shareTurnTok
-						defer func() {
-							if !shareTurnDelivered {
-								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
-								defer revCancel()
-								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
-							}
-						}()
-						sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
-					}
+				if shareTurnTok := h.sharing().MintDelegationTurn(sendCtx, expectedOwner, m.cfg.ID, sid, clientMsgID, caller); shareTurnTok != "" {
+					tokToRevoke := shareTurnTok
+					defer func() {
+						if !shareTurnDelivered {
+							revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer revCancel()
+							h.sharing().RevokeDelegationTurn(revCtx, tokToRevoke)
+						}
+					}()
+					sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
 				}
 			}
 		}
@@ -431,7 +415,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
 		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
-			p["recover_owner_input"] = true
+			clientop.RecoverOwnerInput(p, asSent)
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)

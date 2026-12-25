@@ -7,7 +7,7 @@ import (
 )
 
 // The plugin a build carries (after go generate) is integrations/claude-code-plugin as committed: the contract of its
-// README ("Packaging"), the plugin persona listed from its own folder, without its tests.
+// README ("Packaging"), the plugin persona listed from its own folder, without its README and tests.
 func TestEmbeddedPluginIsTheRepositorysOne(t *testing.T) {
 	b, err := Embedded()
 	if err != nil {
@@ -30,8 +30,8 @@ func TestEmbeddedPluginIsTheRepositorysOne(t *testing.T) {
 		t.Fatalf("embedded %s, integrations/ %s: run go generate", b.Version, src.Version)
 	}
 	for _, f := range b.Files {
-		if filepath.Dir(f.Path) == "tests" {
-			t.Fatalf("test file carried: %s", f.Path)
+		if filepath.Dir(f.Path) == "tests" || f.Path == "README.md" {
+			t.Fatalf("a file only the repository needs is carried: %s (made by an older build? run go generate)", f.Path)
 		}
 	}
 	if _, ok := b.marketFiles()[".claude-plugin/marketplace.json"]; !ok {

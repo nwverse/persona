@@ -45,6 +45,24 @@ func (p *Pusher) maintenanceLoop(ctx context.Context) {
 	}
 }
 
+// resumePushWriters wakes Live Activity, Pusher, Web Push, and extension
+// grading reconciliation after quiesce.resume(), keeping each lock independent.
+func (h *Hub) resumePushWriters() {
+	h.live.resumeWrites()
+	h.push.resumeWrites()
+	h.resumePushGradingLayerReconcile()
+}
+
+// revokePushCredential ends Live Activities while push routes exist, then
+// forgets the credential's devices and Web Push subscriptions.
+func (h *Hub) revokePushCredential(credential string) {
+	if h == nil || credential == "" {
+		return
+	}
+	h.live.endCredential(credential)
+	h.push.signedOut(credential)
+}
+
 // resumeWrites wakes push maintenance, held/sent push persistence, and deferred
 // dead-token removals after a snapshot pause ends (quiesce.go).
 func (p *Pusher) resumeWrites() {
@@ -55,8 +73,7 @@ func (p *Pusher) resumeWrites() {
 	deferred := p.maintenanceDeferred
 	p.maintenanceDeferred = false
 	wake := p.maintenanceWake
-	forgets := p.pendingForgets
-	p.pendingForgets = nil
+	forgets := p.pendingForgets.Take()
 	p.mu.Unlock()
 	if deferred && wake != nil {
 		select {
@@ -72,26 +89,27 @@ func (p *Pusher) resumeWrites() {
 	p.gradingMu.Unlock()
 	if len(forgets) > 0 {
 		go func() {
-			for _, d := range forgets {
-				p.forgetIfCurrent(d)
+			for _, f := range forgets {
+				p.forgetIfCurrentAt(f)
 			}
 		}()
 	}
-	p.web.resumeWrites()
+	p.webPusher().ResumeWrites()
 }
 
 func (p *Pusher) reconcileDevices(parent context.Context) error {
 	if p.store == nil {
 		return nil
 	}
-	if !p.quiesce.beginOrDefer(func() {
+	release, ok := p.writeGate().AcquireOrDefer(context.Background(), func() {
 		p.mu.Lock()
 		p.maintenanceDeferred = true
 		p.mu.Unlock()
-	}) {
+	})
+	if !ok {
 		return nil
 	}
-	defer p.quiesce.end()
+	defer release()
 	// Skip a busy pass rather than waiting for network retries or an enrollment.
 	// No transport can start between flushing acceptance and retiring inactivity.
 	if !p.saveMu.TryLock() {
@@ -125,6 +143,7 @@ func (p *Pusher) reconcileDevices(parent context.Context) error {
 			p.mu.Lock()
 			delete(p.devices, id)
 			delete(p.acceptedDirty, id)
+			p.regEpochs.Advance(id)
 			p.mu.Unlock()
 			continue
 		}
@@ -142,6 +161,7 @@ func (p *Pusher) reconcileDevices(parent context.Context) error {
 	for _, r := range retired {
 		delete(p.devices, r.DeviceID)
 		delete(p.acceptedDirty, r.DeviceID)
+		p.regEpochs.Advance(r.DeviceID)
 	}
 	p.mu.Unlock()
 	rows, err := p.store.Devices(ctx)
@@ -154,8 +174,15 @@ func (p *Pusher) reconcileDevices(parent context.Context) error {
 	for _, d := range rows {
 		// A push can be accepted during the read. Keep its newer local timestamp
 		// and dirty bit so the next pass persists it instead of losing liveness.
-		if old := p.devices[d.DeviceID]; old.LastPushAt.After(d.LastPushAt) {
-			d.LastPushAt = old.LastPushAt
+		if old, had := p.devices[d.DeviceID]; had {
+			if old.LastPushAt.After(d.LastPushAt) {
+				d.LastPushAt = old.LastPushAt
+			}
+			if !samePushRegistration(old, d) {
+				p.regEpochs.Advance(d.DeviceID)
+			}
+		} else {
+			p.regEpochs.Advance(d.DeviceID)
 		}
 		current[d.DeviceID] = d
 	}
@@ -164,6 +191,7 @@ func (p *Pusher) reconcileDevices(parent context.Context) error {
 			delete(p.failed, id)
 			delete(p.replaced, id)
 			delete(p.acceptedDirty, id)
+			p.regEpochs.Advance(id)
 		}
 	}
 	p.devices = current

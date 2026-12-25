@@ -1,0 +1,610 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "feed_before_delayed_user_echo",
+      "description": "A hub feed card anchored after turn 1 arrives before the delayed user echo. The client holds it until the anchor user item is visible and resolved, then places it after the user item.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "before_user_echo" },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_before_user_echo": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1"],
+        "forbidden_before": [["f1", "u1"]]
+      }
+    },
+    {
+      "name": "hub_behind_node_clock_skew",
+      "description": "The hub clock is behind the node clock: the node stamps the turn-1 user item later than the hub card timestamp. Causal ordering still places the user item first and the card after it.",
+      "hub": { "causal_fields": true, "clock_skew": "hub_behind_node" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_feed_delivery" },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 3000000000, "at_ms": 3000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_after_feed_delivery": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1"],
+        "forbidden_before": [["f1", "u1"]]
+      }
+    },
+    {
+      "name": "node_behind_hub_clock_skew",
+      "description": "The node clock is behind the hub clock: the turn-2 user item is stamped earlier than the turn-1 card. Causal ordering keeps the turn-1 card before the turn-2 user item.",
+      "hub": { "causal_fields": true, "clock_skew": "node_behind_hub" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_feed_delivery" },
+        { "type": "resolve_anchor", "id": "f1" },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 1500000000, "at_ms": 1500 }
+        },
+        { "type": "deliver_ws_item", "id": "u2" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_after_feed_delivery": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1", "u2"],
+        "forbidden_before": [["f1", "u1"], ["u2", "f1"]]
+      }
+    },
+    {
+      "name": "ws_out_of_order_and_duplicate",
+      "description": "WebSocket delivery arrives out of order (turn 2 before turn 1) and duplicates frames. The client deduplicates IDs and converges to the causal order.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 }
+        },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u2" },
+        { "type": "deliver_ws_item", "id": "u1" },
+        { "type": "deliver_ws_item", "id": "u2" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_first_feed_delivery" },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_duplicate_feed" },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_after_first_feed_delivery": ["f1"],
+        "held_after_after_duplicate_feed": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1", "u2"],
+        "forbidden_before": [["f1", "u1"], ["u2", "f1"]]
+      }
+    },
+    {
+      "name": "reconnect_non_resume_catchup",
+      "description": "The connection drops; the hub emits a feed card and the node emits a user item while offline. A non-resume reconnect catch-up resends all known entries (including an already-visible item); dedupe converges to the causal order.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        { "type": "disconnect" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 }
+        },
+        { "type": "reconnect" },
+        { "type": "catch_up_feed", "ids": ["f1"], "checkpoint": "after_catchup_feed" },
+        { "type": "catch_up_items", "ids": ["u1", "u2"], "checkpoint": "after_catchup_items" },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_after_catchup_feed": ["f1"],
+        "held_after_after_catchup_items": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1", "u2"],
+        "forbidden_before": [["f1", "u1"], ["u2", "f1"]]
+      }
+    },
+    {
+      "name": "optimistic_send_then_echo",
+      "description": "The local optimistic bubble renders immediately; the server accepts the send and the authoritative echo replaces the bubble 1:1, leaving one inline user item.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "deliver_optimistic_bubble",
+          "bubble": { "id": "opt:u2", "echo_of": "u2", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 },
+          "checkpoint": "optimistic"
+        },
+        { "type": "user_send_accepted", "id": "u2" },
+        {
+          "type": "echo_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4100000000, "at_ms": 4100 },
+          "checkpoint": "after_echo"
+        },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_optimistic": [],
+        "held_after_after_echo": [],
+        "held_after_after_events": [],
+        "final_order": ["u1", "u2"],
+        "forbidden_before": [["u2", "u1"]]
+      }
+    },
+    {
+      "name": "untimed_user_and_feed_item_no_epoch",
+      "description": "A user item and a feed card carry invalid or missing timestamps (0 and null). They are treated as Unknown time, never as Epoch 0, and the causal key still orders them deterministically.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 0, "at_ms": null }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": null, "at_ms": 0 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_delivery" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 0, "at_ms": 0 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2" },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "settle_fallback", "id": "f2" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_after_delivery": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1", "f2"],
+        "forbidden_before": [["f1", "u1"], ["f2", "u1"]]
+      }
+    },
+    {
+      "name": "history_prepend_with_after_item_id",
+      "description": "The transcript tail has turn 2 only; a feed card whose after_item_id (turn 1) is outside the loaded window is held. Prepending the older transcript page makes the anchor visible and resolution places the card after turn 1 and before turn 2.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 }
+        },
+        { "type": "deliver_ws_item", "id": "u2" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "anchor_out_of_window" },
+        {
+          "type": "prepend_transcript_page",
+          "items": [
+            { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 },
+            { "id": "a1", "role": "assistant", "turn": 1, "causal_seq": 1, "at_ns": 1500000000, "at_ms": 1500 }
+          ],
+          "checkpoint": "after_prepend"
+        },
+        { "type": "resolve_anchor", "id": "f1" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_anchor_out_of_window": ["f1"],
+        "held_after_after_prepend": ["f1"],
+        "held_after_after_events": [],
+        "final_order": ["u1", "a1", "f1", "u2"],
+        "forbidden_before": [["f1", "u1"], ["u2", "f1"]]
+      }
+    },
+    {
+      "name": "clear_floor_drops_older_cards",
+      "description": "A clear floor at turn 2 drops the turn-1 items and the card anchored to turn 1 while keeping turn 2 and its resolved card.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "node_emits_assistant_item",
+          "item": { "id": "a1", "role": "assistant", "turn": 1, "causal_seq": 1, "at_ns": 1500000000, "at_ms": 1500 }
+        },
+        { "type": "deliver_ws_item", "id": "a1" },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 }
+        },
+        { "type": "deliver_ws_item", "id": "u2" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1" },
+        { "type": "resolve_anchor", "id": "f1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": 2, "after_item_id": "u2", "at_ns": 3000000000, "at_ms": 3000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2" },
+        { "type": "resolve_anchor", "id": "f2" },
+        { "type": "render_timeline", "checkpoint": "before_clear" },
+        { "type": "clear_floor", "seq": 2, "checkpoint": "after_clear" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_before_clear": [],
+        "held_after_after_clear": [],
+        "held_after_after_events": [],
+        "final_order": ["u2", "f2"],
+        "forbidden_before": [["f2", "u2"]]
+      }
+    },
+    {
+      "name": "branch_rewind_atomic_replacement",
+      "description": "An authoritative branch rewind to turn 1 atomically removes the turn-2 tail (u2, f2) and installs its replacement (u2b, f2b) in the same step, keeping turn 1 and its resolved card.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u1", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1" },
+        { "type": "resolve_anchor", "id": "f1" },
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u2", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4000000000, "at_ms": 4000 }
+        },
+        { "type": "deliver_ws_item", "id": "u2" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": 2, "after_item_id": "u2", "at_ns": 3000000000, "at_ms": 3000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2" },
+        { "type": "resolve_anchor", "id": "f2" },
+        { "type": "render_timeline", "checkpoint": "before_rewind" },
+        {
+          "type": "branch_rewind",
+          "to_turn": 1,
+          "replacement": {
+            "items": [
+              { "id": "u2b", "role": "user", "turn": 2, "causal_seq": 2, "at_ns": 4100000000, "at_ms": 4100 }
+            ],
+            "cards": [
+              { "id": "f2b", "kind": "card", "causal_seq": 2, "after_item_id": "u2b", "at_ns": 4200000000, "at_ms": 4200 }
+            ]
+          },
+          "checkpoint": "after_rewind"
+        },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_before_rewind": [],
+        "held_after_after_rewind": [],
+        "held_after_after_events": [],
+        "final_order": ["u1", "f1", "u2b", "f2b"],
+        "forbidden_before": [["f1", "u1"], ["f2b", "u2b"]]
+      }
+    },
+    {
+      "name": "settled_error_fallback_liveness",
+      "description": "A held card whose anchor never arrives and an unanchored card both settle through the deterministic fallback after the known user items, so a hold cannot deadlock forever and never jumps before a known user item.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": 1, "after_item_id": "u0", "at_ns": 2000000000, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 3000000000, "at_ms": 3000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2", "checkpoint": "held_before_settle" },
+        { "type": "settle_fallback", "id": "f1" },
+        { "type": "settle_fallback", "id": "f2" },
+        { "type": "render_timeline", "checkpoint": "after_settle" }
+      ],
+      "expected": {
+        "held_after_held_before_settle": ["f1", "f2"],
+        "held_after_after_settle": [],
+        "final_order": ["u1", "f1", "f2"],
+        "forbidden_before": [["f1", "u1"], ["f2", "u1"]]
+      }
+    },
+    {
+      "name": "same_ms_tiebreak_id_and_ns_precision",
+      "description": "Settled cards share the same causal sequence: a nanosecond timestamp, a millisecond-only fallback and a same-millisecond nanosecond timestamp form an A/B/C triple (A at 1_000_000 ns, B at ms 2000, C at 2_000_000_100 ns). The unified key orders A < B < C, while a raw comparator would order B < A < C and an all-nanoseconds-before-milliseconds banded comparator would order A < C < B; equal nanoseconds tie-break by id.",
+      "hub": { "causal_fields": true, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": []
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": 1, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000100, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000100, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f3", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": null, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f3" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f4", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000200, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f4" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fa", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 1000000, "at_ms": 1 }
+        },
+        { "type": "deliver_ws_feed", "id": "fa" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fb", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": null, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "fb" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fc", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000100, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "fc", "checkpoint": "all_held" },
+        { "type": "settle_fallback", "id": "f1" },
+        { "type": "settle_fallback", "id": "f2" },
+        { "type": "settle_fallback", "id": "f3" },
+        { "type": "settle_fallback", "id": "f4" },
+        { "type": "settle_fallback", "id": "fa" },
+        { "type": "settle_fallback", "id": "fb" },
+        { "type": "settle_fallback", "id": "fc" },
+        { "type": "render_timeline", "checkpoint": "after_settle" }
+      ],
+      "expected": {
+        "held_after_all_held": ["f1", "f2", "f3", "f4", "fa", "fb", "fc"],
+        "held_after_after_settle": [],
+        "final_order": ["u1", "fa", "f3", "fb", "f1", "f2", "fc", "f4"],
+        "forbidden_before": [
+          ["f1", "u1"], ["f2", "u1"], ["f3", "u1"], ["f4", "u1"],
+          ["fa", "u1"], ["f3", "fa"], ["fb", "f3"], ["f1", "fb"], ["fc", "f1"], ["f4", "fc"]
+        ]
+      }
+    },
+    {
+      "name": "legacy_hub_no_causal_fields_and_dock_separation",
+      "description": "An older hub sends no causal fields: the client falls back to safe wall-clock ordering without fabricating anchors. The legacy A/B/C triple (A at 1_000_000 ns, B at ms 2000, C at 2_000_000_100 ns) must order A < B < C (raw B < A < C and banded A < C < B are wrong). Dock, Tray, Decision and fixed Plan surfaces do not prove inline order: dock-only and tray-only entries never enter the inline timeline, f1 is absent before its WebSocket delivery and present exactly once after, and duplicate delivery keeps one inline position.",
+      "hub": { "causal_fields": false, "clock_skew": "none" },
+      "initial": {
+        "transcript": [],
+        "feed": [],
+        "held": [],
+        "resolved": [],
+        "settled": [],
+        "clear_floor": 0,
+        "optimistic": [],
+        "out_of_band": [
+          { "surface": "dock", "id": "f1" },
+          { "surface": "tray", "id": "f1" },
+          { "surface": "dock", "id": "dock-only-1" },
+          { "surface": "tray", "id": "tray-only-1" },
+          { "surface": "decision", "id": "decision-1" },
+          { "surface": "plan", "id": "plan-fixed-1" }
+        ]
+      },
+      "events": [
+        {
+          "type": "node_emits_user_item",
+          "item": { "id": "u1", "role": "user", "turn": 1, "causal_seq": null, "at_ns": 1000000000, "at_ms": 1000 }
+        },
+        { "type": "deliver_ws_item", "id": "u1" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f1", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000000, "at_ms": 2000 },
+          "checkpoint": "before_f1_delivery"
+        },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_f1_delivery" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "f2", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 3000000000, "at_ms": 3000 }
+        },
+        { "type": "deliver_ws_feed", "id": "f2" },
+        { "type": "deliver_ws_feed", "id": "f1", "checkpoint": "after_duplicate_delivery" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fa", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 1000000, "at_ms": 1 }
+        },
+        { "type": "deliver_ws_feed", "id": "fa" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fb", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": null, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "fb" },
+        {
+          "type": "hub_emits_feed",
+          "card": { "id": "fc", "kind": "card", "causal_seq": null, "after_item_id": null, "at_ns": 2000000100, "at_ms": 2000 }
+        },
+        { "type": "deliver_ws_feed", "id": "fc" },
+        { "type": "render_timeline", "checkpoint": "after_events" }
+      ],
+      "expected": {
+        "held_after_before_f1_delivery": [],
+        "held_after_after_f1_delivery": [],
+        "held_after_after_duplicate_delivery": [],
+        "held_after_after_events": [],
+        "final_order": ["fa", "u1", "f1", "fb", "fc", "f2"],
+        "forbidden_before": [["u1", "fa"], ["f1", "u1"], ["fb", "f1"], ["fc", "fb"], ["f2", "fc"]]
+      }
+    }
+  ]
+}

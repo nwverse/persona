@@ -58,7 +58,7 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 		cfg.Mesh.Discovery = &off
 		cfg.Mesh.PathSwitchSeconds = 1
 
-		h := &Hub{
+		h := withLive(&Hub{
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
@@ -67,8 +67,7 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 			calls:   map[string]chan proto.ToolResult{},
 			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
-		}
-		h.live = newLiveActivities(h)
+		})
 		h.push.hubID = h.hubID
 		h.public.id = id
 		setAdmin(h, AdminConfig{Access: accessAny})
@@ -83,9 +82,7 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 		ctx, cancel := context.WithCancel(context.Background())
 		h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 		h.initMesh(ctx)
-		h.mesh.mu.Lock()
-		h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 		h.startMesh(ctx)
 
 		node := &artifactMeshNode{h: h, srv: srv, cancel: cancel}
@@ -349,7 +346,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	// 5. When center is unreachable, member's /api/v1/artifacts* errors NEVER name a hub or leak topology.
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/artifacts/config", tokA, "", nil, nil)
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"unavailable"`) {
@@ -900,7 +897,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 	// 9. When center becomes unreachable, bus RPCs on member return topology-free "unavailable" error.
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline for bus RPC", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	_, unavailErr := hc.ArtifactsConfig(ctx)
 	var re *rpc.Error
@@ -1536,7 +1533,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	// The center is unreachable: storage says "try again" (503), the page itself is missing (404), and no word names a hub.
 	center.stop()
 	eventually(t, 10*time.Second, "entry sees the center offline", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath+"__state/_session", "", "", nil, stateHdr)
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"code":"UNAVAILABLE"`) || resp.Header.Get("Retry-After") == "" {
@@ -1797,7 +1794,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	// 6. When center goes offline, state RPCs via member hub return topology-free "unavailable".
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline for state bus RPC", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	_, offlineErr := host.hubClient.ArtifactsStateList(ctx, assistantwire.ArtifactStateListParams{
 		ArtifactStateCaller: assistantwire.ArtifactStateCaller{

@@ -79,46 +79,18 @@ func (s *Service) viewsComp() *views.Component {
 		LastTurnAPIError: func(ctx context.Context, machine string, sid string) string {
 			return s.schedule().LastTurnAPIError(ctx, machine, sid)
 		},
-		LoadHighlightItemMeta:    s.loadHighlightItemMeta,
-		MainChat:                 s.mainChat,
-		ModelPaused:              modelPaused,
-		OpenTaskPlansForSession:  s.openTaskPlansForSession,
-		OutwardReader:            s.outwardReader,
-		OwnerInterjects:          s.ownerInterjects,
-		OwnerWordsProgress:       s.ownerWordsProgress,
-		PageRoutineAccessChanged: s.pageRoutineAccessChanged,
-		ArmPageRoutine: func(ctx context.Context, id string, routineID string, now time.Time) {
-			s.pageRoutine().Arm(ctx, id, routineID, now)
-		},
-		BusyTaskRun: func(ctx context.Context, id string, err error) (proto.Session, bool) {
-			return s.pageRoutine().BusyRun(ctx, id, err)
-		},
-		PageRoutineDeleted: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Deleted(ctx, id, routineID)
-		},
-		PageRoutineGrant: s.pageRoutineGrant,
-		PageRoutineOf: func(ctx context.Context, machine string, session string) (string, string, bool, error) {
-			return s.pageRoutine().Of(ctx, machine, session)
-		},
-		PageRoutineRemoved: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Removed(ctx, id, routineID)
-		},
-		PageRoutineRestored: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Restored(ctx, id, routineID)
-		},
-		PageRoutineRule: func(ctx context.Context, id string, l i18n.Lang) string {
-			return s.pageRoutine().Rule(ctx, id, l)
-		},
-		PageRoutineTimes: func(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
-			return s.pageRoutine().Times(ctx, id)
-		},
+		LoadHighlightItemMeta:         s.loadHighlightItemMeta,
+		MainChat:                      s.mainChat,
+		ModelPaused:                   modelPaused,
+		OpenTaskPlansForSession:       s.openTaskPlansForSession,
+		OutwardReader:                 s.outwardReader,
+		OwnerInterjects:               s.ownerInterjects,
+		OwnerWordsProgress:            s.ownerWordsProgress,
+		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
 		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PushPageAlert:                 s.pushPageAlert,
 		ReadTimelineImportanceItems:   s.readTimelineImportanceItems,
 		RedactedNotice:                s.redactedNotice,
-		RoutineConversation: func(ctx context.Context, machine string, session string) (bool, error) {
-			return s.pageRoutine().RoutineConversation(ctx, machine, session)
-		},
 		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
 			return s.schedule().RunTaskNow(ctx, id, now)
 		},
@@ -1141,6 +1113,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
 			s.notesOwnerRefused(ctx, carry)
+			s.reactions().Settle(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: msg, Outcome: assistantwire.ConversationFailed})
 			s.appSendRefused(p.MachineID, p.SessionID, err)
 			return nil, err
 		}
@@ -1197,12 +1170,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.larkModule().Handoff(ctx, p)
-	case assistantwire.MethodLarkxDMGuest:
+	case assistantwire.MethodLarkxDMGuest, assistantwire.MethodGuardedGuest:
 		var p assistantwire.LarkxDMGuestTurn
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, larkxComponent(s).Start(ctx, p) // a manager-admitted private-DM request
+		return map[string]any{}, larkxComponent(s).StartAdmitted(ctx, method, p, s.models().PurposeModel)
 	case assistantwire.MethodLarkxWorkspaceRevoked:
 		var p assistantwire.LarkxWorkspaceRevoke
 		if err := decode(&p); err != nil {
@@ -1717,11 +1690,13 @@ func (b *BusHub) ServingBuild(ctx context.Context) (string, error) {
 
 // recordNotify keeps a notify_user call beside the other north-star records.
 func (s *Service) recordNotify(ctx context.Context, machine, session, missed string) {
+	s.reactions().Promote(ctx, machine, session)
 	s.northStar().RecordNotify(ctx, machine, session, missed)
 }
 
 // ConversationSent: how an app's message to one of the assistant's conversations went, as the hub sent it.
 func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
+	s.reactions().Settle(ctx, r)
 	outcome := northstar.OutcomeFailed
 	switch r.Outcome {
 	case assistantwire.ConversationDelivered:

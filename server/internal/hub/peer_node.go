@@ -37,7 +37,7 @@ const nodeOpenWait = time.Minute
 
 // openThroughHub opens a stream to the node of machine mid in hub's hub.json, through that hub.
 func (h *Hub) openThroughHub(ctx context.Context, hub, mid string) (*nodePipe, error) {
-	l := h.nextLink(hub)
+	l := h.peerComponent().NextLink(hub)
 	if l == nil || l.Transport == nil {
 		return nil, i18n.Err("hub-peer_node.unreachable", i18n.Args{"name": h.hubNameOf(hub)})
 	}

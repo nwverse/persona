@@ -20,8 +20,8 @@ func TestArchiveMethod(t *testing.T) {
 		{"session.items", false},
 		{"", false},
 	} {
-		if got := ArchiveMethod(tc.method); got != tc.want {
-			t.Errorf("ArchiveMethod(%q) = %v, want %v", tc.method, got, tc.want)
+		if got := archiveMethod(tc.method); got != tc.want {
+			t.Errorf("archiveMethod(%q) = %v, want %v", tc.method, got, tc.want)
 		}
 	}
 }
@@ -102,7 +102,7 @@ func TestOpenCallNeedsPresenceProperty(t *testing.T) {
 			if got || called {
 				rt.Fatalf("non-driving (%q, awayRead=%v) got=%v called=%v", method, awayRead, got, called)
 			}
-		case ArchiveMethod(method):
+		case archiveMethod(method):
 			want := hasRuntime && archives
 			if got != want || called != hasRuntime {
 				rt.Fatalf("archive (%q, has=%v, archives=%v) got=%v want=%v called=%v", method, hasRuntime, archives, got, want, called)

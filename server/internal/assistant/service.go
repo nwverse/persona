@@ -623,12 +623,10 @@ type Service struct {
 	askRetryHook func(id string)
 	// sessionsSeen, when set, sees every machine's list SessionsChanged is handed (tests).
 	sessionsSeen func(DeviceSessions)
-	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
-	// the meeting.answer model in tests (nil: the configured one).
-	rec          recordingLayer
+	// meetingModel stands in for the meeting.answer model in tests (nil: the configured one).
 	healthMod    healthhost.Layer     // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer   // the execution pools module, nil without it (execpool_layer.go)
-	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into the module
+	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into meetingSession tests
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
 	// can change it.
@@ -835,6 +833,7 @@ func New(o Options) *Service {
 	s.trackRoutes()
 	s.captureRoutes() // captures/captures.go: quick capture
 	s.standingAuthorizationRoutes()
+	s.reactions().Routes(s.handle)
 	s.outboundMessageRoutes()
 	outboundcomposeadapt.RegisterDocBriefRoute(s.handle, s.outboundComposers)
 	s.ruleSuggestionRoutes()
@@ -890,7 +889,7 @@ func New(o Options) *Service {
 		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
 		s.spaceCwd)
 	assembly.RegisterReporting(reg, s.availability(), s.northStar(), healthTell, s.skillImport())
-	assembly.RegisterConvSwitch(reg, s.convswitch(), s.beginLogicalSwitch)
+	assembly.RegisterConvSwitch(reg, s.convswitch())
 	assembly.RegisterAutoFresh(reg, s.autoFresh())
 	assembly.RegisterUndelivered(reg, s.keptMessages())
 	assembly.RegisterNotifyLog(reg, s.notifyLog())
@@ -1880,6 +1879,7 @@ func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) 
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
 // carries too. Exported for the integration tests (autonomy/integration), which have no bus to tell it over.
 func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
+	s.reactions().Promote(ctx, r.MachineID, r.SessionID)
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)

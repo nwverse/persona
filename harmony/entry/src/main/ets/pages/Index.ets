@@ -84,7 +84,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { RemoteDocumentPage } from '../components/RemoteDocumentPage';
 import { TodoWorkspacePage } from '../components/TodoWorkspacePage';
 import { KnowledgeWorkspacePage } from '../components/KnowledgeWorkspacePage';
-import { HealthWorkspacePage } from '../components/HealthWorkspacePage';
+import { HealthRoutePage } from '../components/health/HealthRoutePage';
 import { NavigationContext } from '../models/NavigationContext';
 import type { StarredSnapshot } from '../core/StarredMessages';
 import { starredStore } from '../models/StarredStore';
@@ -142,7 +142,7 @@ import { ShellHoverDeck } from '../components/ShellHoverDeck';
 import { compactHeaderUsesCanvas, computePhoneBottomBarRoomVp, hasAnyShellOverlayOpen, hasCompetingShellModalOverlay, isCompactPairingSheet, isPhoneHeaderVisible, isPhoneLargeTitle, isPhonePeerMode, isRailMode, resolveCompactPeerIndex, resolvePeerIndex, resolveSheetTitleKey, shouldShowNarrowSidebarFullscreen, topScrimUsesCanvas, usesCustomSheetHeader } from '../core/ShellRouteState';
 import type { ShellOverlayFlags } from '../core/ShellRouteState';
 import { filterSidebarConversationRows } from '../core/SidebarNavigation';
-import { isSidebarDerivedNavEnabled, subscribeSidebarDerivedNav } from '../core/LabsSettings';
+import { isSidebarDerivedNavEnabled, parseSidebarDerivedNavEnabled, setSidebarDerivedNavEnabled, SIDEBAR_DERIVED_NAV_STORAGE_KEY, subscribeSidebarDerivedNav } from '../core/LabsSettings';
 import { QuickCommandEntry } from '../core/QuickCommandPalette';
 import { QuickCommandSheet } from '../components/QuickCommandSheet';
 import { OverviewPage } from '../components/OverviewPage';
@@ -1453,8 +1453,16 @@ struct Index {
     ThemeControl.setDefaultTheme(this.rootTheme);
     this.resetDockViewport();
     this.sidebarMounted = true;
-    this.derivedSidebar = isSidebarDerivedNavEnabled();
-    this.unsubscribeSidebar = subscribeSidebarDerivedNav((enabled: boolean) => { this.derivedSidebar = enabled; this.derivedFilter = 0; });
+    this.syncDerivedSidebarState();
+    this.unsubscribeSidebar = subscribeSidebarDerivedNav(() => { this.syncDerivedSidebarState(); });
+    if (this.model.profile?.id && typeof this.model.captureView === 'function') {
+      const gen = this.model.connectionGeneration();
+      const scope = this.model.scope();
+      this.model.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).read().then((raw: string) => {
+        if (!this.sidebarMounted || !this.model.owns(gen, scope)) return;
+        setSidebarDerivedNavEnabled(parseSidebarDerivedNavEnabled(raw));
+      }).catch(() => {});
+    }
     this.sidebarDirectionTree.bind(this.model);
     this.unsubscribeConversationTree = this.look.subscribeSidebarConversationTree((): void => {
       this.sidebarDirectionTree.preferenceChanged();
@@ -1518,6 +1526,17 @@ struct Index {
   @Monitor('routes.detailModel.draft') onDraftSpaceChanged(): void { if (this.floatWindow.syncHub.pendingDropCount > 0) this.tryDrainPendingDrops(false); }
   @Monitor('model', 'model.profile', 'model.connected')
   directionTreeOwnerChanged(): void { if (this.sidebarMounted) this.sidebarDirectionTree.bind(this.model); }
+  private syncDerivedSidebarState(): void {
+    const next = typeof this.model?.sidebarThreeColumnEnabled === 'function'
+      ? this.model.sidebarThreeColumnEnabled(this.wide() ? 'regular' : 'compact')
+      : isSidebarDerivedNavEnabled();
+    if (this.derivedSidebar !== next) {
+      this.derivedSidebar = next;
+      this.derivedFilter = 0;
+    }
+  }
+  @Monitor('model.publicPlacementRead', 'model.legacySidebarDerivedNavServer', 'workstation.breakpoint')
+  sidebarLayoutVariantChanged(): void { this.syncDerivedSidebarState(); }
   @Monitor('model.conversations', 'model.mainId', 'model.mainMachineId', 'model.sidebarConfig', 'model.conversationOrder', 'model.connected', 'routes.spacesShown', 'workstation.breakpoint', 'workstation.collapsed', 'sidebarTaskHistory.revision',
     'sidebarDirectionTree.directionTree', 'sidebarDirectionTree.directionTreeConversationHomes', 'model.assistantSettingsRevision', 'conversationGroupActions.groups', 'conversationGroupActions.busy', 'conversationGroupActions.editor', 'derivedSidebar', 'derivedFilter') conversationsChanged(): void { this.syncConversationRows(); }
   @Monitor('model.appearance') appearanceChanged(): void {
@@ -1629,6 +1648,29 @@ struct Index {
   }
   private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
   @Monitor('workstation.breakpoint', 'workstation.collapsed', 'look.phoneNavigation') extensionConversationViewportChanged(): void { this.extensionConversation.syncViewport(); }
+  private healthExtensionNavigate(name: string, param: Object, owner: ClientModel, effect: ExtensionUINavigationEffect): void {
+    if (this.activeChild !== this.childKey(name, param)) return;
+    const navRow = new ResourceRow('health', 'Health', 'extension');
+    navRow.group = owner.profile.id;
+    navRow.manager = owner.profile.manager;
+    if (owner.profile.id === this.model.profile.id && owner.profile.manager === this.model.profile.manager) {
+      navRow.raw = JSON.stringify(Wire.payload(['navigation_extension', 'navigation_ui'], ['health', 'home']));
+    }
+    runIndexExtensionNavigate({
+      model: this.model,
+      detailModel: owner,
+      openRow: (row: ResourceRow, animate: boolean): void => this.openRow(row, animate),
+      openPhoneConnectorSettings: (): void => this.routes.openPhoneConnectorSettings(),
+      openExtension: (targetOwner: ClientModel, extId: string, uiId: string, title: string, state: string,
+        context: Record<string, Object>, navExt: string, navUi: string): void => {
+        this.routes.openExtension(targetOwner, extId, uiId, title, state, context, navExt, navUi);
+      },
+      openPickedChat: (row: ResourceRow): void => this.openPickedChat(row),
+      openLinkedResource: (row: ResourceRow): void => { void this.openLinkedResource(row); },
+      handoffComposeToAssistant: (targetOwner: ClientModel, draftText: string): Promise<void> => this.routes.handoffComposeToAssistant(targetOwner, draftText),
+      showToast: (message: string): void => this.showRouteToast(message)
+    }, JSON.stringify(navRow), effect);
+  }
   private extensionNavigate(name: string, param: Object, effect: ExtensionUINavigationEffect): void {
     if (this.activeChild !== this.childKey(name, param) || !this.routes.applicationAllowed(param)) return;
     runIndexExtensionNavigate({
@@ -2475,7 +2517,10 @@ struct Index {
     if (!this.sidebarMounted || (!this.wide() && !this.spacesShown && !this.conversationGroupActions.editor)) return;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     this.sidebarTaskHistory.refresh(this.model,this.spacesShown || this.chatSearchShown && !this.startSearchInAgents || this.wide() && !this.rail());
-    const filteredConvs = filterSidebarConversationRows(this.model.conversations.filter((c: ResourceRow) => !isDeletedConversation(c.readData())), isSidebarDerivedNavEnabled(), (c: ResourceRow) => Wire.bool(c.readData(), 'derived'), (c: ResourceRow) => Wire.text(c.readData(), 'sidebar_kind', c.kind));
+    const derivedActive = typeof this.model?.sidebarThreeColumnEnabled === 'function'
+      ? this.model.sidebarThreeColumnEnabled(this.wide() ? 'regular' : 'compact')
+      : isSidebarDerivedNavEnabled();
+    const filteredConvs = filterSidebarConversationRows(this.model.conversations.filter((c: ResourceRow) => !isDeletedConversation(c.readData())), derivedActive, (c: ResourceRow) => Wire.bool(c.readData(), 'derived'), (c: ResourceRow) => Wire.text(c.readData(), 'sidebar_kind', c.kind));
     this.conversationGroupActions.bind(this.model);
     const groups = this.sidebarGroups.project(this.model, filteredConvs, this.sidebarTaskHistory.known(this.model.scope()),
       this.conversationGroupActions, this.derivedSidebar ? this.derivedFilter : -1, this.sidebarDirectionTree.runningConversationIds());
@@ -3599,7 +3644,19 @@ struct Index {
           onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onChat: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address) })
         else this.targetLoading(name, param)
       } else if (name === 'resources' && param === 'health') {
-        HealthWorkspacePage({ model: this.model, onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onChat: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address) })
+        HealthRoutePage({
+          model: this.model,
+          applications: this.applications,
+          active: this.activeChild === this.childKey(name, param),
+          conversationHost: this.extensionConversation.host,
+          refreshRevision: this.extensionRefreshRevision,
+          onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row),
+          onChat: (row: ResourceRow) => this.openFrom(name, param, row),
+          onLink: (address: string) => this.openReader(address),
+          onOpenHealthSettings: () => { if (this.activeChild === this.childKey(name, param)) this.routes.openHealthSettings(); },
+          onExtensionNavigate: (owner: ClientModel, effect: ExtensionUINavigationEffect) => this.healthExtensionNavigate(name, param, owner, effect),
+          onBack: () => { if (this.activeChild === this.childKey(name, param)) this.phoneBack(); }
+        })
       } else if (name === 'resources' || name === 'resource') {
         if (name === 'resources' || this.targetReady(name, param)) ResourcePage({ model: name === 'resources' ? this.model : this.detailModel, onLink: (address: string) => this.openReader(address), kind: name === 'resources' ? param as string : this.routeRow(param).kind, list: name === 'resources', onOpen: (row: ResourceRow) => this.openFrom(name, param, row),
           onHandoff: (row: ResourceRow) => this.routes.handoffResource(row) })

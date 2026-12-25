@@ -472,20 +472,17 @@ func TestPREventsRouteDedupeAcrossSweeps(t *testing.T) {
 		t.Fatalf("sweep 3 (new review ID) total=%d, want 3", got)
 	}
 
-	// Sweep 4: new head-b with conflict + CI failure -> +2 sends.
-	fForge.status = TodoPRStatus{
-		State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure",
-		failingCheck: prFailingCheck{ID: 9001, Name: "lint", Digest: "9001"},
-	}
-	s.sweepPRStatuses(ctx, base.Add(2*time.Second+3*deployRecheck))
-	if got := len(sentToAgent(f)) - before; got != 5 {
-		t.Fatalf("sweep 4 (new head-b) total=%d, want 5", got)
-	}
-
-	// A later sweep reads the same durable receipts for head-b.
-	s.sweepPRStatuses(ctx, base.Add(2*time.Second+4*deployRecheck))
-	if got := len(sentToAgent(f)) - before; got != 5 {
-		t.Fatalf("post-restart sweep re-sent persisted event: total=%d, want 5", got)
+	// Sweeps 4-7: cancelled failure -> pending -> failed re-run (new episode) -> repeat (durable receipt).
+	want := []int{5, 5, 6, 6}
+	for i, checks := range []string{"failure", "pending", "failure", "failure"} {
+		if i == 0 {
+			fForge.status = TodoPRStatus{State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure", failingCheck: prFailingCheck{ID: 9001, Name: "lint", Digest: "9001"}}
+		}
+		fForge.status.Checks = checks
+		s.sweepPRStatuses(ctx, base.Add(2*time.Second+time.Duration(3+i)*deployRecheck))
+		if n := len(sentToAgent(f)) - before; n != want[i] {
+			t.Fatalf("sweep %d (%s head-b) total=%d, want %d", 4+i, checks, n, want[i])
+		}
 	}
 }
 

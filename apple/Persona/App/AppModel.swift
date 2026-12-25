@@ -632,15 +632,26 @@ final class AppModel {
     /// What a chat's model last did on each Mac (`ComputerActivity`), kept by the open chat: the live screen shows it
     /// over the picture.
     var computerActivities: [MachineRef: ComputerActivity] = [:]
+    /// What was open before a side session's open was redirected to its parent (`openChat`), for the parent's own set.
+    @ObservationIgnored private var switchingFrom: SessionKey??
     var openChat: SessionKey? {
         didSet {
             // A side session lives in its parent's chat (#7944): a notification, a Needs You card or a link that names one
             // opens the parent with it shown (ChatView takes `sideLanding`).
+            var redirected = false
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
                 sideLanding = SideLanding(parent: parent, side: sideFold.chat[k] ?? k)
+                // the list re-setting the same side session (`redirectFoldedOpenChat`) counted its open already
+                switchingFrom = .some(oldValue == k ? parent : oldValue)
                 openChat = parent
+                switchingFrom = nil
+                redirected = true
             }
             if let oldValue, oldValue != openChat { releaseUnheldDetail(oldValue) }
+            // a switch counted once: the parent's own set counts a side session's, against what was open before the
+            // person's action (a side session of the chat already open is no switch, #40918)
+            let before = switchingFrom ?? oldValue
+            if !redirected, let k = openChat, k != before { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             if openChat != nil { agentsNavigationRevision += 1 }
         }
     }
@@ -955,7 +966,8 @@ final class AppModel {
             let old = currentStore
             currentStore = newValue
             if let old, newValue != old { releaseUnheldDetail(old) }
-            if newValue != old, newValue != nil {
+            if newValue != old, let k = newValue {
+                SDKOperations.chatSwitchBegan(k, kind: "assistant")
                 #if DEBUG
                 if dictationRequest != nil { ShellTrace.shared.note("dictation request cleared by a conversation") }
                 #endif
@@ -1051,6 +1063,12 @@ final class AppModel {
     }
     /// Per group: the one retry of its waiting messages due in a few seconds (`retryOutboxSoon`).
     @ObservationIgnored var outboxRetry: [String: Task<Void, Never>] = [:]
+    /// Messages whose bubble a line of the chat with their words, and no `client_msg_id`, took while their request was still
+    /// out. It may be their copy, or the same words from a little earlier that the app had not read yet: how the send ends
+    /// says which (`settleEchoed`). Not drawn; in the outbox like the others.
+    @ObservationIgnored var echoed: [SessionKey: [PendingMessage]] = [:]
+    /// Messages the hub took to send by itself later (`keptUndelivered`), for whoever still follows one by its id.
+    @ObservationIgnored var keptSends: Set<UUID> = []
     /// One selective shell-question resend per conversation; ordinary outbox flushing remains independent.
     @ObservationIgnored var resendingShellStarts = Set<SessionKey>()
     #if DEBUG
@@ -1214,8 +1232,8 @@ final class AppModel {
             // All-day recording: the erases and deletes the watch hasn't confirmed go now that a send reaches it
             // (docs/assistant/day-recap.md「Erasing」「Deleting」), paired with a hub or not.
             RecordingDayReceiver.shared.sessionActivated()
-            RecordingModule.tellWatch() // what the hub says of recording, as last remembered (#15214)
             guard let self, self.isPaired, !self.isDemo else { return }
+            RecordingModule.tellWatch(awaitingHello: self.hub?.isAwaitingHello ?? true) // never push "off" before live hello (#41329)
             WatchSync.shared.push(persona: self.personas.chosenID)
             self.pushWatchConfigs()
             summariesChanged()
@@ -1228,7 +1246,10 @@ final class AppModel {
             #endif
         }
         applyPersonaPalette()
-        connection.onCaughtUp = { [weak self] in self?.flushOutbox() }
+        connection.onCaughtUp = { [weak self] in
+            self?.flushOutbox()
+            self?.askAboutFailed()
+        }
         let leaving = [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification]
         for name in leaving {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { @Sendable [weak self] _ in
@@ -1478,6 +1499,7 @@ final class AppModel {
             #endif
         }
         link.live.onAttempt = { [weak self] config, outcome, since in self?.socketTried(group, config, outcome, since: since) }
+        link.live.onRetry = { [weak link] in link?.routeBackoff.clear() } // the person's Retry: no address waits (#41143)
         link.live.credential = { [weak self] config in DeviceCredentialTrade.current(config, traded: self?.tradedTokens ?? [:]) }
         #if DEBUG
         if let hooks = linkHooksForTests {
@@ -1965,6 +1987,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
+        echoed = [:]
         assistantCurrent = DemoHub.shared.mainConversation // Persona opens on a conversation, not a blank new one
         UserDefaults.standard.set(true, forKey: Self.demoKey)
         let demo = makeLink("", .demo)
@@ -2016,6 +2039,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
+        echoed = [:]
         subscribers = [:]
         shown = []
         machines = []
@@ -2119,6 +2143,7 @@ final class AppModel {
         cancelAllItemsAutoRetries()
         OutboundSendersCache.shared.reset()
         chats = [:]
+        echoed = [:]
         subscribers = [:]
         shown = []
         // What was picked for a next message goes with the hubs it was for (#2626), Health's reports too (#2836).
@@ -2288,9 +2313,32 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        showsHealthDestination(probe: .shared, slots: .shared)
+    }
+
+    func showsHealthDestination(probe: HealthExtensionHomeProbe, slots: ExtensionSlots) -> Bool {
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || hasDefaultHealthExtensionHome(probe: probe, slots: slots)
+    }
+
+    /// Whether the Hub's default Manager currently advertises `health/home`, independent of whichever secondary Manager
+    /// is selected in the sidebar.
+    func hasDefaultHealthExtensionHome(probe: HealthExtensionHomeProbe = .shared, slots: ExtensionSlots = .shared) -> Bool {
+        let scope = HealthExtensionHomeProbe.scope(for: self)
+        guard !scope.isDemo, scope.connected, scope.slotsSupported else { return false }
+        if probe.matches(scope) {
+            return probe.hasExtensionHome
+        }
+        if probe.hasPendingDefaultManagerSwitch(for: scope) {
+            return false
+        }
+        return (scope.hubURL.isEmpty || slots.scope?.hub == scope.hubURL)
+            && slots.scope?.group == scope.hubGroup
+            && slots.scope?.manager == nil
+            && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: slots.pages)
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
@@ -3116,6 +3164,7 @@ final class AppModel {
 
     /// Keep an unqualified external open provisional until a hub supplies its row (#9167).
     func openExternal(machineID: String, sessionID: String, group: String?, latestAnswer: Bool = false) {
+        TodoStore.shared.openedFromOutside() // a notification (the system's or the in-app banner) or a link (#41256)
         let key = resolve(machineID: machineID, sessionID: sessionID, group: group)
         open(key, latestAnswer: latestAnswer)
         if group.flatMap(link) == nil, latest(key) == nil, openChat == key {
@@ -3368,12 +3417,18 @@ final class AppModel {
         ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
         #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
+        c.onEchoed = { [weak self] message in
+            guard message.state == .failed else { self?.echoed[key, default: []].append(message); return }
+            Task { await self?.askAboutFailed(key, message.id) }
+        }
+        c.hubKeepsReceipts = { [weak self] in self?.hubKeepsNoReceipts(key.group) == false }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
             self?.recordOwnSends(messages)
         }
         c.onEchoClientMsgIDs = { [weak self] ids in
             self?.agentSwitch.noteTranscriptClientMessageIDs(key, ids: ids)
+            self?.forgetEchoed(key, copies: ids)
         }
         c.onWithdrawn = { [weak self] ids in self?.messagesWithdrawn(key, ids: ids) }
         if let current = session(key), current.assistant == true {
@@ -3392,6 +3447,7 @@ final class AppModel {
 
     /// Forgets a chat held in memory (its group went away).
     func dropChat(_ key: SessionKey) {
+        echoed[key] = nil
         chats[key]?.stopCaching()
         AgentSync.stopDiskPull(key)
         #if DEBUG && os(iOS)
@@ -4655,6 +4711,7 @@ final class AppModel {
     /// False when no page came (nothing older, already loading, or an error).
     @discardableResult
     func loadOlder(_ key: SessionKey, turns: Int = 2) async -> Bool {
+        SDKOperations.olderLoaded()
         let store = chat(key)
         if !store.hasMore, store.showingEarlierHistory {
             return await loadEarlierDirectionHistory(key, turns: turns)
@@ -5177,6 +5234,8 @@ final class AppModel {
         let pending = pendingSessions
         guard !pending.isEmpty else { return } // landed early (`landPendingSessions`)
         pendingSessions = [:]
+        let landing = SDKOperations.beginLanding("ws", "sessions")
+        defer { SDKOperations.endLanding(landing, rows: pending.values.reduce(0) { $0 + $1.count }) }
         applySessions(pending)
     }
 
@@ -5397,6 +5456,8 @@ final class AppModel {
         #if DEBUG || PERF_SIGNPOST
         PerfTrace.push(Self.perfName(ev))
         #endif
+        let landing = SDKOperations.beginLanding("ws", Self.landKind(ev))
+        defer { SDKOperations.endLanding(landing) }
         let isHub = group == hub?.group
         switch ev {
         case .hello(let hello):
@@ -5918,6 +5979,24 @@ final class AppModel {
         if let assistant, let ix = interactions[uid] { keepDelegated(ix, assistant) }
         interactions[uid] = nil
         summariesChanged()
+    }
+
+    /// A message's kind for `SDKOperations` (#40918): one of its closed set, `other` for the rest.
+    private static func landKind(_ ev: ServerEvent) -> String {
+        switch ev {
+        case .hello: "hello"
+        case .counts: "counts"
+        case .machines: "machines"
+        case .sessions, .sessionsDelta, .sessionsList: "sessions"
+        case .items: "items"
+        case .live, .delta: "live"
+        case .interaction, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered: "interaction"
+        case .inbox: "inbox"
+        case .todos: "todos"
+        case .assistantFeed: "assistant_feed"
+        case .taskPlan: "task_plan"
+        default: "other"
+        }
     }
 
     #if DEBUG || PERF_SIGNPOST
@@ -6604,6 +6683,7 @@ final class AppModel {
             return false
         }
         var msg = PendingMessage(text: text, images: images)
+        msg.dispatched = false
         msg.via = via
         if via == nil { msg.steer = followUpSteer(key, text: text) }
         // A steer stays in the transcript. Preserve the old queue prediction when the hub omits the setting.
@@ -6643,6 +6723,13 @@ final class AppModel {
         guard allowSend(key, forMessage: true) else { return }
         let store = chat(key)
         guard let i = store.pending.firstIndex(where: { $0.id == msg.id }) else { return }
+        // The hub is asked first, now. One whose bubble says that it may have gone is asked about below: this tap is the answer.
+        if store.pending[i].wordsSeen == true, store.pending[i].state == .waiting || store.pending[i].mayHaveArrived != true {
+            store.pending[i].state = .waiting
+            store.pending[i].stalledSince = nil
+            flushOutbox()
+            return
+        }
         guard store.pending[i].mayHaveArrived == true else {
             let retryingEffort = store.pending[i].state == .failed && store.pending[i].requiredEffort != nil
             if retryingEffort {
@@ -6657,8 +6744,7 @@ final class AppModel {
                 // Refused with nothing typed: under its old id the hub would answer that refusal again without asking
                 // the computer, and Clear and Send's clear_draft would be another op on a used id (op_id_reused).
                 // Saved before it goes: an app killed meanwhile sends it again under the id it went with.
-                store.pending[i].id = UUID()
-                store.pending[i].refused = nil
+                store.pending[i].renewAfterRefusal()
                 #if canImport(PersonaAgentSwitch)
                 rebindSwitchIntentForRotatedID(&store.pending[i])
                 #endif
@@ -6683,9 +6769,21 @@ final class AppModel {
             // First ask the hub what became of the old id (`GET /api/v1/ops/{id}`): done means it went, and a resend
             // would type it twice; pending means the first try is still running: the same id again waits for its
             // answer. Anything else (failed, still unknown, no receipt) is the user's call, which they made: as a new
-            // message (the old id would be answered from its first try).
-            let state = try? await api(key.group)?.opState(msg.id)
-            guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else { return }
+            // message (the old id would be answered from its first try). No answer is none of these: it stays failed under
+            // its old id. It went under a new one, and both arrived.
+            let answer: String?
+            do { answer = try await api(key.group)?.opRecord(msg.id) } catch {
+                answer = nil
+                show(error)
+            }
+            guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else {
+                settleSend(key, msg.id, .waiting) // its words came into the chat meanwhile: checked as any other (`settleEchoed`)
+                return
+            }
+            guard let state = answer else {
+                settleSend(key, msg.id, .failed)
+                return
+            }
             if state == "done" {
                 chat(key).pending[j].mayHaveArrived = nil
                 agentSwitch.noteSendEchoed(key, id: msg.id)
@@ -6700,6 +6798,7 @@ final class AppModel {
             agentSwitch.clearUncertainSending(key, id: msg.id)
             chat(key).pending[j].id = UUID()
             chat(key).pending[j].mayHaveArrived = nil
+            chat(key).pending[j].wordsSeen = nil
             #if canImport(PersonaAgentSwitch)
             rebindSwitchIntentForRotatedID(&chat(key).pending[j])
             #endif
@@ -6721,6 +6820,7 @@ final class AppModel {
             return
         }
         let gone = store.pending.remove(at: i)
+        agentSwitch.clearUncertainSending(key, id: gone.id) // one that went with an Agent switch held up those after it
         saveOutbox()
         toast = .messageDeleted { [weak self] in self?.undoDiscard(key, gone, at: i) }
     }
@@ -7411,6 +7511,7 @@ final class AppModel {
     func sendInPlaceEditReplacement(_ key: SessionKey, text: String, editGroupID: String?,
                                     reuseImagesFromItemID: String?, clearDraft: String?) async -> (messageID: UUID, outcome: SendOutcome) {
         var msg = PendingMessage(text: text, images: [])
+        msg.dispatched = false
         msg.editGroupID = editGroupID
         msg.reuseImagesFromItemID = reuseImagesFromItemID
         msg.editClearDraft = clearDraft
@@ -8031,7 +8132,7 @@ final class AppModel {
         directionsReadFor = []
         directionNames = [:]
         ModuleState.shared.follow(hub?.group ?? "", features: hub?.currentFeatures ?? []) // the modules this hub allows (#13849)
-        RecordingModule.tellSurfaces()
+        RecordingModule.tellSurfaces(awaitingHello: hub?.isAwaitingHello ?? true)
         if let g = hub?.group {
             assistantConfig = heldAssistant(g)
         }

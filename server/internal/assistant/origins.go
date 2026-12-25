@@ -140,7 +140,7 @@ func (s *Service) pageRoutine() *pageroutine.Component {
 		DiscoveryChanged: s.pageRoutineDiscoveryChanged,
 		SameMachine:      s.sameMachine,
 		Schedule:         s.schedule,
-		Views:            s.viewsComp,
+		Pages:            func() pageroutine.Pages { return s.viewsComp() },
 		SessionOrigin: func(ctx context.Context, machine, session string) (origin, originMachine, ref string, found bool, err error) {
 			origin, ref, _, originMachine, found, err = s.conversationOriginOf(ctx, machine, session)
 			return origin, originMachine, ref, found, err
@@ -416,13 +416,7 @@ type originEvidence struct {
 
 // gatherOriginEvidence reads the inbox's agents and the tasks' conversations (their own, and those in the history).
 func (s *Service) gatherOriginEvidence(ctx context.Context) originEvidence {
-	ev := originEvidence{inbox: map[string]*InboxItem{}, tasks: s.schedule().OwnConversations(ctx)}
-	if b := &s.inbox; b.loaded.Load() {
-		b.mu.Lock()
-		ev.inbox = b.originAgentCopiesLocked()
-		b.mu.Unlock()
-	}
-	return ev
+	return originEvidence{inbox: s.inboxOriginAgentCopies(), tasks: s.schedule().OwnConversations(ctx)}
 }
 
 func guessOrigin(id, title, by string, ev originEvidence) (origin, ref string) {

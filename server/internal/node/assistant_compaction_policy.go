@@ -72,21 +72,7 @@ func (c assistantCompaction) value() assistant.CompactPolicy {
 	return assistant.CompactPolicy{Window: c.window, Capacity: c.capacity, Pin: c.pin, PinWindow: c.pinWindow}
 }
 
-// idleThreshold: an idle conversation is compacted at 75% of its window, below where the agent compacts on its own
-// (Claude Code about 33K short of the window) and early enough to be worth it while the cache is warm.
-func idleThreshold(window int) int { return nodeassistant.IdleThreshold(window) }
-
 func smallerCapacity(a, b int) int { return nodeassistant.SmallerCapacity(a, b) }
-func contextLimit(s string) int    { return nodeassistant.ContextLimit(s) }
-
-func providerCapacity(l proto.ManagedLauncher, model string) int {
-	return nodeassistant.ProviderCapacity(l, model)
-}
-
-// settingsCompaction is what a Claude settings file's env declares: the auto-compact window and the context window.
-func settingsCompaction(arg, cwd, home string) (window, capacity int) {
-	return nodeassistant.SettingsCompaction(arg, cwd, home, nodeSettingsEnvReader)
-}
 
 // nodeSettingsEnvReader stringifies a settings file's env object for the
 // node-free policy core, keeping the typed map at the JSON boundary. Numeric
@@ -151,11 +137,6 @@ func claudeEnvLayers(p Probe, own, configDir, cwd, home string) ([]map[string]st
 		w12ClaudeStringEnv, claudeManagedEnvLayers)
 }
 
-// canCapMainCompactWindow reports whether a start on launcher may apply assistant.main_compact_window.
-func canCapMainCompactWindow(managed bool, launcher, agent string, agentErr error) bool {
-	return nodeassistant.CanCapMainCompactWindow(managed, launcher, agent, agentErr)
-}
-
 // capWindow holds an eligible conversation (a managed launcher or an unmanaged native Claude launcher) to the window
 // the manager sent with it (execution.MainCompactWindow: the main conversation's, #7314, and a leader conversation's,
 // #15318). The launcher's smaller declaration still wins: its compaction window, or its context window when it
@@ -175,14 +156,6 @@ func (c *assistantCompaction) capWindow(execution modelExecution, eligible bool)
 // unmanaged native Claude launchers apply it (capWindow); anywhere else it is 0.
 func (n *Node) mainWindowOn(launcher string, window int) int {
 	return nodeassistant.MainWindowOn(&w12CompactionDeps{n: n}, launcher, window)
-}
-
-// claudeModelUsage is one model's entry in a stream-json result's modelUsage.
-type claudeModelUsage = assistant.ModelUsage
-
-// reportedWindow is the context window Claude Code holds the conversation's model to, 0 when it reports none.
-func reportedWindow(usage map[string]claudeModelUsage, model string) int {
-	return nodeassistant.ReportedWindow(usage, model)
 }
 
 // followWindow sets the idle threshold from the window the agent reports for the conversation's model. p.mu is held.

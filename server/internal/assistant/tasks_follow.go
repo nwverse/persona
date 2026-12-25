@@ -1068,7 +1068,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	// The whole last reply, as Markdown: the session list's last_text is one line cut at 200 characters.
 	_, answer := turnread.Exchange(items)
-	replyAt := turnread.ReplyItem(items).TS
+	replyAt := cmp.Or(turnread.ReplyItem(items).TS, last.SaidAt())
 	text := answer
 	if text == "" && !isUnlinkedAgyPane(last, items) {
 		text = strings.TrimSpace(last.LastText)
@@ -1099,7 +1099,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleLater
 		}
 	}
-	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
+	if read && text != "" && !stopped && !turnread.Quiet(items) && current.Supervision.state(current) == reviewParked &&
 		(last.Loop != nil || fire.NativeLoopID != "") && !last.GoalTurn() {
 		s.finishNativeLoopPark(cctx, current, cmp.Or(fire.TS, since))
 	}

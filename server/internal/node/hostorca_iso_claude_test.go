@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -114,7 +115,7 @@ func (c *isoClaude) box(t *testing.T) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return tuiPromptText(s)
+	return modelpool.TuiPromptText(s)
 }
 
 func (c *isoClaude) waitBox(t *testing.T, what string, ok func(string) bool) {

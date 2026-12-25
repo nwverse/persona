@@ -72,12 +72,10 @@ func conversationControls(t *testing.T, f *cliFixture, id string, p *assistantPr
 			p.mu.Unlock()
 		},
 		PendingApproval: func(pending bool) {
-			n.agyIdleMu.Lock()
-			defer n.agyIdleMu.Unlock()
 			if pending {
-				n.pendingIxSessions = map[string]bool{id: true}
+				n.setPendingInteractionSessions([]string{id})
 			} else {
-				delete(n.pendingIxSessions, id)
+				n.setPendingInteractionSessions(nil)
 			}
 		},
 		PendingFailed: func() bool {
@@ -421,7 +419,13 @@ func conversationHolds(n *Node, p *assistantProc) map[string]func(on bool) {
 		"release":      func(on bool) { p.releaseCompaction = on },
 		"held message": func(on bool) { p.written = map[bool][]assistantInput{true: {{queued: true}}}[on] },
 		"control":      func(on bool) { p.controls = map[bool]map[string]chan assistantControlResponse{true: {"c": nil}}[on] },
-		"card":         func(on bool) { n.pendingIxSessions = map[string]bool{testThread: on} },
+		"card": func(on bool) {
+			if on {
+				n.setPendingInteractionSessions([]string{testThread})
+			} else {
+				n.setPendingInteractionSessions(nil)
+			}
+		},
 		"recovery": func(on bool) {
 			n.recoveryReg().Replace(map[bool]map[string]*assistantTurnRecovery{true: {testThread: {}}}[on])
 		},
@@ -453,7 +457,7 @@ func TestConversationModesCodexTerminalAndWork(t *testing.T) {
 			n, p, c, f := codexTerminalFixture(t)
 			holds := conversationHolds(n, p)
 			hold := func(name string, on bool) {
-				for _, mu := range []*sync.Mutex{&n.agyIdleMu, &n.mu, &p.mu, &c.mu} {
+				for _, mu := range []*sync.Mutex{&n.mu, &p.mu, &c.mu} {
 					mu.Lock()
 					defer mu.Unlock()
 				}

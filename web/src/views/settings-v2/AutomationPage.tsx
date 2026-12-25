@@ -13,6 +13,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
+import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR } from "../../lib/agent-permission-copy";
 import { integrationHref, settingsHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
 import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
@@ -72,6 +73,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
   tasks_kernel?: boolean;
   agent_tasks?: boolean;
@@ -96,6 +98,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   orchestration_policy?: string;
   /** "model_led_retired" when the hub moved the retired model_led tier to guided. */
   orchestration_policy_notice?: string;
+  /** Unified three-tier permission level ("default" | "auto" | "bypassPermissions"). Present on unified managers. */
+  permission_tier?: string;
   task_lessons?: boolean;
   wait_until?: boolean;
   accept_goal_landing_check?: boolean;
@@ -473,7 +477,22 @@ function AutomationPageInner({
         </PageBoundary>
       </Group>
 
-      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      {typeof info?.permission_tier === "string" && info.permission_tier !== "" ? (
+        <Group title={t("settings-park-watch.title")}>
+          <Row
+            anchor="park-watch-auto-approve"
+            label={t("settings-park-watch.auto_approve")}
+            hint={t("settings-agent-permissions.unified_managed_hint")}
+            wrapHint
+            wrapLabel
+            onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+          >
+            <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+          </Row>
+        </Group>
+      ) : (
+        <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      )}
       <WatchStallSettings manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
@@ -697,6 +716,33 @@ function AutomationPageInner({
             >
               <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
+            </select>
+          </Row>
+          <Row
+            anchor="reply-wake-default"
+            label={t("settings-assistantsettings.reply_wake_default")}
+            hint={t("settings-assistantsettings.reply_wake_default_hint")}
+            wrapHint
+            stackOnNarrow
+          >
+            <select
+              aria-label={t("settings-assistantsettings.reply_wake_default")}
+              value={info.agent_reply_wake_default ?? "immediate"}
+              disabled={readOnly || busyField === "agent_reply_wake_default"}
+              className={cx(settingsFieldClass, "w-full sm:w-auto")}
+              onChange={(e) => {
+                const val = e.target.value as "immediate" | "deferred" | "none";
+                void patchConfirmed(
+                  "agent_reply_wake_default",
+                  { agent_reply_wake_default: val },
+                  (r) => r.agent_reply_wake_default === val,
+                  "settings-assistantsettings.reply_wake_unconfirmed",
+                );
+              }}
+            >
+              <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+              <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+              <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
             </select>
           </Row>
           <WorkspaceCleanupRetentionRow
@@ -1152,7 +1198,18 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {typeof info.orchestration_policy === "string" && (
+          {typeof info.permission_tier === "string" && info.permission_tier !== "" ? (
+            <Row
+              anchor="orchestration-policy"
+              label={t("settings-assistantsettings.orchestration_policy")}
+              hint={t("settings-agent-permissions.unified_managed_hint")}
+              wrapHint
+              wrapLabel
+              onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+            >
+              <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+            </Row>
+          ) : typeof info.orchestration_policy === "string" && (
             <OrchestrationPolicyRow
               value={info.orchestration_policy}
               notice={info.orchestration_policy_notice}

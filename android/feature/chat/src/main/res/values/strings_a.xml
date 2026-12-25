@@ -117,7 +117,7 @@
     <string name="chat_answered_labeled">%1$s: %2$s</string>
     <string name="chat_answered_mode_accept_edits">Auto accept edits</string>
     <string name="chat_answered_mode_bypass">Full access</string>
-    <string name="chat_answered_mode_default">Default permissions</string>
+    <string name="chat_answered_mode_default">Ask per request</string>
     <string name="chat_context_ai_edit">AI edit</string>
     <string name="chat_context_linked">Context</string>
     <string name="chat_context_web_selection">Web selection</string>
@@ -295,7 +295,7 @@
     <string name="chat_tasks_permission_plan">Plan mode</string>
     <string name="chat_tasks_permission_auto">Auto-review</string>
     <string name="chat_tasks_permission_bypass">Full access</string>
-    <string name="chat_tasks_permission_default">Default permissions</string>
+    <string name="chat_tasks_permission_default">Ask per request</string>
     <plurals name="chat_tasks_plan_started">
         <item quantity="one">✓ Started %1$d task</item>
         <item quantity="other">✓ Started %1$d tasks</item>

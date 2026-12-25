@@ -28,7 +28,25 @@ const (
 	guestBusy        = "guest_busy"
 )
 
+type topicRule struct {
+	Sender string `json:"sender_id"`
+	Allow  string `json:"allow"`
+	Deny   string `json:"deny"`
+}
+
+type guestPolicy struct {
+	Plain     bool        `json:"guest_dm_plain"`
+	Scope     string      `json:"guest_group_scope"`
+	Groups    []string    `json:"guest_groups"`
+	Excluded  []string    `json:"guest_excluded_groups"`
+	Allow     string      `json:"guest_topic_allow"`
+	Deny      string      `json:"guest_topic_deny"`
+	Overrides []topicRule `json:"guest_topic_overrides"`
+}
+
 type config struct {
+	rules            guestRules
+	policy           guestPolicy
 	enabled          bool
 	mode             string
 	senders          map[string]bool
@@ -94,10 +112,23 @@ type message struct {
 // their package-local name.
 type Host = guestdm.Host
 
+// seenRequest records the result of the most recent hand-over attempt for a message id. A retry must recover
+// the positive receipt after a lost response without starting another turn, while a topic-gate miss stays silent.
+const (
+	seenPending  = "pending"
+	seenAdmitted = "admitted"
+	seenIgnored  = "ignored"
+)
+
+type seenRequest struct {
+	at      time.Time
+	outcome string
+}
+
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {
 	mu        sync.Mutex
-	seen      map[string]time.Time
+	seen      map[string]seenRequest
 	hours     map[string][]time.Time
 	days      map[string][]time.Time
 	running   map[string]bool

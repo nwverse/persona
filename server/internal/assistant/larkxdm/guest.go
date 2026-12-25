@@ -47,6 +47,7 @@ const (
 // record is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type record struct {
+	Group         bool   `json:"group,omitempty"`
 	Key           string `json:"key"`
 	ChatID        string `json:"chat_id"`
 	SenderID      string `json:"sender_id"`
@@ -160,6 +161,18 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	// the new topic the answer starts.
 	threadRoot := guestTopicRoot(requestID, turn.TopicRoot)
 	k := key(senderID, chatID)
+	if turn.Group {
+		if turn.TopicRoot == "" || threadRoot != turn.TopicRoot || turn.WorkspaceRevision != "" || turn.FullSession {
+			return errors.New("invalid group guest turn")
+		}
+		// JSON tuple keys cannot collide across roots or with legacy sender/chat keys.
+		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
+		k = "group:" + hash(string(tuple))
+	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on. The
+	// owner's switch is read before the book's lock: the read may wait on the settings store.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
+	unrestricted := fullSession && s.UnrestrictedEnabled(ctx)
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
@@ -182,9 +195,6 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if idleHours <= 0 {
 		idleHours = 24
 	}
-	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
-	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	checkSession := ""
 	if rec != nil && rec.SessionID != "" && rec.MachineID != "" {
 		busy := rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute
@@ -220,7 +230,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if sessionGone || needsFreshRecord(rec, machine, idleHours, turn, fullSession, unrestricted) {
 		// Changing between isolated guest, read-only tier, workspace grant, and full Persona session,
 		// or finding the bound session archived, deleted, or missing on the machine, starts fresh.
-		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
+		rec = &record{Group: turn.Group, Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
 		b.records[k] = rec
 	}
 	isNew := rec.SessionID == "" || rec.MachineID == ""
@@ -291,7 +301,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 			return tellRefusal(ctx, h, turn, session, refErr)
 		}
-		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
+		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Group: turn.Group, Owner: h.Owner(ctx),
 			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
 			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, Projects: ref.projects,
 			Memories: ref.memories, Published: ref.published, OwnerNote: ownerNote,
@@ -438,15 +448,24 @@ func (s *Service) UnrestrictedSession(ctx context.Context, session string) bool 
 		return false
 	}
 	for _, rec := range b.records {
-		if rec != nil && rec.FullSession && rec.Unrestricted && rec.SessionID == session {
+		if rec.unrestricted(session) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
-	return s.unrestricted != nil && s.unrestricted(ctx)
+func (r *record) unrestricted(id string) bool {
+	return r.fullSession(id) && r.Unrestricted
+}
+
+// UnrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
+// policy means off.
+func (s *Service) UnrestrictedEnabled(ctx context.Context) bool {
+	s.policyMu.RLock()
+	policy := s.unrestricted
+	s.policyMu.RUnlock()
+	return policy != nil && policy(ctx)
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {

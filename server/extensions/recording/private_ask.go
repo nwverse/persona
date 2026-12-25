@@ -426,15 +426,7 @@ func (a *recordingAPI) runDirectPrivateAskModel(ctx context.Context, id string, 
 		MaxTokens: 1536,
 	})
 	if err != nil {
-		lower := strings.ToLower(err.Error())
-		switch {
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			return fail(meetingroom.AskErrorModelTimeout)
-		case strings.Contains(lower, "unavailable"), strings.Contains(lower, "paused"), strings.Contains(lower, "503"):
-			return fail(meetingroom.AskErrorModelUnavailable)
-		default:
-			return fail(meetingroom.AskErrorModelError)
-		}
+		return fail(askErrorOf(ctx, err))
 	}
 	answer := strings.TrimSpace(res.Text)
 	if answer == "" {

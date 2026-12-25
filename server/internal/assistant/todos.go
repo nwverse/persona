@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1078,30 +1077,9 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	if out.Spaces == nil {
 		out.Spaces = []TodoSpace{}
 	}
-	out.Agents = make([]TodoAgent, 0, len(t.Agents))
-	var curr, past []TodoAgent
-	for _, a := range t.Agents {
-		// Dismissed rows are not returned by the API (#762)
-		if a.DismissedAt != nil {
-			continue
-		}
-		if a.ReleasedAt == nil {
-			curr = append(curr, a)
-		} else {
-			past = append(past, a)
-		}
-	}
-	sort.Slice(curr, func(i, j int) bool {
-		return curr[i].LinkedAt.After(curr[j].LinkedAt)
-	})
-	sort.Slice(past, func(i, j int) bool {
-		if past[i].ReleasedAt != nil && past[j].ReleasedAt != nil {
-			return past[i].ReleasedAt.After(*past[j].ReleasedAt)
-		}
-		return false
-	})
-	out.Agents = append(out.Agents, curr...)
-	out.Agents = append(out.Agents, past...)
+	// Dismissed rows are not returned by the API (#762)
+	out.Agents = todolist.OrderAgents(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil },
+		func(a TodoAgent) time.Time { return a.LinkedAt }, func(a TodoAgent) *time.Time { return a.ReleasedAt })
 	out.Supervision = supervision
 	if out.Supervision != nil && out.Supervision.State == reviewNeedsUser && triageReviewState(out) != reviewNeedsUser {
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
@@ -1175,8 +1153,17 @@ func projectBookRows[R any](ctx context.Context, b *todoBook, ids map[string]boo
 	if err != nil {
 		return nil, err
 	}
+	headerOnly := records.HeaderOnly(ctx)
 	return records.SelectLocked(b.todos, ids, keep, func(t *Todo) (R, bool) {
 		row := *t
+		if headerOnly && history.Cold(t.ID) {
+			row.After, row.Spaces, row.Agents = slices.Clone(row.After), slices.Clone(row.Spaces), slices.Clone(row.Agents)
+			if row.Supervision != nil {
+				sv := *row.Supervision
+				row.Supervision = &sv
+			}
+			return project(row), true
+		}
 		if !history.Detail(t.ID, batch, &row.Notes, &row.Supervision) {
 			var zero R
 			return zero, false
@@ -2270,8 +2257,9 @@ func (s *Service) unlinkTodoSpace(ctx context.Context, todoID, mid, space string
 	return nil
 }
 
-// TodoSpaceRenamed: the hub renamed a workspace (todos.space_renamed): todo_spaces and the agents' via follow; when
-// the new name is already linked to another todo, the old link is void (#873).
+// TodoSpaceRenamed: a workspace has another name (todos.space_renamed), given in Persona or at its computer:
+// todo_spaces and the agents' via follow; when the new name is already linked to another todo, the old link is void
+// (#873). The hub tells every rename it sees, and one made in Persona twice: without a link to it nothing changes.
 func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	if r.Old == "" || r.New == "" || r.Old == r.New {
 		return
@@ -2286,12 +2274,13 @@ func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	_, voided := s.todos.spacesByKey[spaceKey(r.MachineID, r.New)]
 	holder := s.todos.spacesByKey[oldKey]
 	s.todos.mu.RUnlock()
+	if holder == "" {
+		s.todos.writing.Unlock()
+		return
+	}
 	// The holder's links in an assistant space stay when the rename voids the space, in the same write (the store
 	// decides whether it does).
-	var keep db.KeptLinks
-	if holder != "" {
-		keep = s.spaceLinksOf(holder, r.MachineID, oldKey, time.Now().UTC())
-	}
+	keep := s.spaceLinksOf(holder, r.MachineID, oldKey, time.Now().UTC())
 	if st := s.todoDB(); st != nil {
 		var err error
 		if voided, err = st.RenameTodoSpace(ctx, r.MachineID, r.Old, r.New, keep); err != nil {
@@ -2302,11 +2291,9 @@ func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	}
 	if voided {
 		s.logf("rename space: target space %s/%s already linked to another todo; voiding old link for %s", r.MachineID, r.New, r.Old)
-		if holder != "" {
-			s.todos.mu.Lock()
-			s.keepLinksLocked(holder, r.MachineID, oldKey, keep)
-			s.todos.unlockMutated(holder)
-		}
+		s.todos.mu.Lock()
+		s.keepLinksLocked(holder, r.MachineID, oldKey, keep)
+		s.todos.unlockMutated(holder)
 		s.voidTodoSpaceInMemory(r.MachineID, r.Old)
 	} else {
 		s.renameTodoSpaceInMemory(r.MachineID, r.Old, r.New)

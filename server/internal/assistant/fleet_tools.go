@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetings"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -360,6 +361,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"), true)
 	}
 
+	if name == modapi.MessageReactTool {
+		var ok bool
+		if ctx, ok = s.reactionGate().BindTool(ctx, machine, session, origin, assistant, ctx.Value(asideCallerKey{}) != nil); !ok {
+			return proto.TextResult("unknown tool "+name, true)
+		}
+	}
 	if assistant || origin == OriginAside {
 		if parent, aside, err := s.asideAuthority(ctx, machine, session, origin); err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
@@ -861,7 +868,7 @@ func (s *Service) enforceStartBoundarySupport(ctx context.Context, mid string, r
 	}
 	m, ok := s.machineByName(ctx, mid)
 	if !ok {
-		return gates.CheckNodeBoundarySupport(mid, mid, false)
+		m = Device{ID: mid}
 	}
 	if err := s.requireNodeBoundary(m, bc); err != nil {
 		return err
@@ -871,15 +878,26 @@ func (s *Service) enforceStartBoundarySupport(ctx context.Context, mid string, r
 }
 
 func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
+	bc, _ := s.sessionBoundaryContext(ctx, machine, session)
+	return bc
+}
+
+func (s *Service) sessionBoundaryContext(ctx context.Context, machine, session string) (*proto.BoundaryConstraints, string) {
 	var launchBC *proto.BoundaryConstraints
-	todoID := ""
+	todoID, cwd := "", ""
 	if r, ok := s.resolvedLaunchFor(ctx, machine, session); ok {
-		launchBC, todoID = r.BoundaryConstraints, r.Todo
+		launchBC, todoID, cwd = r.BoundaryConstraints, r.Todo, r.Workdir
+	}
+	if sess, ok := s.nodeSession(machine, session); cwd == "" && ok {
+		cwd = sess.Cwd
 	}
 	if t, ok := s.taskOfAny(ctx, machine, session); todoID == "" && ok {
 		todoID = t.ID
 	}
-	return proto.MergeBoundaryConstraints(launchBC, s.todoBoundaryConstraints(todoID, nil))
+	if cwd == "" {
+		cwd = s.callerCwd(ctx, machine, session)
+	}
+	return proto.MergeBoundaryConstraints(launchBC, s.todoBoundaryConstraints(todoID, nil)), cwd
 }
 
 func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool) {
@@ -889,7 +907,8 @@ func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, sessio
 		known, readOnly = s.ext.ToolAccess(name)
 	}
 	m, _ := s.fleetMachine(machine)
-	if reason, refused := gates.RefuseHubTool(s.sessionBoundaryConstraints(ctx, machine, session), m.Home, name, args, isConn, known, readOnly); refused {
+	bc, cwd := s.sessionBoundaryContext(ctx, machine, session)
+	if reason, refused := gates.RefuseHubTool(bc, m.Home, cwd, name, args, isConn, known, readOnly); refused {
 		return proto.TextResult(reason, true), true
 	}
 	return proto.ToolResult{}, false

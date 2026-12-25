@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -359,7 +360,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	defer func() {
 		h.shutdown.start()
 		// Close both listeners before draining any clients, including pending upgrades.
-		h.closeLinkTunnelListener()
+		h.peerComponent().CloseLinkTunnelListener()
 		for _, ln := range listeners {
 			_ = ln.Close()
 		}
@@ -380,7 +381,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				h.shutdownLinkTunnel(sctx)
+				h.peerComponent().ShutdownLinkTunnel(sctx)
 			}()
 			wg.Wait()
 			return sctx.Err()
@@ -648,4 +649,4 @@ func (h *Hub) defaultHubName() string {
 
 // meshHubCount is how many hubs of the mesh group this hub is in are online, itself included (1 without peers); the
 // links hear it again when it changes (meshViewChanged, sendLinkEndpoints).
-func (h *Hub) meshHubCount() int { return reachableHubs(h.meshView()) }
+func (h *Hub) meshHubCount() int { return federation.ReachableHubs(h.topologyView()) }

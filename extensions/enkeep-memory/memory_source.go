@@ -309,6 +309,7 @@ func (a *app) invalidateLocalMemoryCaches() {
 	a.memCache.aliases = nil
 	a.memCache.aliasFP = ""
 	a.memCacheMu.Unlock()
+	a.recallDerived.Store(nil)
 	if a.c != nil && a.c.St != nil {
 		a.c.St.LiveDelta().ClearOverlayCache()
 	}
@@ -1651,7 +1652,8 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		hook()
 	}
 	active, reincluded := a.wireApplicabilityFlags()
-	defer eff.AcquireServeTransient()()
+	// Sidecar reads are served on demand by the shared byte-bounded read cache;
+	// no whole-file stream lease is taken during pool warm-up.
 	defer attachScopedClaimsCachesForMode(eff, &claimsIn, isUnified || active)()
 	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profile, memGen, claimsIn, snaps)
 	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {

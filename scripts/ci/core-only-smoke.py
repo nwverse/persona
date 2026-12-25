@@ -139,7 +139,7 @@ MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordin
 
 
 # The recordings the knowledge base holds before the hub starts
-# (server/internal/modules/all/recording_writers_recording_fixture_test.go writes them with the knowledge base and the
+# (server/internal/modules/all/recording_fixture_test.go writes them with the knowledge base and the
 # recording module's writers, as a hub with the recording module leaves them): a meeting with its transcript
 # and minutes, and one whose minutes were still to be written. KEPT_WORDS are found by search: a word of the transcript
 # and one of the minutes.

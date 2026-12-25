@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -251,9 +252,9 @@ type gradingStore struct {
 	landThenFail int
 }
 
-// startPayload is startPayloadIn in the default language.
+// startPayload is pushapp.StartPayloadIn in the default language.
 func startPayload(st FleetState, now time.Time, quiet bool) map[string]any {
-	return startPayloadIn(i18n.Default, st, now, quiet)
+	return pushapp.StartPayloadIn(i18n.Default, st, now, quiet)
 }
 
 // interactionPayload is interactionPayloadIn in the default language.
