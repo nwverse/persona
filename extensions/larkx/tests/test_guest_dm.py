@@ -79,6 +79,58 @@ class GuestDMTest(unittest.TestCase):
         p.update(changes)
         return self.c.channel_send(p)
 
+    def test_plain_is_opt_in_and_never_reacts_before_admission(self):
+        m = guest_message(text="When is the next class?")
+        self.assertIsNone(self.c._guest_request(m, ME))
+        self.c.guest_dm_plain = True
+        with mock.patch.object(self.c, "_maybe_auto_react") as react:
+            self.c._on_live(m)
+            react.assert_not_called()
+        got = self.handed()
+        self.assertEqual(got["guest"]["trigger"], "plain")
+        self.assertEqual(got["guest"]["version"], 2)
+        self.assertEqual(got["text"], m["text"])
+
+    def test_group_topic_mention_beats_trusted_and_replies_at_positive_position(self):
+        from larkx_persona.agent_trusted import normalize_agent_trusted_rules
+        self.c.trusted_rules = normalize_agent_trusted_rules(
+            [{"sender_id": GUEST, "scope": "group", "allow_mention": True}], suffix=self.c.suffix)
+        self.c.guest_groups = {CHAT}
+        m = dict(owner_mention("g1"), chat_kind="group", in_topic=True, root="topic", position=2)
+        self.c._on_live(m)
+        got = self.handed()
+        self.assertEqual((got["topic_root"], got["chat_kind"], got["guest"]["trigger"]),
+                         ("topic", "group", "mention"))
+        self.assertFalse(got["owner"])
+        self.assertIsNone(self.store.trusted_request("g1"))
+        self.answer()
+        sent = self.backend.sent_calls[-1]
+        self.assertEqual((sent["chat"], sent["root"], sent["reply_in_thread"]), (CHAT, "topic", True))
+
+    def test_group_scope_and_structured_mentions(self):
+        m = dict(owner_mention("g1"), chat_kind="group")
+        self.assertIsNone(self.c._guest_request(m, ME))
+        self.c.guest_group_scope = "all_except"
+        self.c.guest_excluded_groups = {CHAT}
+        self.assertIsNone(self.c._guest_request(m, ME))
+        self.c.guest_excluded_groups = {OTHER_CHAT}
+        for changes in ({"sender": OTHER}, {"mentions": []}, {"at_all": True}, {"sender_type": "bot"},
+                        {"chat_kind_unknown": True}, {"in_topic": True}, {"recalled": True},
+                        {"mentions": [{"id": "all"}]}, {"text": "/agent help", "mentions": []}):
+            self.assertIsNone(self.c._guest_request(dict(m, **changes), ME), changes)
+        self.c._on_live(m)
+        self.assertEqual(self.handed()["topic_root"], "g1")
+        self.answer()
+        self.assertEqual(self.backend.sent_calls[-1]["root"], "g1")
+        self.assertFalse(self.backend.sent_calls[-1]["reply_in_thread"])
+
+    def test_gate_ignore_does_not_retry_register_or_send(self):
+        with mock.patch.object(self.hub, "call", side_effect=RpcError("topic_miss", "guest_topic_ignored")) as call:
+            self.c._hand_over_guest(guest_message(), {})
+            call.assert_called_once()
+        self.assertIsNone(self.store.guest_request("g1"))
+        self.assertEqual(self.backend.sent_calls, [])
+
     def test_default_off_and_empty_sender_list_do_not_report(self):
         self.c.guest_dm_enabled = False
         self.c._on_live(guest_message())

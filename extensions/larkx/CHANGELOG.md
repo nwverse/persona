@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.10.0 - 2026-12-25
+
+- Add optional plain direct messages, scoped group mentions and silent topic filtering for allowlisted guests. Update the hub before enabling the new triggers.
+
 ## 0.9.7 - 2026-12-25
 
 - Deduplicate trailing standalone reply suffix lines in `channel.send`, push messages, guest DM replies and guest refusal notices so replies that already end with `agent_reply_suffix` (or `guest_dm_reply_suffix` / route `suffix`) are not emitted with a doubled footer.

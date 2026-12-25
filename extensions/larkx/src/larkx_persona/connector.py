@@ -424,6 +424,11 @@ class Connector:
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
+        self.guest_dm_plain = False
+        self.guest_group_scope = "allowlist"
+        self.guest_groups = frozenset()
+        self.guest_excluded_groups = frozenset()
+        self.guest_topic_filter = False
         # A request (group or direct chat) carries its topic or reply-chain root as the channel message's thread: the
         # hub keeps one conversation per topic/chain (setting agent_group_topics).
         self.topics = True
@@ -647,10 +652,11 @@ class Connector:
                     self.store.mark_chat_read(m["chat"], pos)
                 elif pos > 0:
                     self.store.record_incoming_unread(m["chat"], pos)
-                    self._maybe_auto_react(m)
+                    if not self._guarded_guest(m):
+                        self._maybe_auto_react(m)
             if not self._maybe_hook(m):
                 if not self._maybe_agent(m, prior_chat=prior_chat):
-                    self._maybe_guest_dm(m)
+                    self._maybe_guest_dm(m, prior_chat)
 
     def _is_excluded(self, chat_id, kind=""):
         """Whether chat_id is excluded from inbox, snapshot, archive and history by privacy configuration."""
@@ -1239,40 +1245,73 @@ class Connector:
             me = self._account_id
         if not me:
             return False
+        # Never fall through to owner privileges, even when a guest filter rejects this message.
+        if self._guarded_guest(m):
+            return False
         trusted = self._resolve_trusted_agent_request(m, me, prior_chat=prior_chat)
         if trusted is None:
             return False
         request, trigger, route, trusted_scope = trusted
         return self._dispatch_agent_request(m, me, request, trigger, route, trusted_scope=trusted_scope)
 
+    def _guarded_guest(self, m):
+        if not self.guest_dm_enabled or m.get("sender") not in self.guest_dm_allowed_senders:
+            return False
+        if m.get("chat_kind_unknown") or m.get("chat_kind") not in ("dm", "group"):
+            return (self.guest_dm_plain or self.guest_topic_filter
+                    or self.guest_group_scope != "allowlist" or bool(self.guest_groups))
+        if m.get("chat_kind") == "dm":
+            return self.guest_dm_plain or self.guest_topic_filter
+        return self.guest_group_scope != "allowlist" or bool(self.guest_groups)
+
     def _guest_request(self, m, me):
         """The trigger and stripped request text from an allowed visitor, or None. The owner and their own chat never
         take this path; display names are irrelevant because only stable sender and chat ids are matched."""
         if not self.guest_dm_enabled or not self.guest_dm_allowed_senders or me == m.get("sender"):
             return None
-        if str(m.get("chat_kind") or "").strip().lower() != "dm" or m.get("type") not in AGENT_TYPES:
+        kind = str(m.get("chat_kind") or "").strip().lower()
+        if kind not in ("dm", "group") or m.get("type") not in AGENT_TYPES:
             return None
         sender = str(m.get("sender") or "")
         chat = str(m.get("chat") or "")
         if not m.get("id") or not sender or not chat or sender not in self.guest_dm_allowed_senders:
             return None
-        if self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
+        if kind == "group":
+            if self.guest_group_scope == "allowlist":
+                if chat not in self.guest_groups:
+                    return None
+            elif self.guest_group_scope != "all_except" or chat in self.guest_excluded_groups:
+                return None
+        elif self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
             return None
         if time.time() - (m.get("at") or 0) > AGENT_FRESH_SECONDS:
             return None
-        # A direct-chat topic reply is the one supported chain: the decoder marks it with a negative position and a
-        # distinct root. Main-stream quotes keep a positive position, and group topics stay excluded. Require all
-        # the topic evidence so a malformed or ambiguous message fails closed; no prior topic content is forwarded.
+        if self._guarded_guest(m) and (m.get("chat_kind_unknown") or m.get("recalled") or m.get("deleted")
+                                       or m.get("sender_type") not in (None, "", "user")
+                                       or self._trusted_sender_is_bot(chat, sender)):
+            return None
+        # Direct topics require negative positions. Topic groups can use positive
+        # positions too. Never infer thread membership from a quote alone.
         root = str(m.get("root") or "")
         dm_topic = ((m.get("position") or 0) < 0 and bool(m.get("in_topic"))
                     and root not in ("", "0", str(m.get("id") or "")))
-        if not dm_topic and ((m.get("position") or 0) < 0 or m.get("in_topic") or root
+        if kind == "group":
+            if m.get("in_topic"):
+                if root in ("", "0") or (root == m["id"] and (m.get("position") or 0) < 0):
+                    return None
+            elif (m.get("position") or 0) < 0 or root not in ("", "0") or any(
+                    str(m.get(k) or "") not in ("", "0") for k in ("parent", "topic_id", "thread_id")):
+                return None
+        elif not dm_topic and ((m.get("position") or 0) < 0 or m.get("in_topic") or root
                              or any(str(m.get(key) or "") not in ("", "0")
                                     for key in ("parent", "topic_id", "thread_id"))):
             return None
         text = m.get("text") or ""
         if self._has_reply_suffix(text.rstrip()) or self.store.claimed(HOOK_KEY + m["id"]):
             return None
+        if kind == "group":
+            request = mention_request(text, m.get("mentions"), me)
+            return ("mention", request) if request and not m.get("at_all") else None
         for source in _command_texts(m):
             request = agent_request(source, self.prefix)
             if request is not None:
@@ -1281,10 +1320,12 @@ class Connector:
             request = mention_request(text, m.get("mentions"), me)
             if request is not None:
                 return "mention", request
+        if self.guest_dm_plain and text.strip():
+            return "plain", text.strip()
         return None
 
-    def _maybe_guest_dm(self, m):
-        """Hands one live, fresh, allowlisted non-owner DM trigger to the hub. _on_live is the only caller, so history
+    def _maybe_guest_dm(self, m, prior_chat=None):
+        """Hands one live, fresh, allowlisted visitor trigger to the hub. _on_live is the only caller, so history
         catch-up cannot invoke it. Unlike the owner path this gathers no prior messages, members, quote or images."""
         with self._lock:
             me = self._account_id
@@ -1295,6 +1336,11 @@ class Connector:
         # chat id, exclude it as well; never create or query a self-chat just to decide whether a DM may be a guest.
         if found is None or self._own_chats.get(me) == m["chat"]:
             return
+        guarded = self._guarded_guest(m)
+        if guarded:
+            kind, blocked = self._resolve_trusted_chat_kind(m, False, prior_chat)
+            if blocked or not kind or kind != m.get("chat_kind"):
+                return
         trigger, request = found
         message = {
             "id": m["id"], "text": request or (AGENT_EMPTY % self.prefix),
@@ -1302,6 +1348,11 @@ class Connector:
             "guest": {"version": 1, "sender_id": m["sender"], "chat_id": m["chat"],
                       "trigger": trigger, "request_id": m["id"]},
         }
+        if guarded:
+            message["guest"]["version"] = 2
+        if m.get("chat_kind") == "group":
+            message["chat_kind"] = "group"
+            message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]
         threading.Thread(target=self._hand_over_guest, args=(m, message), daemon=True).start()
 
     def _hand_over_guest(self, m, message):
@@ -1309,6 +1360,8 @@ class Connector:
             try:
                 self.hub.call(CHANNEL + "receive", {"contribution": ID, "message": message})
             except Exception as e:
+                if isinstance(e, RpcError) and e.code == "guest_topic_ignored":
+                    return
                 if wait is None:
                     self._log("handing a guest request to the hub failed: %s" % type(e).__name__)
                     if isinstance(e, RpcError) and e.code == GUEST_START_REFUSED and e.message.strip():
@@ -1945,7 +1998,7 @@ class Connector:
         self._log("outbound hook for %s failed (%s); reply closed by fail_closed" % (payload.get("route_prefix"), why))
 
     def _guest_channel_send(self, p, ref, raw, guest, signed_in, me):
-        """A hub-authorized answer to a reported visitor request: text only, in that exact DM, under the request's
+        """A hub-authorized answer to a reported visitor request: text only, in that exact chat, under the request's
         topic root when it had one and otherwise quoted under the request in the main stream. No mentions or topic
         content are derived from owner context."""
         if (not signed_in or p.get("kind") != "answer" or p.get("chat_id") not in (None, "", guest["chat"])
@@ -1954,8 +2007,10 @@ class Connector:
             raise RpcError("访客回复只能是回到原私聊请求的文本答案", CANNOT_SEND)
         request = self.store.message(guest["id"])
         root = str(request.get("root") or "") if request else ""
-        in_topic = (request is not None and (request.get("position") or 0) < 0 and bool(request.get("in_topic"))
-                    and root not in ("", "0", str(request.get("id") or "")))
+        chat = self.store.chat(guest["chat"]) or {}
+        in_topic = bool(request and request.get("in_topic") and root not in ("", "0")
+                        and (chat.get("kind") == "group" or ((request.get("position") or 0) < 0
+                                                             and root != guest["id"])))
         text = _append_reply_suffix(raw, self.guest_suffix)
         out = self._channel_out("channel:" + ref, guest["chat"], text,
                                 root if in_topic else guest["id"], reply_in_thread=in_topic, account=me)
