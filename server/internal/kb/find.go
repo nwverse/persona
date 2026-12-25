@@ -222,9 +222,21 @@ func (e *Engine) isUntitledDocStub(rel string) bool {
 // isUntitledDocStubContent checks the already-loaded content of rel for an untitled docs/<id>.json stub,
 // avoiding an extra disk read during content scanning. Non-JSON fixtures return false.
 func isUntitledDocStubContent(rel, raw string) bool {
+	var decoded hitJSON
+	return isUntitledDocStubContentDecoded(rel, raw, &decoded)
+}
+
+// isUntitledDocStubContentDecoded shares the matched file's single Item decode. The narrow struct fallback keeps the
+// old answer when an unrelated field prevents a full Item decode.
+func isUntitledDocStubContentDecoded(rel, raw string, decoded *hitJSON) bool {
 	kind, _, ok := entryOf(rel)
 	if !ok || kind != KindDoc {
 		return false
+	}
+	if decoded != nil {
+		if it, fullOK := decoded.decode(raw); fullOK {
+			return it.ID != "" && strings.TrimSpace(it.Title) == ""
+		}
 	}
 	var it struct {
 		ID    string `json:"id"`
@@ -344,7 +356,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		path := f.fullPath(e.Store.Dir)
 		if recordingViewFile(f.rel) {
 			readStart := time.Now()
-			c, st, ok := e.searchText(path, gen, recording)
+			c, st, ok := e.searchTextObserved(path, gen, recording, runStats)
 			runStats.readDone(readStart, ok)
 			stats[i], state[i] = st, findDone
 			if ok {
@@ -476,7 +488,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 				return
 			}
 			readStart := time.Now()
-			c, ok := e.find.textAt(stats[i].path, gen, stats[i])
+			c, ok := e.find.textAtObserved(stats[i].path, gen, stats[i], runStats)
 			runStats.readDone(readStart, ok)
 			if ok {
 				hits[n].found, hits[n].count = read(c, all[i].rel)

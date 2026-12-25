@@ -524,27 +524,7 @@ func (s *Component) routes() {
 				StopCause        string      `json:"stop_cause,omitempty"`
 			}
 			filterMeetingNo := func(res []kb.Result) ([]kb.Result, bool) {
-				if kind != kb.KindRecording {
-					return res, false
-				}
-				want := strings.TrimSpace(r.URL.Query().Get("meeting_no"))
-				if want == "" {
-					return res, false
-				}
-				var matched, unlinked []kb.Result
-				for _, item := range res {
-					ok, conflict := e.Store.RecordingMeetingNoMatch(item.Entry.ID, want)
-					switch {
-					case ok:
-						matched = append(matched, item)
-					case !conflict:
-						unlinked = append(unlinked, item)
-					}
-				}
-				if len(matched) > 0 {
-					return matched, true
-				}
-				return unlinked, false
+				return filterKBMeetingNo(e, kind, r.URL.Query().Get("meeting_no"), res)
 			}
 			if r.URL.Query().Get("tiered") == "1" {
 				messages := r.URL.Query().Get("messages") != "0"
@@ -648,8 +628,7 @@ func (s *Component) routes() {
 		if stopCause != "" {
 			body["stop_cause"] = stopCause
 		}
-		if stopReason == kbwire.SearchStopPartialResults || stopReason == kbwire.SearchStopScanTruncated ||
-			stopReason == kbwire.SearchStopIncomplete {
+		if kbwire.SearchStopIsIncomplete(stopReason) {
 			body["partial"] = true
 		}
 		apierr.WriteJSON(w, body)
@@ -658,9 +637,37 @@ func (s *Component) routes() {
 
 // kbSearchInterruptedZero reports whether an HTTP result list would otherwise look like a completed empty search.
 // Cancellation after the caller disconnected is handled before this; queue, scan and unknown stops are errors.
+// filterKBMeetingNo applies the optional recording meeting-number condition to already-ranked display results.
+// A conflicting linked recording is removed; when at least one matches, only matches are returned.
+func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]kb.Result, bool) {
+	if kind != kb.KindRecording {
+		return res, false
+	}
+	want := strings.TrimSpace(rawWant)
+	if want == "" {
+		return res, false
+	}
+	var matched, unlinked []kb.Result
+	for _, item := range res {
+		ok, conflict := e.Store.RecordingMeetingNoMatch(item.Entry.ID, want)
+		switch {
+		case ok:
+			matched = append(matched, item)
+		case !conflict:
+			unlinked = append(unlinked, item)
+		}
+	}
+	if len(matched) > 0 {
+		return matched, true
+	}
+	return unlinked, false
+}
+
 func kbSearchInterruptedZero(hits int, reason string) bool {
 	// Only a completed search may return a successful empty list. A partial outcome with no displayable result is
-	// still an interrupted zero, and an empty/unknown reason fails closed.
+	// still an interrupted zero, as is a result-limit anomaly or an empty/unknown reason. In particular, a meeting-
+	// number filter that removes every candidate after a capped search must become a retryable 503, not a confident
+	// "no match" response.
 	return hits == 0 && reason != kbwire.SearchStopComplete
 }
 
