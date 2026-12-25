@@ -17,8 +17,8 @@ import (
 // run at work beside its Home Chat, and nobody has opened "new" yet.
 type rosterFake struct {
 	*orcarttest.Fake
-	chats map[string][]any // workspace → its chats' rows in worktree.ps
-	items map[string]map[string]any
+	chats map[string][]any          // workspace → its chats' rows in worktree.ps
+	items map[string]map[string]any // nil: they cannot be read
 	needs map[string]any
 	kept  []orcawire.BotQuestion // what the bridge keeps of the bots' questions
 }
@@ -59,6 +59,9 @@ func newRosterFake(t *testing.T) *rosterFake {
 		return orcarttest.Params{"bots": []any{row("runs", "claude"), row("asks", "claude"), row("new", "codex")}}
 	})
 	f.Handle("bots.items.list", func(p orcarttest.Params) any {
+		if f.items == nil {
+			return orcarttest.Fail{Code: "runtime_busy"}
+		}
 		id, _ := p["botId"].(string)
 		answer := orcarttest.Params{"botId": id, "botName": id}
 		for k, v := range f.items[id] {
@@ -232,17 +235,26 @@ func TestBotRosterCountsWhatWaitsItself(t *testing.T) {
 func TestBotRosterLeavesOutAnsweredQuestions(t *testing.T) {
 	f := newRosterFake(t)
 	var r BotRoster
-	f.kept = []orcawire.BotQuestion{{Key: "fix/e4", Bot: "asks", Done: true}}
-	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 1 || bots["asks"].Ask != "Merge it today?" {
-		t.Errorf("handed back: %+v", bots["asks"])
-	}
-	f.kept[0].Reached = true
-	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 0 || bots["asks"].Ask != "" || bots["asks"].Open != 3 {
-		t.Errorf("answered: %+v", bots["asks"])
-	}
-	f.Handle("bots.items.list", func(orcarttest.Params) any { return orcarttest.Fail{Code: "runtime_busy"} })
-	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 0 || bots["asks"].Open != 3 {
-		t.Errorf("answered, and its items cannot be read: %+v", bots["asks"])
+	f.kept = []orcawire.BotQuestion{{Key: "fix/e4", Bot: "asks", Done: true}, {Key: "watch/e1", Bot: "runs", Done: true, Reached: true}}
+	items := f.items
+	for _, step := range []struct {
+		name             string
+		answered, unread bool
+		needs            int
+		ask              string
+	}{
+		{"handed back", false, false, 1, "Merge it today?"},
+		{"handed back, and its items cannot be read", false, true, 1, ""},
+		{"answered", true, false, 0, ""},
+		{"answered, and its items cannot be read", true, true, 0, ""},
+	} {
+		f.kept[0].Reached, f.items = step.answered, items
+		if step.unread {
+			f.items = nil
+		}
+		if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != step.needs || bots["asks"].Ask != step.ask || bots["asks"].Open != 3 {
+			t.Errorf("%s: %+v", step.name, bots["asks"])
+		}
 	}
 }
 

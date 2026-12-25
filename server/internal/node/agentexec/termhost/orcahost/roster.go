@@ -61,12 +61,11 @@ const botWordsPage = 40
 // botTextMax bounds the words the roster carries of a bot's reply or question, in characters.
 const botTextMax = 400
 
-// Read is the roster. sessions are the Orca chats this computer lists, Orca session → Persona session (nil: none), and
-// kept is what the bridge keeps of the bots' questions: one whose answer the bot has waits on its owner no more, though
-// Orca lists it until the bot has recorded the answer on its item.
-// Orca not running is no bots, not a failure, and so is one that has no bots (an older one, or Bots switched off). A
-// failed read of the workspaces is a failure, so what the manager knows of the bots stands; a bot whose own chats or
-// items cannot be read is listed without them.
+// Read is the roster. sessions are the Orca chats this computer lists, Orca session → Persona session (nil: none). kept
+// is what the bridge keeps of the bots' questions: one whose answer the bot has waits on the owner no more, though Orca
+// lists it until the bot has recorded the answer on its item. Orca not running is no bots, not a failure, and so is one
+// that has no bots (an older one, or Bots switched off). A failed read of the workspaces is a failure, so what the manager
+// knows of the bots stands; a bot whose own chats or items cannot be read is listed without them.
 func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[string]string, kept []orcawire.BotQuestion) (*proto.OrcaBotRoster, error) {
 	bots, err := c.Bots(ctx)
 	switch {
