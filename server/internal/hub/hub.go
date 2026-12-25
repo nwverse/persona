@@ -132,6 +132,9 @@ type Hub struct {
 	pinsSend    sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
 	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
 	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
+	prefsWrite  sync.Mutex // one change of the pins or the mutes at a time (pins.go)
+	// spaces: the computers' workspaces, whose pins, mutes and to-do links go by their names (pins.go).
+	spaces sessioncache.SpaceBook
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id

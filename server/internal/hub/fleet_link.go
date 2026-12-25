@@ -256,6 +256,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	if list == nil {
 		list = []proto.Session{}
 	}
+	renamed := h.spaces.Take(m.cfg.ID, list, time.Now())
 	var newlyDeleted []string
 	var wasDeleted map[string]bool
 	for _, row := range list {
@@ -292,6 +293,7 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	if reordered && h.listRevision() == before {
 		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
 	}
+	h.spaces.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.
