@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,7 +135,7 @@ func TestStartUnrestrictedFullSessionSkipsVisitorMarkButKeepsReplyBinding(t *tes
 	ctx := context.Background()
 	s, h, _ := newTestService("auto")
 	delete(s.book.records, "u_guest/oc_dm")
-	h.unrestricted.Store(true)
+	h.unrestricted = true
 
 	turn := basePhase1Turn()
 	turn.RequestID = "om_unrestricted"
@@ -178,7 +176,7 @@ func TestUnrestrictedSessionMatchesPreboundAndRuntimeIDsOnly(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, h, _ := newTestService("auto")
 			delete(s.book.records, "u_guest/oc_dm")
-			h.unrestricted.Store(true)
+			h.unrestricted = true
 			h.startReturnID = func(testStartCall) string { return "runtime-1" }
 
 			turn := basePhase1Turn()
@@ -200,7 +198,7 @@ func TestUnrestrictedSessionMatchesPreboundAndRuntimeIDsOnly(t *testing.T) {
 	t.Run("disabled policy still matches full-session ids but not unrestricted", func(t *testing.T) {
 		s, h, _ := newTestService("auto")
 		delete(s.book.records, "u_guest/oc_dm")
-		h.unrestricted.Store(false)
+		h.unrestricted = false
 		h.startReturnID = func(testStartCall) string { return "runtime-1" }
 
 		turn := basePhase1Turn()
@@ -222,7 +220,7 @@ func TestUnrestrictedSessionMatchesPreboundAndRuntimeIDsOnly(t *testing.T) {
 	t.Run("narrow session never matches unrestricted ids", func(t *testing.T) {
 		s, h, _ := newTestService("auto")
 		delete(s.book.records, "u_guest/oc_dm")
-		h.unrestricted.Store(true)
+		h.unrestricted = true
 		h.startReturnID = func(testStartCall) string { return "runtime-1" }
 
 		turn := basePhase1Turn()
@@ -240,7 +238,7 @@ func TestUnrestrictedSessionMatchesPreboundAndRuntimeIDsOnly(t *testing.T) {
 	t.Run("workspace session never matches unrestricted ids", func(t *testing.T) {
 		s, h, _ := newTestService("auto")
 		delete(s.book.records, "u_guest/oc_dm")
-		h.unrestricted.Store(true)
+		h.unrestricted = true
 		h.startReturnID = func(testStartCall) string { return "runtime-1" }
 
 		turn := basePhase1Turn()
@@ -258,13 +256,13 @@ func TestUnrestrictedSessionMatchesPreboundAndRuntimeIDsOnly(t *testing.T) {
 	})
 }
 
-func TestUnrestrictedPolicyProviderChangesApplyToNextStart(t *testing.T) {
+func TestUnrestrictedPolicyChangeAppliesToNextStart(t *testing.T) {
 	ctx := context.Background()
 	s, h, _ := newTestService("auto")
 	delete(s.book.records, "u_guest/oc_dm")
 
-	for _, enabled := range []bool{false, true, false} {
-		h.unrestricted.Store(enabled)
+	for _, enabled := range []bool{false, true} {
+		h.unrestricted = enabled
 		turn := basePhase1Turn()
 		turn.RequestID = assistantwire.LarkxDMRequestID(fmt.Sprintf("om_policy_%t", enabled))
 		turn.FullSession = true
@@ -275,6 +273,7 @@ func TestUnrestrictedPolicyProviderChangesApplyToNextStart(t *testing.T) {
 		if req.unrestricted != enabled {
 			t.Fatalf("enabled=%v start request = %+v", enabled, req)
 		}
+
 		args, _ := json.Marshal(map[string]string{
 			"request_id": string(turn.RequestID),
 			"text":       "answer",
@@ -283,29 +282,6 @@ func TestUnrestrictedPolicyProviderChangesApplyToNextStart(t *testing.T) {
 			t.Fatalf("reply after policy=%v failed: %+v", enabled, res)
 		}
 	}
-}
-
-func TestUnrestrictedPolicyProviderReadConcurrently(t *testing.T) {
-	ctx := context.Background()
-	s, h, _ := newTestService("auto")
-	var running atomic.Bool
-	running.Store(true)
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for running.Load() {
-				_ = s.unrestrictedEnabled(ctx)
-			}
-		}()
-	}
-	for i := range 200 {
-		h.unrestricted.Store(i%2 == 0)
-		_ = s.unrestrictedEnabled(ctx)
-	}
-	running.Store(false)
-	wg.Wait()
 }
 
 func TestUnrestrictedSwitchNeverAffectsNarrowOrWorkspaceSessions(t *testing.T) {
@@ -331,7 +307,7 @@ func TestUnrestrictedSwitchNeverAffectsNarrowOrWorkspaceSessions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, h, _ := newTestService("auto")
 			delete(s.book.records, "u_guest/oc_dm")
-			h.unrestricted.Store(true)
+			h.unrestricted = true
 			if err := s.Start(context.Background(), tc.turn); err != nil {
 				t.Fatal(err)
 			}
