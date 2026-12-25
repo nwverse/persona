@@ -47,7 +47,7 @@ func (h *Host) CreateWorktreeUnder(ctx context.Context, space, branch, path, par
 
 // These seeds belong to Orca's generated creature-name pool. Orca applies its retired-name registry, branch prefix
 // and collision retries; omitting branchNameOverride keeps the branch eligible for its first-work rename.
-var GeneratedNames = [...]string{"nautilus", "seahorse", "starfish", "coral", "narwhal", "jellyfish", "octopus", "manta",
+var generatedNames = [...]string{"nautilus", "seahorse", "starfish", "coral", "narwhal", "jellyfish", "octopus", "manta",
 	"dolphin", "manatee", "cuttlefish", "anemone", "urchin", "triton", "nudibranch", "coelacanth"}
 
 func (h *Host) CreateGeneratedWorktree(ctx context.Context, space, parent string) (*host.Created, error) {
@@ -99,7 +99,7 @@ func (h *Host) createWorktree(ctx context.Context, space, branch, path, parent s
 		if _, err := rand.Read(seed[:]); err != nil {
 			return nil, err
 		}
-		req.Name, req.Generated = GeneratedNames[int(seed[0])%len(GeneratedNames)], true
+		req.Name, req.Generated = generatedNames[int(seed[0])%len(generatedNames)], true
 	}
 	_, branchErr := h.local.Git(ctx, src.Path, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	if automatic || branchErr != nil {
