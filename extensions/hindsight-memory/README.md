@@ -21,6 +21,8 @@ The manifest uses the `memory_sources` contribution with implicit `memory.entrie
 
 A query addressed to the main space (`space` empty or `"main"`) is an authorized main-space read in either wire shape the trusted host sends: the published v1 scene frame built from the authenticated conversation, or the private v2 envelope (`contract_version: 2` plus the configured `dataset_id`, acknowledged in the answer). With no project it recalls the `global/main` pool; with bound projects it merges `global/main` with each matching project scope. A v2 dataset that does not match the configured dataset is denied. A non-main privacy space keeps the explicit-project boundary and never widens to `global/main` (it is a separate bank partition, and candidate lineage re-checks the exact scope). Plain v1 frames are only accepted because the extension runs behind the trusted host's process RPC; every result still passes the strict scope/visibility tag filters and the local document-lineage check, so a provider returning out-of-scope records cannot leak them. An unsupported domain/layer yields no entries. Pages are bounded and their cursors check that the result has not changed.
 
+Recall defaults to the `mid` budget and 4,096 tokens, including the same limit for source facts. V1 pages contain only original facts. V2 pages also carry observations marked with `observation: true`. The adapter checks every parent against the current ledger and requires a common scope and visibility. The host must recheck every ID in `source_refs` before using an observation. The compatibility field `source_ref` contains only the first ID.
+
 Since version `0.1.10`, only v2 main-space queries with `include_assistant_only: true` can recall both `shared_with_workers` and `assistant_only` records within their authorized scopes. All other queries are limited to `shared_with_workers`.
 
 The lifecycle methods run on the trusted host's process RPC and require `contribution: "memory"` and `contract_version: 2`. The manager dispatches archive material through the declared `memory.retain` method after checking its grants. Archived material is `assistant_only`. The other lifecycle methods remain local candidates for the upstream Memory Engine protocol. The core request types are defined in `learning.go`, `read.go`, `purge.go` and `state.go`.
@@ -51,7 +53,7 @@ As of version `0.1.13`, retain releases the ledger lock before bank creation, as
 
 Hindsight 1.3.3 can retain mental-model text and its history after the source document has been deleted. The adapter keeps the affected model identities and explicitly deletes each model, requiring both the detail and history readbacks to return HTTP 404. A refresh alone is insufficient. It also verifies source facts and derived observations, erases tracked terminal provider operations, and records a source tombstone so old writes cannot revive the document.
 
-An incomplete deletion returns `pending`. Unknown model or observation lineage, or an unconfirmed model submission, requires a bank rebuild and keeps the bank fenced. The host must retain its original sources, coordinate removal of the affected bank, and reconstruct only still-authorized data in a new dataset. The adapter does not autonomously destroy an entire bank or grant primary engine admission. The receipt covers the checked API-visible document, fact, observation, model and operation surfaces; provider audit history, service backups and physical deletion require separate retention and compliance evidence. Existing Hindsight banks without the adapter's ledger are not imported by this version.
+An incomplete deletion returns `pending`. Models absent from the local ledger and their histories are outside the deletion receipt. The adapter skips them and logs a warning with their count. Owners must review those copies separately. A managed model with inconsistent bank or scope tags, unknown observation lineage, or an unconfirmed model submission, requires a bank rebuild and keeps the bank fenced. The host must retain its original sources, coordinate removal of the affected bank, and reconstruct only still-authorized data in a new dataset. The adapter does not autonomously destroy an entire bank or grant primary engine admission. The receipt covers the checked API-visible document, fact, observation, model and operation surfaces; provider audit history, service backups and physical deletion require separate retention and compliance evidence. Existing Hindsight banks without the adapter's ledger are not imported by this version.
 
 Disabling the extension stops requests. Keep the extension data directory and provider data until the host has coordinated deletion or an independently verified migration. Changing endpoint or dataset selects another ledger and bank namespace.
 
@@ -71,27 +73,3 @@ HINDSIGHT_TEST_URL=http://127.0.0.1:18888 \
 ```
 
 The remaining repository-wide checks are left to CI.
-
-## Background rule mirroring and optional summaries
-
-Edit rules in Persona. The connector exposes status only. It needs the
-`assistant.entries.read` grant and never writes to the Persona ledger.
-Enable the memory source, connector and experimental writes only if the
-configured Hindsight service may receive these rules. The main bank of
-the configured dataset must already exist from a successful retain.
-
-After startup the extension checks the configured books (`main-work`,
-`shared-work`, `leader-work` and `project-<slug>`) and repeats every five
-minutes. It copies visible non-personal active rules without a category or origin space,
-using compact text when available. A directive must have exactly the managed,
-book and rule-key tags to be updated. Missing rules are deactivated. Unchanged
-directives, unrelated tags and mental model instructions are left alone.
-An incomplete ledger read stops the pass. After a timeout the next pass
-reads the provider again before writing. External edits to managed copies
-can be overwritten. Hindsight does not provide conditional PATCH.
-
-The host-only v2 methods
-`memory.models.refresh` and `memory.models.read` use the same partition
-and access constraints as memory operations. Reads require
-`include_background: true`. Summaries expire after seven days and never
-supply permissions or appear on ordinary fact pages.

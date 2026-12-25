@@ -43,11 +43,29 @@ func (e Entry) ID() string {
 // SourceRef is the provider's canonical archive reference used by filtered
 // knowledge searches. It is read-only attribution, never an authorization
 // grant by itself.
+func (e Entry) AllSources(allowed func(string) bool) bool {
+	r := e.record
+	if r.SourceRef == "" || !allowed(r.SourceRef) || len(r.SourceRefs) > 32 {
+		return false
+	}
+	if r.Observation && !slices.Contains(r.SourceRefs, r.SourceRef) {
+		return false
+	}
+	for _, ref := range r.SourceRefs {
+		if ref == "" || !allowed(ref) {
+			return false
+		}
+	}
+	return true
+}
 func (e Entry) SourceRef() string { return e.record.SourceRef }
 func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
+	if e.record.Observation {
+		e.record.Text = "[Inference from " + strings.Join(e.record.SourceRefs, ", ") + "] " + e.record.Text
+	}
 	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
 		e.record.OriginSpace = UnknownTrack

@@ -298,7 +298,7 @@ func (s *Store) finishIngestLocked(in *ingestIntent, c *Chat, recovering bool) e
 			}
 		}
 	}
-	if in.Event != nil {
+	if in.Event != nil && s.recordEvents() {
 		if err := s.publishSourceEvent(*in.Event); err != nil {
 			return err
 		}
@@ -320,8 +320,10 @@ func (s *Store) installIngestLocked(in *ingestIntent, c *Chat) error {
 	if s.archiveClosed {
 		return errArchiveClosed
 	}
-	if err := s.prepareSourceEvent(in); err != nil {
-		return err
+	if s.recordEvents() {
+		if err := s.prepareSourceEvent(in); err != nil {
+			return err
+		}
 	}
 	if in.Version == 1 {
 		in.Receipts.Gen++

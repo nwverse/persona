@@ -83,36 +83,14 @@ func workerProject(e *kb.Engine, slug string) bool {
 	return err == nil && ok && p.Slug == slug && p.Live() && len(p.SensitiveCategories) == 0
 }
 
-// Only live owner documents, projects and topics are eligible. In particular
-// neither a chat digest nor a person or mail connector can assert visibility.
+// Require an explicit grant for this exact revision, even for public projects.
 func workerSource(e *kb.Engine, ref string) bool {
-	kind, id, ok := kb.SummarySourceEntity(ref)
-	if !ok {
-		kind, id, ok = retainedSourceEntity(ref)
-	}
-	if !ok && kb.SearchPathMatches(ref, "", false) {
-		var rest string
-		kind, rest, _ = strings.Cut(ref, "/")
-		if kind == kb.KindDoc {
-			id, ok = strings.CutSuffix(rest, ".json")
-		} else {
-			id, _, ok = strings.Cut(rest, "/")
-		}
-	}
-	if !ok || id == "" || kb.SafeID(id) != id {
+	kind, id, ok := retainedSourceEntity(ref)
+	if !ok || kind != kb.KindDoc || !strings.HasPrefix(ref, "shared:") || kb.SafeID(id) != id || e.ArchiveHidden(kind, id) {
 		return false
 	}
-	switch kind {
-	case kb.KindProject:
-		return workerProject(e, id)
-	case kb.KindTopic:
-		topic, found := e.Store.Topic(id)
-		return found && topic.Slug == id && len(topic.SensitiveCategories) == 0
-	case kb.KindDoc:
-		doc, found, err := e.Store.ItemStrict(kind, id)
-		return err == nil && found && doc.ID == id && doc.Source == kb.UserWriter && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
-	}
-	return false
+	doc, found, err := e.Store.ItemStrict(kind, id)
+	return err == nil && found && doc.ID == id && kb.SharedRemember(doc) && kb.RememberSource(doc) == ref && doc.Source == kb.UserWriter && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string) ([]assistantwire.KBAgentMatch, string, bool) {
@@ -154,7 +132,7 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string)
 		}
 		text := entry.Assistant("").Text
 		key := normalizeSearchText(text)
-		if !entry.WorkerFact() || seen[key] || privateFactText(text) || kb.AutomatedStatus(text) || !workerSource(e, entry.SourceRef()) {
+		if !entry.WorkerFact() || seen[key] || privateFactText(text) || kb.AutomatedStatus(text) || !entry.AllSources(func(ref string) bool { return workerSource(e, ref) }) {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}

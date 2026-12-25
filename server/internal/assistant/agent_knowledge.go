@@ -43,6 +43,11 @@ func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd, todoID stri
 	return prompt
 }
 
+func (s *Service) workerMemoryEnabled(ctx context.Context) bool {
+	reader, ok := any(s.ext).(interface{ PrimaryMemoryConfigured() bool })
+	return ok && settings.BoolOn(s.settings(ctx).AgentMemorySearch) && reader.PrimaryMemoryConfigured()
+}
+
 func (s *Service) agentMemorySearch(machine, session string) knowledge.MemorySearch {
 	return kbtools.NewWithSync(kbToolsHost{s}, s.ext).WorkerSearch(s.store(), func(ctx context.Context) (string, string) {
 		cfg := s.settings(ctx)

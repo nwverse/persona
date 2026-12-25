@@ -158,7 +158,6 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	projects := &kbProjectScans{}
 	lanes := []*Lane{
 		&Lane{name: "archive", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
-		c.sourceEventsLane(),
 		&Lane{name: "chat-compression", heavy: true, run: func(ctx context.Context, e *kb.Engine) {
 			c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, compression) })
 			c.kbProjectUpkeep(ctx, e, projects)
@@ -179,7 +178,7 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
 	}
 	if c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured() {
-		lanes = append(lanes, c.memoryRetainLane())
+		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane())
 	}
 	return newKBLanes(lanes...)
 }

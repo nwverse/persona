@@ -239,7 +239,7 @@ func TestAgentKnowledgeMemoryScopes(t *testing.T) {
 			t.Fatal(scope)
 		}
 	}
-	if got := call("memory", nil); strings.Contains(got, "memory") || strings.Contains(got, "projects/") {
+	if got := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"scope":"memory","query":"Example"}`), true, true, nil); !got.IsError {
 		t.Fatal(got)
 	}
 	for _, key := range []string{"project", "space", "visibility", "includeAssistantOnly"} {

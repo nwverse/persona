@@ -71,17 +71,18 @@ type PurgeTombstone struct {
 // PurgeReceipt is the result of an installation's idempotent cleanup.
 // Verified is set by the coordinator only after independent readback.
 type PurgeReceipt struct {
-	Target      PurgeTarget `json:"target"`
-	ID          PurgeID     `json:"purge_id"`
-	Epoch       PolicyEpoch `json:"policy_epoch"`
-	Matched     int         `json:"matched"`
-	Removed     int         `json:"removed"`
-	Recomputed  int         `json:"recomputed"`
-	Pending     int         `json:"pending"`
-	Operation   string      `json:"operation_ref,omitempty"`
-	Verified    bool        `json:"verified"`
-	Checkpoint  PolicyEpoch `json:"checkpoint,omitempty"`
-	CompletedAt time.Time   `json:"completed_at,omitempty"`
+	Target          PurgeTarget `json:"target"`
+	ID              PurgeID     `json:"purge_id"`
+	Epoch           PolicyEpoch `json:"policy_epoch"`
+	Matched         int         `json:"matched"`
+	Removed         int         `json:"removed"`
+	Recomputed      int         `json:"recomputed"`
+	Pending         int         `json:"pending"`
+	Operation       string      `json:"operation_ref,omitempty"`
+	ReleasedByOwner bool        `json:"released_by_owner,omitempty"`
+	Verified        bool        `json:"verified"`
+	Checkpoint      PolicyEpoch `json:"checkpoint,omitempty"`
+	CompletedAt     time.Time   `json:"completed_at,omitempty"`
 }
 
 // PurgeReadback is a fresh inspection of the affected dataset after cleanup.
@@ -140,7 +141,7 @@ func (i *PurgeIntent) Require(targets ...PurgeTarget) {
 // ledgers can hold receipts for a memory file, which never block.
 func (i PurgeIntent) Blocks(target PurgeTarget) bool {
 	return i.Tombstone.Selector.Artifact == nil && slices.ContainsFunc(i.Receipts, func(r PurgeReceipt) bool {
-		return !r.Verified && (target == PurgeTarget{} || r.Target == target)
+		return !r.Verified && !r.ReleasedByOwner && (target == PurgeTarget{} || r.Target == target)
 	})
 }
 
@@ -169,8 +170,8 @@ func (i *PurgeIntent) Advance() {
 	}
 }
 
-// RegisterTargets retains installation identity even when a dataset is
-// disabled or uninstalled. New targets must acknowledge earlier tombstones.
+// RegisterTargets records a writer before dispatch. It could not have
+// received an earlier deleted source through this installation.
 func (l *PurgeLedger) RegisterTargets(targets []PurgeTarget) bool {
 	changed := false
 	for _, target := range targets {
@@ -179,13 +180,6 @@ func (l *PurgeLedger) RegisterTargets(targets []PurgeTarget) bool {
 		}
 		l.Installations = append(l.Installations, target)
 		changed = true
-		for id, intent := range l.Intents {
-			intent.Require(target)
-			if intent.LocalSettled() {
-				intent.Advance()
-			}
-			l.Intents[id] = intent
-		}
 	}
 	return changed
 }

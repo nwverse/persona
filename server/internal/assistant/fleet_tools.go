@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
@@ -265,7 +265,15 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		if !assistant {
 			if s.agentKnowledgeAllowed(ctx, machine, session) {
-				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
+				notes := toolsNamed(agentKnowledgeToolNames)
+				if s.workerMemoryEnabled(ctx) {
+					for i := range notes {
+						if notes[i].Name == assistantwire.KBAgentSearch {
+							notes[i] = prompts.AgentSearchTool(s.toolLanguage(ctx))
+						}
+					}
+				}
+				tools = append(tools, notes...)
 			}
 			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
 				tools = append(tools, lt...)
@@ -438,7 +446,11 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
 		typed := (background || cfg.NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
-		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, s.agentMemorySearch(machine, session))
+		var search knowledge.MemorySearch
+		if settings.BoolOn(cfg.AgentMemorySearch) {
+			search = s.agentMemorySearch(machine, session)
+		}
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, search)
 	}
 	callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against

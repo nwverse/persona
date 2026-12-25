@@ -30,6 +30,9 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 // publishSummary runs under applyMu after the user edit commits. A retry can publish a missing receipt, but an old
 // op_id cannot publish a different summary that was written after it.
 func (s *Store) publishSummary(kind, id, summary string) error {
+	if !s.recordEvents() {
+		return nil
+	}
 	var source string
 	switch kind {
 	case KindProject:

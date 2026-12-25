@@ -369,8 +369,9 @@ type Store struct {
 	observeMu sync.RWMutex
 	changed   func(Change)
 	// sourceEvents protects the archive's committed event receipts.
-	sourceEvents sourceEventJournal
-	zone         *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
+	sourceEvents       sourceEventJournal
+	RecordSourceEvents func() bool
+	zone               *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
 	// settled: the zone every file was last moved into without an error (Rezone skips the walk while it holds).
 	settled string
 	// ingestWrite is a per-store failure-injection seam; nil uses fsync and atomic replacement.
@@ -411,13 +412,14 @@ func (s *Store) bumpMutationVersion() {
 	}
 }
 
-func NewStore(dir string) (*Store, error) {
+func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
+func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
-	s := &Store{Dir: dir}
+	s := &Store{Dir: dir, RecordSourceEvents: enabled}
 	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err

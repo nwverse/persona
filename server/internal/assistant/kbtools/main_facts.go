@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-const mainFactTimeout = 1500 * time.Millisecond
+const mainFactTimeout = 1200 * time.Millisecond
 
 func privateFactText(text string) bool {
 	return kb.PrivateProfileLine(text) || outboundtext.PrivacySignal(text)
@@ -35,18 +35,12 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if matches == nil {
 		return nil
 	}
-	// Leave time for the rest of the snapshot before the warm 2.5s fallback.
-	// Never send a rejected or low-signal query even to the classifier.
-	if screen != nil {
-		turn, stop := context.WithTimeout(ctx, 2100*time.Millisecond)
-		defer stop()
-		if !screen(turn, query) || turn.Err() != nil {
-			return nil
-		}
-		ctx = turn
-	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
+	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
+	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
+		return nil
+	}
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
 		return nil
@@ -77,17 +71,22 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 		if !matches(entry) {
 			continue
 		}
-		ref, text := entry.SourceRef(), entry.Assistant("").Text
-		if privateFactText(text) || !searchSourceMatches(ref, "", "", true) {
+		text := entry.Assistant("").Text
+		if privateFactText(text) || kb.AutomatedStatus(text) {
 			continue
 		}
-		if kb.SearchPathMatches(ref, "", true) {
-			if _, _, exists := e.EntitySensitivityFromRel(ref); !exists {
-				continue
+		if entry.AllSources(func(src string) bool {
+			if kb.SearchPathMatches(src, "", true) {
+				if _, _, exists := e.EntitySensitivityFromRel(src); !exists {
+					return false
+				}
 			}
-		}
-		if visibleRecallEntry(ctx, e, ref, text, &chats) {
+			return searchSourceMatches(src, "", "", true) && visibleRecallEntry(ctx, e, src, text, &chats)
+		}) {
 			out = append(out, entry)
+			if len(out) == 3 {
+				break
+			}
 		}
 	}
 	if ctx.Err() != nil {

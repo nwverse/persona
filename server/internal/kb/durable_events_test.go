@@ -24,7 +24,7 @@ func readSourceEvents(t *testing.T, s *Store) []kbwire.DurableEvent {
 func TestDurableEventRecoversAfterFileCommitBeforeDBAppend(t *testing.T) {
 	for _, stop := range []string{"before-receipt", "after-receipt"} {
 		t.Run(stop, func(t *testing.T) {
-			s, err := NewStore(t.TempDir())
+			s, err := NewStoreWithEvents(t.TempDir(), func() bool { return true })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -55,7 +55,7 @@ func TestDurableEventRecoversAfterFileCommitBeforeDBAppend(t *testing.T) {
 				t.Fatalf("missing event intent: %v, %v", ok, err)
 			}
 			assertArchiveCounts(t, s, id, 1, 1)
-			reopened, err := NewStore(s.Dir)
+			reopened, err := NewStoreWithEvents(s.Dir, func() bool { return true })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +89,7 @@ func TestDurableEventRecoversAfterFileCommitBeforeDBAppend(t *testing.T) {
 }
 
 func TestDurableSourceUpdateCreatesOnlyNewRevision(t *testing.T) {
-	s, err := NewStore(t.TempDir())
+	s, err := NewStoreWithEvents(t.TempDir(), func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}

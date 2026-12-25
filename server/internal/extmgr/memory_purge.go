@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
@@ -31,17 +30,16 @@ func memoryPurgeTargets(p *extension.Extension) []assistantwire.PurgeTarget {
 	return out
 }
 
-func (h *Manager) memoryPurgeInventory() []assistantwire.PurgeTarget {
-	var out []assistantwire.PurgeTarget
-	if h.extensions != nil {
-		for _, p := range h.extensions.reg.Snapshots() {
-			out = append(out, memoryPurgeTargets(p)...)
-			if target, ok := h.extensions.retainPurgeTarget(p); ok && !slices.Contains(out, target) {
-				out = append(out, target)
-			}
-		}
+func (h *Manager) purgeSignal() chan struct{} {
+	h.purgeOnce.Do(func() { h.purgeWake = make(chan struct{}, 1) })
+	return h.purgeWake
+}
+
+func (h *Manager) wakePurges() {
+	select {
+	case h.purgeSignal() <- struct{}{}:
+	default:
 	}
-	return out
 }
 
 func (h *Manager) archivePurgeSelector(source string, inbox bool) assistantwire.PurgeSelector {
@@ -60,10 +58,11 @@ func (h *Manager) beginConnectorPurge(ctx context.Context, source string, inbox 
 	if st == nil {
 		return id, nil, nil
 	}
-	i, err := memorypurge.Accept(ctx, st, id, h.archivePurgeSelector(source, inbox), h.memoryPurgeInventory())
+	i, err := memorypurge.Accept(ctx, st, id, h.archivePurgeSelector(source, inbox), nil)
 	if err != nil {
 		return "", nil, err
 	}
+	h.wakePurges()
 	if i.LocalSettled() {
 		result := sourceForgotten{KBForgotten: i.Archive, Inbox: i.Inbox, PurgeID: i.Tombstone.ID, PurgePhase: i.Phase}
 		return i.Tombstone.ID, &result, nil
@@ -93,10 +92,11 @@ func (h *Manager) forgetCoordinated(ctx context.Context, source string, inbox bo
 	defer cancel()
 	h.purgeMu.Lock()
 	defer h.purgeMu.Unlock()
-	intent, err := memorypurge.Accept(ctx, st, id, h.archivePurgeSelector(source, inbox), h.memoryPurgeInventory())
+	intent, err := memorypurge.Accept(ctx, st, id, h.archivePurgeSelector(source, inbox), nil)
 	if err != nil {
 		return sourceForgotten{}, err
 	}
+	defer h.wakePurges()
 	return h.resumeConnectorPurge(ctx, st, intent, totals)
 }
 
@@ -165,41 +165,40 @@ func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypur
 	return archiveMemoryPurge{manager: h, grant: grant}
 }
 
-// A configured dataset can have a different identity from its contribution.
-// Keep its deletion obligation even while the installation is switched off.
-func (ps *extensions) retainPurgeTarget(p *extension.Extension) (assistantwire.PurgeTarget, bool) {
-	b := ps.memory.engineConfig().archiveWriter()
-	if b == nil || p == nil || p.Record.ID != b.Extension || !p.Record.InstalledAt.Equal(b.InstalledAt) {
-		return assistantwire.PurgeTarget{}, false
-	}
-	return assistantwire.PurgeTarget{Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt), Dataset: b.Dataset}, true
-}
-
-// The retry loop also picks up intents from a restored bundle, and keeps
-// completed local work while a disabled or offline engine is outstanding.
+// Only unfinished connector work needs a retry timer. Startup also covers
+// restored ledgers and a crash between acceptance and notification.
 func (h *Manager) memoryPurgeLoop(ctx context.Context) {
 	st := memorypurge.StoreOf(h.store)
 	if st == nil {
 		return
 	}
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
+	wake := h.purgeSignal()
 	for {
 		if !h.drQuarantined() {
 			h.retryMemoryPurges(ctx, st)
 		}
+		ledger, err := memorypurge.Load(ctx, st)
+		var retry <-chan time.Time
+		pending := err != nil
+		for _, i := range ledger.Intents {
+			if i.Pending() && i.Tombstone.Selector.Artifact == nil {
+				pending = true
+				break
+			}
+		}
+		if pending {
+			retry = time.After(time.Minute)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wake:
+		case <-retry:
 		}
 	}
 }
 
 func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
-	if err := memorypurge.Register(ctx, st, h.memoryPurgeInventory()); err != nil {
-		return
-	}
 	l, err := memorypurge.Load(ctx, st)
 	if err != nil {
 		return
@@ -209,6 +208,23 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 			continue
 		}
 		t := intent.Tombstone
+		if intent.LocalSettled() && h.extensions != nil {
+			if cfg := h.extensions.memory.engineConfig(); cfg != nil {
+				for _, b := range cfg.bindings() {
+					if b.ConfirmCleanPurge != string(t.ID) {
+						continue
+					}
+					p := h.extensions.reg.Snapshot(b.Extension)
+					if !b.matches(p) {
+						continue
+					}
+					target := assistantwire.PurgeTarget{Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt), Dataset: b.Dataset}
+					if intent.Blocks(target) {
+						_ = memorypurge.ConfirmClean(ctx, st, t.ID, target)
+					}
+				}
+			}
+		}
 		if t.Selector.Artifact != nil {
 			// The provenance service owns node file cleanup, and no engine holds a copy.
 			continue

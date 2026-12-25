@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const methodMemoryRetain = "memory.retain"
+const methodMemoryRetain = ext.MemoryRetainMethod
 
 var errMemoryRetainPending = errors.New("memory retain receipt is pending")
 
@@ -42,9 +43,14 @@ func (h *Manager) MemoryRetainConfigured() bool {
 		return false
 	}
 	if h.startedNow() && h.extensions != nil {
-		return h.extensions.memory.engineConfig().archiveWriter() != nil
+		return h.MemoryRetainConsumer() != ""
 	}
 	return h.cfg != nil && h.cfg.ExtensionMemoryEngines.archiveWriter() != nil
+}
+
+func (h *Manager) WorkerMemoryWritable() bool {
+	g, ok := h.memoryRetainGrant()
+	return ok && slices.Contains(g.binding.WriteVisibility, kbwire.RetainWorkerVisibility)
 }
 
 type memoryRetainGrant struct {
@@ -128,43 +134,25 @@ func (h *Manager) retainCategoriesAllowed(ctx context.Context, extensionID strin
 	}), nil
 }
 
-// This is the private candidate retain envelope for an explicitly declared
+// Use the SDK retain envelope for an explicitly declared
 // memory_sources method. The source field is the versioned source reference.
 // The stream position supplies an increasing revision for a stable segment.
-type memoryRetainSourceRef struct {
-	ID       string `json:"source_id"`
-	Segment  string `json:"segment"`
-	Revision uint64 `json:"source_revision"`
-}
-
-type memoryRetainScope struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
-}
-
-type memoryRetainParams struct {
-	Contribution    string                `json:"contribution"`
-	ContractVersion int                   `json:"contract_version"`
-	OwnerID         string                `json:"owner_id"`
-	SpaceID         string                `json:"space_id"`
-	DatasetID       string                `json:"dataset_id"`
-	OperationID     string                `json:"operation_id"`
-	SourceRef       memoryRetainSourceRef `json:"source"`
-	Scope           memoryRetainScope     `json:"scope"`
-	Visibility      string                `json:"visibility"`
-	Categories      []string              `json:"categories"`
-	Content         string                `json:"content"`
-	Timestamp       string                `json:"timestamp"`
-}
+type memoryRetainSourceRef = ext.MemoryRetainSourceRef
+type memoryRetainScope = ext.MemoryRetainScope
+type memoryRetainParams = ext.MemoryRetainParams
 
 func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial) memoryRetainParams {
 	ref := material.Ref
 	b := grant.binding
+	visibility := kbwire.RetainArchiveVisibility
+	if material.SharedWithWorkers {
+		visibility = kbwire.RetainWorkerVisibility
+	}
 	return memoryRetainParams{
-		Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
+		Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
-		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility,
+		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: visibility,
 		Categories: material.Categories, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -180,6 +168,9 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	if !ok || consumer != grant.consumer {
 		return errMemorySourceChanged
 	}
+	if material.SharedWithWorkers && (material.Ref.Kind != kbwire.SourceRemember || !strings.HasPrefix(string(material.Ref.SourceID), "shared:") || len(material.Categories) != 0 || !slices.Contains(grant.binding.WriteVisibility, kbwire.RetainWorkerVisibility)) {
+		return errMemoryReadNotGranted
+	}
 	if reserve == nil || event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
 		strings.TrimSpace(material.Content) == "" || len(material.Content) > kbwire.RetainContentMost || !utf8.ValidString(material.Content) || strings.ContainsRune(material.Content, 0) ||
 		fmt.Sprintf("%x", sha256.Sum256([]byte(material.Content))) != material.Ref.Digest {
@@ -191,9 +182,6 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	}
 	ctx, err := memorypurge.CaptureWork(ctx, h.store)
 	if err != nil {
-		return err
-	}
-	if err := memorypurge.Register(ctx, st, []assistantwire.PurgeTarget{grant.target}); err != nil {
 		return err
 	}
 	ledger, err := memorypurge.Load(ctx, st)
@@ -244,6 +232,11 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 			return err
 		}
 		defer release()
+		if material.Ref.ChatID != "" && !slices.Contains(ledger.Installations, grant.target) {
+			if err := memorypurge.RegisterDispatch(ctx, grant.target); err != nil {
+				return err
+			}
+		}
 		callCtx := rpc.WithAfterDispatched(ctx, release)
 		err = fencedMemoryCaller{caller, current}.Call(callCtx, methodMemoryRetain, params, &raw)
 		var remote *rpc.Error
@@ -268,15 +261,12 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 }
 
 func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
-	var receipt struct {
-		OperationID string   `json:"operation_id"`
-		Status      string   `json:"status"`
-		DocumentID  string   `json:"document_id"`
-		Revision    uint64   `json:"revision"`
-		Pending     []string `json:"pending"`
-	}
+	var receipt ext.MemoryRetainResult
 	if len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &receipt) != nil || receipt.OperationID != params.OperationID {
 		return ErrMemoryResponseInvalid
+	}
+	if receipt.Status == "submitted" && params.Async && receipt.ProviderOperation != "" && len(receipt.ProviderOperation) <= 256 && receipt.Revision == params.SourceRef.Revision {
+		return &kbwire.RetainSubmitted{Shared: params.Visibility == kbwire.RetainWorkerVisibility, Operation: receipt.OperationID, Provider: receipt.ProviderOperation}
 	}
 	if receipt.Status == "pending" {
 		return errMemoryRetainPending
@@ -285,4 +275,41 @@ func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
 		return ErrMemoryResponseInvalid
 	}
 	return nil
+}
+
+// PollMemoryRetain checks a previously accepted operation without sending
+// text, and cannot switch to a replacement installation after a restart.
+func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
+	g, ok := h.memoryRetainGrant()
+	if !ok || g.consumer != consumer {
+		return "", errMemorySourceChanged
+	}
+	b, ps := g.binding, h.extensions
+	hp := ps.runtimeAt(b.Extension)
+	if !memoryRuntimeEpoch(hp, g.epoch) {
+		return "", errMemorySourceChanged
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.TimeoutMS)*time.Millisecond)
+	defer cancel()
+	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	if err != nil {
+		return "", err
+	}
+	current := func() bool {
+		return ps.memory.engineConfig() == g.config && ps.memorySourceCurrent(b.Extension, hp, g.epoch, gen) && !h.isMember()
+	}
+	visibility := kbwire.RetainArchiveVisibility
+	if r.Shared {
+		visibility = kbwire.RetainWorkerVisibility
+	}
+	params := ext.MemoryReceiptParams{Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{{Kind: "global", ID: "main"}}, Visibility: []string{visibility}}
+	var raw json.RawMessage
+	if err := (fencedMemoryCaller{caller, current}).Call(ctx, ext.MemoryReceiptMethod, params, &raw); err != nil {
+		return "", err
+	}
+	var result ext.MemoryRetainResult
+	if !current() || len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &result) != nil || result.OperationID != r.Operation || result.ProviderOperation != r.Provider {
+		return "", ErrMemoryResponseInvalid
+	}
+	return result.Status, nil
 }

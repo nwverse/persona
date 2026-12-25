@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -428,14 +429,17 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	partial := observation("partial", world, other)
 	standalone := observation("standalone", other)
 	unauthorized := observation("unauthorized", fresh, foreign)
+	unauthorized.SourceUnits = []string{fresh.ID} // The second lineage field must still be checked.
+	missing := observation("missing", world)
+	missing.SourceFacts = append(missing.SourceFacts, "missing-parent")
 	a := fixtureAccess("default", "atlas")
 	bankID, err := e.bankID(a.partition)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	f.recallOrder = []string{unauthorized.ID, covered.ID, fresh.ID, world.ID, experience.ID, partial.ID, standalone.ID}
-	for _, m := range []providerMemory{experience, covered, partial, standalone, unauthorized} {
+	f.recallOrder = []string{missing.ID, unauthorized.ID, covered.ID, fresh.ID, world.ID, experience.ID, partial.ID, standalone.ID}
+	for _, m := range []providerMemory{experience, covered, partial, standalone, unauthorized, missing} {
 		f.banks[bankID].units[m.ID] = m
 	}
 	f.mu.Unlock()
@@ -457,13 +461,27 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 			t.Fatal("consolidation lost source details", result.Candidates)
 		}
 	}
-	page, err := e.answerEntries(context.Background(), entriesV2Params("", []string{"atlas"}, "gate"))
-	if err != nil || len(page.Entries) != 3 || page.Entries[0].Text != world.Text || page.Entries[1].Text != experience.Text || page.Entries[2].Text != fresh.Text {
+	env := entriesV2Params("", []string{"atlas"}, "gate")
+	legacy, err := e.entries(t.Context(), env.MemoryEntriesParams)
+	if err != nil || len(legacy.Entries) != 3 {
+		t.Fatalf("legacy page: %+v %v", legacy, err)
+	}
+	page, err := e.answerEntries(t.Context(), env)
+	if err != nil || len(page.Entries) != 5 || page.Entries[0].Text != world.Text || page.Entries[1].Text != experience.Text || page.Entries[2].Text != fresh.Text {
 		t.Fatalf("projected raw facts after folding: %+v, %v", page, err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for i, refs := range [][]string{{"world", "other"}, {"other"}} {
+		got := page.Entries[3+i]
+		if !got.Observation || got.SourceRef != refs[0] || !slices.Equal(got.SourceRefs, refs) {
+			t.Fatalf("observation provenance: %+v", got)
+		}
+	}
 	body := f.recallBodies[len(f.recallBodies)-1]
+	if string(body["budget"]) != `"mid"` || string(body["max_tokens"]) != "4096" || string(body["include"]) != `{"source_facts":{"max_tokens":4096}}` {
+		t.Fatalf("recall budget: %s", body)
+	}
 	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "false" || !strings.Contains(string(body["include"]), "source_facts") {
 		t.Fatal("mixed recall must fetch both types with their lineage", body)
 	}
@@ -1547,4 +1565,57 @@ func TestHindsightEntriesV1MainSceneRPC(t *testing.T) {
 	if len(out.Entries) != 1 || out.Entries[0].Text != "V1-SCENE-MAIN-7" || out.Entries[0].OriginSpace != "" {
 		t.Fatalf("v1 main scene answer: %+v", out)
 	}
+}
+
+func TestHindsightNoRuleMirrorOrModelRoutes(t *testing.T) {
+	var manifest struct {
+		Permissions struct{ Hub []string }
+		Contributes struct{ Connectors []json.RawMessage }
+	}
+	if err := json.Unmarshal(authorManifest, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	handlers := program(nil).Namespaces
+	if len(manifest.Permissions.Hub) != 0 || len(manifest.Contributes.Connectors) != 0 || handlers["connector"] != nil {
+		t.Fatal("unexpected ledger access or connector")
+	}
+	for _, method := range []string{"models.read", "models.refresh"} {
+		_, err := handlers["memory"](t.Context(), method, json.RawMessage(`{"contribution":"memory","contract_version":2}`))
+		if rpcErr, ok := err.(*ext.Error); !ok || rpcErr.Code != wire.ErrorCodeUnknownMethod {
+			t.Fatal("unexpected model method", method, err)
+		}
+	}
+}
+
+func TestHindsightPurgeSkipsUnmanagedModel(t *testing.T) {
+	f, e := newFake(t)
+	doc := fixtureGlobalRetain("one", "First", "shared_with_workers")
+	other := fixtureGlobalRetain("two", "Second", "shared_with_workers")
+	r := retainComplete(t, e, doc)
+	retainComplete(t, e, other)
+	const id = "native-model"
+	f.mu.Lock()
+	b := f.banks[r.BankID]
+	b.models[id] = providerModel{ID: id, BankID: r.BankID}
+	b.histories[id] = true
+	f.mu.Unlock()
+
+	req := purgeRequest{partition: doc.partition, PurgeID: "forget-one", Source: doc.Source, Scope: doc.Scope, Visibility: doc.Visibility}
+	pr, err := e.purge(t.Context(), req)
+	mustComplete(t, pr, err)
+	f.mu.Lock()
+	intact := b.models[id].ID == id && b.histories[id]
+	delete(b.models, id)
+	f.mu.Unlock()
+	if !intact || pr.RebuildRequired {
+		t.Fatal("unmanaged model deleted or bank fenced", pr)
+	}
+	restarted := &engine{cfg: e.cfg, client: e.client, dir: e.dir}
+	pr, err = restarted.purge(t.Context(), req)
+	mustComplete(t, pr, err)
+	page, err := restarted.answerEntries(t.Context(), entriesV2Params("", nil, "Second"))
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].SourceRef != other.Source.ID {
+		t.Fatalf("unexpected post-purge page: %+v %v", page, err)
+	}
+	retainComplete(t, restarted, fixtureGlobalRetain("three", "Third", "shared_with_workers"))
 }

@@ -42,7 +42,10 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
-	ext := s.sceneBatch(ctx, f.Scene, false, s.memoryExtensionEntries(ctx, personal), personal)
+	ext := s.memoryExtensionEntries(ctx, personal)
+	if memoryapp.SceneConfigured(s.memoryExtension) {
+		ext = s.sceneBatch(ctx, f.Scene, false, ext, personal)
+	}
 	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
 		return assembled{}

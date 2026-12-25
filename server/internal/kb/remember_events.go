@@ -3,10 +3,26 @@ package kb
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
+
+const WorkerShareTag = "shared_with_workers"
+
+func SharedRemember(item *Item) bool {
+	return IsUserRemember(item) && item.Source == UserWriter && slices.Contains(item.Tags, WorkerShareTag) && len(item.SensitiveCategories) == 0 && !DocSensitive(SensitivityOfItem(item))
+}
+
+// A different source coordinate prevents an earlier private revision from
+// becoming visible when a later version is explicitly shared.
+func RememberSource(item *Item) string {
+	if SharedRemember(item) {
+		return "shared:" + sourceDigest([]byte(item.Content))[:24] + ":" + item.ID
+	}
+	return "remember-" + item.ID
+}
 
 // PublishRemember records the current document revision for the primary memory writer. The document itself is the
 // durable source; the receipt carries only its identity and content digest. Calling it again for an unchanged
@@ -30,9 +46,8 @@ func (e *Engine) PublishRemember(docID string) error {
 	revision := fmt.Sprintf("%020d", item.Revision)
 	ref := kbwire.DurableSourceRef{
 		Kind: kbwire.SourceRemember, DocID: kbwire.DocID(item.ID), Revision: item.Revision,
-		SourceID: kbwire.SourceID("remember-" + item.ID), SourceRevision: kbwire.SourceRevision(revision),
-		// Document revisions are monotonic for this id; the epoch stays stable so the provider upserts the same
-		// source identity. A deleted and recreated id is refused by the remember tool's ownership check.
+		SourceID: kbwire.SourceID(RememberSource(item)), SourceRevision: kbwire.SourceRevision(revision),
+		// The event ID also includes modification time to distinguish recreated files.
 		SourceEpoch: "remember", Digest: sourceDigest(body), ObservedAt: at,
 	}
 	return e.Store.publishSourceEvent(kbwire.DurableEvent{
@@ -55,7 +70,7 @@ func (s *Store) ReadRememberRef(ref kbwire.DurableSourceRef) (*Item, []byte, kbw
 		return item, nil, kbwire.SourceUnavailable, nil
 	}
 	body := []byte(item.Content)
-	if item.Revision != ref.Revision || sourceDigest(body) != ref.Digest {
+	if string(ref.SourceID) != RememberSource(item) || item.Revision != ref.Revision || sourceDigest(body) != ref.Digest {
 		return item, body, kbwire.SourceSuperseded, nil
 	}
 	return item, body, kbwire.SourceAvailable, nil

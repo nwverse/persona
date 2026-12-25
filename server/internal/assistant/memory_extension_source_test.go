@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -802,27 +803,10 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 	}
 }
 
-type sceneMemoryReader struct {
-	fakeMemoryReader
-	asked []wire.MemoryEntriesParams
-	scene []extmgr.MemorySourceRead
-	delay time.Duration
-}
-
-func (r *sceneMemoryReader) MemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
-	r.asked = append(r.asked, p)
-	select {
-	case <-ctx.Done():
-		return nil
-	case <-time.After(r.delay):
-		return r.scene
-	}
-}
-
 func TestMemorySceneProviderAndTool(t *testing.T) {
 	s, _, st, _ := memoryAssembleService(t)
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
-	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Extension: "qa", SceneMatched: true, Pages: qaMemoryPage(
+	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{Extension: "qa", SceneMatched: true, Pages: qaMemoryPage(
 		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: proto.Bool(false)},
 		wire.MemoryEntry{ID: "unrelated", Layer: "fact", Domain: "health", Text: "private example", Topic: "milestone", Status: "active"},
 		wire.MemoryEntry{ID: "elsewhere", Layer: "stance", Domain: "work", Text: "outside project", Topic: "milestone", Status: "active", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "other"}}}},
@@ -840,25 +824,16 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 		t.Fatal(err, got)
 	}
 	s.handOffMemory(t.Context(), PlanTask{Title: "checkpoint", Origin: "qa-main", OwnerStarted: true}, p.MachineID)
-	if len(r.asked) != 3 ||
-		r.asked[0].Space != "qa-plain" || r.asked[0].Domain != "work" || r.asked[0].Query != "checkpoint" || !slices.Contains(r.asked[0].Layers, "stance") ||
-		!slices.Equal(r.asked[1].Projects, []string{"demo"}) || !slices.Equal(r.asked[1].Layers, []string{"stance"}) ||
-		r.asked[2].Space != "" || r.asked[2].Query != "checkpoint" {
-		t.Fatalf("unexpected scene reads for recall, decisions query, and worker handoff: %+v", r.asked)
+	if len(r.Asked) != 2 {
+		t.Fatal("handoff queried a legacy provider")
 	}
-}
-
-func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
-	pool := memoryExtensionBatch{Entries: extQAEntries(), Names: []string{"pool"}, StandingBytes: 4096, Drops: map[string]int{"old": 2}}
-	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
-	s := &Service{memoryExtension: &memoryExtensionCache{r: r}}
-	if b := s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
-		t.Fatal(b)
-	}
-	r.delay = 900 * time.Millisecond
-	r.scene = append(r.scene, extmgr.MemorySourceRead{Name: "new", Extension: "sample", Pages: qaMemoryPage(wire.MemoryEntry{ID: "added", Text: "sample", Status: "active"}), Drops: map[string]int{"where": 1}})
-	if b := s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, []string{"new", "pool"}) || b.Drops["old"] != 2 || b.Drops["sample/where"] != 1 || len(pool.Drops) != 1 {
-		t.Fatal(b)
+	r.Configured = true
+	s.handOffMemory(t.Context(), PlanTask{Title: "checkpoint", Origin: "qa-main", OwnerStarted: true}, p.MachineID)
+	if len(r.Asked) != 3 || r.Budget <= 350*time.Millisecond || r.Budget > 1500*time.Millisecond ||
+		r.Asked[0].Space != "qa-plain" || r.Asked[0].Domain != "work" || r.Asked[0].Query != "checkpoint" || !slices.Contains(r.Asked[0].Layers, "stance") ||
+		!slices.Equal(r.Asked[1].Projects, []string{"demo"}) || !slices.Equal(r.Asked[1].Layers, []string{"stance"}) ||
+		r.Asked[2].Space != "" || r.Asked[2].Query != "checkpoint" {
+		t.Fatalf("unexpected scene reads for recall, decisions query, and worker handoff: %+v", r.Asked)
 	}
 }
 

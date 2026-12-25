@@ -78,7 +78,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
-		if !visibleRecallEntry(readCtx, e, ref, picked.Text, &chatSources) {
+		if !entry.AllSources(func(src string) bool {
+			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources)
+		}) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
@@ -104,15 +106,14 @@ func searchSourceMatches(ref, kind, space string, messages bool) bool {
 	if sourceKind, _, ok := kb.SummarySourceEntity(ref); ok {
 		return space == "" && (kind == "" || kind == sourceKind)
 	}
+	if note, ok := strings.CutPrefix(ref, "external:"); ok {
+		return kind == "" && space == "" && messages && safeOpaqueSegment(note)
+	}
 	if isHexDigest(ref) {
 		return space == "" && messages && (kind == "" || kind == kb.KindChat)
 	}
 	if kb.SearchPathMatches(ref, kind, messages) {
 		return true
-	}
-	// Imported notes have no local entity, so they cannot prove a requested kind or message scope.
-	if note, ok := strings.CutPrefix(ref, "legacy-md:"); ok {
-		return kind == "" && messages && safeOpaqueSegment(note)
 	}
 	sourceKind, _, ok := retainedSourceEntity(ref)
 	return ok && (kind == "" || sourceKind == kind) && (messages || sourceKind != kb.KindChat)
@@ -136,7 +137,7 @@ func searchChatSources(ctx context.Context, e *kb.Engine) map[kbwire.SourceID]st
 }
 
 func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
-	if e == nil || e.Store == nil || id == "" || kb.SafeID(id) != id {
+	if e == nil || e.Store == nil || e.ArchiveHidden(kb.KindChat, id) || id == "" || kb.SafeID(id) != id {
 		return false
 	}
 	chat, found, err := e.Store.ChatStrict(id)
@@ -151,12 +152,15 @@ func retainedSourceEntity(ref string) (kind, id string, ok bool) {
 	if id, ok := strings.CutPrefix(ref, "person:"); ok {
 		return kb.KindPerson, id, safeOpaqueSegment(id)
 	}
-	parts := strings.SplitN(ref, ":", 3)
-	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() || !safeOpaqueSegment(parts[2]) {
-		return "", "", false
+	if entity, ok := strings.CutPrefix(ref, "entity:"); ok {
+		kind, id, found := strings.Cut(entity, ":")
+		return kind, id, found && assistantwire.KBEntityKind(kind).Valid() && safeOpaqueSegment(id) && !strings.Contains(id, ":")
 	}
-	id, _, _ = strings.Cut(parts[2], ":") // The optional suffix identifies a backfill chunk.
-	return parts[1], id, id != ""
+	if rest, shared := strings.CutPrefix(ref, "shared:"); shared {
+		digest, id, ok := strings.Cut(rest, ":")
+		return kb.KindDoc, id, ok && len(digest) == 24 && safeOpaqueSegment(id)
+	}
+	return "", "", false
 }
 
 func safeOpaqueSegment(value string) bool {
@@ -188,9 +192,16 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 		return searchEntityVisible(e, kind, id)
 	}
 	if kind, id, ok := retainedSourceEntity(ref); ok {
+		if kind == kb.KindDoc && !strings.HasPrefix(ref, "entity:") {
+			doc, found, err := e.Store.ItemStrict(kind, id)
+			return err == nil && found && kb.IsUserRemember(doc) && kb.RememberSource(doc) == ref && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
+		}
 		return searchEntityVisible(e, kind, id)
 	}
-	sensitive, category, _ := e.EntitySensitivityFromRel(ref)
+	sensitive, category, exists := e.EntitySensitivityFromRel(ref)
+	if kb.SearchPathMatches(ref, "", true) && !exists {
+		return false
+	}
 	return !kb.DocSensitive(sensitive, category)
 }
 

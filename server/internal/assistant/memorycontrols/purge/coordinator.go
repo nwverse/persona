@@ -74,6 +74,13 @@ func update(ctx context.Context, st Store, edit func(*assistantwire.PurgeLedger)
 	}
 	policyMu.Lock()
 	defer policyMu.Unlock()
+	return updateLocked(ctx, st, edit)
+}
+
+// The caller holds the policy lock. The setting transaction serializes
+// independent dispatches that share the read lock.
+func updateLocked(ctx context.Context, st Store, edit func(*assistantwire.PurgeLedger) (bool, error)) (assistantwire.PurgeLedger, error) {
+	var ledger assistantwire.PurgeLedger
 	var changed bool
 	raw, err := st.UpdateSetting(ctx, SettingKey, func(raw json.RawMessage) (json.RawMessage, error) {
 		var current assistantwire.PurgeLedger
@@ -126,9 +133,23 @@ func validID(id assistantwire.PurgeID) bool {
 	return !strings.ContainsAny(string(id), " \t\r\n")
 }
 
-// Register remembers all potentially exposed datasets, including disabled
-// installations. A later installation with unknown lineage must clear the
-// existing tombstones before its data can participate in recall.
+// RegisterDispatch runs inside CommitWork after the last source check and
+// before writing the first frame. A lost reply may still mean delivery.
+func RegisterDispatch(ctx context.Context, target assistantwire.PurgeTarget) error {
+	fence, ok := ctx.Value(epochKey{}).(epochFence)
+	if !ok || fence.store == nil {
+		return ErrUnavailable
+	}
+	_, err := updateLocked(ctx, fence.store, func(l *assistantwire.PurgeLedger) (bool, error) {
+		if l.Epoch != fence.epoch {
+			return false, ErrRevoked
+		}
+		return l.RegisterTargets([]assistantwire.PurgeTarget{target}), nil
+	})
+	return err
+}
+
+// Register records an archive writer, never a discovered reader.
 func Register(ctx context.Context, st Store, targets []assistantwire.PurgeTarget) error {
 	if len(targets) == 0 {
 		return nil
@@ -433,7 +454,7 @@ func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeInte
 		}
 	}
 	for _, old := range intent.Receipts {
-		if old.Verified {
+		if old.Verified || old.ReleasedByOwner {
 			continue
 		}
 		engine := resolve(old.Target)
@@ -446,6 +467,7 @@ func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeInte
 		}
 		// Persist reported progress even if readback is not yet possible.
 		// The provider cannot mark its own receipt verified.
+		receipt.ReleasedByOwner = false
 		receipt.Verified = false
 		receipt.Checkpoint = 0
 		receipt.CompletedAt = time.Time{}
@@ -460,7 +482,7 @@ func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeInte
 		}
 		intent, err = editIntent(ctx, st, t.ID, t.Epoch, func(i *assistantwire.PurgeIntent) bool {
 			for n, current := range i.Receipts {
-				if current.Target == receipt.Target && !current.Verified && current != receipt {
+				if current.Target == receipt.Target && !current.Verified && !current.ReleasedByOwner && current != receipt {
 					i.Receipts[n] = receipt
 					i.Advance()
 					return true
@@ -480,4 +502,25 @@ func validReceipt(t assistantwire.PurgeTombstone, target assistantwire.PurgeTarg
 		r.Matched >= 0 && r.Removed >= 0 && r.Removed <= r.Matched && r.Recomputed >= 0 &&
 		r.Recomputed <= r.Matched-r.Removed && r.Pending == r.Matched-r.Removed-r.Recomputed &&
 		r.Operation != "" && len(r.Operation) <= 128
+}
+
+// ConfirmClean records a manual, owner-verified cleanup without fabricating
+// an engine receipt. It cannot release a later purge or skip local cleanup.
+func ConfirmClean(ctx context.Context, st Store, id assistantwire.PurgeID, target assistantwire.PurgeTarget) error {
+	_, err := update(ctx, st, func(l *assistantwire.PurgeLedger) (bool, error) {
+		i, ok := l.Intents[id]
+		if !ok || !i.LocalSettled() || !i.Blocks(target) || target.Installation == "" || target.Dataset == "" {
+			return false, ErrConflict
+		}
+		for n, r := range i.Receipts {
+			if r.Target == target && !r.Verified {
+				i.Receipts[n].ReleasedByOwner = true
+			}
+		}
+		i.Advance()
+		l.Intents[id] = i
+		l.Epoch++
+		return true, nil
+	})
+	return err
 }

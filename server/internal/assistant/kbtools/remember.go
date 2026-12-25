@@ -26,6 +26,7 @@ const (
 var rememberOperationIDRe = lazyre.New(`^[A-Za-z0-9._-]{8,128}$`)
 
 type rememberArgs struct {
+	Visibility  string `json:"visibility"`
 	Text        string `json:"text"`
 	ID          string `json:"id"`
 	Title       string `json:"title"`
@@ -119,9 +120,25 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 		}
 		cats = detected
 	}
+	tags := kb.RememberTags
+	switch a.Visibility {
+	case "", kbwire.RetainArchiveVisibility:
+	case kbwire.RetainWorkerVisibility:
+		grant, ok := c.memorySource.(interface{ WorkerMemoryWritable() bool })
+		caller := kbrel.CallerFromContext(ctx)
+		if !ok || !grant.WorkerMemoryWritable() || caller == nil || ctx.Value(memoryPersonalKey{}) != true || WriteInspectOf(ctx) == nil || len(cats) > 0 || privateFactText(a.Text+" "+a.Title) {
+			return "", errors.New("worker sharing requires a granted writer and a checked, non-sensitive owner memory")
+		}
+		if old, ok := e.Store.Item(kb.KindDoc, id); ok && (len(old.SensitiveCategories) > 0 || kb.DocSensitive(kb.SensitivityOfItem(old))) {
+			return "", errors.New("cannot share a sensitive document")
+		}
+		tags = []string{kb.RememberTag, kb.WorkerShareTag}
+	default:
+		return "", errors.New("invalid memory visibility")
+	}
 	res, err := e.PutUserDoc(kb.DocWrite{
 		ID: kbwire.DocID(id), Title: a.Title, Summary: rememberTitle(a.Text), Body: a.Text,
-		Category: rememberCategory(cats), Sensitive: len(cats) > 0, Tags: kb.RememberTags, ExpectedRevision: expected,
+		Category: rememberCategory(cats), Sensitive: len(cats) > 0, Tags: tags, ExpectedRevision: expected,
 	}, time.Now())
 	if err != nil {
 		return "", err

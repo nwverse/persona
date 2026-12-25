@@ -15,8 +15,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// Both registered rulebooks and fact reads use the installation dataset.
-// Model reads have a separate explicit request and never enter fact pages.
 func (e *engine) configuredPartition(space string) partition {
 	return partition{OwnerID: e.cfg.OwnerID, SpaceID: space, DatasetID: e.cfg.DatasetID}
 }
@@ -45,10 +43,14 @@ func (m providerMemory) kind() string {
 }
 
 func (m providerMemory) parents() []string {
-	if len(m.SourceUnits) > 0 {
+	if len(m.SourceFacts) == 0 {
 		return m.SourceUnits
 	}
-	return m.SourceFacts
+	if len(m.SourceUnits) == 0 {
+		return m.SourceFacts
+	}
+	// If both representations are present, neither may hide a parent.
+	return slices.Concat(m.SourceUnits, m.SourceFacts)
 }
 
 type candidate struct {
@@ -93,7 +95,7 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		}
 		for i, id := range parents {
 			fact, ok := facts[id]
-			if !ok || fact.ID != id {
+			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
 				return c, false
 			}
 			d, ok := b.factDocument(a, fact)
@@ -236,11 +238,11 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		visibilityTags = append(visibilityTags, visibilityTag(v))
 	}
 	if p.MaxTokens == 0 {
-		p.MaxTokens = 2048
+		p.MaxTokens = 4096
 	}
 	var res recallResponse
 	query := map[string]any{
-		"query": p.Query, "budget": "low", "max_tokens": p.MaxTokens,
+		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
 		"types": []string{"world", "experience", "observation"},
 		// The adapter folds only authorized parents and keeps their full text.
 		"prefer_observations": false,
@@ -574,7 +576,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	ctx, cancel := context.WithTimeout(ctx, entriesInteractiveTimeout)
 	defer cancel()
-	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500, MaxTokens: 2048})
+	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500})
 	if err != nil {
 		return out, err
 	}
@@ -583,7 +585,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	entries := []wire.MemoryEntry{}
 	for i, c := range res.Candidates {
-		if c.Kind == "entity_state" || len(c.Sources) != 1 || utf8.RuneCountInString(c.Text) > 4096 || len(c.Categories) > 8 {
+		// A legacy host can only recheck a single source and cannot
+		// distinguish a synthesis from a fact.
+		observation := c.Kind == "entity_state"
+		if (observation && !v2) || len(c.Sources) == 0 || utf8.RuneCountInString(c.Text) > 4096 || len(c.Categories) > 8 {
 			continue
 		}
 		isMainGlobal := c.Scope.Kind == "global" && c.Scope.ID == "main"
@@ -592,6 +597,14 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			origin = ""
 		}
 		entry := wire.MemoryEntry{ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		if observation {
+			entry.Observation = true
+			for _, source := range c.Sources {
+				if !slices.Contains(entry.SourceRefs, source.ID) {
+					entry.SourceRefs = append(entry.SourceRefs, source.ID)
+				}
+			}
+		}
 		if !isMainGlobal {
 			// Project facts keep their explicit applicability line and subject.
 			entry.Where = &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(c.Scope.ID)}}}

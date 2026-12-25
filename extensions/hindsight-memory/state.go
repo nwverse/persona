@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -172,12 +171,10 @@ type bankState struct {
 }
 
 type engine struct {
-	syncFailed atomic.Bool
-	ledger     ledgerCall
-	cfg        config
-	client     *hindsightClient
-	dir        string
-	changed    func(string)
+	cfg     config
+	client  *hindsightClient
+	dir     string
+	changed func(string)
 }
 
 type bank struct {

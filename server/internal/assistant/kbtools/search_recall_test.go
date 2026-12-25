@@ -3,6 +3,7 @@ package kbtools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,9 +33,9 @@ func (r semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.Me
 		Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "semantic-1", Text: "Hindsight semantic result", SourceRef: "docs/semantic.json", Status: "active"},
 			{ID: "semantic-hex", Text: "Hindsight semantic digest result", SourceRef: r.chatRef, Status: "active"},
-			{ID: "semantic-legacy", Text: "Hindsight semantic legacy note result", SourceRef: "legacy-md:memory-notes.md", Status: "active"},
+			{ID: "semantic-legacy", Text: "Hindsight semantic legacy note result", SourceRef: "external:memory-notes.md", Status: "active"},
 			{ID: "semantic-remember", Text: "Hindsight semantic remember result", SourceRef: "remember-remember-0123456789abcdef01234567", Status: "active"},
-			{ID: "semantic-backfill", Text: "Hindsight semantic topic result", SourceRef: "kb-backfill:topics:memory-lab:c03", Status: "active"},
+			{ID: "semantic-backfill", Text: "Hindsight semantic topic result", SourceRef: "entity:topics:memory-lab", Status: "active"},
 		}}}}}
 }
 
@@ -115,6 +116,11 @@ func TestKBSearchRequestsAssistantOnlyForKnownPersonalMain(t *testing.T) {
 
 func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
 	h := newHost(t)
+	for _, id := range []string{"decision", "big", "sign-off", "duplicate", "old-rules"} {
+		if err := h.e.Store.PutItem(&kb.Item{ID: id, Kind: kb.KindDoc, Source: "example"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	const second = "The warehouse sign-off arrived Tuesday."
 	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
@@ -201,7 +207,7 @@ func TestKBSearchBackfillChecksCurrentEntitySensitivity(t *testing.T) {
 	}
 	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
-			{ID: "backfill", Text: "Old project archive excerpt", SourceRef: "kb-backfill:projects:warehouse:c03", Status: "active"},
+			{ID: "backfill", Text: "Old project archive excerpt", SourceRef: "entity:projects:warehouse", Status: "active"},
 		}}}
 	})
 	tool := NewWithSync(h, reader)
@@ -309,6 +315,7 @@ func (semanticArchiveSource) Name() string { return "example" }
 
 func archiveSemanticChat(t *testing.T, h *fakeHost) (id, ref string) {
 	t.Helper()
+	h.e.Store.RecordSourceEvents = func() bool { return true }
 	src := semanticArchiveSource{}
 	const thread = "warehouse"
 	if n, err := h.e.Ingest(t.Context(), src, kb.SourceChat{ID: thread, Kind: "dm"}, []kb.SourceMessage{
@@ -382,13 +389,13 @@ func TestSearchSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 		{name: "bare digest kind is unknown", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", kind: "docs", messages: true},
 		{name: "bare digest messages disabled", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", messages: false},
 		{name: "bare digest wrong length", ref: "abcdef0123456789", messages: true},
-		{name: "legacy md default", ref: "legacy-md:memory-notes.md", messages: true, want: true},
-		{name: "legacy md kind is unknown", ref: "legacy-md:memory-notes.md", kind: "docs", messages: true},
-		{name: "legacy md messages disabled", ref: "legacy-md:memory-notes.md", messages: false},
-		{name: "legacy md empty", ref: "legacy-md:", messages: true},
-		{name: "legacy md traversal", ref: "legacy-md:../secret.md", messages: true},
-		{name: "legacy md slash", ref: "legacy-md:dir/secret.md", messages: true},
-		{name: "legacy md backslash", ref: `legacy-md:dir\secret.md`, messages: true},
+		{name: "legacy md default", ref: "external:memory-notes.md", messages: true, want: true},
+		{name: "legacy md kind is unknown", ref: "external:memory-notes.md", kind: "docs", messages: true},
+		{name: "legacy md messages disabled", ref: "external:memory-notes.md", messages: false},
+		{name: "legacy md empty", ref: "external:", messages: true},
+		{name: "legacy md traversal", ref: "external:../secret.md", messages: true},
+		{name: "legacy md slash", ref: "external:dir/secret.md", messages: true},
+		{name: "legacy md backslash", ref: `external:dir\secret.md`, messages: true},
 		{name: "remember default", ref: "remember-remember-0123456789abcdef01234567", messages: true, want: true},
 		{name: "remember messages disabled", ref: "remember-remember-0123456789abcdef01234567", messages: false, want: true},
 		{name: "remember docs kind", ref: "remember-remember-0123456789abcdef01234567", kind: "docs", messages: false, want: true},
@@ -400,12 +407,12 @@ func TestSearchSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 		{name: "person summary", ref: "person:colleague", kind: "people", messages: false, want: true},
 		{name: "person kind mismatch", ref: "person:colleague", kind: "projects", messages: true},
 		{name: "person traversal", ref: "person:../private", messages: true},
-		{name: "backfill kind", ref: "kb-backfill:topics:memory-lab:c03", kind: "topics", messages: false, want: true},
-		{name: "backfill kind mismatch", ref: "kb-backfill:topics:memory-lab:c03", kind: "projects", messages: true},
-		{name: "backfill chats messages disabled", ref: "kb-backfill:chats:chat-1:c01", messages: false},
-		{name: "backfill traversal", ref: "kb-backfill:topics:../private", messages: true},
-		{name: "backfill path separator", ref: "kb-backfill:topics:memory-lab/c03", messages: true},
-		{name: "backfill backslash", ref: `kb-backfill:topics:memory-lab\c03`, messages: true},
+		{name: "backfill kind", ref: "entity:topics:memory-lab", kind: "topics", messages: false, want: true},
+		{name: "backfill kind mismatch", ref: "entity:topics:memory-lab", kind: "projects", messages: true},
+		{name: "backfill chats messages disabled", ref: "entity:chats:chat-1", messages: false},
+		{name: "backfill traversal", ref: "entity:topics:../private", messages: true},
+		{name: "backfill path separator", ref: "entity:topics:memory-lab/c03", messages: true},
+		{name: "backfill backslash", ref: `entity:topics:memory-lab\c03`, messages: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -420,6 +427,9 @@ const retainedRememberID = "remember-0123456789abcdef01234567"
 
 func putRetainedEntities(t *testing.T, h *fakeHost) {
 	t.Helper()
+	if err := h.e.Store.PutItem(&kb.Item{ID: "semantic", Kind: kb.KindDoc, Source: "example"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "Example rule", Tags: kb.RememberTags}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +452,7 @@ func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "remember", Text: "Remembered rule", SourceRef: "remember-" + retainedRememberID, Status: "active"},
 			{ID: "person", Text: "Colleague excerpt", SourceRef: "person:colleague", Status: "active"},
-			{ID: "topic", Text: "Topic excerpt", SourceRef: "kb-backfill:topics:memory-lab:c03", Status: "active"},
+			{ID: "topic", Text: "Topic excerpt", SourceRef: "entity:topics:memory-lab", Status: "active"},
 		}}}
 	})
 	search := func() int {
@@ -504,13 +514,13 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: rows}}
 	})
 	c := NewWithSync(h, reader)
-	for _, q := range []string{"", "warehouse", "medical diagnosis", "<context>private", strings.Repeat("x", 2049)} {
+	for _, q := range []string{"", "medical diagnosis", "<context>private", strings.Repeat("x", 2049)} {
 		if len(c.MainFacts(t.Context(), q, nil)) != 0 || calls != 0 {
 			t.Fatal("private or empty query was shared")
 		}
 	}
-	if got := c.MainFacts(t.Context(), query, nil); len(got) != 1 || !strings.HasSuffix(got[0].ID(), "/a") {
-		t.Fatalf("expected one fact, got %d", len(got))
+	if got := c.MainFacts(t.Context(), query, nil); len(got) != 2 || !strings.HasSuffix(got[0].ID(), "/a") || !strings.HasSuffix(got[1].ID(), "/b") {
+		t.Fatalf("expected two ranked facts, got %d", len(got))
 	}
 	tagged = false
 	if len(c.MainFacts(t.Context(), query, nil)) != 0 {
@@ -535,7 +545,7 @@ func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memo
 	case <-ctx.Done():
 	case <-time.After(r.delay):
 	}
-	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "late", Status: "active", Layer: "fact", Text: "warehouse delivery", SourceRef: "legacy-md:notes.md"}}}}}}
+	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "late", Status: "active", Layer: "fact", Text: "warehouse delivery", SourceRef: "external:notes.md"}}}}}}
 }
 
 func TestMainFactsAcceptsSlowProvider(t *testing.T) {
@@ -583,7 +593,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 		t.Fatalf("missing archive evidence: %s", legacy)
 	}
 	path := "chats/" + id + "/messages/" + now.Format(time.DateOnly) + ".md"
-	for _, source := range []string{ref, "kb-backfill:chats:" + id + ":c01", path} {
+	for _, source := range []string{ref, "entity:chats:" + id, path} {
 		reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 			return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 				{ID: "summary", Text: summary, Status: "active", Layer: "fact", SourceRef: source},
@@ -656,7 +666,31 @@ func TestMainFactsScreensBeforeProvider(t *testing.T) {
 	for _, q := range []string{"OK", "warehouse", "medical diagnosis", "<context>private", "warehouse pickup", "warehouse delivery"} {
 		c.MainFacts(t.Context(), q, screen)
 	}
-	if checks != 2 || reads != 1 {
+	if checks != 4 || reads != 1 {
 		t.Fatalf("checks=%d reads=%d", checks, reads)
+	}
+}
+
+func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	rows := []wire.MemoryEntry{}
+	for i, text := range []string{"Deleted source inference", "Prefer rail", "Check luggage", "Pack lightly", "Fourth option"} {
+		row := wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", SourceRef: ref, Text: text}
+		if i <= 1 {
+			row.Observation = true
+			row.SourceRefs = []string{ref}
+		}
+		if i == 0 {
+			row.SourceRefs = append(row.SourceRefs, "entity:docs:missing")
+		}
+		rows = append(rows, row)
+	}
+	local := workerWriter{func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}, true}
+	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
+	if len(got) != 3 || !strings.Contains(got[0].Assistant("").Text, "Inference from "+ref) || !strings.HasSuffix(got[0].Assistant("").Text, "Prefer rail") || got[2].Assistant("").Text != "Pack lightly" {
+		t.Fatalf("ranked facts: %v", got)
 	}
 }

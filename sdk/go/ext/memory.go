@@ -1,0 +1,107 @@
+package ext
+
+import "github.com/nwverse/persona/sdk/go/wire"
+
+const (
+	MemoryRetainMethod = "memory.retain"
+	MemoryForgetMethod = "memory.forget"
+)
+
+type MemoryCapabilityMethod struct {
+	Contribution string `json:"contribution"`
+	Name         string `json:"name"`
+	Version      int    `json:"version"`
+}
+type MemoryCapability struct {
+	Name    string                   `json:"name"`
+	Methods []MemoryCapabilityMethod `json:"methods"`
+}
+
+// WithScopedMemory advertises dataset-scoped memory.entries for the given contributions.
+func (p Program) WithScopedMemory(ids ...string) Program {
+	p.memoryEntriesV2 = append([]string(nil), ids...)
+	return p
+}
+
+// Initialization includes only the explicitly registered scoped memory contributions.
+func (p Program) Initialization(res wire.InitializeResult) any {
+	if len(p.memoryEntriesV2) == 0 {
+		return res
+	}
+	cap := MemoryCapability{Name: "memory.entries.contract"}
+	for _, id := range p.memoryEntriesV2 {
+		cap.Methods = append(cap.Methods, MemoryCapabilityMethod{id, "memory.entries", 2})
+	}
+	return struct {
+		wire.InitializeResult
+		Capabilities []MemoryCapability `json:"host_capabilities"`
+	}{res, []MemoryCapability{cap}}
+}
+
+type MemoryRetainSourceRef struct {
+	ID       string `json:"source_id"`
+	Segment  string `json:"segment"`
+	Revision uint64 `json:"source_revision"`
+}
+
+type MemoryRetainScope struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+}
+
+type MemoryRetainParams struct {
+	Async           bool                  `json:"async,omitempty"`
+	Contribution    string                `json:"contribution"`
+	ContractVersion int                   `json:"contract_version"`
+	OwnerID         string                `json:"owner_id"`
+	SpaceID         string                `json:"space_id"`
+	DatasetID       string                `json:"dataset_id"`
+	OperationID     string                `json:"operation_id"`
+	SourceRef       MemoryRetainSourceRef `json:"source"`
+	Scope           MemoryRetainScope     `json:"scope"`
+	Visibility      string                `json:"visibility"`
+	Categories      []string              `json:"categories"`
+	Content         string                `json:"content"`
+	Timestamp       string                `json:"timestamp"`
+}
+
+// MemoryForgetParams names a source without requiring the host to know its storage key.
+// Readback asks for a fresh check without issuing a second deletion.
+type MemoryForgetParams struct {
+	Contribution    string                `json:"contribution"`
+	ContractVersion int                   `json:"contract_version"`
+	OwnerID         string                `json:"owner_id"`
+	SpaceID         string                `json:"space_id"`
+	DatasetID       string                `json:"dataset_id"`
+	PurgeID         string                `json:"purge_id"`
+	Source          MemoryRetainSourceRef `json:"source"`
+	Scope           MemoryRetainScope     `json:"scope"`
+	Visibility      string                `json:"visibility"`
+	Readback        bool                  `json:"readback"`
+}
+type MemoryForgetResult struct {
+	ID        string `json:"operation_id"`
+	Remaining *int   `json:"remaining"`
+}
+
+type MemoryRetainResult struct {
+	OperationID       string   `json:"operation_id"`
+	Status            string   `json:"status"`
+	DocumentID        string   `json:"document_id,omitempty"`
+	Revision          uint64   `json:"revision"`
+	Pending           []string `json:"pending,omitempty"`
+	ProviderOperation string   `json:"provider_operation_id,omitempty"`
+}
+
+const MemoryReceiptMethod = "memory.receipt"
+
+type MemoryReceiptParams struct {
+	Contribution    string              `json:"contribution"`
+	ContractVersion int                 `json:"contract_version"`
+	OwnerID         string              `json:"owner_id"`
+	SpaceID         string              `json:"space_id"`
+	DatasetID       string              `json:"dataset_id"`
+	OperationID     string              `json:"operation_id"`
+	Scopes          []MemoryRetainScope `json:"scope"`
+	Visibility      []string            `json:"visibility"`
+}

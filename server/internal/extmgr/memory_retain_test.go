@@ -14,6 +14,7 @@ import (
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -136,6 +137,10 @@ func TestMemoryRetainWriteAndCategoryGrants(t *testing.T) {
 	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); err == nil || calls != 0 {
 		t.Fatal("restricted material reached the process")
 	}
+	ledger, err := memorypurge.Load(t.Context(), memorypurge.StoreOf(store))
+	if err != nil || len(ledger.Installations) != 0 {
+		t.Fatal("rejected write registered a purge obligation", err)
+	}
 	store.trusts[binding.Extension] = db.ExtensionTrust{Categories: []string{"health", "finance"}}
 	if allowed, err := h.MemoryRetainAllowed(t.Context(), consumer, material.Categories); err != nil || !allowed {
 		t.Fatalf("complete category grant: %t %v", allowed, err)
@@ -200,7 +205,7 @@ func TestMemoryRetainStableOperationRevisionAndPurgeFence(t *testing.T) {
 	if err != nil || !slices.Contains(ledger.Installations, grant.target) || grant.target.Dataset != binding.Dataset {
 		t.Fatalf("writer dataset missing from deletion inventory: %+v %v", ledger.Installations, err)
 	}
-	intent, err := memorypurge.Accept(t.Context(), st, "forget", assistantwire.PurgeSelector{Source: "example"}, h.memoryPurgeInventory())
+	intent, err := memorypurge.Accept(t.Context(), st, "forget", assistantwire.PurgeSelector{Source: "example"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,5 +238,62 @@ func TestMemoryRetainSettlesOnlyClassifiedProviderConflict(t *testing.T) {
 	response = &rpc.Error{Code: "not_ready"}
 	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); !errors.Is(err, response) {
 		t.Fatalf("transient error was settled: %v", err)
+	}
+}
+
+func TestWorkerRetainRequiresExplicitVisibilityGrant(t *testing.T) {
+	h, _, b := retainTestManager(t)
+	h.extensions.memory.replaceEngines(retainConfig(b))
+	event, m := retainEvent(1, "shared-event", "Use metric units")
+	m.SharedWithWorkers = true
+	m.Ref.Kind = kbwire.SourceRemember
+	m.Ref.SourceID = "shared:0123456789abcdef01234567:remember-example"
+	event.SourceRefs[0] = m.Ref
+	calls := 0
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
+			calls++
+			p := params.(memoryRetainParams)
+			if method != methodMemoryRetain || p.Visibility != kbwire.RetainWorkerVisibility || !p.Async {
+				t.Fatal(method, p.Visibility)
+			}
+			*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","document_id":"example","revision":1}`, p.OperationID))
+			return nil
+		})
+	}
+	dispatch := func() error {
+		return h.RetainMemorySource(t.Context(), h.MemoryRetainConsumer(), event, m, reserveTestRetain)
+	}
+	deny := func() {
+		t.Helper()
+		if !errors.Is(dispatch(), errMemoryReadNotGranted) || calls != 0 {
+			t.Fatal("shared without permission")
+		}
+	}
+	deny()
+	b.WriteVisibility = []string{kbwire.RetainArchiveVisibility, kbwire.RetainWorkerVisibility}
+	h.extensions.memory.replaceEngines(retainConfig(b))
+	m.Categories = []string{"health"}
+	deny()
+	m.Categories = []string{}
+	m.Ref.Kind = kbwire.SourceSummary
+	deny()
+	m.Ref.Kind = kbwire.SourceRemember
+	if err := dispatch(); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+}
+
+func TestLocalMemoryProviderRequiresLoopback(t *testing.T) {
+	p := &extension.Extension{}
+	p.Record.Granted.Network = []string{"config:endpoint:http", "localhost"}
+	for _, tc := range []struct {
+		url   string
+		local bool
+	}{{"http://127.0.0.1:8080", true}, {"https://example.com", false}, {"", false}} {
+		p.Record.Config, _ = json.Marshal(map[string]string{"endpoint": tc.url})
+		if localMemoryProvider(p) != tc.local {
+			t.Fatal(tc.url)
+		}
 	}
 }

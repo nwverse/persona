@@ -22,7 +22,6 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -929,16 +928,6 @@ func (ps *extensions) changed(c extension.Change) {
 			ps.h.webBundleInstallationChanged(ctx, c.Old.Record.ID, prune)
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
-	}
-	if ps.h != nil {
-		if st := memorypurge.StoreOf(ps.h.store); st != nil {
-			// Retain the old installation identity even when this change
-			// removes its contribution or leaves its data uninstalled.
-			targets := append(memoryPurgeTargets(c.Old), memoryPurgeTargets(ps.reg.Snapshot(c.ID))...)
-			if err := memorypurge.Register(ps.runtimeContext(nil), st, targets); err != nil {
-				ps.logf("memory purge: installation inventory unavailable")
-			}
-		}
 	}
 	go ps.refreshLeaseReadiness(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {

@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -31,96 +31,6 @@ var manifest = pluginkit.PackagedManifest(authorManifest)
 
 const extensionID = "hindsight-memory"
 const version = "0.1.15"
-
-type hostCapabilityMethod struct {
-	Contribution string `json:"contribution"`
-	Name         string `json:"name"`
-	Version      int    `json:"version"`
-}
-
-type hostCapability struct {
-	Name    string                 `json:"name"`
-	Methods []hostCapabilityMethod `json:"methods"`
-}
-
-var memoryEntriesHostCapabilities = []hostCapability{{
-	Name:    "memory.entries.contract",
-	Methods: []hostCapabilityMethod{{Contribution: "memory", Name: "memory.entries", Version: 2}},
-}}
-
-// initializeCapabilityWriter adds the additive v2 capability acknowledgement
-// without changing any other extension protocol response.
-type initializeCapabilityWriter struct {
-	dst     io.Writer
-	pending []byte
-}
-
-func (w *initializeCapabilityWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	w.pending = append(w.pending, p...)
-	for {
-		index := bytes.IndexByte(w.pending, '\n')
-		if index < 0 {
-			break
-		}
-		line := w.pending[:index+1]
-		if _, err := w.dst.Write(injectMemoryEntriesCapability(line)); err != nil {
-			return 0, err
-		}
-		w.pending = w.pending[index+1:]
-	}
-	return n, nil
-}
-
-func (w *initializeCapabilityWriter) flush() error {
-	if len(w.pending) == 0 {
-		return nil
-	}
-	_, err := w.dst.Write(w.pending)
-	w.pending = nil
-	return err
-}
-
-func injectMemoryEntriesCapability(line []byte) []byte {
-	var frame map[string]json.RawMessage
-	if json.Unmarshal(bytes.TrimSpace(line), &frame) != nil || frame["error"] != nil {
-		return line
-	}
-	rawResult, ok := frame["result"]
-	if !ok {
-		return line
-	}
-	var result map[string]json.RawMessage
-	if json.Unmarshal(rawResult, &result) != nil {
-		return line
-	}
-	var protocol int
-	var id, resultVersion string
-	if json.Unmarshal(result["protocol"], &protocol) != nil ||
-		json.Unmarshal(result["id"], &id) != nil ||
-		json.Unmarshal(result["version"], &resultVersion) != nil ||
-		protocol != ext.Protocol || id != extensionID || resultVersion != version {
-		return line
-	}
-	if _, exists := result["host_capabilities"]; exists {
-		return line
-	}
-	capabilities, err := json.Marshal(memoryEntriesHostCapabilities)
-	if err != nil {
-		return line
-	}
-	result["host_capabilities"] = capabilities
-	resultJSON, err := json.Marshal(result)
-	if err != nil {
-		return line
-	}
-	frame["result"] = resultJSON
-	frameJSON, err := json.Marshal(frame)
-	if err != nil {
-		return line
-	}
-	return append(frameJSON, '\n')
-}
 
 func protocolManifest(raw []byte) []byte {
 	var fields map[string]json.RawMessage
@@ -144,11 +54,7 @@ func main() {
 		_, _ = os.Stdout.Write(append(protocolManifest(p.Manifest), '\n'))
 		return
 	}
-	writer := &initializeCapabilityWriter{dst: os.Stdout}
-	err := ext.Serve(sig, os.Stdin, writer, p)
-	if flushErr := writer.flush(); err == nil {
-		err = flushErr
-	}
+	err := ext.Serve(sig, os.Stdin, os.Stdout, p)
 	if err != nil && !errors.Is(err, io.EOF) && sig.Err() == nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -179,26 +85,19 @@ func program(client *http.Client) ext.Program {
 			if !filepath.IsAbs(in.Info().DataDir) {
 				return nil, invalid("Hindsight requires the host's extension data directory.")
 			}
-			if in.On("connectors", "hindsight") && slices.Contains(in.Granted.Hub, "assistant.entries.read") {
-				e.ledger = hub.Call
-			}
 			e.dir = in.Info().DataDir
 			e.client = newClient(cfg, key, client)
 			var generation atomic.Uint64
 			e.changed = func(reason string) {
 				_ = hub.Notify("memory.changed", map[string]any{"contribution": "memory", "data_generation": generation.Add(1), "reason": reason})
 			}
-			if e.ledger != nil && cfg.AllowWrites {
-				go e.runRuleSync(ctx)
-			}
 			return nil, nil
 		},
 		Namespaces: map[string]ext.Handler{
-			"memory":    e.handleMemory,
-			"connector": e.connectorStatus,
-			"settings":  settingsCheck,
+			"memory":   e.handleMemory,
+			"settings": settingsCheck,
 		},
-	}
+	}.WithScopedMemory("memory")
 }
 
 func grantedEndpoint(endpoint string, network []string) bool {
@@ -263,6 +162,9 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 		if !p.access.permits(r.Scope, r.Visibility) {
 			return receipt{}, errDenied
 		}
+		if r.Result.Status == "submitted" {
+			return b.pollSubmission(ctx, r)
+		}
 		return r.Result, nil
 	}
 	in := b.state.Intent
@@ -280,7 +182,15 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 		if json.Unmarshal(raw, &env) != nil {
 			return nil, invalid("Invalid memory.entries parameters.")
 		}
-		return e.answerEntries(ctx, env)
+		result, err := e.answerEntries(ctx, env)
+		for i := range result.Entries {
+			entry := &result.Entries[i]
+			entry.SourceRef = portableSource(entry.SourceRef)
+			for j, ref := range entry.SourceRefs {
+				entry.SourceRefs[j] = portableSource(ref)
+			}
+		}
+		return result, err
 	}
 	var envelope struct {
 		Contribution string `json:"contribution"`
@@ -289,11 +199,8 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 	if json.Unmarshal(raw, &envelope) != nil || envelope.Contribution != "memory" || envelope.Version != 2 {
 		return nil, ext.UnknownMethod("memory." + method)
 	}
-	if method == "models.read" || method == "models.refresh" {
-		return e.handleModels(ctx, method, raw)
-	}
 	methods := ext.Methods{
-		"retain": safeMethod(e.retain), "recall": safeMethod(e.recall), "reflect": safeMethod(e.reflect),
+		"forget": safeMethod(e.forget), "retain": safeMethod(e.retain), "recall": safeMethod(e.recall), "reflect": safeMethod(e.reflect),
 		"inspect": safeMethod(e.inspect), "mutate": safeMethod(e.mutate), "purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
 	}
 	return methods.For("memory")(ctx, method, raw)
@@ -309,22 +216,66 @@ func safeMethod[P, R any](f func(context.Context, P) (R, error)) ext.MethodFunc 
 	}
 }
 
-func (e *engine) connectorStatus(_ context.Context, method string, raw json.RawMessage) (any, error) {
-	if method != "status" {
-		return nil, ext.UnknownMethod("connector." + method)
+// forget translates a portable source coordinate into provider-specific
+// lineage checks. Never report a missing count as zero.
+func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
+	part := partition{p.OwnerID, p.SpaceID, p.DatasetID}
+	src := sourceRef(p.Source)
+	sc := scope(p.Scope)
+	if !validCoordinate(p.PurgeID) || !src.valid() || !sc.valid() || !validVisibility(p.Visibility) {
+		return ext.MemoryForgetResult{}, errDenied
 	}
-	var in struct {
-		Contribution string `json:"contribution"`
+	remaining := 1
+	result := ext.MemoryForgetResult{ID: p.PurgeID, Remaining: &remaining}
+	b, err := e.openBank(ctx, part, true)
+	if err != nil {
+		return result, err
 	}
-	if json.Unmarshal(raw, &in) != nil || in.Contribution != "hindsight" {
-		return nil, errDenied
+	id := src.documentID()
+	doc, known := b.state.Documents[id]
+	active := b.state.Intent != nil && b.state.Intent.DocumentID == id
+	b.close()
+	if known && (doc.Visibility != p.Visibility || doc.Scope != sc || doc.Source.Revision > src.Revision) {
+		return result, errConflict
 	}
-	state := "disabled"
-	if e.ledger != nil && e.cfg.AllowWrites {
-		state = "ok"
-		if e.syncFailed.Load() {
-			state = "error"
+	if !active && (!known || doc.Purged) {
+		if b.state.Rebuild {
+			return result, errBusy
 		}
+		if b.state.Created && !b.absent(ctx, b.path+"/documents/"+id) {
+			return result, nil
+		}
+		if !b.state.Created {
+			ids, err := b.client.bankIDs(ctx)
+			if err != nil || slices.Contains(ids, b.id) {
+				return result, err
+			}
+		}
+		remaining = 0
+		return result, nil
 	}
-	return map[string]string{"state": state, "account": "Hindsight"}, nil
+	if p.Readback {
+		return result, nil
+	}
+	r, err := e.purge(ctx, purgeRequest{partition: part, PurgeID: p.PurgeID, Source: src, Scope: sc, Visibility: p.Visibility})
+	if err == nil && r.Status == "complete" && r.OperationID == p.PurgeID && r.DocumentID == id {
+		remaining = 0
+	}
+	return result, err
+}
+
+// Historical import formats are private to this adapter.
+func portableSource(ref string) string {
+	if note, ok := strings.CutPrefix(ref, "legacy-md:"); ok {
+		return "external:" + note
+	}
+	if entity, ok := strings.CutPrefix(ref, "kb-backfill:"); ok {
+		kind, rest, ok := strings.Cut(entity, ":")
+		if !ok {
+			return ""
+		}
+		id, _, _ := strings.Cut(rest, ":")
+		return "entity:" + kind + ":" + id
+	}
+	return ref
 }

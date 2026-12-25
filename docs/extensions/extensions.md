@@ -1860,7 +1860,7 @@ event's space before dispatch. A missing writer leaves feedback unavailable. The
 bytes per source and across the assembly.
 
 The manager can experimentally negotiate a dataset-scoped read on the existing RPC when the initialized program
-advertises the matching contribution and read version. The SDK and public schema continue to define v1. Each provider
+advertises the matching contribution and read version. Go programs opt in with `Program.WithScopedMemory`. Programs that omit it keep v1. Each provider
 has its own timeout and backoff. Disabling or removing an installation withdraws its results, and reinstalling or
 changing the approved permissions requires a matching grant. Restart the manager after editing its configuration.
 An explicit empty selection stops scoped reads without restoring implicit discovery.
@@ -1869,12 +1869,20 @@ An explicit empty selection stops scoped reads without restoring implicit discov
 primary memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
 `owner_id` (an opaque namespace agreed with the engine), the main space in `spaces` (`""`), and
 `"assistant_only"` in `write_visibility`. The contribution must declare `retain` in its `memory_sources.methods`.
-This is a private host experiment using the existing optional method declaration. Legacy readers and supplemental
+The Go SDK defines the retain, receipt and forget envelopes in `sdk/go/ext/memory.go`. Legacy readers and supplemental
 providers receive no retain calls. Existing ledger feedback grants remain valid without the additional retain fields.
+
+The owner can also grant `"shared_with_workers"` alongside `"assistant_only"` in `write_visibility`.
+In the main conversation, ask to share the exact non-sensitive wording with dispatched workers.
+The `memory_remember` tool requires explicit `visibility: "shared_with_workers"` and a successful sensitivity check.
+Omitting visibility creates a private document or makes the revised document private again.
+With `assistant.agent_memory_search` enabled, authenticated workers on live non-sensitive projects can call
+`kb_agent_search(scope="memory")`. Every source must still match a shared document and its content digest.
+Ordinary projects, topics, chat archives and private documents cannot grant access.
 
 The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
 `assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
-extension trust and all sensitive category grants before delivering a segment. The candidate `memory.retain` request
+extension trust and all sensitive category grants before delivering a segment. The `memory.retain` request
 uses `contract_version: 2`, `contribution`, `owner_id`, `space_id: "main"`, `dataset_id`, `operation_id`, a versioned
 `source` reference (`source_id`, `segment`, `source_revision`), `scope`, `visibility`, `categories`, `content` and the
 source timestamp. The segment identity includes the archive stream and source epoch. The durable event position is
@@ -1883,9 +1891,10 @@ the increasing revision and every retry uses the same operation ID. Categories a
 The event log keeps references. The checkpoint for an enabled writer stages the reference, size and ordered line
 digests of one bounded segment (up to 1 MiB) before dispatch. Chat text remains in the original archive. The consumer
 can reconstruct the exact attempted segment after an append or late arrival while its lines are still retained.
-A matching complete operation
-receipt settles that segment. Pending, invalid or timed-out replies preserve the checkpoint and use a bounded
-exponential retry delay. Replay checks the current archive identity, retained material, category grants and purge
+A complete reply settles that segment. An async writer can return `submitted` with a provider operation ID.
+The manager records the operation before advancing the checkpoint. A separate lane checks `memory.receipt`
+and retries failed jobs under current grants. Unacknowledged requests keep the checkpoint and back off.
+Replay checks the current archive identity, retained material, category grants and purge
 epoch. Deleting a source removes its staged retry metadata as well, including for a stopped writer. A dataset with an
 outstanding deletion receipt cannot receive retain calls. Source collection and compression continue independently.
 Disabling the writer stops the consumer and keeps its checkpoint. Restart the manager after editing the configuration.
@@ -1895,15 +1904,16 @@ keeps only its reference and size. The consumer reloads the file and its current
 Superseded, deleted, and sensitive summaries are skipped. Later revisions of a summary use the same provider document
 identity. Existing durable receipts can be replayed under the current grant.
 
-Deleting a connector's archive also clears its retained documents. The manager settles each document with the private
-`memory.receipt`, `memory.inspect` and `memory.purge` calls in the same scope, and uses `memory.recall` to confirm access
-when it finds nothing to delete. For `memory.inspect`, `forbidden` means that the engine holds nothing for that document,
-and `conflict` means that it tracks the document without a verified copy, which still needs a purge. A retry keeps its
-`purge_id` and can carry a higher `source_revision`. A completed purge covers the whole document at any revision. Recall
-and retain stay closed for the dataset until every document is verified.
+Deleting a connector hides its own archive during cleanup. Only registered archive writers owe deletion
+receipts. A new installation or a reader that received no archive inherits no such obligation. The writer
+receives `memory.forget` with a versioned source coordinate and purge ID. It owns document mapping and
+verification. Both deletion and a separate readback must return the matching ID and zero remaining copies.
 
-A v1 memory source offers no such proof, so it stays closed after any connector's data is deleted. Forgetting one local
-memory file closes no memory source: those files are never sent to an extension.
+If a previously used writer cannot verify deletion, its dataset stays isolated. After independently erasing
+the copies and verifying cleanup, the owner may set `confirm_clean_purge` on the exact pinned engine binding
+to the purge ID returned by deletion, then restart the manager. Remove that field after recovery.
+This confirmation applies only to that deletion after local cleanup. It cannot release future purges.
+Forgetting one local memory file leaves unrelated providers available.
 
 `kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
 and source sensitivity. A retained match is dropped once its local

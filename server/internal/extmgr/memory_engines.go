@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/egress"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -35,9 +36,10 @@ type memoryInstallation struct {
 }
 
 type memoryEngineBinding struct {
-	Extension    string `json:"extension"`
-	Contribution string `json:"contribution"`
-	Dataset      string `json:"dataset"`
+	ConfirmCleanPurge string `json:"confirm_clean_purge,omitempty"`
+	Extension         string `json:"extension"`
+	Contribution      string `json:"contribution"`
+	Dataset           string `json:"dataset"`
 	memoryInstallation
 	Spaces          []string `json:"spaces"` // The empty string explicitly grants the main space.
 	ShareQuery      bool     `json:"share_query,omitempty"`
@@ -141,6 +143,42 @@ func (h *Manager) MemorySceneConfigured() bool {
 		return false
 	}
 	return h.extensions.memory.engineConfig() != nil
+}
+
+func (h *Manager) LocalPrimaryMemory() bool {
+	if !h.PrimaryMemoryConfigured() {
+		return false
+	}
+	cfg := h.extensions.memory.engineConfig()
+	if cfg == nil || cfg.Primary == nil {
+		return false
+	}
+	p := h.extensions.reg.Snapshot(cfg.Primary.Extension)
+	return cfg.Primary.matches(p) && localMemoryProvider(p)
+}
+
+// A local process can still send the query to a remote backend. Only
+// skip the additional model screen for loopback-only installations.
+func localMemoryProvider(p *extension.Extension) bool {
+	if p == nil || p.Record.Remote != nil {
+		return false
+	}
+	for _, host := range p.Record.Granted.Network {
+		if c, ok := extension.ParseConfigNetwork(host); ok {
+			if c.Malformed || c.List != "" {
+				return false
+			}
+			target, err := extension.ConfiguredTarget(c, p.Record.Config)
+			if err != "" {
+				return false
+			}
+			host = target.Host
+		}
+		if !egress.IsLoopbackHost(host) {
+			return false
+		}
+	}
+	return true
 }
 
 // PrimaryMemoryConfigured reports whether the owner selected a primary memory

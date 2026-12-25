@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -66,7 +65,7 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 				if generation != c.r.MemorySourcesGeneration() {
 					return memoryExtensionBatch{}, true
 				}
-				b.sourceGeneration = &generation
+				b.SourceGeneration = &generation
 				if len(dropped) > 0 && c.logf != nil {
 					c.logf("memory: ignored invalid applicability dimensions (entries kept): %s", memoryapp.FormatDrops(dropped))
 				}
@@ -102,12 +101,8 @@ func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch
 
 // memoryExtensionMergeReported also returns source-prefixed semantic drops for the summary log; wire JSON drops were logged by extmgr.
 func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool, map[string]int) {
-	sources := make([]memoryapp.SourceRead, 0, len(reads))
-	for _, r := range reads {
-		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
-	}
-	merged := memoryapp.MergeSources(sources)
-	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}, merged.Failed(), merged.SemanticDrops()
+	m := kbtools.MergeProviderReads(reads)
+	return extensionBatch(m), m.Failed(), m.SemanticDrops()
 }
 
 // standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in by relevance in a recall, a hand-off or the Inbox.
@@ -159,41 +154,8 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	if !ok || len(personal) > 0 && !personal[0] {
 		return pool
 	}
-	reader, ok := c.r.(interface {
-		MemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead
-	})
-	if !ok {
-		return pool
-	}
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	gen := c.r.MemorySourcesGeneration()
-	if pool.sourceGeneration != nil && *pool.sourceGeneration != gen {
-		pool = memoryExtensionBatch{}
-	}
-	configured := memoryapp.SceneConfigured(c)
-	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
-	if gen != c.r.MemorySourcesGeneration() {
-		return memoryExtensionBatch{}
-	}
-	if configured {
-		pool = memoryExtensionBatch{}
-	}
-	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
-		return pool
-	}
-	b, _ := memoryExtensionMerge(reads)
-	b.sourceGeneration = &gen
-	// A cold cache has no trust decision yet.
-	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
-		return b
-	}
-	b.Tagged = b.Tagged && pool.Tagged
-	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
-	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
-	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
-	b.Names = memoryapp.MergeIDs(b.Names, pool.Names)
-	return b
+	cached := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops, pool.SourceGeneration)
+	return extensionBatch(kbtools.ReadScene(ctx, c.r, scene, auto, cached))
 }
 
 // ownersPersonal says whether session on machine is the owner's own non-guest conversation.

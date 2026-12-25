@@ -34,7 +34,7 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 		if err != nil || !found || !IsUserRemember(item) {
 			return nil, false, err
 		}
-		return item.SensitiveCategories, true, nil
+		return item.SensitiveCategories, material.SharedWithWorkers == SharedRemember(item) && RememberSource(item) == string(ref.SourceID) && item.Revision == ref.Revision && sourceDigest([]byte(item.Content)) == ref.Digest, nil
 	case kbwire.SourceSummary:
 		kind, id, ok := SummarySourceEntity(string(ref.SourceID))
 		if !ok {

@@ -495,3 +495,55 @@ func TestMemoryRetainRepliedStatusDay(t *testing.T) {
 		t.Fatal("incorrect status filtering")
 	}
 }
+
+type submittedProvider struct {
+	*retainTestProvider
+	polls int
+}
+
+func (p *submittedProvider) PollMemoryRetain(_ context.Context, _ kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
+	p.polls++
+	if r.Provider == "" {
+		return "", errors.New("missing task")
+	}
+	return "complete", nil
+}
+func TestRetainSubmittedCheckpointsBeforePolling(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC()
+	sent := 0
+	p := &submittedProvider{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(event kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		sent++
+		if m.SharedWithWorkers != (event.Position == 2) {
+			t.Fatalf("wrong visibility for position %d", event.Position)
+		}
+		return &kbwire.RetainSubmitted{Operation: string(event.EventID), Provider: fmt.Sprint(sent), Shared: m.SharedWithWorkers}
+	}}}
+	c.BindExtensions(p)
+	for i := range 2 {
+		tags := kb.RememberTags
+		if i == 1 {
+			tags = []string{kb.RememberTag, kb.WorkerShareTag}
+		}
+		id := fmt.Sprintf("remember-test-%d", i)
+		if _, err := e.PutUserDoc(kb.DocWrite{ID: kbwire.DocID(id), Title: "Project", Body: "Use metric units", Tags: tags}, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PublishRemember(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := consumeRetainTest(t, c, e, store, p.consumer, now)
+	if err != nil || n != 2 || sent != 2 || p.polls != 0 {
+		t.Fatalf("delivered=%d submitted=%d polls=%d err=%v", n, sent, p.polls, err)
+	}
+	var q receiptQueue
+	if _, err = store.Setting(t.Context(), receiptsKey(p.consumer), &q); err != nil || len(q) != 2 {
+		t.Fatalf("queue=%v %v", q, err)
+	}
+	c.memoryReceiptsLane().run(t.Context(), e)
+	q = nil
+	if _, err = store.Setting(t.Context(), receiptsKey(p.consumer), &q); err != nil || len(q) != 0 || p.polls != 2 {
+		t.Fatalf("remaining=%d polls=%d err=%v", len(q), p.polls, err)
+	}
+}

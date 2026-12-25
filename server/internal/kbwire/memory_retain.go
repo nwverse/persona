@@ -10,6 +10,7 @@ import (
 // to a project. Project links are derived metadata and do not grant access.
 const (
 	RetainArchiveSpace      = ""
+	RetainWorkerVisibility  = "shared_with_workers"
 	RetainArchiveVisibility = "assistant_only"
 	RetainContentMost       = 1 << 20
 	RetainLineDigestMost    = 4 << 20
@@ -23,11 +24,12 @@ var (
 // RetainMaterial is one verified source segment. Chat text exists only in the
 // archive and in the live request, never in the event or checkpoint rows.
 type RetainMaterial struct {
-	Ref           DurableSourceRef `json:"ref"`
-	Connector     string           `json:"connector,omitempty"`
-	ArchiveSource string           `json:"archive_source"`
-	Categories    []string         `json:"categories"`
-	Content       string           `json:"-"`
+	SharedWithWorkers bool             `json:"shared_with_workers,omitempty"`
+	Ref               DurableSourceRef `json:"ref"`
+	Connector         string           `json:"connector,omitempty"`
+	ArchiveSource     string           `json:"archive_source"`
+	Categories        []string         `json:"categories"`
+	Content           string           `json:"-"`
 }
 
 // RetainPending identifies the exact attempted revision. The ordered line
@@ -72,3 +74,13 @@ type RetainPurgeCandidate struct {
 	Day      string
 	Revision EventPosition
 }
+
+// RetainSubmitted represents acceptance, not completion. The checkpoint
+// transfers responsibility to an independent receipt queue before advancing.
+type RetainSubmitted struct {
+	Shared    bool   `json:"shared,omitempty"`
+	Operation string `json:"operation"`
+	Provider  string `json:"provider"`
+}
+
+func (*RetainSubmitted) Error() string { return "memory write submitted" }

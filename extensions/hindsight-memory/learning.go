@@ -14,6 +14,7 @@ import (
 )
 
 type retainRequest struct {
+	Async bool `json:"async,omitempty"`
 	partition
 	OperationID string    `json:"operation_id"`
 	Source      sourceRef `json:"source"`
@@ -141,7 +142,26 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	id := p.Source.documentID()
 	key := p.OperationID
 	p.OperationID = ""
+	async := p.Async
+	p.Async = false
 	fingerprint := digest(p)
+	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "failed" {
+		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
+			return receipt{}, errConflict
+		}
+		delete(b.state.Receipts, key)
+	}
+	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "submitted" {
+		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
+			return receipt{}, errConflict
+		}
+		return b.pollSubmission(ctx, saved)
+	}
+	for _, other := range b.state.Receipts {
+		if other.Result.Status == "submitted" && other.Result.DocumentID == id {
+			return receipt{}, errBusy
+		}
+	}
 	if in := b.state.Intent; in != nil {
 		if in.Kind != "retain" {
 			return receipt{}, errBusy
@@ -229,6 +249,9 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	err = b.client.request(ctx, http.MethodPost, b.path+"/memories", map[string]any{"items": []any{item}, "async": true, "operation_id": in.ProviderID}, &submitted)
 	if err != nil || !submitted.Success || submitted.BankID != b.id || submitted.OperationID != in.ProviderID || len(submitted.OperationIDs) > 1 {
 		return b.pending("retain_submission"), nil
+	}
+	if async {
+		return b.saveSubmission(ctx, in)
 	}
 	op, err := b.client.waitOperation(ctx, b.path, in.ProviderID)
 	if err != nil {
@@ -359,7 +382,9 @@ func (b *bank) finishRetain(ctx context.Context, op providerOperation) (receipt,
 
 func appendOperations(previous []string, op providerOperation) []string {
 	ids := slices.Clone(previous)
-	ids = append(ids, op.ID)
+	if !slices.Contains(ids, op.ID) {
+		ids = append(ids, op.ID)
+	}
 	for _, child := range op.Child {
 		if providerIDPattern.MatchString(child.ID) {
 			ids = append(ids, child.ID)

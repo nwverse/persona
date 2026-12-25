@@ -55,13 +55,15 @@ func chatSourceBytes(c *Chat) []byte {
 
 func sourceEventID(ref kbwire.DurableSourceRef) kbwire.SourceEventID {
 	if ref.Kind == kbwire.SourceRemember {
-		raw, _ := json.Marshal([]string{ref.Kind, string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision)})
+		raw, _ := json.Marshal([]string{ref.Kind, string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision), ref.ObservedAt.UTC().Format(time.RFC3339Nano)})
 		return kbwire.SourceEventID(sourceDigest(raw))
 	}
 	// Keep the original chat identity byte-for-byte: existing receipts and source epochs survive an upgrade.
 	raw, _ := json.Marshal([]string{string(ref.SourceID), string(ref.SourceEpoch), string(ref.SourceRevision)})
 	return kbwire.SourceEventID(sourceDigest(raw))
 }
+
+func (s *Store) recordEvents() bool { return s.RecordSourceEvents != nil && s.RecordSourceEvents() }
 
 // prepareSourceEvent runs before the ingest intent is installed, under the
 // archive locks. Every recovery reuses the intent's revision and references.
@@ -314,6 +316,11 @@ func (s *Store) hasSourceRef(ref kbwire.DurableSourceRef) (bool, error) {
 		return false, err
 	}
 	position, ok := j.byID[sourceEventID(ref)]
+	if !ok && ref.Kind == kbwire.SourceRemember {
+		// Older writers keyed a remember event by revision alone. Still verify the full reference below.
+		raw, _ := json.Marshal([]string{ref.Kind, string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision)})
+		position, ok = j.byID[kbwire.SourceEventID(sourceDigest(raw))]
+	}
 	if !ok {
 		return false, nil
 	}

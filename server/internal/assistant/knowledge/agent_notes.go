@@ -41,12 +41,14 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 			Scope string `json:"scope"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(args))
-		decoder.DisallowUnknownFields()
+		if memory != nil {
+			decoder.DisallowUnknownFields()
+		}
 		if !json.Valid(args) || decoder.Decode(&a) != nil || strings.TrimSpace(a.Query) == "" || len(a.Query) > 256 {
 			return proto.TextResult("invalid knowledge search arguments", true)
 		}
 		paths, truncated := []string{}, false
-		if a.Scope != "memory" {
+		if memory == nil || a.Scope != "memory" {
 			var err error
 			paths, truncated, err = kb.SearchAgentNotes(ctx, c.Dir(), a.Scope, a.Query)
 			if err != nil {

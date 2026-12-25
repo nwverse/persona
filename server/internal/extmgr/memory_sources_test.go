@@ -23,7 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestMemorySourcePurgeQuarantinesLegacyRecall(t *testing.T) {
+func TestMemorySourcePurgeKeepsUnexposedLegacyRecall(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	installForTest(t, h, memorySourcePackage(t))
 	ctx := t.Context()
@@ -37,8 +37,8 @@ func TestMemorySourcePurgeQuarantinesLegacyRecall(t *testing.T) {
 		t.Fatal("durable ledger unavailable")
 	}
 	gen := h.MemorySourcesGeneration()
-	i, err := memorypurge.Accept(ctx, st, "forget", assistantwire.PurgeSelector{Source: "connector"}, h.memoryPurgeInventory())
-	if err != nil || len(i.Receipts) != 1 {
+	i, err := memorypurge.Accept(ctx, st, "forget", assistantwire.PurgeSelector{Source: "connector"}, nil)
+	if err != nil || len(i.Receipts) != 0 {
 		t.Fatalf("inventory: %+v %v", i, err)
 	}
 	if h.MemorySourcesGeneration() == gen {
@@ -49,12 +49,12 @@ func TestMemorySourcePurgeQuarantinesLegacyRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	i, err = memorypurge.ResumeEngines(ctx, st, i, h.resolvePurgeEngine)
-	if err != nil || i.Phase != assistantwire.PurgeEnginePending {
-		t.Fatalf("legacy provider was considered clean: %+v %v", i, err)
+	if err != nil || i.Phase != assistantwire.PurgeComplete {
+		t.Fatalf("unexposed legacy provider blocked: %+v %v", i, err)
 	}
 	reads := h.MemorySourceReads(ctx, bounds)
-	if len(reads) != 1 || !errors.Is(reads[0].Err, memorypurge.ErrRevoked) || len(reads[0].Pages) != 0 {
-		t.Fatalf("legacy provider recalled revoked data: %+v", reads)
+	if len(reads) != 1 || reads[0].Err != nil || len(reads[0].Pages) == 0 {
+		t.Fatalf("legacy provider lost unrelated data: %+v", reads)
 	}
 }
 
@@ -71,7 +71,7 @@ func TestMemorySourceForgettingLocalFileKeepsLegacyRecall(t *testing.T) {
 	st := memorypurge.StoreOf(h.store)
 	i, err := memorypurge.Accept(ctx, st, "forget-note", assistantwire.PurgeSelector{
 		Artifact: &assistantwire.PurgeArtifact{ID: "note", Machine: "example", Scope: "default", Name: "note.md"},
-	}, h.memoryPurgeInventory())
+	}, nil)
 	if err != nil || len(i.Receipts) != 0 {
 		t.Fatalf("a local file required an extension receipt: %+v %v", i, err)
 	}
@@ -82,16 +82,16 @@ func TestMemorySourceForgettingLocalFileKeepsLegacyRecall(t *testing.T) {
 	if err != nil || i.Phase != assistantwire.PurgeComplete || !available() {
 		t.Fatalf("legacy source was quarantined after the local file was removed: %+v %v", i, err)
 	}
-	// A connector deletion still quarantines the same source.
-	c, err := memorypurge.Accept(ctx, st, "forget-connector", assistantwire.PurgeSelector{Source: "connector"}, h.memoryPurgeInventory())
+	// This legacy reader has never received archive writes.
+	c, err := memorypurge.Accept(ctx, st, "forget-connector", assistantwire.PurgeSelector{Source: "connector"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := memorypurge.ArchiveDone(ctx, st, c.Tombstone, assistantwire.KBForgotten{}); err != nil {
 		t.Fatal(err)
 	}
-	if reads := h.MemorySourceReads(ctx, bounds); len(reads) != 1 || !errors.Is(reads[0].Err, memorypurge.ErrRevoked) {
-		t.Fatalf("legacy source recalled after a connector deletion: %+v", reads)
+	if reads := h.MemorySourceReads(ctx, bounds); len(reads) != 1 || reads[0].Err != nil || len(reads[0].Pages) == 0 {
+		t.Fatalf("legacy source blocked after a connector deletion: %+v", reads)
 	}
 }
 

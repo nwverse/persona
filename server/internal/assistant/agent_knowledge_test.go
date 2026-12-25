@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -109,6 +110,14 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 
 	})
 	t.Run("worker ownership", func(t *testing.T) {
+		old := s.ext
+		defer func() { s.ext = old }()
+		reader := &kbtoolstest.WorkerReader{}
+		s.ext = reader
+		reader.Load(t, ctx, s.knowledge, s.toolKB)
+		if got := resultText(find(t, map[string]string{"query": query, "scope": "memory"})); strings.Contains(got, "synthesis") {
+			t.Fatal(got)
+		}
 		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true) })
 		write(t, "projects/example/meta.json", `{"slug":"example"}`)
 		s.todos.mu.Lock()
@@ -133,7 +142,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 				s.todos.mu.Unlock()
 			}
 			got := resultText(call(t, "mac", "worker", assistantwire.KBAgentSearch, map[string]string{"scope": "memory", "query": query}))
-			if strings.Contains(got, "memory_status") != tc.allow {
+			if strings.Contains(got, "memory_status") != tc.allow || strings.Contains(got, "Shared synthesis") != tc.allow || strings.Contains(got, "Private synthesis") {
 				t.Fatalf("source %+v: %s", tc, got)
 			}
 		}

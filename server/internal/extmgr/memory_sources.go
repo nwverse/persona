@@ -465,11 +465,6 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 	st := memorypurge.StoreOf(h.store)
 	var ledger assistantwire.PurgeLedger
 	if st != nil {
-		// Record even currently disabled installations before consulting the
-		// fence. The registry's live generation is checked again below.
-		if err := memorypurge.Register(ctx, st, h.memoryPurgeInventory()); err != nil {
-			return []MemorySourceRead{{Err: memorypurge.ErrUnavailable}}
-		}
 		var err error
 		ledger, err = memorypurge.Load(ctx, st)
 		if err != nil {
@@ -541,16 +536,18 @@ func (ps *extensions) memoryPurgeReadPolicy(ledger assistantwire.PurgeLedger, ta
 	p := ps.reg.Snapshot(target.source.Extension)
 	for _, candidate := range memoryPurgeTargets(p) {
 		if candidate.Dataset == target.source.Contribution {
-			legacyAllowed = slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate)
+			legacyAllowed = !memorypurge.TargetBlocked(ledger, candidate)
+			// Never downgrade a fenced writer to an unscoped pool.
+			for _, writer := range ledger.Installations {
+				if writer.Installation == candidate.Installation && memorypurge.TargetBlocked(ledger, writer) {
+					legacyAllowed = false
+				}
+			}
 			if target.binding == nil {
 				return legacyAllowed, legacyAllowed
 			}
 			candidate.Dataset = target.binding.Dataset
-			if archive, ok := ps.retainPurgeTarget(p); ok && archive == candidate && target.source.SupportsMethod(extension.MemorySourceRetainMethod) {
-				// A legacy pool cannot substitute for a separately verified scoped dataset.
-				return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed && !memorypurge.SourcePurged(ledger)
-			}
-			return legacyAllowed && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed
+			return !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed
 		}
 	}
 	return false, false

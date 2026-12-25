@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -142,13 +143,21 @@ func (b *bank) planPurge(ctx context.Context, doc documentRecord) (*purgePlan, e
 	if err != nil {
 		return nil, err
 	}
+	unmanaged := 0
 	for _, m := range models {
 		local, ok := b.state.Models[m.ID]
-		if !ok || m.BankID != b.id || !hasTags(m.Tags, local.tags()) {
-			// Unknown models (including their histories) have no proven scope.
+		if !ok {
+			unmanaged++
+			continue
+		}
+		if m.BankID != b.id || !hasTags(m.Tags, local.tags()) {
+			// A managed model with changed boundaries still requires reconciliation.
 			b.state.Rebuild = true
 			return nil, errConflict
 		}
+	}
+	if unmanaged > 0 {
+		slog.Warn("Hindsight purge skipped unmanaged mental models and their history", "count", unmanaged)
 	}
 	// Model scope and visibility are immutable. The model's trigger excludes
 	// other models and uses strict tags, so all its historical generations

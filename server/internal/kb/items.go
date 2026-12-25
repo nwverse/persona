@@ -597,7 +597,7 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 		return nil, "", "", nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	walkStart := time.Now()
 	o := e.searchFilesContext(ctx)
 	e.logSearchPhase("directory walk", time.Since(walkStart))
@@ -674,7 +674,7 @@ func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, sk
 		return nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	o := e.searchFiles()
 	ordered := slices.Clone(o.files)
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
@@ -768,7 +768,7 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 		return nil, "", "", nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	list := e.List(kind, "")
 	if kind == KindRecording { // kb_list's order for recordings, newest first (List ranks them by the model's importance)
 		start := map[string]time.Time{}
@@ -1136,6 +1136,7 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	out = slices.DeleteFunc(out, func(en Entry) bool { return e.ArchiveHidden(en.Kind, en.ID) })
 	Rank(out)
 	return out, nil
 }

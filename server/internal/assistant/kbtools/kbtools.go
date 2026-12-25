@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbgraph"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -109,10 +110,17 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			stopReason    string
 			stopCause     string
 		)
-		if scoped {
-			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
-		} else {
-			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
+		// Discard an in-flight result if deletion changed the source set.
+		// Rebuild it under the new fence within the original search budget.
+		for {
+			if scoped {
+				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
+			} else {
+				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
+			}
+			if !errors.Is(err, memorypurge.ErrRevoked) || searchCtx.Err() != nil {
+				break
+			}
 		}
 		parentErr := ctx.Err()
 		cancelSearch()

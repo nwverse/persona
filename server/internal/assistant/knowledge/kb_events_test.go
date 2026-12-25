@@ -179,7 +179,9 @@ func newSourceEventHarness(t *testing.T) (*Component, *kb.Engine, *sourceEventTe
 	f.hello.KB = &assistantwire.KBSettings{}
 	f.setZone(t, "UTC")
 	s := newComponent(t, f, store, Options{Dir: t.TempDir()})
-	return s, kbEng(t, s), store, f
+	e := kbEng(t, s)
+	e.Store.RecordSourceEvents = func() bool { return true }
+	return s, e, store, f
 }
 
 func sourceEventHead(t *testing.T, e *kb.Engine, want kbwire.EventPosition) kbwire.EventStreamID {
@@ -259,6 +261,7 @@ func TestDurableConsumerKeepsCheckpointIndependentWhenNodeOffline(t *testing.T) 
 		t.Fatal("stream changed during node outage")
 	}
 	store.failAppend = false
+	s.BindExtensions(&retainTestProvider{configured: true, consumer: "writer"})
 	// Reopen the actual KB and run its independent reconciliation lane.
 	s.Close()
 	e = kbEng(t, s)

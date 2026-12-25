@@ -527,3 +527,83 @@ func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	kept := slices.DeleteFunc(lines, func(line string) bool { return forgottenLogLine(line, names) })
 	return archiveWrite(p, []byte(strings.Join(kept, "")))
 }
+
+// ArchiveExclusion uses the same ownership rules as physical deletion.
+type ArchiveExclusion struct {
+	source  string
+	aliases []string
+}
+
+func ExcludeArchive(source string, aliases []string) ArchiveExclusion {
+	return ArchiveExclusion{source, slices.Clone(aliases)}
+}
+
+func (e *Engine) archiveSkip(skip func(string) bool) func(string) bool {
+	if e.ArchiveFence == nil || len(e.ArchiveFence()) == 0 {
+		return skip
+	}
+	return func(rel string) bool {
+		kind, id, ok := entryOf(rel)
+		return ok && e.ArchiveHidden(kind, id) || skip != nil && skip(rel)
+	}
+}
+
+// ArchiveHidden applies the physical deletion ownership rules before a read.
+// Derived summaries cannot be separated by line until cleanup recomputes them.
+func (e *Engine) ArchiveHidden(kind, id string) bool {
+	if e == nil || e.ArchiveFence == nil {
+		return false
+	}
+	exclusions := e.ArchiveFence()
+	if len(exclusions) == 0 {
+		return false
+	}
+	hiddenChat := func(id string) bool { return e.ArchiveHidden(KindChat, id) }
+	var owner, source, chat string
+	switch kind {
+	case KindChat:
+		c, ok, err := e.Store.ChatStrict(id)
+		if err != nil || !ok {
+			return true
+		}
+		owner, source = c.Connector, c.Source
+	case KindPerson:
+		p, ok, err := e.Store.PersonStrict(id)
+		if err != nil || !ok {
+			return true
+		}
+		if slices.ContainsFunc(p.Chats, hiddenChat) {
+			return true
+		}
+		owner, source = p.Connector, p.Source
+	case KindProject:
+		p, found, err := e.Store.ProjectStrict(id)
+		if err != nil || !found || slices.ContainsFunc(p.Chats, hiddenChat) {
+			return true
+		}
+		for _, ref := range p.Items {
+			k, key, ok := strings.Cut(ref, "/")
+			if ok && (k == KindDoc || k == KindMeeting || k == KindEvent) && e.ArchiveHidden(k, key) {
+				return true
+			}
+		}
+		return false
+	case KindTopic:
+		t, found := e.Store.Topic(id)
+		return !found || slices.ContainsFunc(t.Chats, hiddenChat) || slices.ContainsFunc(t.Projects, func(project string) bool { return e.ArchiveHidden(KindProject, project) })
+	case KindDoc, KindMeeting, KindEvent:
+		item, ok, err := e.Store.ItemStrict(kind, id)
+		if err != nil || !ok {
+			return true
+		}
+		owner, chat = item.Source, item.Where
+	default:
+		return false
+	}
+	for _, x := range exclusions {
+		if x.source == "" || sourceOwns(x.source, append([]string{x.source}, x.aliases...), owner, source, id) {
+			return true
+		}
+	}
+	return owner == "" && chat != "" && e.ArchiveHidden(KindChat, chat)
+}

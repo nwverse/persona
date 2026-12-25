@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"golang.org/x/text/unicode/norm"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
-	"golang.org/x/text/unicode/norm"
 )
 
 // Searching for the app (docs/assistant/knowledge.md "Search"): results are entries, not lines. Every line containing all the
@@ -281,6 +281,9 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		if revision != memorypurge.Revision() {
 			out, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
 		}
+	}()
+	defer func() {
+		out = slices.DeleteFunc(out, func(r Result) bool { return e.ArchiveHidden(r.Entry.Kind, r.Entry.ID) })
 	}()
 	runStats := newSearchRunStats()
 	ctx = contextWithSearchStats(ctx, runStats)

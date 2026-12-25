@@ -144,13 +144,41 @@ func (c *Component) Get(ctx context.Context) (*kb.Engine, error) {
 	if set.Off {
 		return nil, ErrKBOff
 	}
-	if st := memorypurge.StoreOf(c.host.Store()); st != nil {
-		ledger, err := memorypurge.Load(ctx, st)
-		if err != nil || memorypurge.ArchiveBlocked(ledger) {
-			return nil, ErrKBNotOpen
-		}
-	}
 	return c.getWithSettings(ctx, set)
+}
+
+// Cache only a successful snapshot. A fence change invalidates even an
+// already-open engine. Purge itself reads the underlying store directly.
+func (c *Component) archiveFence() func() []kb.ArchiveExclusion {
+	st := memorypurge.StoreOf(c.host.Store())
+	if st == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	var rev uint64
+	var valid bool
+	var hidden []kb.ArchiveExclusion
+	return func() []kb.ArchiveExclusion {
+		mu.Lock()
+		defer mu.Unlock()
+		now := memorypurge.Revision()
+		if valid && rev == now {
+			return hidden
+		}
+		ledger, err := memorypurge.Load(context.Background(), st)
+		if err != nil {
+			return []kb.ArchiveExclusion{{}}
+		}
+		hidden = nil
+		for _, i := range ledger.Intents {
+			s := i.Tombstone.Selector
+			if !i.ArchiveDone && s.Artifact == nil {
+				hidden = append(hidden, kb.ExcludeArchive(s.Source, s.ArchiveSources))
+			}
+		}
+		rev, valid = now, true
+		return hidden
+	}
 }
 
 // getForPurge retains the owner's KB settings while allowing local cleanup
@@ -244,6 +272,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		}
 		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs), LexiconDir: c.kb.dir, AliasExpand: set.AliasExpand,
 			Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow}
+		e.ArchiveFence = c.archiveFence()
 		k.cur.Store(&Opened{eng: e, set: set})
 		return e, nil
 	}
@@ -259,7 +288,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if err != nil {
 			return nil, err
 		}
-		st, err := kb.NewStore(k.dir)
+		st, err := kb.NewStoreWithEvents(k.dir, c.MemoryRetainConfigured)
 		if err != nil {
 			unlock()
 			return nil, err
@@ -271,6 +300,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 				k.key = key
 			}
 		}
+
 		k.store, k.unlock = st, unlock
 		if err := c.kbOwnerOpen(k.key); err != nil {
 			c.host.Logf("kb: owner identities unavailable")
@@ -300,6 +330,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	e.ExtraDirs = kbReadDirs(set.ExtraDirs)
 	// The one-time maintenance passes run from the archive lane after this engine is published (kbStartupPasses):
 	// a search arriving during a cold open must not wait for project scans, INDEX.md or duplicate-chat cleanup.
+	e.ArchiveFence = c.archiveFence()
 	k.cur.Store(&Opened{eng: e, set: set})
 	return e, nil
 }

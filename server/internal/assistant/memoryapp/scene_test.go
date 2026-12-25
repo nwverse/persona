@@ -306,8 +306,8 @@ func TestMainFactQueryBudgetAndDedup(t *testing.T) {
 		entries = append(entries, Entry{record: wire.MemoryEntry{ID: strconv.Itoa(i), Status: "active", Layer: "fact", Text: text}}.AtSource("source", true, true))
 	}
 	matches := MainFactMatcher("Warehouse delivery")
-	if !matches(entries[1]) || matches(entries[1].AtSource("source", true, false)) || MainFactMatcher("warehouse") != nil ||
-		MainFactMatcher("warehouse delivery 1234567")(entries[1]) {
+	if !matches(entries[1]) || matches(entries[1].AtSource("source", true, false)) || !MainFactMatcher("freight")(entries[1]) ||
+		!MainFactMatcher("warehouse delivery 1234567")(entries[1]) {
 		t.Fatal("query evidence")
 	}
 	d := memrecall.NewTurnDedup()

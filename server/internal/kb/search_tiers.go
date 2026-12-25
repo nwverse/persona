@@ -768,6 +768,7 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 		return report
 	}
 
+	skipPath = e.archiveSkip(skipPath)
 	// Both match modes use the same directory probes for this search. Group scopes skip probing
 	// extraDirs entirely so neither files nor timeout notices leak; meeting rooms keep main's behavior.
 	var extraDirs []string

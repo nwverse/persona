@@ -140,7 +140,12 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
 				return e.Store.ReserveRetainDispatch(*material)
 			})
+			var submitted *kbwire.RetainSubmitted
 			switch {
+			case errors.As(err, &submitted):
+				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, *submitted); err != nil {
+					return err
+				}
 			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
 				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
 			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
@@ -262,6 +267,9 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		return nil, err
 	}
 	if pending != nil {
+		if pending.SharedWithWorkers != kb.SharedRemember(item) {
+			return nil, nil
+		}
 		if !pending.Ref.Equal(ref) || pending.ArchiveSource != kbwire.SourceRemember {
 			return nil, errRetainChanged
 		}
@@ -282,7 +290,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
-	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
+	return &kbwire.RetainMaterial{Ref: ref, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {

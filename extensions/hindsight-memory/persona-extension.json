@@ -20,11 +20,6 @@
   "activation_events": ["on_startup"],
   "settings_check": true,
   "contributes": {
-    "connectors": [{
-      "id": "hindsight",
-      "name": "Hindsight",
-      "capabilities": ["status"]
-    }],
     "memory_sources": [{"id": "memory", "name": "Hindsight 记忆", "methods": ["retain"]}]
   },
   "configuration": {
@@ -40,5 +35,5 @@
     }
   },
   "secrets": [{"name": "api_key", "title": "Hindsight API key（可选）", "description": "通过 Persona 加密管理。服务要求认证时填写。"}],
-  "permissions": {"hub": ["assistant.entries.read"], "network": ["config:endpoint:http", "host.persona.internal"]}
+  "permissions": {"network": ["config:endpoint:http", "host.persona.internal"]}
 }

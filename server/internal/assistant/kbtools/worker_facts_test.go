@@ -13,8 +13,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 func TestWorkerFacts(t *testing.T) {
@@ -31,12 +36,16 @@ func TestWorkerFacts(t *testing.T) {
 	write(t, "projects/example/meta.json", `{"slug":"example"}`)
 	write(t, "projects/restricted/meta.json", `{"slug":"restricted","sensitive_categories":["health"]}`)
 	const query = "warehouse delivery"
-	const ref = "remember-" + retainedRememberID
+	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "Example rule", Tags: []string{kb.RememberTag, kb.WorkerShareTag}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := h.e.Store.Item(kb.KindDoc, retainedRememberID)
+	ref := kb.RememberSource(doc)
 	var entries []wire.MemoryEntry
 	add := func(source, text string) {
 		entries = append(entries, wire.MemoryEntry{ID: fmt.Sprintf("item-%d", len(entries)), Text: text, Status: "active", Layer: "fact", SourceRef: source})
 	}
-	for _, source := range []string{digest, "chat:sample", "chats/sample/summary.md", "person:sample", "people/sample/profile.md", "kb-backfill:people:sample:c01", "mail/sample", "docs/letter.json", "kb-backfill:docs:letter:c01", "project:restricted", "project:missing", "legacy-md:note", ""} {
+	for _, source := range []string{digest, "project:example", "entity:topics:memory-lab", "chat:sample", "chats/sample/summary.md", "person:sample", "people/sample/profile.md", "entity:people:sample", "mail/sample", "docs/letter.json", "entity:docs:letter", "project:restricted", "project:missing", "external:note", ""} {
 		add(source, "unsafe "+source)
 	}
 	add(ref, "medical diagnosis")
@@ -94,16 +103,20 @@ func TestWorkerFacts(t *testing.T) {
 		t.Fatalf("untagged %v %s", rows, status)
 	}
 	tagged = true
-	if err := os.Remove(filepath.Join(h.e.Store.Dir, "docs", retainedRememberID+".json")); err != nil {
+	path := filepath.Join(h.e.Store.Dir, "docs", retainedRememberID+".json")
+	if err := os.Rename(path, path+".removed"); err != nil {
 		t.Fatal(err)
 	}
 	if rows, status, _ := search(t.Context(), query); len(rows) != 0 || status != "empty" {
 		t.Fatalf("deleted %v %s", rows, status)
 	}
+	if err := os.Rename(path+".removed", path); err != nil {
+		t.Fatal(err)
+	}
 	entries = nil
-	add("project:example", strings.Repeat("&", 500))
+	add(ref, strings.Repeat("&", 500))
 	for i := 0; i < 8; i++ {
-		add("kb-backfill:topics:memory-lab:c01", fmt.Sprintf("result %d", i))
+		add(ref, fmt.Sprintf("result %d", i))
 	}
 	rows, status, limited := search(t.Context(), query)
 	raw, _ := json.Marshal(rows)
@@ -112,7 +125,7 @@ func TestWorkerFacts(t *testing.T) {
 	}
 	entries = nil
 	for i := 0; i < 5; i++ {
-		add("project:example", fmt.Sprintf("%d%s", i, strings.Repeat("x", 800)))
+		add(ref, fmt.Sprintf("%d%s", i, strings.Repeat("x", 800)))
 	}
 	rows, _, limited = search(t.Context(), query)
 	raw, _ = json.Marshal(rows)
@@ -158,5 +171,72 @@ func TestWorkerSearchTimeout(t *testing.T) {
 	t.Logf("elapsed %s", time.Since(start))
 	if len(rows) != 0 || status != "unavailable" || time.Since(start) > 1600*time.Millisecond {
 		t.Fatal(status)
+	}
+}
+
+type workerWriter struct {
+	semanticReadFunc
+	granted bool
+}
+
+func (w workerWriter) WorkerMemoryWritable() bool { return w.granted }
+func (w workerWriter) LocalPrimaryMemory() bool   { return true }
+func TestExplicitWorkerShareRoundTrip(t *testing.T) {
+	h := newHost(t)
+	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
+	var entries []wire.MemoryEntry
+	provider := workerWriter{func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		if private {
+			t.Fatal("requested private data")
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
+	}, true}
+	c := NewWithSync(h, provider)
+	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	shared := jsonRaw(`{"text":"Use metric units","visibility":"shared_with_workers"}`)
+	for _, denied := range []context.Context{WithWriteInspect(rememberCtx(), func(string) ([]string, error) { return nil, nil }), rememberCtx(), WithMemoryPersonal(ctx, false), WithWriteInspect(ctx, func(string) ([]string, error) { return []string{"health"}, nil }), requestrole.WithNotOwner(ctx, true), requestrole.WithOutward(ctx), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Guest: true}), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Space: "other"})} {
+		if _, err := c.Tool(denied, "memory_remember", shared); err == nil {
+			t.Fatal("shared without authority")
+		}
+	}
+	provider.granted = false
+	if _, err := NewWithSync(h, provider).Tool(ctx, "memory_remember", shared); err == nil {
+		t.Fatal("ungranted writer")
+	}
+	for _, raw := range []json.RawMessage{jsonRaw(`{"text":"Private note"}`), shared} {
+		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := h.e.Store.SourceEventReceipts(0, 10)
+	if err != nil || len(events) != 2 {
+		t.Fatal(err, len(events))
+	}
+	for i, event := range events {
+		ref := event.SourceRefs[0]
+		item, raw, status, err := h.e.Store.ReadRememberRef(ref)
+		if err != nil || status != kbwire.SourceAvailable || kb.SharedRemember(item) != (i == 1) {
+			t.Fatal(err, status)
+		}
+		entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Status: "active", Layer: "fact", SourceRef: string(ref.SourceID), Text: string(raw)})
+	}
+	entries = append(entries, wire.MemoryEntry{ID: "mixed", Status: "active", Layer: "fact", SourceRef: entries[1].SourceRef, SourceRefs: []string{entries[1].SourceRef, entries[0].SourceRef}, Observation: true, Text: "mixed inference"})
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "example" }, t.Logf)
+	query := func() string {
+		result := (&knowledge.Component{}).AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, jsonRaw(`{"query":"measurements","scope":"memory"}`), false, false, search)
+		if result.IsError {
+			t.Fatal(result)
+		}
+		return result.Content[0].Text
+	}
+	if got := query(); !strings.Contains(got, "Use metric units") || strings.Contains(got, "Private") || strings.Contains(got, "mixed") {
+		t.Fatal(got)
+	}
+	id := string(events[1].SourceRefs[0].DocID)
+	if _, err = h.e.ApplyUser(kb.KindDoc, id, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := query(); strings.Contains(got, "metric") {
+		t.Fatal(got)
 	}
 }

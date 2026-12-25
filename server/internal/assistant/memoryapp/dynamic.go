@@ -174,33 +174,15 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 	return candidates
 }
 
-// MainFactMatcher requires two distinct, significant terms in the body.
-// A successful query RPC alone says nothing about nearest-neighbour quality.
-// Keep long numeric identifiers exact to avoid mixing up similar tickets.
+// MainFactMatcher accepts semantically ranked results even without overlapping words.
+// The provider ranks semantic matches. Local policy decides eligibility.
 func MainFactMatcher(query string) func(Entry) bool {
-	terms := slices.DeleteFunc(sceneTerms(query), func(t string) bool { return memrecall.EntityStopwords[t] })
-	if len(terms) < relevantTerms {
+	if strings.TrimSpace(query) == "" {
 		return nil
-	}
-	var ids []string
-	for _, t := range terms {
-		if len(t) >= 6 && strings.Trim(t, "0123456789") == "" {
-			ids = append(ids, t)
-		}
 	}
 	return func(e Entry) bool {
 		r := e.record
-		if !e.sceneMatched || r.Layer != "fact" || r.Domain == "health" || r.OriginSpace != "" || len(r.Categories) != 0 ||
-			r.Standing || e.where != nil || e.who != nil || e.when != nil {
-			return false
-		}
-		for _, id := range ids {
-			if !memrecall.MatchASCIIWholeWord(r.Text, id) {
-				return false
-			}
-		}
-		match := termMatch{terms: terms}
-		return scanTerms(sceneFiller.Replace(r.Text), true, match.hit)
+		return e.sceneMatched && r.Layer == "fact" && r.Domain != "health" && r.OriginSpace == "" && len(r.Categories) == 0 && !r.Standing && e.where == nil && e.who == nil && e.when == nil
 	}
 }
 

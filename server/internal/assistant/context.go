@@ -3,12 +3,12 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
@@ -114,6 +114,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		})
 		contextbudget.Step(ctx, "memory")
 		switch {
+		case direct && !memoryapp.SceneConfigured(s.memoryExtension):
 		case direct, leaderDirect:
 			// Keep the owner's rules and decisions for the direction.
 			snapshot = appendSnapshotSection(snapshot, s.rulebooks().DirectSection(ctx, true, p.MachineID, p.SessionID, dedup, s.ownersPersonal, s.canReadPersonalMemory, normalizeMemoryLine))

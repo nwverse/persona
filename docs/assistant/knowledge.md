@@ -474,7 +474,8 @@ unchanged batch without a summary, but leaves concurrent work pending and eligib
 settled minute moves coverage back to that minute so later processing can read it. Other model failures retain their backoff; paused or cancelled calls do not
 settle pending work.
 
-**Durable source events.** Live chat ingestion, source state or URL changes, and the archive repairs that use the ingest intent
+**Durable source events.** Only an authorized primary writer enables new receipts and the Postgres mirror.
+Live chat ingestion, source state or URL changes, and the archive repairs that use the ingest intent
 assign a source revision and an archive epoch in the intent before publishing its file replacements. The exact source/chat pair
 identifies the source. Each event references the changed retained day snapshots or source metadata using their digests, with no
 copy of the original text. Legacy files without a proved revision and other archive writers retain their existing read paths.

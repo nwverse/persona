@@ -246,3 +246,50 @@ func TestPurgeArtifactRequiresNoEngineReceipt(t *testing.T) {
 		t.Fatalf("connector deletion did not fence every dataset: %+v %v", l, err)
 	}
 }
+
+func TestPurgeExposedWritersAndOwnerRelease(t *testing.T) {
+	ctx, st := t.Context(), &ledgerStore{}
+	writer := assistantwire.PurgeTarget{Installation: "former-writer", Dataset: "notes"}
+	later := assistantwire.PurgeTarget{Installation: "new-installation", Dataset: "notes"}
+	i, err := Accept(ctx, st, "delete-one", assistantwire.PurgeSelector{Source: "one"}, []assistantwire.PurgeTarget{writer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ConfirmClean(ctx, st, i.Tombstone.ID, writer) == nil {
+		t.Fatal("released before local cleanup")
+	}
+	i, err = ArchiveDone(ctx, st, i.Tombstone, assistantwire.KBForgotten{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		i, err = ResumeEngines(ctx, st, i, func(assistantwire.PurgeTarget) Engine { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = Register(ctx, st, []assistantwire.PurgeTarget{later}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Load(ctx, st)
+	if err != nil || TargetBlocked(l, later) || !TargetBlocked(l, writer) {
+		t.Fatalf("unexpected obligations %+v", l)
+	}
+	if ConfirmClean(ctx, st, i.Tombstone.ID, later) == nil {
+		t.Fatal("wrong installation released")
+	}
+	if err = ConfirmClean(ctx, st, i.Tombstone.ID, writer); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Load(ctx, st)
+	if err != nil || TargetBlocked(l, writer) || l.Intents[i.Tombstone.ID].Pending() {
+		t.Fatal("manual cleanup did not release writer")
+	}
+	if _, err = Accept(ctx, st, "delete-two", assistantwire.PurgeSelector{Source: "two"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Load(ctx, st)
+	if err != nil || !TargetBlocked(l, writer) {
+		t.Fatal("manual cleanup bypassed next purge")
+	}
+}

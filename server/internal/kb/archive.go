@@ -45,6 +45,7 @@ func attributeChat(c *Chat, src Source) error {
 
 // Engine runs the pipeline: archive, compress, evolve, tag, prune (docs/assistant/knowledge.md).
 type Engine struct {
+	ArchiveFence func() []ArchiveExclusion
 	// Changed is installed on Store by ObserveChanges before the pipeline starts.
 	Changed func(Change)
 	// MineObserved reports only owner identity metadata, never message contents.

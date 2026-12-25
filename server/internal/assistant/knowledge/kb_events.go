@@ -117,7 +117,7 @@ func (c *Component) consumeSourceEvents(ctx context.Context, e *kb.Engine, consu
 func (c *Component) sourceEventsLane() *Lane {
 	var due time.Time
 	return &Lane{name: "source-events", run: func(ctx context.Context, e *kb.Engine) {
-		if time.Now().Before(due) {
+		if !c.MemoryRetainConfigured() || time.Now().Before(due) {
 			return
 		}
 		if _, ok := c.host.Store().(durableKBEventStore); !ok {
