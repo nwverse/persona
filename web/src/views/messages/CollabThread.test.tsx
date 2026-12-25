@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { AgentSession } from "../../lib/agents";
 import type { CollabGroupDetail } from "../../lib/collab";
+import { BUILTIN_MANAGER, chooseManager, managerHeaderFor, setRosterDefault, shownManager } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { getState } from "../../lib/store";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import type { Interaction, Session } from "../../lib/types";
@@ -327,6 +329,62 @@ describe("CollabThread", () => {
       [path, { todo_ids: ["todo_old"], decision_card_ref: "ix_9" }],
     ]);
     Object.assign(getState(), { todos: before });
+  });
+
+  it("offers only to-dos and open question cards of the manager the group's requests go to", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    d.active_run = undefined;
+    run.status = "converged";
+    run.active_turn = undefined;
+    run.resolution = { summary: "Two weeks.", proposed_todo_ids: ["todo_work", "todo_home"], proposed_card_ref: "ix_work" };
+    d.runs = [run];
+    stubCollabFetch(d);
+    const roster = (def: string) => ({ default: def, managers: [{ id: "assistant", name: "Home", online: true }, { id: "m-work", name: "Work", online: true }] });
+    let served = roster("assistant");
+    const collabFetch = globalThis.fetch; // the page reads the roster itself the first time it is shown
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input instanceof Request ? input.url : input).endsWith("/managers") ? json(served) : collabFetch(input, init)));
+    const before = { todos: getState().todos, interactions: getState().interactions };
+    const card = (id: string, question: string, more: Partial<Interaction> = {}) => ({ id, machine_id: "m1", session_id: "s1", kind: "question",
+      tool_name: "ask_user", questions: [{ question, options: [] }], expires_at: new Date(Date.now() + 3_600_000).toISOString(), ...more });
+    Object.assign(getState(), {
+      todos: [{ id: "todo_home", title: "Home", manager: "assistant" }, { id: "todo_old", title: "Unstamped" }, { id: "todo_work", title: "Work", manager: "m-work" }],
+      interactions: [
+        card("ix_ship", "Ship on **Friday**?"),
+        card("ix_name", "Which name?", { manager: "assistant", expires_at: "0001-01-01T00:00:00Z" }),
+        card("ix_long", "y".repeat(200)),
+        card("ix_work", "Work's own?", { manager: "m-work" }),
+        card("ix_copy", "Ship on **Friday**?", { mirror_of: "ix_ship" }),
+        card("ix_late", "Too late?", { expires_at: new Date(Date.now() - 1000).toISOString() }),
+      ],
+    });
+    placements.value = turnedOn(MESSAGES_COLLABORATION_RESULT_LINKS);
+    const show = () => act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const options = () => [...host.querySelectorAll<HTMLOptionElement>('[data-testid="collab-links"] option')].slice(1);
+    const home = ["todo:todo_home", "todo:todo_old", "card:ix_ship", "card:ix_name", "card:ix_long"];
+    try {
+      setRoster(served);
+      await show();
+      expect(options().map((o) => o.value)).toEqual(home);
+      // Two cards of the same Agent read apart by what they ask.
+      expect(options().slice(2).map((o) => o.textContent)).toEqual(
+        ["Ship on Friday?", "Which name?", `${"y".repeat(80)}…`].map((name) => t("messages.collab_link_question", { name })));
+      // Picking another assistant does not move the group's requests, so it does not move the choices either.
+      await act(async () => chooseManager("m-work"));
+      await show();
+      expect(shownManager()).toBe("m-work");
+      expect(managerHeaderFor("/collab/groups/grp_1")).toBeUndefined();
+      expect(options().map((o) => o.value)).toEqual(home);
+      // The requests follow the hub's default, and the choices with them.
+      served = roster("m-work");
+      await act(async () => setRoster(served));
+      expect(options().map((o) => o.value)).toEqual(["todo:todo_work", "card:ix_work", "todo:todo_old", "card:ix_ship", "card:ix_long"]);
+    } finally {
+      await act(async () => { chooseManager(null); resetRoster(); });
+      setRosterDefault(BUILTIN_MANAGER);
+      Object.assign(getState(), before);
+    }
   });
 
   it("shows no controls to a read-only viewer", async () => {
