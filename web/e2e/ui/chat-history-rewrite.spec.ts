@@ -298,3 +298,22 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     expect(await toEnd(page)).toBeLessThanOrEqual(2);
   });
 }
+
+test("a page of older messages that turns the list into a window of rows leaves the reader where they are", async ({ openApp }) => {
+  // 60 turns are a window; what is read back to turn 40 is short enough to be drawn whole, and the next page is not.
+  const { page, hub, rewrite } = await openChat(openApp, 60);
+  await readAt(page, 40);
+  // Opening the steps moved the question down in Safari's engine, and turn 38 into view, which is a page further up.
+  await page.evaluate((by) => { document.querySelector("[data-chat-scroll]")!.scrollTop += by; }, (await place(page, 40)).top! - 120);
+  await page.waitForTimeout(300);
+  await rewrite(renamed(hub.all));
+  await page.waitForTimeout(1500); // the hold on the row has ended
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(0);
+  const before = await place(page, 40), asked = hub.reads.length;
+  await page.mouse.move(500, 300);
+  await page.mouse.wheel(0, -60);
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
+  expect(hub.reads.length).toBeGreaterThan(asked);
+  await page.waitForTimeout(700);
+  expect(Math.abs((await place(page, 40)).top! - before.top! - 60)).toBeLessThanOrEqual(2);
+});

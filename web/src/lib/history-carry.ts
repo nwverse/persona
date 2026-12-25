@@ -77,10 +77,13 @@ export function carryReader(prev: readonly Item[], next: readonly Item[], found:
   return { from, id: (last ?? next[0]!).id, exact: false };
 }
 
-/** The turn an item is in, by its message, and how many steps lead to it at most: a long summary opens with those drawn. */
+/** The turn an item is in, by its message, and how many steps are drawn up to it: a long summary opens with those. An
+ *  output belongs to its call, and words between the steps start a group with a header of its own (work-groups.ts). */
 export function stepsTo(items: readonly Item[], id: string): { turn: string; steps: number } | undefined {
   const at = items.findIndex((item) => item.id === id), message = turnOf(items, at);
-  return message && { turn: message.id, steps: at - items.indexOf(message) };
+  if (!message) return undefined;
+  const cost = (item: Item) => (item.kind === "tool_result" || item.kind === "image" ? 0 : item.kind === "text" ? 2 : 1);
+  return { turn: message.id, steps: items.slice(items.indexOf(message) + 1, at + 1).reduce((sum, item) => sum + cost(item), 0) };
 }
 
 /** Whether the new items reach far enough back: they hold the reader's item or its message, or go past its time. */

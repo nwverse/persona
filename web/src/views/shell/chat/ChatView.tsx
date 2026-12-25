@@ -242,7 +242,7 @@ import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptR
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../chat/virtual/types";
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
 import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
-import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
+import { anchorContentTop, chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
 import type { MessagePick } from "../../../lib/message-pick";
@@ -2139,8 +2139,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     land(item ?? row, at);
     const off = (item ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top - at;
     if (Math.abs(off) >= 0.5) setScrollTop(el, el.scrollTop + off);
-    captureReadingAnchor(el); // the one from before goes by the old names
-  }, [land, setScrollTop, captureReadingAnchor]);
+  }, [land, setScrollTop]);
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
@@ -4008,10 +4007,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         pinEnd();
       } else if (!historyRewritten && (prepended || (rowsChanged && savedAnchor && virtualRef.current))) {
         const anchorNow = semanticAnchor.current;
-        const restored = anchorNow?.sessionKey === sessionKey && restoreSemanticAnchor(el, anchorNow, {
-          offsetOfLine: (id) => virtualRef.current?.offsetOfLine(id),
-        }, (top) => setScrollTop(el, top));
-        if (!restored && prepended && prevHistory) setScrollTop(el, el.scrollTop + height - prevHistory.height);
+        const rows = { offsetOfLine: (id: string) => virtualRef.current?.offsetOfLine(id) };
+        // Known and not moved is where it belongs. The difference in height is for a row nobody can place.
+        const known = anchorNow?.sessionKey === sessionKey && anchorContentTop(el, anchorNow, rows) !== undefined;
+        if (known) restoreSemanticAnchor(el, anchorNow, rows, (top) => setScrollTop(el, top));
+        else if (prepended && prevHistory) setScrollTop(el, el.scrollTop + height - prevHistory.height);
       } else if (historyRewritten) {
         stopGlide();
         follow(true);
@@ -4935,6 +4935,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
+  // The window put the reading line back at its offset: that scroll is nobody's movement.
+  const keepAnchorsHere = useCallback(() => {
+    const top = scroller.current?.scrollTop ?? 0, reading = readingAnchor.current;
+    if (semanticAnchor.current) semanticAnchor.current.scrollTop = top;
+    if (reading) reading.contentTop = reading.offset + top;
+  }, []);
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
   // as cindy's: gone once every step is done or a later message of the user's started another turn
@@ -5918,6 +5924,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}
+                        onReadingPlaced={keepAnchorsHere}
                         measurements={preview}
                         onRowsCommitted={captureVirtualAnchor}
                       />

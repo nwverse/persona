@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Item, ItemsPage } from "./types";
-import { carryReader, matchItems, OLDER_PAGES, reachReader, SEARCH_MS } from "./history-carry";
+import { carryReader, matchItems, OLDER_PAGES, reachReader, SEARCH_MS, stepsTo } from "./history-carry";
 
 const at = (seq: number) => new Date(Date.parse("2026-11-28T08:00:00Z") + seq * 1000).toISOString();
 /** `n` turns of six lines: a question, a thought, a command with its output, another command, and a reply. */
@@ -61,6 +61,12 @@ describe("the reader's item", () => {
     const left = (gone: RegExp) => renamed(old.filter((i) => !gone.test(i.id)));
     expect(find(left(/^c3/))).toEqual({ from: "c3#0", id: "new-t3#0", exact: false });
     expect(find(left(/^[utcrda]3/))).toEqual({ from: "c3#0", id: "new-a2#0", exact: false });
+  });
+  it("is as many drawn steps into its turn as there are calls, thoughts and words before it", () => {
+    expect(stepsTo(old, "u3#0")).toEqual({ turn: "u3#0", steps: 0 });
+    expect(stepsTo(old, "r3#0")).toEqual({ turn: "u3#0", steps: 2 }); // a thought and the call the output belongs to
+    expect(stepsTo(old, "a3#0")).toEqual({ turn: "u3#0", steps: 5 });
+    expect(stepsTo(old.slice(1), "t1#0")).toBeUndefined();
   });
   it("gives way to the last one of its time or before, else to the first there is", () => {
     const other = renamed(old).map((i) => ({ ...i, text: `told otherwise ${i.id}`, tool_input: undefined }));

@@ -73,6 +73,9 @@ interface Props {
   /** Writes scrollTop through ChatView's scroll writer when revealing an unmounted line. */
   scrollToOffset?: (top: number) => void;
   measurements: { sessionKey: string; widthBucket: number; scope?: string; heights?: ReadonlyMap<string, number> };
+  /** Called when the window, taking over from rows drawn whole, put the reading line back itself: the scroll is not the
+   *  reader's, and ChatView's anchors go on from here. */
+  onReadingPlaced?: () => void;
   /** Called after each commit of the window (layout effect, before paint): ChatView refreshes its reading anchor from
    *  the now-current rows rather than from a scroll event's intermediate DOM. */
   onRowsCommitted?: () => void;
@@ -103,6 +106,7 @@ export function VirtualTranscriptRows({
   onRowSizeChange,
   scrollToOffset,
   measurements,
+  onReadingPlaced,
   onRowsCommitted,
   overscan = 2,
   className,
@@ -133,6 +137,8 @@ export function VirtualTranscriptRows({
   const [preview] = useState(() => new Map(measurements.heights));
   const onCommitRef = useRef(onRowsCommitted);
   onCommitRef.current = onRowsCommitted;
+  const onPlacedRef = useRef(onReadingPlaced);
+  onPlacedRef.current = onReadingPlaced;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const elementsRef = useRef(new Map<number, HTMLElement>());
@@ -423,6 +429,7 @@ export function VirtualTranscriptRows({
         transfer.offset -= scroller.scrollTop - transfer.top;
         scrollToRef.current?.(slot - transfer.offset);
         transfer.top = scroller.scrollTop;
+        onPlacedRef.current?.();
       }
       onCommitRef.current?.();
     }
