@@ -33,9 +33,10 @@ func (s StateSnapshot) LastTokens() int           { return s.lastTokens }
 func (s StateSnapshot) PeakTokens() int           { return s.peakTokens }
 func (s StateSnapshot) LastTokenChangeRev() int64 { return s.lastTokenChangeRev }
 
-// maxTrackedSessions bounds the per-session watermark map now that the book tracks the main
-// conversation and every current direction lead (not main alone). A switch of the main chat or
-// leaders over time must not grow the map without limit; in-flight sessions are never evicted.
+// maxTrackedSessions bounds the per-session watermark map. The book notes the input and turn ends of every
+// conversation (autocompact.NoteInput reads nothing to tell which ones automatic compaction tracks), and the tracked
+// ones change over time, so the map must not grow without limit; evictIdleLocked chooses what goes. The book lives in
+// memory only and starts empty after a restart.
 const maxTrackedSessions = 128
 
 // Book tracks per-session watermarks, in-flight compaction state, cooldowns, and timing guards
@@ -108,6 +109,9 @@ type state struct {
 	lastInputAt          time.Time
 	inputPending         bool
 	sawWorkingSinceInput bool
+
+	// touched is when the entry was last used (stateLocked); eviction drops the least recently touched first.
+	touched time.Time
 
 	inFlight          bool
 	startedAt         time.Time
@@ -262,32 +266,48 @@ func (b *Book) stateLocked(ref Ref) *state {
 		b.bySession[ref] = st
 		b.evictIdleLocked(ref)
 	}
+	st.touched = b.clockLocked()
 	return st
 }
 
-// evictIdleLocked drops finished, never-in-flight entries to keep the map bounded as the set of
-// main and leader conversations changes. It never evicts the ref being created or a session whose
-// compaction is in flight, so a tracked completion can still clear the latch.
+// evictIdleLocked keeps the map at most maxTrackedSessions entries, never evicting keep (the entry being created). It
+// evicts first the entries no tracked-only path has observed (ObserveSessions and TryCompact run only for the
+// conversations automatic compaction tracks, and mark what they see observed), least recently touched first; then
+// observed entries, least recently touched first. An entry whose compaction is in flight goes only when every other
+// entry is in flight too, least recently touched first, so the map stays bounded.
 func (b *Book) evictIdleLocked(keep Ref) {
-	if len(b.bySession) <= maxTrackedSessions {
-		return
+	for len(b.bySession) > maxTrackedSessions {
+		victim, ok := b.leastRecentlyTouchedLocked(keep, func(st *state) bool { return !st.inFlight && !st.observed })
+		if !ok {
+			victim, ok = b.leastRecentlyTouchedLocked(keep, func(st *state) bool { return !st.inFlight })
+		}
+		if !ok {
+			victim, ok = b.leastRecentlyTouchedLocked(keep, func(*state) bool { return true })
+		}
+		if !ok {
+			return
+		}
+		delete(b.bySession, victim)
 	}
-	for k, st := range b.bySession {
-		if k == keep || st.inFlight {
+}
+
+// leastRecentlyTouchedLocked is the entry other than keep that eligible accepts and that was touched longest ago (by
+// machine, then session, among equals), and whether there is one.
+func (b *Book) leastRecentlyTouchedLocked(keep Ref, eligible func(*state) bool) (Ref, bool) {
+	var victim Ref
+	var at time.Time
+	found := false
+	for ref, st := range b.bySession {
+		if ref == keep || !eligible(st) {
 			continue
 		}
-		delete(b.bySession, k)
-		if len(b.bySession) <= maxTrackedSessions {
-			return
+		older := st.touched.Before(at) || st.touched.Equal(at) && (ref.machine < victim.machine ||
+			ref.machine == victim.machine && ref.session < victim.session)
+		if !found || older {
+			victim, at, found = ref, st.touched, true
 		}
 	}
-	// Every other entry is in flight: drop the oldest non-essential one anyway to stay bounded.
-	for k := range b.bySession {
-		if k != keep {
-			delete(b.bySession, k)
-			return
-		}
-	}
+	return victim, found
 }
 
 // NoteInput records that new input was accepted for ref so a settled idle check
@@ -453,7 +473,7 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		// token samples and compaction attempts belong to the physical segment.
 		st = &state{lastInputAt: st.lastInputAt, lastTurnEndAt: st.lastTurnEndAt,
 			inputPending: st.inputPending, sawWorkingSinceInput: st.sawWorkingSinceInput,
-			pendingDelayedCheck: st.pendingDelayedCheck, delayedScheduled: st.delayedScheduled}
+			pendingDelayedCheck: st.pendingDelayedCheck, delayedScheduled: st.delayedScheduled, touched: st.touched}
 		b.bySession[ref] = st
 	}
 	st.epoch = epoch

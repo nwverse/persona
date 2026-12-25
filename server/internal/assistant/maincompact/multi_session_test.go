@@ -69,6 +69,87 @@ func TestBookEvictsBeyondBound(t *testing.T) {
 	}
 }
 
+// bookAt is a book whose clock is *now.
+func bookAt(now *time.Time) *Book {
+	b := &Book{}
+	b.SetNow(func() time.Time { return *now })
+	return b
+}
+
+// mark sets what the tracked-only paths and a running compaction leave on ref's entry.
+func (b *Book) mark(ref Ref, observed, inFlight bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.stateLocked(ref)
+	st.observed, st.inFlight = observed, inFlight
+}
+
+func (b *Book) has(ref Ref) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bySession[ref] != nil
+}
+
+// The notes of untracked conversations never push out a tracked one's: once the map is full, an unobserved entry goes
+// first, the least recently touched of them.
+func TestBookEvictsUntrackedNotesFirst(t *testing.T) {
+	now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	b := bookAt(&now)
+	var tracked []Ref
+	for i := range 10 {
+		ref := NewRef("server", fmt.Sprintf("tracked-%02d", i))
+		b.mark(ref, true, false)
+		tracked = append(tracked, ref)
+		now = now.Add(time.Second)
+	}
+	for i := range maxTrackedSessions + 50 {
+		b.NoteInput(NewRef("server", fmt.Sprintf("side-%04d", i)))
+		now = now.Add(time.Second)
+	}
+	for _, ref := range tracked {
+		if !b.has(ref) {
+			t.Fatalf("tracked %v was evicted by untracked notes", ref)
+		}
+	}
+	if b.has(NewRef("server", "side-0000")) || !b.has(NewRef("server", fmt.Sprintf("side-%04d", maxTrackedSessions+49))) {
+		t.Fatal("the least recently touched untracked note must go first and the newest stay")
+	}
+	b.mu.Lock()
+	n := len(b.bySession)
+	b.mu.Unlock()
+	if n != maxTrackedSessions {
+		t.Fatalf("entries = %d, want %d", n, maxTrackedSessions)
+	}
+}
+
+// Full of tracked entries, the book evicts the least recently touched one, never at random, and keeps one whose
+// compaction is in flight while another can go; only when every other entry is in flight does the oldest of those go.
+func TestBookEvictsLeastRecentlyTouchedTrackedEntry(t *testing.T) {
+	now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	b := bookAt(&now)
+	ref := func(i int) Ref { return NewRef("server", fmt.Sprintf("lead-%04d", i)) }
+	for i := range maxTrackedSessions {
+		b.mark(ref(i), true, i == 0) // the oldest has a compaction in flight
+		now = now.Add(time.Second)
+	}
+	b.mark(ref(1), true, false) // touched again: now the newest
+	now = now.Add(time.Second)
+	b.mark(ref(maxTrackedSessions), true, false)
+	if !b.has(ref(0)) || !b.has(ref(1)) || b.has(ref(2)) {
+		t.Fatalf("kept in flight %v, retouched %v, evicted oldest idle %v: want true, true, false", b.has(ref(0)), b.has(ref(1)), !b.has(ref(2)))
+	}
+
+	all := bookAt(&now)
+	for i := range maxTrackedSessions {
+		all.mark(ref(i), true, true)
+		now = now.Add(time.Second)
+	}
+	all.NoteInput(NewRef("server", "new"))
+	if all.has(ref(0)) || !all.has(ref(1)) || !all.has(NewRef("server", "new")) {
+		t.Fatal("with every other entry in flight, the least recently touched one goes and the new one stays")
+	}
+}
+
 func TestTakeAuditDistinguishesFailureAndReplay(t *testing.T) {
 	b := &Book{}
 	ref := NewRef("box", "main")
