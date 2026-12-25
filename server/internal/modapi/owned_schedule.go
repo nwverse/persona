@@ -56,6 +56,11 @@ type OwnedScheduleReader interface {
 // OwnedSchedule is a live projection. Generation identifies the approved
 // task definition. Activation changes when the module is unloaded and reloaded.
 type OwnedSchedule struct {
+	// GrantedEvent is empty unless the current script approval covers this exact
+	// task, generation and module slot. Approved alone only describes the slot.
+	GrantedEvent string
+	EventSince   time.Time
+
 	OwnerKey   string
 	TaskID     OwnedScheduleID
 	Generation uint64
@@ -81,6 +86,10 @@ type ScheduleOccurrence struct {
 	// on-demand run. It is empty for scheduled occurrences. A retry with the
 	// same request identity must never start a second execution.
 	RequestID ManualRequestID
+	// EventKey is the module's durable event-admission identity for an
+	// event-triggered occurrence. It is empty for scheduled and manual runs.
+	// A retry with the same event key must never start a second execution.
+	EventKey string
 }
 
 // ScheduleArtifactConsumer is the optional consumer extension for an
@@ -114,6 +123,10 @@ type CollectorSpec struct {
 	Program proto.ScheduledScript
 	// AllowManual permits owner-requested runs in addition to scheduled ticks.
 	AllowManual bool
+	// EventSource names the single internal event source the owner review may
+	// approve for event-triggered runs. Empty leaves the event grant absent;
+	// manual and scheduled approvals never imply it.
+	EventSource string
 	// CallerMachine and CallerSession target the owner review card when the
 	// request came from a live device session; empty addresses the owner in person.
 	CallerMachine string
@@ -124,6 +137,14 @@ type CollectorSpec struct {
 // Unknown means the node call outcome was lost; the module must keep the
 // admission open and never blindly execute again.
 type OwnedManualRun struct {
+	RunID   ScheduleRunID
+	Unknown bool
+}
+
+// OwnedEventRun is the outcome of one synchronous owned event dispatch.
+// Unknown means the node call outcome was lost; the module must keep the event
+// admission terminal-unknown and never replay the same event key.
+type OwnedEventRun struct {
 	RunID   ScheduleRunID
 	Unknown bool
 }
@@ -189,6 +210,12 @@ type SchedulePort interface {
 	// refuses while another occurrence is running. The live slot consumer
 	// performs module admission and the guarded artifact commit.
 	RunOwnedManual(ctx context.Context, ownerKey, requestID string) (OwnedManualRun, error)
+	// RunOwnedEvent durably claims and executes one event-triggered occurrence
+	// for the bound task under eventKey. The approved event grant must name
+	// eventName and mergedAt must fall inside the current enabled period. It
+	// never advances the scheduled cursor and never infers event permission
+	// from the manual grant or slot registration.
+	RunOwnedEvent(ctx context.Context, ownerKey, eventKey, eventName string, mergedAt time.Time) (OwnedEventRun, error)
 }
 
 // ScheduleBackend is the manager-wide core implementation of owned-task
@@ -200,6 +227,7 @@ type ScheduleBackend interface {
 	RetireOwnedTask(ctx context.Context, moduleID ModuleID, ownerKey string, taskID OwnedScheduleID) error
 	AuthorizeOwnedCollector(ctx context.Context, moduleID ModuleID, ownerKey string, spec CollectorSpec) (OwnedSchedule, error)
 	RunOwnedManual(ctx context.Context, moduleID ModuleID, ownerKey, requestID string) (OwnedManualRun, error)
+	RunOwnedEvent(ctx context.Context, moduleID ModuleID, ownerKey, eventKey, eventName string, mergedAt time.Time) (OwnedEventRun, error)
 }
 
 // RecordOwnershipFence is the host commit-boundary token for a module batch

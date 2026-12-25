@@ -85,6 +85,9 @@ func validManualRequestID(id string) bool {
 func okrCollectorSpec() modapi.CollectorSpec {
 	return modapi.CollectorSpec{
 		AllowManual: true,
+		// The owner review card shows this single event source and binds it to
+		// the immutable grant; manual approval alone never implies it.
+		EventSource: mergeCollectionEvent,
 		Directory:   okrCollectorDirectory,
 		Program: modapi.ScheduledScript{
 			Interpreter:    "/bin/sh",
@@ -431,12 +434,33 @@ func (s *okrStore) terminalizeManualRequest(ctx context.Context, direction, tenu
 	return errOKRConflict
 }
 
-// boundRequestCommit names the request CAS revision and stable sort key
-// appended to the ledger batch that commits the artifact receipt.
-type boundRequestCommit struct {
+// boundAdmissionCommit names the admission record CAS revision and the
+// finalized record appended to the ledger batch that commits the artifact
+// receipt. Manual requests and merge events share this one atomic path.
+type boundAdmissionCommit struct {
 	key     string
 	rev     modapi.RecordRevision
-	request manualCollectionRequest
+	sortKey []byte
+	data    []byte
+}
+
+// commitManualAdmission encodes the terminal manual request for the ledger
+// batch while retaining its CAS revision and ordering key.
+func (s *okrStore) commitManualAdmission(request manualCollectionRequest, record *modapi.StorageRecord) (*boundAdmissionCommit, error) {
+	committed := request
+	committed.State = modapi.ManualStateCommitted
+	committed.Reason = ""
+	committed.UpdatedAt = s.now().UTC()
+	data, err := okrEncode(committed)
+	if err != nil {
+		return nil, err
+	}
+	return &boundAdmissionCommit{
+		key:     okrManualKey(request.DirectionID, request.TenureID, request.RequestID),
+		rev:     revisionOf(record),
+		sortKey: okrManualSortKey(request.DirectionID, request.TenureID, request.RequestID, committed.UpdatedAt),
+		data:    data,
+	}, nil
 }
 
 // DispatchArtifact validates the node-produced payload and commits it through
@@ -466,7 +490,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		return err
 	}
 
-	var manual *boundRequestCommit
+	var admission *boundAdmissionCommit
 	if occurrence.RequestID != "" {
 		requestID := string(occurrence.RequestID)
 		request, loadErr := s.loadManualRequest(ctx, binding.Direction, binding.Tenure, requestID)
@@ -480,10 +504,17 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		if getErr != nil {
 			return getErr
 		}
-		manual = &boundRequestCommit{
-			key:     okrManualKey(binding.Direction, binding.Tenure, requestID),
-			rev:     revisionOf(requestRecord),
-			request: *request,
+		if requestRecord == nil {
+			return modapi.ErrScheduleNotEligible
+		}
+		admission, err = s.commitManualAdmission(*request, requestRecord)
+		if err != nil {
+			return err
+		}
+	} else if occurrence.EventKey != "" {
+		admission, err = s.commitMergeEvent(ctx, binding, occurrence)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -491,7 +522,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 	if occurrenceID == "" {
 		occurrenceID = okrIDHash(string(payload))
 	}
-	if _, err := s.ingestBoundArtifactWithRequest(ctx, ticket, occurrenceID, in, manual); err != nil {
+	if _, err := s.ingestBoundArtifactWithAdmission(ctx, ticket, occurrenceID, in, admission); err != nil {
 		return err
 	}
 	return nil
