@@ -618,11 +618,16 @@ func TestFallbackGetsThePrintModePWD(t *testing.T) {
 	}
 }
 
-func TestTUIStopBeforeNodeWrite(t *testing.T) {
+func TestTUIStopBeforeNodeWrite(t *testing.T) { checkStopBeforeWrite(t, false) }
+
+func TestTUICooldownStop(t *testing.T) { checkStopBeforeWrite(t, true) }
+
+func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 	if runtime.GOOS == "windows" {
 		t.Skip("interactive Claude Code uses a Unix terminal")
 	}
-	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nread line\n")
+	dest := filepath.Join(t.TempDir(), "received")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho \"$line\" > "+dest+"\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nread line\n")
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
@@ -632,31 +637,28 @@ func TestTUIStopBeforeNodeWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.stopAssistant(id)
-	path := n.tuiInputPath(id)
-	j, err := tuisubmit.OpenInputJournal(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer j.Close()
-	hub := time.Now().Add(5 * time.Second)
-	raw, _ := json.Marshal(map[string]any{"session_id": id, "interactive": true, "hub_input_at": hub})
-	if _, err = n.handleMethod(t.Context(), "session.interrupt", raw); err != nil {
-		t.Fatal(err)
-	}
-	resetTUICooldown(t)
-	n.state.update(id, func(st *sessionState) bool { st.RuntimeAssistant = true; return true })
-	raw, _ = json.Marshal(map[string]any{"session_id": id, "text": "queued", "client_msg_id": "delayed", "recover_owner_input": true, "claude_interactive": true, "hub_input_at": hub.Add(-time.Second)})
-	if _, err = n.handleMethod(t.Context(), "session.send", raw); err != nil {
-		t.Fatal(err)
-	}
-	p := n.localSessionProc(id)
-	p.mu.Lock()
-	in := p.written[len(p.written)-1]
-	p.mu.Unlock()
-	if in.recoverID != "delayed" {
-		t.Fatal("owner input was not tracked")
-	}
-	tuisubmittest.CheckStoppedWrite(t, j, func(w io.WriteCloser) error {
-		return (&assistantProc{inputJournal: path, stdin: w}).writeInput(in)
+	tuisubmittest.CheckStopBeforeWrite(t, id, n.tuiInputPath(id), dest, cooldown, func(method string, raw []byte) error {
+		_, err := n.handleMethod(t.Context(), method, raw)
+		if method == "session.interrupt" {
+			resetTUICooldown(t)
+			if cooldown {
+				noteTUIFallback("no tmux", time.Now())
+			}
+			n.state.update(id, func(st *sessionState) bool { st.RuntimeAssistant = true; return true })
+		}
+		return err
+	}, func() string {
+		row := proto.Session{SessionID: id, Status: proto.StatusIdle}
+		n.decorateAssistantExitError(&row)
+		return row.TurnError
+	}, func(w io.WriteCloser) error {
+		p := n.localSessionProc(id)
+		p.mu.Lock()
+		in := p.written[len(p.written)-1]
+		p.mu.Unlock()
+		if in.recoverID != "delayed" {
+			t.Fatal("owner input was not tracked")
+		}
+		return (&assistantProc{inputJournal: n.tuiInputPath(id), stdin: w}).writeInput(in)
 	})
 }

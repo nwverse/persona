@@ -15,6 +15,14 @@ import (
 )
 
 func TestTUIStopOrderWhileWaitingForOutput(t *testing.T) {
+	checkWaitingStop(t, false)
+}
+
+func TestTUIMixedStopsWhileWaiting(t *testing.T) {
+	checkWaitingStop(t, true)
+}
+
+func checkWaitingStop(t *testing.T, mixed bool) {
 	synctest.Test(t, func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "inputs.json")
 		j, err := tuisubmit.OpenInputJournal(path)
@@ -51,6 +59,11 @@ func TestTUIStopOrderWhileWaitingForOutput(t *testing.T) {
 		// Stop reached the node before the second write. Its marker becomes visible while the prompt waits.
 		if err := tuisubmit.StopInputsAtHub(path, time.Now().Add(-time.Second), hub); err != nil {
 			t.Fatal(err)
+		}
+		if mixed {
+			if err := tuisubmit.StopInputs(path, time.Now().Add(-time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		tr.Row([]byte(firstTextRow))
 		if err := <-done; err != tuisubmit.ErrInputStopped || typed != 1 {

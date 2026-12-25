@@ -2,8 +2,10 @@ package tuisubmittest
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -68,8 +70,50 @@ func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtyp
 	}
 }
 
-func CheckStoppedWrite(t *testing.T, j *tuisubmit.InputJournal, write func(io.WriteCloser) error) {
+// CheckStopBeforeWrite sends a delayed owner message through a real node after Stop.
+func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, call func(string, []byte) error, notice func() string, write func(io.WriteCloser) error) {
 	t.Helper()
+	hub := time.Now().Add(5 * time.Second)
+	raw, _ := json.Marshal(map[string]any{"session_id": id, "interactive": true, "hub_input_at": hub})
+	if err := call("session.interrupt", raw); err != nil {
+		t.Fatal(err)
+	}
+	send := func(msg string, at time.Time) {
+		raw, _ := json.Marshal(map[string]any{"session_id": id, "text": msg, "client_msg_id": msg, "recover_owner_input": true, "claude_interactive": true, "hub_input_at": at})
+		if err := call("session.send", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cooldown {
+		send("delayed", hub.Add(-time.Second))
+		if data, err := os.ReadFile(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected print input %s, error %v", data, err)
+		}
+		if notice() == "" {
+			t.Fatal("missing non-delivery notice")
+		}
+		j, err := tuisubmit.OpenInputJournal(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines, reports, err := j.Recover(t.Context())
+		j.Close()
+		if err != nil || len(lines) != 0 || len(reports) != 1 || reports[0].State != devicewire.ModelInputCancelled || reports[0].ClientMsgID != "delayed" {
+			t.Fatalf("unexpected recovery %q %v %v", lines, reports, err)
+		}
+		send("fresh", hub.Add(time.Second))
+		data, err := os.ReadFile(dest)
+		if err != nil || !bytes.Contains(data, []byte("fresh")) || bytes.Contains(data, []byte("delayed")) {
+			t.Fatalf("print input %q, error %v", data, err)
+		}
+		return
+	}
+	j, err := tuisubmit.OpenInputJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	send("delayed", hub.Add(-time.Second))
 	var buf bytes.Buffer
 	if err := write(orderWriter{&buf}); err != nil {
 		t.Fatal(err)
