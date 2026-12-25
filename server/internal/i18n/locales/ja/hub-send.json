@@ -4,6 +4,8 @@
   "guard_need_id": "このセッションへの送信にはメッセージIDが必要です（接続が切れたあとに二重送信しないため）",
   "guard_no_record": "メッセージIDを記録できなかったため、このセッションには送信していません",
   "invalid_steer": "steer には true または false を指定してください。",
+  "invalid_migrate_auth_mode": "この会話を切り替えるには有効な Antigravity のサインイン方法を選んでください。",
+  "migrate_forbidden": "会話のサインイン方法を切り替えられるのはフルデバイスの所有者だけです。",
   "lost_before": "以前このメッセージを送信中に接続が切れました",
   "lost_during": "送信中にコンピューターとの接続が切れました",
   "reserved_id": "このメッセージ ID は Persona 専用です。もう一度送信してください。",
