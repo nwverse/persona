@@ -38,55 +38,15 @@ func (p WorkspaceMergeProof) CanonicalDelivery() bool {
 		return false
 	}
 	if IsCustomProvider(p.Repository.Provider) {
-		return p.canonicalCustomDelivery()
+		// Node and extension providers own their URL layout; the hub cannot
+		// infer the change number from the path (docs/extensions/repository-providers.md).
+		// Valid already enforced strict repository containment and URL
+		// structure. The exact stored link and number are matched against the
+		// delivery repository set in ConfirmedWorkspaceDeliveryMerge.
+		return true
 	}
 	link, err := NormalizeLink(p.Repository, LinkInput{URL: p.PRURL})
 	return err == nil && link.Kind == "pull_request" && link.CanonicalURL == p.PRURL && LinkNumber(link.Number)
-}
-
-// canonicalCustomDelivery validates a node/extension provider link. Those
-// providers own their URL layout, and providerLink only accepts a link the
-// service resolved before the transaction. The merge observation carries no
-// resolved object, so reconstruct it from the canonical change URL: its final
-// plain segment is the provider's numeric change number. NormalizeLink still
-// re-applies repository containment, number and identity checks.
-func (p WorkspaceMergeProof) canonicalCustomDelivery() bool {
-	number, ok := customProviderChangeNumber(p.Repository, p.PRURL)
-	if !ok {
-		return false
-	}
-	link, err := NormalizeLink(p.Repository, LinkInput{
-		URL: p.PRURL,
-		Resolved: &ResolvedLink{
-			Source: SourceSnapshot{Identity: p.Repository},
-			Link: TaskLink{
-				Kind:         "pull_request",
-				Number:       number,
-				CanonicalURL: p.PRURL,
-			},
-		},
-	})
-	return err == nil && link.Kind == "pull_request" &&
-		link.CanonicalURL == p.PRURL && LinkNumber(link.Number)
-}
-
-// customProviderChangeNumber extracts the numeric change id from a custom
-// provider's canonical link: the last path segment must be a valid number and
-// the URL must be strictly below the repository root (no trailing slash).
-func customProviderChangeNumber(identity Identity, raw string) (string, bool) {
-	if strings.HasSuffix(raw, "/") {
-		return "", false
-	}
-	rest, ok := strings.CutPrefix(raw, identity.CanonicalURL+"/")
-	if !ok {
-		return "", false
-	}
-	segments := strings.Split(rest, "/")
-	number := segments[len(segments)-1]
-	if !LinkNumber(number) {
-		return "", false
-	}
-	return number, true
 }
 
 // WorkspaceReclaimPriorState is the state a claimed workspace was in, and returns to when its Node does not finish

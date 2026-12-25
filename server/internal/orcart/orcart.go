@@ -310,9 +310,9 @@ func gaveUp(ctx context.Context) bool {
 // readOnlyMethods are the calls a ReadOnly client makes.
 var readOnlyMethods = map[string]bool{"status.get": true, "terminal.list": true, "worktree.ps": true, "terminal.read": true,
 	"terminal.agentStatus": true, "terminal.inspectProcess": true, "session.tabs.listAll": true, "bots.roster": true,
-	"bots.chats": true, "bots.items.list": true, "agentSession.history": true, "agentSession.options": true,
-	"agentSession.currentRequests": true, "agentSession.item": true, "agentSession.readVisual": true,
-	"agentSession.readVisualImage": true, "agentActivity.marks": true}
+	"bots.chats": true, "bots.items.list": true, "agentSession.history": true, "agentSession.item": true, "agentSession.options": true,
+	"agentSession.currentRequests": true, "agentSession.readVisual": true, "agentSession.readVisualImage": true,
+	"agentActivity.marks": true}
 
 func (c *Client) call(ctx context.Context, timeout time.Duration, method string, params, out any, check bool) error {
 	if c.ReadOnly && !readOnlyMethods[method] {
