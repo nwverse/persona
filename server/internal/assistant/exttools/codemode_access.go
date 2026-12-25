@@ -99,7 +99,10 @@ var builtinReadOnly = map[string]bool{
 	"workspace_hierarchy_get": true, "workspace_decision_groups": true,
 	// Session, Agent and direction reads. Modes, naming and progress reports act.
 	"conversations_list": true, "conversation_read": true,
-	"agents_list": true, "agent_read": true,
+	// expand_event only pages a payload already delivered to the node-attested
+	// recipient session; the store query is keyed by machine, session and event id.
+	"expand_event": true,
+	"agents_list":  true, "agent_read": true,
 	"a2a_read": true, "a2a_get": true, "a2a_sessions": true,
 	"direction_get": true, "list_agents": true, "search_knowledge": true,
 	// Inbox, mail and meeting reads. meeting_upcoming can start a calendar grant.
