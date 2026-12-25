@@ -143,8 +143,10 @@ final class TodoStore {
     /// after that is at least as new, when its answer names none of its own.
     @ObservationIgnored private var revisionAsked: (tag: String, readsBefore: Int)?
     @ObservationIgnored private var mutationRevision = 0
-    /// Reads whose answer was thrown away for a change made here while they were out (`pushedRead` reads its push again).
-    @ObservationIgnored private var readsThrownByChange = 0
+    /// The last read whose answer was thrown away for a change made here while it was out, and the last read that landed
+    /// (their `readsBegun` numbers): `pushedRead` reads its push again only if nothing begun after the thrown one landed.
+    @ObservationIgnored private var lastThrownByChange = 0
+    @ObservationIgnored private var lastLanded = 0
     @ObservationIgnored private var activeReadRevision: Int?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var lastPushed: [String: TodoItem]
@@ -538,6 +540,8 @@ final class TodoStore {
         pushUrgent = false
         ownerReadAt = nil
         lastAnswered = nil
+        lastThrownByChange = 0
+        lastLanded = 0
         lastReadFailed = false
         openedOn = nil
         outsideOpenAt = nil
@@ -796,11 +800,12 @@ final class TodoStore {
             default: break
             }
         }
-        let thrown = readsThrownByChange
+        let thrown = lastThrownByChange
         await automaticReload(api: injected).value // a push's read: no owner window
-        // Its answer thrown away for a change made here meanwhile (a rename, a tick): the push is still unread, so it is
-        // read again at once. Openings used to cover it by reading the list each time (#41256).
-        if generation == requested, readsThrownByChange != thrown {
+        // Its answer thrown away for a change made here meanwhile (a rename, a tick) and no read begun after it landed
+        // (a write's confirmation brings what the push said): the push is still unread, so it is read again at once.
+        // Openings used to cover it by reading the list each time (#41256).
+        if generation == requested, lastThrownByChange != thrown, lastLanded < lastThrownByChange {
             pushDirty = true
             pushUrgent = true
         }
@@ -882,7 +887,9 @@ final class TodoStore {
         // this read took over: it goes again (`coveredPushSettled`).
         func discarded() {
             if generation == requestedGeneration { coveredPushSettled(by: readNumber, succeeded: false) }
-            if generation == requestedGeneration, mutationRevision != requestedRevision { readsThrownByChange += 1 }
+            if generation == requestedGeneration, mutationRevision != requestedRevision {
+                lastThrownByChange = max(lastThrownByChange, readNumber)
+            }
         }
         activeReadRevision = requestedRevision
         loading = true
@@ -958,6 +965,7 @@ final class TodoStore {
             error = nil
             viewsRead = true
             answered(api)
+            lastLanded = max(lastLanded, readNumber)
             coveredPushSettled(by: readNumber, succeeded: true)
             // The Core list carries narrow summaries. Active and pending-review rows get their rich detail row on first
             // load or when `updatedAt` changes, fetched off the main actor with bounded concurrency and cached by version.
@@ -1011,6 +1019,7 @@ final class TodoStore {
             if due != nil { due = nil }
             error = nil
             viewsRead = true
+            lastLanded = max(lastLanded, readNumber)
             coveredPushSettled(by: readNumber, succeeded: true)
         } catch {
             guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }

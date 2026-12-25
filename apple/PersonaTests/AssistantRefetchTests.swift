@@ -790,6 +790,29 @@ struct TaskListOpenReadTests {
         #expect(todos.todos.map(\.id) == ["v2"], "what the push said landed")
     }
 
+    /// A write's confirmation read, begun after the change and after the push, lands with what the push said: the push
+    /// whose read was thrown away is not read a third time.
+    @Test func aConfirmationThatLandedAfterTheThrownReadCoversThePush() async throws {
+        let hub = PushedHub(), fake = FakeHub()
+        let todos = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}, read: { try await hub.read($0, $1) },
+                              pushes: .immediate)
+        defer { todos.forget() }
+        hub.version = 1
+        todos.pushed(api: fake.client)
+        await todos.pushesSettled()
+        hub.version = 2
+        hub.holdNext = true
+        todos.pushed(api: fake.client)
+        try await waitForRefreshTest { todos.loading }
+        let write = Task { try await todos.applyConfirmed(TodoItem(id: "v1", title: "renamed"), api: fake.client) }
+        for _ in 0..<50 { await Task.yield() }
+        hub.release()
+        try await write.value
+        await todos.pushesSettled()
+        #expect(hub.listReads == 3, "the first push, the thrown read and the confirmation; no read again")
+        #expect(todos.todos.map(\.id) == ["v2"])
+    }
+
     /// Switching conversations, most answers are 304: one counts as answered as much as a list does.
     @Test func anOpeningWithinThirtySecondsOfA304DoesNotRead() async throws {
         let hub = PushedHub(), clock = PushClock(), socket = Socket(), open = Opener()
