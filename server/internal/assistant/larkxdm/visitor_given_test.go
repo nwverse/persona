@@ -26,7 +26,7 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 	}
 	able := true
 	runs := func(_ context.Context, _, launcher string) (string, string, bool) {
-		if able && slices.Contains([]string{"hermes", "kiro"}, launcher) {
+		if able && slices.Contains([]string{"hermes", "kiro", "opencode"}, launcher) {
 			return launcher, "", false
 		}
 		return launcher, "", launcher != "claude"
@@ -48,6 +48,7 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 		{"an Agent on Hermes", start, "hermes", map[string]any{"launcher": "hermes"}},
 		{"an Agent on Kiro", start, "kiro", map[string]any{"launcher": "kiro", "visitor_runtime": "said by the caller"}},
 		{"a conversation on Kiro", send, "kiro", map[string]any{"launcher": "kiro"}},
+		{"a conversation on OpenCode", send, "opencode", map[string]any{"launcher": "opencode"}},
 	} {
 		s, h := world()
 		key, _ := startIDField(c.method)
@@ -101,9 +102,13 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 	refused("a start beside sessions that cannot be read", "root", start, map[string]any{"launcher": "hermes"}, unread)
 	refused("a start under an id already known", "root", start, map[string]any{"launcher": "hermes", "session_id": "owner"}, before)
 	refused("a conversation on a runtime that has none", "root", send, map[string]any{"launcher": "hermes"}, before)
+	refused("an Agent on OpenCode, whose Agents share a process", "root", start, map[string]any{"launcher": "opencode"}, before)
 	refused("a start in a terminal", "root", start, map[string]any{"launcher": "kiro", "in_pane": "p1"}, before)
 	refused("a start in another engine", "root", start, map[string]any{"launcher": "hermes", "host": "paseo"}, before)
 	able = false
+	if _, _, err := s.KeepStart(ctx, "root", "parent", "box", send, map[string]any{"launcher": "opencode"}, runs, before); !errors.Is(err, ErrNodeNeedsVisitorUpdate) {
+		t.Errorf("a conversation on OpenCode on a computer that cannot hold it to its id: %v", err)
+	}
 	for _, p := range []map[string]any{{"launcher": "hermes"}, {"launcher": "kiro"}} {
 		if _, _, err := s.KeepStart(ctx, "root", "parent", "box", start, p, runs, before); !errors.Is(err, ErrNodeNeedsVisitorUpdate) {
 			t.Errorf("%v on a computer that cannot hold it to its id: %v", p, err)

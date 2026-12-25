@@ -79,7 +79,8 @@ type ApprovalMessageTargetKind string
 
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
-// ordinary detail rendering. It never carries or changes a gate decision.
+// ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
+// assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
 	TargetKind ApprovalMessageTargetKind `json:"target_kind,omitempty"`
 	Body       string                    `json:"body,omitempty"` // message body preserving newlines
@@ -111,8 +112,8 @@ type Interaction struct {
 	ReviewContentHash string          `json:"review_content_hash,omitempty"`
 	ToolInput         json.RawMessage `json:"tool_input,omitempty"`
 	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
-	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
-	// supplied values are discarded.
+	// card can show the target, mentions and full body up front. It decides nothing in the node's gate, but the manager
+	// may let the send go with no card because of it (see ApprovalMessagePreview). Runtime-supplied values are discarded.
 	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's

@@ -630,6 +630,7 @@ struct ChatLines {
                     let idleCompaction = !live && last.map { index in
                         seg.rows.dropFirst(index + 1).allSatisfy { row in
                             if case .notice(let item) = row { return item.compact != nil }
+                            if case .page = row { return true } // a page of those words
                             return false
                         }
                     } == true
@@ -638,6 +639,10 @@ struct ChatLines {
                         return i.compact != nil
                     })
                     let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
+                    // An HTML page a reply shows is part of the answer, never folded into the work (super rule 2): one shown
+                    // on the way stands before the last words, one of the last words after them, as on Android.
+                    let pages = seg.rows.indices.filter { if case .page = seg.rows[$0] { true } else { false } }
+                    let words = last ?? seg.rows.endIndex
                     let allItems = Self.workItems(work)
                     let activity = activityLines(allItems)
                     let items = activity.work
@@ -666,6 +671,7 @@ struct ChatLines {
                     // stays as items arrive so the row updates in place while the turn runs.
                     out += Self.viewed("vi-" + anchor, allItems)
                     out += Self.toolViews("tv-" + anchor, allItems)
+                    out += pages.filter { $0 < words }.map { .row(seg.rows[$0]) }
                     if let tail {
                         out.append(.row(seg.rows[tail]))
                         #if os(iOS)
@@ -676,15 +682,16 @@ struct ChatLines {
                             out[out.count - 1].questionRead = receipt
                         }
                         #endif
-                        if includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
-                           seg.user != nil || seg.rows.first?.userInput != nil,
-                           !(k == segments.count - 1 && !t.trailing.isEmpty),
-                           case .assistant(let answer) = seg.rows[tail],
-                           APIErrorInfo.parse(answer.text) == nil,
-                           let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
-                            let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
-                            out.append(.turnChanges(id: id, changes: changes))
-                        }
+                    }
+                    out += pages.filter { $0 > words }.map { .row(seg.rows[$0]) }
+                    if let tail, includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
+                       seg.user != nil || seg.rows.first?.userInput != nil,
+                       !(k == segments.count - 1 && !t.trailing.isEmpty),
+                       case .assistant(let answer) = seg.rows[tail],
+                       APIErrorInfo.parse(answer.text) == nil,
+                       let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
+                        let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
+                        out.append(.turnChanges(id: id, changes: changes))
                     }
                     if let workBelowReply { out.append(workBelowReply) }
                     if processLayout != nil {
@@ -1895,7 +1902,7 @@ enum ChatStackRow: Identifiable {
                 return true
             case .row(.user(let item)):
                 return !line.hidesPrompt && !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .row(.recap):
+            case .row(.recap), .row(.page):
                 return true
             case .row(.image(let item)):
                 return item.image != nil

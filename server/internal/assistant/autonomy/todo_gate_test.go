@@ -96,6 +96,16 @@ func TestEvaluateTodoManageMatrix(t *testing.T) {
 			ix.DecisionClass = proto.DecisionInPerson
 			return ix
 		}(), "", noBoundary, plain, "physical_secret_or_form"},
+		{"complete_irreversible_question", func() proto.Interaction {
+			ix := todoCard("todo_complete", `{"id":"t1"}`)
+			ix.DecisionClass = proto.DecisionIrreversible
+			return ix
+		}(), "t1", noBoundary, plain, "hard_protected_question"},
+		{"complete_money_question", func() proto.Interaction {
+			ix := todoCard("todo_complete", `{"id":"t1"}`)
+			ix.DecisionClass = proto.DecisionMoney
+			return ix
+		}(), "t1", noBoundary, plain, "hard_protected_question"},
 		{"auth_link", func() proto.Interaction {
 			ix := todoCard("todo_complete", `{"id":"t1","auth_challenge":true}`)
 			return ix

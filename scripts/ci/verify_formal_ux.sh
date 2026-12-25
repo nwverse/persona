@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Local opt-in formal verification lane for the Wave 3 D4 Web UX state machines (issue #40625).
+# Local opt-in formal verification lane for the Wave 3 D4 Web UX state machines and the Wave 5
+# U7 chat timeline contract (issue #40625).
 #
-# Runs the two bounded TLA+ models (ChatScrollU4 and ApprovalWaitU2) through the shared
-# spec/formal/harness/ four anti-vacuity gates, exports real TypeScript JSONL traces from
-# web/src/lib/ux-formal-trace.test.ts, refines each model's traces against its fresh TLC graph,
-# and runs the unconditional tamper self-test. This lane is deliberately not wired into any
-# hosted GitHub Actions workflow; it never installs Java and fails fast when JDK 17+/21 is absent.
+# Runs the three bounded TLA+ models (ChatScrollU4, ApprovalWaitU2 and ChatTimelineU7) through
+# the shared spec/formal/harness/ four anti-vacuity gates, exports real TypeScript JSONL traces
+# from web/src/lib/ux-formal-trace.test.ts for the two Wave 3 models, refines each model's traces
+# against its fresh TLC graph (ChatTimelineU7 uses its committed reference traces until the Wave 5
+# production emitters land), and runs the unconditional tamper self-test. This lane is deliberately
+# not wired into any hosted GitHub Actions workflow; it never installs Java and fails fast when
+# JDK 17+/21 is absent.
 # The EXIT/INT/TERM trap terminates tracked background children before removing the temporary
 # work directory (Bash 3.2 compatible).
 #
@@ -114,7 +117,7 @@ mkdir -p "$BUILD" "$LOGD" "$TRACE_DIR"
 
 # Each concurrent TLC chain gets its own module copy, build dir and CDS archive so parallel
 # TLC runs never share states/, *_TTrace_* artifacts or the class-data-sharing cache.
-for mod in chat-scroll approval-wait; do
+for mod in chat-scroll approval-wait chat-timeline; do
   cp -R "$SPEC_DIR/$mod" "$WORK/$mod-gates"
   harness_register_tlc_dir "$WORK/$mod-gates"
   if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
@@ -171,15 +174,19 @@ run_vitest_trace_bg() {
   printf '%s\n' "$rc" >"$rcfile"
 }
 
-say "Anti-vacuity Gates 1-4 (both models) and real TypeScript trace export, in parallel"
+say "Anti-vacuity Gates 1-4 (three models) and real TypeScript trace export, in parallel"
 run_anti_vacuity_bg chat-gates chat-scroll-gates chat-scroll-gates "1,2,3" "$LOGD/gates-chat-scroll.log" "$BUILD/gates-chat-scroll.rc" &
 PID_CHAT_GATES=$!
 track_bg_pid "$PID_CHAT_GATES"
 run_anti_vacuity_bg appr-gates approval-wait-gates approval-wait-gates "1,2,3" "$LOGD/gates-approval-wait.log" "$BUILD/gates-approval-wait.rc" &
 PID_APPR_GATES=$!
 track_bg_pid "$PID_APPR_GATES"
+run_anti_vacuity_bg tl-gates chat-timeline-gates chat-timeline-gates "1,2,3" "$LOGD/gates-chat-timeline.log" "$BUILD/gates-chat-timeline.rc" &
+PID_TL_GATES=$!
+track_bg_pid "$PID_TL_GATES"
 PID_CHAT_MUTANTS=""
 PID_APPR_MUTANTS=""
+PID_TL_MUTANTS=""
 if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
   run_anti_vacuity_bg chat-mutants chat-scroll-mutants chat-scroll-mutants "4" "$LOGD/mutants-chat-scroll.log" "$BUILD/mutants-chat-scroll.rc" &
   PID_CHAT_MUTANTS=$!
@@ -187,6 +194,9 @@ if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
   run_anti_vacuity_bg appr-mutants approval-wait-mutants approval-wait-mutants "4" "$LOGD/mutants-approval-wait.log" "$BUILD/mutants-approval-wait.rc" &
   PID_APPR_MUTANTS=$!
   track_bg_pid "$PID_APPR_MUTANTS"
+  run_anti_vacuity_bg tl-mutants chat-timeline-mutants chat-timeline-mutants "4" "$LOGD/mutants-chat-timeline.log" "$BUILD/mutants-chat-timeline.rc" &
+  PID_TL_MUTANTS=$!
+  track_bg_pid "$PID_TL_MUTANTS"
 else
   printf '  SKIP_MUTANTS=1 set; skipping Gate 4 mutant matrix\n'
 fi
@@ -195,11 +205,15 @@ PID_VT=$!
 track_bg_pid "$PID_VT"
 wait "$PID_CHAT_GATES" || true
 wait "$PID_APPR_GATES" || true
+wait "$PID_TL_GATES" || true
 if [ -n "$PID_CHAT_MUTANTS" ]; then
   wait "$PID_CHAT_MUTANTS" || true
 fi
 if [ -n "$PID_APPR_MUTANTS" ]; then
   wait "$PID_APPR_MUTANTS" || true
+fi
+if [ -n "$PID_TL_MUTANTS" ]; then
+  wait "$PID_TL_MUTANTS" || true
 fi
 wait "$PID_VT" || true
 
@@ -214,11 +228,14 @@ read_rc() {
 
 AV_CHAT_RC="$(read_rc "$BUILD/gates-chat-scroll.rc")"
 AV_APPR_RC="$(read_rc "$BUILD/gates-approval-wait.rc")"
+AV_TL_RC="$(read_rc "$BUILD/gates-chat-timeline.rc")"
 MUT_CHAT_RC=0
 MUT_APPR_RC=0
+MUT_TL_RC=0
 if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
   MUT_CHAT_RC="$(read_rc "$BUILD/mutants-chat-scroll.rc")"
   MUT_APPR_RC="$(read_rc "$BUILD/mutants-approval-wait.rc")"
+  MUT_TL_RC="$(read_rc "$BUILD/mutants-chat-timeline.rc")"
 fi
 VT_RC="$(read_rc "$BUILD/vitest-trace.rc")"
 
@@ -234,6 +251,12 @@ if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
   printf '\n-- ApprovalWaitU2 Gate 4 mutants --\n'
   cat "$LOGD/mutants-approval-wait.log"
 fi
+printf '\n-- ChatTimelineU7 Gates 1-3 --\n'
+cat "$LOGD/gates-chat-timeline.log"
+if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
+  printf '\n-- ChatTimelineU7 Gate 4 mutants --\n'
+  cat "$LOGD/mutants-chat-timeline.log"
+fi
 
 if [ "$AV_CHAT_RC" -eq 0 ] && [ "$MUT_CHAT_RC" -eq 0 ]; then
   ok "ChatScrollU4 anti-vacuity gates green"
@@ -244,6 +267,11 @@ if [ "$AV_APPR_RC" -eq 0 ] && [ "$MUT_APPR_RC" -eq 0 ]; then
   ok "ApprovalWaitU2 anti-vacuity gates green"
 else
   bad "ApprovalWaitU2 anti-vacuity gates failed (gates rc=$AV_APPR_RC, mutants rc=$MUT_APPR_RC)"
+fi
+if [ "$AV_TL_RC" -eq 0 ] && [ "$MUT_TL_RC" -eq 0 ]; then
+  ok "ChatTimelineU7 anti-vacuity gates green"
+else
+  bad "ChatTimelineU7 anti-vacuity gates failed (gates rc=$AV_TL_RC, mutants rc=$MUT_TL_RC)"
 fi
 
 CHAT_TRACES=0
@@ -280,7 +308,7 @@ validate_traces_bg() {
   printf '%s\n' "$rc" >"$rcfile"
 }
 
-say "Trace refinement against fresh TLC graphs (both models, parallel)"
+say "Trace refinement against fresh TLC graphs (three models, parallel)"
 validate_traces_bg chat-scroll "$BUILD/chat-scroll-gates/graph.dot" "$TRACE_DIR/chat-scroll" \
   "$LOGD/trace-chat-scroll.log" "$BUILD/trace-chat-scroll.rc" &
 PID_TR_CHAT=$!
@@ -289,15 +317,23 @@ validate_traces_bg approval-wait "$BUILD/approval-wait-gates/graph.dot" "$TRACE_
   "$LOGD/trace-approval-wait.log" "$BUILD/trace-approval-wait.rc" &
 PID_TR_APPR=$!
 track_bg_pid "$PID_TR_APPR"
+validate_traces_bg chat-timeline "$BUILD/chat-timeline-gates/graph.dot" "$WORK/chat-timeline-gates/traces" \
+  "$LOGD/trace-chat-timeline.log" "$BUILD/trace-chat-timeline.rc" &
+PID_TR_TL=$!
+track_bg_pid "$PID_TR_TL"
 wait "$PID_TR_CHAT" || true
 wait "$PID_TR_APPR" || true
+wait "$PID_TR_TL" || true
 
 TR_CHAT_RC="$(read_rc "$BUILD/trace-chat-scroll.rc")"
 TR_APPR_RC="$(read_rc "$BUILD/trace-approval-wait.rc")"
+TR_TL_RC="$(read_rc "$BUILD/trace-chat-timeline.rc")"
 printf '\n-- ChatScrollU4 trace refinement --\n'
 cat "$LOGD/trace-chat-scroll.log"
 printf '\n-- ApprovalWaitU2 trace refinement --\n'
 cat "$LOGD/trace-approval-wait.log"
+printf '\n-- ChatTimelineU7 reference trace refinement --\n'
+cat "$LOGD/trace-chat-timeline.log"
 
 if [ "$TR_CHAT_RC" -eq 0 ]; then
   ok "ChatScrollU4 real TypeScript traces refine the graph and tamper is rejected"
@@ -308,6 +344,11 @@ if [ "$TR_APPR_RC" -eq 0 ]; then
   ok "ApprovalWaitU2 real TypeScript traces refine the graph and tamper is rejected"
 else
   bad "ApprovalWaitU2 trace refinement or tamper self-test failed (rc=$TR_APPR_RC)"
+fi
+if [ "$TR_TL_RC" -eq 0 ]; then
+  ok "ChatTimelineU7 reference traces refine the graph and tamper is rejected"
+else
+  bad "ChatTimelineU7 trace refinement or tamper self-test failed (rc=$TR_TL_RC)"
 fi
 
 say "Summary"

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // #12982: one Fleet card per phone, and no Allow / Deny the Lock Screen cannot explain.
@@ -47,32 +49,30 @@ func TestLiveActivityReportEndsTheActivityItReplaces(t *testing.T) {
 	if len(calls) != 1 || calls[0].Token != "old2" || calls[0].Event != "end" || calls[0].Type != "liveactivity" {
 		t.Fatalf("want one end to the replaced activity, got %+v", calls)
 	}
-	if r := h.live.rows["phone"]; r.ActivityID != "a2" || r.PushToken != "new" {
+	if r, _ := h.live.Row("phone"); r.ActivityID != "a2" || r.PushToken != "new" {
 		t.Fatalf("row %+v", r)
 	}
 }
 
 func TestFleetRetiresAnActivityBeforeTheSystemEndsIt(t *testing.T) {
 	h, f, clock := fleetClock(t)
-	h.live.mu.Lock()
-	h.live.last = FleetState{Phase: "working", Working: 1}
-	h.live.started["phone"] = h.live.episode
-	h.live.mu.Unlock()
+	h.live.update("phone", func(v *db.LiveActivity) { v.PushToken, v.PushToStartToken = "", "p2s" })
+	h.live.flush(FleetState{Phase: "working", Working: 1}, false, false)
+	f.calls(t, 1)
+	h.live.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", *clock })
 	*clock = clock.Add(fleetMaxAge - fleetRetireBefore - time.Minute)
 	h.live.retire(*clock)
-	if h.live.rows["phone"].PushToken != "acttok" {
+	if r, _ := h.live.Row("phone"); r.PushToken != "acttok" {
 		t.Fatal("retired too early")
 	}
 	*clock = clock.Add(2 * time.Minute)
 	h.live.retire(*clock)
-	calls := f.calls(t, 1)
-	if calls[0].Token != "acttok" || calls[0].Event != "end" {
+	calls := f.calls(t, 2)
+	if calls[1].Token != "acttok" || calls[1].Event != "end" {
 		t.Fatalf("%+v", calls)
 	}
-	h.live.mu.Lock()
-	r := h.live.rows["phone"]
-	_, started := h.live.started["phone"]
-	h.live.mu.Unlock()
+	r, _ := h.live.Row("phone")
+	_, started := h.live.StartedEpisode("phone")
 	if r.PushToken != "" || started {
 		t.Fatalf("row %+v, still started this episode: %v", r, started)
 	}

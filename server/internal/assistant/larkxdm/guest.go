@@ -169,6 +169,10 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
 		k = "group:" + hash(string(tuple))
 	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on. The
+	// owner's switch is read before the book's lock: the read may wait on the settings store.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
+	unrestricted := fullSession && s.UnrestrictedEnabled(ctx)
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
@@ -191,9 +195,6 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if idleHours <= 0 {
 		idleHours = 24
 	}
-	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
-	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	checkSession := ""
 	if rec != nil && rec.SessionID != "" && rec.MachineID != "" {
 		busy := rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute
@@ -458,7 +459,9 @@ func (r *record) unrestricted(id string) bool {
 	return r.fullSession(id) && r.Unrestricted
 }
 
-func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
+// UnrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
+// policy means off.
+func (s *Service) UnrestrictedEnabled(ctx context.Context) bool {
 	s.policyMu.RLock()
 	policy := s.unrestricted
 	s.policyMu.RUnlock()
