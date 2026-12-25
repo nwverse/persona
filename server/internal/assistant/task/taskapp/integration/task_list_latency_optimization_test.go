@@ -35,19 +35,15 @@ func TestTaskListInMemoryStatusUpdatePagination304AndPermissions(t *testing.T) {
 
 	var ids []string
 	for i := range 4 {
-		res := do(http.MethodPost, "/api/v1/todos", fmt.Sprintf(`{"title":"Synthetic task %d"}`, i), "full", "")
+		res := do(http.MethodPost, "/api/v1/tasks", fmt.Sprintf(`{"title":"Synthetic task %d"}`, i), "full", "")
 		if res.Code != http.StatusOK && res.Code != http.StatusCreated {
-			t.Fatalf("create todo %d: %d %s", i, res.Code, res.Body)
+			t.Fatalf("create task %d: %d %s", i, res.Code, res.Body)
 		}
-		var created struct {
-			Todo struct {
-				ID string `json:"id"`
-			} `json:"todo"`
+		var created w.TaskWriteReply
+		if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil || created.Task.ID == "" {
+			t.Fatalf("decode created task %d: %v %s", i, err, res.Body)
 		}
-		if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil || created.Todo.ID == "" {
-			t.Fatalf("decode created todo %d: %v %s", i, err, res.Body)
-		}
-		ids = append(ids, created.Todo.ID)
+		ids = append(ids, created.Task.ID.String())
 	}
 
 	// Page 1 returns a stable non-empty revision, ETag, and opaque cursor snapshot token.

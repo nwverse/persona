@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -54,14 +55,22 @@ type listRow struct {
 	card    *assistantwire.WaitingCard
 }
 
+type lazyCards struct {
+	once  sync.Once
+	build func() []assistantwire.WaitingCard
+	cards []assistantwire.WaitingCard
+}
+
 // ListSnapshot holds an immutable projected Core task list shared across filter, search, and cursor reads.
 type ListSnapshot struct {
-	rows        []listRow
-	counts      assistantwire.TaskListCounts
-	revision    string
-	hasCards    bool
-	snapToken   string
-	approxBytes int
+	rows         []listRow
+	counts       assistantwire.TaskListCounts
+	revision     string
+	hasCards     bool
+	hasFullNotes bool
+	lazy         *lazyCards
+	snapToken    string
+	approxBytes  int
 }
 
 // NewListSnapshot projects rows through count and returns an immutable snapshot for ServeListPage.
@@ -73,11 +82,79 @@ func NewListSnapshot(capacity int, revision string) ListSnapshot {
 	}
 }
 
+// BuildSnapshot constructs a ListSnapshot from projected rows, building waiting cards immediately when
+// wantCards is true or deferring them via sync.Once when cardsAllowed && !wantCards so non-card reads
+// never invoke buildCard while subsequent cards=waiting reads reuse the same snapshot without rebuilding.
+func BuildSnapshot[R any](
+	rows []R,
+	revision string,
+	fullNotes, cardsAllowed, wantCards bool,
+	keep func(R) bool,
+	project func(R) (assistantwire.TaskSummary, string, string),
+	count func(*assistantwire.TaskListCounts, assistantwire.CoreTaskPhase),
+	buildCard func(R) (any, any),
+) ListSnapshot {
+	snap := NewListSnapshot(len(rows), revision)
+	snap.hasCards = cardsAllowed
+	snap.hasFullNotes = fullNotes
+	var deferred []R
+	var deferredSummaries []assistantwire.TaskSummary
+	for _, row := range rows {
+		if keep != nil && !keep(row) {
+			continue
+		}
+		summary, title, notes := project(row)
+		snap.Add(summary, title, notes, count)
+		if !cardsAllowed || !summary.WaitsOnOwner() {
+			continue
+		}
+		if wantCards {
+			snap.AddCard(buildCard(row))
+		} else {
+			deferred = append(deferred, row)
+			deferredSummaries = append(deferredSummaries, summary)
+		}
+	}
+	if len(deferred) > 0 {
+		snap.lazy = &lazyCards{
+			build: func() []assistantwire.WaitingCard {
+				out := make([]assistantwire.WaitingCard, 0, len(deferred))
+				for i, row := range deferred {
+					detail, card := buildCard(row)
+					if built, ok := encodeWaitingCard(deferredSummaries[i], detail, card); ok {
+						out = append(out, built)
+					}
+				}
+				return out
+			},
+		}
+	}
+	return snap
+}
+
+func encodeWaitingCard(summary assistantwire.TaskSummary, detail, card any) (assistantwire.WaitingCard, bool) {
+	whole, err := json.Marshal(detail)
+	short, errShort := json.Marshal(card)
+	if err != nil || errShort != nil {
+		return assistantwire.WaitingCard{}, false
+	}
+	sum := sha256.Sum256(whole)
+	return assistantwire.WaitingCard{
+		ID:      summary.ID,
+		Manager: summary.Manager,
+		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])),
+		Task:    short,
+	}, true
+}
+
 // SetHasCards records whether waiting cards were built into this snapshot.
 func (s *ListSnapshot) SetHasCards(on bool) { s.hasCards = on }
 
 // HasCards reports whether waiting cards were built into this snapshot.
 func (s ListSnapshot) HasCards() bool { return s.hasCards }
+
+// HasFullNotes reports whether cold closed notes are present in this snapshot for ?q= search.
+func (s ListSnapshot) HasFullNotes() bool { return s.hasFullNotes }
 
 // Revision returns the snapshot's Core task list revision token.
 func (s ListSnapshot) Revision() string { return s.revision }
@@ -93,10 +170,14 @@ func (s ListSnapshot) DedupKey() string {
 	if s.revision == "" {
 		return ""
 	}
+	key := s.revision
 	if s.hasCards {
-		return s.revision + "|cards"
+		key += "|cards"
 	}
-	return s.revision
+	if s.hasFullNotes {
+		key += "|notes"
+	}
+	return key
 }
 
 // Add appends one projected task summary and updates the snapshot counts.
@@ -168,6 +249,13 @@ func ServeListPageWithPin(w http.ResponseWriter, r *http.Request, page assistant
 				cards = append(cards, *row.card)
 			}
 		}
+	}
+	if page.Cards() && snapshot.lazy != nil {
+		snapshot.lazy.once.Do(func() {
+			snapshot.lazy.cards = snapshot.lazy.build()
+			snapshot.lazy.build = nil
+		})
+		cards = snapshot.lazy.cards
 	}
 	if snapshot.snapToken != "" {
 		page = page.WithSnapshot(snapshot.snapToken)

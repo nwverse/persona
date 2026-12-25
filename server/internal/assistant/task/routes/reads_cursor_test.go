@@ -96,3 +96,58 @@ func TestServeListPageWithPinAnd304Stability(t *testing.T) {
 		return ""
 	})
 }
+
+func TestBuildSnapshotDefersWaitingCardsUntilRequested(t *testing.T) {
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	type row struct {
+		summary assistantwire.TaskSummary
+		title   string
+	}
+	rows := []row{
+		{summary: assistantwire.TaskSummary{ID: "t_wait", Manager: assistantwire.AssistantID, Title: "Wait", Phase: assistantwire.CoreTaskPhaseNeedsYou, UpdatedAt: base.Add(time.Minute)}, title: "Wait"},
+		{summary: assistantwire.TaskSummary{ID: "t_done", Manager: assistantwire.AssistantID, Title: "Done", Phase: assistantwire.CoreTaskPhaseDone, UpdatedAt: base}, title: "Done"},
+	}
+	cardBuilds := 0
+	snap := routes.BuildSnapshot(rows, `W/"rev-lazy"`, true, true, false, nil,
+		func(r row) (assistantwire.TaskSummary, string, string) { return r.summary, r.title, "" },
+		taskview.Count,
+		func(r row) (any, any) {
+			cardBuilds++
+			return map[string]any{"id": r.summary.ID}, map[string]any{"id": r.summary.ID}
+		},
+	)
+	if cardBuilds != 0 {
+		t.Fatalf("non-card build invoked buildCard %d times, want 0", cardBuilds)
+	}
+
+	// Non-card page read never invokes buildCard.
+	plainPage, err := assistantwire.ReadTaskPage(url.Values{"limit": {"10"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recPlain := httptest.NewRecorder()
+	routes.ServeListPage(recPlain, httptest.NewRequest(http.MethodGet, "/api/v1/tasks?limit=10", nil), plainPage, snap)
+	if cardBuilds != 0 {
+		t.Fatalf("non-card ServeListPage invoked buildCard %d times, want 0", cardBuilds)
+	}
+
+	// First cards=waiting read materializes waiting cards once; second reuses cached cards.
+	cardPage, err := assistantwire.ReadTaskPage(url.Values{"limit": {"10"}, "cards": {"waiting"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		rec := httptest.NewRecorder()
+		routes.ServeListPage(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks?limit=10&cards=waiting", nil), cardPage, snap)
+		var out assistantwire.WaitingCardList
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Cards) != 1 || out.Cards[0].ID != "t_wait" || out.Cards[0].Version == "" {
+			t.Fatalf("round %d unexpected cards: %+v", round, out.Cards)
+		}
+	}
+	if cardBuilds != 1 {
+		t.Fatalf("expected waiting card builder to run once lazily, got %d", cardBuilds)
+	}
+}

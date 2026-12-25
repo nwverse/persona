@@ -171,20 +171,30 @@ func (p TaskPage) WithSnapshot(token string) TaskPage {
 // RelatedConversationID reports the requested related-conversation scope.
 func (p TaskPage) RelatedConversationID() string { return p.conversation }
 
-// CacheKey separates cached snapshots of conversation scopes, projections, and search reads. Whether the page asks for
-// cards is not in it: non-card reads reuse carded snapshots and leave cards out.
-func (p TaskPage) CacheKey() string {
-	keys := make([]string, 0, 3)
+// BaseCacheKey separates cached snapshots of conversation scopes and owner-row projections
+// without splitting search queries that can share a full-notes snapshot.
+func (p TaskPage) BaseCacheKey() string {
+	keys := make([]string, 0, 2)
 	if p.conversation != "" {
 		keys = append(keys, "conversation:"+taskSearchKey(p.conversation))
 	}
 	if p.ownerRows {
 		keys = append(keys, TaskIncludeOwnerRows)
 	}
-	if p.words != "" {
-		keys = append(keys, "search")
-	}
 	return strings.Join(keys, "/")
+}
+
+// CacheKey separates cached snapshots of conversation scopes, projections, and search reads. Whether the page asks for
+// cards is not in it: non-card reads reuse carded snapshots and leave cards out.
+func (p TaskPage) CacheKey() string {
+	base := p.BaseCacheKey()
+	if p.words == "" {
+		return base
+	}
+	if base == "" {
+		return "search"
+	}
+	return base + "/search"
 }
 
 // ownerKey is the cursor discriminator for the owner-row opt-in.

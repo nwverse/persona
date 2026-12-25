@@ -107,27 +107,26 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		if conversation := page.RelatedConversationID(); conversation != "" {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
 		}
-		snapshot := routes.NewListSnapshot(len(rows), revision)
-		snapshot.SetHasCards(wantCards)
-		shown := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID })
-		for _, row := range rows {
-			if related != nil && !related[row.ID] {
-				continue
-			}
-			snapshot.Add(shown(*row.taskSummary), row.Title, row.Notes, taskview.Count)
-			if wantCards && row.taskSummary.WaitsOnOwner() {
-				snapshot.AddCard(s.waitingCard(ctx, row))
-			}
-		}
-		return snapshot, nil
+		s.todos.mu.RLock()
+		hasCold := s.todos.history.HasCold()
+		s.todos.mu.RUnlock()
+		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
+		return routes.BuildSnapshot(rows, revision, page.HasSearch() || !hasCold, fullRole(r), wantCards,
+			func(row listedTodo) bool { return related == nil || related[row.ID] },
+			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
+				return shown(*row.taskSummary), row.Title, row.Notes
+			},
+			taskview.Count,
+			func(row listedTodo) (any, any) { return s.waitingCard(cardCtx, row) },
+		), nil
 	}
 	var snapshot routes.ListSnapshot
 	pinnedToken, pin := "", (func(routes.ListSnapshot) string)(nil)
 	if role != "" && role != roleFull {
 		snapshot, err = build(ctx)
 	} else {
-		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, s.todoListSource(ctx), page.CursorSnapshot(), page.CacheKey(),
-			func(snap routes.ListSnapshot) bool { return !wantCards || snap.HasCards() },
+		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, s.todoListSource(ctx), page.CursorSnapshot(), page.BaseCacheKey(),
+			func(snap routes.ListSnapshot) bool { return !page.HasSearch() || snap.HasFullNotes() },
 			routes.ListSnapshot.DedupKey, routes.ListSnapshot.SizeBytes, build)
 	}
 	if err != nil {
