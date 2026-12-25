@@ -352,41 +352,98 @@ test("U1: popup QR poll denial clears pending pairing and keeps the terminal den
   assert.equal(polls, 1);
 });
 
-test("U1 repro pin: popup QR confirmation currently replays a settled denial and shows raw server text", async (t) => {
-  // Confirmed browser-extension production defect (U1/U3). browser-extension/popup.js:516-530 catch:
-  // only HubRequestError.state === "voided" (:521) and status 410 (:525) end the challenge via
-  // endChallengeWithError(); any other HTTP 409 conflict such as state "denied" (server
-  // auth_browser_routes.go confirm handler sends 409 {code:"not_waiting", state:"denied"}) falls through
-  // to :519-520 (re-enable confirmBtn) and :529 (show raw HubRequestError.message from the server body).
-  // The pending challenge stays in storage and a second submit sends another POST /confirm for the
-  // already-settled denial (contrast :98-119 where poll denied/voided does clear it).
-  // This pin asserts today's behavior; flip it to terminal cleanup (confirmForm hidden, pendingPairing
-  // cleared, localized popupQrDenied, one confirm POST) together with the production fix in a separate PR.
-  // It fails closed as soon as the handler changes.
+for (const [label, confirmReply, expectedError] of [
+  ["denied (409)", () => Response.json({ state: "denied", code: "not_waiting", error: "remote denial detail" }, { status: 409 }), "popupQrDenied"],
+  ["voided (400)", () => Response.json({ state: "voided", error: "remote voided detail" }, { status: 400 }), "popupQrVoided"],
+  ["expired (410)", () => Response.json({ error: "remote expired detail" }, { status: 410 }), "popupQrExpired"],
+]) {
+  test(`U1: popup QR confirmation settles terminal ${label} without re-enabling or replaying`, async (t) => {
+    // Terminal HubRequestError states (state denied/voided or status 410) end the challenge through
+    // endChallengeWithError() before confirmBtn is touched: pending pairing is cleared, the confirm form
+    // stays hidden, localized copy is shown instead of raw server text, and a second submit sends no POST.
+    const storage = { [STORAGE_KEYS.pendingPairing]: { hubUrl: "https://hub.example.com", id: "request", secret: "secret", qr: { rows: ["10", "01"] } } };
+    let polls = 0;
+    let confirms = 0;
+    const { elements } = await openPopup(t, storage, async (url) => {
+      if (url.endsWith("/poll")) {
+        polls += 1;
+        return Response.json({ state: "confirm" });
+      }
+      if (url.endsWith("/confirm")) {
+        confirms += 1;
+        return confirmReply();
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    assert.equal(elements["confirm-form"].hidden, false, "the server asked for the two-digit number");
+    elements["confirm-number"].value = "42";
+    await elements["confirm-form"].submit({ preventDefault() {} });
+    await setImmediate();
+    assert.equal(confirms, 1);
+    assert.equal(elements["confirm-form"].hidden, true, `${label} hides the confirm form`);
+    assert.equal(elements["confirm-btn"].disabled, true, `${label} never re-enables the confirm button`);
+    assert.equal(storage[STORAGE_KEYS.pendingPairing], undefined, `${label} clears the pending challenge`);
+    assert.equal(elements["qr-error"].textContent, expectedError, `${label} shows the localized terminal message`);
+    assert.equal(elements["qr-error"].textContent.includes("remote"), false, `${label} never shows raw server error text`);
+    // Replaying the settled decision sends no second confirm POST and polling has stopped.
+    await elements["confirm-form"].submit({ preventDefault() {} });
+    await setImmediate();
+    t.mock.timers.tick(3000);
+    await setImmediate();
+    assert.equal(confirms, 1, `${label} prevents a second confirm POST`);
+    assert.equal(polls, 1, `${label} stops polling`);
+  });
+}
+
+test("U1: popup QR confirmation re-enables retry after non-terminal refusals without clearing the challenge", async (t) => {
   const storage = { [STORAGE_KEYS.pendingPairing]: { hubUrl: "https://hub.example.com", id: "request", secret: "secret", qr: { rows: ["10", "01"] } } };
   let confirms = 0;
+  const replies = [
+    () => Response.json({ state: "pending", code: "not_waiting", error: "Not ready yet" }, { status: 409 }),
+    () => { throw new TypeError("Failed to fetch"); },
+    () => Response.json({ state: "pending", code: "not_waiting", error: "Still waiting" }, { status: 409 }),
+  ];
   const { elements } = await openPopup(t, storage, async (url) => {
     if (url.endsWith("/poll")) return Response.json({ state: "confirm" });
     if (url.endsWith("/confirm")) {
+      const reply = replies[confirms];
       confirms += 1;
-      return Response.json({ state: "denied", code: "not_waiting", error: "remote denial detail" }, { status: 409 });
+      return reply();
     }
     throw new Error(`unexpected ${url}`);
   });
-  assert.equal(elements["confirm-form"].hidden, false, "the server asked for the two-digit number");
+  assert.equal(elements["confirm-form"].hidden, false);
   elements["confirm-number"].value = "42";
+
+  // A non-terminal refusal re-enables the button, restores its label and keeps the challenge retryable.
   await elements["confirm-form"].submit({ preventDefault() {} });
   await setImmediate();
   assert.equal(confirms, 1);
-  // Current defective behavior:
-  assert.equal(elements["confirm-form"].hidden, false, "repro pin: a denied confirmation currently keeps the confirm form open");
-  assert.equal(elements["confirm-btn"].disabled, false, "repro pin: the confirm button is currently re-enabled after a denial");
-  assert.equal(storage[STORAGE_KEYS.pendingPairing] !== undefined, true, "repro pin: the denied pending challenge currently stays in storage");
-  assert.equal(elements["qr-error"].textContent, "remote denial detail", "repro pin: raw server denial text is currently shown instead of popupQrDenied");
-  // Replaying the settled decision currently sends another confirm POST.
+  assert.equal(elements["confirm-form"].hidden, false, "a non-terminal refusal keeps the confirm form open");
+  assert.equal(elements["confirm-btn"].disabled, false, "a non-terminal refusal re-enables the confirm button");
+  assert.equal(elements["confirm-btn"].textContent, "popupQrConfirm", "the confirm button label is restored");
+  assert.equal(storage[STORAGE_KEYS.pendingPairing] !== undefined, true, "a non-terminal refusal keeps the pending challenge");
+  assert.equal(elements["qr-error"].hidden, false);
+  assert.equal(elements["qr-error"].textContent, "Not ready yet");
+
+  // A transient transport error is also retryable and restores the same ready state.
   await elements["confirm-form"].submit({ preventDefault() {} });
   await setImmediate();
-  assert.equal(confirms, 2, "repro pin: a second confirmation is currently sent for a settled denial");
+  assert.equal(confirms, 2);
+  assert.equal(elements["confirm-btn"].disabled, false);
+  assert.equal(elements["confirm-btn"].textContent, "popupQrConfirm");
+  assert.equal(storage[STORAGE_KEYS.pendingPairing] !== undefined, true);
+  assert.equal(elements["qr-error"].hidden, false);
+  assert.equal(elements["qr-error"].textContent, "Failed to fetch");
+
+  // The user can submit again without reopening the challenge or sending a duplicate POST.
+  await elements["confirm-form"].submit({ preventDefault() {} });
+  await setImmediate();
+  assert.equal(confirms, 3);
+  assert.equal(elements["confirm-btn"].disabled, false);
+  assert.equal(elements["confirm-btn"].textContent, "popupQrConfirm");
+  assert.equal(storage[STORAGE_KEYS.pendingPairing] !== undefined, true);
+  assert.equal(elements["qr-error"].textContent, "Still waiting");
 });
 
 // ---------------------------------------------------------------------------
