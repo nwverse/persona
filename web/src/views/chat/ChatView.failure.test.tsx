@@ -132,6 +132,7 @@ await import("./NotFoundNotice");
 const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 await preloadQueuePanel();
 await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
+await import("../../lib/session-info-fallback"); // and by the first chat the hub does not list
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });

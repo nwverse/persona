@@ -9,6 +9,31 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestRuntimeUnreadReminders(t *testing.T) {
+	at := time.Now()
+	s := proto.Session{SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: at,
+		Hierarchy: &proto.SessionHierarchy{RuntimeReadTurn: "turn", RuntimeMarkedUnread: true}}
+	seen := at.Add(time.Minute)
+	check := func(want string) {
+		t.Helper()
+		if got := fleetstate.AgentState(s, seen); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+	check(proto.StateUnread)
+	s.PendingInteractions = 1
+	check(proto.StateNeedsYou)
+	s.PendingInteractions = 0
+	s.Archived = true
+	check(proto.StateIdle)
+	s.Archived = false
+	s.Status = proto.StatusWorking
+	check(proto.StateWorking)
+	s.Status = proto.StatusDone
+	s.Hierarchy = nil
+	check(proto.StateIdle)
+}
+
 func TestAgentState(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
