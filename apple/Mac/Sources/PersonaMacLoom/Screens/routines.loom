@@ -46,10 +46,14 @@ func lastMoment(t) = secs(t.last_phase_at) > 0 ? secs(t.last_phase_at) : secs(t.
 func lastLine(t) = lastMoment(t) <= 0 ? "" : l10n("Routines.Last", dayLabel(lastMoment(t)) + " " + hm(lastMoment(t)), lastFailed(t) ? l10n("Routines.Failed") : l10n("Routines.Ran")) + (lastFailed(t) && (t.last_error ?? "") != "" ? ": " + (t.last_error ?? "") : "")
 // Up next: the three soonest enabled, not skipped next runs (lib/routines.ts upcoming).
 func upcoming() = slice(sortBy(filter(tasks, t => t.enabled != false && secs(t.next_run) > 0 && (t.skip_next_at ?? "") == ""), t => secs(t.next_run)), 0, 3)
-func failed(r) = r.phase == "failed" || (r.phase == nil && r.status == "failed")
-func skipped(r) = r.phase == "skipped" || (r.phase == nil && r.status == "skipped")
-// The web's runDetail: the error or state word for a failed or skipped run, manual, else on time or how late.
-func runDetail(r) = failed(r) ? (r.error ?? l10n("Routines.Failed")) : skipped(r) ? (r.error ?? l10n("Routines.Skipped")) : r.manual == true ? l10n("Routines.Manual") : secs(r.at) - secs(r.due) < 5 ? l10n("Routines.OnTime") : l10n("Routines.LateMinutes", max(1, floor((secs(r.at) - secs(r.due)) / 60)))
+// Where a run got to (lib/routines.ts runPhase): a delivery nobody confirmed, or a phase this app does not know, is
+// unconfirmed. A run without a phase (an older hub) goes by its status, "ok" saying only that it was sent.
+func runPhase(r) = r.delivery_unknown == true ? "unconfirmed" : (r.phase ?? "") != "" ? (contains(["accepted", "running", "succeeded", "failed", "skipped"], r.phase) ? r.phase : "unconfirmed") : contains(["ok", "failed", "skipped"], r.status ?? "") ? r.status : "unconfirmed"
+func failed(r) = runPhase(r) == "failed"
+func skipped(r) = runPhase(r) == "skipped"
+// The web's runDetail: the state word while a run is not settled, the error or state word for a failed or skipped one,
+// manual, else on time or how late.
+func runDetail(r) = runPhase(r) == "unconfirmed" ? l10n("Routines.Unconfirmed") : runPhase(r) == "running" ? l10n("Routines.Running") : runPhase(r) == "accepted" ? l10n("Routines.Accepted") : failed(r) ? (r.error ?? l10n("Routines.Failed")) : skipped(r) ? (r.owner_skipped == true ? l10n("Routines.OwnerSkipped") : r.error ?? l10n("Routines.Skipped")) : r.manual == true ? l10n("Routines.Manual") : secs(r.at) - secs(r.due) < 5 ? l10n("Routines.OnTime") : l10n("Routines.LateMinutes", max(1, floor((secs(r.at) - secs(r.due)) / 60)))
 func runList() = slice(sortBy(runs, r => 0 - secs(r.at)), 0, 30)
 // Runs by local day, newest first (lib/routines.ts runDays).
 func runDays() = reduce(runList(), [], (acc, r) => count(acc) > 0 && last(acc).day == dayLabel(secs(r.at)) ? slice(acc, 0, count(acc) - 1) + [["day": last(acc).day, "runs": last(acc).runs + [r]]] : acc + [["day": dayLabel(secs(r.at)), "runs": [r]]])
@@ -126,12 +130,16 @@ Page(title: l10n("Nav.Routines")) {
         }
     }
     if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
-    if count(tasks) == 0 && error == "" {
+    // No scheduled task empties the left column only: past runs, or why they did not load, stay in the right one.
+    if count(tasks) == 0 && error == "" && count(runs) == 0 && runsError == "" {
         EmptyState(text: l10n("Routines.Empty")).id("empty")
     } else {
         ScrollView {
             HStack(spacing: 24, alignment: .top) {
                 VStack(spacing: 0, alignment: .leading) {
+                    if count(tasks) == 0 && error == "" {
+                        Text(l10n("Routines.Empty")).font(size: 13).color(cInk3).textAlign(.center).padding(h: 16, v: 48).fillWidth().id("no-tasks")
+                    }
                     for group in [["key": "recurring", "rows": filter(tasks, t => t.repeat != "once")], ["key": "once", "rows": filter(tasks, t => t.repeat == "once")]] key group.key {
                         if count(group.rows) > 0 {
                             Text(group.key == "once" ? l10n("Routines.OneOff") : l10n("Routines.Recurring")).font(size: 12, weight: .medium).color(cInk3)
@@ -184,11 +192,11 @@ Page(title: l10n("Nav.Routines")) {
                         VStack(spacing: 0, alignment: .leading) {
                             for r in slice(d.runs, 0, 30) key r.id {
                                 HStack(spacing: 10) {
-                                    ZStack { Image(failed(r) ? "xmark" : skipped(r) ? "forward.end" : r.phase == "succeeded" ? "checkmark" : "clock").frame(width: 9, height: 9).color(failed(r) ? cRed : cInk3) }
+                                    ZStack { Image(failed(r) ? "xmark" : skipped(r) ? "forward.end" : runPhase(r) == "succeeded" ? "checkmark" : "clock").frame(width: 9, height: 9).color(failed(r) ? cRed : cInk3) }
                                         .frame(width: 18, height: 18).background(cField).cornerRadius(9)
                                     VStack(spacing: 1, alignment: .leading) {
                                         Text(r.title ?? "").font(size: 13).color(cInk).lineLimit(1)
-                                        Text(hm(secs(r.at)) + " · " + runDetail(r)).font(size: 11.5).color(failed(r) ? cRed : cInk3).lineLimit(1)
+                                        Text(hm(secs(r.at)) + " · " + runDetail(r)).font(size: 11.5).color(failed(r) ? cRed : cInk3).lineLimit(1).id("detail-\(r.id)")
                                     }.grow()
                                     if (r.session_id ?? "") != "" { Image("chevron.right").frame(width: 10, height: 10).color(cInk3) }
                                 }.padding(h: 14).frame(height: 54).fillWidth().border(cLine, bottom: 1).hoverColor(cHover)
