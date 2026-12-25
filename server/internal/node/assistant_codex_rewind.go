@@ -6,8 +6,7 @@ import (
 	"strings"
 	"time"
 
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
 )
 
 // Headless Codex Assistant conversation rewind (#18238).
@@ -60,7 +59,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 				}
 			}
 			if targetItemID != "" {
-				prompt, occ, after, itemID, rerr := resolveCodexTargetItem(f, targetItemID)
+				prompt, occ, after, itemID, rerr := codexresume.ResolveItem(f, targetItemID)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -154,7 +153,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	if len(turns) == 0 {
 		return nil, rewindError(rewindNothing, "There is no message to rewind to.")
 	}
-	target, prompt, err := codexAssistantRewindTarget(turns, resolved)
+	target, prompt, err := codexresume.PlanAssistantTarget(codexTurns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
 	if err != nil {
 		return nil, err
 	}
@@ -253,36 +252,4 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 		res["target_item_id"] = targetItemID
 	}
 	return res, nil
-}
-
-// resolveCodexTargetItem is the node-side adapter for the pure transcript
-// target grouping in node/assistant.
-func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt string, occurrence, promptsAfter int, canonicalID string, err error) {
-	return nodeassistant.ResolveCodexTargetItem(w123RewindDeps{}, f, targetItemID)
-}
-
-// codexAssistantRewindTarget is the node-side adapter for the pure turn
-// matching in node/assistant; it maps the W11 codexRewindTurn wire shape.
-func codexAssistantRewindTarget(turns []codexRewindTurn, o rewindOpts) (int, string, error) {
-	projected := make([]nodeassistant.CodexRewindTurn, len(turns))
-	for i, turn := range turns {
-		items := make([]nodeassistant.CodexRewindItem, 0, len(turn.Items))
-		for _, item := range turn.Items {
-			parts := make([]nodeassistant.CodexRewindPart, 0, len(item.Content))
-			for _, part := range item.Content {
-				parts = append(parts, nodeassistant.NewCodexRewindPart(part.Type, part.Text))
-			}
-			items = append(items, nodeassistant.NewCodexRewindItem(item.Type, parts))
-		}
-		projected[i] = nodeassistant.NewCodexRewindTurn(turn.Status, items)
-	}
-	request := nodeassistant.NewCodexRewindRequest(o.Prompt, o.Occurrence, o.PromptsAfter)
-	return nodeassistant.SelectCodexRewindTurn(w123RewindDeps{}, projected, request)
-}
-
-// w123RewindDeps rebuilds the root rewind rpc.Error for the pure matcher.
-type w123RewindDeps struct{}
-
-func (w123RewindDeps) Fail(code, format string, args ...any) error {
-	return rewindError(code, format, args...)
 }

@@ -480,6 +480,7 @@ func (d w122Deps) StopAtConnectionEnd(ids []string, spare nodeassistant.Proc) {
 		sp = spare.(*assistantProc)
 	}
 	d.n.stopAtConnectionEnd(ids, sp)
+	d.n.execution().Held().Wait()
 }
 
 func (d w122Deps) Dir() string { return d.n.dir }

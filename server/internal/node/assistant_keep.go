@@ -444,6 +444,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 // handOverAssistants leaves this Node's conversations to the next connection (Serve's end, before the next one
 // starts: attach.go waits for it) and stops what cannot be kept.
 func (n *Node) handOverAssistants() {
+	n.execution().Held().Wait() // the next connection would find the one being sent in the state still
 	n.mu.Lock()
 	n.recoveryClosed = true
 	// The table was published empty at AttachWithTransport before handoff, so gap failures write this same table (#33387).

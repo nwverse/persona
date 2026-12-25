@@ -89,7 +89,7 @@ configuration, so the assistant's settings tool cannot turn the sync on.
 | Canceled | the team's first canceled state | shown; you decide |
 | Deleted | link ends, issue stays | link ends, to-do stays |
 
-**What never leaves.** Only the fields above are sent. A task's notes (its instructions),
+**What never leaves.** Only the fields above are sent, and the names of directions you bind. A task's notes (its instructions),
 conversations, computer names and paths are not among them. The note switch covers personal
 to-dos, sends the first paragraph (280 characters) and sends nothing if any part of the notes
 looks sensitive. A title that looks like it holds a key, a local path, a private address or a
@@ -129,6 +129,40 @@ data directory; a damaged one stops the sync and is not overwritten.
 
 Text from Linear is stored as data: only the title is copied, as one line without control
 characters. Descriptions and comments are not read by the sync.
+
+## Projects and directions
+
+A binding ties one Linear project to one Persona direction, by ID. It works while the to-do
+sync is on, starts turned off, and is turned on, paused or ended by itself on the **To-do
+sync** tab. Pair two that exist, or have one made for the other. A new direction needs a
+knowledge-base project; the hub does not list those to extensions, so the choice is among the
+ones your directions already use.
+
+- **New items** go to the counterpart: a to-do of the direction becomes an issue in the
+  project, an issue of the project a to-do of the direction. A to-do filed this way is marked
+  personal, so the direction's lead does not pull it and start an Agent on it.
+- **Moves** between bound places are followed, as is an issue's move out of its project. A
+  teammate's move in Linear counts like your own: the to-do goes to that direction and is marked
+  personal. (A teammate's rename is only shown.) A move to a place that is not bound is shown, as
+  is Linear's move of a task or of handed-over work. When both sides moved, you choose.
+- **A to-do left without a direction** is only shown: its issue stays in the project until you
+  move it out. Ending a direction clears its to-dos the same way, and once the direction is
+  current again the two cannot be told apart.
+- **A refused move** stops only the move. Title and status go on, and the tab offers to try again.
+- **Nothing is migrated.** Pairs linked before, and what a pause or an unbinding leaves apart,
+  start from where they are.
+- **Names decide nothing**, but a direction's name leaves Persona: it becomes the name of a
+  project made for it, and each later rename becomes the project's name, which the Linear team
+  sees. A rename made while a binding is off goes out when it is turned on. Names pass the same
+  check as titles. A rename in Linear is shown: an extension cannot rename a direction. "Leave as
+  is" writes neither name until one of them changes again.
+- **Ending a direction, archiving a project or unbinding** takes nothing with it. The hub clears
+  the label of a direction's open to-dos when it ends; that is not carried to Linear.
+- **Lost access** pauses a binding. New to-dos of its direction wait rather than land in the team
+  without a project. Directions of hidden spaces are never offered.
+
+A lost answer is looked up. A project is made under an ID chosen first. The hub has no such key
+for a direction, so one that cannot be found afterwards is only made again when you say so.
 
 ## Assistant tools
 
@@ -201,7 +235,8 @@ initiatives, members, mutations), check every page in five locales and three UI 
 with the view checker, and cover filters, inline edits, project writes, the assistant
 hand-off, caching, error codes and persistent replay. The to-do sync runs against a synthetic
 Linear and a synthetic hub that keep state: both directions, conflicts, repeated and concurrent
-runs, restarts, lost answers, rate limits, deletions and what is sent. No real workspace
+runs, restarts, lost answers, rate limits, deletions and what is sent; and bindings: two
+projects, equal names, moves, pauses, unbinding, lost access and making the other end. No real workspace
 content is used.
 
 ## Public API
