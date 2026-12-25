@@ -234,8 +234,9 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		if row.IsDeleted() {
 			return
 		}
-		if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart {
-			failure, _ = turnerr.LatestTurnError(row)
+		words, kind := turnerr.LatestTurnError(row)
+		if !proto.SilentTurnKind(kind) && (row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart) {
+			failure = words
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)

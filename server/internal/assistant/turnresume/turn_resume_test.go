@@ -161,6 +161,8 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 		{name: "left open by an older hub", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true, state: db.TurnNeedsManual},
 		{name: "a node that says the error only as the last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
 			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnNeedsManual},
+		{name: "the turn was stopped after those last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
 		{name: "the runtime reports that it died with the restart", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "the runtime exited (SIGTERM)"}, state: db.TurnResuming, sends: 1},
 		{name: "the restart stopped it", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
