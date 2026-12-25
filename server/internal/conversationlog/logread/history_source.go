@@ -2,20 +2,63 @@ package logread
 
 import "context"
 
-// HistoryPageSource identifies the fixed product entry that reads a stored history page. Its only effect is a
-// constant leading SQL comment; no conversation identity, extension identity or request text can enter it.
-type historyPageSource uint8
+// historyPageSource is a closed source value: its unexported tag can only be set by the constructors below.
+type historyPageSource struct{ tag uint8 }
 
 const (
-	HistoryPageSourceUnknown historyPageSource = iota
-	HistoryPageSourcePage
-	HistoryPageSourceUserInputs
-	HistoryPageSourceHandoff
-	HistoryPageSourceQuietStored
-	HistoryPageSourceConversationRead
-	HistoryPageSourceAutofresh
-	HistoryPageSourceTailItems
+	historyPageTag uint8 = iota + 1
+	historyUserInputsTag
+	historyHandoffTag
+	historyQuietStoredTag
+	historyConversationReadTag
+	historyAutofreshTag
+	historyTailItemsTag
 )
+
+const (
+	historyUnknownComment          = "/* src:hist_unknown */ "
+	historyPageComment             = "/* src:hist_page */ "
+	historyUserInputsComment       = "/* src:hist_user_inputs */ "
+	historyHandoffComment          = "/* src:hist_handoff */ "
+	historyQuietStoredComment      = "/* src:hist_quiet_stored */ "
+	historyConversationReadComment = "/* src:hist_conv_read */ "
+	historyAutofreshComment        = "/* src:hist_autofresh */ "
+	historyTailItemsComment        = "/* src:hist_tail_items */ "
+)
+
+// HistoryPageSourceUnknown marks a stored-page read outside the seven named entries.
+func HistoryPageSourceUnknown() historyPageSource { return historyPageSource{} }
+
+// HistoryPageSourcePage marks the main stored-page read.
+func HistoryPageSourcePage() historyPageSource { return historyPageSource{tag: historyPageTag} }
+
+// HistoryPageSourceUserInputs marks the user-input index read.
+func HistoryPageSourceUserInputs() historyPageSource {
+	return historyPageSource{tag: historyUserInputsTag}
+}
+
+// HistoryPageSourceHandoff marks the handoff read.
+func HistoryPageSourceHandoff() historyPageSource { return historyPageSource{tag: historyHandoffTag} }
+
+// HistoryPageSourceQuietStored marks the quiet stored-conversation read.
+func HistoryPageSourceQuietStored() historyPageSource {
+	return historyPageSource{tag: historyQuietStoredTag}
+}
+
+// HistoryPageSourceConversationRead marks the logical conversation page read.
+func HistoryPageSourceConversationRead() historyPageSource {
+	return historyPageSource{tag: historyConversationReadTag}
+}
+
+// HistoryPageSourceAutofresh marks the automatic-freshness probe read.
+func HistoryPageSourceAutofresh() historyPageSource {
+	return historyPageSource{tag: historyAutofreshTag}
+}
+
+// HistoryPageSourceTailItems marks the physical tail-item read.
+func HistoryPageSourceTailItems() historyPageSource {
+	return historyPageSource{tag: historyTailItemsTag}
+}
 
 type historyPageSourceKey struct{}
 
@@ -31,22 +74,22 @@ func HistoryPageSQL(ctx context.Context, query string) string {
 }
 
 func (s historyPageSource) comment() string {
-	switch s {
-	case HistoryPageSourcePage:
-		return "/* src:hist_page */ "
-	case HistoryPageSourceUserInputs:
-		return "/* src:hist_user_inputs */ "
-	case HistoryPageSourceHandoff:
-		return "/* src:hist_handoff */ "
-	case HistoryPageSourceQuietStored:
-		return "/* src:hist_quiet_stored */ "
-	case HistoryPageSourceConversationRead:
-		return "/* src:hist_conv_read */ "
-	case HistoryPageSourceAutofresh:
-		return "/* src:hist_autofresh */ "
-	case HistoryPageSourceTailItems:
-		return "/* src:hist_tail_items */ "
+	switch s.tag {
+	case historyPageTag:
+		return historyPageComment
+	case historyUserInputsTag:
+		return historyUserInputsComment
+	case historyHandoffTag:
+		return historyHandoffComment
+	case historyQuietStoredTag:
+		return historyQuietStoredComment
+	case historyConversationReadTag:
+		return historyConversationReadComment
+	case historyAutofreshTag:
+		return historyAutofreshComment
+	case historyTailItemsTag:
+		return historyTailItemsComment
 	default:
-		return "/* src:hist_unknown */ "
+		return historyUnknownComment
 	}
 }

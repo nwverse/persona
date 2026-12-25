@@ -93,7 +93,7 @@ func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSe
 			if policy.MinCompactions() <= 0 || itemCount == 0 {
 				return 0, itemCount, true
 			}
-			readCtx, cancel := context.WithTimeout(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceAutofresh), s.host.HistoryTimeout())
+			readCtx, cancel := context.WithTimeout(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceAutofresh()), s.host.HistoryTimeout())
 			rows, readErr := hs.ConversationItems(readCtx, phys.Machine(), phys.Session(), hist.History, 0, *hist.TailSeq, segmentrotate.ProbeItemsLimit, true)
 			cancel()
 			if readErr == nil {
