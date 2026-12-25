@@ -166,7 +166,8 @@ class ReplyPageCardTest {
             }
         }
         rule.waitForIdle()
-        assertTrue("$asked", asked.size in 3..8)
+        // Before its page is read a card is its title alone: that many fit, and none further down is asked for.
+        assertTrue("$asked", asked.size in 3..20)
     }
 
     @Test fun aSharedPictureNamesThePageAndRunsNothing() {
@@ -216,13 +217,15 @@ class ReplyPageCardTest {
             PersonaTheme(darkTheme = dark, reduceMotion = true) {
                 Column(Modifier.testTag("shot").width(400.dp).background(PersonaTheme.palette.background).padding(Tokens.Space.l),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.l)) {
-                    CompositionLocalProvider(LocalViewBlocks provides drawn, LocalChatRowActions provides actions { "" }) {
-                        MessageContent(reply, user = false)
-                        ReplyPageCard(page)
+                    CompositionLocalProvider(LocalViewBlocks provides drawn) {
+                        CompositionLocalProvider(LocalChatRowActions provides actions { "" }) {
+                            MessageContent(reply, user = false)
+                            ReplyPageCard(page)
+                        }
+                        CompositionLocalProvider(LocalChatRowActions provides actions { CompletableDeferred<String>().await() }) { ReplyPageCard(page) }
+                        CompositionLocalProvider(LocalChatRowActions provides actions { throw away }) { ReplyPageCard(page) }
+                        CompositionLocalProvider(LocalChatRowActions provides actions { throw IOException("gone") }) { ReplyPageCard(page) }
                     }
-                    CompositionLocalProvider(LocalChatRowActions provides actions { CompletableDeferred<String>().await() }) { ReplyPageCard(page) }
-                    CompositionLocalProvider(LocalChatRowActions provides actions { throw away }) { ReplyPageCard(page) }
-                    CompositionLocalProvider(LocalChatRowActions provides actions { throw IOException("gone") }) { ReplyPageCard(page) }
                 }
             }
         }
