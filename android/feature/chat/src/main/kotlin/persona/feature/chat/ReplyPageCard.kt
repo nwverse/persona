@@ -28,7 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -46,8 +46,6 @@ import persona.core.designsystem.LocalViewBlocks
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
-import persona.core.designsystem.icons.PhIcons
-import persona.core.designsystem.row
 import persona.core.designsystem.rowPadding
 
 internal const val REPLY_PAGE_TAG = "reply-page"
@@ -72,7 +70,7 @@ internal fun ReplyPageCard(item: Item) {
     val name = item.visualization?.name.orEmpty().ifEmpty { stringResource(R.string.chat_page_untitled) }
     // Nothing runs in a shared picture, nor where rows have no actions (what an earlier engine wrote): the title says it.
     if (load == null || draw == null || LocalInPicture.current) {
-        return JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = 0.dp) { PageTitle(name) }
+        return JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = Dp(0f)) { PageTitle(name) }
     }
 
     // The rows' actions change with the conversation, which is no reason to read the page again.
@@ -92,7 +90,7 @@ internal fun ReplyPageCard(item: Item) {
     var fullScreen by rememberSaveable(item.id) { mutableStateOf(false) }
     // Kept with the row: a page scrolled back to takes its room at once, before it is read and drawn again.
     var room by rememberSaveable(item.id) { mutableIntStateOf(0) }
-    JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = 0.dp) {
+    JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = Dp(0f)) {
         val shown = read
         PageTitle(name, loading = shown == PageRead.Loading, onExpand = if (shown is PageRead.Ready) ({ fullScreen = true }) else null)
         when (shown) {
@@ -105,7 +103,7 @@ internal fun ReplyPageCard(item: Item) {
                 verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             ) {
                 Text(shown.remedy ?: stringResource(R.string.chat_page_failed), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
-                JButton(stringResource(R.string.chat_page_retry), retry, kind = JButtonKind.Secondary,
+                JButton(stringResource(R.string.chat_page_retry), onClick = retry, kind = JButtonKind.Secondary,
                     size = JButtonSize.Small, icon = PersonaIcons.retry)
             }
         }
@@ -119,12 +117,12 @@ private fun PageTitle(name: String, loading: Boolean = false, onExpand: (() -> U
     Row(
         Modifier.fillMaxWidth()
             .then(if (onExpand != null) Modifier.clickable(onClickLabel = expand, role = Role.Button, onClick = onExpand) else Modifier)
-            .heightIn(min = 44.dp.row)
+            .heightIn(min = Tokens.MinTouch.android)
             .padding(horizontal = rowPadding),
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        JIcon(PhIcons.ChartBar, null, size = Tokens.Space.l, tint = palette.ink3)
+        JIcon(PersonaIcons.pluginChart, null, size = Tokens.Space.l, tint = palette.ink3)
         Text(name, Modifier.weight(1f), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (loading) JSpinner(Modifier.size(Tokens.Space.l))
         if (onExpand != null) JIcon(PersonaIcons.expandMessage, null, size = Tokens.Space.l, tint = palette.ink3)
