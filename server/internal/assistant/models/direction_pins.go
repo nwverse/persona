@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -164,6 +165,28 @@ func (c *Component) MigrateDirectionPin(ctx context.Context, from, to string) er
 		}
 	}
 	return ErrModelConflict
+}
+
+// pruneDirectionPinsForLauncher drops direction model pins whose launcher matches match (e.g. a deleted managed
+// launcher or disabled discovered launcher), even when the lead had no separate conversation pick in model_picks.
+func (c *Component) pruneDirectionPinsForLauncher(ctx context.Context, match func(machine, launcher string) bool) {
+	pins, _, err := c.readDirectionPins(ctx)
+	if err != nil || len(pins) == 0 {
+		return
+	}
+	machine := c.host.Settings(ctx).machineID
+	for dir, pin := range pins {
+		l, ok := strings.CutPrefix(pin.Provider, "launcher.")
+		if !ok || l == "" || proto.IsExternalLauncher(l) {
+			continue
+		}
+		if !match(machine, l) {
+			continue
+		}
+		if _, err := c.writeDirectionPin(ctx, dir, nil); err != nil {
+			c.host.Logf("prune stale direction pin (%s on %s): %v", dir, l, err)
+		}
+	}
 }
 
 func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDirectionPins, error) {

@@ -107,12 +107,6 @@ func (n *Node) isTraexLauncher(name string) bool {
 	return false
 }
 
-// traexIsShell is the node-local shell predicate the resume parser uses (Unix
-// shells plus Windows PowerShell/cmd).
-func traexIsShell(prog string) bool {
-	return shellProgram(prog) || windowsPowerShellProgram(prog)
-}
-
 // paneOfPID reads the pane a process runs in from its environment (Linux: /proc; macOS: ps -E): the variable of the
 // first host whose PaneEnv it holds, as a stored PaneRef. Cached per pid.
 func (n *Node) paneOfPID(pid int) string {
@@ -172,7 +166,7 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		},
 		PaneOfPID:     n.paneOfPID,
 		IsManaged:     n.isTraexLauncher,
-		IsShell:       traexIsShell,
+		IsShell:       func(p string) bool { return shellProgram(p) || windowsPowerShellProgram(p) },
 		ProcessArgv:   func(pid int) ([]string, error) { return processArgv(pid) },
 		PaneProcesses: paneProcs,
 		Status:        n.traexStatus,

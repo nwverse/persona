@@ -3,8 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -33,10 +31,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	if req.Pane == "" {
 		return map[string]any{"ok": false}
 	}
-	tp := h.TranscriptPath()
-	if tp != "" && (!filepath.IsAbs(tp) || !pathUnder(cursor.Root(n.home), tp) || !strings.HasSuffix(strings.ToLower(tp), h.Conversation()+".jsonl")) {
-		tp = ""
-	}
+	tp := cursor.SanitizeHookTranscriptPath(n.home, h.Conversation(), h.TranscriptPath())
 	pane := n.ownPane(req.Pane)
 	changed, ignore := n.cursorPanes.ApplyHook(pane, h, tp, now)
 	if !ignore && changed {
@@ -52,16 +47,12 @@ func (n *Node) cursorTranscriptOf(native string) string {
 	return n.cursorPanes.TranscriptOf(n.home, native)
 }
 
-func (n *Node) cursorProcessConversation(a host.Agent) string {
-	return n.cursorPanes.ProcessConversation(n.home, a.PaneID, a.ForegroundPID)
-}
-
 func (n *Node) cursorPaneSessionID(a host.Agent, bound string) string {
 	if r, ok := n.cursorPanes.Report(a.PaneID); ok {
 		return cursor.IDPrefix + r.Conversation()
 	}
 	taken := n.cursorPanes.ClaimedElsewhere(a.PaneID)
-	if native := n.cursorProcessConversation(a); native != "" && !taken[native] {
+	if native := n.cursorPanes.ProcessConversation(n.home, a.PaneID, a.ForegroundPID); native != "" && !taken[native] {
 		return cursor.IDPrefix + native
 	}
 	if native, ok := cursor.ECursorNativeID(bound); ok && !n.cursorPanes.HasLaunch(a.PaneID) && !taken[native] {
@@ -84,7 +75,7 @@ func (n *Node) cursorPaneLink(id string, a host.Agent) (native, path string, ok 
 	if native, ok := cursor.ECursorNativeID(id); ok {
 		return native, n.cursorTranscriptOf(native), true
 	}
-	if native := n.cursorProcessConversation(a); native != "" && !n.cursorPanes.ClaimedElsewhere(a.PaneID)[native] {
+	if native := n.cursorPanes.ProcessConversation(n.home, a.PaneID, a.ForegroundPID); native != "" && !n.cursorPanes.ClaimedElsewhere(a.PaneID)[native] {
 		return native, n.cursorTranscriptOf(native), true
 	}
 	if native = n.cursorGuess(id, a); native == "" {
@@ -106,7 +97,7 @@ func (n *Node) cursorStartOf(id string, a host.Agent) (cursor.Launch, bool) {
 		}
 		st, ok := n.state.get(key)
 		if ok && !st.StartedAt.IsZero() && (st.Pane == "" || st.Pane == a.PaneID) {
-			return cursor.NewLaunch(st.Cwd, st.StartedAt.Add(-cursor.ECursorLaunchSlack)), true
+			return cursor.NewLaunch(st.Cwd, st.StartedAt.Add(-cursor.LaunchSlack)), true
 		}
 	}
 	return cursor.Launch{}, false
@@ -176,8 +167,4 @@ func (n *Node) cursorStatus(id string, a host.Agent, now time.Time) string {
 		}
 		return ""
 	})
-}
-
-func (n *Node) cursorPaneCommand(pane string, now time.Time) string {
-	return n.cursorPanes.PaneCommand(pane, now)
 }

@@ -4,7 +4,9 @@ package orcahost
 // person would (who does what, what waits on whom, what was said last), is shown to the real reader through the fake
 // Orca, and the roster has to agree with it after every change:
 //   - a bot is there once, sorted by name, whatever order Orca lists things in;
-//   - what waits on the owner, and what is open, are the items' own states, and the question is one that waits;
+//   - what waits on the owner, and what is open, are the items' own states, and the question is one that waits. A
+//     question the owner answered in Persona waits no more once the bot has the answer, though Orca lists and counts it;
+//     one handed back, one whose answer did not arrive or is on its way, and the item's next question do (#41425);
 //   - a bot is stopped, works or rests as the chats of its folder do;
 //   - its last words are the last ones with words in them;
 //   - what the reader remembers of earlier reads never shows, nor does an Orca without bots.list.
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,11 +34,21 @@ type modelChat struct {
 	hidesSilence     bool     // this Orca leaves a reply without words out of the row, instead of showing the marker
 }
 
-// modelItem is an item of a bot. later: its owner put it off.
+// modelItem is an item of a bot. asked: when it asked its question; later: its owner put it off; answer: what became of
+// the owner's answer in Persona to the question, "" while there is none.
 type modelItem struct {
 	uid, status, question string
+	asked                 int
 	later                 bool
+	answer                string
 }
+
+const (
+	botHasIt   = "the bot has it"
+	handedBack = "handed back"
+	notArrived = "did not arrive"
+	stillSent  = "on its way"
+)
 
 type modelBot struct {
 	id, agent string
@@ -68,14 +81,50 @@ func (b *modelBot) count(of func(it modelItem) bool) (n int) {
 	return n
 }
 
-func (it modelItem) open() bool  { return it.status != "done" && it.status != "canceled" }
+func (it modelItem) open() bool { return it.status != "done" && it.status != "canceled" }
+
+// waits: Orca lists and counts it as waiting on the owner. asks: it still is, for the owner.
 func (it modelItem) waits() bool { return it.status == "needs_you" && !it.later }
+func (it modelItem) asks() bool  { return it.waits() && it.answer != botHasIt }
+
+// event is Orca's id of the item's question.
+func (it modelItem) event() string { return fmt.Sprintf("e%d", it.asked) }
+
+// kept is what the bridge keeps of the item's question, if anything.
+func (it modelItem) kept(bot string) []orcawire.BotQuestion {
+	q := orcawire.BotQuestion{Key: it.uid + "/" + it.event(), Bot: bot}
+	switch it.answer {
+	case botHasIt:
+		q.Done, q.Reached = true, true
+	case handedBack:
+		q.Done = true
+	case notArrived:
+		q.Attempt, q.Failed = 1, "Why not."
+	case stillSent:
+		q.Answer = &orcawire.BotAnswer{Card: "card", Words: "Yes"}
+	default:
+		return nil
+	}
+	return []orcawire.BotQuestion{q}
+}
 
 // modelOrca has the fake Orca answer for m's bots.
 type modelOrca struct {
 	*orcarttest.Fake
 	bots  []*modelBot
-	older bool // it has no bots.list
+	older bool                   // it has no bots.list
+	stale []orcawire.BotQuestion // what the bridge kept of questions Orca no longer asks, until its next read of the bots
+}
+
+// kept is what the bridge keeps of the bots' questions.
+func (m *modelOrca) kept() []orcawire.BotQuestion {
+	kept := slices.Clone(m.stale)
+	for _, b := range m.bots {
+		for _, it := range b.items {
+			kept = append(kept, it.kept(b.id)...)
+		}
+	}
+	return kept
 }
 
 func newModelOrca(t testing.TB) *modelOrca {
@@ -134,7 +183,7 @@ func newModelOrca(t testing.TB) *modelOrca {
 				r["snoozedUntil"] = time.Now().Add(24 * time.Hour).UnixMilli()
 			}
 			if it.question != "" {
-				r["question"] = orcarttest.Params{"eventId": "e-" + it.uid, "gist": it.question, "text": it.question,
+				r["question"] = orcarttest.Params{"eventId": it.event(), "gist": it.question, "text": it.question,
 					"decisions": []any{orcarttest.Params{"question": it.question, "replies": []any{}}}}
 			}
 			items = append(items, r)
@@ -178,7 +227,7 @@ func newModelOrca(t testing.TB) *modelOrca {
 }
 
 // change draws one thing that happens to the bots at now. What a bot does to its items moves one of its chats, as in
-// Orca; an answer its owner gives there moves none.
+// Orca; an answer its owner gives there moves none, and one they give in Persona changes nothing that Orca lists.
 func (m *modelOrca) change(t *rapid.T, now int) {
 	if len(m.bots) == 0 || len(m.bots) < 3 && rapid.IntRange(0, 11).Draw(t, "another bot") == 0 {
 		b := &modelBot{id: fmt.Sprintf("b%d", now), agent: rapid.SampledFrom([]string{"claude", "codex", "antigravity"}).Draw(t, "agent")}
@@ -192,12 +241,19 @@ func (m *modelOrca) change(t *rapid.T, now int) {
 	case b.home == nil: // little happens before
 		what = append(what, "open its chat", "open its chat", "open its chat", "open its chat")
 	case b.waited:
-		what = append(what, "its owner answers", "its owner answers", "its owner answers", "its owner answers", "its owner answers")
+		what = append(what, "its owner answers", "its owner answers", "its owner answers", "its owner answers", "its owner answers",
+			"its owner answers in Persona", "its owner answers in Persona", "its owner answers in Persona", "its owner answers in Persona")
 	}
 	switch rapid.SampledFrom(what).Draw(t, "what") {
 	case "its owner answers":
 		if i := slices.IndexFunc(b.items, modelItem.waits); i >= 0 {
 			b.items[i].status = rapid.SampledFrom([]string{"done", "canceled", "planned"}).Draw(t, "becomes")
+		}
+	case "its owner answers in Persona":
+		if i := slices.IndexFunc(b.items, func(it modelItem) bool {
+			return it.status == "needs_you" && it.question != "" && it.answer != botHasIt && it.answer != handedBack
+		}); i >= 0 {
+			b.items[i].answer = rapid.SampledFrom([]string{botHasIt, botHasIt, botHasIt, handedBack, notArrived, stillSent}).Draw(t, "the answer")
 		}
 	case "gone":
 		m.bots = slices.Delete(m.bots, at, at+1)
@@ -229,11 +285,12 @@ func (m *modelOrca) change(t *rapid.T, now int) {
 		later := status == "needs_you" && rapid.IntRange(0, 3).Draw(t, "put off") == 0
 		question := rapid.SampledFrom([]string{"", fmt.Sprintf("Question %d?", now)}).Draw(t, "question")
 		if len(b.items) == 0 || len(b.items) < 3 && rapid.Bool().Draw(t, "another item") {
-			b.items = slices.Insert(b.items, 0, modelItem{uid: fmt.Sprintf("i%d", now), status: status, question: question, later: later})
+			b.items = slices.Insert(b.items, 0, modelItem{uid: fmt.Sprintf("i%d", now), status: status, question: question, asked: now, later: later})
 		} else {
 			i := rapid.IntRange(0, len(b.items)-1).Draw(t, "which")
 			it := b.items[i]
-			it.status, it.question, it.later = status, question, later
+			m.stale = append(m.stale, it.kept(b.id)...)
+			it.status, it.question, it.asked, it.later, it.answer = status, question, now, later, ""
 			b.items = slices.Insert(slices.Delete(b.items, i, i+1), 0, it)
 		}
 		chats[0].moved = now
@@ -258,11 +315,11 @@ func (m *modelOrca) agree(t *rapid.T, roster []proto.OrcaBot, sessions map[strin
 		// Its items: how many wait and are open, and a question of one that waits, the newest that asks.
 		var asks string
 		for _, it := range slices.Backward(b.items) {
-			if it.waits() && it.question != "" {
+			if it.asks() && it.question != "" {
 				asks = it.question
 			}
 		}
-		if got.NeedsYou != b.count(modelItem.waits) || got.Open != b.count(modelItem.open) || got.Ask != asks {
+		if got.NeedsYou != b.count(modelItem.asks) || got.Open != b.count(modelItem.open) || got.Ask != asks {
 			t.Fatalf("%d wait, %d open, asks %q for the items %+v", got.NeedsYou, got.Open, got.Ask, b.items)
 		}
 
@@ -314,7 +371,7 @@ func TestBotRosterCountsAgainForAnotherHomeChat(t *testing.T) {
 	m.bots = []*modelBot{b}
 	c, r := &orcart.Client{MetaPath: m.MetaPath}, new(BotRoster)
 	for want := range 2 {
-		roster, err := r.Read(t.Context(), c, nil)
+		roster, err := r.Read(t.Context(), c, nil, nil)
 		if err != nil || len(roster.Bots) != 1 || roster.Bots[0].Open != want {
 			t.Fatalf("roster %+v %v, want %d open", roster, err, want)
 		}
@@ -326,9 +383,9 @@ func TestRapidBotRosterAgreesWithItsOrca(t *testing.T) {
 	m := newModelOrca(t)
 	c := &orcart.Client{MetaPath: m.MetaPath}
 	rapid.Check(t, func(t *rapid.T) {
-		m.bots, m.older = nil, false
+		m.bots, m.older, m.stale = nil, false, nil
 		read := func(r *BotRoster, sessions map[string]string) []proto.OrcaBot {
-			roster, err := r.Read(t.Context(), c, sessions)
+			roster, err := r.Read(t.Context(), c, sessions, m.kept())
 			if err != nil || !roster.Running {
 				t.Fatalf("roster %+v %v", roster, err)
 			}
@@ -337,7 +394,7 @@ func TestRapidBotRosterAgreesWithItsOrca(t *testing.T) {
 			}
 			return roster.Bots
 		}
-		var kept BotRoster // the node's own, which remembers
+		var own BotRoster // the node's own, which remembers
 		now := 100
 		for range rapid.IntRange(1, 25).Draw(t, "looks") {
 			for range rapid.IntRange(0, 3).Draw(t, "changes") {
@@ -351,7 +408,10 @@ func TestRapidBotRosterAgreesWithItsOrca(t *testing.T) {
 				}
 			}
 			m.older = rapid.IntRange(0, 3).Draw(t, "an older Orca") == 0
-			roster := read(&kept, sessions)
+			if rapid.Bool().Draw(t, "the bridge has read the bots") {
+				m.stale = nil
+			}
+			roster := read(&own, sessions)
 			m.agree(t, roster, sessions)
 			for _, b := range m.bots {
 				b.waited = b.count(modelItem.waits) > 0

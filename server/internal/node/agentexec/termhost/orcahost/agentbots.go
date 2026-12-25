@@ -28,7 +28,7 @@ type acceptedResult struct {
 func HandleAgentBot(ctx context.Context, method string, raw json.RawMessage, orcaClient func() *Runtime) (any, error) {
 	switch method {
 	case "agentbot.roster":
-		return new(BotRoster).Read(ctx, orcaClient(), nil) // the node's own answer remembers and names sessions (roster.go)
+		return new(BotRoster).Read(ctx, orcaClient(), nil, nil) // the node's own answer remembers and names sessions (roster.go)
 	case "agentbot.items":
 		var req struct {
 			BotID    string                 `json:"bot_id"`

@@ -2,10 +2,12 @@ package taskworkspace
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -88,5 +90,63 @@ func TestBoardMeasurementNeedsCommittedBoundReceipt(t *testing.T) {
 		if strings.Contains(string(raw), name) {
 			t.Fatalf("private field %q in %s", name, raw)
 		}
+	}
+}
+
+// TestBoardProofInvalidationKeepsReauthorizationEntry verifies the UI contract
+// used by the existing web panel: a still-bound owner can recover from a stale
+// proof via manual_allowed=false + state=bound, while scheduler and artifact
+// execution remain closed until owner reauthorization restamps the proof.
+func TestBoardProofInvalidationKeepsReauthorizationEntry(t *testing.T) {
+	ctx := t.Context()
+	s, port, b := manualFixture(t)
+	stored := bindingFromStore(t, s, b)
+	key := collectionKey(b.Direction, b.Tenure)
+	current := port.tasks[key]
+	current.NextRunAt = s.now().Add(time.Hour)
+	current.LastAttemptAt = s.now().Add(-time.Minute)
+	port.tasks[key] = current
+
+	mutateBindingProof(t, s, b, func(p *collectionSourceProof) { *p = collectionSourceProof{} })
+	view := readBindingView(t, s, b)
+	if view == nil || view.State != okrwire.BindingLive || view.ManualAllowed ||
+		!view.NextRunAt.IsZero() || !view.LastAttemptAt.IsZero() {
+		t.Fatalf("invalid proof hid recovery action or leaked run timing: %+v", view)
+	}
+
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey: key,
+		TaskID:   modapi.OwnedScheduleID(stored.Task),
+		RunID:    "run-stale-proof",
+	}
+	if err := s.DispatchSchedule(ctx, occurrence); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("scheduler accepted stale proof: %v", err)
+	}
+	payload := manualPayload(t, s)
+	if err := dispatchBoundArtifact(t, s, b, "run-stale-proof", payload); !errors.Is(err, errOKRForbidden) {
+		t.Fatalf("artifact accepted stale proof: %v", err)
+	}
+	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 0 {
+		t.Fatalf("stale proof wrote observations: %d err=%v", len(rows), err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
+		t.Fatalf("stale proof wrote evidence: %d", len(evidence))
+	}
+
+	recovered, err := s.authorizeCollection(ctx, b.Direction, b.Tenure)
+	if err != nil {
+		t.Fatalf("reauthorize collection: %v", err)
+	}
+	if recovered.State != okrwire.BindingLive || !recovered.ManualAllowed || recovered.NextRunAt.IsZero() {
+		t.Fatalf("recovered view = %+v", recovered)
+	}
+	if err := s.DispatchSchedule(ctx, occurrence); err != nil {
+		t.Fatalf("scheduler rejected reauthorized proof: %v", err)
+	}
+	if err := dispatchBoundArtifact(t, s, b, "run-stale-proof", payload); err != nil {
+		t.Fatalf("artifact rejected reauthorized proof: %v", err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
+		t.Fatalf("recovered run evidence = %d, want 1", len(evidence))
 	}
 }

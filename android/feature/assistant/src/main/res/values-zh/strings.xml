@@ -218,7 +218,7 @@
     <string name="assistant_settings_target">助手</string>
     <string name="assistant_settings_permission">新会话默认权限</string>
     <string name="assistant_settings_permission_hint">仅用于未明确选择权限的新会话，已有会话的权限保持不变。</string>
-    <string name="assistant_settings_permission_default">默认权限</string>
+    <string name="assistant_settings_permission_default">逐项确认</string>
     <string name="assistant_settings_permission_edits">允许编辑</string>
     <string name="assistant_settings_permission_plan">计划模式</string>
     <string name="assistant_settings_permission_auto">自动审批</string>

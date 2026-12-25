@@ -36,8 +36,8 @@ func TestValidatePermissionTierHTTP(t *testing.T) {
 		want string
 	}{
 		{`"default"`, proto.ModeDefault},
+		{`"acceptEdits"`, dispatchcap.TierAcceptEdits},
 		{`"auto"`, "auto"},
-		{`"acceptEdits"`, proto.ModeDefault},
 		{`"plan"`, proto.ModeDefault},
 		{`"guided"`, proto.ModeDefault},
 		{`"model_led"`, proto.ModeDefault},
@@ -82,9 +82,21 @@ func TestPermissionTierToolChangeAndRiskTier(t *testing.T) {
 	}
 
 	// Unchanged legacy alias reports unchanged without store write.
-	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"acceptEdits"`), dispatchcap.TierDefault, false)
+	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"plan"`), dispatchcap.TierDefault, false)
 	if err != nil || !unchanged || tier != dispatchcap.TierDefault || class != "" || !strings.Contains(summary, "unchanged") {
 		t.Fatalf("unchanged legacy: tier=%q unchanged=%v class=%q summary=%q err=%v", tier, unchanged, class, summary, err)
+	}
+
+	// acceptEdits is a first-class canonical tier (not a legacy alias).
+	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"acceptEdits"`), dispatchcap.TierDefault, true)
+	if err != nil || unchanged || tier != dispatchcap.TierAcceptEdits || class != "" || strings.Contains(summary, "legacy") {
+		t.Fatalf("acceptEdits change: tier=%q unchanged=%v class=%q summary=%q err=%v", tier, unchanged, class, summary, err)
+	}
+
+	// permission_tier and orchestration_policy share a BatchConflictGroup so contradictory batch writes fail deterministically.
+	if BatchConflictGroup(PermissionTierKey) != BatchConflictGroup(OrchestrationPolicyKey) {
+		t.Fatalf("expected %q and %q to share BatchConflictGroup, got %q vs %q",
+			PermissionTierKey, OrchestrationPolicyKey, BatchConflictGroup(PermissionTierKey), BatchConflictGroup(OrchestrationPolicyKey))
 	}
 
 	// Missing store fails closed on actual change.

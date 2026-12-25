@@ -208,6 +208,10 @@ func (e taskTurn) of(c proto.Session, end turnClose) bool {
 	return end.Key != "" && e.Key == end.Key && e.Machine == c.MachineID && proto.SessionNamesID(c, e.Session)
 }
 
+func (e taskTurn) stands(c proto.Session, items []proto.Item) bool {
+	return taskapp.AnswerStands(e.Machine, e.Session, e.Seen, c, items)
+}
+
 func turnOpen(items []proto.Item) string { return taskapp.TurnOpenItemID(items) }
 
 func (e taskTurn) sameUnnamed(c proto.Session, items []proto.Item, end turnClose) bool {
@@ -599,10 +603,14 @@ func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, it
 	}
 	// A turn the sweep kept as seen (turnBefore) is not one taken up: that only says the sweep makes nothing of it. An
 	// end that is told for it is handled as any first one.
-	if cur, ok := b.doc.Turns[t.ID]; ok && cur.State != turnBefore && (cur.of(last, end) || cur.sameUnnamed(last, items, end) || !named && cur.sameRow(last)) {
+	cur, ok := b.doc.Turns[t.ID]
+	stands := state == turnDone && cur.stands(last, items)
+	if ok && cur.State != turnBefore && (cur.of(last, end) || cur.sameUnnamed(last, items, end) || !named && cur.sameRow(last) || stands) {
 		workChanged := !cur.Work.Equal(since)
 		changed := workChanged || cur.Rev != last.Rev
-		if named && cur.Key == "" {
+		if stands && cur.Key != end.Key {
+			cur.Key, cur.Open, cur.Receipt, changed = end.Key, fresh.Open, true, true // its receipt is out under the end before
+		} else if named && cur.Key == "" {
 			cur.Key, cur.Open, changed = end.Key, fresh.Open, true // its name, now that the transcript has it
 		}
 		if cur.RecoveredEndAt.IsZero() && end.recovered {
