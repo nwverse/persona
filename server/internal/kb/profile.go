@@ -183,7 +183,7 @@ func (s *Store) putProfile(pid, writer string, p *PersonProfile, now time.Time, 
 	} else {
 		cleaned := cleanProfile(*p)
 		if before != nil && replayEdit.opID == "" {
-			beforeJSON, _ := json.Marshal(cleanProfile(*before))
+			beforeJSON, _ := json.Marshal(*before)
 			afterJSON, _ := json.Marshal(cleaned)
 			if bytes.Equal(beforeJSON, afterJSON) {
 				return before, nil

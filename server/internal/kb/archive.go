@@ -447,7 +447,7 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	}
 	*c = *cur
 	people := slices.Clone(c.People)
-	renamedGroup := ok && c.Kind == "group" && prevName != "" && c.Name != prevName
+	renamedGroup := ok && c.Kind == "group" && c.Name != "" && c.Name != prevName
 	e.Store.chatMu.Unlock()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	if renamedGroup {
@@ -780,9 +780,9 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 		}
 		e.addHandles(pid, m.SenderHandles)
 		derivedScored := false
-		if (!p.Persisted || len(p.Chats) != before) && !p.Locked && p.Status != "ignored" && p.Importance == "" &&
+		if (!p.Persisted || len(p.Chats) != before) && !p.Locked && p.Status != "ignored" &&
 			c.Kind != "dm" && c.Kind != "mail" && (c.Importance != "" || c.Relevance > 0) {
-			if imp, rel, fromDirect, ok := e.Store.derivePersonTagging(p); ok && !fromDirect {
+			if imp, rel, fromDirect, ok := e.Store.derivePersonTagging(p); ok && !fromDirect && shouldUpdateDerivedPersonScore(p, imp, rel) {
 				p.Importance, p.Relevance, p.TaggedAt = imp, rel, e.now().UTC()
 				derivedScored = true
 			}

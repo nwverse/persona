@@ -2,7 +2,9 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -542,7 +544,7 @@ func TestPersonNoopAndRealWritesConcurrentRace(t *testing.T) {
 	}
 	e.WritePersonSummary(pid)
 
-	const workers = 8
+	const workers = 12
 	const iters = 25
 	var wg sync.WaitGroup
 	errs := make(chan error, workers*iters)
@@ -553,7 +555,7 @@ func TestPersonNoopAndRealWritesConcurrentRace(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iters; i++ {
 				ts := baseAt.Add(time.Duration(i+1) * time.Minute)
-				switch id % 4 {
+				switch id % 6 {
 				case 0:
 					if _, _, err := st.updatePerson(pid, false, nil, func(p *Person) bool {
 						p.TaggedAt = ts
@@ -575,6 +577,27 @@ func TestPersonNoopAndRealWritesConcurrentRace(t *testing.T) {
 						p.Note = fmt.Sprintf("concurrent-note-%d-%d", id, i)
 						return true
 					}); err != nil {
+						errs <- err
+					}
+				case 4:
+					chatCopy := *group
+					chatCopy.People = append([]string(nil), group.People...)
+					e.notePerson(&chatCopy, "chatapp", SourceMessage{
+						ID:         fmt.Sprintf("race-m-%d-%d", id, i),
+						At:         ts,
+						SenderID:   "u-race",
+						SenderName: "Concurrent Contact",
+						Text:       "Concurrent group message",
+					})
+				case 5:
+					chatCopy := *group
+					chatCopy.People = append([]string(nil), group.People...)
+					if i%2 == 0 {
+						chatCopy.Name = "Concurrent Group A"
+					} else {
+						chatCopy.Name = "Concurrent Group B"
+					}
+					if err := e.saveArchived(&chatCopy, fmt.Sprintf("cur-%d-%d", id, i), 1, ts); err != nil {
 						errs <- err
 					}
 				}
@@ -601,5 +624,335 @@ func TestPersonNoopAndRealWritesConcurrentRace(t *testing.T) {
 	got, ok := st.Person(pid)
 	if !ok || got.Note != "final-verified-note" {
 		t.Fatalf("final note lost: %+v", got)
+	}
+}
+
+func TestNotePersonUpgradesExistingDerivedMemberJoiningHighPriorityGroup(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	baseAt := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	pid := PersonID("chatapp", "u-existing")
+
+	lowGroup := &Chat{
+		ID:       ChatID("chatapp", "grp-low"),
+		Source:   "chatapp",
+		SourceID: "grp-low",
+		Kind:     "group",
+		Name:     "Low Priority Group",
+		People:   []string{pid},
+		Created:  baseAt,
+		LastAt:   baseAt,
+		Tagging:  Tagging{Importance: "P3", Relevance: 28, TaggedAt: baseAt},
+	}
+	highGroup := &Chat{
+		ID:       ChatID("chatapp", "grp-high"),
+		Source:   "chatapp",
+		SourceID: "grp-high",
+		Kind:     "group",
+		Name:     "Executive Launch Group",
+		Mine:     true,
+		Created:  baseAt,
+		LastAt:   baseAt,
+		Tagging:  Tagging{Importance: "P1", Relevance: 80, TaggedAt: baseAt},
+	}
+	if err := st.PutChat(lowGroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutChat(highGroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       pid,
+		Source:   "chatapp",
+		SourceID: "u-existing",
+		Name:     "Existing Member",
+		Chats:    []string{lowGroup.ID},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P3", Relevance: 18, TaggedAt: baseAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	// Existing P3 member joins an already-scored P1 group: derived score must upgrade to P1 (64) and refresh summary.md.
+	e.notePerson(highGroup, "chatapp", SourceMessage{
+		ID:         "m-join-high",
+		At:         baseAt.Add(15 * time.Minute),
+		SenderID:   "u-existing",
+		SenderName: "Existing Member",
+		Text:       "Joining the launch group",
+	})
+	upgraded, ok := st.Person(pid)
+	if !ok {
+		t.Fatal("existing member missing")
+	}
+	if upgraded.Importance != "P1" || upgraded.Relevance != 64 || !upgraded.TaggedAt.After(baseAt) {
+		t.Fatalf("existing member joining P1 group did not upgrade derived score: %+v", upgraded)
+	}
+	sum := st.Summary(KindPerson, pid)
+	if !strings.Contains(sum, "P1") || !strings.Contains(sum, "64") || !strings.Contains(sum, "Executive Launch Group") {
+		t.Fatalf("summary.md did not reflect upgraded tier and new group: %s", sum)
+	}
+}
+
+func TestPersonZeroTaggedAtFirstTagPersists(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	baseAt := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	pid := "chatapp-u-zero-tag"
+
+	// PutPerson with zero TaggedAt serializes "tagged_at":"0001-01-01T00:00:00Z" on disk.
+	if err := st.PutPerson(&Person{
+		ID:       pid,
+		Source:   "chatapp",
+		SourceID: "u-zero-tag",
+		Name:     "Zero Tagged Contact",
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P2", Relevance: 45},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawMeta, err := os.ReadFile(st.path(KindPerson, pid, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawMeta), "0001-01-01T00:00:00Z") {
+		t.Fatalf("expected serialized zero tagged_at in meta.json, got: %s", string(rawMeta))
+	}
+
+	// First non-manual tagging must not be swallowed by decouplePersonTimestamps.
+	firstTagAt := baseAt.Add(time.Hour)
+	verBefore := st.MutationVersion()
+	_, written, err := st.updatePerson(pid, false, nil, func(p *Person) bool {
+		p.TaggedAt = firstTagAt
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !written {
+		t.Fatal("first non-zero TaggedAt on zero-valued person was skipped")
+	}
+	if st.MutationVersion() <= verBefore {
+		t.Fatalf("first non-zero TaggedAt did not bump MutationVersion: before=%d after=%d", verBefore, st.MutationVersion())
+	}
+	got, ok := st.Person(pid)
+	if !ok || !got.TaggedAt.Equal(firstTagAt) {
+		t.Fatalf("first non-zero TaggedAt not persisted: %+v", got)
+	}
+
+	// A subsequent timestamp-only TaggedAt refresh (once non-zero on disk) must be decoupled and skipped.
+	verAfterFirst := st.MutationVersion()
+	_, written, err = st.updatePerson(pid, false, nil, func(p *Person) bool {
+		p.TaggedAt = firstTagAt.Add(2 * time.Hour)
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written || st.MutationVersion() != verAfterFirst {
+		t.Fatalf("subsequent TaggedAt-only refresh was not decoupled: written=%v ver=%d->%d", written, verAfterFirst, st.MutationVersion())
+	}
+}
+
+func TestDerivedPersonScoreDeadbandAndTierBoundaries(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	baseAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	pid := "chatapp-u-boundary"
+	cid := "chatapp-grp-boundary"
+
+	setChatRel := func(imp string, rel int) {
+		t.Helper()
+		if err := st.PutChat(&Chat{
+			ID:       cid,
+			Source:   "chatapp",
+			SourceID: "grp-boundary",
+			Kind:     "group",
+			Name:     "Boundary Group",
+			People:   []string{pid},
+			Created:  baseAt,
+			LastAt:   baseAt,
+			Tagging:  Tagging{Importance: imp, Relevance: rel, TaggedAt: baseAt},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPerson := func(imp string, rel int) {
+		t.Helper()
+		if err := st.PutPerson(&Person{
+			ID:       pid,
+			Source:   "chatapp",
+			SourceID: "u-boundary",
+			Name:     "Boundary Contact",
+			Chats:    []string{cid},
+			LastSeen: baseAt,
+			Tagging:  Tagging{Importance: imp, Relevance: rel, TaggedAt: baseAt},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Same-tier +9 (45 -> 54) and -9 (45 -> 36) must be skipped.
+	setPerson("P2", 45)
+	setChatRel("P2", 83) // round(83 * 0.65) = 54 (+9)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(time.Minute)); written {
+		t.Fatal("same-tier +9 delta should be skipped")
+	}
+	setChatRel("P2", 55) // round(55 * 0.65) = 36 (-9)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(2*time.Minute)); written {
+		t.Fatal("same-tier -9 delta should be skipped")
+	}
+
+	// Same-tier +10 (45 -> 55) must persist.
+	setChatRel("P2", 85) // round(85 * 0.65) = 55 (+10)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(3*time.Minute)); !written {
+		t.Fatal("same-tier +10 delta should persist")
+	}
+	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 55 {
+		t.Fatalf("same-tier +10 unexpected person: %+v", p)
+	}
+
+	// Same-tier -10 (45 -> 35) must persist.
+	setPerson("P2", 45)
+	setChatRel("P2", 54) // round(54 * 0.65) = 35 (-10)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(4*time.Minute)); !written {
+		t.Fatal("same-tier -10 delta should persist")
+	}
+	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 35 {
+		t.Fatalf("same-tier -10 unexpected person: %+v", p)
+	}
+
+	// Cross-tier P3/29 -> P2/30 (delta 1) must persist.
+	setPerson("P3", 29)
+	setChatRel("P2", 46) // round(46 * 0.65) = 30 (P2)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(5*time.Minute)); !written {
+		t.Fatal("cross-tier 29->30 (P3->P2) should persist")
+	}
+	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 30 {
+		t.Fatalf("cross-tier 29->30 unexpected person: %+v", p)
+	}
+
+	// Cross-tier P2/59 -> P1/60 (delta 1) must persist.
+	setPerson("P2", 59)
+	setChatRel("P1", 92) // round(92 * 0.65) = 60 (P1)
+	if written := e.syncDerivedPersonScore(pid, baseAt.Add(6*time.Minute)); !written {
+		t.Fatal("cross-tier 59->60 (P2->P1) should persist")
+	}
+	if p, _ := st.Person(pid); p.Importance != "P1" || p.Relevance != 60 {
+		t.Fatalf("cross-tier 59->60 unexpected person: %+v", p)
+	}
+}
+
+func TestSaveArchivedGroupRenameManualOverrideAndProfileEdgeCases(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	baseAt := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	pid := "chatapp-u-edge"
+	cid := "chatapp-grp-edge"
+
+	// Start with an empty group name on disk and an existing member summary.md.
+	group := &Chat{
+		ID:       cid,
+		Source:   "chatapp",
+		SourceID: "grp-edge",
+		Kind:     "group",
+		Name:     "",
+		People:   []string{pid},
+		Created:  baseAt,
+		LastAt:   baseAt,
+	}
+	if err := st.PutChat(group); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID:       pid,
+		Source:   "chatapp",
+		SourceID: "u-edge",
+		Name:     "Edge Contact",
+		Chats:    []string{cid},
+		LastSeen: baseAt,
+		Tagging:  Tagging{Importance: "P2", Relevance: 45, TaggedAt: baseAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	// Filling an initially empty group name via saveArchived must refresh member summary.md.
+	group.Name = "Initial Named Group"
+	if err := e.saveArchived(group, "cur-1", 1, baseAt.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(st.Summary(KindPerson, pid), "Initial Named Group") {
+		t.Fatalf("summary.md did not reflect initial group name fill: %s", st.Summary(KindPerson, pid))
+	}
+
+	// Renaming the group via saveArchived must refresh member summary.md again.
+	group.Name = "Renamed Operations Group"
+	if err := e.saveArchived(group, "cur-2", 1, baseAt.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(st.Summary(KindPerson, pid), "Renamed Operations Group") {
+		t.Fatalf("summary.md did not reflect renamed group: %s", st.Summary(KindPerson, pid))
+	}
+
+	// manual=true bypasses decouplePersonTimestamps and persists timestamp-only changes.
+	manualAt := baseAt.Add(30 * time.Minute)
+	verBefore := st.MutationVersion()
+	_, written, err := st.updatePerson(pid, true, nil, func(p *Person) bool {
+		p.TaggedAt = manualAt
+		p.LastSeen = manualAt
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !written || st.MutationVersion() <= verBefore {
+		t.Fatalf("manual=true did not bypass timestamp decoupling: written=%v ver=%d->%d", written, verBefore, st.MutationVersion())
+	}
+	if got, _ := st.Person(pid); !got.TaggedAt.Equal(manualAt) || !got.LastSeen.Equal(manualAt) {
+		t.Fatalf("manual=true timestamps not persisted: %+v", got)
+	}
+
+	// Dirty raw profiles.json on disk (extra whitespace/newlines) must self-heal rather than skip as equal.
+	dirtyRaw, err := json.Marshal(map[string]storedProfile{
+		"ext:clean": {
+			Profile: PersonProfile{
+				Facts: []ProfileItem{{Text: "Owns   release\nnotes", Sources: []string{"chats/dm-a"}}},
+			},
+			At: baseAt,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profPath := st.path(KindPerson, pid, profilesFile)
+	if err := os.WriteFile(profPath, dirtyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verDirty := st.MutationVersion()
+	if _, err := st.putProfile(pid, "ext:clean", &PersonProfile{
+		Facts: []ProfileItem{{Text: "Owns release notes", Sources: []string{"chats/dm-a"}}},
+	}, baseAt.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if st.MutationVersion() <= verDirty {
+		t.Fatalf("dirty raw profile did not self-heal on putProfile: ver=%d->%d", verDirty, st.MutationVersion())
+	}
+	healed := st.profiles(pid)
+	if got := healed["ext:clean"].Profile.Facts[0].Text; got != "Owns release notes" {
+		t.Fatalf("dirty raw profile text was not normalized: %q", got)
+	}
+
+	// Passing an empty profile clears the writer entry and advances MutationVersion.
+	verClear := st.MutationVersion()
+	if _, err := st.putProfile(pid, "ext:clean", &PersonProfile{}, baseAt.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if st.MutationVersion() <= verClear {
+		t.Fatalf("empty putProfile did not clear writer or bump MutationVersion: ver=%d->%d", verClear, st.MutationVersion())
+	}
+	if _, exists := st.profiles(pid)["ext:clean"]; exists {
+		t.Fatal("empty putProfile left writer profile behind")
 	}
 }

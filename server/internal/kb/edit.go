@@ -283,13 +283,17 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	return changed && err == nil, err
 }
 
-// decouplePersonTimestamps preserves current tagged_at and sub-interval last_seen when no substantive person field
-// changed. If any other field differs, the incoming timestamps are kept untouched.
+// decouplePersonTimestamps preserves current non-zero tagged_at and sub-interval last_seen when no substantive person
+// field changed. A zero tagged_at on disk is never decoupled so first-time tagging persists. If any other field
+// differs, the incoming timestamps are kept untouched.
 func decouplePersonTimestamps(current, incoming map[string]json.RawMessage, before []byte) {
 	savedTagged, restoreTagged := incoming["tagged_at"], false
-	if current["tagged_at"] != nil && incoming["tagged_at"] != nil {
-		incoming["tagged_at"] = current["tagged_at"]
-		restoreTagged = true
+	if curRaw, incRaw := current["tagged_at"], incoming["tagged_at"]; curRaw != nil && incRaw != nil {
+		var curTagged time.Time
+		if json.Unmarshal(curRaw, &curTagged) == nil && !curTagged.IsZero() {
+			incoming["tagged_at"] = curRaw
+			restoreTagged = true
+		}
 	}
 	savedSeen, restoreSeen := incoming["last_seen"], false
 	if curRaw, incRaw := current["last_seen"], incoming["last_seen"]; curRaw != nil && incRaw != nil {

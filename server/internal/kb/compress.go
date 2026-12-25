@@ -444,6 +444,10 @@ func absInt(x int) int {
 	return x
 }
 
+func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
+	return p.Importance != imp || p.TaggedAt.IsZero() || absInt(p.Relevance-rel) >= derivedPersonRelevanceMinDelta
+}
+
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
 // and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
 func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
@@ -455,7 +459,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 		if !ok || fromDirect {
 			return false
 		}
-		if p.Importance == imp && !p.TaggedAt.IsZero() && absInt(p.Relevance-rel) < derivedPersonRelevanceMinDelta {
+		if !shouldUpdateDerivedPersonScore(p, imp, rel) {
 			return false
 		}
 		p.Importance, p.Relevance, p.TaggedAt = imp, rel, now
