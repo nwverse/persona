@@ -267,6 +267,16 @@ export interface TaskSummary {
   effective_direction_id?: ConversationID;
   /** The label of effective_direction_id from the owner's direction settings; absent when no label is known. */
   effective_direction_name?: string;
+  /**
+   * The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+   * from an older manager.
+   */
+  origin?: ConversationID;
+  /**
+   * The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+   * manager.
+   */
+  supervisor?: ConversationID;
   /** Whether the task currently has an open ask awaiting the owner. */
   ask_pending?: boolean;
   /**

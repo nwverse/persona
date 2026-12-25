@@ -37,6 +37,14 @@ func (p WorkspaceMergeProof) CanonicalDelivery() bool {
 	if !p.Valid() {
 		return false
 	}
+	if IsCustomProvider(p.Repository.Provider) {
+		// Node and extension providers own their URL layout; the hub cannot
+		// infer the change number from the path (docs/extensions/repository-providers.md).
+		// Valid already enforced strict repository containment and URL
+		// structure. The exact stored link and number are matched against the
+		// delivery repository set in ConfirmedWorkspaceDeliveryMerge.
+		return true
+	}
 	link, err := NormalizeLink(p.Repository, LinkInput{URL: p.PRURL})
 	return err == nil && link.Kind == "pull_request" && link.CanonicalURL == p.PRURL && LinkNumber(link.Number)
 }

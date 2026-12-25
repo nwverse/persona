@@ -644,20 +644,32 @@ func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLa
 // one read. An unavailable segment on another machine must prevent pruning,
 // but must not suppress a complete report from this machine after reconnect.
 func (d *logicalDevices) ReadSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool, segments SegmentGenerations) (list []proto.Session, found, complete, sourceComplete bool, err error) {
+	list, found, complete, _, sourceComplete, err = d.ReadSessionsSnapshotState(dst, machine, useLastGood, segments)
+	return list, found, complete, sourceComplete, err
+}
+
+// ReadSessionsSnapshotState extends ReadSessionsSnapshot with sourceListed,
+// reporting whether machine's own current live connection supplied the snapshot.
+func (d *logicalDevices) ReadSessionsSnapshotState(dst []proto.Session, machine string, useLastGood bool, segments SegmentGenerations) (list []proto.Session, found, complete, sourceListed, sourceComplete bool, err error) {
 	rows, index, err := d.s.ReadLogicalIndex(useLastGood, useLastGood)
 	if err != nil {
-		return nil, false, false, false, err
+		return nil, false, false, false, false, err
 	}
-	list, found, complete, sourceComplete = d.projectSessions(dst, machine, rows, index, segments)
-	return list, found, complete, sourceComplete, nil
+	list, found, complete, sourceListed, sourceComplete = d.projectSessionsState(dst, machine, rows, index, segments)
+	return list, found, complete, sourceListed, sourceComplete, nil
 }
 
 func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool) {
-	out, known, complete := dst, false, true
+	out, known, complete, _, sourceComplete := d.projectSessionsState(dst, machine, rows, index, segments)
+	return out, known, complete, sourceComplete
+}
+
+func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
-		physical, known, complete = fleetinventory.SnapshotDeviceSessions(d.Devices, dst, machine)
+		physical, known, listed, complete = fleetinventory.SnapshotDeviceSessionsState(d.Devices, dst, machine)
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.
 		out = physical[:len(dst)]
 		aliases := d.s.w.PhysicalAliases(machine)
@@ -672,11 +684,15 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		clear(physical[len(out):])
 	} else if d.Devices.Has(machine) {
 		known = true
-		if _, _, ok := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, d.Devices.Canonical(machine)); !ok {
+		_, _, okListed, okComplete := fleetinventory.SnapshotDeviceSessionsState(d.Devices, nil, d.Devices.Canonical(machine))
+		if !okListed {
+			listed = false
+		}
+		if !okComplete {
 			complete = false
 		}
 	}
-	sourceComplete := complete
+	sourceListed, sourceComplete := listed, complete
 	start := len(out)
 	checkedMachines := map[string]bool{machine: true}
 	for i := range rows {
@@ -712,7 +728,7 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 	if len(out) > beforeRecent {
 		known = true
 	}
-	return out, known, complete, sourceComplete
+	return out, known, complete, sourceListed, sourceComplete
 }
 
 func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {

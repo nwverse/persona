@@ -80,8 +80,8 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		}
 		// Preserve a carried Claude tier on an unnamed status-line drop across repeated refreshes and CLI sample
 		// expiry while its active plan window still identifies the same account.
-		if IsClaudeStatusKey(k) && hadPrev && previous.Details == nil && a.Details == nil &&
-			a.Plan == "" && previous.Plan != "" && SameClaudeNodeAccount(previous, a) {
+		if isClaudeStatusKey(k) && hadPrev && previous.Details == nil && a.Details == nil &&
+			a.Plan == "" && previous.Plan != "" && sameClaudeNodeAccount(previous, a) {
 			a.Plan = previous.Plan
 			if a.Name == "" || a.Name == "Claude" {
 				a.Name = ClaudeAccountName(previous.Plan)
@@ -92,8 +92,8 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		}
 		out[k] = a
 	}
-	BoundLocalUsageFiles(out)
-	CarryClaudeCLIPlansToStatus(out)
+	boundLocalUsageFiles(out)
+	carryClaudeCLIPlansToStatus(out)
 	return out
 }
 
@@ -101,7 +101,7 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 // passed map's accounts through the dedupe steps (the node passes a cloned map). now is the
 // clock used for freshness decisions so callers can inject a controlled time.
 func FormatSnapshot(view map[string]proto.UsageNodeAccount, at, now time.Time) proto.UsageSnapshot {
-	DedupeClaudeUsage(view, now)
+	dedupeClaudeUsage(view, now)
 	DedupeAgyUsage(view)
 	keys := make([]string, 0, len(view))
 	for k := range view {

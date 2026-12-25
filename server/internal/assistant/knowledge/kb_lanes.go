@@ -154,13 +154,11 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	indexed := &kbIndexRuns{}                    // the index lane's bookkeeping (only that lane touches it)
 	topics := &kbScans{}                         // the topics lane's (only that lane touches it; the organize lane reads settled)
 	organized := &kbOrganizeRuns{topics: topics} // the organize lane's (only that lane touches it)
-	compression := &kbCompressionScans{}
-	projects := &kbProjectScans{}
+	maintenance := &kbScanMaintenance{}
 	lanes := []*Lane{
 		&Lane{name: "archive", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
 		&Lane{name: "chat-compression", heavy: true, run: func(ctx context.Context, e *kb.Engine) {
-			c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, compression) })
-			c.kbProjectUpkeep(ctx, e, projects)
+			c.kbMaintainScans(ctx, e, maintenance)
 		}},
 		&Lane{name: "topics", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbTopicsLane(ctx, e, topics) }},
 		// The daily tidy of the topics' subtopics and tree, a Labs trial (kb_organize.go): beside topics, as both write topics/.
@@ -181,6 +179,25 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane())
 	}
 	return newKBLanes(lanes...)
+}
+
+// The scan lane owns its throttle clock. Sharing the archive clock would let
+// one lane consume the other lane's maintenance interval.
+type kbScanMaintenance struct {
+	last        time.Time
+	compression kbCompressionScans
+	projects    kbProjectScans
+}
+
+func (c *Component) kbMaintainScans(ctx context.Context, e *kb.Engine, scans *kbScanMaintenance) {
+	policy, _ := parseKBArchiveMaintenance(os.Getenv(kbArchiveMaintenanceEnv)) // archive lane logs invalid settings
+	now := time.Now()
+	if policy.paused || (policy.interval > 0 && now.Sub(scans.last) < policy.interval) {
+		return
+	}
+	scans.last = now
+	c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, &scans.compression) })
+	c.kbProjectUpkeep(ctx, e, &scans.projects)
 }
 
 type kbCompressionScans struct {

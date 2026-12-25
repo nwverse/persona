@@ -47,6 +47,7 @@ const (
 // record is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type record struct {
+	Group         bool   `json:"group,omitempty"`
 	Key           string `json:"key"`
 	ChatID        string `json:"chat_id"`
 	SenderID      string `json:"sender_id"`
@@ -160,6 +161,14 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	// the new topic the answer starts.
 	threadRoot := guestTopicRoot(requestID, turn.TopicRoot)
 	k := key(senderID, chatID)
+	if turn.Group {
+		if turn.TopicRoot == "" || threadRoot != turn.TopicRoot || turn.WorkspaceRevision != "" || turn.FullSession {
+			return errors.New("invalid group guest turn")
+		}
+		// JSON tuple keys cannot collide across roots or with legacy sender/chat keys.
+		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
+		k = "group:" + hash(string(tuple))
+	}
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
@@ -220,7 +229,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if sessionGone || needsFreshRecord(rec, machine, idleHours, turn, fullSession, unrestricted) {
 		// Changing between isolated guest, read-only tier, workspace grant, and full Persona session,
 		// or finding the bound session archived, deleted, or missing on the machine, starts fresh.
-		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
+		rec = &record{Group: turn.Group, Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
 		b.records[k] = rec
 	}
 	isNew := rec.SessionID == "" || rec.MachineID == ""
@@ -291,7 +300,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 			return tellRefusal(ctx, h, turn, session, refErr)
 		}
-		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
+		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Group: turn.Group, Owner: h.Owner(ctx),
 			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
 			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, Projects: ref.projects,
 			Memories: ref.memories, Published: ref.published, OwnerNote: ownerNote,
@@ -446,7 +455,10 @@ func (s *Service) UnrestrictedSession(ctx context.Context, session string) bool 
 }
 
 func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
-	return s.unrestricted != nil && s.unrestricted(ctx)
+	s.policyMu.RLock()
+	policy := s.unrestricted
+	s.policyMu.RUnlock()
+	return policy != nil && policy(ctx)
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {

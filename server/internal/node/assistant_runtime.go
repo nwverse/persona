@@ -742,7 +742,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if localAgy && startedNew {
 			n.observeAgyCompactionsLocked(id, true)
 		}
-		awaitList(n.notifySessionsSoon())
+		nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 		return id, nil
 	}
 	if isAgy && id != "" && !noOwnerData && !originChanged {
@@ -1078,7 +1078,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// again, as after Persona's own compaction.
 		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
-	awaitList(n.notifySessionsSoon()) // as a Claude conversation's send: not the whole list's time
+	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait) // as a Claude conversation's send: not the whole list's time
 	return id, nil
 }
 

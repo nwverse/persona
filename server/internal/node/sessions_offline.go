@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -77,7 +78,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 			}
 		}
 		for id := range desktop.Earlier {
-			if _, has := desktop.Visible[id]; !has && wentOn(desktop.Earlier[id], nil) {
+			if _, has := desktop.Visible[id]; !has && claudedesktop.WentOn(desktop.Earlier[id], nil) {
 				archived[id] = true
 			}
 		}
@@ -318,8 +319,8 @@ func (n *Node) scanOffline() []proto.Session {
 	slices.SortStableFunc(cands, func(a, b cand) int {
 		return cmp.Or(b.st.ModTime().Compare(a.st.ModTime()), cmp.Compare(a.path, b.path))
 	})
-	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: maxDesktopOffline,
-		desktopFolded: maxDesktopFolded, spaceOnes: maxSpaceOffline}
+	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: claudedesktop.MaxOffline,
+		desktopFolded: claudedesktop.MaxFolded, spaceOnes: maxSpaceOffline}
 	var counted, ownedCounted [len(limit)]int
 	listed := map[string]bool{}
 	shown := map[string]bool{} // what the desktop app's rules look at: rows are left out before they are counted

@@ -77,6 +77,7 @@ DOMAINS = [
     "page_counts_mock",  # A paged session read with its counts, MOCK_PAGE_COUNTS
     "space_order_mock",  # the Agents list's space order from the hub (#19276), MOCK_SPACE_ORDER
     "orca_workers_mock",  # Orca workers folded into their coordinator's chat as side sessions (#4575), MOCK_ORCA_WORKERS
+    "orca_bots_mock",  # Orca bots in Agents > Bots with their state, question and Home Chat (#41197), MOCK_ORCA_BOTS
     "task_skip_mock",  # One scheduled occurrence, MOCK_SKIP_OCCURRENCE
     "outside_directions_mock",  # conversationless reporting directions (#8236), MOCK_OUTSIDE_DIRECTIONS
     "direction_sessions_mock",  # Move To… and one direction's page (#11516), MOCK_DIRECTION_SESSIONS
@@ -126,6 +127,7 @@ DOMAINS = [
     "reply_translation_mock",  # a reply translated block by block, POST /api/v1/translate/message (#20662), MOCK_REPLY_TRANSLATE
     "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
     "reply_files_mock",  # answers naming files on the computer: pictures as thumbnails, the rest folded (#25541), MOCK_REPLY_FILES
+    "reply_pages_mock",  # answers showing HTML pages, one tall, one gone, one whose computer is away (#41216), MOCK_REPLY_PAGES
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
     "agent_autoname_mock",  # Auto Rename on request (POST …/autoname, GET /mock/agent-autoname), MOCK_AGENT_AUTONAME (#32843)
     "schedule_outcomes_mock",  # scheduled runs in every phase from the start (#31885, #32067), MOCK_SCHEDULE_OUTCOMES

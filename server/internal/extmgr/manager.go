@@ -253,6 +253,9 @@ type Manager struct {
 
 	opts Options
 	cfg  *Config
+	// healthClaimFreeBytes is a test seam for server-side disk-capacity measurement. Production uses the manager data
+	// directory and never trusts client-supplied available_bytes.
+	healthClaimFreeBytes func() (int64, error)
 	// larkxPeerUser overrides the direct-chat peer lookup used by the
 	// same-source send guard; nil uses the concrete *db.DB inbox projection.
 	larkxPeerUser func(ctx context.Context, chatID string) (string, bool, error)

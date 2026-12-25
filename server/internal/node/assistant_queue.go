@@ -45,15 +45,12 @@ type assistantInput struct {
 	skillOwner  string // whose skills text picks from (withSkillOwner), "" when it picks none
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
-	urgent    bool
-	back      bool                    // taken back before it started (stopForRewind)
-	turn      runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
-	recoverID string                  // the app's original delivery ID for an ordinary TUI input
+	urgent bool
+	back   bool                    // taken back before it started (stopForRewind)
+	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	// recoverID: the app's original delivery ID for an ordinary TUI input
+	recoverID string
 }
-
-// assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
-// or one that started it before saying anything) is remembered; one it queued is kept until it says more.
-const assistantInputKeep = time.Minute
 
 // writeInput writes in as a user message with a new id and remembers it until Claude says what became of it. It is
 // remembered before it is written: Claude Code says it queued it within a millisecond (measured on 2.1.322), and the
@@ -76,7 +73,7 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 		} // else it goes in untracked, and its receipt stays unconfirmed
 	}
 	p.mu.Lock()
-	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > assistantInputKeep })
+	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > nodeassistant.InputKeep })
 	p.written = append(p.written, in)
 	p.mu.Unlock()
 	if err := p.write(line); err != nil {
@@ -149,15 +146,6 @@ func (p *assistantProc) queuedLocked() []assistantInput {
 // W122QueueText projects the displayed text of one queued input.
 func (w assistantInput) W122QueueText() string { return w.text }
 
-// queuedTexts are the words the queue strip shows: what the user wrote ("" for photos alone, which the apps label).
-func queuedTexts(q []assistantInput) []string {
-	return nodeassistant.W122QueueTexts(q)
-}
-
-// assistantQueueEdit is the answer to an edit: the messages that were queued (the one taken back is the app's to put in
-// its composer) and their images.
-type assistantQueueEdit = proto.QueueEdit
-
 // assistantQueueProc is the claude running conversation id, or a refusal saying why its queue can't be changed.
 func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 	n.mu.Lock()
@@ -177,7 +165,7 @@ func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 // their order the others are cancelled; otherwise everything from the first moved one on is cancelled and the kept
 // ones are written again in the new order. A message taken in meanwhile can't be cancelled: it is not written again,
 // and when it was one to take out the answer is a refusal (it went to Persona).
-func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (assistantQueueEdit, error) {
+func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (proto.QueueEdit, error) {
 	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep)
 }
 

@@ -511,16 +511,14 @@ type spaceOrderedPage = sessioncache.SpaceOrderedPage
 // no key are no; the key repeated or another value is invalid_query.
 func spaceOrderAsked(q url.Values) (bool, error) {
 	return sessioncache.ParseSpaceOrderAsked(q)
-} // keepSpaces keeps machine's spaces as its manager told them with its list, and says whether they changed.
-func (h *Hub) keepSpaces(machine string, spaces []assistantwire.FleetSpace) bool {
+}
+
+func (h *Hub) keepFleetMetadata(machine string, incoming, kept []proto.Session, muted []string, spaces []assistantwire.FleetSpace, incomplete bool) bool {
 	f := &h.reported
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	changed := !slices.Equal(f.spaces[machine], spaces)
-	if f.spaces == nil {
-		f.spaces = map[string][]assistantwire.FleetSpace{}
-	}
-	f.spaces[machine] = spaces // none from an older manager, or when nothing there runs
+	var changed bool
+	f.muted, f.spaces, changed = sessioncache.KeepFleetMetadata(f.muted, f.spaces, machine, incoming, kept, muted, spaces, incomplete)
 	return changed
 }
 

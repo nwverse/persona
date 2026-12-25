@@ -573,9 +573,12 @@ func (c *Component) loop(ctx context.Context) {
 
 // Rounds is when the archive lane last did what it does less often than every run (only that lane touches it).
 type Rounds struct {
-	items, prune time.Time
-	lark         time.Time // the Lark minutes and documents import (kb_lark.go)
-	tagMore      bool      // item tagging stopped at its cap with untagged items left
+	items, prune       time.Time
+	lark               time.Time // the Lark minutes and documents import (kb_lark.go)
+	tagMore            bool      // item tagging stopped at its cap with untagged items left
+	maintenanceAt      time.Time // when non-urgent archive maintenance last ran (kb_archive_maintenance.go)
+	maintenanceMode    string    // last logged PERSONA_KB_ARCHIVE_MAINTENANCE mode
+	maintenanceInvalid string    // last logged invalid PERSONA_KB_ARCHIVE_MAINTENANCE value
 }
 
 // kbScans is when a lane's steps that look at every chat or project last ran, and whether they stopped at a cap with
@@ -694,8 +697,19 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return // read a moment ago (kbPrepare); the next round tries again
 	}
 	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
-	s.kbStartupPasses(ctx, e)
+	runMaintenance := s.kbArchiveMaintenanceAllowed(r, time.Now())
+	if runMaintenance {
+		s.kbStartupPasses(ctx, e)
+	}
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
+	if !runMaintenance {
+		s.guarded(ctx, func() {
+			s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
+			s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
+		})
+		s.guarded(ctx, func() { s.PostsUpkeep(e, false) })
+		return
+	}
 	// The chat compression and project scan steps moved to the dedicated chat-compression lane (kb_lanes.go), where
 	// they share the selected writer and the kbHeavyScan heavy-disk lock.
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may

@@ -131,9 +131,11 @@ func (f *File) history() string {
 	if f.lines == 0 {
 		return "" // nothing read yet: no identity to compare
 	}
-	version := ".items2" // Re-read Codex pages whose user replies omitted the quoted question.
+	// Raised to have the clients read their pages again, which hold an Orca chat's context, runs and mail as the owner's
+	// messages (orca.go).
+	version := ".items4"
 	if !f.meta.Codex {
-		version = ".items6" // Reload Claude folds whose latest command description was omitted.
+		version = ".items8"
 	}
 	return fmt.Sprintf("%x.%08x.%d", f.ino, f.firstHash, f.gen) + version + f.branchToken()
 }
@@ -487,8 +489,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 	}
 	path := f.Path
 	ref, reread := f.refs[it.Seq]
-	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex,
-		agentCalls: maps.Clone(f.meta.agentCalls), taskCalls: maps.Clone(f.meta.taskCalls)}
+	scratch := f.scratchMeta()
 	f.mu.Unlock()
 	if !found {
 		if proto.PositionalItemID(id) {

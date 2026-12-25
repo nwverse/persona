@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -553,7 +554,7 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen uint64, started pro
 	if onAccepted != nil {
 		onAccepted(&s)
 	}
-	awaitList(n.publishSessionsSoon())
+	nodeassistant.AwaitList(n.publishSessionsSoon(), listPushWait)
 	return &s, nil
 }
 

@@ -295,6 +295,8 @@ type Store struct {
 	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
 	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
 	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
+	receiptsCache           receiptCache     // bounded two-layer .receipts.json/.receipts.log cache (archive_cache.go)
+	ledgerCache             ledgerCache      // bounded two-layer retention.json/.retention.log cache (archive_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -436,6 +438,8 @@ func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
 func (s *Store) configureCacheLimits() {
 	s.meta.configureFromEnv()
 	s.itemMeta.configureFromEnv()
+	s.receiptsCache.configureFromEnv()
+	s.ledgerCache.configureFromEnv()
 	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
 	s.projectList.budget = &s.entryBudget
 	s.peopleList.budget = &s.entryBudget
