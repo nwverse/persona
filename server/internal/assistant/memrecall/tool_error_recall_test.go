@@ -61,7 +61,18 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 			t.Fatalf("duplicate (session, item) was not suppressed: %+v", second)
 		}
 
-		// A fresh session still receives the antidote once.
+		// A fresh session still receives the antidote once with empty exclude_ids.
+		caller.handle = func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+			if len(p.ExcludeIds) != 0 {
+				t.Fatalf("fresh session should not carry prior session exclude_ids: %+v", p.ExcludeIds)
+			}
+			return wire.MemoryRecallResult{
+				Items: []wire.MemoryRecallItem{
+					{ID: "pitfall-git-1", DoInstead: "Pass -C <repo-root>.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindToolPitfall},
+				},
+				TotalBytes: 32,
+			}, nil
+		}
 		otherIn := memrecall.NewToolErrorInput(true, "sess-other", "cli:git", "fatal_not_a_git_repository", workOwn)
 		other := memrecall.ExecuteToolErrorRecall(t.Context(), caller, ledger, otherIn)
 		if other.ItemID != "pitfall-git-1" || other.Antidote == "" {
