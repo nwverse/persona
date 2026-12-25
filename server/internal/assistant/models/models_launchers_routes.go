@@ -137,6 +137,17 @@ func (c *Component) LauncherRoutes() {
 			apierr.WriteJSON(w, map[string]any{"launcher": v})
 			return
 		}
+		if machine != "" {
+			d, hasDev := c.host.Device(ctx, machine)
+			c.models.ZshrcMu.Lock()
+			syncState := c.models.ZshrcSync[machine]
+			c.models.ZshrcMu.Unlock()
+			if (hasDev && !d.Online) || syncState.State == "offline" ||
+				(syncState.Error != "" && IsLauncherQueryReconnecting(errors.New(syncState.Error))) {
+				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting))
+				return
+			}
+		}
 		apierr.Write(w, http.StatusNotFound, errors.New("no such launcher"))
 	})
 	c.host.Handle("POST /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
@@ -699,6 +710,10 @@ func (c *Component) MachineLauncherRoutes() {
 			})
 		}
 		if err != nil {
+			if IsLauncherQueryReconnecting(err) {
+				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, mid), err))
+				return
+			}
 			apierr.Call(w, err)
 			return
 		}
@@ -942,6 +957,10 @@ func writeLauncherModelsErr(w http.ResponseWriter, err error) {
 			apierr.WriteBody(w, http.StatusBadGateway, body)
 			return
 		}
+	}
+	if IsLauncherQueryReconnecting(err) {
+		apierr.Call(w, ReconnectingLauncherError(err))
+		return
 	}
 	apierr.Call(w, err)
 }

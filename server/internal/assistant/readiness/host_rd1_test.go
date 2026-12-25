@@ -70,6 +70,8 @@ type hubRD1 struct {
 	sessions map[string][]proto.Session
 	// The nodes: launchers.list's answer (nil: the list fails), a machine's own list over it, and every call made.
 	launcherList []proto.Launcher
+	launcherErr  error
+	launcherRaw  json.RawMessage
 	zshrc        map[string][]proto.Launcher
 	calls        []assistantwire.DeviceCall
 	// checked are the launchers.check calls asked for, by "machine/launcher".
@@ -218,6 +220,12 @@ func (f *hubRD1) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (js
 		turn := a["assistant_turn"] == true && launcherAgentRD1(name) == "claude"
 		return json.Marshal(proto.LauncherCheck{OK: true, Agent: launcherAgentRD1(name), Model: "m", Answer: "ok", AssistantTurn: turn})
 	case assistantwire.DeviceLaunchersList:
+		if f.launcherErr != nil {
+			return nil, f.launcherErr
+		}
+		if f.launcherRaw != nil {
+			return f.launcherRaw, nil
+		}
 		if l, ok := f.zshrc[p.Device]; ok {
 			return json.Marshal(map[string]any{"launchers": l})
 		}

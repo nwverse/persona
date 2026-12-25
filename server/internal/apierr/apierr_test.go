@@ -1243,3 +1243,55 @@ func TestTerminalUnsupportedCall(t *testing.T) {
 		t.Fatalf("terminal refusal: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestCallStatusNodeDisconnectCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "node_closed maps to 502 instead of 409",
+			err:        &rpc.Error{Code: "node_closed", Message: "connection closed"},
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "node_closed",
+		},
+		{
+			name:       "machine_offline maps to 503 instead of 409",
+			err:        &rpc.Error{Code: "machine_offline", Message: "machine offline"},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "machine_offline",
+		},
+		{
+			name:       "no_device maps to 503 instead of 409",
+			err:        &rpc.Error{Code: "no_device", Message: "no device"},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "no_device",
+		},
+		{
+			name:       "node_reconnecting maps to 503 without connect_model action",
+			err:        OnMachine(&rpc.Error{Code: "node_reconnecting", Message: "reconnecting", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, "node-alpha"),
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "node_reconnecting",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Call(langWriter{rec, i18n.En}, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["code"] != tc.wantCode {
+				t.Fatalf("code = %v, want %q (body: %v)", body["code"], tc.wantCode, body)
+			}
+			if body["action"] == "connect_model" {
+				t.Fatalf("disconnect error must never emit connect_model action: %v", body)
+			}
+		})
+	}
+}

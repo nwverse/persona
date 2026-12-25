@@ -733,11 +733,12 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 		}
 		return err
 	}
-	fit, refusal := c.MainChatFit(ctx, machine, name)
-	switch fit {
+	r := c.MainChatFitState(ctx, machine, name, false)
+	switch r.Fit {
 	case MainChatFits:
 		return nil
 	case MainChatRefused:
+		refusal := r.refusal
 		if sending || LocalNodeRefused(refusal) {
 			return refusal
 		}
@@ -767,7 +768,13 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 			return c.ownServiceErr(ctx, lang, l, machine)
 		}
 	}
-	d, _ := c.host.Device(ctx, machine)
+	d, hasDev := c.host.Device(ctx, machine)
+	if r.DiscoveryErr != nil && IsLauncherQueryReconnecting(r.DiscoveryErr) {
+		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), r.DiscoveryErr)
+	}
+	if hasDev && !d.Online {
+		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
+	}
 	payload := map[string]any{"delivered": "none", "retryable": false, "launcher": name, "machine_name": d.Name}
 	if avail := c.availableLauncherNames(ctx, machine); len(avail) > 0 {
 		payload["available_launchers"] = avail
@@ -811,6 +818,10 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 			return nil
 		}
 	}
+	d, hasDev := c.host.Device(ctx, machine)
+	if hasDev && !d.Online {
+		return nil // never claim launcher_missing while the node is offline or reconnecting
+	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
@@ -823,8 +834,10 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	if _, readable := c.LaunchersHere(cctx, machine); !readable {
 		return nil // the hub-added built-in and managed launchers alone are no proof the node read its shell
 	}
+	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
+		return nil
+	}
 	avail := availablePickerLauncherNames(cctx, c, machine, picker, assistantOnly)
-	d, _ := c.host.Device(ctx, machine)
 	payload := map[string]any{
 		"delivered":           "none",
 		"retryable":           false,

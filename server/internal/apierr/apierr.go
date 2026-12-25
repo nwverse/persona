@@ -329,9 +329,9 @@ func callStatus(err error) int {
 				status = http.StatusNotFound
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
-			case "internal", "node_unreachable", "timeout", "delivery_unknown":
+			case "internal", "node_unreachable", "node_closed", "timeout", "delivery_unknown":
 				status = http.StatusBadGateway
-			case "node_reconnecting", proto.CodeTerminalNotReady, proto.CodeNodeUpdating: // reconnecting, the new tab would not take the start command, or a read while the computer updates: nothing ran
+			case "node_reconnecting", "machine_offline", "no_device", proto.CodeTerminalNotReady, proto.CodeNodeUpdating: // reconnecting, offline, the new tab would not take the start command, or a read while the computer updates: nothing ran
 				status = http.StatusServiceUnavailable
 			case "deadline":
 				status = http.StatusGatewayTimeout
