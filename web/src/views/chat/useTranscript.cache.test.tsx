@@ -1280,6 +1280,62 @@ describe("stale-while-revalidate freshness", () => {
       expect(shown.savedCopyAt).toBeUndefined();
     });
 
+    describe("a replay split into frames", () => {
+      const frame = (patch: Partial<ItemsEvent>) => push({ clear_floor_seq: 0, history: "v2", backlog: true, ...patch });
+      const first = { items: [item("r1", 21, "R1", "user"), item("r2", 22)], from_seq: 20, to_seq: 22, has_more: true, batch_more: true };
+      const middle = { items: [item("r3", 23)], from_seq: 22, to_seq: 23, batch_more: true };
+      const last = { items: [item("r4", 24)], from_seq: 23, to_seq: 24 };
+      const open = async () => {
+        writeFeedCache(scope, cachedAt());
+        render({ rev: 20, updatedAt: later });
+        await fail();
+        expect(shown.savedCopyAt).toBe(stamp);
+      };
+
+      it("keeps the time until its last frame", async () => {
+        await open();
+        frame(first);
+        expect(ids()).toEqual(["r1", "r2"]);
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame(middle);
+        expect(shown.savedCopyAt).toBe(stamp);
+        push({ history: "v2", clear_floor_seq: 0, items: [item("r3", 23, "updated")], from_seq: 23, to_seq: 23 });
+        expect(shown.savedCopyAt).toBe(stamp); // an update of the last item is not the last frame
+        frame(last);
+        expect(ids()).toEqual(["r1", "r2", "r3", "r4"]);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+
+      it("keeps it when the page is reconciled with the one on screen", async () => {
+        vi.useFakeTimers();
+        await import("../../lib/transcript-reconcile");
+        await open();
+        act(() => { void shown.refresh!(); });
+        await answer({ history: "v1", items: [item("q", 20, "Q", "user"), item("r1", 21, "R1", "user"), item("r2", 22)], to_seq: 22, has_more: true, more_after: true }, calls.length - 1);
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame({ ...first, items: [item("q", 20, "Q", "user"), ...first.items], from_seq: 19 });
+        expect(shown.reconcileEpoch).toBeGreaterThan(0);
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame(middle);
+        frame(last);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+
+      it.each([["ends it when the last frame is in already", true], ["waits for the last frame", false]] as const)("taken in place of a read that failed: %s", async (_name, whole) => {
+        await open();
+        push({ history: "v2", clear_floor_seq: 0, items: [], from_seq: 1, to_seq: 1 }); // rewritten: a read is on its way
+        frame(first);
+        frame(middle);
+        if (whole) frame(last);
+        await act(async () => calls.pop()!.reject(new Error("offline")));
+        expect(ids()).toEqual(whole ? ["r1", "r2", "r3", "r4"] : ["r1", "r2", "r3"]);
+        expect(shown.savedCopyAt).toBe(whole ? undefined : stamp);
+        if (!whole) frame(last);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+    });
+
     describe("with older history in IndexedDB", () => {
       let resolveDeep: (page: FeedCache | null) => void = () => {};
       const deep = (patch: Partial<FeedCache> = {}) => cachedAt({

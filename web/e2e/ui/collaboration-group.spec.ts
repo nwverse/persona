@@ -454,7 +454,7 @@ for (const [theme, language, width] of screens) {
     const posts: string[] = [];
     let next: { available: boolean; limit?: string } = { available: true };
     const run: CollabRun = { id: "run-1", group_id: group.id, status: "running", epoch: 1, current_round: 1, causal_hops: 0,
-      policy: { mode: "roundtable", chair_id: "chair" }, roundtable_phase: "feedback_window", started_at: AT, updated_at: AT };
+      policy: { mode: "roundtable", chair_id: "chair", max_no_evidence_rounds: 2 }, roundtable_phase: "feedback_window", started_at: AT, updated_at: AT };
     const member = (id: string, name: string, role: string) => ({ group_id: group.id, participant_id: id, display_name: name,
       kind: "persona_agent", role, binding: { endpoint_kind: "persona_conversation", conversation_id: `c-${id}` }, joined_at: AT });
     const message = (position: number, id: string, name: string, text: string) => ({ id: `m${position}`, group_id: group.id, run_id: run.id,
