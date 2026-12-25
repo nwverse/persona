@@ -49,7 +49,12 @@ export class ChatDirection {
 class FilingUndo {
   target: ChatActionTarget;
   previous: string | null;
-  constructor(target: ChatActionTarget,previous: string | null) {this.target=target; this.previous=previous;}
+  kind: string;
+  archivedRow: ResourceRow | undefined;
+  sidebar: string;
+  constructor(target: ChatActionTarget,previous: string | null) {
+    this.target=target; this.previous=previous; this.kind='move'; this.archivedRow=undefined; this.sidebar='';
+  }
 }
 
 // The Hub owns each write. A held gesture or late response cannot act on another manager's rows.
@@ -285,9 +290,15 @@ export class AllChatActions {
     try {
       await this.write(target,path,'POST',{},() => this.canChangeChat(target),(_result:Record<string,Object>) => {
         archivedOk=true;
+        const archivedRow=target.client.conversations.find((r:ResourceRow) => this.same(target,r));
+        const sidebar=target.client.sidebarConfig;
         target.client.conversations=target.client.conversations.filter((r:ResourceRow) => !this.same(target,r));
         target.client.sidebarConfig=JSON.stringify(removeConversationFromSidebarConfig(Wire.parse(target.client.sidebarConfig), target.session));
-        this.notice='phone_chat_archived'; target.client.refresh().catch(() => {});
+        this.notice='phone_chat_archived';
+        const entry=new FilingUndo(target,null);
+        entry.kind='archive'; entry.archivedRow=archivedRow; entry.sidebar=sidebar;
+        this.undo=entry;
+        target.client.refresh().catch(() => {});
       });
       if (!archivedOk && this.current(target)) {
         target.client.setConversationArchived?.(target.machine,target.session,false);
@@ -392,7 +403,46 @@ export class AllChatActions {
     });
   }
 
-  async undoMove(): Promise<void> { const entry=this.undo; if (entry) await this.file(entry.target,undefined,true); }
+  private async undoArchive(undo: FilingUndo): Promise<boolean> {
+    const target=undo.target;
+    const path='/api/v1/assistant/conversations/'+encodeURIComponent(target.session)+'/unarchive';
+    if (!this.current(target)) {
+      if (this.undo===undo) this.undo=undefined;
+      return false;
+    }
+    if (target.client.operationBlocked(path)) {
+      if (this.undo===undo) this.undo=undefined;
+      this.notice='pending_action'; this.failure=true;
+      return false;
+    }
+    const admit=(): boolean => this.current(target) && !target.client.operationBlocked(path);
+    const ok=await this.write(target,path,'POST',{},admit,(_result:Record<string,Object>) => {
+      const row=undo.archivedRow;
+      if (row && !target.client.conversations.some((item:ResourceRow) => this.same(target,item))) {
+        const data=row.data();
+        data['archived']=false;
+        const restored=ResourceRow.from(data,row.kind);
+        restored.group=row.group; restored.manager=row.manager; restored.machine=row.machine;
+        restored.session=row.session || row.id;
+        target.client.conversations=target.client.conversations.concat([restored]);
+      }
+      if (undo.sidebar) target.client.sidebarConfig=undo.sidebar;
+      target.client.setConversationArchived?.(target.machine,target.session,false);
+      this.notice='unarchived_toast';
+      if (this.undo===undo) this.undo=undefined;
+      target.client.refresh().catch(() => {});
+    });
+    if (!ok && this.undo===undo) this.undo=undefined;
+    return ok;
+  }
+
+  async undoMove(): Promise<boolean> {
+    const entry=this.undo;
+    if (!entry) return false;
+    if (entry.kind==='archive') return await this.undoArchive(entry);
+    await this.file(entry.target,undefined,true);
+    return !this.failure && this.notice==='phone_chat_move_undone';
+  }
 }
 
 /** Captured by each menu, sheet and Undo action. A reconnect creates a different owner. */
