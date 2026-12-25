@@ -213,15 +213,16 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 	// Do not lock the authority row here. An old writer may already hold KEY SHARE while holding a table lock;
 	// waiting for FOR UPDATE before ACCESS EXCLUSIVE trigger DDL would form a lock cycle. The DDL itself serializes
 	// with writes, and Freeze/Claim take the authority lock in their own transactions.
-	for _, table := range healthLaterTables {
-		// The names a build gave them before they were kept out of older builds' count.
-		for _, name := range []string{"health_authority_" + table + "_guard", "health_authority_" + table + "_truncate_guard"} {
-			if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+pgx.Identifier{name}.Sanitize()+` ON `+pgx.Identifier{table}.Sanitize()); err != nil {
-				return err
+	for _, table := range healthLegacyTables {
+		if slices.Contains(healthLaterTables, table) {
+			// The names a build gave them before they were kept out of older builds' count. Dropped here, not ahead of
+			// the loop: the tables are locked in the order every build locks them.
+			for _, name := range []string{"health_authority_" + table + "_guard", "health_authority_" + table + "_truncate_guard"} {
+				if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+pgx.Identifier{name}.Sanitize()+` ON `+pgx.Identifier{table}.Sanitize()); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	for _, table := range healthLegacyTables {
 		name := pgx.Identifier{healthTriggerName(table)}.Sanitize()
 		tableName := pgx.Identifier{table}.Sanitize()
 		if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+name+` ON `+tableName); err != nil {

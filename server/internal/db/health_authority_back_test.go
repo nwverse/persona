@@ -2,6 +2,7 @@ package db
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -33,7 +34,9 @@ func TestAnOlderBuildStartsOnTheGuardsOfThisOne(t *testing.T) {
 	}
 	// A database guarded under the older names, which a build without this rule left, is put right by a start.
 	if _, err := d.pool.Exec(ctx, `CREATE TRIGGER health_authority_health_offline_snapshots_guard
-		BEFORE INSERT OR UPDATE OR DELETE ON health_offline_snapshots FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3()`); err != nil {
+		BEFORE INSERT OR UPDATE OR DELETE ON health_offline_snapshots FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3();
+		CREATE TRIGGER health_authority_health_offline_snapshots_truncate_guard
+		BEFORE TRUNCATE ON health_offline_snapshots FOR EACH STATEMENT EXECUTE FUNCTION health_authority_truncate_guard()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.InstallHealthAuthorityGuards(ctx); err != nil {
@@ -55,8 +58,8 @@ func TestAnOlderBuildStartsOnTheGuardsOfThisOne(t *testing.T) {
 	}
 }
 
-// The names are different, the guard is not: a later table's rows are closed with the others, and a missing or disabled
-// guard stops a start.
+// The names are different, the guard is not: a disabled one stops a start, and a frozen authority closes TRUNCATE. The
+// blocked writes are TestHealthAuthorityAllLegacyWritesBlockedOutsideLegacy's, which has these tables too.
 func TestALaterHealthTableIsGuardedLikeTheOthers(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	enableHealthAuthorityForTest(t, d)
@@ -81,8 +84,8 @@ func TestALaterHealthTableIsGuardedLikeTheOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, table := range healthLaterTables {
-		if _, err := d.pool.Exec(ctx, `TRUNCATE `+pgx.Identifier{table}.Sanitize()); err == nil {
-			t.Errorf("TRUNCATE on %s was not blocked", table)
+		if _, err := d.pool.Exec(ctx, `TRUNCATE `+pgx.Identifier{table}.Sanitize()); err == nil || !strings.Contains(err.Error(), "health legacy TRUNCATE is closed") {
+			t.Errorf("TRUNCATE on %s was not blocked by its guard: %v", table, err)
 		}
 	}
 }
