@@ -24,111 +24,72 @@ import (
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
-// Host is what the models take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly/models.go implements it with the root's narrow ports.
+// Host supplies the assistant services used by model configuration and execution.
+// agents_start.go wires the callbacks consumed by kernel/assembly/models.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
 	platform.Request
 
-	// AdmissionLauncherGroups is Service.admissionLauncherGroups.
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
-	// AgyNodeConfigureCall is Service.agyNodeConfigureCall.
 	AgyNodeConfigureCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
-	// AssistantDefaultLauncher is Service.assistantDefaultLauncher.
 	AssistantDefaultLauncher(ctx context.Context) string
 	// AssistantID is Service.id.
 	AssistantID() string
 	// BotmuxOwnerNodeCall is the botmuxowner component's NodeCall.
 	BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
-	// Canonical is Service.canonical.
 	Canonical(machine string) string
-	// ConversationMachine is Service.conversationMachine.
 	ConversationMachine(ctx context.Context, sid string, machine string) string
-	// RootMachine is Service.rootMachine.
 	RootMachine(sid, machine string) string
-	// SameConversationMachine is Service.sameConversationMachine.
 	SameConversationMachine(sid, a, b string) bool
 	// DeviceLayer is Service.devs.
 	DeviceLayer() DeviceLayer
-	// ExternalScope is Service.externalScope.
 	ExternalScope(ctx context.Context, machine string, sid string) bool
-	// ExternalStartScope is Service.externalStartScope.
 	ExternalStartScope(ctx context.Context, machine string, sid string, pick ModelPick) bool
-	// FleetOn is Service.fleetOn.
 	FleetOn() bool
-	// GatewayPool is Service.gatewayPool.
 	GatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool)
-	// LauncherNow is Service.launcherNow.
 	LauncherNow(ctx context.Context) string
-	// LogicalAdapterPick is Service.logicalAdapterPick.
 	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
-	// LogicalExecutionMachine is Service.logicalExecutionMachine.
 	LogicalExecutionMachine(ctx context.Context, machine string, session string) string
-	// LogicalIndex is Service.logicalIndex.
 	LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	// LogicalLiveTarget is Service.logicalLiveTarget.
 	LogicalLiveTarget(machine string) (string, string, bool)
-	// LogicalPickConversation is Service.logicalPickConversation.
 	LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
-	// LogicalUpdatePick is Service.logicalUpdatePick.
 	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
-	// MachineByName is Service.machineByName.
 	MachineByName(ctx context.Context, id string) (assistantwire.Device, bool)
-	// MachinePending is Service.machinePending.
 	MachinePending(ctx context.Context, machine string) bool
-	// MainMachine is Service.mainMachine.
 	MainMachine(ctx context.Context) string
 	// NameDesktopStart is the naming component's (agentnaming.Component.NameDesktopStart).
 	NameDesktopStart(machine string, started assistantwire.StartedSession)
-	// NewLinkedTodo is Service.newLinkedTodo.
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	// OrcaChatStarts is Service.orcaChats' (the devices'): machine starts a person's New Agents as Orca chats
-	// (orca_chat_default.go); false when the Service has none.
+	// OrcaChatStarts reports whether this machine starts new Agents as Orca chats.
+	// It returns false when the Service has no OrcaChats provider.
 	OrcaChatStarts(ctx context.Context, machine string) bool
-	// PhysicalDeviceLayer is Service.physicalDevices.
+	// PhysicalDeviceLayer returns the underlying devices from logical history.
 	PhysicalDeviceLayer() DeviceLayer
-	// PlacementCandidate is Service.placementCandidate.
 	PlacementCandidate(ctx context.Context, machine string, rank *int)
-	// PlacementHit is Service.placementHit.
 	PlacementHit(ctx context.Context, machine string, key string, args i18n.Args)
-	// PlacementReason is Service.placementReason.
 	PlacementReason(ctx context.Context, key string)
-	// ProfileChanged is Service.ProfileChanged.
 	ProfileChanged(p0 context.Context)
-	// SameMachine is Service.sameMachine.
 	SameMachine(a string, b string) bool
-	// SavedEffectiveLauncher is Service.savedEffectiveLauncher.
 	SavedEffectiveLauncher(ctx context.Context) (string, bool)
-	// SavedLauncher is Service.savedLauncher.
 	SavedLauncher(ctx context.Context) (string, bool)
-	// SecretRefs is Service.refs.
+	// SecretRefs adapts Service.refs for model launchers.
 	SecretRefs() LauncherSecrets
 	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
-	// SettleDelay is Service.settleDelay.
 	SettleDelay(ctx context.Context) time.Duration
-	// SpaceDispatchDefaults is Service.spaceDispatchDefaults.
 	SpaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	// Standalone is Service.standalone.
 	Standalone() bool
-	// StartResolvedFrom is Service.startResolvedFrom.
 	StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	// StartEventWrite is Service.startEventWrite.
 	StartEventWrite(write func())
-	// StoreInstalled is Service.storeInstalled.
 	StoreInstalled() bool
-	// SupervisionPickerLaunchers is Service.supervisionPickerLaunchers.
 	SupervisionPickerLaunchers(list []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []UnavailableLauncher)
 	// TaskModelOn projects an inherited conversation binding onto the task's execution machine.
 	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	// TaskTierCandidates is Service.taskTierCandidates.
 	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
-	// TaskViews is Service.taskViews.
 	TaskViews(ctx context.Context) []assistantwire.TaskView
 
 	// The root's start, fleet and usage-limit rules the models apply as the rest of the assistant does.

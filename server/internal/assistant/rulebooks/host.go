@@ -18,46 +18,41 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Host is what the rulebooks take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts, each the root Service's member it names, narrowed to the values the rulebooks read
-// (docs/server/architecture.md "The assistant root package"). kernel/assembly/rulebooks.go implements it.
+// Host supplies the assistant services used by rulebooks.
+// The implementation lives in kernel/assembly/rulebooks.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 
-	// NodeCall is Service.nodeCall: a call to the node on one of the user's computers, its answer read into out (1
-	// uses).
+	// NodeCall decodes the computer's reply into out.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
-	// Running says whether the assistant runs (Service.Run began), before which no view is pushed (1 uses).
+	// Running reports whether Service.Run has started. Views must wait until then.
 	Running() bool
-	// StoreInstalled is Service.storeInstalled: a bare Service has no settings to read (2 uses).
+	// StoreInstalled is false when the Service has no settings store.
 	StoreInstalled() bool
-	// SavedRulebooks is the setting assistant.rulebooks as saved, unchecked (Service.settings) (1 uses).
+	// SavedRulebooks is the setting assistant.rulebooks as saved, unchecked (Service.settings).
 	SavedRulebooks(ctx context.Context) []assistantwire.RulebookConfig
-	// SavedFactbooks is the setting assistant.factbooks as saved, unchecked (Service.settings) (1 uses).
+	// SavedFactbooks is the setting assistant.factbooks as saved, unchecked (Service.settings).
 	SavedFactbooks(ctx context.Context) []assistantwire.FactbookConfig
-	// SaveRulebooks writes the setting assistant.rulebooks (Service.updateSettings) (1 uses).
+	// SaveRulebooks writes the setting assistant.rulebooks (Service.updateSettings).
 	SaveRulebooks(ctx context.Context, books []assistantwire.RulebookConfig) error
-	// SaveFactbooks writes the setting assistant.factbooks (Service.updateSettings) (1 uses).
+	// SaveFactbooks writes the setting assistant.factbooks (Service.updateSettings).
 	SaveFactbooks(ctx context.Context, books []assistantwire.FactbookConfig) error
-	// SettingsChanged is Service.settingsChanged: what follows a settings write (2 uses).
+	// SettingsChanged follows a settings write.
 	SettingsChanged(ctx context.Context)
-	// OwnMachine is the owner's own computer, the assistant's machine (Service.settings) (2 uses).
+	// OwnMachine is the owner's own computer, the assistant's machine (Service.settings).
 	OwnMachine(ctx context.Context) string
-	// MainConversation is the main conversation's id (Service.settings) (1 uses).
+	// MainConversation is the main conversation's id (Service.settings).
 	MainConversation(ctx context.Context) string
-	// OwnerReader says whether a tool call from conversation session on machine is the owner's own: not a guest's
-	// conversation (Service.guestOf), nor one that writes to other people (isOutwardReader) (1 uses).
+	// OwnerReader excludes guest conversations and those that write to other people.
 	OwnerReader(ctx context.Context, machine string, session string) bool
-	// IsLeader says whether conversation id is a direction's leader: Service.supervisionRoleOf(ctx, id).IsLeader(), its
-	// supervision role, not the settings' leaders list Service.isLeader reads (2 uses).
+	// IsLeader checks the supervision role, independent of the leaders listed in settings.
 	IsLeader(ctx context.Context, id string) bool
-	// DirectionProject is the project of the direction conversation id leads (Service.directionSnapshot), and whether
-	// that direction is open (it has not ended); "", false when there is none (2 uses).
+	// DirectionProject returns the project and whether the direction is open, or "", false if absent.
 	DirectionProject(ctx context.Context, id string) (project string, open bool)
-	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger (1 uses).
+	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger.
 	EntriesReadAccess(id string) (bool, bool)
-	// EntriesChanged tells the extensions that subscribed that a ledger entry changed (the hub's EntriesEvent); nil
-	// when the hub takes no such events (2 uses).
+	// EntriesChanged notifies subscribed extensions through EntriesEvent. A hub without event support returns nil.
 	EntriesChanged(ev assistantwire.AssistantEntriesChanged) error
 }
 

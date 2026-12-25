@@ -22,49 +22,43 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Host is what urgent calls take from the rest of the assistant: the platform's base and routes, and what they ask of
-// the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root package").
-// The root's construction ports live in urgent_call_rules.go, and kernel/assembly implements this interface.
+// Host supplies the assistant services used by urgent calls.
+// urgent_call_rules.go supplies the callbacks for kernel/assembly/urgentcall.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 
 	// Presence reads live owner presence (at computer, in a meeting) and whether an inbox item was already handled.
 	Presence(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence
-	// ChannelsCopied is Service.channelsCopied: a matter that did not ring, copied to the chat channels (1 uses).
+	// ChannelsCopied forwards a notification to chat channels without ringing.
 	ChannelsCopied(machine string, session string, title string, body string)
-	// ChannelsPushed is Service.channelsPushed: a call's push, copied to the chat channels (1 uses).
+	// ChannelsPushed forwards a call notification to chat channels.
 	ChannelsPushed(machine string, session string, title string, body string)
-	// ExitRedacts is Service.exitPolicy's Redact: text leaving conversation sid in space says only that there is news
-	// (1 uses).
+	// ExitRedacts restricts outgoing text to a notice that there is news (Service.exitPolicy).
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
-	// JustMeNow is Service.justMeNow (1 uses).
 	JustMeNow(machine string, session string) bool
 	// MainConversation is the assistant's machine and main conversation (Service.settings), which a test call rings
-	// for (1 uses).
+	// for.
 	MainConversation(ctx context.Context) (machine, conversation string)
-	// NorthStarNoted is the north star's RecordingNoted (northstar.Component) (2 uses).
+	// NorthStarNoted is the north star's RecordingNoted (northstar.Component).
 	NorthStarNoted()
-	// PendingIx is Service.pendingIx: the card that is still waiting for an answer (3 uses).
+	// PendingIx returns the card still awaiting an answer.
 	PendingIx(id string) (proto.Interaction, bool)
-	// PushResult is Service.pushResult, tagged with the urgent call's card source whatever ctx carries (2 uses).
+	// PushResult always tags the push with the urgent call's card source, regardless of ctx.
 	PushResult(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
-	// RecordNotify is Service.recordNotify (1 uses).
 	RecordNotify(ctx context.Context, machine string, session string, missed string)
-	// RedactedNotice is Service.redactedNotice (1 uses).
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// ReviewCallLive is Service.reviewCallLive: a review meeting's call on the device that answered it (1 uses).
+	// ReviewCallLive updates the live review call for the device that answered.
 	ReviewCallLive(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time)
-	// Ringer is the hub's call.ring; nil for a hub without it, which rings nothing (1 uses).
+	// Ringer returns nil when the hub lacks call.ring.
 	Ringer() CallRinger
-	// SelfSpace is Service.selfSpace (1 uses).
 	SelfSpace(ctx context.Context, self string) (string, bool)
 	// ToolsChanged tells the hub the assistant's tools changed (urgent_call comes with the switch): it asks for them
-	// again, and conversations the node starts from then on list them (1 uses).
+	// again, and conversations the node starts from then on list them.
 	ToolsChanged()
-	// TrackRedacts is Service.trackPolicy's Redact: space's track redacts what leaves it, whatever the words (1 uses).
+	// TrackRedacts applies the space policy regardless of the outgoing text (Service.trackPolicy).
 	TrackRedacts(ctx context.Context, space string) bool
-	// WorkEvent is Service.workEvent (4 uses).
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
 }
 

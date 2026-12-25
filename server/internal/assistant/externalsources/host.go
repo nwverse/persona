@@ -21,53 +21,42 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the external sources take from the rest of the assistant: the platform's base and the request's
-// language, and what they ask of the other parts, each the root Service's member it names, narrowed to the values the
-// external sources read (docs/server/architecture.md "The assistant root package"). kernel/assembly/externalsources.go
-// implements it.
+// Host supplies the assistant services used by external source bindings and watches.
+// The implementation lives in kernel/assembly/externalsources.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Request
 
-	// AuditFleetAutonomy is Service.auditFleetAutonomy: a change the fleet's autonomy makes without a card, recorded
-	// with what restores it (2 uses).
+	// AuditFleetAutonomy records a change made without a card and how to reverse it.
 	AuditFleetAutonomy(ctx context.Context, machine string, session string, toolName string, op string, setting string, summary string, before json.RawMessage, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, class proto.DecisionClass, save func(context.Context) error) error
-	// CardWait is how long a change's approval card waits for the user before it expires (3 uses).
+	// CardWait returns the approval card's lifetime.
 	CardWait() time.Duration
-	// Direction is the direction id in the direction book: its name, whether the book has it, and whether the book
-	// could be read (2 uses).
+	// Direction distinguishes a missing direction from an unreadable direction book.
 	Direction(ctx context.Context, id string) (name string, exists, loaded bool)
-	// DispatchScheduleGuard is Service.dispatchScheduleGuard (1 uses).
 	DispatchScheduleGuard(ctx context.Context, machine string, self string) error
-	// EnsureTodosLoaded is Service.ensureTodosLoaded (1 uses).
 	EnsureTodosLoaded(ctx context.Context) error
-	// InternalFleetAutonomyCallerOK is Service.internalFleetAutonomyCallerOK (2 uses).
 	InternalFleetAutonomyCallerOK(ctx context.Context, machine string, session string) bool
-	// IsGuest is Service.isGuest (2 uses).
 	IsGuest(ctx context.Context, machine string, session string) bool
-	// IsPageRoutineConversation is Service.isPageRoutineConversation (2 uses).
 	IsPageRoutineConversation(ctx context.Context, machine string, session string) bool
-	// KnownSpace is Service.knownSpace: the space a conversation works in (1 uses).
+	// KnownSpace returns the caller's conversation space.
 	KnownSpace(ctx context.Context, self string) (string, error)
-	// Leaders are the directions the saved settings name; false when the settings could not be read (1 uses).
+	// Leaders are the directions the saved settings name; false when the settings could not be read.
 	Leaders(ctx context.Context) ([]string, bool)
-	// MainOn says whether session on machine is the main conversation, on the machine the saved settings route it to
-	// (1 uses).
+	// MainOn says whether session on machine is the main conversation, on the machine the saved settings route it to.
 	MainOn(ctx context.Context, machine string, session string) bool
-	// OwnerTurnTexts are the words of the latest turn of (machine, session) that the owner verifiably sent (#21455)
-	// (1 uses).
+	// OwnerTurnTexts are the words of the latest turn of (machine, session) that the owner verifiably sent (#21455).
 	OwnerTurnTexts(ctx context.Context, machine string, session string) ([]string, bool)
-	// TodoTitle is the title of to-do id as it is now; false when there is no such to-do (2 uses).
+	// TodoTitle is the title of to-do id as it is now; false when there is no such to-do.
 	TodoTitle(id string) (string, bool)
-	// TodosChanged is Service.todosChanged (1 uses).
 	TodosChanged(ctx context.Context)
-	// ToolsNamed are the MCP tools of these names, in the tool language (2 uses).
+	// ToolsNamed are the MCP tools of these names, in the tool language.
 	ToolsNamed(ctx context.Context, names ...string) []proto.Tool
-	// TrackTitle is the title of the registered track slug, archived or not; false when there is none (1 uses).
+	// TrackTitle is the title of the registered track slug, archived or not; false when there is none.
 	TrackTitle(ctx context.Context, slug string) (string, bool)
-	// WaitPreparedCard is Service.waitPreparedCard: an approval card, and what approving it applies (3 uses).
+	// WaitPreparedCard pairs an approval card with the operation it authorizes.
 	WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error)
-	// WatchesChanged tells the apps that the watch rules changed (7 uses).
+	// WatchesChanged tells the apps that the watch rules changed.
 	WatchesChanged(ctx context.Context)
 }
 

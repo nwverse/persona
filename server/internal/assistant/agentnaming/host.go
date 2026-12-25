@@ -18,41 +18,33 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the naming takes from the rest of the assistant: the platform's base, and what it asks of the other
-// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly implements it with narrow root callbacks.
+// Host supplies the assistant services used by agent naming.
+// The implementation lives in kernel/assembly/projections.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
 
-	// ArchivedRow is Service.archivedRow: machine's archived session sid as the archive keeps it (1 uses).
+	// ArchivedRow looks up the archived session on machine.
 	ArchivedRow(ctx context.Context, machine string, sid string) (proto.Session, bool, error)
-	// Ask is Service.ask: the card ix, answered (1 uses).
+	// Ask waits for the card's answer.
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
-	// FindAgent is Service.findAgent (1 uses).
 	FindAgent(ctx context.Context, machine string, id string) (assistantwire.Device, proto.Session, error)
-	// FleetMachine is Service.fleetMachine: the id of the machine id names (an id another one absorbed: that one),
-	// and whether a session is one of this manager's assistant's conversations on it; false when there is none
-	// (5 uses).
+	// FleetMachine resolves merged machine IDs and identifies this manager's assistant sessions.
+	// It returns found=false for an unknown machine.
 	FleetMachine(id string) (canonical string, isAssistant func(proto.Session) bool, found bool)
-	// FleetOn is Service.fleetOn (5 uses).
 	FleetOn() bool
-	// InteractionPages is Service.fleetStore: the cards' history by time; nil when the store keeps none, and an
-	// error from a store that does not keep it after all (1 uses).
+	// InteractionPages returns nil without a fleet store. If the store lacks history support,
+	// the pager returns an error when asked for a page.
 	InteractionPages() InteractionPager
-	// IsMain is Service.isMain (4 uses).
 	IsMain(ctx context.Context, id string) bool
-	// Models is Service.models (1 uses).
 	Models() *models.Component
-	// NamingPrefs is Service.savedSettings: what the user set for the naming; false when the settings could not be
-	// read (4 uses).
+	// NamingPrefs reads Service.savedSettings and returns false if the read fails.
 	NamingPrefs(ctx context.Context) (Prefs, bool)
-	// PublishSessions is Service.publishSessions (4 uses).
 	PublishSessions(machine string)
-	// UseHerdrTabName is Service.useHerdrTabName (2 uses).
 	UseHerdrTabName(ctx context.Context) bool
-	// UserSpoke says err is Service.ask's for a card withdrawn because the user wrote in the conversation (1 uses).
+	// UserSpoke identifies an Ask error caused by a new user message withdrawing the card.
 	UserSpoke(err error) bool
 }
 
