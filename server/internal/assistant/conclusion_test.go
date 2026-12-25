@@ -22,9 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
-// A supervised research task that ends with "cannot be done" is one card: that verdict, the reason, the link; its
-// closing is not a line of the task report as well. The supervisor checked it, so the card says so and nothing waits
-// for the owner's "OK" (#3240).
+// A supervised research task that ends with "cannot be done" is one card: that verdict, the reason, the link; its closing is not a line of the task report as well. The supervisor checked it, so the card says so and nothing waits for the owner's "OK" (#3240).
 func TestSupervisedCannotBeDoneIsOneConclusionCard(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, notes := conclusionService(t, false)
@@ -80,8 +78,7 @@ func TestConclusionFindsItsLink(t *testing.T) {
 	}
 }
 
-// Deployed work keeps its "Please verify" card, now with the verdict line on top; the review that accepts the task then
-// sends no second card.
+// Deployed work keeps its "Please verify" card, now with the verdict line on top; the review that accepts the task then sends no second card.
 func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -119,9 +116,7 @@ func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	}
 }
 
-// A task sent back twice and still short goes to the owner only as a decision they can answer (#3804): a third rework
-// that states none is refused and changes nothing, so the supervisor states one; with one, the card asks that, not
-// with the rework the agent was told.
+// A task sent back twice and still short goes to the owner only as a decision they can answer (#3804): a third rework that states none is refused and changes nothing, so the supervisor states one; with one, the card asks that, not with the rework the agent was told.
 func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -151,8 +146,7 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	}
 }
 
-// "Needs your decision" carries the recommended option: "OK" takes it, which goes into the task's agent; the card is
-// over then.
+// "Needs your decision" carries the recommended option: "OK" takes it, which goes into the task's agent; the card is over then.
 func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, notes := conclusionService(t, false)
@@ -250,8 +244,7 @@ func TestBriefingSaysTheSameVerdictAsTheCard(t *testing.T) {
 	}
 }
 
-// A recommendation whose transport fails is still the owner's recorded choice. The web receipt says delivery is
-// pending, the round ends, and a repeat replays the same receipt instead of inserting another decision.
+// A recommendation whose transport fails is still the owner's recorded choice. The web receipt says delivery is pending, the round ends, and a repeat replays the same receipt instead of inserting another decision.
 func TestRecommendationCannotReachTheAgentStillRecordsTheAnswer(t *testing.T) {
 	database := todoTestDB(t)
 	s, f, todo, _, _ := conclusionServiceOn(t, database, false)
@@ -285,8 +278,7 @@ func TestRecommendationCannotReachTheAgentStillRecordsTheAnswer(t *testing.T) {
 	}
 }
 
-// Hold the automatic send's session lookup while the user completes the task.
-// The request context marks only that lookup, not completion's publication or outcome reads.
+// Hold the automatic send's session lookup while the user completes the task. The request context marks only that lookup, not completion's publication or outcome reads.
 type conclusionLookupKey struct{}
 type conclusionLookupHub struct {
 	*fakeHub
@@ -396,8 +388,7 @@ func TestCompletedTaskDirectMessageStillReachesAgent(t *testing.T) {
 	}
 }
 
-// A recommendation is recorded in the to-do's decisions only once it reached the agent: a send that fails records nothing,
-// and the retry that goes through records it once.
+// A recommendation is recorded in the to-do's decisions only once it reached the agent: a send that fails records nothing, and the retry that goes through records it once.
 func TestRecommendationIsRecordedOnlyOnceItReachedTheAgent(t *testing.T) {
 	database := todoTestDB(t)
 	f := newFakeHub().withMachine()
@@ -440,8 +431,7 @@ func TestRecommendationIsRecordedOnlyOnceItReachedTheAgent(t *testing.T) {
 	}
 }
 
-// A failed recommendation transport returns 202 pending after committing the decision, not the old 502
-// accept_not_taken that claimed nothing had been recorded.
+// A failed recommendation transport returns 202 pending after committing the decision, not the old 502 accept_not_taken that claimed nothing had been recorded.
 func TestAcceptRouteRecordsRecommendationBeforeDeliveryFailure(t *testing.T) {
 	database := todoTestDB(t)
 	s, f, todo, _, _ := conclusionServiceOn(t, database, false)
@@ -466,9 +456,7 @@ func TestAcceptRouteRecordsRecommendationBeforeDeliveryFailure(t *testing.T) {
 	}
 }
 
-// The web button's answer says it in the request's language (whatever the bot's): a 502's error, and the reason a
-// recorded decision did not reach its Agent (an offline computer, which the hub words itself, #17431), not the
-// default language.
+// The web button's answer says it in the request's language (whatever the bot's): a 502's error, and the reason a recorded decision did not reach its Agent (an offline computer, which the hub words itself, #17431), not the default language.
 func TestAcceptRouteReasonReadsInTheRequestLanguage(t *testing.T) {
 	for _, tc := range []struct {
 		bot, request string
@@ -581,8 +569,7 @@ func TestFeishuConclusionQuestionGoesToSupervisorWithoutAnswering(t *testing.T) 
 	}
 }
 
-// Verification asks (!a.Conclusion) reflect the to-do's effective delivery state across locales and every surface
-// (Lark card, GET /todos ask, briefing feed, briefing card, snapshot), while preserving empty outcome (#14539).
+// Verification asks (!a.Conclusion) reflect the to-do's effective delivery state across locales and every surface (Lark card, GET /todos ask, briefing feed, briefing card, snapshot), while preserving empty outcome (#14539).
 func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	verifyAsk := &acceptAsk{}
 	for _, tc := range []struct {
@@ -695,9 +682,7 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	}
 }
 
-// askConclusion preserves a legacy needs_user decision's full multi-paragraph Reason up to decisionReasonMaxRunes (2000)
-// for API clients, splits out a concise <=120-rune Headline plus collapsible EvidenceDetail, tightens leads_to and
-// cost_of_waiting to <=80 runes (routing overflow into EvidenceDetail without loss), and keeps summaries compact.
+// askConclusion preserves a legacy needs_user decision's full multi-paragraph Reason up to decisionReasonMaxRunes (2000) for API clients, splits out a concise <=120-rune Headline plus collapsible EvidenceDetail, tightens leads_to and cost_of_waiting to <=80 runes (routing overflow into EvidenceDetail without loss), and keeps summaries compact.
 func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "MR is ready and waiting on reviewer assignment.")
@@ -774,8 +759,7 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	}
 }
 
-// conclusionLink follows the documented fallback order: explicit link -> stage PR / PRURL -> canonical saved
-// repository delivery PR/MR (skipping reference links) -> note/checks URL -> agent session -> to-do page (#14659).
+// conclusionLink follows the documented fallback order: explicit link -> stage PR / PRURL -> canonical saved repository delivery PR/MR (skipping reference links) -> note/checks URL -> agent session -> to-do page (#14659).
 func TestConclusionLinkFallbackOrderIncludesRepositoryDeliveryPRs(t *testing.T) {
 	const (
 		explicitLink = "https://docs.example.com/decision/1"
@@ -866,8 +850,7 @@ func TestConclusionLinkFallbackOrderIncludesRepositoryDeliveryPRs(t *testing.T) 
 	}
 }
 
-// Multi-paragraph long needs_user reasons stay single-line and bounded in boardRows / briefing summaries
-// while the decision card API (listedAsk) still delivers the full multi-paragraph text.
+// Multi-paragraph long needs_user reasons stay single-line and bounded in boardRows / briefing summaries while the decision card API (listedAsk) still delivers the full multi-paragraph text.
 func TestBoardRowsAndBriefAskKeepLongDecisionSummaryCompactSingleLine(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "Release candidate is ready for owner decision.")
