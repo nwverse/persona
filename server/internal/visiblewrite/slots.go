@@ -511,27 +511,51 @@ func authorizedAtTagSlot(ids []string, table SlotTable) (string, bool) {
 // `nil`), ratios (`0/0`, `50/53`), and enums (`UNPRICED`) while skipping `\u27e6rN\u27e7`
 // placeholders, URLs, `@mentions`, and ordinary prose words.
 func ExtractASCIIRuns(text string) []string {
+	raw := extractASCIIRunOccurrences(text)
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func extractASCIIRunOccurrences(text string) []string {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
 	cleaned := stripURLTokens(stripSlotPlaceholders(normalizeLF(text)))
 
-	seen := make(map[string]struct{})
 	var out []string
 	record := func(tok string) {
 		t := strings.TrimSpace(tok)
 		if t == "" {
 			return
 		}
-		if _, dup := seen[t]; dup {
-			return
-		}
-		seen[t] = struct{}{}
 		out = append(out, t)
 	}
 
 	// Scan inline backtick spans first so explicitly backticked technical literals (even short
 	// lowercase tokens like `nil`, `true`, `err`) are captured verbatim before scanning prose.
+	backtickRuns, residual := splitInlineBacktickRuns(cleaned)
+	for _, tok := range backtickRuns {
+		record(tok)
+	}
+	for _, tok := range scanASCIIRunSegment(residual, false) {
+		record(tok)
+	}
+	return out
+}
+
+func splitInlineBacktickRuns(cleaned string) ([]string, string) {
+	var runs []string
 	var residual strings.Builder
 	residual.Grow(len(cleaned))
 	for i := 0; i < len(cleaned); {
@@ -562,18 +586,12 @@ func ExtractASCIIRuns(text string) []string {
 			continue
 		}
 		if isSingleBacktickRun(inner) {
-			record(inner)
+			runs = append(runs, inner)
 		} else {
-			for _, sub := range scanASCIIRunSegment(inner, true) {
-				record(sub)
-			}
+			runs = append(runs, scanASCIIRunSegment(inner, true)...)
 		}
 	}
-
-	for _, tok := range scanASCIIRunSegment(residual.String(), false) {
-		record(tok)
-	}
-	return out
+	return runs, residual.String()
 }
 
 func isSingleBacktickRun(s string) bool {
@@ -1169,13 +1187,24 @@ func ValidateComposedOutputWithOptions(
 		outRunsSource := normText
 		var allowedLowerWords map[string]struct{}
 		var matchedSourceDates map[calendarDate]struct{}
+		var ungroundedDates []string
 		if cfg.allowCalendarDateLocalization {
 			var equiv imEquivalenceIndex
 			maskedDraft := equiv.addSourceAndMaskStructuredSpans(draft)
-			draftRuns = ExtractASCIIRuns(maskedDraft)
-			allowedRuns = make(map[string]struct{}, len(draftRuns))
-			for _, r := range draftRuns {
-				allowedRuns[r] = struct{}{}
+			draftOccurrences := extractASCIIRunOccurrences(maskedDraft)
+			draftRuns = make([]string, 0, len(draftOccurrences))
+			allowedRuns = make(map[string]struct{}, len(draftOccurrences))
+			for _, r := range draftOccurrences {
+				if _, dup := allowedRuns[r]; !dup {
+					allowedRuns[r] = struct{}{}
+					draftRuns = append(draftRuns, r)
+				}
+				if _, orig, ok := parseStrictCalendarDateToken(r); ok && orig == dateOriginShortSlash {
+					if equiv.draftShortSlashCounts == nil {
+						equiv.draftShortSlashCounts = make(map[string]int)
+					}
+					equiv.draftShortSlashCounts[r]++
+				}
 			}
 			for _, snippet := range allowedContextSnippets {
 				maskedSnippet := equiv.addSourceAndMaskStructuredSpans(snippet)
@@ -1184,7 +1213,7 @@ func ValidateComposedOutputWithOptions(
 				}
 			}
 			allowedLowerWords = equiv.lowerWords
-			outRunsSource, matchedSourceDates = equiv.maskOutputSpans(normText)
+			outRunsSource, matchedSourceDates, ungroundedDates = equiv.maskOutputSpans(normText)
 		} else {
 			draftRuns = ExtractASCIIRuns(draft)
 			allowedRuns = make(map[string]struct{}, len(draftRuns))
@@ -1212,6 +1241,10 @@ func ValidateComposedOutputWithOptions(
 			mutatedSymbols = append(mutatedSymbols, r)
 			diags = append(diags, NewDiagnostic(DiagASCIISymbolMutated, "ascii_run", "invented_or_mutated_symbol"))
 		}
+		for _, r := range ungroundedDates {
+			mutatedSymbols = append(mutatedSymbols, r)
+			diags = append(diags, NewDiagnostic(DiagASCIISymbolMutated, "ascii_run", "invented_or_mutated_symbol"))
+		}
 		if !register.AllowsOmittingInternalSymbols() && !cfg.allowOmitNonSlotASCII {
 			if cfg.allowCalendarDateLocalization {
 				for _, r := range ExtractASCIIRuns(normText) {
@@ -1223,7 +1256,7 @@ func ValidateComposedOutputWithOptions(
 					continue
 				}
 				if cfg.allowCalendarDateLocalization && len(matchedSourceDates) > 0 {
-					if d, _, ok := parseStrictCalendarDateToken(r); ok {
+					if d, orig, ok := parseStrictCalendarDateToken(r); ok && orig != dateOriginShortSlash {
 						if _, covered := matchedSourceDates[d]; covered {
 							continue
 						}
@@ -2696,6 +2729,37 @@ func isDateLeftAttachedByte(b byte) bool {
 	return isASCIIAlnum(b) || b == '_' || b == '.' || b == '-' || b == '/' || b == ':'
 }
 
+func isDateLeftAttached(s string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	b := s[pos-1]
+	if isDateLeftAttachedByte(b) {
+		return true
+	}
+	return (b == '=' || b == '+') && hasLeftAttachedTokenBefore(s, pos-1)
+}
+
+func isCJKDateLeftAttached(s string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	b := s[pos-1]
+	return isASCIIAlnum(b) || b == '_'
+}
+
+func hasRightAttachedASCIIBracket(s string, pos int) bool {
+	if pos >= len(s) {
+		return false
+	}
+	b := s[pos]
+	if b != '(' && b != '[' && b != '<' {
+		return false
+	}
+	_, ok := scanBalancedBracket(s, pos, maxASCIIRunBracketDepth)
+	return ok
+}
+
 func isDateRightBlocked(s string, pos int) bool {
 	if pos >= len(s) {
 		return false
@@ -2710,10 +2774,12 @@ func isDateRightBlocked(s string, pos int) bool {
 	return false
 }
 
-// buildProseScanSkipMask marks byte positions inside inline backticks and @mentions so span-based
-// IM equivalences never alter explicit code literals or mention handles.
-func buildProseScanSkipMask(s string) []bool {
-	skip := make([]bool, len(s))
+// buildProseScanMasks marks byte positions inside inline backticks and @mentions so span-based
+// IM equivalences never alter explicit code literals or mention handles. mentionSkip marks only
+// @mentions so backticked CJK dates can be audited separately against code-literal fabrication.
+func buildProseScanMasks(s string) (proseSkip, mentionSkip []bool) {
+	proseSkip = make([]bool, len(s))
+	mentionSkip = make([]bool, len(s))
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] == '`' {
@@ -2724,7 +2790,7 @@ func buildProseScanSkipMask(s string) []bool {
 			delim := s[start:i]
 			if len(delim) >= 3 {
 				for k := start; k < i; k++ {
-					skip[k] = true
+					proseSkip[k] = true
 				}
 				continue
 			}
@@ -2732,7 +2798,7 @@ func buildProseScanSkipMask(s string) []bool {
 			if closeRel >= 0 && !strings.ContainsAny(s[i:i+closeRel], "\n\r") {
 				end := i + closeRel + len(delim)
 				for k := start; k < end; k++ {
-					skip[k] = true
+					proseSkip[k] = true
 				}
 				i = end
 				continue
@@ -2746,7 +2812,8 @@ func buildProseScanSkipMask(s string) []bool {
 				i++
 			}
 			for k := start; k < i; k++ {
-				skip[k] = true
+				proseSkip[k] = true
+				mentionSkip[k] = true
 			}
 			continue
 		}
@@ -2758,13 +2825,14 @@ func buildProseScanSkipMask(s string) []bool {
 				i++
 			}
 			for k := start; k < i; k++ {
-				skip[k] = true
+				proseSkip[k] = true
+				mentionSkip[k] = true
 			}
 			continue
 		}
 		i += size
 	}
-	return skip
+	return proseSkip, mentionSkip
 }
 
 func spanOverlapsMask(skip []bool, start, end int) bool {
@@ -2789,7 +2857,7 @@ func extractCalendarDateSpans(cleaned string, skip []bool) []calendarDateSpan {
 			i++
 			continue
 		}
-		if i > 0 && isDateLeftAttachedByte(cleaned[i-1]) {
+		if isDateLeftAttached(cleaned, i) {
 			for i < n && isASCIIDigit(cleaned[i]) {
 				i++
 			}
@@ -2854,14 +2922,14 @@ func extractCalendarDateSpans(cleaned string, skip []bool) []calendarDateSpan {
 				}
 				if yStart < yEnd {
 					y, okY := parseExactUnsignedInt(cleaned[yStart:yEnd], 4, 4)
-					if !okY || y < 1900 || y > 2199 || (yStart > 0 && isDateLeftAttachedByte(cleaned[yStart-1])) {
+					if !okY || y < 1900 || y > 2199 || isCJKDateLeftAttached(cleaned, yStart) {
 						i += size
 						continue
 					}
 					year = y
 					spanStart = yStart
 				}
-			} else if isDateLeftAttachedByte(cleaned[mStart-1]) {
+			} else if isCJKDateLeftAttached(cleaned, mStart) {
 				i += size
 				continue
 			}
@@ -2914,7 +2982,10 @@ func sourceDateAllowsOutput(src, out calendarDateSpan) bool {
 	if src.origin == dateOriginShortDash && out.origin == dateOriginShortSlash {
 		return false
 	}
-	if src.origin == dateOriginShortSlash && out.origin == dateOriginShortDash {
+	// Short yearless slash tokens (`10/10`, `12/25`) are ambiguous with ratios/scores (`10/10 failed`);
+	// never convert a short-slash source span into a CJK or dash calendar date unless an established
+	// calendar date (`YYYY/MM/DD`, `YYYY-MM-DD`, `MM-DD`, or CJK date) is also present in source.
+	if src.origin == dateOriginShortSlash {
 		return false
 	}
 	return true
@@ -3097,10 +3168,12 @@ func extractAllCapsRefSpans(cleaned string, skip []bool) []allCapsRefSpan {
 }
 
 type imEquivalenceIndex struct {
-	dates      []calendarDateSpan
-	cjkCounts  map[cjkCountUnit]struct{}
-	lowerWords map[string]struct{}
-	refPairs   map[allCapsRefKey]struct{}
+	dates                 []calendarDateSpan
+	codeCJKDates          map[calendarDate]struct{}
+	draftShortSlashCounts map[string]int
+	cjkCounts             map[cjkCountUnit]struct{}
+	lowerWords            map[string]struct{}
+	refPairs              map[allCapsRefKey]struct{}
 }
 
 // addSourceAndMaskStructuredSpans indexes IM-only equivalences from text and returns a copy with
@@ -3112,7 +3185,7 @@ func (idx *imEquivalenceIndex) addSourceAndMaskStructuredSpans(text string) stri
 		return text
 	}
 	cleaned := stripURLTokens(stripSlotPlaceholders(normalizeLF(text)))
-	skip := buildProseScanSkipMask(cleaned)
+	skip, mentionSkip := buildProseScanMasks(cleaned)
 	buf := []byte(cleaned)
 	maskRange := func(start, end int) {
 		for i := start; i < end && i < len(buf); i++ {
@@ -3124,6 +3197,14 @@ func (idx *imEquivalenceIndex) addSourceAndMaskStructuredSpans(text string) stri
 	for _, ds := range dateSpans {
 		if ds.origin == dateOriginCJK {
 			maskRange(ds.start, ds.end)
+		}
+	}
+	for _, ds := range extractCalendarDateSpans(cleaned, mentionSkip) {
+		if ds.origin == dateOriginCJK && spanOverlapsMask(skip, ds.start, ds.end) {
+			if idx.codeCJKDates == nil {
+				idx.codeCJKDates = make(map[calendarDate]struct{})
+			}
+			idx.codeCJKDates[ds.date] = struct{}{}
 		}
 	}
 	for _, cu := range extractCJKCountUnits(cleaned, skip) {
@@ -3152,10 +3233,12 @@ func (idx *imEquivalenceIndex) addSourceAndMaskStructuredSpans(text string) stri
 
 // maskOutputSpans masks ONLY matched output spans (calendar dates, CJK small-numeral + matching
 // unit counts, and ALL_CAPS [#]<digits> refs) in a URL/slot-stripped copy of normText so bare
-// digits are never added globally to allowedRuns.
-func (idx *imEquivalenceIndex) maskOutputSpans(normText string) (string, map[calendarDate]struct{}) {
+// digits are never added globally to allowedRuns. Unmatched CJK calendar dates in output are
+// returned separately so independent bare numbers in source (`10 tests, 10/10 failed`) cannot
+// authorize a fabricated CJK date (`10月10日`).
+func (idx *imEquivalenceIndex) maskOutputSpans(normText string) (string, map[calendarDate]struct{}, []string) {
 	cleaned := stripURLTokens(stripSlotPlaceholders(normText))
-	skip := buildProseScanSkipMask(cleaned)
+	skip, mentionSkip := buildProseScanMasks(cleaned)
 	buf := []byte(cleaned)
 	maskRange := func(start, end int) {
 		for i := start; i < end && i < len(buf); i++ {
@@ -3164,20 +3247,80 @@ func (idx *imEquivalenceIndex) maskOutputSpans(normText string) (string, map[cal
 	}
 
 	var matchedDates map[calendarDate]struct{}
-	if len(idx.dates) > 0 {
-		for _, outSpan := range extractCalendarDateSpans(cleaned, skip) {
-			if outSpan.origin != dateOriginCJK && insideAttachedASCIIBracket(cleaned, outSpan.start, outSpan.end) {
+	var ungroundedDates []string
+	// Compute per-literal short-slash localization quota using the exact same tokenizer as
+	// ExtractASCIIRuns: a short-slash token (`10/10`) in output may only localize an established
+	// full/CJK date to the extent output contains strictly MORE standalone occurrences of that
+	// literal than the draft already had.
+	var shortSlashQuota map[string]int
+	for _, tok := range extractASCIIRunOccurrences(normText) {
+		if _, orig, ok := parseStrictCalendarDateToken(tok); ok && orig == dateOriginShortSlash {
+			if shortSlashQuota == nil {
+				shortSlashQuota = make(map[string]int)
+			}
+			shortSlashQuota[tok]++
+		}
+	}
+	for lit, draftCount := range idx.draftShortSlashCounts {
+		if rem, ok := shortSlashQuota[lit]; ok {
+			if rem <= draftCount {
+				shortSlashQuota[lit] = 0
+			} else {
+				shortSlashQuota[lit] = rem - draftCount
+			}
+		}
+	}
+	// Audit backticked CJK calendar dates (`10月10日`) separately so wrapping a fabricated CJK date
+	// in backticks cannot bypass the ratio-to-date guard.
+	for _, outSpan := range extractCalendarDateSpans(cleaned, mentionSkip) {
+		if !spanOverlapsMask(skip, outSpan.start, outSpan.end) || outSpan.origin != dateOriginCJK {
+			continue
+		}
+		if _, okCode := idx.codeCJKDates[outSpan.date]; okCode {
+			continue
+		}
+		matched := false
+		for _, srcSpan := range idx.dates {
+			if sourceDateAllowsOutput(srcSpan, outSpan) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			ungroundedDates = append(ungroundedDates, strings.TrimSpace(cleaned[outSpan.start:outSpan.end]))
+		}
+	}
+	for _, outSpan := range extractCalendarDateSpans(cleaned, skip) {
+		if outSpan.origin != dateOriginCJK && insideAttachedASCIIBracket(cleaned, outSpan.start, outSpan.end) {
+			continue
+		}
+		if outSpan.origin == dateOriginShortSlash {
+			if hasRightAttachedASCIIBracket(cleaned, outSpan.end) {
 				continue
 			}
-			for _, srcSpan := range idx.dates {
-				if sourceDateAllowsOutput(srcSpan, outSpan) {
-					maskRange(outSpan.start, outSpan.end)
-					if matchedDates == nil {
-						matchedDates = make(map[calendarDate]struct{})
-					}
-					matchedDates[srcSpan.date] = struct{}{}
-					break
+			lit := cleaned[outSpan.start:outSpan.end]
+			if shortSlashQuota[lit] <= 0 {
+				continue
+			}
+		}
+		matched := false
+		for _, srcSpan := range idx.dates {
+			if sourceDateAllowsOutput(srcSpan, outSpan) {
+				if outSpan.origin == dateOriginShortSlash {
+					shortSlashQuota[cleaned[outSpan.start:outSpan.end]]--
 				}
+				maskRange(outSpan.start, outSpan.end)
+				if matchedDates == nil {
+					matchedDates = make(map[calendarDate]struct{})
+				}
+				matchedDates[srcSpan.date] = struct{}{}
+				matched = true
+				break
+			}
+		}
+		if !matched && outSpan.origin == dateOriginCJK {
+			if _, okCode := idx.codeCJKDates[outSpan.date]; !okCode {
+				ungroundedDates = append(ungroundedDates, strings.TrimSpace(cleaned[outSpan.start:outSpan.end]))
 			}
 		}
 	}
@@ -3253,7 +3396,7 @@ func (idx *imEquivalenceIndex) maskOutputSpans(normText string) (string, map[cal
 		}
 	}
 
-	return string(buf), matchedDates
+	return string(buf), matchedDates, ungroundedDates
 }
 
 // hasLeftAttachedTokenBefore reports whether cleaned[:pos] ends immediately with an ASCII
