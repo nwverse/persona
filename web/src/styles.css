@@ -1634,7 +1634,15 @@ a.path-link { text-decoration-color: transparent; }
   }
   &:not([data-dictating]):has(> :nth-child(11)) { --tools: 9; }
   &:not([data-dictating]):has(> :nth-child(12)) { --tools: 10; }
-  &:not([data-dictating]):has(> :nth-child(13)) { --tools: 11; }
+  &:not([data-dictating]):has(> :nth-child(13)) {
+    --tools: 11;
+    /* the narrowest cards: the model button keeps its engine's mark whole, and its arrow only when that fits too */
+    @container composer (width < 356px) {
+      [data-ui-placement="core/composer.model"] { padding-inline: 2px; }
+      [data-ui-placement="core/composer.model"] > :last-child { flex-wrap: wrap; justify-content: center; }
+      [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; }
+    }
+  }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up

@@ -89,6 +89,12 @@ for (const touch of [false, true]) {
           });
           expect(missed, `${id}: px of its width that something else takes`).toBe(0);
         }
+        // the engine's mark is whole: inside what the model button shows
+        const cut = await toolbar.locator("[data-pill-engine] > *").first().evaluate((mark) => {
+          const box = mark.getBoundingClientRect(), shown = mark.closest("[data-pill-engine]")!.parentElement!.getBoundingClientRect();
+          return Math.max(0, shown.left - box.left, box.right - shown.right);
+        });
+        expect(cut).toBeLessThan(0.5);
       });
     }
   });
