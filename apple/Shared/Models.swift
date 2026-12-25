@@ -2514,6 +2514,18 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if agentRow && agentSurface != "desktop" && machine?.engineHosts?.isEmpty == true { return .noEngine }
         return isStopped ? .available : .hidden
     }
+    /// Whether sending from the chat composer should transparently resume this stopped Agent before delivering the
+    /// message (#40706). Requires an online, trusted computer with a terminal engine (`terminalResume == .available`),
+    /// a writable non-archived/non-deleted/non-guest/non-subagent row, and no executable takeover control taking
+    /// precedence (`CodexTakeoverControl`).
+    func canAutoResumeOnSend(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard !canSend, !assistant, !managerOffline, !readOnly else { return false }
+        guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
+        guard agentSurface != "desktop" else { return false }
+        guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
     /// How to pick the conversation up again on the computer (offered only with a terminal, canTerminal: a runtime's
     /// sessions are picked up in the runtime's own UI).
     var resumeCommand: String {

@@ -73967,6 +73967,29 @@
         }
       }
     },
+    "Couldn't send the message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't send the message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージを送信できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息未能发送"
+          }
+        }
+      }
+    },
     "Couldn't resume “%@”. Try again.": {
       "localizations": {
         "en": {
@@ -247834,6 +247857,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "这一轮结束后会重启会话，切到完全访问"
+          }
+        }
+      }
+    },
+    "The session resumed, but isn't ready to take messages yet. Try sending again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session resumed, but isn't ready to take messages yet. Try sending again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションは再開されましたが、まだメッセージを受け取れる状態ではありません。もう一度送信してみてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话已恢复，但暂时还不能接收消息，请再试一次。"
           }
         }
       }
