@@ -404,6 +404,9 @@ internal fun ChatActions.inGroup(names: GroupNames): ChatActions {
         override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
             source.stopBackgroundAndSendUndelivered(names.rawSession(session), messageId)
         override suspend fun info(session: Session) = source.info(names.rawSession(session))
+        override suspend fun lookupLink(session: Session) = source.lookupLink(names.rawSession(session)).let {
+            it.copy(row = it.row?.let(names::session))
+        }
         override suspend fun completeRow(session: Session) = source.completeRow(names.rawSession(session))?.let(names::session)
         override suspend fun completeRow(session: Session, includeArchived: Boolean) =
             source.completeRow(names.rawSession(session), includeArchived)?.let(names::session)
@@ -909,6 +912,7 @@ internal fun AgentsWiringState.inGroup(names: GroupNames, scope: CoroutineScope)
         },
         creation = creation?.inGroup(names),
         archives = archives?.inGroup(names),
+        bots = bots?.inGroup(names),
         agentShares = agentShares?.inGroup(names),
         drafts = drafts?.let { source -> AgentsDraftSource { key -> source.observe(names.raw(key)) } },
         mainSender = mainSender?.inGroup(names, scope),

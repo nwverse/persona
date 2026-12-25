@@ -23,7 +23,8 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 	case proto.StatusDone:
 		// Archived sessions are at least read: never surface an archived turn as unread.
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if sess.Archived || SeenFinishedTurn(sess.UpdatedAt, seenAt) {
+		// An explicit reminder in the runtime reopens this result even after a previous Persona receipt.
+		if sess.Archived || !sess.RuntimeMarkedUnread() && SeenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
