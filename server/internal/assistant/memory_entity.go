@@ -1,9 +1,8 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
-	"slices"
+	"os"
 	"strings"
 	"time"
 
@@ -82,10 +81,11 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
 	f.Scene = f.Scene.WithQuery(query)
-	limit := memoryMainEntityMax
+	limit, legacyOpen := memoryMainEntityMax, f.Scene.InSpace() || memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session))
 	if f.Scene.InSpace() {
 		limit = 2560
-	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
+	}
+	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
@@ -95,13 +95,23 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if f.Scene.InSpace() {
 		b = s.sceneBatch(ctx, f.Scene, true, b)
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	section, delivered := f.Scene.Dynamic(visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+	recallLines := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
+	if !legacyOpen && len(recallLines) == 0 {
+		return ""
+	}
+	var visible []memoryExtensionEntry
+	if legacyOpen {
+		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	}
+	section, delivered := f.Scene.DynamicWithRecall(recallLines, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}
 		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
+		if !legacyOpen {
+			return nil
+		}
 		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)
@@ -139,15 +149,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		peopleDeadline = time.Now().Add(rem / 2)
 	}
 
-	type styleHit struct {
-		kind       string
-		id         string
-		name       string
-		style      string
-		longestHit int
-		relevance  int
-	}
-	var hits []styleHit
+	var hits []memoryapp.StyleHit
 
 	for _, p := range e.Store.PeopleWithCommunicationStyle(peopleDeadline) {
 		if lookupCtx.Err() != nil || time.Now().After(peopleDeadline) {
@@ -160,28 +162,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if !ok {
 			continue
 		}
-		siblings, okSib := ownerstyle.PersonSiblingsStrict(e, p)
-		if !okSib {
-			continue
-		}
-		sensitive := false
-		for _, sp := range siblings {
-			if ownerstyle.EntitySensitive(e, sp.Tagging, sp.Projects) {
-				sensitive = true
-				break
-			}
-			for _, cid := range sp.Chats {
-				c, exists, chatErr := e.Store.ChatStrict(cid)
-				if chatErr != nil || (exists && c != nil && ownerstyle.EntitySensitive(e, c.Tagging, c.Projects)) {
-					sensitive = true
-					break
-				}
-			}
-			if sensitive {
-				break
-			}
-		}
-		if sensitive {
+		if ownerstyle.PersonSiblingsSensitive(e, p) {
 			continue
 		}
 		style, safe := ownerstyle.ProfileContentSafe(p.CommunicationStyle)
@@ -196,14 +177,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindPerson,
-			id:         p.ID,
-			name:       p.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  p.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindPerson, p.ID, p.Name, style, hitLen, p.Relevance))
 	}
 
 	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
@@ -247,41 +221,10 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindChat,
-			id:         c.ID,
-			name:       c.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  c.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindChat, c.ID, c.Name, style, hitLen, c.Relevance))
 	}
 
-	if len(hits) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(hits, func(x, y styleHit) int {
-		if c := cmp.Compare(y.longestHit, x.longestHit); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(y.relevance, x.relevance); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.kind, y.kind); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.id, y.id)
-	})
-	if len(hits) > memoryMainKBStyleMaxCount {
-		hits = hits[:memoryMainKBStyleMaxCount]
-	}
-	out := make([]string, 0, len(hits))
-	for _, h := range hits {
-		if line := prompts.FormatEntityCommunicationStyle(lang, h.name, h.style); line != "" {
-			out = append(out, line)
-		}
-	}
-	return out
+	return memoryapp.FormatStyleHits(hits, memoryMainKBStyleMaxCount, lang)
 }
 
 func appendSnapshotSection(snapshot, section string) string {

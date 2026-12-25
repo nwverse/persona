@@ -321,9 +321,9 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 }
 
 // RebuildTopology runs one atomic view-rebuild critical section under mu: expires stale records,
-// constructs the local hub record with live neighbors, invokes apply to compute and publish the
-// routing view, updates seenAt / prunes expired unreachable hubs, and closes+replaces the wait channel.
-func (h *peer) RebuildTopology(old View, apply func(own *Record, records map[string]*Record, keep func(id string, reachable bool) bool)) bool {
+// constructs the local hub record with live neighbors, computes the TopologyView, updates seenAt
+// and prunes expired unreachable hubs, publishes the new view, and closes+replaces the wait channel.
+func (h *peer) RebuildTopology(old *TopologyView, publish func(*TopologyView)) bool {
 	h.mu.Lock()
 	if !h.running {
 		h.mu.Unlock()
@@ -343,7 +343,7 @@ func (h *peer) RebuildTopology(old View, apply func(own *Record, records map[str
 		}
 		if h.records[id] == nil {
 			delete(h.seenAt, id)
-		} else if now.Sub(seen) >= meshRecordKeep && (old == nil || !old.Reachable(id)) {
+		} else if now.Sub(seen) >= meshRecordKeep && !old.Reachable(id) {
 			// A new live neighbor must not resurrect its long-expired topology.
 			h.forgetRecordLocked(id)
 		}
@@ -353,17 +353,18 @@ func (h *peer) RebuildTopology(old View, apply func(own *Record, records map[str
 	for _, l := range h.links {
 		own.Neighbors = append(own.Neighbors, Neighbor{HubID: l.HubID, RTTMS: l.rttMS()})
 	}
-	apply(&own, h.records, func(id string, reachable bool) bool {
-		if reachable {
+	v := ComputeView(&own, h.records)
+	for id, vh := range v.hubs {
+		if vh.Reachable {
 			meshPut(&h.seenAt, id, now)
-			return true
-		}
-		if now.Sub(h.seenAt[id]) >= meshRecordKeep {
+		} else if now.Sub(h.seenAt[id]) >= meshRecordKeep {
+			delete(v.hubs, id)
 			h.forgetRecordLocked(id)
-			return false
 		}
-		return true
-	})
+	}
+	if publish != nil {
+		publish(v)
+	}
 	if h.changed != nil {
 		close(h.changed)
 	}
@@ -597,6 +598,18 @@ func (h *peer) HasPairedPeers() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.peers) > 0
+}
+
+// HasMeshMembers reports whether this hub is the center of a group with at
+// least one paired peer or remote member reporting this hub as its center.
+func (h *peer) HasMeshMembers() bool {
+	if !h.isCenter() {
+		return false
+	}
+	if h.HasPairedPeers() {
+		return true
+	}
+	return h.Host.View().HasCenterMember(h.hubID())
 }
 
 // KnownHubName returns a known peer's or record's name for id ("" when unknown).

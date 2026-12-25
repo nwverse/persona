@@ -297,7 +297,7 @@ internal fun TaskDecisionAnswers(
             requestedMode = ep.mode,
             machineName = ep.machine?.takeIf(String::isNotBlank)?.let(host.machineName),
             launcher = ep.launcher?.takeIf(String::isNotBlank),
-            unverifiedCause = ep.unverifiedCause?.raw,
+            unverifiedCause = ep.unverifiedCause?.raw, surface = ExecutionPermissionSurface.Decision,
         )
     }
     fun choose(index: Int) {

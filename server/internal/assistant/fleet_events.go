@@ -78,7 +78,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessions(machine, list)
+				s.setSessionsFromNode(machine, list)
 				return false
 			}
 		}
@@ -588,6 +588,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, err := s.pullInTurn(ctx, machine, q)
 		return out, true, err
+	case assistantwire.NodeToolErrorRecall:
+		var q assistantwire.ToolErrorRecallQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		return s.handleToolErrorRecall(ctx, machine, q), true, nil
 	case "mcp.call":
 		p, err := mcpdedup.DecodeRequest(params)
 		if err != nil {

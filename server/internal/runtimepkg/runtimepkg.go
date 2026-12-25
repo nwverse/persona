@@ -70,7 +70,7 @@ const ClaudeCodePlugin = "persona-claude-code-plugin"
 
 // Assets are packages that are not a runtime's: carried and loaded like Packages, but no runtime loader hashes them, so
 // they are not in the loader's list (package.js PACKAGES). A pattern ending in "/**" takes every file under that
-// directory (assetSkipped leaves out tests and dependencies).
+// directory (assetSkipped leaves out its README, tests and dependencies).
 var Assets = map[string][]string{
 	ClaudeCodePlugin: {"claude-code-plugin/**"},
 }
@@ -487,7 +487,7 @@ func matchPattern(src, pattern string) ([]string, error) {
 
 // assetSkipped: what a "/**" pattern leaves out of a package, at rel (slash-separated, under the pattern's directory):
 // dependencies (node_modules), hidden files and directories other than .claude-plugin (a Claude Code plugin's
-// manifest), and tests (*.test.*, test/, tests/, evals/).
+// manifest), tests (*.test.*, test/, tests/, evals/), and the directory's own README.md, which is for developers.
 func assetSkipped(rel string, dir bool) bool {
 	base := path.Base(rel)
 	switch {
@@ -495,7 +495,7 @@ func assetSkipped(rel string, dir bool) bool {
 		return dir
 	case strings.HasPrefix(base, "."):
 		return base != ".claude-plugin"
-	case !dir && strings.Contains(base, ".test."):
+	case !dir && (strings.Contains(base, ".test.") || rel == "README.md"):
 		return true
 	}
 	return false

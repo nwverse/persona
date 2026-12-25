@@ -48,20 +48,10 @@ func (s *stateOwnerRecordStore) PutSetting(_ context.Context, key string, v any)
 	return nil
 }
 
-type stateOwnerView struct {
-	reachable map[string]bool
-}
-
-func (v *stateOwnerView) Available() bool          { return v != nil }
-func (v *stateOwnerView) Reachable(id string) bool { return v != nil && v.reachable[id] }
-func (v *stateOwnerView) Next(string) string       { return "" }
-func (v *stateOwnerView) Name(string) string       { return "" }
-func (v *stateOwnerView) RouteHubs() []RouteHub    { return nil }
-
 type stateOwnerHost struct {
 	electionWriteHost
 	recStore          RecordStore
-	view              atomic.Pointer[stateOwnerView]
+	view              atomic.Pointer[TopologyView]
 	deferPersist      atomic.Bool
 	onStopHandover    func()
 	onMeshRebuild     func()
@@ -69,7 +59,7 @@ type stateOwnerHost struct {
 }
 
 func (h *stateOwnerHost) RecordStore() RecordStore { return h.recStore }
-func (h *stateOwnerHost) View() View               { return h.view.Load() }
+func (h *stateOwnerHost) View() *TopologyView      { return h.view.Load() }
 func (h *stateOwnerHost) IsDeviceRevoked(string) bool {
 	return false
 }
@@ -252,7 +242,8 @@ func TestFederationStateOwnerConcurrentRace(t *testing.T) {
 	st := newRecordingElectionStore()
 	recStore := newStateOwnerRecordStore()
 	var p *peer
-	host := &stateOwnerHost{
+	var host *stateOwnerHost
+	host = &stateOwnerHost{
 		electionWriteHost: electionWriteHost{
 			id:        "hub-a",
 			store:     st,
@@ -260,14 +251,10 @@ func TestFederationStateOwnerConcurrentRace(t *testing.T) {
 		},
 		recStore: recStore,
 		onMeshRebuild: func() {
-			p.RebuildTopology(nil, func(own *Record, records map[string]*Record, keep func(id string, reachable bool) bool) {
-				for id := range records {
-					_ = keep(id, id != "hub-stale")
-				}
-			})
+			p.RebuildTopology(host.view.Load(), host.view.Store)
 		},
 	}
-	host.view.Store(&stateOwnerView{reachable: map[string]bool{"hub-b": true}})
+	host.view.Store(NewTopologyView("hub-a", map[string]*ViewHub{"hub-b": {Reachable: true}}))
 	p = NewPeer(host, &TunnelState{}, nil)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-a", Term: 1})

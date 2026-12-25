@@ -14436,6 +14436,216 @@ export interface MemoryLedgerFeedbackResult {
 }
 
 /**
+ * A stable opaque identifier for one unified memory recall item.
+ */
+export type MemoryRecallItemID = string & { readonly __brand: "MemoryRecallItemID" };
+/** A MemoryRecallItemID from its raw string. */
+export function memoryRecallItemID(raw: string): MemoryRecallItemID {
+  return raw as MemoryRecallItemID;
+}
+
+/**
+ * An open task-type token passed through from the platform to a memory source without platform-side allowlisting.
+ */
+export type MemoryRecallTaskType = string & { readonly __brand: "MemoryRecallTaskType" };
+/** A MemoryRecallTaskType from its raw string. */
+export function memoryRecallTaskType(raw: string): MemoryRecallTaskType {
+  return raw as MemoryRecallTaskType;
+}
+
+/**
+ * An optional subtype token refined by the memory source within a recall item kind.
+ */
+export type MemoryRecallSubKind = string & { readonly __brand: "MemoryRecallSubKind" };
+/** A MemoryRecallSubKind from its raw string. */
+export function memoryRecallSubKind(raw: string): MemoryRecallSubKind {
+  return raw as MemoryRecallSubKind;
+}
+
+/**
+ * Why the platform requested unified memory recall.
+ */
+export type MemoryRecallTrigger = "turn_open" | "phase_shift" | "tool_error" | "miss_retry";
+export const MEMORY_RECALL_TRIGGERS: readonly MemoryRecallTrigger[] = ["turn_open", "phase_shift", "tool_error", "miss_retry"];
+
+/** A MemoryRecallTrigger this app does not know, kept as it came. */
+export interface UnknownMemoryRecallTrigger {
+  unknown: string;
+}
+
+/** A raw MemoryRecallTrigger: one this app knows, or UnknownMemoryRecallTrigger with the raw value. */
+export function parseMemoryRecallTrigger(raw: string): MemoryRecallTrigger | UnknownMemoryRecallTrigger {
+  const known = MEMORY_RECALL_TRIGGERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallTrigger = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Canonical kind of a recalled dynamic memory item. Unknown future values are retained on the wire.
+ */
+export type MemoryRecallKind = "workflow_card" | "tool_pitfall" | "stance_tension" | "rule_scoped" | "entity_fact" | "person_profile";
+export const MEMORY_RECALL_KINDS: readonly MemoryRecallKind[] = ["workflow_card", "tool_pitfall", "stance_tension", "rule_scoped", "entity_fact", "person_profile"];
+
+/** A MemoryRecallKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallKind: one this app knows, or UnknownMemoryRecallKind with the raw value. */
+export function parseMemoryRecallKind(raw: string): MemoryRecallKind | UnknownMemoryRecallKind {
+  const known = MEMORY_RECALL_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Lifecycle status of a recalled item. Consumers only inject active items.
+ */
+export type MemoryRecallItemStatus = "active" | "candidate" | "dormant" | "retired";
+export const MEMORY_RECALL_ITEM_STATUSES: readonly MemoryRecallItemStatus[] = ["active", "candidate", "dormant", "retired"];
+
+/** A MemoryRecallItemStatus this app does not know, kept as it came. */
+export interface UnknownMemoryRecallItemStatus {
+  unknown: string;
+}
+
+/** A raw MemoryRecallItemStatus: one this app knows, or UnknownMemoryRecallItemStatus with the raw value. */
+export function parseMemoryRecallItemStatus(raw: string): MemoryRecallItemStatus | UnknownMemoryRecallItemStatus {
+  const known = MEMORY_RECALL_ITEM_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallItemStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Kind of privacy-minimized recall closure feedback.
+ */
+export type MemoryRecallFeedbackKind = "miss_report" | "expand_request";
+export const MEMORY_RECALL_FEEDBACK_KINDS: readonly MemoryRecallFeedbackKind[] = ["miss_report", "expand_request"];
+
+/** A MemoryRecallFeedbackKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallFeedbackKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallFeedbackKind: one this app knows, or UnknownMemoryRecallFeedbackKind with the raw value. */
+export function parseMemoryRecallFeedbackKind(raw: string): MemoryRecallFeedbackKind | UnknownMemoryRecallFeedbackKind {
+  const known = MEMORY_RECALL_FEEDBACK_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallFeedbackKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Compact trigger metadata attached to a recalled item.
+ */
+export interface MemoryRecallTriggerIndex {
+  task_types?: MemoryRecallTaskType[];
+  task_hint?: string;
+  tool_scopes?: string[];
+  error_sigs?: string[];
+  entities?: string[];
+}
+
+/**
+ * One compact dynamic memory item returned by memory.recall.
+ */
+export interface MemoryRecallItem {
+  id: MemoryRecallItemID;
+  text: string;
+  status: MemoryRecallItemStatus;
+  origin_space?: string;
+  standing?: boolean;
+  rank?: number;
+  domain?: MemoryBriefDomain;
+  subjects?: string[];
+  source_ref?: string;
+  updated_at?: string;
+  speaker_verified?: boolean;
+  supersedes?: string;
+  kind: MemoryRecallKind;
+  sub_kind?: MemoryRecallSubKind;
+  triggers?: MemoryRecallTriggerIndex;
+  expand_body?: string;
+  lineage_key?: string;
+  ttl_policy?: string;
+  do_instead?: string;
+  task_type?: MemoryRecallTaskType;
+  steps?: string[];
+  anti_patterns?: string[];
+  verified?: boolean;
+  score?: number;
+}
+
+/**
+ * A content-free closure event optionally returned by memory.recall on miss_retry.
+ */
+export interface MemoryRecallFeedback {
+  session_hash: string;
+  trigger: MemoryRecallTrigger;
+  task_type?: MemoryRecallTaskType;
+  missed_item_id_or_hint?: string;
+  catalog_handle?: string;
+  injected_ids?: MemoryRecallItemID[];
+  kind: MemoryRecallFeedbackKind;
+  day?: string;
+}
+
+/**
+ * memory.recall: a read-only unified recall request across turn_open, phase_shift, tool_error and miss_retry
+ * triggers. The platform fills contribution from the manifest, passes through inferred task_type without
+ * allowlisting, and sets is_owner_private_space to true only when the session is affirmatively verified as the
+ * owner's private personal space.
+ */
+export interface MemoryRecallParams {
+  /** The memory_sources item's id. */
+  contribution: string;
+  session_id?: MemoryBriefSessionID;
+  trigger: MemoryRecallTrigger;
+  domain?: MemoryBriefDomain;
+  space?: string;
+  is_owner_private_space?: boolean;
+  projects?: string[];
+  query?: string;
+  task_type?: MemoryRecallTaskType;
+  tool_scopes?: string[];
+  error_sig?: string;
+  kinds?: MemoryRecallKind[];
+  entities?: string[];
+  exclude_ids?: MemoryRecallItemID[];
+  catalog_handle?: string;
+  item_ids?: MemoryRecallItemID[];
+  /** Dynamic recall byte ceiling requested for this trigger. */
+  max_bytes?: number;
+  /** Caller-side work budget in milliseconds. */
+  budget_ms?: number;
+  tension_active?: boolean;
+}
+
+/**
+ * Bounded unified recall response. items is always an array, including an empty array when nothing matches or when
+ * recall degrades.
+ */
+export interface MemoryRecallResult {
+  items: MemoryRecallItem[];
+  total_bytes: number;
+  degraded?: boolean;
+  warnings?: string[];
+  trace_id?: MemoryTraceID;
+  feedback?: MemoryRecallFeedback;
+}
+
+/**
  * Whether the provider can work on this computer: ready; needs_install (its tool is not on the computer: the first
  * offload asks to install it, OffloadTool); needs_setup (the user has to set it up first, in the extension's
  * settings: detail says what); unavailable (detail says why).

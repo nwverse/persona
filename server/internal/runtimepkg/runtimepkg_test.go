@@ -74,7 +74,7 @@ func TestGenerate(t *testing.T) {
 		"claude-code-plugin/.claude-plugin/plugin.json": "{}", "claude-code-plugin/hooks/hooks.json": "{}",
 		"claude-code-plugin/hooks/register.ts": "r", "claude-code-plugin/hooks/register.test.ts": "no",
 		"claude-code-plugin/test/fixture.json": "no", "claude-code-plugin/node_modules/x/index.js": "no",
-		"claude-code-plugin/.gitignore": "no", "claude-code-plugin/README.md": "doc"}
+		"claude-code-plugin/.gitignore": "no", "claude-code-plugin/README.md": "no", "claude-code-plugin/hooks/README.md": "read by a hook"}
 	for path, data := range cmd {
 		_ = os.MkdirAll(filepath.Join(src, filepath.Dir(path)), 0o755)
 		if err := os.WriteFile(filepath.Join(src, path), []byte(data), 0o644); err != nil {
@@ -172,12 +172,12 @@ func TestGenerate(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("paseo copied %v, want %v", got, want)
 	}
-	// An asset's "/**" takes the directory's files, without tests, dependencies and hidden files.
+	// An asset's "/**" takes the directory's files, without its README, tests, dependencies and hidden files.
 	got = got[:0]
 	for _, f := range files[ClaudeCodePlugin] {
 		got = append(got, f.Path)
 	}
-	if want = []string{"claude-code-plugin/.claude-plugin/plugin.json", "claude-code-plugin/README.md",
+	if want = []string{"claude-code-plugin/.claude-plugin/plugin.json", "claude-code-plugin/hooks/README.md",
 		"claude-code-plugin/hooks/hooks.json", "claude-code-plugin/hooks/register.ts"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("claude-code-plugin copied %v, want %v", got, want)
 	}

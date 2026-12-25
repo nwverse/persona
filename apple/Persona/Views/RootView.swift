@@ -175,6 +175,13 @@ struct RootView: View {
         .task(id: extensionSource) {
             await ExtensionSlots.shared.reload(for: extensionSource)
         }
+        // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
+        .task(id: HealthExtensionHomeProbe.scope(for: model)) {
+            await HealthExtensionHomeProbe.shared.probe(scope: HealthExtensionHomeProbe.scope(for: model))
+        }
+        .onChange(of: ExtensionSlots.shared.pages) { _, _ in
+            HealthExtensionHomeProbe.shared.syncFromSharedSlots(scope: HealthExtensionHomeProbe.scope(for: model))
+        }
         // Read the Inbox catalog independently, even while another extension is slow to list.
         .task(id: extensionSource) {
             await InboxItemSlots.shared.reload(for: extensionSource)

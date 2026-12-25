@@ -140,7 +140,7 @@ func (s *Service) pageRoutine() *pageroutine.Component {
 		DiscoveryChanged: s.pageRoutineDiscoveryChanged,
 		SameMachine:      s.sameMachine,
 		Schedule:         s.schedule,
-		Views:            s.viewsComp,
+		Pages:            func() pageroutine.Pages { return s.viewsComp() },
 		SessionOrigin: func(ctx context.Context, machine, session string) (origin, originMachine, ref string, found bool, err error) {
 			origin, ref, _, originMachine, found, err = s.conversationOriginOf(ctx, machine, session)
 			return origin, originMachine, ref, found, err

@@ -236,6 +236,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		if p.Delivery != nil {
 			return i18n.T(lang, "assistant-role_pipeline.reason_handoff_pending")
 		}
+		if ss, ok := StageSessionFor(p, p.Current); ok && ss.InsteadOf != "" {
+			return i18n.T(lang, "assistant-role_pipeline.reason_running_instead", args("instead_of", ss.InsteadOf, "used", ss.Used))
+		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_running", args())
 	case assistantwire.RolePipelineEffectiveStateRework:
 		return i18n.T(lang, "assistant-role_pipeline.reason_rework", args())
@@ -254,6 +257,10 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	case assistantwire.RolePipelineEffectiveStateBlocked:
 		if n := currentNudge(p); n != nil && n.Escalated {
 			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", args("max", fmt.Sprintf("%d", n.Max)))
+		}
+		// Only while that attempt is what blocked it: a later start may be the one that is waited for.
+		if n := len(p.Attempts); n > 0 && p.Attempts[n-1].NotStarted == assistantwire.RolePipelineNoReadonlyAgent && p.Attempts[n-1].At.Equal(p.BlockedAt) {
+			return i18n.T(lang, "assistant-role_pipeline.reason_no_readonly_agent", args())
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_blocked", args())
 	case assistantwire.RolePipelineEffectiveStateInterrupted:

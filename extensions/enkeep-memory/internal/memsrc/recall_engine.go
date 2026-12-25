@@ -4,11 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 )
 
@@ -37,9 +40,9 @@ const (
 	// RecallTermDFCutoffMinDocs is the minimum corpus size before high-frequency
 	// ratio cutoffs apply so tiny synthetic fixtures keep smooth IDF ordering.
 	RecallTermDFCutoffMinDocs = 16
-	// RecallTermDFCutoffRatio zeroes query terms appearing in >= 3.5% of a large
+	// RecallTermDFCutoffRatio zeroes query terms appearing in >= 4.0% of a large
 	// unfiltered corpus (data-driven noise suppression without stopword tables).
-	RecallTermDFCutoffRatio = 0.035
+	RecallTermDFCutoffRatio = 0.04
 	// RecallMinContentRelevanceScore is the minimum absolute IDF-weighted content
 	// relevance required on large corpora (>= 500 docs) whenever a request
 	// carries query text, entities, projects, or tool scopes.
@@ -480,9 +483,19 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 		if it.OriginSpace != "" {
 			spaces = spBuf[:]
 		}
+		var entBuf [16]string
+		ents := append(entBuf[:0], it.SourceRef, it.ID, it.LineageKey, it.SubKind)
 		var buf [12]string
 		texts := append(append(append(buf[:0], it.Text, it.DoInstead), it.Steps...), it.AntiPatterns...)
-		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Texts: texts})
+		if it.Triggers != nil {
+			ents = append(ents, it.Triggers.Entities...)
+			ents = append(ents, it.Triggers.ToolScopes...)
+			ents = append(ents, it.Triggers.ErrorSigs...)
+			if it.Triggers.TaskHint != "" {
+				texts = append(texts, it.Triggers.TaskHint)
+			}
+		}
+		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Entities: ents, Texts: texts})
 		if cls == RecallPrivacyBlock || (cls == RecallPrivacyOwnerPrivate && !allowLife) {
 			continue
 		}
@@ -551,7 +564,11 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 		tr.RejectReasons["empty_query_terms"]++
 		return nil
 	}
-	termWeights, effTotalDocs, queryBudget := computeRecallTermWeights(queryTerms, dfCorpus, stats)
+	var qm RecallTokenMatcher
+	if len(queryTerms) > 0 {
+		qm = NewRecallTokenMatcher(queryTerms, nil, nil)
+	}
+	termWeights, effTotalDocs, queryBudget := computeRecallTermWeights(queryTerms, &qm, dfCorpus, stats)
 	minFloor := RecallMinRelevanceFloor(effTotalDocs, queryBudget)
 	effSlots := RecallQueryEffectiveTermCount(queryTerms)
 
@@ -560,7 +577,9 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 		score int
 	}
 	rows := make([]scored, 0, len(items))
-	for _, it := range items {
+	var aBuf, bBuf [16]string
+	for i := range items {
+		it := items[i]
 		if len(wantKinds) > 0 && !containsString(wantKinds, NormalizeRecallKind(it.Kind)) {
 			continue
 		}
@@ -568,7 +587,7 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 			tr.RejectReasons["blacklisted_item"]++
 			continue
 		}
-		s := ruleScoreWithWeights(it, taskType, queryTerms, termWeights, minFloor, effSlots, effTotalDocs, stats, scopes, entities, projects)
+		s := ruleScoreWithWeights(&it, taskType, queryTerms, &qm, termWeights, aBuf[:0], bBuf[:0], minFloor, effSlots, effTotalDocs, stats, scopes, entities, projects)
 		if s <= 0 {
 			tr.RejectReasons["no_signal_match"]++
 			continue
@@ -595,7 +614,7 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 	return out
 }
 
-func computeRecallTermWeights(queryTerms []RecallQueryTerm, dfCorpus []RecallItem, stats *RecallCorpusStats) ([]int, int, int) {
+func computeRecallTermWeights(queryTerms []RecallQueryTerm, qm *RecallTokenMatcher, dfCorpus []RecallItem, stats *RecallCorpusStats) ([]int, int, int) {
 	if len(queryTerms) == 0 {
 		total := len(dfCorpus)
 		if stats != nil && stats.TotalDocs > total {
@@ -606,11 +625,12 @@ func computeRecallTermWeights(queryTerms []RecallQueryTerm, dfCorpus []RecallIte
 	weights := make([]int, len(queryTerms))
 	effDFs := make([]int, len(queryTerms))
 	hotDF := make([]int, len(queryTerms))
-	for _, it := range dfCorpus {
-		for i, t := range queryTerms {
-			if recallItemMatchesToken(it, t.Token) {
-				hotDF[i]++
-			}
+	var aBuf, bBuf [16]string
+	for i := range dfCorpus {
+		mt := ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, nil, &dfCorpus[i], nil)
+		aMask, bMask, _, _ := qm.Match(mt)
+		for m := aMask | bMask; m != 0; m &= m - 1 {
+			hotDF[bits.TrailingZeros64(m)]++
 		}
 	}
 	if stats != nil && stats.TotalDocs > 0 && len(stats.TermDF) == len(queryTerms) {
@@ -649,53 +669,236 @@ func computeRecallTermWeights(queryTerms []RecallQueryTerm, dfCorpus []RecallIte
 	return weights, totalDocs, RecallQueryIDFBudget(queryTerms, weights, effDFs)
 }
 
-func recallItemMatchesAnchor(it RecallItem, tokLower string) bool {
-	if tokLower == "" {
-		return false
-	}
-	if it.SourceRef != "" && ContainsQueryTokenFold(it.SourceRef, tokLower) {
+// RecallMatchText holds the canonical stack-backed anchor and body text views
+// shared by hot-index ranking, sidecar lookup, and live entry scanning.
+type RecallMatchText struct {
+	Anchors []string
+	Body    []string
+}
+
+// IsOpaqueRecallRef reports whether s is a machine-generated reference token
+// (e.g. "people/lark-..." or an 8+-digit numeric ID) that should not match
+// free-text query tokens directly.
+func IsOpaqueRecallRef(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(s, "people/lark-") || strings.HasPrefix(s, "person:lark-") || strings.HasPrefix(s, "n-") {
 		return true
 	}
-	if it.Triggers != nil {
-		if it.Triggers.TaskHint != "" && ContainsQueryTokenFold(it.Triggers.TaskHint, tokLower) {
-			return true
-		}
-		for _, e := range it.Triggers.Entities {
-			if ContainsQueryTokenFold(e, tokLower) {
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			if digits++; digits >= 8 {
 				return true
+			}
+		} else {
+			digits = 0
+		}
+	}
+	return false
+}
+
+func appendNonEmpty(dst []string, vals ...string) []string {
+	for _, v := range vals {
+		if v != "" {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+// AppendEntryEntityAnchors appends non-opaque entity identifiers and resolved
+// display/alias names from e into dst. Shared by ExtractRecallMatchText and
+// entry-to-RecallSource entity derivation.
+func AppendEntryEntityAnchors(dst []string, e *entry.Entry, entityNames map[string][]string) []string {
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if !IsOpaqueRecallRef(s) {
+			dst = append(dst, s)
+		}
+		if len(entityNames) == 0 {
+			return
+		}
+		names, ok := entityNames[s]
+		if !ok {
+			if k := strings.ToLower(strings.TrimSpace(s)); k != s {
+				names = entityNames[k]
+			}
+		}
+		for _, alias := range names {
+			if alias != "" && !IsOpaqueRecallRef(alias) {
+				dst = append(dst, alias)
 			}
 		}
 	}
-	return false
+	for _, s := range [...]string{e.Object, e.Subject, e.Target, e.Person, e.Impact.Object} {
+		add(s)
+	}
+	for i := range e.Scopes {
+		name := e.Scopes[i].Name
+		if name == "" {
+			continue
+		}
+		if k := strings.ToLower(strings.TrimSpace(string(e.Scopes[i].Kind))); k != "" && k != "global" {
+			add(k + ":" + name)
+		}
+		add(name)
+	}
+	return appendNonEmpty(dst, e.ObservedSceneTypes...)
 }
 
-func recallItemMatchesBody(it RecallItem, tokLower string) bool {
-	if ContainsQueryTokenFold(it.Text, tokLower) {
-		return true
-	}
-	if it.DoInstead != "" && ContainsQueryTokenFold(it.DoInstead, tokLower) {
-		return true
-	}
-	for _, st := range it.Steps {
-		if st != "" && ContainsQueryTokenFold(st, tokLower) {
-			return true
+// ExtractRecallMatchText is the single shared extractor for matchable anchor
+// and body text across live *entry.Entry records, sidecar RecallSource records,
+// and hot-index RecallItem records. Pass stack-backed slices for zero-alloc scans.
+func ExtractRecallMatchText(anchorBuf, bodyBuf []string, e *entry.Entry, src *RecallSource, it *RecallItem, entityNames map[string][]string) RecallMatchText {
+	anchors, body := anchorBuf[:0], bodyBuf[:0]
+	switch {
+	case e != nil:
+		anchors = appendNonEmpty(anchors, e.OriginVersion, e.TaskHint)
+		anchors = AppendEntryEntityAnchors(anchors, e, entityNames)
+		text := e.Text
+		if e.User != nil && e.User.Text != "" {
+			text = e.User.Text
 		}
-	}
-	for _, ap := range it.AntiPatterns {
-		if ap != "" && ContainsQueryTokenFold(ap, tokLower) {
-			return true
+		body = appendNonEmpty(body, text, e.Situation, e.Choice, e.Fix, e.Pitfall)
+		body = appendNonEmpty(body, e.Steps...)
+		body = appendNonEmpty(body, e.AntiPatterns...)
+	case src != nil:
+		anchors = appendNonEmpty(anchors, src.SourceRef, src.TaskHint, src.Object)
+		anchors = appendNonEmpty(anchors, src.Entities...)
+		body = appendNonEmpty(body, src.Text, src.Situation, src.Choice, src.Fix, src.Pitfall)
+		body = appendNonEmpty(body, src.Steps...)
+		body = appendNonEmpty(body, src.AntiPatterns...)
+	case it != nil:
+		anchors = appendNonEmpty(anchors, it.SourceRef)
+		if it.Triggers != nil {
+			anchors = appendNonEmpty(anchors, it.Triggers.TaskHint)
+			anchors = appendNonEmpty(anchors, it.Triggers.Entities...)
 		}
+		body = appendNonEmpty(body, it.Text, it.DoInstead)
+		body = appendNonEmpty(body, it.Steps...)
+		body = appendNonEmpty(body, it.AntiPatterns...)
 	}
-	return false
+	return RecallMatchText{Anchors: anchors, Body: body}
 }
 
-func recallItemMatchesToken(it RecallItem, tokLower string) bool {
-	return recallItemMatchesBody(it, tokLower) || recallItemMatchesAnchor(it, tokLower)
+type recallTokenSet struct {
+	tokens       [64]string
+	needBoundary [64]bool
+	asciiFirst   [256]uint64
+	asciiSecond  [256]uint64
+	hasASCII     bool
+	nonASCIIIdx  [64]uint8
+	nonASCIIN    int
+}
+
+func (s *recallTokenSet) add(idx int, tokLower string) {
+	tokLower = strings.ToLower(tokLower)
+	if idx < 0 || idx >= 64 || len(tokLower) < 2 {
+		return
+	}
+	s.tokens[idx] = tokLower
+	if !isAllASCII(tokLower) {
+		s.nonASCIIIdx[s.nonASCIIN] = uint8(idx)
+		s.nonASCIIN++
+		return
+	}
+	s.hasASCII = true
+	s.needBoundary[idx] = len(tokLower) <= 3 && isPureASCIIWord(tokLower)
+	bit := uint64(1) << uint(idx)
+	for pos, tbl := range [2]*[256]uint64{&s.asciiFirst, &s.asciiSecond} {
+		b := tokLower[pos]
+		tbl[b] |= bit
+		if b >= 'a' && b <= 'z' {
+			tbl[b-('a'-'A')] |= bit
+		}
+	}
+}
+
+func (s *recallTokenSet) matchSlice(texts []string, matched uint64) uint64 {
+	for _, hay := range texts {
+		if len(hay) < 2 {
+			continue
+		}
+		if s.hasASCII {
+			for i, limit := 0, len(hay)-2; i <= limit; i++ {
+				for m := s.asciiFirst[hay[i]] & s.asciiSecond[hay[i+1]] &^ matched; m != 0; m &= m - 1 {
+					idx := bits.TrailingZeros64(m)
+					tok := s.tokens[idx]
+					end := i + len(tok)
+					if end > len(hay) {
+						continue
+					}
+					if s.needBoundary[idx] && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (end < len(hay) && isRecallASCIIAlphaNum(hay[end]))) {
+						continue
+					}
+					if hasPrefixASCIIFold(hay[i+2:], tok[2:]) {
+						matched |= uint64(1) << uint(idx)
+					}
+				}
+			}
+		}
+		for k := 0; k < s.nonASCIIN; k++ {
+			idx := int(s.nonASCIIIdx[k])
+			if bit := uint64(1) << uint(idx); matched&bit == 0 && strings.Contains(hay, s.tokens[idx]) {
+				matched |= bit
+			}
+		}
+	}
+	return matched
+}
+
+// RecallTokenMatcher matches up to 64 query terms, 16 entities, and 16 projects
+// against a RecallMatchText in a single zero-allocation pass per text slice.
+type RecallTokenMatcher struct {
+	querySet, structSet recallTokenSet
+	hasQuery, hasStruct bool
+}
+
+// NewRecallTokenMatcher compiles query terms, entities, and projects into a
+// stack-friendly single-pass matcher.
+func NewRecallTokenMatcher(qTerms []RecallQueryTerm, ents, projs []string) RecallTokenMatcher {
+	var m RecallTokenMatcher
+	for i := 0; i < len(qTerms) && i < 64; i++ {
+		if len(qTerms[i].Token) >= 2 {
+			m.querySet.add(i, qTerms[i].Token)
+			m.hasQuery = true
+		}
+	}
+	for i := 0; i < len(ents) && i < 16; i++ {
+		if len(ents[i]) >= 2 {
+			m.structSet.add(i, ents[i])
+			m.hasStruct = true
+		}
+	}
+	for i := 0; i < len(projs) && i < 16; i++ {
+		if len(projs[i]) >= 2 {
+			m.structSet.add(16+i, projs[i])
+			m.hasStruct = true
+		}
+	}
+	return m
+}
+
+// Match returns disjoint anchor and body query-term masks plus entity and
+// project match masks across mt.
+func (m *RecallTokenMatcher) Match(mt RecallMatchText) (anchorMask, bodyMask uint64, entMask, projMask uint16) {
+	if m.hasQuery {
+		anchorMask = m.querySet.matchSlice(mt.Anchors, 0)
+		bodyMask = m.querySet.matchSlice(mt.Body, anchorMask) &^ anchorMask
+	}
+	if m.hasStruct {
+		sm := m.structSet.matchSlice(mt.Body, m.structSet.matchSlice(mt.Anchors, 0))
+		entMask, projMask = uint16(sm), uint16(sm>>16)
+	}
+	return anchorMask, bodyMask, entMask, projMask
 }
 
 func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, projects []string) int {
 	var qts []RecallQueryTerm
 	var weights []int
+	var qm RecallTokenMatcher
 	if len(queryTerms) > 0 {
 		qts = make([]RecallQueryTerm, len(queryTerms))
 		weights = make([]int, len(queryTerms))
@@ -703,11 +906,13 @@ func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, pro
 			qts[i] = RecallQueryTerm{Token: t}
 			weights[i] = RecallTermIDFWeight(1, 1)
 		}
+		qm = NewRecallTokenMatcher(qts, nil, nil)
 	}
-	return ruleScoreWithWeights(it, taskType, qts, weights, recallMinContentRelevanceSmallCorpus, len(qts), 0, nil, scopes, entities, projects)
+	var aBuf, bBuf [16]string
+	return ruleScoreWithWeights(&it, taskType, qts, &qm, weights, aBuf[:0], bBuf[:0], recallMinContentRelevanceSmallCorpus, len(qts), 0, nil, scopes, entities, projects)
 }
 
-func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQueryTerm, termWeights []int, minFloor, effSlots, effTotalDocs int, stats *RecallCorpusStats, scopes, entities, projects []string) int {
+func ruleScoreWithWeights(it *RecallItem, taskType string, queryTerms []RecallQueryTerm, qm *RecallTokenMatcher, termWeights []int, aBuf, bBuf []string, minFloor, effSlots, effTotalDocs int, stats *RecallCorpusStats, scopes, entities, projects []string) int {
 	hasContentQuery := len(queryTerms) > 0 || len(scopes) > 0 || len(entities) > 0 || len(projects) > 0
 	hasExplicitSignal := hasContentQuery || taskType != ""
 
@@ -718,7 +923,7 @@ func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQue
 			(it.Triggers != nil && containsString(normalizeList(it.Triggers.TaskTypes), taskType)) {
 			exactTaskMatch = true
 			taskSignal = 60
-		} else if aff := taskTypeAffinityScore(it, taskType); aff > 0 {
+		} else if aff := taskTypeAffinityScore(*it, taskType); aff > 0 {
 			taskSignal = aff
 		}
 	}
@@ -727,37 +932,26 @@ func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQue
 	specificStructuredHits := 0
 	if it.Triggers != nil {
 		for _, sc := range scopes {
-			if scopeMatches(it, sc) {
+			if scopeMatches(*it, sc) {
 				contentScore += 500
 				specificStructuredHits++
 			}
 		}
-		for _, ent := range entities {
-			if triggerContains(it.Triggers.Entities, ent) || ContainsQueryTokenFold(it.Text, ent) {
-				df := 0
-				if stats != nil && stats.EntityDF != nil {
-					df = stats.EntityDF[ent]
-				}
-				w, spec := RecallStructuredTermWeight(df, effTotalDocs, true)
-				contentScore += w
-				if spec {
-					specificStructuredHits++
-				}
-			}
+	}
+	addStructScore := func(df int, isEnt bool) {
+		w, spec := RecallStructuredTermWeight(df, effTotalDocs, isEnt)
+		contentScore += w
+		if spec {
+			specificStructuredHits++
 		}
-	} else {
-		for _, ent := range entities {
-			if ContainsQueryTokenFold(it.Text, ent) {
-				df := 0
-				if stats != nil && stats.EntityDF != nil {
-					df = stats.EntityDF[ent]
-				}
-				w, spec := RecallStructuredTermWeight(df, effTotalDocs, true)
-				contentScore += w
-				if spec {
-					specificStructuredHits++
-				}
+	}
+	for _, ent := range entities {
+		if (it.Triggers != nil && triggerContains(it.Triggers.Entities, ent)) || ContainsQueryTokenFold(it.Text, ent) {
+			df := 0
+			if stats != nil && stats.EntityDF != nil {
+				df = stats.EntityDF[ent]
 			}
+			addStructScore(df, true)
 		}
 	}
 	// Project anchors live on SourceRef / triggers and must never dereference
@@ -774,35 +968,18 @@ func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQue
 			if stats != nil && stats.ProjectDF != nil {
 				df = stats.ProjectDF[p]
 			}
-			w, spec := RecallStructuredTermWeight(df, effTotalDocs, false)
-			contentScore += w
-			if spec {
-				specificStructuredHits++
-			}
+			addStructScore(df, false)
 		}
 	}
 
 	distinctTermHits := 0
 	if len(queryTerms) > 0 {
-		var bodyMask, anchorMask uint64
 		limit := len(queryTerms)
 		if limit > 64 {
 			limit = 64
 		}
-		for i := 0; i < limit; i++ {
-			if i >= len(termWeights) || termWeights[i] <= 0 {
-				continue
-			}
-			t := queryTerms[i].Token
-			if len(t) < 2 {
-				continue
-			}
-			if recallItemMatchesAnchor(it, t) {
-				anchorMask |= uint64(1) << uint(i)
-			} else if recallItemMatchesBody(it, t) {
-				bodyMask |= uint64(1) << uint(i)
-			}
-		}
+		mt := ExtractRecallMatchText(aBuf, bBuf, nil, nil, it, nil)
+		anchorMask, bodyMask, _, _ := qm.Match(mt)
 		var termScore int
 		termScore, distinctTermHits = ScoreRecallTermMasks(queryTerms[:limit], termWeights[:limit], bodyMask, anchorMask)
 		contentScore += termScore
@@ -856,67 +1033,30 @@ func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQue
 }
 
 func taskTypeAffinityScore(it RecallItem, taskType string) int {
-	k := NormalizeRecallKind(it.Kind)
+	if NormalizeRecallKind(it.Kind) != RecallKindStanceTension {
+		return 0
+	}
 	itTT := strings.ToLower(strings.TrimSpace(it.TaskType))
-	switch taskType {
-	case "open_deliberation":
-		if k == RecallKindStanceTension && (itTT == "solution_design" || itTT == "problem_discovery") {
-			return 25
-		}
-	case "solution_design":
-		if k == RecallKindStanceTension && itTT == "open_deliberation" {
-			return 25
-		}
-	case "incident_debug":
-		if k == RecallKindStanceTension && itTT == "problem_discovery" {
-			return 25
-		}
+	if (taskType == "open_deliberation" && (itTT == "solution_design" || itTT == "problem_discovery")) ||
+		(taskType == "solution_design" && itTT == "open_deliberation") ||
+		(taskType == "incident_debug" && itTT == "problem_discovery") {
+		return 25
 	}
 	return 0
 }
 
+var kindTaskBonuses = map[string]map[string]int{
+	"open_deliberation": {RecallKindStanceTension: 16, RecallKindPersonProfile: 12, RecallKindRuleScoped: 10, RecallKindWorkflowCard: 10},
+	"personal_affair":   {RecallKindEntityFact: 14, RecallKindPersonProfile: 14, RecallKindWorkflowCard: 12, RecallKindStanceTension: 10},
+	"cross_party_coord": {RecallKindPersonProfile: 14, RecallKindWorkflowCard: 12, RecallKindRuleScoped: 12, RecallKindEntityFact: 10},
+	"":                  {RecallKindWorkflowCard: 12, RecallKindToolPitfall: 10, RecallKindStanceTension: 8, RecallKindRuleScoped: 6},
+}
+
 func recallKindTaskBonus(kind, taskType string) int {
-	switch taskType {
-	case "open_deliberation":
-		switch kind {
-		case RecallKindStanceTension:
-			return 16
-		case RecallKindPersonProfile:
-			return 12
-		case RecallKindRuleScoped, RecallKindWorkflowCard:
-			return 10
-		}
-	case "personal_affair":
-		switch kind {
-		case RecallKindEntityFact, RecallKindPersonProfile:
-			return 14
-		case RecallKindWorkflowCard:
-			return 12
-		case RecallKindStanceTension:
-			return 10
-		}
-	case "cross_party_coord":
-		switch kind {
-		case RecallKindPersonProfile:
-			return 14
-		case RecallKindWorkflowCard, RecallKindRuleScoped:
-			return 12
-		case RecallKindEntityFact:
-			return 10
-		}
-	default:
-		switch kind {
-		case RecallKindWorkflowCard:
-			return 12
-		case RecallKindToolPitfall:
-			return 10
-		case RecallKindStanceTension:
-			return 8
-		case RecallKindRuleScoped:
-			return 6
-		}
+	if m, ok := kindTaskBonuses[taskType]; ok {
+		return m[kind]
 	}
-	return 0
+	return kindTaskBonuses[""][kind]
 }
 
 // ContainsQueryToken matches a lower-cased query token against lower-cased
@@ -928,10 +1068,7 @@ func ContainsQueryToken(hay, tok string) bool {
 }
 
 // ContainsQueryTokenFold matches a pre-lowercased query token against raw
-// haystack text without allocating a lower-cased copy of haystack. Non-ASCII
-// tokens (such as CJK bigrams) have no ASCII case folding and run directly via
-// strings.Contains; pure-ASCII tokens fold bytes in place with word-boundary
-// checks for short (<=3 byte) pure-alphanumeric tokens.
+// haystack text without allocating a lower-cased copy of haystack.
 func ContainsQueryTokenFold(hay, tokLower string) bool {
 	if hay == "" || tokLower == "" || len(tokLower) > len(hay) {
 		return false
@@ -945,36 +1082,16 @@ func ContainsQueryTokenFold(hay, tokLower string) bool {
 	if first >= 'a' && first <= 'z' {
 		firstUpper = first - ('a' - 'A')
 	}
-	limit := len(hay) - len(tokLower)
-	for i := 0; i <= limit; i++ {
-		c := hay[i]
-		if c != first && c != firstUpper {
+	for i, limit := 0, len(hay)-len(tokLower); i <= limit; i++ {
+		if hay[i] != first && hay[i] != firstUpper {
 			continue
 		}
-		if needBoundary && i > 0 && isRecallASCIIAlphaNum(hay[i-1]) {
+		if needBoundary && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (i+len(tokLower) < len(hay) && isRecallASCIIAlphaNum(hay[i+len(tokLower)]))) {
 			continue
 		}
-		matched := true
-		for j := 1; j < len(tokLower); j++ {
-			hc := hay[i+j]
-			if hc >= 'A' && hc <= 'Z' {
-				hc += 'a' - 'A'
-			}
-			if hc != tokLower[j] {
-				matched = false
-				break
-			}
+		if hasPrefixASCIIFold(hay[i+1:], tokLower[1:]) {
+			return true
 		}
-		if !matched {
-			continue
-		}
-		if needBoundary {
-			rightPos := i + len(tokLower)
-			if rightPos < len(hay) && isRecallASCIIAlphaNum(hay[rightPos]) {
-				continue
-			}
-		}
-		return true
 	}
 	return false
 }
@@ -1083,20 +1200,14 @@ func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 // recallKindPriority decides which duplicate survives. Execution steps win
 // for workflow questions; value forks keep stance; hard redlines live in the
 // resident nucleus and are never in this dynamic pool.
+var kindPriorityMap = map[string]int{
+	RecallKindWorkflowCard: 5, RecallKindToolPitfall: 4, RecallKindStanceTension: 4,
+	RecallKindRuleScoped: 3, RecallKindEntityFact: 2, RecallKindPersonProfile: 2,
+}
+
 func recallKindPriority(k string) int {
-	switch NormalizeRecallKind(k) {
-	case RecallKindWorkflowCard:
-		return 5
-	case RecallKindToolPitfall:
-		return 4
-	case RecallKindStanceTension:
-		return 4
-	case RecallKindRuleScoped:
-		return 3
-	case RecallKindEntityFact:
-		return 2
-	case RecallKindPersonProfile:
-		return 2
+	if p := kindPriorityMap[NormalizeRecallKind(k)]; p > 0 {
+		return p
 	}
 	return 1
 }
@@ -1570,14 +1681,7 @@ func triggerContains(list []string, want string) bool {
 	return false
 }
 
-func containsString(list []string, want string) bool {
-	for _, s := range list {
-		if s == want {
-			return true
-		}
-	}
-	return false
-}
+func containsString(list []string, want string) bool { return slices.Contains(list, want) }
 
 // IsBlacklistedToolScope is the exported scope gate for adapters outside the
 // memsrc package (e.g. the root state->source adapter).

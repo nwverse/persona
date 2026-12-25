@@ -1668,10 +1668,24 @@ using Edit to recover one or Delete to withdraw it. A review edit can include `e
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
-completed input must match the expected ordinal, follow the saved step and have a timestamp at or after dispatch.
-The normalized text and ordered attachments must match, including an empty caption for photos alone. Each photo
-requires the same media type and exact bytes from the native export or a readable local file.
-The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
+text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
+and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
+shift. Each message that waits for its receipt remembers every other send of the same words, from the queue or directly:
+all later ones, those of the minute before, and those into a turn that still ran (`others`). So a lost message is never confirmed by the record of another
+send. Sends less than a minute apart take one input each, in the order they were written; with more or fewer inputs than
+sends none is recognized. A message without words goes by its photos. An input at the expected ordinal, after the saved
+step, at or after dispatch, is still accepted when no other send of the same words can have left it, or when there is an
+input for every send. Each photo requires the same media type and exact bytes from the native export or a readable
+local file.
+The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueued`): supervision, relays and messages
+from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
+queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
+recovers a task.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart. Among them is a
+note for each message of the last minute, from the queue or sent directly: a digest of its words, the time and the
+number of photos, no text. So a restart does not forget what else can have left an input. The file exists as soon as a
+message was sent. A branch ignores a copy of the file that names the conversation it came from.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).
 For local Antigravity maintenance the node sends bare `/compact` when the generated `AGENTS.md` already
