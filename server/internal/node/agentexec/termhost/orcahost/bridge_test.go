@@ -20,8 +20,9 @@ type startLocal struct{ BridgeLocal }
 func (startLocal) StartID(id string) string               { return id }
 func (startLocal) StartPrefix() string                    { return "persona-" }
 func (startLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
-func (startLocal) NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (string, string, int64) {
-	return orcaStartHubID, title, updated
+func (startLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
+	e.Persona = orcaStartHubID
+	return e
 }
 
 // On an Orca whose agent.launch has no chat surface, a start goes through agentSession.create, its envelope naming no

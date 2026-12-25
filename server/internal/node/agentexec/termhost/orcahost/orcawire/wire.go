@@ -65,9 +65,17 @@ type BookEntry struct {
 	Provider string `json:"provider,omitempty"`
 	Cwd      string `json:"cwd,omitempty"`
 	Space    string `json:"space,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Parent   string `json:"parent,omitempty"`
-	Title    string `json:"title,omitempty"`
+	// SpaceName is what the chat's workspace is called; "" in an entry an earlier node wrote.
+	SpaceName string `json:"space_name,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Parent    string `json:"parent,omitempty"`
+	// Title is the chat's own title in Orca. What the chat is listed as follows from it and the next three
+	// (orcahost.ChatTitle): Bot is the bot whose chat it is, Home whether it is that bot's open Home Chat, and Named the
+	// name somebody last gave the chat, as far as Persona was told.
+	Title string `json:"title,omitempty"`
+	Bot   string `json:"bot,omitempty"`
+	Home  bool   `json:"home,omitempty"`
+	Named string `json:"named,omitempty"`
 	// Updated is the chat's last change (epoch ms), Seen when the bridge last saw it open in Orca.
 	Updated int64 `json:"updated,omitempty"`
 	Seen    int64 `json:"seen"`

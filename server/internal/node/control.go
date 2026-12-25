@@ -966,7 +966,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
-		if w.Label == base {
+		if namedAfterFolder(w, base) {
 			return w.ID, nil
 		}
 	}
