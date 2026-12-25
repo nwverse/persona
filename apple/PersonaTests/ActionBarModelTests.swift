@@ -196,7 +196,7 @@ struct ActionBarModelTests {
         _ = model.current()
         try await settle(model)
         model.disappeared()
-        clock = now + 3600
+        clock = now + 60 // the minute: the 1 s skip after a draw stays far below it
         let worked = model.worked
         model.appeared()
         try await settle(model)
