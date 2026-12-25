@@ -1306,10 +1306,16 @@ struct HeaderModeButton: View, Equatable {
     /// The capsule is as tall as the row's tabs; its 44 pt target overhangs the row by this much above and below.
     static let overhang = (Theme.Size.tapTarget - Theme.Size.wellS) / 2
 
-    var body: some View {
-        #if DEBUG || PERF_SIGNPOST
-        let _ = PerfTrace.body("HeaderModeButton")
-        #endif
+    private struct Presentation {
+        var mode: String?
+        var words: String
+        var switchable: Bool
+        var header: String
+        var hint: String
+        var tooltip: String
+    }
+
+    private func presentation() -> Presentation {
         // A session that lists its own modes (#8261) has those two rows alone, one of them always on: no mode reported is
         // its own approval, drawn as a mode not known (`headerLook(session:)`).
         let mode = SessionModes.current(session)
@@ -1318,36 +1324,67 @@ struct HeaderModeButton: View, Equatable {
         // A restart into Allow Everything waits for the turn to end (#6513): the capsule keeps the mode it runs in, and
         // the menu's title, VoiceOver and the pointer's tooltip say the restart is coming.
         let pending = SessionModes.pending(session)
-        let nextStart = switchable && session.canEditStoppedClaudeModes ? SessionModes.nextStartNote : nil
-        Menu {
-            // "Permission Mode: …" heads the list, as on the web and Android. The modes are switches, the current one on:
-            // an iOS menu draws no section header over an inline picker's options, whether the section is around the
-            // picker or inside it (docs/lessons/ios.md), and does over switches (the composer's ultracode section).
-            Section {
-                ForEach(SessionModes.menuOptions(session)) { o in
-                    MenuChoice(id: o.id, selected: mode, reselect: session.bypassPending, pick: pick) {
-                        Label { Text(o.title); Text(o.detail) } icon: { ThemedIcon(o.symbol) }
-                    }
-                }
-                .disabled(!switchable)
-                // Allow Everything where this agent cannot take it while it runs: there, and why under it (a menu draws
-                // no footers; it keeps an item's second `Text`, not a `Label`'s).
-                if let o = SessionModes.bypassUnavailable(session) {
-                    Button {} label: { Text(o.title); Text(o.detail); Theme.Icon.image(o.symbol) }.disabled(true)
-                }
-            } header: {
-                // Why nothing can be picked goes under the title: words, not a grayed item.
-                Text([words, !switchable && !session.status.isLive ? StateName.notRunning.text : nil, nextStart, pending].compactMap { $0 }.joined(separator: "\n"))
+        let nextStart: String? = switchable && session.canEditStoppedClaudeModes ? SessionModes.nextStartNote : nil
+        let detailNote = pending ?? nextStart
+        var headerLines = [words]
+        if !switchable && !session.status.isLive { headerLines.append(StateName.notRunning.text) }
+        if let nextStart { headerLines.append(nextStart) }
+        if let pending { headerLines.append(pending) }
+        let tooltip = detailNote.map { words + "\n" + $0 } ?? words
+        return Presentation(
+            mode: mode,
+            words: words,
+            switchable: switchable,
+            header: headerLines.joined(separator: "\n"),
+            hint: detailNote ?? "",
+            tooltip: tooltip
+        )
+    }
+
+    @ViewBuilder
+    private func modeMenuChoices(mode: String?, switchable: Bool) -> some View {
+        ForEach(SessionModes.menuOptions(session)) { o in
+            MenuChoice(id: o.id, selected: mode, reselect: session.bypassPending, pick: pick) {
+                Label { Text(o.title); Text(o.detail) } icon: { ThemedIcon(o.symbol) }
             }
+        }
+        .disabled(!switchable)
+    }
+
+    @ViewBuilder
+    private func modeMenuContent(mode: String?, switchable: Bool, header: String) -> some View {
+        // "Permission Mode: …" heads the list, as on the web and Android. The modes are switches, the current one on:
+        // an iOS menu draws no section header over an inline picker's options, whether the section is around the
+        // picker or inside it (docs/lessons/ios.md), and does over switches (the composer's ultracode section).
+        Section {
+            modeMenuChoices(mode: mode, switchable: switchable)
+            // Allow Everything where this agent cannot take it while it runs: there, and why under it (a menu draws
+            // no footers; it keeps an item's second `Text`, not a `Label`'s).
+            if let o = SessionModes.bypassUnavailable(session) {
+                Button {} label: { Text(o.title); Text(o.detail); Theme.Icon.image(o.symbol) }.disabled(true)
+            }
+        } header: {
+            // Why nothing can be picked goes under the title: words, not a grayed item.
+            Text(header)
+        }
+    }
+
+    var body: some View {
+        #if DEBUG || PERF_SIGNPOST
+        let _ = PerfTrace.body("HeaderModeButton")
+        #endif
+        let ui = presentation()
+        Menu {
+            modeMenuContent(mode: ui.mode, switchable: ui.switchable, header: ui.header)
         } label: {
             HeaderModeCapsule(look: SessionModes.headerLook(session: session), changing: changing)
         }
         .labelOnlyMenu()
         .disabled(changing)
-        .accessibilityLabel(words)
-        .accessibilityHint(pending ?? nextStart ?? "")
+        .accessibilityLabel(ui.words)
+        .accessibilityHint(ui.hint)
         .accessibilityIdentifier("chat.permissionMode")
-        .help((pending ?? nextStart).map { words + "\n" + $0 } ?? words)
+        .help(ui.tooltip)
         .padding(.vertical, -Self.overhang)
     }
 }
