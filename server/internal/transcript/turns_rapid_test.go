@@ -587,13 +587,13 @@ func TestRapidTranscriptTurnResumeStopAndAnswer(t *testing.T) {
 			if answerKind == "wrongRole" && systemTurn {
 				want = TurnResumeNewInput
 			}
-			tail := rapid.IntRange(0, 3).Draw(rt, "tail")
+			tail := rapid.IntRange(0, 5).Draw(rt, "tail")
 			stopped := false
 			// A user line without a delivery id opens a round Persona inserted; a stop notice behind it is that
 			// round's, not the owner's.
 			inserted := answerKind == "wrongRole"
 			for i := range tail {
-				switch rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("tailKind%d", i)) {
+				switch rapid.IntRange(0, 8).Draw(rt, fmt.Sprintf("tailKind%d", i)) {
 				case 0: // exact stop notice
 					items = append(items, proto.Item{ID: fmt.Sprintf("stop#%d", i), Seq: 12 + i, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
 					stopped = true
@@ -604,6 +604,20 @@ func TestRapidTranscriptTurnResumeStopAndAnswer(t *testing.T) {
 					items = append(items, proto.Item{ID: fmt.Sprintf("api#%d", i), Seq: 12 + i, Role: "system", Kind: proto.KindNotice, Text: "API Error: interrupted by upstream"})
 					if !inserted && want == TurnResumeAlreadyAnswered {
 						want = TurnResumeEligible
+					}
+				case 2, 6: // the end of a round
+					items = append(items, proto.Item{ID: fmt.Sprintf("end#%d", i), Seq: 12 + i, Role: "system", Kind: "turn_duration"})
+				case 3: // a background task's notice
+					items = append(items, proto.Item{ID: fmt.Sprintf("note#%d", i), Seq: 12 + i, Role: "system", Kind: proto.KindNotice, Text: "Background command completed"})
+				case 4: // more work of the same turn
+					items = append(items, proto.Item{ID: fmt.Sprintf("work#%d", i), Seq: 12 + i, Role: "assistant", Kind: proto.KindThinking, Text: "looking further"})
+					if !inserted && want == TurnResumeAlreadyAnswered {
+						want = TurnResumeEligible
+					}
+				case 5: // another reply
+					items = append(items, proto.Item{ID: fmt.Sprintf("again#%d", i), Seq: 12 + i, Role: "assistant", Kind: proto.KindText, Text: "one more thing"})
+					if !inserted && want == TurnResumeEligible {
+						want = TurnResumeAlreadyAnswered
 					}
 				default: // inserted persona text round
 					items = append(items, proto.Item{ID: fmt.Sprintf("ins#%d", i), Seq: 12 + i, Role: "user", Kind: proto.KindText, Text: "inserted note"})
@@ -622,6 +636,9 @@ func TestRapidTranscriptTurnResumeStopAndAnswer(t *testing.T) {
 			}
 			if want == TurnResumeEligible && boundary.HasFinalAnswer() {
 				rt.Fatal("Eligible must not report HasFinalAnswer")
+			}
+			if failed := rapidTRFailedAfterAnswer(items[1:]); want == TurnResumeEligible && boundary.FailedAfterAnswer() != failed {
+				rt.Fatalf("answerKind=%s FailedAfterAnswer = %v, want %v", answerKind, !failed, failed)
 			}
 			return
 		}
@@ -648,6 +665,29 @@ func TestRapidTranscriptTurnResumeStopAndAnswer(t *testing.T) {
 	if noAnswerHits == 0 {
 		t.Fatal("no-answer branch was not exercised by generated cases")
 	}
+}
+
+// rapidTRFailedAfterAnswer reads the rule off the owner's own lines, from the end: errors and notices
+// down to a whole reply, with the end of its round before the first error.
+func rapidTRFailedAfterAnswer(items []proto.Item) bool {
+	if i := slices.IndexFunc(items, func(it proto.Item) bool { return it.Role == "user" }); i >= 0 {
+		items = items[:i] // an inserted round
+	}
+	failed, ended := false, false
+	for _, it := range slices.Backward(items) {
+		switch {
+		case it.IsError || strings.HasPrefix(it.Text, "API Error"):
+			failed, ended = true, false
+		case it.Kind == "turn_duration":
+			ended = true
+		case it.Kind == proto.KindNotice:
+		default:
+			reply := it.Kind == proto.KindText && !it.Narration && it.ModelRefusal == nil && !it.CodexHeartbeatQuiet &&
+				(it.FullSize > 0 || !slices.Contains([]string{"", "...", "No response requested."}, strings.TrimSpace(it.Text)))
+			return reply && failed && ended
+		}
+	}
+	return false
 }
 
 // TestRapidTranscriptTurnResumeToolsAndBoundaries checks tool completeness, dangling calls,
