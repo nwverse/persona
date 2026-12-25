@@ -315,6 +315,11 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
 	}
+	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
+		// Its turn's failure is taken care of like any other: a passing one is continued, the rest waits for the owner.
+		c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+		return
+	}
 	if reason == transcript.TurnResumeEligible && boundary.FailedAfterAnswer() {
 		// The answer and the error are both in the chat. A continuation has every tool and would
 		// answer again, so this settles as an end event settles a failed turn.
