@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The action bar's lists and counts, worked out off the main thread (#40471): only when the data changed, the first draw
 /// at once, a burst of pushes followed closely, and a result kept to the conversation it was asked for.
