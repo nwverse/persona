@@ -118,8 +118,8 @@ func TestSpanClosedSampleSlack(t *testing.T) {
 // The shared hub/phone cases must agree with the extension rule. The fixture is spec/fixtures/meeting-echo/cases.json
 // at the repository's root, looked for in this package's directory and each one above it: this file sits at different
 // depths in the bundled copy (server/extensions/recording) and the standalone package (extensions/recording), and a
-// fixed relative path missed it in the standalone one. Only a checkout without the file (a published copy of the
-// extension alone) skips.
+// fixed relative path missed it in the standalone one. Only a checkout without spec/ (a sparse CI checkout, or the
+// extension's sources alone) skips.
 func TestSharedMeetingEchoFixtures(t *testing.T) {
 	path, found := sharedEchoFixture()
 	if !found {
