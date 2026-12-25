@@ -33,6 +33,11 @@ const (
 	backItems   = 2_000 // and in items
 	afterItems  = 500   // the most new items of one catch-up
 	rangeItems  = 1_000 // the most items of one stretch
+
+	// What every app showing a chat has of it at the least: the exchanges its newest page began with, and of a chat it
+	// keeps in the background the newest items.
+	appTurns = 2
+	appItems = 500
 )
 
 // orcaItemsParams are the session.items and session.item params the bridge reads.
@@ -142,40 +147,55 @@ func (j *chatJournal) back(ctx context.Context, before int64, turns, limit int) 
 		limit = min(limit, 500)
 		size = min(max(limit, 20), journalRows)
 	}
-	direction := "tail"
-	if before > 0 {
-		direction = "before"
-	}
-	page, err := j.read(ctx, direction, before, size)
-	var rows []orcart.JournalItem
-	for prompts, count := 0, 0; err == nil; {
-		more := ownRows(page.Items)
-		rows = append(more, rows...)
-		for _, it := range chatItems(more, itemOptions{}) {
-			if count++; transcript.IsPagePrompt(it) {
-				prompts++
-			}
-		}
-		enough := turns > 0 && prompts >= turns || turns <= 0 && count >= limit || len(rows) >= backRows
-		at := firstPlace(page)
-		if !page.HasOlder || at == 0 || before > 0 && at >= before || enough && !lacksCall(rows) {
-			break
-		}
-		before = at
-		page, err = j.read(ctx, "before", before, size)
-	}
+	past, err := j.before(ctx, before, size, func(p *past) bool {
+		return (turns > 0 && p.prompts >= turns || turns <= 0 && p.items >= limit) && !lacksCall(p.rows)
+	})
 	if err != nil {
 		return nil, err
 	}
-	items := chatItems(rows, itemOptions{})
-	start := pageStart(rows, items, turns, limit)
-	hasMore := page.HasOlder || start > 0
+	items := chatItems(past.rows, itemOptions{})
+	start := pageStart(past.rows, items, turns, limit)
+	hasMore := past.older || start > 0
 	out := j.answer(items[start:], j.live)
 	out.HasMore = &hasMore
-	if len(out.Items) == 0 && page.HasOlder {
-		out.NextBeforeSeq = int(firstPlace(page))
+	if len(out.Items) == 0 && past.older {
+		out.NextBeforeSeq = int(past.first)
 	}
 	return out, nil
+}
+
+// past is what a read back from a place has so far: the rows, how many items and questions they hold, the place they
+// begin at, and whether the chat goes on before it.
+type past struct {
+	rows           []orcart.JournalItem
+	items, prompts int
+	first          int64
+	older          bool
+}
+
+// before reads back from a place (0: the journal's end), size rows at a time, until that is enough or 2,000 rows.
+func (j *chatJournal) before(ctx context.Context, place int64, size int, enough func(*past) bool) (*past, error) {
+	p, direction := &past{}, "tail"
+	if place > 0 {
+		direction = "before"
+	}
+	for {
+		page, err := j.read(ctx, direction, place, size)
+		if err != nil {
+			return nil, err
+		}
+		more := ownRows(page.Items)
+		p.rows, p.first, p.older = append(more, p.rows...), firstPlace(page), page.HasOlder
+		for _, it := range chatItems(more, itemOptions{}) {
+			if p.items++; transcript.IsPagePrompt(it) {
+				p.prompts++
+			}
+		}
+		if !p.older || p.first == 0 || place > 0 && p.first >= place || enough(p) || len(p.rows) >= backRows && !lacksCall(p.rows) {
+			return p, nil
+		}
+		direction, place = "before", p.first
+	}
 }
 
 // firstPlace is where a page back begins and the one before it ends; 0 for an empty journal.
@@ -238,40 +258,29 @@ func changeWithoutCall(rows []orcart.JournalItem, row orcart.JournalItem) bool {
 
 // ---- on from a place ----
 
-// since is what happened after an event.
+// since is what happened after an event: the rows written after it, and those from before it that were written again.
 func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error) {
 	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
 		return nil, err
 	}
-	var rows []orcart.JournalItem
-	shown := map[string]bool{}
-	to, err := j.live, error(nil)
+	items, to := []proto.Item{}, j.live
 	if after < j.live {
-		rows, to, err = j.touched(ctx, after)
-		if lostPlace(err) {
-			rows, to, err = j.writtenSince(ctx, after)
+		rows, through, err := j.touched(ctx, after)
+		shown := func(orcart.JournalItem) bool { return true }
+		switch {
+		case lostPlace(err):
+			rows, through, err = j.writtenSince(ctx, after)
+		case err == nil:
+			rows, shown, err = j.inWhatAppsHave(ctx, after, rows)
 		}
-		for _, row := range rows {
-			shown[row.ItemID] = true
+		if err != nil {
+			return nil, err
 		}
-		if err == nil && halfPaired(rows) {
-			var near *orcart.HistoryPage
-			if near, err = j.read(ctx, "before", after+1, journalNear); err == nil {
-				for _, row := range near.Items {
-					if !shown[row.ItemID] {
-						rows = append(rows, row)
-					}
-				}
-			}
+		var end int64
+		if items, end = firstNew(chatItems(rows, itemOptions{shown: shown}), after, afterItems); end > 0 {
+			through = end
 		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	items := chatItems(rows, itemOptions{shown: func(row orcart.JournalItem) bool { return shown[row.ItemID] }})
-	items, end := firstNew(items, after, afterItems)
-	if end > 0 {
-		to = end
+		to = through
 	}
 	from := int(after)
 	out := j.answer(items, to)
@@ -311,19 +320,62 @@ func lostPlace(err error) bool {
 	return errors.As(err, &reset) && reset != journalwire.ResetEpochChanged
 }
 
-// writtenSince is touched for an event Orca has forgotten: the rows first written after it, with the ones before it that
-// may have been written again since, which only their being near it can tell.
+// writtenSince is touched for an event Orca has forgotten: the rows first written after it, and all of the exchange it
+// is in. One of those may have been written again since, and which one nothing tells; all of them, as a fold an app shows
+// of that exchange gives way to its steps.
 func (j *chatJournal) writtenSince(ctx context.Context, after int64) ([]orcart.JournalItem, int64, error) {
 	var rows []orcart.JournalItem
 	if after > 0 {
-		near, err := j.read(ctx, "before", after+1, journalNear)
+		near, err := j.before(ctx, after+1, journalNear, func(p *past) bool { return p.prompts > 0 })
 		if err != nil {
 			return nil, 0, err
 		}
-		rows = near.Items
+		if items := chatItems(near.rows, itemOptions{}); len(items) > 0 {
+			start := int64(items[pageStart(near.rows, items, 1, 0)].Seq)
+			rows = slices.DeleteFunc(near.rows, func(row orcart.JournalItem) bool { return row.Sequence < start })
+		}
 	}
 	more, to, err := j.forward(ctx, after, j.live, afterItems)
 	return append(rows, more...), to, err
+}
+
+// inWhatAppsHave says which of the rows touched since an event a catch-up shows, and adds the ones they are paired with.
+// A row from before the event is shown where every app has the chat already. An app told of one before that would take
+// it for the start of what it has and ask for older pages from there, and never get what lies between; it gets that row
+// with the older page.
+func (j *chatJournal) inWhatAppsHave(ctx context.Context, after int64, touched []orcart.JournalItem) (rows []orcart.JournalItem, shown func(orcart.JournalItem) bool, err error) {
+	oldest, again := after, false
+	ids := make(map[string]bool, len(touched))
+	for _, row := range touched {
+		ids[row.ItemID] = true
+		if row.Sequence <= after && len(chatItems([]orcart.JournalItem{row}, itemOptions{})) > 0 {
+			oldest, again = min(oldest, row.Sequence), true
+		}
+	}
+	if after == 0 || !again && !halfPaired(touched) {
+		return touched, func(orcart.JournalItem) bool { return true }, nil
+	}
+	near, err := j.before(ctx, after+1, journalNear, func(p *past) bool {
+		return p.first <= oldest || p.prompts >= appTurns || p.items >= appItems
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	from := int64(0)
+	if near.older {
+		from = near.first
+	}
+	items := chatItems(near.rows, itemOptions{})
+	if start := max(pageStart(near.rows, items, appTurns, 0), len(items)-appItems); start > 0 && start < len(items) {
+		from = int64(items[start].Seq)
+	}
+	rows = touched
+	for _, row := range near.rows {
+		if !ids[row.ItemID] {
+			rows = append(rows, row)
+		}
+	}
+	return rows, func(row orcart.JournalItem) bool { return ids[row.ItemID] && row.Sequence >= from }, nil
 }
 
 // halfPaired: rows may have a change without its call, or an edit without its change, the other half being older and

@@ -50,8 +50,13 @@ func FoldWork(items []proto.Item) []proto.Item {
 }
 
 // FoldWorkLatest is FoldWork for the latest page: its newest commentary may still be the running turn's current
-// answer, so it stays visible until a final answer follows it.
+// answer, so it stays visible until a final answer follows it. A thought the page ends on stays too: a chat read from its
+// runtime's own record may have only its start so far, and gets it again as it grows (docs/integrations/orca.md "What a
+// journal's rows become"). In the fold it would take the fold's place then, and every other step with it.
 func FoldWorkLatest(items []proto.Item) []proto.Item {
+	if n := len(items) - 1; n >= 0 && items[n].Kind == proto.KindThinking {
+		return append(foldWork(items[:n], true), items[n])
+	}
 	return foldWork(items, true)
 }
 

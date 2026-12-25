@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -164,6 +166,158 @@ func TestCatchUpBringsRowsWrittenAgain(t *testing.T) {
 	if again := c.page(`{"after_seq":%d}`, app.to); len(again.Items) != 0 || again.ToSeq != 96 || again.MoreAfter {
 		t.Fatalf("nothing new %+v", again)
 	}
+}
+
+// openApp is an app that opened a chat on its newest page, where the agent's work is folded (the node does that), and
+// catches up from there. As every app does, it puts an item in the place of the one with its id, and takes a fold away
+// once one of the fold's steps comes again: the step may have changed.
+type openApp struct {
+	reader
+	from int // the place its first page began at: what is before comes with older pages
+}
+
+func (a *openApp) open(p itemsPage) {
+	p.Items = transcript.FoldWorkLatest(p.Items)
+	a.from = p.Items[0].Seq
+	a.take(p)
+}
+
+func (a *openApp) catchUp(p itemsPage) {
+	for _, it := range p.Items {
+		if it.Kind == proto.KindNotice || it.Role == "user" && it.Kind == proto.KindText {
+			continue // no step of the agent's work
+		}
+		for id, fold := range a.items {
+			if fold.Fold != nil && inFold(fold, it) {
+				delete(a.items, id)
+			}
+		}
+	}
+	a.take(p)
+}
+
+func inFold(fold, it proto.Item) bool {
+	end := itemIndex(proto.Item{ID: fold.Fold.ThroughID})
+	return (it.Seq > fold.Seq || it.Seq == fold.Seq && itemIndex(it) >= itemIndex(fold)) &&
+		(it.Seq < fold.Fold.ThroughSeq || it.Seq == fold.Fold.ThroughSeq && itemIndex(it) <= end)
+}
+
+// lost are the items of the chat an app does not show as they are now, neither alone nor in a fold, and those it has
+// from before its first page.
+func (a *openApp) lost(all []proto.Item) (ids []string) {
+	for _, it := range all {
+		mine, ok := a.items[it.ID]
+		if ok && it.Seq >= a.from && reflect.DeepEqual(mine, it) || !ok && it.Seq < a.from {
+			continue
+		}
+		if ok || !slices.ContainsFunc(slices.Collect(maps.Values(a.items)), func(f proto.Item) bool { return f.Fold != nil && inFold(f, it) }) {
+			ids = append(ids, it.ID)
+		}
+	}
+	return ids
+}
+
+// An app may open a chat at any moment of the agent's work, a thought or a reply half written, several calls running at
+// once, a command left in the background. Whenever that was, it goes on to show all of the chat as it is.
+func TestAppOpenedAtAnyMomentKeepsUp(t *testing.T) {
+	const file = "/w/app/main.go"
+	run := func(id, state string, more ...body) body {
+		return called(id, "execute", `{"command":"make `+id+`"}`, state, more...)
+	}
+	task := func(state string) body {
+		return system(body{"type": "background-task", "taskId": "b1", "kind": "command", "state": state, "label": "make watch", "summary": "stopped"})
+	}
+	play := func(until int) (steps int, _ []func(j *orcarttest.Journal)) {
+		var all []func(j *orcarttest.Journal)
+		write := func(id string, b body) { all = append(all, func(j *orcarttest.Journal) { j.Write(id, b) }) }
+		write("u0", said("user", "Hello"))
+		write("a0", said("assistant", "Hello."))
+		write("u1", said("user", "Move the port"))
+		write("turn", body{"kind": "turn", "state": "running"})
+		for round := range 3 {
+			id := func(s string) string { return fmt.Sprintf("%s%d", s, round) }
+			for _, text := range []string{"Let me", "Let me look", "Let me look at the config."} {
+				write(id("r"), said("reasoning", text))
+			}
+			write("tool:"+id("c"), run(id("c"), "running"))
+			write("tool:"+id("d"), run(id("d"), "running"))
+			write("tool:"+id("d"), run(id("d"), "completed", ended("built", 0)))
+			write("task", task("working"))
+			write("tool:"+id("c"), run(id("c"), "completed", ended("no rule", 2)))
+			edit := func(state string) body {
+				return called(id("e"), "edit_file", `{"file_path":"/w/app/main.go","old_string":"80","new_string":"8080"}`, state)
+			}
+			write("tool:"+id("e"), edit("running"))
+			all = append(all, func(j *orcarttest.Journal) { // Orca writes the change right after the call that made it
+				j.Write("tool:"+id("e"), edit("completed"))
+				j.Write(changeID(id("e"), file), changed(file, acpDiff))
+			})
+			write("turn", body{"kind": "turn", "state": "running"})
+		}
+		for _, text := range []string{"The port", "The port is 8080", "The port is 8080 now."} {
+			write("a1", said("assistant", text))
+		}
+		write("task", task("idle"))
+		write("u2", said("user", "Thanks"))
+		write("a2", said("assistant", "Glad to help."))
+		return len(all), all[:until]
+	}
+	steps, _ := play(0)
+	for opened := 1; opened < steps; opened++ {
+		c := newPagedChat(t)
+		_, all := play(steps)
+		var app openApp
+		for i, write := range all {
+			write(c.j)
+			switch {
+			case i+1 == opened:
+				app.open(c.page(`{"turns":2}`))
+			case i+1 > opened:
+				app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+			default:
+				continue
+			}
+			if lost := app.lost(c.all()); len(lost) > 0 {
+				t.Fatalf("opened after step %d, after step %d it shows neither %v nor a fold of them", opened, i+1, lost)
+			}
+		}
+	}
+}
+
+// An app has the chat from some place on, at the least its last two exchanges, and asks for older pages from there. So
+// a catch-up never brings a row from before that place, though it was written again: the app would take it for the start
+// of what it has, and miss all that lies between.
+func TestCatchUpStaysInWhatEveryAppHas(t *testing.T) {
+	c := newPagedChat(t)
+	watch := func(state string) body {
+		return system(body{"type": "background-task", "taskId": "b1", "kind": "command", "state": state, "label": "make watch"})
+	}
+	c.j.Write("first", said("user", "Watch the build"))
+	c.j.Write("task", watch("working"))
+	c.j.Write("tool:old", called("old", "shell", `{"command":"npm run dev"}`, "running"))
+	c.j.Write("watching", said("assistant", "Watching."))
+	longChat(c.j, 2)
+	c.j.Write("docs", said("user", "And the docs"))
+	c.j.Write("tool:long", called("long", "shell", `{"command":"make docs"}`, "running"))
+	for i := range 230 { // the long command is more than one read back
+		c.j.Write(fmt.Sprintf("w%d", i), called(fmt.Sprintf("w%d", i), "shell", `{"command":"ls"}`, "completed", ended("", 0)))
+	}
+	var app reader
+	app.take(c.page(`{"turns":2}`))
+	if app.shows()[0].Text != "Task 1" {
+		t.Fatalf("the app starts at %+v", app.shows()[0])
+	}
+	c.j.Write("task", watch("idle"))
+	c.j.Write("tool:old", called("old", "shell", `{"command":"npm run dev"}`, "completed", ended("bye", 0)))
+	c.j.Write("tool:long", called("long", "shell", `{"command":"make docs"}`, "completed", ended("written", 0)))
+	next := c.page(`{"after_seq":%d}`, app.to)
+	if len(next.Items) != 2 || next.Items[0].ToolUseID != "long" || next.Items[1].Text != "written" || next.ToSeq != app.to+3 {
+		t.Fatalf("the catch-up %+v", next)
+	}
+	app.take(next)
+	have := app.shows()
+	older := c.page(`{"turns":20,"before_seq":%d}`, have[0].Seq)
+	same(t, "with the older page", append(older.Items, have...), c.all())
 }
 
 // The change an edit made is a row of its own, written after the call and maybe after the reader has it. Whichever of
@@ -340,6 +494,29 @@ func TestCatchUpAfterOrcaForgot(t *testing.T) {
 	same(t, "read from its start", fresh.shows(), c.all())
 }
 
+// What Orca has forgotten may have changed any row of the exchange an app was away from. It gets all of that exchange, so
+// a fold it shows there gives way to every step it stood for.
+func TestCatchUpAfterOrcaForgotInALongExchange(t *testing.T) {
+	c := newPagedChat(t)
+	longChat(c.j, 2)
+	c.j.Write("q", said("user", "Build all of it"))
+	c.j.Write("tool:late", called("late", "shell", `{"command":"make"}`, "running"))
+	for i := range 330 {
+		c.j.Write(fmt.Sprintf("w%d", i), called(fmt.Sprintf("w%d", i), "shell", `{"command":"ls"}`, "completed", ended("", 0)))
+	}
+	var app openApp
+	app.open(c.page(`{"turns":2}`))
+	c.j.Write("tool:late", called("late", "shell", `{"command":"make"}`, "completed", ended("built", 0)))
+	c.j.Write("done", said("assistant", "All built."))
+	c.j.Pass(4100)
+	c.j.Forget()
+	c.j.Write("last", said("user", "Thanks"))
+	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	if lost := app.lost(c.all()); len(lost) > 0 || app.shows()[0].Text != "Task 1" {
+		t.Fatalf("it shows neither %v nor a fold of them, from %q on", lost, app.shows()[0].Text)
+	}
+}
+
 // What a reader missed comes in parts of about 500 items, and each part goes on where the one before ended.
 func TestLongCatchUpComesInParts(t *testing.T) {
 	c := newPagedChat(t)
@@ -432,7 +609,8 @@ func TestItemWhole(t *testing.T) {
 	}
 }
 
-// Agents → Bots: what the owner and the bot said, and its steps as closed lines; nothing the clients would print raw.
+// Agents → Bots: what the owner and the bot said, and its work between as one closed line; nothing the clients would
+// print raw, and nobody else's words as the owner's.
 func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 	c := newPagedChat(t)
 	c.j.Write("u1", said("user", "Change the port"))
@@ -450,16 +628,51 @@ func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 	c.j.Write("s1", status("compaction", nil))
 	c.j.Write("b1", system(body{"type": "text", "text": "x"}, body{"type": "background-task", "taskId": "t", "kind": "command", "state": "done", "label": "make"}))
 	c.j.Write("pic", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "text", "text": "Like this"}, body{"type": "image-ref", "path": "/home/example/shot.png"}}})
-	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done."}, body{"type": "chart", "spec": body{}}}})
-	var got []string
-	for _, m := range botMessages(rowsOf(t, c.j)) {
-		for _, b := range m.Blocks {
-			got = append(got, strings.Join([]string{m.ExternalID, m.Role, b.Type, b.Name, b.Status, b.Summary, b.Text}, "|"))
+	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done."}, body{"type": "chart", "spec": body{}},
+		body{"type": "tool-call", "name": "execute", "input": body{"command": "npm test"}}, body{"type": "tool-result", "output": "ok"}}})
+	c.j.Write("tool:c3", called("c3", "execute", `{"command":"npm run build"}`, "running"))
+	show := func(messages []agents.Message) (got []string) {
+		for _, m := range messages {
+			for _, b := range m.Blocks {
+				got = append(got, strings.Join([]string{m.ExternalID, m.Role, b.Type, b.Name, b.Status, b.Summary, b.Text, string(b.Input)}, "|"))
+			}
 		}
+		return got
 	}
-	want := []string{"u1|user|text||||Change the port", "tool:c1|assistant|tool-call|Bash|completed|npm test|", "tool:c2|assistant|tool-call|Edit|failed|/w/app/main.go|",
-		"d1|assistant|tool-call|Edit|completed|new.go|", "pic|user|text||||Like this", "pic|user|attachment|shot.png|||", "a1|assistant|text||||Done."}
-	if !reflect.DeepEqual(got, want) {
+	rows := rowsOf(t, c.j)
+	want := []string{"u1|user|text||||Change the port|",
+		`steps:u1|assistant|tool-call|Bash, Edit ×2|completed|new.go||["Bash: npm test","Edit: /w/app/main.go","Edit: new.go"]`,
+		"pic|user|text||||Like this|", "pic|user|attachment|shot.png||||", "a1|assistant|text||||Done.|",
+		`a1|assistant|tool-call|Bash ×2|running|npm run build||["Bash: npm test","Bash: npm run build"]`}
+	if got := show(botMessages(rows, false)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages\n %s\nwant\n %s", strings.Join(got, "\n "), strings.Join(want, "\n "))
+	}
+	// Work whose first words are on the page before is told there.
+	if got := show(botMessages(rows[1:], true)); !reflect.DeepEqual(got, want[2:]) {
+		t.Fatalf("from the middle of the work\n %s", strings.Join(got, "\n "))
+	}
+	if got := show(botMessages(rows[1:], false)); !strings.HasPrefix(got[0], "steps:|assistant|tool-call|Bash, Edit ×2|") {
+		t.Fatalf("a chat that starts with work\n %s", strings.Join(got, "\n "))
+	}
+}
+
+// A page of a bot's chat goes back to something said, however long the bot has been at work since; the line of its work
+// is the same one on every page that has it.
+func TestBotPageStartsWithWords(t *testing.T) {
+	c := newPagedChat(t)
+	c.fake.SetWorktrees(orcarttest.Worktree("workspace", "/workspace", "main", orcarttest.Agent("structured-agent-session-"+pagedID+":a", "codex", "working")))
+	c.j.Write("u0", said("user", "Hello"))
+	c.j.Write("a0", said("assistant", "Hello."))
+	c.j.Write("u1", said("user", "Build it"))
+	for i := range 90 {
+		c.j.Write(fmt.Sprintf("tool:w%d", i), called(fmt.Sprintf("w%d", i), "shell", `{"command":"make"}`, "completed", ended("", 0)))
+	}
+	page, err := agentBotRead(t.Context(), c.b.c, pagedID, "", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := page.Messages[len(page.Messages)-1]
+	if len(page.Messages) != 4 || page.HasMore || last.ExternalID != "steps:u1" || last.Blocks[0].Name != "Bash ×90" || page.Messages[2].Blocks[0].Text != "Build it" {
+		t.Fatalf("%d messages, more %v, the last %+v", len(page.Messages), page.HasMore, last)
 	}
 }

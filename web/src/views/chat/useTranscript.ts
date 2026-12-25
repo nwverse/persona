@@ -1395,6 +1395,12 @@ export function useTranscript(mid: string, sid: string, opts: {
       subscribed = true;
     };
 
+    // A catch-up can bring a line from before the loaded window again, written again where it stands (a command that has
+    // ended, #41189). The page it is on brings it: put in front of the window, it would be what the next older page
+    // starts before, and the lines between them would never load.
+    const fromLoaded = (rows: Item[], more: boolean, batch: Item[]) =>
+      more && rows.length ? batch.filter((i) => i.seq >= rows[0].seq) : batch;
+
     // Items after what we have, a page at a time (past 8 the newest page is cheaper); how many of them were new.
     const pull = async (): Promise<number> => {
       const version = pageRequest;
@@ -1414,10 +1420,11 @@ export function useTranscript(mid: string, sid: string, opts: {
         // Not what the stream brought while this was on its way or already delivered past a gap: not a miss.
         const knownIds = new Set(latest.map((i) => i.id));
         fresh += got.filter((i) => i.seq > covered.current && !knownIds.has(i.id)).length;
-        remember(got, Boolean(p.more_after) || isFallback);
-        if (got.length) {
+        remember(fromLoaded(latest, latestMore, got), Boolean(p.more_after) || isFallback);
+        const shown = fromLoaded(itemsRef.current, hasMoreRef.current, got);
+        if (shown.length) {
           itemCoalescer.flush();
-          apply(got, matchLiveItems(got) ? publishLive : undefined);
+          apply(shown, matchLiveItems(shown) ? publishLive : undefined);
           setLiveUpdatedAfterPage(true);
         }
         if (p.to_seq) covered.current = Math.max(covered.current, p.to_seq);
