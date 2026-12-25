@@ -165,6 +165,7 @@ func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
+func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }

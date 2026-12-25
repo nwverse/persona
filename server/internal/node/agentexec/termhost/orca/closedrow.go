@@ -16,7 +16,7 @@ func ClosedRow(e Entry) *orcawire.SessionRow {
 	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: orcahost.ChatTitle(e), Cwd: e.Cwd,
 		Status: proto.StatusOffline, UpdatedAt: updated, Rev: max(e.Updated, e.Seen), SpaceID: orcawire.SpaceID(e.Space),
 		SpaceName:    firstOf(e.SpaceName, SpaceLabel(e.Branch, e.Cwd)),
-		Capabilities: &orcawire.SessionCaps{Modes: &no, Model: &no, Rewind: false}}
+		Capabilities: &orcawire.SessionCaps{Modes: &no, Model: &no, QueueEdit: &no, QueueSendNow: &no, Rewind: false}}
 	orcahost.AgentFields(row, e.Agent, e.Provider)
 	if e.Parent != "" {
 		row.ParentSpaceID = orcawire.SpaceID(e.Parent)

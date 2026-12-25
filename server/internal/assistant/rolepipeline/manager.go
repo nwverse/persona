@@ -436,8 +436,19 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			}
 		}
 		if !sameStageRound(p, latest) || !delivering(latest) || latest.Current != stageIndex ||
-			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 ||
-			factsBlockAuto(taskFactsOf(h.Delivery(todoID), ctx)) {
+			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 {
+			return ErrConflict
+		}
+		// A task that cannot be read blocks the stage for the owner, as the dispatch plan's own failed read did before
+		// this check: no periodic pass retries a handoff, so returning quietly would leave the pipeline waiting with
+		// nothing started. The task's other facts only stop the handoff.
+		if facts := taskFactsOf(h.Delivery(todoID), ctx); facts.ReadFailed {
+			err := localizedErr(ErrTaskFactsUnavailable, h.Lang(ctx), "assistant-role_pipeline.err_projection_unavailable")
+			if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
+				h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
+			}
+			return err
+		} else if factsBlockAuto(facts) {
 			return ErrConflict
 		}
 		if key != "" || pendingHotSwapKey(p, stageIndex) != "" {

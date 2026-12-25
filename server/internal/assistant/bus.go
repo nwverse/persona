@@ -1197,12 +1197,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.larkModule().Handoff(ctx, p)
-	case assistantwire.MethodLarkxDMGuest:
+	case assistantwire.MethodLarkxDMGuest, assistantwire.MethodGuardedGuest:
 		var p assistantwire.LarkxDMGuestTurn
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, larkxComponent(s).Start(ctx, p) // a manager-admitted private-DM request
+		return map[string]any{}, larkxComponent(s).StartAdmitted(ctx, method, p, s.models().PurposeModel)
 	case assistantwire.MethodLarkxWorkspaceRevoked:
 		var p assistantwire.LarkxWorkspaceRevoke
 		if err := decode(&p); err != nil {

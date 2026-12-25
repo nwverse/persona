@@ -53,6 +53,12 @@ func TestWorkspaceMergeProofCanonicalDeliveryCustomProviders(t *testing.T) {
 		{name: "node adapter", provider: "node:acme-code", suffix: "/reviews/12"},
 		{name: "extension contribution", provider: "ext:acme/code", suffix: "/-/merge_requests/7"},
 		{name: "node adapter pull layout", provider: "node:acme-code", suffix: "/pull/42"},
+		// Custom layouts are opaque: the hub must not infer the change number
+		// from the URL tail, and provider-owned canonical URLs may end with a
+		// slash or add page segments after the number.
+		{name: "number followed by page suffix", provider: "node:acme-code", suffix: "/reviews/12/overview"},
+		{name: "trailing slash", provider: "node:acme-code", suffix: "/reviews/12/"},
+		{name: "non numeric opaque segment", provider: "ext:acme/code", suffix: "/changes/abc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proof := mergeProofForTest(tc.provider, "team/app")
@@ -70,17 +76,8 @@ func TestWorkspaceMergeProofCanonicalDeliveryRejectsInvalidCustomLinks(t *testin
 		name string
 		mut  func(*WorkspaceMergeProof)
 	}{
-		{name: "non numeric tail", mut: func(p *WorkspaceMergeProof) {
-			p.PRURL = p.Repository.CanonicalURL + "/reviews/abc"
-		}},
-		{name: "zero number", mut: func(p *WorkspaceMergeProof) {
-			p.PRURL = p.Repository.CanonicalURL + "/reviews/0"
-		}},
-		{name: "trailing slash", mut: func(p *WorkspaceMergeProof) {
-			p.PRURL = p.Repository.CanonicalURL + "/reviews/12/"
-		}},
-		{name: "page suffix after number", mut: func(p *WorkspaceMergeProof) {
-			p.PRURL = p.Repository.CanonicalURL + "/reviews/12/files"
+		{name: "repository root without change path", mut: func(p *WorkspaceMergeProof) {
+			p.PRURL = p.Repository.CanonicalURL + "/"
 		}},
 		{name: "sibling repository", mut: func(p *WorkspaceMergeProof) {
 			p.PRURL = "https://code.example.test/team/other/reviews/12"
