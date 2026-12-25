@@ -19,7 +19,7 @@ type itemsParams struct {
 // (more_after), otherwise the newest limit items counted back (has_more). lines is the last source line read, the
 // to_seq of an empty page; history names the projection a cached page belongs to.
 func DiskItemsPage(items []proto.Item, lines int, history string, raw json.RawMessage) agentjson.Object {
-	var p ItemsParams
+	var p itemsParams
 	_ = json.Unmarshal(raw, &p)
 	if p.AfterSeq != nil {
 		after := *p.AfterSeq

@@ -1,13 +1,18 @@
 # larkx changelog
 
+## 0.10.1 - 2026-12-25
+
+- Include the indexed topic lookup and guarded inbox settlement from 0.9.8 in the visitor release.
+
 ## 0.10.0 - 2026-12-25
 
 - Add optional plain direct messages, scoped group mentions and silent topic filtering for allowlisted guests. Update the hub before enabling the new triggers.
+- Require an explicit prefix or a real mention and a verified same-chat chain for direct-message quotes, even when ordinary direct messages are enabled. Keep replies under the visitor's message and suppress them if the owner has already replied in the same chain.
 
 ## 0.9.8 - 2026-12-25
 
-- Allow allowlisted private-DM guest requests that quote a message in the main chat stream when the quote carries a real @mention of the signed-in account or the configured trigger prefix and both quoted messages are kept in the same DM and form one chain; answers return under the visitor's message in the main stream. Plain quotes without an explicit signal, fake mentions, cross-chat or unverifiable chains, groups and history catch-up still do not trigger, and native topic replies keep their existing path.
-- Suppress a guest answer when the owner has already replied manually in the same quote chain after the request; the check runs before handover and again immediately before delivery (including approved drafts). The visitor-specific reply suffix and the existing outgoing-echo recognition still distinguish manual replies from the extension's own sends; replies on a different Feishu root do not suppress the answer.
+- Optimize `Store.topic_messages` to use the existing `messages_topic (chat, root)` and `messages(id)` indexes instead of scanning every message in a chat via `messages_chat`, eliminating multi-minute `connector.inbox.settle` timeouts and sustained worker-thread CPU/read-syscall storms on large chats with many topics.
+- Batch feed/read-state chat upserts (`Store.upsert_feed_chats`) into a single SQLite transaction, deduplicate threads and cache per-chat lookups inside `inbox_settle`, and guard `inbox_settle` against concurrent pile-up across the RPC worker pool when an earlier settle call is still in flight.
 
 ## 0.9.7 - 2026-12-25
 

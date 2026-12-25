@@ -411,6 +411,11 @@ type Observation struct {
 	// MeasurementScope is the file, package or population definition used by a deterministic artifact. It is
 	// compared across observations so a scope migration cannot silently become a performance or LOC improvement.
 	MeasurementScope string `json:"measurement_scope,omitempty"`
+	// FactContractFingerprint is the canonical versioned FactSpec identity a structured_report reduction was
+	// produced under. It is compared across consecutive structured observations so a changed population, source
+	// column or reduction rule is a definition migration even when DefinitionVersion and scope stay identical.
+	// Empty for observations not produced by a structured report.
+	FactContractFingerprint string `json:"fact_contract_fingerprint,omitempty"`
 }
 
 // Validate checks one reported observation at the ingestion boundary.
@@ -633,6 +638,10 @@ type DefinitionMigration struct {
 	ToDenominatorID       DenominatorID `json:"to_denominator_id,omitempty"`
 	FromPopulationID      PopulationID  `json:"from_population_id,omitempty"`
 	ToPopulationID        PopulationID  `json:"to_population_id,omitempty"`
+	// FromContractFingerprint/ToContractFingerprint record a structured FactSpec identity change between
+	// consecutive observations when definition version and scope were unchanged.
+	FromContractFingerprint string `json:"from_contract_fingerprint,omitempty"`
+	ToContractFingerprint   string `json:"to_contract_fingerprint,omitempty"`
 }
 
 // NoiseReport exposes the consecutive-window evidence behind ChangeSignificance.

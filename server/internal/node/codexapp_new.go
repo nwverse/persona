@@ -91,7 +91,7 @@ var (
 // Find the chat creation CLI without running shell startup files.
 func codexAppCLIOnDisk() string {
 	if runtime.GOOS == "windows" {
-		if p := bundledCodexAppCLI(); p != "" {
+		if p := codexstart.BundledAppCLI(); p != "" {
 			return p
 		}
 	}

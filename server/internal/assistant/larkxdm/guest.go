@@ -455,7 +455,10 @@ func (s *Service) UnrestrictedSession(ctx context.Context, session string) bool 
 }
 
 func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
-	return s.unrestricted != nil && s.unrestricted(ctx)
+	s.policyMu.RLock()
+	policy := s.unrestricted
+	s.policyMu.RUnlock()
+	return policy != nil && policy(ctx)
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {

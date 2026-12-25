@@ -137,6 +137,7 @@ func (c *Component) scriptScopeFor(t Task) (scriptScope, bool) {
 		Owner:       spec.Owner,
 		Consumer:    spec.Consumer,
 		AllowManual: spec.AllowManual,
+		EventSource: spec.EventSource,
 		Program:     spec.Program,
 	}
 	return scope, scope.valid()

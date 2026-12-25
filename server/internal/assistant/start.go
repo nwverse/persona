@@ -2284,7 +2284,7 @@ func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid str
 	if cfg.Main != "" && cfg.Main == sid && cfg.mainRouteMachine() == machine {
 		return models.PurposeMain
 	}
-	if s.isBackground(ctx, sid) {
+	if s.isBackgroundSession(ctx, sid) {
 		return models.PurposeSupervise
 	}
 	if s.larkAgentConversation(ctx, machine, sid) &&
