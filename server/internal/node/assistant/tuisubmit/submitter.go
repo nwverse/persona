@@ -16,7 +16,7 @@ import (
 // or it stays accepted for the next process.
 type Submitter struct {
 	tr          *Translator
-	deadline    time.Time
+	confirmed   time.Time
 	journal     *InputJournal
 	file        string
 	pane        InputPane
@@ -153,8 +153,12 @@ func (s *Submitter) GiveUp(lines [][]byte) {
 // Submit types one line, the index-th of this process. A replay is one an earlier process left.
 func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay bool) error {
 	// Wait before StageLine spends a replay or moves an accepted input.
-	if s.tr != nil {
-		s.tr.waitForOutput(ctx, s.deadline)
+	// Untracked lines (including slash commands) cannot be recovered on
+	// process exit. Keep their original submission timing.
+	if s.tr != nil && s.journal != nil {
+		if _, ok := ownedInput(line); ok {
+			s.tr.waitForOutput(ctx, s.confirmed)
+		}
 	}
 	if ctx.Err() != nil { // not typed: it stays accepted
 		if !replay {
@@ -173,7 +177,7 @@ func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay b
 	}
 	if s.journal == nil {
 		ReleaseInput(s.file, line) // nothing tracks it from here
-		return s.typePrompt(ctx, text, "")
+		return s.typeText(ctx, text)
 	}
 	marker, send, err := s.journal.StageLine(line, s.transcript(), s.pane, replay)
 	if err != nil || !send {
@@ -186,18 +190,14 @@ func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay b
 }
 
 func (s *Submitter) typePrompt(ctx context.Context, text, marker string) error {
-	if s.tr == nil || isCompactCommandText(text) {
+	if s.tr == nil || marker == "" || isCompactCommandText(text) {
 		return s.typeText(ctx, text)
 	}
 	// The watcher may see both the prompt and its answer during confirmation.
 	pending := &firstOutput{ready: make(chan struct{}), marker: marker}
 	s.tr.pending.Store(pending)
 	err := s.typeText(ctx, text)
-	// Bound silence (including a missing transcript) from confirmation,
-	// so an input arriving later does not start a fresh grace period.
-	// Thinking can outlast submit confirmation without producing a reply.
-	// Allow a longer first step but never wait for a whole silent turn.
-	s.deadline = time.Now().Add(30 * time.Second)
+	s.confirmed = time.Now()
 	if err != nil {
 		s.tr.pending.CompareAndSwap(pending, nil)
 	}
