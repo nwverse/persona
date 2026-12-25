@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
+| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -107,9 +107,9 @@
 3. **Rollout**: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
 4. **Client status**:
    - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
-   - **Web** (`gap`): In work: #41197.
+   - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
    - **iOS** (`gap`): In work: #41199.
-   - **Android** (`gap`): In work: #41195, which also adds the list of bots.
+   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
    - **Harmony** (`gap`): Lists the rows and opens their own messages; reads none of `bot`.
 5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
 6. **Evidence**:

@@ -136,6 +136,8 @@ func (m *botChatMeta) titleFor(orca string) string {
 	return m.titles[orca]
 }
 
+func (m *botChatMeta) isHome(orca string) bool { return m != nil && m.homes[orca] }
+
 // orcaBotsState is the bridge's part for the bots.
 type orcaBotsState struct {
 	mu        sync.Mutex

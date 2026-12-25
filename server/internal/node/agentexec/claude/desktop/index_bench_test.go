@@ -1,6 +1,4 @@
-//go:build !node_shard || node_claude
-
-package node
+package desktop
 
 import (
 	"fmt"
@@ -12,9 +10,8 @@ import (
 func BenchmarkReadClaudeDesktopIndex(b *testing.B) {
 	home := b.TempDir()
 	dataDir := filepath.Join(home, "Claude")
-	oldDirs := claudeDesktopDirs
-	claudeDesktopDirs = func(string) []string { return []string{dataDir} }
-	b.Cleanup(func() { claudeDesktopDirs = oldDirs })
+	restore := OverrideDirsForTest(func(string) []string { return []string{dataDir} })
+	b.Cleanup(restore)
 
 	leaf := filepath.Join(dataDir, "claude-code-sessions", "account", "org")
 	if err := os.MkdirAll(leaf, 0o700); err != nil {
@@ -38,11 +35,11 @@ func BenchmarkReadClaudeDesktopIndex(b *testing.B) {
 	}
 
 	// Measure repeat index reads as in the list poll, after the existing entry cache is warm.
-	if index := readClaudeDesktopIndex(home); index.Entries != 200 || len(index.Deleted) != 170 {
+	if index := ReadIndex(home); index.Entries != 200 || len(index.Deleted) != 170 {
 		b.Fatalf("index has %d entries and %d deleted IDs, want 200 and 170", index.Entries, len(index.Deleted))
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		readClaudeDesktopIndex(home)
+		ReadIndex(home)
 	}
 }
