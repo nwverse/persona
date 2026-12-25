@@ -120,13 +120,14 @@ export async function startFakeNode(t, opts = {}) {
   return n
 }
 
-/** Wait until ok() is truthy (it may be async), or fail after ms. */
+/** Wait until ok() is truthy (it may be async), or fail after ms. By the clock no test sets: under a Date.now that a test
+ *  holds still, the limit would never come. */
 export async function until(what, ok, ms = 3000) {
-  const end = Date.now() + ms
+  const end = performance.now() + ms
   for (;;) {
     const v = await ok()
     if (v) return v
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+    if (performance.now() > end) throw new Error(`timed out waiting for ${what}`)
     await new Promise((r) => setTimeout(r, 10))
   }
 }

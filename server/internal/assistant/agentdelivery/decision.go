@@ -59,9 +59,11 @@ type decisionAnswerReceipt struct {
 	LastError             string                     `json:"last_error,omitempty"`
 	// NeedsReconcile means the previous transport outcome may have reached the Agent. Replays must ask echo_status
 	// before sending again; an unknown echo result leaves the answer pending rather than risking duplicate input.
-	NeedsReconcile bool      `json:"needs_reconcile,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	ConfirmedAt    time.Time `json:"confirmed_at,omitzero"`
+	NeedsReconcile bool `json:"needs_reconcile,omitempty"`
+	// Wait is what the sweeps saw since the answer was sent (decision_unconfirmed.go).
+	Wait        decisionWait `json:"wait,omitzero"`
+	UpdatedAt   time.Time    `json:"updated_at"`
+	ConfirmedAt time.Time    `json:"confirmed_at,omitzero"`
 	// Attestation is the owner's acceptance/deployment confirmation bound to this round's snapshot (#33743).
 	Attestation *assistantwire.TodoOwnerAttestation `json:"attestation,omitempty"`
 }
@@ -212,6 +214,13 @@ func (p decisionProbe) advance(phase proto.SessionDeliveryState, cause error) er
 		next.GuardedRetry = true
 	}
 	next.ProbePhase = phase
+	if phase == proto.SessionDeliverySubmitted {
+		first := p.receipt.ProbePhase == proto.SessionDeliveryPrepared || next.Delivery == "blocked" // refused before, and sent again by the owner
+		if first {
+			next.Wait.Since = time.Time{}
+		}
+		next.Wait = decisionWait{Since: cmp.Or(next.Wait.Since, time.Now().UTC())}
+	}
 	// Commit the handback obligation with the first definitive rejection.
 	// A crash here must never offer this answer to another worker.
 	if rejected, ok := errors.AsType[*rpc.Error](cause); phase == proto.SessionDeliveryRejected && ok && rejected.Code == proto.CodeAgentStopped {
@@ -320,7 +329,8 @@ func (r decisionAnswerReceipt) Rejected() bool {
 // HandbackPending reports that a stopped recipient still needs a supervisor. The
 // delivery transitions to none after the exact ask reaches the outbox.
 func (r *decisionAnswerReceipt) HandbackPending() bool {
-	return r.Unsettled() && r.Rejected() && (r.HandbackReason == proto.CodeAgentStopped || r.HandbackReason == "resume_not_allowed" || r.HandbackReason == supervisorHandoff)
+	return r.Unsettled() && r.Rejected() && (r.HandbackReason == proto.CodeAgentStopped || r.HandbackReason == "resume_not_allowed" || r.HandbackReason == supervisorHandoff ||
+		handoffTexts[r.HandbackReason] != "")
 }
 
 // AfterWriteFailure keeps stopped evidence and the original wake key when
@@ -338,6 +348,9 @@ func (r decisionAnswerReceipt) HandbackCause(lang i18n.Lang) error {
 	}
 	// The router handles both as a stopped recipient, while the handback
 	// retains the specific reason the original recipient cannot be reached.
+	if text := handoffTexts[r.HandbackReason]; text != "" {
+		return unconfirmedAnswer{errors.New(r.LastError), text}
+	}
 	if r.HandbackReason == supervisorHandoff {
 		return errors.New(r.LastError)
 	}

@@ -201,7 +201,9 @@ type reconnectCaptureHub struct {
 	epoch              *byte
 	incompleteSessions bool
 	mutes              *assistantwire.Mutes
+	pins               *assistantwire.Pins
 	fleetList          sessioncache.FleetList
+	retainedSpaces     sessioncache.RetainedSpaces
 	sessions           []proto.Session
 	archived           []proto.Session
 	archivedAt         map[string]int
@@ -214,11 +216,14 @@ type reconnectCaptureHub struct {
 var _ assistant.Hub = (*reconnectCaptureHub)(nil)
 
 func (h *reconnectCaptureHub) Hello(context.Context) (assistant.Hello, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return assistant.Hello{
 		SessionsPatch:      true,
 		ArchivedApart:      true,
 		IncompleteSessions: h.incompleteSessions,
 		Mutes:              h.mutes,
+		Pins:               h.pins,
 	}, nil
 }
 func (*reconnectCaptureHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
@@ -298,8 +303,12 @@ func (h *reconnectCaptureHub) Tell(event string, params any) error {
 		if p.Incomplete && h.incompleteSessions {
 			kept, _, h.archived, h.archivedAt = sessioncache.MergeIncompleteMachineLists(incoming, raws, h.sessions, h.archived, h.archivedAt)
 		}
+		var pinned []string
+		if h.pins != nil {
+			pinned = h.pins.Sessions
+		}
 		h.sessions = kept
-		h.muted, h.spaces, _ = sessioncache.KeepFleetMetadata(h.muted, h.spaces, string(p.MachineID), incoming, kept, p.Muted, p.Spaces, p.Incomplete && h.incompleteSessions)
+		h.muted, h.spaces, _ = sessioncache.KeepFleetMetadata(&h.retainedSpaces, h.muted, h.spaces, string(p.MachineID), incoming, kept, p.Muted, p.Spaces, pinned, p.Incomplete && h.incompleteSessions)
 	case assistantwire.EventFleetSessionsPatch:
 		var patch assistantwire.FleetSessionsPatch
 		if err := json.Unmarshal(raw, &patch); err != nil {
@@ -329,9 +338,18 @@ func (h *reconnectCaptureHub) Tell(event string, params any) error {
 		}
 		h.fleetList.Take(h.epoch, p, raws, patches)
 		h.sessions = p.Sessions
-		h.muted, h.spaces, _ = sessioncache.KeepFleetMetadata(h.muted, h.spaces, string(p.MachineID), p.Sessions, p.Sessions, p.Muted, p.Spaces, false)
+		h.muted, h.spaces, _ = sessioncache.KeepFleetMetadata(&h.retainedSpaces, h.muted, h.spaces, string(p.MachineID), p.Sessions, p.Sessions, p.Muted, p.Spaces, nil, false)
 	}
 	return nil
+}
+
+func (h *reconnectCaptureHub) setPinnedSessions(ctx context.Context, svc *assistant.Service, sessions []string) {
+	h.mu.Lock()
+	h.pins = &assistantwire.Pins{Spaces: []string{}, Sessions: slices.Clone(sessions)}
+	h.retainedSpaces.ReconcilePins(h.spaces, sessions)
+	raw, _ := json.Marshal(assistantwire.FleetPins{Pins: h.pins})
+	h.mu.Unlock()
+	svc.FleetEvent(ctx, assistantwire.EventPins, raw)
 }
 
 func (h *reconnectCaptureHub) mutedFor(machine string) []string {
@@ -695,5 +713,200 @@ func TestOlderHubWithoutIncompleteCapabilityRejectsPartialReconnect(t *testing.T
 	byID = hub.sessionByID()
 	if len(byID) != 3 || byID["s-ext"].Status != proto.StatusDone || byID["s-new"].Status != proto.StatusWorking {
 		t.Fatalf("older hub did not converge after complete snapshot: %+v", byID)
+	}
+}
+
+func TestOlderHubWithoutIncompleteCapabilityRejectsSameGenerationPartial(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	gen1 := new(byte)
+	devs := &reconnectSyncDevices{
+		nodes: map[string]*reconnectSyncNode{
+			"box": {
+				generation: gen1,
+				connected:  now,
+				sessions: []proto.Session{
+					{MachineID: "box", SessionID: "s-healthy", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: now},
+					{MachineID: "box", SessionID: "s-codex", Agent: "codex", Status: proto.StatusIdle, UpdatedAt: now},
+				},
+			},
+		},
+	}
+	hub := &reconnectCaptureHub{epoch: new(byte), incompleteSessions: false}
+	st := &platformtest.MemStore{}
+	svc := assistant.New(assistant.Options{
+		Hub:     hub,
+		Devices: devs,
+		Store:   func() assistant.Store { return st },
+		Logf:    func(string, ...any) {},
+	})
+
+	emitSessionsChanged := func() {
+		t.Helper()
+		devs.mu.Lock()
+		rows := slices.Clone(devs.nodes["box"].sessions)
+		devs.mu.Unlock()
+		raw, err := json.Marshal(map[string]any{"sessions": rows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if svc.NodeEvent("box", "sessions.changed", raw) {
+			t.Fatal("manager did not consume sessions.changed")
+		}
+	}
+
+	// 1. Initial complete publish populates both sessions on the older Hub.
+	emitSessionsChanged()
+	if updates := hub.fleetSessionUpdates(); len(updates) != 1 || len(updates[0].Sessions) != 2 || updates[0].Incomplete {
+		t.Fatalf("initial publish = %+v, want 1 complete update with 2 sessions", updates)
+	}
+
+	// 2. Same connection generation degrades to partial (e.g. Codex home becomes unreadable).
+	devs.mu.Lock()
+	devs.nodes["box"].incomplete = true
+	devs.nodes["box"].sessions = []proto.Session{
+		{MachineID: "box", SessionID: "s-healthy", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: now.Add(time.Minute)},
+	}
+	devs.mu.Unlock()
+	emitSessionsChanged()
+
+	if updates := hub.fleetSessionUpdates(); len(updates) != 1 || hub.patchCount() != 0 {
+		t.Fatalf("older hub received updates during same-generation partial: whole=%d patches=%d, want 1/0", len(updates), hub.patchCount())
+	}
+	byID := hub.sessionByID()
+	if codex, ok := byID["s-codex"]; !ok || codex.Status != proto.StatusIdle {
+		t.Fatalf("older hub pruned s-codex on same-generation partial snapshot: ok=%v row=%+v", ok, codex)
+	}
+
+	// 3. Same connection recovers completeness: older Hub receives the update and converges.
+	devs.mu.Lock()
+	devs.nodes["box"].incomplete = false
+	devs.nodes["box"].sessions = []proto.Session{
+		{MachineID: "box", SessionID: "s-healthy", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: now.Add(2 * time.Minute)},
+		{MachineID: "box", SessionID: "s-codex", Agent: "codex", Status: proto.StatusDone, UpdatedAt: now.Add(2 * time.Minute)},
+		{MachineID: "box", SessionID: "s-new", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: now.Add(2 * time.Minute)},
+	}
+	devs.mu.Unlock()
+	emitSessionsChanged()
+	byID = hub.sessionByID()
+	if len(byID) != 3 || byID["s-codex"].Status != proto.StatusDone || byID["s-new"].Status != proto.StatusWorking {
+		t.Fatalf("older hub did not converge after same-generation recovery: %+v", byID)
+	}
+}
+
+func TestReconnectPartialPinnedOmittedAgentExcludesSpaceFromSpaceOrder(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	gen1, gen2 := new(byte), new(byte)
+	devs := &reconnectSyncDevices{
+		nodes: map[string]*reconnectSyncNode{
+			"box": {
+				generation: gen1,
+				connected:  now,
+				sessions: []proto.Session{
+					{MachineID: "box", SessionID: "s-healthy", Agent: "claude", SpaceID: "w-healthy", SpaceName: "Healthy", State: proto.StateIdle, Status: proto.StatusIdle, UpdatedAt: now},
+					{MachineID: "box", SessionID: "s-ext", Agent: "opencode", SpaceID: "w-ext", SpaceName: "External", State: proto.StateIdle, Status: proto.StatusIdle, UpdatedAt: now},
+				},
+			},
+		},
+	}
+	hub := &reconnectCaptureHub{
+		epoch:              new(byte),
+		incompleteSessions: true,
+		mutes:              &assistantwire.Mutes{Spaces: []string{"box/External"}},
+	}
+	st := &platformtest.MemStore{}
+	svc := assistant.New(assistant.Options{
+		Hub:     hub,
+		Devices: devs,
+		Store:   func() assistant.Store { return st },
+		Logf:    func(string, ...any) {},
+	})
+	svc.FleetEvent(t.Context(), assistantwire.EventMutes, json.RawMessage(`{"mutes":{"spaces":["box/External"],"sessions":[]}}`))
+
+	emitSessionsChanged := func() {
+		t.Helper()
+		devs.mu.Lock()
+		rows := slices.Clone(devs.nodes["box"].sessions)
+		devs.mu.Unlock()
+		raw, err := json.Marshal(map[string]any{"sessions": rows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if svc.NodeEvent("box", "sessions.changed", raw) {
+			t.Fatal("manager did not consume sessions.changed")
+		}
+	}
+
+	// 1. Complete publish populates both spaces and mute for s-ext.
+	emitSessionsChanged()
+	gotSpaces := hub.spaceGroupsFor("box")
+	slices.Sort(gotSpaces)
+	if !slices.Equal(gotSpaces, []string{"w-ext", "w-healthy"}) {
+		t.Fatalf("initial spaces = %v, want [w-ext w-healthy]", gotSpaces)
+	}
+
+	// 2. Partial reconnect omits s-ext while unpinned: w-ext stays carried forward.
+	hub.markDisconnectedUnknown()
+	devs.mu.Lock()
+	devs.nodes["box"].generation = gen2
+	devs.nodes["box"].connected = now.Add(time.Minute)
+	devs.nodes["box"].incomplete = true
+	devs.nodes["box"].sessions = []proto.Session{
+		{MachineID: "box", SessionID: "s-healthy", Agent: "claude", SpaceID: "w-healthy", SpaceName: "Healthy", State: proto.StateIdle, Status: proto.StatusIdle, UpdatedAt: now.Add(time.Minute)},
+	}
+	devs.mu.Unlock()
+	emitSessionsChanged()
+	gotSpaces = hub.spaceGroupsFor("box")
+	slices.Sort(gotSpaces)
+	if !slices.Equal(gotSpaces, []string{"w-ext", "w-healthy"}) {
+		t.Fatalf("partial unpinned spaces = %v, want [w-ext w-healthy]", gotSpaces)
+	}
+
+	// 3. Owner pins box/s-ext through fleet.pins while still partial: w-ext leaves space_order immediately,
+	// while s-ext keeps its mute suppression.
+	hub.setPinnedSessions(t.Context(), svc, []string{"box/s-ext"})
+	if got := hub.spaceGroupsFor("box"); !slices.Equal(got, []string{"w-healthy"}) {
+		t.Fatalf("spaces after pinning omitted sole agent = %v, want [w-healthy]", got)
+	}
+	if gotMuted := hub.mutedFor("box"); !slices.Equal(gotMuted, []string{"s-ext"}) {
+		t.Fatalf("muted after pinning omitted agent = %v, want [s-ext]", gotMuted)
+	}
+
+	// 4. Subsequent partial update adding s-new in w-new still excludes w-ext.
+	devs.mu.Lock()
+	devs.nodes["box"].sessions = append(slices.Clone(devs.nodes["box"].sessions), proto.Session{
+		MachineID: "box", SessionID: "s-new", Agent: "claude", SpaceID: "w-new", SpaceName: "New", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now.Add(2 * time.Minute),
+	})
+	devs.mu.Unlock()
+	emitSessionsChanged()
+	gotSpaces = hub.spaceGroupsFor("box")
+	slices.Sort(gotSpaces)
+	if !slices.Equal(gotSpaces, []string{"w-healthy", "w-new"}) {
+		t.Fatalf("spaces after partial update with pinned omitted agent = %v, want [w-healthy w-new]", gotSpaces)
+	}
+	if gotMuted := hub.mutedFor("box"); !slices.Equal(gotMuted, []string{"s-ext"}) {
+		t.Fatalf("muted after partial update with pinned omitted agent = %v, want [s-ext]", gotMuted)
+	}
+
+	// 5. Unpinning box/s-ext while still partial restores w-ext to space_order.
+	hub.setPinnedSessions(t.Context(), svc, nil)
+	gotSpaces = hub.spaceGroupsFor("box")
+	slices.Sort(gotSpaces)
+	if !slices.Equal(gotSpaces, []string{"w-ext", "w-healthy", "w-new"}) {
+		t.Fatalf("spaces after unpinning omitted agent = %v, want [w-ext w-healthy w-new]", gotSpaces)
+	}
+
+	// 6. Re-pinning and recovering complete snapshot converges to authoritative manager spaces.
+	hub.setPinnedSessions(t.Context(), svc, []string{"box/s-ext"})
+	devs.mu.Lock()
+	devs.nodes["box"].incomplete = false
+	devs.nodes["box"].sessions = append(slices.Clone(devs.nodes["box"].sessions), proto.Session{
+		MachineID: "box", SessionID: "s-ext", Agent: "opencode", SpaceID: "w-ext", SpaceName: "External", State: proto.StateIdle, Status: proto.StatusDone, UpdatedAt: now.Add(3 * time.Minute),
+	})
+	devs.mu.Unlock()
+	emitSessionsChanged()
+	gotSpaces = hub.spaceGroupsFor("box")
+	slices.Sort(gotSpaces)
+	if !slices.Equal(gotSpaces, []string{"w-healthy", "w-new"}) {
+		t.Fatalf("converged spaces with pinned recovered agent = %v, want [w-healthy w-new]", gotSpaces)
 	}
 }

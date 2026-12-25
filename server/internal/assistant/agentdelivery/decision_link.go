@@ -572,7 +572,7 @@ func CheckReplayChoice(choice, recommend, recorded string, blocked bool, recorde
 
 // NeedsReplay reports whether a stored receipt still needs settlement, pipeline resume, temporary link cleanup, or hub retell.
 func (r *decisionAnswerReceipt) NeedsReplay(retell time.Duration) bool {
-	return r != nil && (r.Unsettled() || r.PipelineResumePending || r.NeedsTemporaryCleanup() || time.Since(r.UpdatedAt) < retell)
+	return r != nil && (r.Unsettled() || r.HandedUnconfirmed() || r.PipelineResumePending || r.NeedsTemporaryCleanup() || time.Since(r.UpdatedAt) < retell)
 }
 
 // InitDecisionRow populates default ID, ask key, timestamp, and source message on a decision row.
