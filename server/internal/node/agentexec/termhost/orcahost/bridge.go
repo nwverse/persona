@@ -127,7 +127,7 @@ type Bridge struct {
 	logf               func(format string, args ...any)
 	local              BridgeLocal
 	tabsPoll, botsPoll time.Duration
-	now                func() time.Time // the clock of the bots' questions (bots.go)
+	now                func() time.Time // the clock of the bots' questions (bots.go) and of the open chats (bridge_follow.go)
 
 	mu              sync.Mutex
 	treesID         string
@@ -700,7 +700,7 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 			from = orcaRowMode(head.opts)
 		}
 		b.mu.Unlock()
-		defer b.nudge(persona)
+		defer b.wroteTo(orca)
 		if err := b.answer(ctx, orca, p, res); err != nil {
 			b.logf("orca bridge: answering %s in %s: %v (offered again while Orca waits on it)", p.Body.Kind, orca, err)
 			var oe *orcart.Error
@@ -980,7 +980,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	switch method {
 	case "session.items", "session.item", "session.seen":
 	default:
-		defer b.nudge(p.SessionID) // what this writes to the chat shows at once where it is open
+		defer b.wroteTo(orca) // it shows at once where the chat is open
 	}
 	var err error
 	switch method {

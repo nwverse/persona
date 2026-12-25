@@ -109,6 +109,7 @@ func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk
 func (b *Bridge) postItemMessage(ctx context.Context, m orcawire.BotAnswer) error {
 	w := b.write(m.Chat, "")
 	w.OperationID = orcart.OperationID(time.UnixMilli(0), m.Card)
+	defer b.wroteTo(m.Chat)
 	return b.c.SendSession(ctx, w, m.Words, nil)
 }
 

@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -22,6 +23,9 @@ func TestOrcaBridgeFollowsAWatchedChat(t *testing.T) {
 		}
 		reply := j.History(p)
 		reply["providerSession"] = orcarttest.Params{"key": "session_id", "id": orcaisotest.CodexThread}
+		for _, row := range reply["page"].(orcarttest.Params)["items"].([]any) {
+			row.(orcarttest.Params)["observedAt"] = time.Now().UnixMilli() // the node knows its message by the time, too
+		}
 		return reply
 	})
 	sent := make(chan string, 1)

@@ -83,7 +83,7 @@ type openedChat struct {
 // watchedChat is a paged chat the bridge lists, with the node it pushes to.
 func watchedChat(t *testing.T) *openedChat {
 	c := &openedChat{pagedChat: newPagedChat(t), node: &toNode{came: make(chan struct{}, 1)}, local: &watchLocal{}, now: time.Unix(1_800_000_000, 0)}
-	c.b.local, c.b.peer = c.local, rpc.New("o", c.node)
+	c.b.local, c.b.peer, c.b.now = c.local, rpc.New("o", c.node), func() time.Time { return c.now }
 	c.b.orcaOf = map[string]string{openedID: pagedID}
 	return c
 }
@@ -415,7 +415,7 @@ func TestHowOftenAnOpenChatIsLookedAt(t *testing.T) {
 	}
 	later := func() { c.now = c.now.Add(followLull) }
 	pause("at rest", followRest)
-	c.b.nudge(openedID)
+	c.b.wroteTo(pagedID)
 	pause("just written to from here", followMoving)
 	later()
 	pause("nothing came of it", followRest)
@@ -503,7 +503,7 @@ func TestWatchUntilNobodyHasItOpen(t *testing.T) {
 	} {
 		ask("session.watch", chat)
 		c.j.Write(fmt.Sprintf("a%d", round), said("assistant", "Something new"))
-		c.b.nudge(openedID)
+		c.b.wroteTo(pagedID)
 		select {
 		case <-c.node.came:
 		case <-time.After(10 * time.Second):
@@ -539,7 +539,7 @@ func TestWatchUntilNobodyHasItOpen(t *testing.T) {
 		t.Fatal("the end of the first watch took the second along")
 	}
 	c.local.gone.Store(true)
-	c.b.nudge(openedID)
+	c.b.wroteTo(pagedID)
 	wait("the hub is gone and the chat still followed", second)
 	if isOpen() {
 		t.Fatal("still open without a hub")

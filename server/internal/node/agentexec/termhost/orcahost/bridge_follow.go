@@ -161,7 +161,7 @@ func (b *Bridge) upToDate(ctx context.Context, persona string) {
 	o := b.open[persona]
 	b.mu.Unlock()
 	if o != nil {
-		b.look(ctx, o, time.Now())
+		b.look(ctx, o, b.now())
 	}
 }
 
@@ -170,25 +170,30 @@ func (b *Bridge) upToDate(ctx context.Context, persona string) {
 func (b *Bridge) chatOf(persona string) (orca string, closed bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if orca = b.orcaOf[persona]; orca != "" {
-		return orca, b.closed[persona]
+	return b.chatOfLocked(persona), b.closed[persona]
+}
+
+func (b *Bridge) chatOfLocked(persona string) string {
+	if orca := b.orcaOf[persona]; orca != "" {
+		return orca
 	}
 	for started, s := range b.starts {
 		if string(s.row.SessionID) == persona {
-			return started, false
+			return started
 		}
 	}
-	return "", false
+	return ""
 }
 
-// nudge has an open chat looked at now, and often for a while: it was written to from here.
-func (b *Bridge) nudge(persona string) {
+// wroteTo has a chat looked at now where it is open, and often for a while: something was written to it from here.
+func (b *Bridge) wroteTo(orca string) {
 	b.mu.Lock()
-	o := b.open[persona]
-	b.mu.Unlock()
-	if o != nil {
-		o.wrote.Store(true)
-		o.lookNow()
+	defer b.mu.Unlock()
+	for persona, o := range b.open {
+		if b.chatOfLocked(persona) == orca {
+			o.wrote.Store(true)
+			o.lookNow()
+		}
 	}
 }
 
@@ -228,7 +233,7 @@ func (b *Bridge) follow(ctx context.Context, o *openChat) {
 		if ctx.Err() != nil || !b.local.Watched(o.persona) {
 			return
 		}
-		pause = b.look(ctx, o, time.Now())
+		pause = b.look(ctx, o, b.now())
 	}
 }
 
