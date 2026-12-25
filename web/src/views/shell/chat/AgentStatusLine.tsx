@@ -111,7 +111,7 @@ export function useStatusControls(entry?: ComposerEntry) {
   return { entries, variants, wants };
 }
 
-import { AGENT_STATUS_ITEM_CLASS } from "../../chat/ChatControlAtoms";
+import { AGENT_STATUS_ITEM_CLASS, ICON_CHIP, ICON_CHIP_MD } from "../../chat/ChatControlAtoms";
 
 function LegacyAgentStatusLine({ session, showSource, assistant, items, hasUnloadedHistory, onCompact, compactBlocked, compactBusy, onJumpToItem, entry, leading, trailing, hasAction, noContext = false }: AgentStatusLineProps) {
   const setBottomActionEl = useContext(ComposerBottomActionSlot)?.[1];
@@ -160,7 +160,8 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, hasUnloa
   const placeClass = inComposer
     ? cx(
         AGENT_STATUS_ITEM_CLASS,
-        "h-[30px] max-w-44 shrink-[1000] rounded-full border border-transparent px-1.5 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink @max-[600px]/composer:max-w-[108px] @max-md/composer:shrink-0",
+        "h-[30px] min-w-7.5! max-w-44 shrink-[1000] rounded-full border border-transparent px-1.5 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink @max-[600px]/composer:max-w-[108px] @max-md/composer:shrink-0",
+        placeVariant === "compact" ? ICON_CHIP : ICON_CHIP_MD,
       )
     : AGENT_STATUS_ITEM_CLASS;
   const placeNode = place && (session.repo_root || session.worktree || session.current_worktree || session.current_cwd ? (

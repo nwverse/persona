@@ -224,6 +224,9 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     const ws = host.querySelector<HTMLElement>(`[data-ui-placement="${COMPOSER_STATUS_WORKSPACE}"]`)!;
     expect(ws.className).toContain("max-w-44");
     expect(ws.className).toContain("@max-[600px]/composer:max-w-[108px]");
+    // never narrower than it is tall when the other buttons squeeze it, and a circle once its words are gone
+    expect(ws.className).toContain("min-w-7.5!");
+    expect(ws.className).toContain("@max-md/composer:aspect-square");
     expect(ws.querySelector("[data-workspace-name]")?.className).toContain("@max-[600px]/composer:hidden");
     expect(ws.querySelector("[data-workspace-branch]")?.className).toContain("@max-md/composer:hidden");
     expect(ws.getAttribute("title")).toContain("feat/very-long-composer-branch-name");
