@@ -122,7 +122,7 @@ describe("a bot in the sidebar", () => {
     await act(async () => { await refreshAgentSessions(); });
     await draw({ name: "home" });
     const placed = (id: string) => rows().filter((a) => a.querySelector(`[data-ui-placement="${id}"]`)).map((a) => a.getAttribute("href"));
-    expect(placed(NAV_CONVERSATION_ROW_SECONDARY_HINTS)).toEqual(["/s/studio/chat-research", "/s/studio/chat-review"]);
+    expect(placed(NAV_CONVERSATION_ROW_SECONDARY_HINTS)).toEqual(["/s/studio/chat-review", "/s/studio/chat-research"]); // the newest first
     expect(placed(NAV_CONVERSATION_ROW_TIMESTAMP)).toEqual(["/s/studio/chat-review"]);
     act(() => { setSidebarRowDisplayOption("secondaryHints", false); setSidebarRowDisplayOption("timestamp", false); });
     expect(rowOf("Research bot").querySelector("[data-bot-line], time")).toBeNull();

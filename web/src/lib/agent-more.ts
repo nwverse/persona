@@ -135,8 +135,9 @@ const STEP_OF: Record<string, WorkStep["of"]> = {
 const WORDS = ["text", "summary", "thinking", "lastMessage", "output", "content", "message", "title", "description"];
 /** Keys nobody reads: ids, and moments as bare numbers. */
 const skipped = (key: string, value: unknown) => /^id$|(?:Id|ID|_id)$/.test(key) || (typeof value === "number" && /(?:At|_at|Ms|_ms)$/.test(key));
-/** The most lines a step's fields take: a longer list ends in "…". */
+/** The most lines a step's fields take, and how deep into an answer they go: what lies beyond is one "…". */
 const FIELD_LINES = 40;
+const FIELD_DEPTH = 8;
 
 /** What a string spells as JSON, for the sources that send a tool's input or its answer so; undefined for words. */
 function spelled(text: string): object | undefined {
@@ -149,13 +150,17 @@ function spelled(text: string): object | undefined {
   }
 }
 
-/** A value as lines of its own words: `command: go test ./...`, `edits.0.path: a.go`. */
-function fieldLines(value: unknown, name = ""): StepField[] {
+/** Adds a value as lines of its own words: `command: go test ./...`, `edits.0.path: a.go`. A tool's long answer is read
+ *  no further than the step shows it. */
+function addFields(lines: StepField[], value: unknown, name = "", depth = 0) {
+  if (lines.length > FIELD_LINES) return;
   const inner = typeof value === "string" ? (spelled(value) ?? value) : value;
-  if (inner === null || inner === undefined || inner === "") return [];
-  if (typeof inner !== "object") return [{ name, value: String(inner) }];
-  if (Array.isArray(inner) && inner.every((x) => typeof x !== "object")) return inner.length ? [{ name, value: inner.join(", ") }] : [];
-  return Object.entries(inner).flatMap(([key, x]) => fieldLines(x, name ? `${name}.${key}` : key));
+  if (inner === null || inner === undefined || inner === "") return;
+  if (typeof inner !== "object") lines.push({ name, value: String(inner) });
+  else if (Array.isArray(inner) && inner.every((x) => typeof x !== "object")) {
+    if (inner.length) lines.push({ name, value: inner.join(", ") });
+  } else if (depth === FIELD_DEPTH) lines.push({ name, value: "…" });
+  else for (const [key, x] of Object.entries(inner)) addFields(lines, x, name ? `${name}.${key}` : key, depth + 1);
 }
 
 /** The words under a key: a string, or the texts of a list of text blocks (a tool's answer in some sources). */
@@ -173,8 +178,9 @@ function stepOf(b: AgentBlock, of: WorkStep["of"]): WorkStep {
   const answer = spelled(words);
   const told = new Set(["type", "status", "state", "input", said, named]);
   const rest = Object.fromEntries(Object.entries(b).filter(([key, value]) => !told.has(key) && !skipped(key, value)));
+  const fields: StepField[] = [];
   // a thought is its words: what else its block holds is the model's signature
-  const fields = of === "thinking" ? [] : [...fieldLines(answer), ...fieldLines(b.input), ...fieldLines(rest)];
+  if (of !== "thinking") for (const x of [answer, b.input, rest]) addFields(fields, x);
   const state = String(b.status ?? b.state ?? "");
   return {
     kind: "step", of,

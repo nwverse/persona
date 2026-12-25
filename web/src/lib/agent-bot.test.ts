@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
 import { agentRoute, agentRowOpen, botLine, takeDraftAlong } from "./agent-bot";
 import { personalAgentDraftKey, type AgentBot } from "./agents";
+import { clearConversationDeletions, rememberConversationDeleted } from "./conversation-deleted";
 import { storedPageDraft, storePageDraft } from "./drafts";
 import { href } from "./router";
 
@@ -85,5 +86,15 @@ describe("words left on the conversation page", () => {
     storePageDraft("studio/6f1c", "Ship it");
     takeDraftAlong(id, chat);
     expect(storedPageDraft("studio/6f1c")).toMatch(/^Ship it\n+Also check the changelog$/);
+  });
+
+  it("are not lost to a chat deleted here", () => {
+    rememberConversationDeleted("studio", "6f1c");
+    storePageDraft(personalAgentDraftKey(id), "Also check the changelog");
+    takeDraftAlong(id, chat);
+    expect(storedPageDraft(personalAgentDraftKey(id))).toBe("Also check the changelog");
+    takeDraftAlong(id, { ...chat, sid: "7a20" });
+    expect(storedPageDraft("studio/7a20")).toBe("Also check the changelog");
+    clearConversationDeletions();
   });
 });

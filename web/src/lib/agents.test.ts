@@ -63,6 +63,16 @@ describe("blockView", () => {
     const v = blockView({ type: "tool-call", name: "Batch", input: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, i])) });
     expect(v.kind === "step" && [v.fields.length, v.fields.at(-1)]).toEqual([41, { name: "", value: "…" }]);
   });
+
+  it("reads a long or deep answer no further than it shows", () => {
+    let read = 0;
+    const row = { get path() { read++; return "a.go"; } };
+    const v = blockView({ type: "tool-call", name: "List", input: Array.from({ length: 5000 }, () => row) });
+    expect(v.kind === "step" && v.fields.length).toBe(41);
+    expect(read).toBeLessThan(100);
+    const deep = "[".repeat(50_000) + "{\"a\":1}" + "]".repeat(50_000);
+    expect(blockView({ type: "tool-result", text: deep })).toEqual(step({ of: "result", fields: [{ name: "0.0.0.0.0.0.0.0", value: "…" }] }));
+  });
 });
 
 describe("pageRows", () => {

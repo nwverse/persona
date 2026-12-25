@@ -3,6 +3,7 @@
 import { t } from "../i18n";
 import { personalAgentDraftKey, type AgentSession } from "./agents";
 import { sessionRowKey } from "./child-sessions";
+import { conversationKeyDeleted } from "./conversation-deleted";
 import { sendLinkText, storedPageDraft, storePageDraft } from "./drafts";
 import type { Route } from "./router";
 import { phaseName, stateName } from "./state-labels";
@@ -22,12 +23,14 @@ export function agentRowOpen(s: Pick<AgentSession, "id" | "bot">, activeKey: str
 }
 
 /** Words typed and left on a bot's conversation page go along to the chat that opens in its place, under what waits in
- *  that chat's own box; that page is not coming back to show them. */
+ *  that chat's own box; that page is not coming back to show them. A chat deleted here keeps no words: they wait for the
+ *  bot's next one. */
 export function takeDraftAlong(id: string, to: Route) {
   if (to.name !== "session") return;
+  const chat = `${to.mid}/${to.sid}`;
   const words = storedPageDraft(personalAgentDraftKey(id));
-  if (!words.trim()) return;
-  sendLinkText(`${to.mid}/${to.sid}`, words);
+  if (!words.trim() || conversationKeyDeleted(chat)) return;
+  sendLinkText(chat, words);
   storePageDraft(personalAgentDraftKey(id), "");
 }
 
