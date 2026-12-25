@@ -1,5 +1,11 @@
 # Lessons: testing and validation
 
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+
 - In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
   error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
   A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before

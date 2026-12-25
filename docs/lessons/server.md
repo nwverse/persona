@@ -14,6 +14,8 @@ are away too. The hub's hand-over of the lists themselves covers only computers 
 - `space_kind` is what a session runs in, not a part of the workspace's identity: a folder's workspace has the Codex
   App's and the runtimes' chats beside its terminal host's (`joinFolderSpaces`), each with its own kind. Counted by kind
   and id, one workspace with a new name is two workspaces that share it.
+- A list without a single session of a host says nothing about that host's workspaces. They still have their names, and
+  another workspace may be about to take one of them.
 - What is kept by name cannot follow to a name that another workspace has as well: that one would be pinned, muted or
   linked with it. Git worktrees go by their branch, so several share a name on nearly every computer.
 
