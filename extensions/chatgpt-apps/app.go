@@ -89,6 +89,24 @@ func newApp(ep endpoints) *App {
 	}
 }
 
+// authHTTP is a shallow copy of the shared client for requests that carry the sign-in
+// credentials: the backend API (Bearer token and chatgpt-account-id header) and the
+// OAuth token exchange (refresh_token or code_verifier in the form). It answers a 3xx
+// response as-is instead of following it, so those credentials are never replayed to
+// a redirect target. The shared a.http is left untouched and keeps following redirects
+// for unauthenticated downloads, such as plugin packages on a CDN.
+func (a *App) authHTTP() *http.Client {
+	if a.http == nil {
+		return &http.Client{
+			Timeout:       110 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	client := *a.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
+}
+
 func (a *App) program() ext.Program {
 	return ext.Program{
 		ID:       "chatgpt-apps",
