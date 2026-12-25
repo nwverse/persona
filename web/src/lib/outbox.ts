@@ -69,7 +69,7 @@ export interface OutboxEntry {
   /** The hub's receipt says the computer took it. It can still be lost in the runtime's queue, so the bubble stays, in
    *  its place among the messages, until the transcript has it or the hub says the model read it. */
   delivered?: true;
-  /** The owner took it back or stopped it before the model read it, as the hub says. */
+  /** The owner took it back or stopped it before the model read it, as the hub says. A read can still show later. */
   cancelled?: true;
   /** When the hub took it, by the hub's own clock (the receipt's created_at). */
   takenAt?: string;
