@@ -46,144 +46,18 @@ type itemsFrameOpts struct {
 	hasMore   *bool
 }
 
-func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, includeHasMore, includeMoreAfter, includeBatchMore bool) map[string]any {
-	return sessioncache.BuildItemsFrameMap(sessioncache.NewItemsFrameParams(
-		opts.machineID, opts.sessionID, items,
-		sessioncache.NewSpan(span.History, span.FromSeq, span.ToSeq, span.ClearFloorSeq), span.CommittedToSeq,
-		opts.backlog, opts.partial, opts.fallback, opts.stale,
-		opts.hasMore, opts.moreAfter,
-		includeHasMore, includeMoreAfter, includeBatchMore,
-	))
-}
-
-func splitChunkSpan(orig itemSpan, chunk []proto.Item, first, last bool, prevTo int) itemSpan {
-	sp := sessioncache.SplitChunkSpan(sessioncache.NewSpan(orig.History, orig.FromSeq, orig.ToSeq, orig.ClearFloorSeq), chunk, first, last, prevTo)
-	return itemSpan{History: sp.History(), FromSeq: sp.FromSeq(), ToSeq: sp.ToSeq(), ClearFloorSeq: sp.ClearFloorSeq(), CommittedToSeq: orig.CommittedToSeq}
-}
-
-func canDowngradeRewriteBroadcast(opts itemsFrameOpts, items []proto.Item) (int, bool) {
-	return sessioncache.CanDowngradeRewriteBroadcast(opts.backlog, sessioncache.NewSpan(opts.span.History, opts.span.FromSeq, opts.span.ToSeq, opts.span.ClearFloorSeq), items)
-}
-
-func marshalRewriteResetFrame(opts itemsFrameOpts, resetSeq int) ([][]byte, error) {
-	span := itemSpan{
-		History:       opts.span.History,
-		ClearFloorSeq: opts.span.ClearFloorSeq,
-		FromSeq:       &resetSeq,
-		ToSeq:         &resetSeq,
-	}
-	resetOpts := itemsFrameOpts{
-		machineID: opts.machineID,
-		sessionID: opts.sessionID,
-		span:      span,
-	}
-	frame, err := marshalItems(buildItemsFrameMap(resetOpts, []proto.Item{}, span, false, false, false))
-	if err != nil {
-		return nil, err
-	}
-	return [][]byte{frame}, nil
-}
-
 func marshalItemsFrames(opts itemsFrameOpts) ([][]byte, error) {
 	frames, _, err := marshalItemsFramesWithLimits(opts, wsItemsFrameBudgetBytes, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
 	return frames, err
 }
 
-func marshalItemsFramesWithBudget(opts itemsFrameOpts, budget int) ([][]byte, error) {
-	frames, _, err := marshalItemsFramesWithLimits(opts, budget, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
-	return frames, err
-}
-
 func marshalItemsFramesWithLimits(opts itemsFrameOpts, budget, maxRewriteBytes, maxRewriteFrames int) ([][]byte, bool, error) {
-	items := opts.items
-	if items == nil {
-		items = []proto.Item{}
-	}
-	full, err := marshalItems(buildItemsFrameMap(opts, items, opts.span, true, true, opts.batchMore))
-	if err != nil {
-		return nil, false, err
-	}
-	resetSeq, canDowngrade := canDowngradeRewriteBroadcast(opts, items)
-	if canDowngrade && maxRewriteBytes > 0 && len(full) > maxRewriteBytes {
-		frames, err := marshalRewriteResetFrame(opts, resetSeq)
-		return frames, err == nil, err
-	}
-	if budget <= 0 || len(full) <= budget || len(items) <= 1 {
-		return [][]byte{full}, false, nil
-	}
-
-	itemSizes := make([]int, len(items))
-	for i := range items {
-		b, err := marshalItems(items[i])
-		if err != nil {
-			return nil, false, err
-		}
-		itemSizes[i] = len(b)
-	}
-
-	sampleSpan := opts.span
-	if sampleSpan.ToSeq != nil && sampleSpan.FromSeq == nil {
-		zero := 0
-		sampleSpan.FromSeq = &zero
-	}
-	baseFrame, err := marshalItems(buildItemsFrameMap(opts, []proto.Item{}, sampleSpan, true, true, true))
-	if err != nil {
-		return nil, false, err
-	}
-	// Reserve 64 bytes of slack for multi-digit from_seq/to_seq values.
-	baseBytes := len(baseFrame) + 64
-
-	// Avoid splitting blocks of the same seq across adjacent frames whenever the preceding items form a non-empty
-	// chunk; only split inside a seq when that single seq alone exceeds the frame budget.
-	backOffToSeqBoundary := func(start, end int) int {
-		if end >= len(items) || end <= start+1 || items[end-1].Seq != items[end].Seq {
-			return end
-		}
-		boundary := end - 1
-		for boundary > start && items[boundary-1].Seq == items[end].Seq {
-			boundary--
-		}
-		if boundary > start {
-			return boundary
-		}
-		return end
-	}
-
-	var frames [][]byte
-	var prevTo int
-	for start := 0; start < len(items); {
-		first := start == 0
-		end := start + 1
-		est := baseBytes + itemSizes[start]
-		for end < len(items) && est+1+itemSizes[end] <= budget {
-			est += 1 + itemSizes[end]
-			end++
-		}
-		end = backOffToSeqBoundary(start, end)
-		for {
-			last := end == len(items)
-			chunk := items[start:end]
-			chunkSpan := splitChunkSpan(opts.span, chunk, first, last, prevTo)
-			frame, err := marshalItems(buildItemsFrameMap(opts, chunk, chunkSpan, first, last, !last || opts.batchMore))
-			if err != nil {
-				return nil, false, err
-			}
-			if len(frame) <= budget || end-start == 1 {
-				if chunkSpan.ToSeq != nil {
-					prevTo = *chunkSpan.ToSeq
-				}
-				frames = append(frames, frame)
-				start = end
-				break
-			}
-			end = backOffToSeqBoundary(start, end-1)
-		}
-	}
-	if canDowngrade && maxRewriteFrames > 0 && len(frames) > maxRewriteFrames {
-		resetFrames, err := marshalRewriteResetFrame(opts, resetSeq)
-		return resetFrames, err == nil, err
-	}
-	return frames, false, nil
+	return sessioncache.MarshalItemsFramesWithLimits(sessioncache.NewItemsFrameParams(
+		opts.machineID, opts.sessionID, opts.items,
+		sessioncache.NewSpan(opts.span.History, opts.span.FromSeq, opts.span.ToSeq, opts.span.ClearFloorSeq), opts.span.CommittedToSeq,
+		opts.backlog, opts.partial, opts.fallback, opts.stale,
+		opts.hasMore, opts.moreAfter, true, true, opts.batchMore,
+	), budget, maxRewriteBytes, maxRewriteFrames)
 }
 
 func (c *client) warnOversizedFrame(b []byte) {
