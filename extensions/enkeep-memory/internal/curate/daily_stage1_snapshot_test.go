@@ -73,6 +73,59 @@ func TestFrozenSnapshotRoundTripPermissionsAndVersionCheck(t *testing.T) {
 	}
 }
 
+func TestChangedPromptOrRulesetStartsWithoutFrozenSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prompt  string
+		ruleset string
+	}{
+		{"prompt", schema.DailyPrompt + "-changed", schema.Ruleset},
+		{"ruleset", schema.DailyPrompt, schema.Ruleset + "-changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			day := "2026-12-24"
+			dir := DailyCheckpointDir(dataDir, day)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			meta := DailyCheckpointMeta{Version: DailyCheckpointVersion, Day: day, PromptVer: tc.prompt, Ruleset: tc.ruleset}
+			b, _ := json.Marshal(meta)
+			if err := os.WriteFile(filepath.Join(dir, dailyMetaFile), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(snapshotPath(dir), []byte("synthetic invalidated snapshot"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cp, err := openDailyCheckpoint(dataDir, day, false, time.Now, func(string, ...any) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cp.stop(true, "test done")
+			if cp.resumed {
+				t.Fatal("checkpoint with changed prompt/ruleset was resumed")
+			}
+			if _, err := os.Stat(snapshotPath(dir)); !os.IsNotExist(err) {
+				t.Fatalf("invalid snapshot survived checkpoint reset: %v", err)
+			}
+		})
+	}
+}
+
+func TestFrozenDocumentIgnoresLaterUpdatedTimestamp(t *testing.T) {
+	day := "2026-12-24"
+	start, _ := time.Parse("2006-01-02", day)
+	unit := Unit{Ref: "docs/doc-01", Entity: "docs", Day: day, EntryUpdated: start.Add(36 * time.Hour),
+		Meta:  kbsrc.Meta{ID: "doc-01", Kind: "document", Name: "Synthetic design note"},
+		Lines: []norm.Line{{N: 1, Speaker: "Document", Body: "The frozen target-day revision remains readable."}}}
+	decision := triage.Decision{Chat: unit.Ref, Action: triage.Include, Shown: map[int]bool{1: true}}
+	c := &Curator{St: &store.Store{S: &store.State{}}}
+	units, decisions, rep := c.recheckFrozenDailyAdmission(day, []Unit{unit}, []triage.Decision{decision}, triage.Config{})
+	if len(units) != 1 || len(decisions) != 1 || rep.ForgottenUnits+rep.BlockedChats+rep.EmptyUnits != 0 {
+		t.Fatalf("frozen document was filtered by its later timestamp: units=%d rep=%+v", len(units), rep)
+	}
+}
+
 func TestFrozenSnapshotRecheckAppliesCurrentPrivacyRules(t *testing.T) {
 	day := "2026-12-24"
 	refs := []string{

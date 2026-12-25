@@ -691,7 +691,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			UnitsTotal:      len(units),
 			AdmittedTotal:   len(admitted),
 			RefusedSkipped:  refusedSkipped,
-			Units:           make([]Unit, 0, len(admitted)),
+			Units:           make([]dailyFrozenUnit, 0, len(admitted)),
 			Decisions:       append([]triage.Decision(nil), admitted...),
 			Known:           snapshotKnownFrom(known),
 			Funnel:          funnel,
