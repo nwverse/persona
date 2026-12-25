@@ -25,19 +25,21 @@ import (
 // bots.list for their Home Chats and what waits on the owner, worktree.ps for what their chats are doing. A current Orca
 // is asked for all of that in one call each; one without bots.list is asked for each bot's chats and items. Two things
 // always take a call per bot, so what they said is remembered. How many items it has open: its items are read again
-// while some wait on the owner, once one of its chats has done something, and after botItemsKeep. What it said before a
-// reply without words: its Home Chat's history is read once for each such change. The zero value is ready.
+// while some wait on the owner, once one of its chats has done something or its Home Chat is another one, and after
+// botItemsKeep. What it said before a reply without words: its Home Chat's history is read once for each such change.
+// The zero value is ready.
 type BotRoster struct {
 	mu    sync.Mutex
 	items map[proto.OrcaRef]botItemsRead
 	words map[proto.OrcaRef]botWordsRead
 }
 
-// botItemsRead is what a bot's items said when they were last read: how many waited on the owner and were open, and the
-// newest change among the bot's chats then.
+// botItemsRead is what a bot's items said when they were last read: how many waited on the owner and were open. home and
+// changed are its Home Chat then, and the newest change among its chats.
 type botItemsRead struct {
 	at            time.Time
 	waiting, open int
+	home          proto.OrcaRef
 	changed       int64
 }
 
@@ -106,7 +108,7 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 	r.mu.Lock()
 	last, known := r.items[b.BotID]
 	r.mu.Unlock()
-	if counted && b.NeedsYou == 0 && known && last.waiting == 0 && last.changed == changed && time.Since(last.at) < botItemsKeep {
+	if counted && b.NeedsYou == 0 && known && last.waiting == 0 && last.home == b.HomeSessionID && last.changed == changed && time.Since(last.at) < botItemsKeep {
 		b.Open = last.open
 		return
 	}
@@ -129,7 +131,7 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 	if r.items == nil {
 		r.items = map[proto.OrcaRef]botItemsRead{}
 	}
-	r.items[b.BotID] = botItemsRead{at: now, waiting: b.NeedsYou, open: b.Open, changed: changed}
+	r.items[b.BotID] = botItemsRead{at: now, waiting: b.NeedsYou, open: b.Open, home: b.HomeSessionID, changed: changed}
 }
 
 // lastWords are bot's newest words when the row of home, its Home Chat, has none: a reply that only says there is

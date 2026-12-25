@@ -297,6 +297,22 @@ func (m *modelOrca) agree(t *rapid.T, roster []proto.OrcaBot, sessions map[strin
 	}
 }
 
+// Found by TestRapidBotRosterAgreesWithItsOrca: between two looks a bot's chat was opened, made an item and was reset. The
+// new Home Chat has not begun, so none of the bot's chats says that anything happened; its open item counts all the same.
+func TestBotRosterCountsAgainForAnotherHomeChat(t *testing.T) {
+	m := newModelOrca(t)
+	b := &modelBot{id: "b1", agent: "claude"}
+	m.bots = []*modelBot{b}
+	c, r := &orcart.Client{MetaPath: m.MetaPath}, new(BotRoster)
+	for want := range 2 {
+		roster, err := r.Read(t.Context(), c, nil)
+		if err != nil || len(roster.Bots) != 1 || roster.Bots[0].Open != want {
+			t.Fatalf("roster %+v %v, want %d open", roster, err, want)
+		}
+		b.home, b.items = &modelChat{id: "home-2", agent: "claude", state: "done"}, []modelItem{{uid: "i1", status: "planned"}}
+	}
+}
+
 func TestRapidBotRosterAgreesWithItsOrca(t *testing.T) {
 	m := newModelOrca(t)
 	c := &orcart.Client{MetaPath: m.MetaPath}
