@@ -229,14 +229,15 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
 		return
 	}
-	failure := "" // the error the conversation rests with, unless the restart itself stopped it
-	if row, ok := c.host.HistorySession(ctx, active.MachineID, active.SessionID); ok {
+	failure, failureKind := "", "" // the error the conversation rests with, unless the restart itself stopped it
+	row, listed := c.host.HistorySession(ctx, active.MachineID, active.SessionID)
+	if listed {
 		if row.IsDeleted() {
 			return
 		}
 		words, kind := turnerr.LatestTurnError(row)
 		if !proto.SilentTurnKind(kind) && (row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart) {
-			failure = words
+			failure, failureKind = words, kind
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
@@ -320,12 +321,17 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
 	}
-	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() && boundary.MatchesOwnerFailure(failure) {
-		// The conversation still rests with the error of the turn that the message had joined. It is taken care of like
-		// any failed turn: a passing one is continued, the rest waits for the owner. A message that the runtime had
-		// gone on to when the restart killed it is continued below.
-		c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
-		return
+	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
+		if !listed {
+			return // its row tells whether the conversation still rests with that error
+		}
+		if boundary.MatchesOwnerFailure(failure) || failure == "" && failureKind != "" {
+			// The conversation still rests with the error of the turn that the message had joined. It is taken care of
+			// like any failed turn: a passing one is continued, the rest waits for the owner. A message that the
+			// runtime had gone on to when the restart killed it is continued below.
+			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+			return
+		}
 	}
 	if reason == transcript.TurnResumeEligible && boundary.FailedAfterAnswer() {
 		// The answer and the error are both in the chat. A continuation has every tool and would

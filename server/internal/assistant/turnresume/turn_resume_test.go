@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,6 +162,12 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 		{name: "left open by an older hub", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true, state: db.TurnNeedsManual},
 		{name: "a node that says the error only as the last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
 			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnNeedsManual},
+		{name: "a node that cuts a long error in the last words", words: "stream error: stream ID 7; INTERNAL_ERROR;\nreceived from peer " + strings.Repeat("while the model wrote ", 20), queued: true,
+			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer " + strings.Repeat("while the model wrote ", 5) + "while…"}, state: db.TurnNeedsManual},
+		{name: "a node that says only what kind of error it was", words: "You've hit your session limit", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorUsageLimit}, state: db.TurnNeedsManual},
+		{name: "stopped, with the error's own words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
 		{name: "the turn was stopped after those last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
 		{name: "the runtime reports that it died with the restart", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
@@ -176,7 +183,7 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-2 * time.Minute)
 			h.fh.historyOK = true
 			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind, Capabilities: tc.row.Capabilities}
-			if tc.row.TurnError != "" || tc.row.LastText != "" {
+			if tc.row.TurnError != "" || tc.row.LastText != "" || tc.row.TurnErrorKind != "" {
 				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind, h.fh.historyRow.LastText = tc.row.TurnError, tc.row.TurnErrorKind, tc.row.LastText
 			}
 			h.fh.items = []proto.Item{
@@ -189,6 +196,15 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 				if row := h.row(); (row.State == db.TurnNeedsManual) != (tc.state == db.TurnNeedsManual) {
 					t.Errorf("the turn's end left the message %s", row.State)
 				}
+			}
+			if !tc.live && tc.queued { // the hub does not list the conversation yet: nothing is decided
+				open := h.row().State
+				h.fh.historyOK = false
+				New(h.host).Sweep(t.Context(), now)
+				if row := h.row(); row.State != open || h.sends() != 0 {
+					t.Fatalf("without the conversation's row: state=%s sends=%d", row.State, h.sends())
+				}
+				h.fh.historyOK = true
 			}
 			for range 2 {
 				New(h.host).Sweep(t.Context(), now)
