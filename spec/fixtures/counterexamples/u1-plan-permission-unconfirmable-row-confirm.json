@@ -12,7 +12,7 @@
       "kind": "preview",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
@@ -20,8 +20,8 @@
           "owner_confirmable": true,
           "revision": "rev-1",
           "allowed_modes": [],
-          "machine": "mac",
-          "workspace": "/project/a",
+          "machine": "linux",
+          "workspace": "/project/b",
           "launcher": "cc-wrap",
           "host": "herdr",
           "agent": "claude"
@@ -38,7 +38,7 @@
       "kind": "server_refresh",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
@@ -46,8 +46,8 @@
           "owner_confirmable": false,
           "revision": "rev-1",
           "allowed_modes": [],
-          "machine": "mac",
-          "workspace": "/project/a",
+          "machine": "linux",
+          "workspace": "/project/b",
           "launcher": "cc-wrap",
           "host": "herdr",
           "agent": "claude"

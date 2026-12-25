@@ -154,7 +154,7 @@ type updater struct {
 	opGen       uint64            // bumped whenever an update or check starts, preventing busy-check ABA races
 	now         bool              // the user confirmed "Update now": stop waiting for idle
 	nowBy       upgradeRequester
-	confirmed   bool // no update to confirm, or this process confirmed it
+	confirmed   atomic.Bool // no update to confirm, or this process confirmed it; health reads it without mu, which is held across database calls
 
 	developmentProgress *update.DevelopmentProgress // protected by mu, like the phase
 	developmentStarted  time.Time
@@ -199,12 +199,13 @@ func newUpdater(h *Hub) *updater {
 			return execKeepingListeners(path, append([]string{path}, update.TargetArgs(os.Args, path)...), os.Environ())
 		},
 		startWatch: updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
-		manualIdle: updateManualIdle, state: "idle", confirmed: true,
+		manualIdle: updateManualIdle, state: "idle",
 		notify: func(title, body string) {
 			h.push.send(map[string]any{"aps": map[string]any{
 				"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
 			}}, "hub_update", nil)
 		}}
+	u.confirmed.Store(true)
 	// hub.json's update.proxy, for this client alone (selfupdate_source.go).
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
@@ -287,7 +288,7 @@ func (u *updater) boot() (bool, error) {
 		Logf: u.h.logf, Rollback: u.rollback, RecoverInterrupted: u.recoverInterruptedInstall,
 		FinishPreCutoverRollback: u.finishPreCutoverRollback, RestorePrograms: u.restorePrograms,
 		MarkRolledBack:    u.markRolledBack,
-		MustConfirm:       func() { u.confirmed = false },
+		MustConfirm:       func() { u.confirmed.Store(false) },
 		SetControlledBoot: func(p *update.Pending) { u.controlledBoot = p },
 	})
 }
@@ -758,7 +759,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 		nodeErr = errors.Join(nodeErr, u.publishDevelopmentPackages(p))
 	}
 	u.mu.Lock()
-	u.confirmed = true
+	u.confirmed.Store(true)
 	u.mu.Unlock()
 	why := ""
 	if nodeErr != nil {
@@ -907,7 +908,7 @@ func (u *updater) settleFailedRollback(ctx context.Context, p update.Pending, re
 		Auto: p.Auto, Source: p.HistorySource(), Commit: p.HistoryCommit(), Backup: p.Backup,
 	})
 	u.mu.Lock()
-	u.confirmed = true
+	u.confirmed.Store(true)
 	u.setLocked("failed", "", msg)
 	u.mu.Unlock()
 	u.broadcastStatus()
@@ -945,11 +946,7 @@ func su(l i18n.Lang, name string, args ...i18n.Args) string {
 
 func (u *updater) setState(state string) { u.set(state, "", "") }
 
-func (u *updater) isConfirmed() bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.confirmed
-}
+func (u *updater) isConfirmed() bool { return u.confirmed.Load() }
 
 // set changes the state the apps see and tells them.
 func (u *updater) set(state, progress, errText string) {
@@ -992,7 +989,7 @@ func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, 
 	settings.CheckIntervalMinutes = updateprogram.EffectiveCheckIntervalMinutes(settings.CheckIntervalMinutes)
 	in := updateprogram.ViewInput{
 		Lang: l, Version: u.h.version, Build: u.h.build, SelfUpdates: u.h.selfUpdates(), Source: u.h.updateSource(),
-		Settings: settings, Confirmed: u.confirmed, State: u.state, Progress: u.progress, Error: u.errText, Busy: u.busy,
+		Settings: settings, Confirmed: u.confirmed.Load(), State: u.state, Progress: u.progress, Error: u.errText, Busy: u.busy,
 		Attempt: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		LastCheck: u.lastCheck, NewestImage: u.newestImage, NodesEnabled: u.nodesEnabledLocked(), Process: u.h.process(time.Now()),
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,

@@ -768,7 +768,7 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	// ineligible. ToolScheduleStateSet still refuses the absent draft; FinishTaskState recognizes the advanced revision.
 	task.StateRunKey = d.StateRunKey
 	if d.StateRunKey != "" && task.Repeat != RepeatOnce && task.StateNote.Rev() == d.StateRevision {
-		s.restoreTaskStateDraft(d.StateRunKey, capAt)
+		s.restoreTaskStateDraft(d.StateRunKey, task.ID, run.ID, capAt)
 	}
 	go s.WatchScheduledRun(run, task, dev, ScheduledRunWatch{
 		waitID:   w.ID,

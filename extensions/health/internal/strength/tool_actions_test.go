@@ -3,7 +3,9 @@ package strength
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -87,6 +89,71 @@ func TestToolUpdatePreservesOmittedFields(t *testing.T) {
 	stored, _ = env.store.Exercise(ctx, id)
 	if len(stored.Aliases) != 0 || stored.Equipment != "barbell" || stored.Setting != "flat bench" {
 		t.Fatalf("explicit clear must keep other omitted fields: %+v", stored)
+	}
+}
+
+func TestToolConcurrentPartialUpdatesPreserveBothFields(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+
+	// Two concurrent callers patch different fields of the same exercise. Each
+	// request is built from the latest row inside the store's CAS/mutex boundary,
+	// so neither field may overwrite the other. Run many rounds so the overlap is
+	// not scheduler-dependent; this test is meant to run under -race.
+	const rounds = 100
+	for i := 0; i < rounds; i++ {
+		id := ExerciseID(fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1))
+		env.store.seedExercise(Exercise{
+			ID: id, Name: fmt.Sprintf("Concurrent Base %d", i), Aliases: []string{"bench"},
+			PrimaryMuscles: []string{"chest"}, Equipment: "barbell",
+		})
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := env.strength.ToolAction(ctx, ToolRequest{
+				Action: "update", ID: string(id), Name: toolStr(fmt.Sprintf("Concurrent %d", i)),
+			}, "conv-1", "en")
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := env.strength.ToolAction(ctx, ToolRequest{
+				Action: "update", ID: string(id),
+				Equipment: toolStr("dumbbell"), Aliases: []string{"dup", "bench"},
+			}, "conv-1", "en")
+			errs <- err
+		}()
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("round %d concurrent update: %v", i, err)
+			}
+		}
+
+		stored, err := env.store.Exercise(ctx, id)
+		if err != nil || stored == nil {
+			t.Fatalf("round %d reload: %v", i, err)
+		}
+		if stored.Name != fmt.Sprintf("Concurrent %d", i) {
+			t.Fatalf("round %d name lost: %q", i, stored.Name)
+		}
+		if stored.Equipment != "dumbbell" {
+			t.Fatalf("round %d equipment lost: %q", i, stored.Equipment)
+		}
+		if got := strings.Join(stored.Aliases, ","); got != "dup,bench" {
+			t.Fatalf("round %d aliases lost: %v", i, stored.Aliases)
+		}
+		if len(stored.PrimaryMuscles) != 1 || stored.PrimaryMuscles[0] != "chest" {
+			t.Fatalf("round %d unrelated muscles erased: %v", i, stored.PrimaryMuscles)
+		}
 	}
 }
 

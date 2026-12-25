@@ -156,6 +156,7 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				web("core/messages.collaboration-quarantine", pinned),
 				web("core/messages.collaboration-next-round", hidden),
 				web("core/messages.collaboration-chair-advice", hidden),
+				web("core/messages.collaboration-result-links", hidden),
 			},
 		},
 		{

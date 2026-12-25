@@ -341,6 +341,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- When adding a message source, check the Assistant token report against the hub's message-source
+  template (#41009). Six known sources were grouped under `other`, hiding the cost of scheduled tasks
+  and extension events. Keep unknown labels out of the report because they can contain private text.
 - Codex rollouts can include `cache_write_input_tokens` in the last request's usage. Counting those tokens as
   fresh input inflated the Assistant report. Check the same request against `CodexCounts.Tokens` and distinguish
   an explicit zero from an omitted count (#39675).

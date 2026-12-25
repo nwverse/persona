@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Atomic replacement keeps JSON readable but can still lose a budget edit (#40966). The assistant and
+  the running extension open separate handles. Lock a stable file before reading, keep the lock through
+  the rename, and record sent alerts in the same operation that selects them. Test with separate handles.
+
 - A successful budget deletion request can match nothing (#40771). Have the store report whether it
   removed a budget while holding its lock. Check both the text and structured tool responses on a retry
   so the assistant can tell the user whether anything changed.
