@@ -1,0 +1,168 @@
+import Foundation
+import Observation
+import Testing
+@testable import Persona
+
+/// The action bar's lists and counts, worked out off the main thread (#40471): only when the data changed, the first draw
+/// at once, a burst of pushes followed closely, and a result kept to the conversation it was asked for.
+@MainActor @Suite(.serialized)
+struct ActionBarModelTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @MainActor @Observable final class Source {
+        var todos: [TodoItem] = []
+        /// Which push the data is (carried to the work in an input it does not read).
+        var push = 0
+    }
+
+    actor Gate {
+        private var open = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private(set) var arrived = 0
+        func wait() async {
+            arrived += 1
+            if open { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        func release() {
+            open = true
+            for waiter in waiters { waiter.resume() }
+            waiters = []
+        }
+    }
+
+    private func todo(_ id: String, at minutesAgo: Double, running: Bool = false, done: Bool = false) -> TodoItem {
+        func iso(_ m: Double) -> String { (now - m * 60).formatted(.iso8601) }
+        var t: [String: Any] = ["id": id, "title": "task \(id)", "origin": "main", "created_at": iso(minutesAgo), "updated_at": iso(minutesAgo)]
+        if running { t["agents"] = [["machine_id": "mac", "session_id": "s-" + id, "linked_at": iso(minutesAgo)]] }
+        if done { t["done_at"] = iso(1) }
+        return try! JSON.decoder.decode(TodoItem.self, from: JSONSerialization.data(withJSONObject: t))
+    }
+
+    private func inputs(_ conversation: String, _ source: Source) -> ActionBarInputs {
+        ActionBarInputs(conversation: conversation, main: "main", group: "", isMain: conversation == "main",
+                        todos: Dictionary(uniqueKeysWithValues: source.todos.map { ($0.id, $0) }), sessions: [:], interactions: [],
+                        plans: [:], feed: [], now: now, restored: [:], going: nil, views: [:], superseded: nil, waitingMessages: [],
+                        hiddenDecisions: [], asks: [], groupsNeedsYou: false, titles: ["push": "\(source.push)"], summary: nil)
+    }
+
+    private func settle(_ model: ActionBarModel) async throws {
+        for _ in 0..<400 {
+            for _ in 0..<20 { await Task.yield() }
+            if model.idle { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("the model did not settle")
+    }
+
+    @Test func theFirstDrawIsWorkedOutAtOnce() {
+        let source = Source()
+        source.todos = (0..<5).map { todo("t\($0)", at: Double($0)) }
+        let model = ActionBarModel { [self] in inputs("main", source) }
+        let content = model.current()
+        #expect(content == AssistantActionBar.work(inputs("main", source)))
+        #expect(model.worked == 0, "nothing waited for the background")
+    }
+
+    @Test func theSameDataPushedAHundredTimesIsNotWorkedOutAgain() async throws {
+        let source = Source()
+        source.todos = (0..<20).map { todo("t\($0)", at: Double($0)) }
+        let model = ActionBarModel { [self] in inputs("main", source) }
+        model.appeared()
+        _ = model.current()
+        try await settle(model)
+        let worked = model.worked, revision = model.revision
+        for _ in 0..<100 {
+            source.todos = source.todos
+            await Task.yield()
+        }
+        try await settle(model)
+        #expect(model.worked == worked, "no work")
+        #expect(model.revision == revision, "no redraw")
+
+        source.todos[0] = todo("t0", at: 0, done: true)
+        try await settle(model)
+        #expect(model.worked == worked + 1)
+        #expect(model.revision == revision + 1)
+        #expect(model.content == AssistantActionBar.work(inputs("main", source)))
+    }
+
+    /// Pushes every 5 ms for 1 s on 300 to-dos: how far behind the bar's counts fall. Each push's lag is the time from the
+    /// push to the first result worked out from it or a later push. Printed as ACTION-BAR-LAG for the PR.
+    @Test func aBurstOfPushesIsFollowedClosely() async throws {
+        let source = Source()
+        source.todos = (0..<300).map { todo("t\($0)", at: Double($0), running: $0 % 3 == 0) }
+        let model = ActionBarModel { [self] in inputs("main", source) }
+        var taken: [(push: Int, at: ContinuousClock.Instant)] = []
+        model.taken = { inputs, _ in taken.append((Int(inputs.titles["push"] ?? "") ?? -1, .now)) }
+        model.appeared()
+        _ = model.current()
+        try await settle(model)
+        taken = []
+        var pushed: [ContinuousClock.Instant] = []
+        for i in 1...200 {
+            let k = i % 300
+            source.todos[k] = todo("t\(k)", at: Double(k), running: k % 3 == 0, done: source.todos[k].doneAt == nil)
+            source.push = i
+            pushed.append(.now)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await settle(model)
+        var lags: [Double] = []
+        for (i, at) in pushed.enumerated() {
+            guard let first = taken.first(where: { $0.push >= i + 1 && $0.at >= at }) else { Issue.record("push \(i + 1) never taken"); continue }
+            lags.append(Double((first.at - at).components.attoseconds) / 1e15 + Double((first.at - at).components.seconds) * 1000)
+        }
+        let sorted = lags.sorted()
+        let p50 = sorted[sorted.count / 2], p95 = sorted[Int(Double(sorted.count) * 0.95)], worst = sorted.last ?? 0
+        print(String(format: "ACTION-BAR-LAG pushes=%d results=%d p50=%.1fms p95=%.1fms max=%.1fms last=%.1fms",
+                     pushed.count, taken.count, p50, p95, worst, lags.last ?? 0))
+        #expect(taken.last?.push == 200, "the last push is shown")
+        #expect(model.content == AssistantActionBar.work(inputs("main", source)))
+        #expect(worst < 1000)
+    }
+
+    /// A result worked out for one conversation, late because the person switched to another meanwhile, lands on its own
+    /// conversation's model only.
+    @Test func aResultLateFromASwitchStaysWithItsConversation() async throws {
+        let a = Source(), b = Source()
+        a.todos = [todo("a1", at: 1)]
+        b.todos = [todo("b1", at: 1), todo("b2", at: 2)]
+        let gate = Gate()
+        let modelA = ActionBarModel(gather: { [self] in inputs("main", a) }, work: { inputs in
+            await gate.wait()
+            return AssistantActionBar.work(inputs)
+        })
+        let modelB = ActionBarModel { [self] in inputs("main", b) }
+        modelA.appeared()
+        _ = modelA.current()
+        try await waitForRefreshTest { modelA.idle }
+        a.todos.append(todo("a2", at: 0))
+        for _ in 0..<500 {
+            if await gate.arrived > 0 { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(await gate.arrived == 1, "A's work is under way")
+
+        modelA.disappeared() // the switch
+        modelB.appeared()
+        let shownB = modelB.current()
+        b.todos.append(todo("b3", at: 0))
+        try await settle(modelB)
+        let revisionB = modelB.revision
+        await gate.release()
+        try await settle(modelA)
+        try await settle(modelB)
+        #expect(modelB.revision == revisionB, "A's result did not redraw B")
+        #expect(modelB.content == AssistantActionBar.work(inputs("main", b)))
+        #expect(modelB.content != shownB)
+        #expect(modelA.content == AssistantActionBar.work(inputs("main", a)))
+        #expect(modelA.content != modelB.content)
+    }
+
+    @Test func eachConversationHasItsOwnModel() {
+        let one = ActionBarModel.model("conversation-one", key: nil)
+        #expect(ActionBarModel.model("conversation-one", key: nil) === one)
+        #expect(ActionBarModel.model("conversation-two", key: nil) !== one)
+    }
+}

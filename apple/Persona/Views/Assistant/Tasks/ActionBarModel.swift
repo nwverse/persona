@@ -1,0 +1,190 @@
+import Foundation
+import Observation
+
+/// Everything the action bar's lists and counts are worked out from (`AssistantActionBar.inputs`), as values, so the work
+/// can run off the main thread (#40471).
+nonisolated struct ActionBarInputs: Equatable, Sendable {
+    var conversation: String
+    var main: String?
+    var group: String
+    var isMain: Bool
+    var todos: [String: TodoItem]
+    /// The agents of each to-do not done (or failed to start), as the store finds them.
+    var sessions: [String: [Session]]
+    var interactions: [Interaction]
+    var plans: [String: TaskPlan]
+    var feed: [FeedItem]
+    var now: Date
+    var restored: [String: Date]
+    var going: [DockAgent]?
+    var views: [String: TodoSummary]
+    var superseded: Set<String>?
+    /// The feed's messages still waiting for an answer (`TasksStore.messageState`, not put off till later).
+    var waitingMessages: Set<String>
+    /// The to-dos whose decision the person put off or dismissed.
+    var hiddenDecisions: Set<String>
+    var asks: [ActionTrayContent.Ask]
+    var groupsNeedsYou: Bool
+    /// Supervising conversations' headers, while Needs You is grouped.
+    var titles: [String: String]
+    var summary: ExtensionAssistantView?
+
+    /// The same data, the clock apart: worked out again only on the minute's tick.
+    func sameData(as other: ActionBarInputs) -> Bool {
+        var mine = self
+        mine.now = other.now
+        return mine == other
+    }
+}
+
+/// The action bar's lists and counts for one conversation, worked out off the main thread (#40471). Its `body` used to
+/// sort every to-do and split them on each draw, for the data changing and for the bar's own state alike.
+///
+/// - Only when the data changed: the inputs are read on the main thread under observation (`gather`); a change of any of
+///   them schedules one more read, the ones in the same turn merged. Unchanged data (the clock apart) is not worked out
+///   again; the minute's tick works it out for the clock.
+/// - Worked out in the background, one at a time: a change while it runs asks for one more afterwards. Each result
+///   replaces the whole content, so a count never disagrees with its own list, and an equal result does not redraw.
+/// - The first draw, and the first draw after the data changed while the bar was away, work it out at once, as before.
+///   An open tray works it out at each draw (`AssistantActionBar.content`), so what the person opens is the latest.
+/// - One model per conversation and hub group (`model(_:key:)`): a result is for the conversation it was asked for.
+@MainActor @Observable final class ActionBarModel {
+    nonisolated struct Scope: Hashable, Sendable {
+        var conversation: String
+        var group: String
+    }
+
+    /// Bumped when a result differs from the last: the closed bar redraws for it, and for nothing else here.
+    private(set) var revision = 0
+    @ObservationIgnored private(set) var content: ActionTrayContent?
+    @ObservationIgnored private let gather: @MainActor () -> ActionBarInputs
+    @ObservationIgnored private let work: @Sendable (ActionBarInputs) async -> ActionTrayContent
+    @ObservationIgnored private var state = State.idle
+    /// The data changed while a result was being worked out: one more afterwards.
+    @ObservationIgnored private var again = false
+    @ObservationIgnored private var lastInputs: ActionBarInputs?
+    /// The minute's tick: worked out even when the data is the same.
+    @ObservationIgnored private var clockMoved = false
+    /// How many bars show it; none: a change only marks it, the next draw works it out at once.
+    @ObservationIgnored private var shown = 0
+    @ObservationIgnored private var changedWhileAway = false
+    /// An observation of the inputs is waiting for their next change: a read for the clock or a return does not add one.
+    @ObservationIgnored private var watching = false
+    #if DEBUG
+    /// Each result taken, with the inputs it was worked out from (tests).
+    @ObservationIgnored var taken: ((ActionBarInputs, ActionTrayContent) -> Void)?
+    /// How many times the work ran in the background (tests).
+    @ObservationIgnored private(set) var worked = 0
+    /// Nothing queued or under way (tests).
+    var idle: Bool { state == .idle }
+    #endif
+
+    private enum State { case idle, queued, working }
+
+    init(gather: @escaping @MainActor () -> ActionBarInputs,
+         work: @escaping @Sendable (ActionBarInputs) async -> ActionTrayContent = { AssistantActionBar.work($0) }) {
+        self.gather = gather
+        self.work = work
+    }
+
+    /// What the closed bar draws: the last result, newer ones following. Nothing worked out yet, or the data changed while
+    /// no bar showed it: worked out here at once.
+    func current() -> ActionTrayContent {
+        _ = revision
+        if let content, !changedWhileAway { return content }
+        let inputs = gather()
+        let made = AssistantActionBar.work(inputs)
+        content = made
+        lastInputs = inputs
+        changedWhileAway = false
+        // Watched from the next turn, not from inside a draw: the bar's body would follow every input itself.
+        Task { @MainActor [weak self] in self?.schedule() }
+        return made
+    }
+
+    func appeared() {
+        shown += 1
+        if shown == 1, content != nil, !changedWhileAway { schedule() }
+    }
+
+    func disappeared() { shown = max(0, shown - 1) }
+
+    /// The minute's tick: states that turn with the clock (a review overdue at the hour).
+    func tick() {
+        clockMoved = true
+        schedule()
+    }
+
+    private func changed() {
+        guard shown > 0 else { changedWhileAway = true; return }
+        schedule()
+    }
+
+    private func schedule() {
+        switch state {
+        case .queued: return
+        case .working: again = true
+        case .idle:
+            state = .queued
+            Task { @MainActor [weak self] in await self?.refresh() }
+        }
+    }
+
+    private func refresh() async {
+        state = .working
+        let inputs: ActionBarInputs
+        if watching {
+            inputs = gather()
+        } else {
+            watching = true
+            inputs = withObservationTracking { gather() } onChange: { [weak self] in
+                Task { @MainActor in
+                    self?.watching = false
+                    self?.changed()
+                }
+            }
+        }
+        let previous = lastInputs, clock = clockMoved
+        clockMoved = false
+        lastInputs = inputs
+        if clock || !(previous.map { inputs.sameData(as: $0) } ?? false) {
+            let work = work
+            let result = await Task.detached(priority: .userInitiated) { await work(inputs) }.value
+            #if DEBUG
+            worked += 1
+            #endif
+            if result != content {
+                content = result
+                revision &+= 1
+            }
+            #if DEBUG
+            taken?(inputs, result)
+            #endif
+        }
+        state = .idle
+        if again {
+            again = false
+            schedule()
+        }
+    }
+
+    // MARK: One per conversation
+
+    private static var models: [Scope: ActionBarModel] = [:]
+    private static var order: [Scope] = []
+    /// Conversations kept; the oldest goes past it.
+    static let kept = 16
+
+    static func model(_ conversation: String, key: SessionKey?) -> ActionBarModel {
+        let scope = Scope(conversation: conversation, group: key?.group ?? AppModel.shared.hub?.group ?? "")
+        if let model = models[scope] {
+            if order.last != scope { order.removeAll { $0 == scope }; order.append(scope) }
+            return model
+        }
+        let model = ActionBarModel { AssistantActionBar.inputs(conversation, key: key) }
+        models[scope] = model
+        order.append(scope)
+        if order.count > kept { models[order.removeFirst()] = nil }
+        return model
+    }
+}
