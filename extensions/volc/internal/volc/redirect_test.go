@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,12 +205,16 @@ func TestCheckSettingsClientDoesNotFollowRedirects(t *testing.T) {
 			t.Cleanup(func() { ttsURL, asrBase = oldTTS, oldASR })
 
 			client := ext.SettingsCheckClient(wire.SettingsCheckParams{})
+			if client.CheckRedirect == nil {
+				t.Fatal("SettingsCheckClient returned a client without CheckRedirect")
+			}
+			beforePolicy := reflect.ValueOf(client.CheckRedirect).Pointer()
 			client.Transport = &trackingTransport{base: http.DefaultTransport, opens: new(atomic.Int32), closes: new(atomic.Int32)}
 			pl := testPlugin(t, Form{}, secret)
 			pl.checkSettings(t.Context(), Form{}, secret, client)
 
-			if client.CheckRedirect != nil {
-				t.Fatal("checkSettings mutated the caller's client by setting CheckRedirect")
+			if client.CheckRedirect == nil || reflect.ValueOf(client.CheckRedirect).Pointer() != beforePolicy {
+				t.Fatal("checkSettings mutated the caller's client CheckRedirect policy")
 			}
 			if got := rec.targetHits.Load(); got != 0 {
 				t.Fatalf("redirect target was contacted %d time(s); want 0", got)

@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // cardStore keeps interaction records beside the settings.
@@ -31,10 +33,15 @@ func TestCollabLinkRoute(t *testing.T) {
 	card := func(kind string, private bool, status string) *db.InteractionRecord {
 		return &db.InteractionRecord{Interaction: proto.Interaction{Kind: kind, Private: private}, Status: status}
 	}
+	until := func(status string, due time.Time) *db.InteractionRecord {
+		return &db.InteractionRecord{Interaction: proto.Interaction{Kind: proto.IxQuestion, ExpiresAt: due}, Status: status}
+	}
 	store := &cardStore{memStore: newMemStore(), cards: map[string]*db.InteractionRecord{
 		"ix_open": card(proto.IxQuestion, false, "pending"), "ix_answered": card(proto.IxQuestion, false, "resolved"),
 		"ix_expired": card(proto.IxQuestion, false, "expired"), "ix_withdrawn": card(proto.IxQuestion, false, "cancelled"),
-		"ix_private": card(proto.IxQuestion, true, "pending"), "ix_tool": card(proto.IxPermission, false, "pending")}}
+		"ix_overdue": until("pending", time.Now().Add(-time.Second)), "ix_in_time": until("pending", time.Now().Add(time.Hour)),
+		"ix_answered_in_time": until("resolved", time.Now().Add(-time.Second)),
+		"ix_private":          card(proto.IxQuestion, true, "pending"), "ix_tool": card(proto.IxPermission, false, "pending")}}
 	h.store = store
 	t.Cleanup(h.stopCollab)
 	approveCollab(t, h)
@@ -95,6 +102,7 @@ func TestCollabLinkRoute(t *testing.T) {
 		`{"decision_card_ref":"ix_private"}`:      http.StatusBadRequest,
 		`{"decision_card_ref":"ix_tool"}`:         http.StatusBadRequest,
 		`{"decision_card_ref":"ix_expired"}`:      http.StatusBadRequest,
+		`{"decision_card_ref":"ix_overdue"}`:      http.StatusBadRequest, // expired, not swept yet
 		`{"decision_card_ref":"ix_withdrawn"}`:    http.StatusBadRequest,
 		`{"todo_ids":["todo_1"],"run":"another"}`: http.StatusBadRequest,
 	} {
@@ -103,6 +111,11 @@ func TestCollabLinkRoute(t *testing.T) {
 		}
 		if r := resolution(); r["linked_todo_ids"] != nil || r["decision_card_ref"] != nil {
 			t.Fatalf("%s linked something: %v", body, r)
+		}
+	}
+	for _, id := range []string{"ix_open", "ix_in_time", "ix_answered_in_time"} {
+		if code, out := call(t, mux, http.MethodPut, run+"/links", tok, `{"decision_card_ref":"`+id+`"}`); code != http.StatusOK {
+			t.Fatalf("%s: %d %v", id, code, out)
 		}
 	}
 	watch := deviceToken("watch-collab-links", "answer")
@@ -124,5 +137,39 @@ func TestCollabLinkRoute(t *testing.T) {
 	}
 	if code, out := call(t, mux, http.MethodPut, run+"/links", tok, `{}`); code != http.StatusOK || resolution()["linked_todo_ids"] != nil {
 		t.Fatalf("removing the links: %d %v", code, out)
+	}
+}
+
+// Each manager looks a target up in its own records only: what another manager of the same hub keeps is missing here.
+func TestCollabLinkTargetsStayWithTheirManager(t *testing.T) {
+	manager := func(todo, card string) *Manager {
+		h := newTestManager(t)
+		h.store = &cardStore{memStore: newMemStore(), cards: map[string]*db.InteractionRecord{
+			card: {Interaction: proto.Interaction{Kind: proto.IxQuestion}, Status: "pending"}}}
+		withAssistant(h).on(assistantwire.MethodHTTP, func(raw json.RawMessage) (any, error) {
+			var req assistantwire.HTTPRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			if req.Path != "/api/v1/todos/"+todo {
+				return assistantwire.HTTPResponse{Status: http.StatusNotFound}, nil
+			}
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: json.RawMessage(`{"todo":{"id":"` + todo + `"}}`)}, nil
+		})
+		return h
+	}
+	for own, h := range map[string]*Manager{"a": manager("todo_a", "ix_a"), "b": manager("todo_b", "ix_b")} {
+		for _, of := range []string{"a", "b"} {
+			var want error
+			if of != own {
+				want = errCollabLinkMissing
+			}
+			if err := h.collabTodoExists(t.Context(), wireids.TodoID("todo_"+of)); !errors.Is(err, want) {
+				t.Errorf("manager %s on todo_%s: %v", own, of, err)
+			}
+			if err := h.collabCardExists(t.Context(), wireids.InteractionID("ix_"+of)); !errors.Is(err, want) {
+				t.Errorf("manager %s on ix_%s: %v", own, of, err)
+			}
+		}
 	}
 }

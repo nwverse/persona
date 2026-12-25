@@ -848,7 +848,11 @@ func TestDistBudget(t *testing.T) {
 	// Isolating temporary supervision models and effort (#40944) adds 2,799 B to the packed Antigravity
 	// runtime and 2,988 B to OpenCode. Measured separately against main at 33eb01cca2 (564,243 B),
 	// the two changes add 5,787 B in total, for 570,030 B measured on Linux with Go 1.27.1.
-	const budget = 570_030
+	// Explicit native Antigravity sign-in migration (OAuth <-> Gemini API key) with atomic channel persistence,
+	// setup-failure rollback, and definite non-delivery channel_mismatch receipts (`integrations/antigravity/{src,lib}/pool.js`,
+	// `lib/runtime.js`, #36259) adds 420 B packed over main at ff58105f3e (570,029 B -> 570,449 B, measured on
+	// Linux with Go 1.27.3).
+	const budget = 570_449
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

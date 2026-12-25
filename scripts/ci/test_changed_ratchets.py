@@ -67,25 +67,34 @@ DEMO_BANNER_CONST = "CONVERSATION_DEMO_BANNER"
 DEMO_BANNER_SWITCH = "showDemoBanner"
 
 
+def _insert_once(text, anchor, replacement):
+    # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+    if text.count(anchor) != 1:
+        raise AssertionError(f"demo banner anchor not found exactly once: {anchor!r}")
+    return text.replace(anchor, replacement)
+
+
 def inject_hidden_demo_banner(chrome_text, registry_text):
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
         f'export const {DEMO_BANNER_CONST} = "{DEMO_BANNER_ID}" satisfies Banner["id"];')
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
         f'    [{DEMO_BANNER_CONST}]: {{ defaultVisibility: "hidden" as UIPlacementVisibility }},')
-    chrome_text = chrome_text.replace("  showQueueStrip: boolean;",
-                                      f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
-    chrome_text = chrome_text.replace("  showQueueStrip: true,\n}",
-                                      f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
-    chrome_text = chrome_text.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                      "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                      f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
-    registry_text = registry_text.replace('      "core/conversation.queue-strip",\n    ),',
-                                          '      "core/conversation.queue-strip",\n'
-                                          f'      "{DEMO_BANNER_ID}",\n    ),')
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: boolean;",
+                               f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: true,\n}",
+                               f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
+    chrome_text = _insert_once(chrome_text, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                               "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                               f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
+    # The chrome region's entry list, at whatever indentation its declaration has.
+    queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', registry_text)
+    if queue is None:
+        raise AssertionError("demo banner anchor not found: the chrome region's queue-strip entry")
+    registry_text = _insert_once(registry_text, queue.group(0), queue.group(0) + queue.group(1) + f'"{DEMO_BANNER_ID}",\n')
     return chrome_text, registry_text
 
 

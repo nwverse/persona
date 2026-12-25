@@ -1879,6 +1879,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Claude Code's permission mode and effort level right now (`SessionModes`); nil while unknown and for Codex
     /// (a Codex thread the hub drives through its app-server has an effort, never a mode).
     var permissionMode: String? = nil
+    /// Queued permission mode waiting to take effect on the next restart or resume (`pending_permission_mode`).
+    var pendingPermissionMode: String? = nil
     /// This Claude Code can be switched to bypassPermissions (Allow Everything) while it runs: its claude was started with
     /// a flag that puts that mode in its shift+tab cycle (`bypass_available`, #1379, read off the process by the node).
     /// False while unknown and from older hubs; then Allow Everything is only a start's choice.
@@ -2566,7 +2568,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case codexRoute = "codex_route", codexRouteNote = "codex_route_note"
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
-        case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
+        case permissionMode = "permission_mode", pendingPermissionMode = "pending_permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
         case contextTokens = "context_tokens", contextWindow = "context_window"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
@@ -2639,6 +2641,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         // Another type reads as absent and never drops the session; "" stays: it names the launcher's default.
         requestedModel = (try? c.decodeIfPresent(String.self, forKey: .requestedModel)).flatMap { $0 }
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
+        pendingPermissionMode = Self.lenientText(c, .pendingPermissionMode)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         bypassAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .bypassAvailable)).flatMap { $0 } ?? false
         bypassPending = (try? c.decodeIfPresent(Bool.self, forKey: .bypassPending)).flatMap { $0 } ?? false
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
@@ -3550,7 +3555,7 @@ nonisolated extension Session {
             row.loop = loop
         }
         row.ports = old.ports
-        row.permissionMode = old.permissionMode
+        if row.permissionMode == nil { row.permissionMode = old.permissionMode }
         row.bypassAvailable = old.bypassAvailable
         // The pending choice and the confirmed effort come from the same session snapshot.
         if row.pendingEffort == nil && old.pendingEffort == nil, row.effort == nil { row.effort = old.effort }

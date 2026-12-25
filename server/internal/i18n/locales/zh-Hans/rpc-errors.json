@@ -274,5 +274,7 @@
   "machine_unhealthy_processes_culprit": "这台电脑的进程数到了上限（{limit} 个里已有 {used} 个，其中 {culprit} 留着 {culprit_count} 个已结束却没回收的进程），没有启动 Agent。退出 {culprit} 或重启电脑，再重试。",
   "machine_unhealthy_open_files": "这台电脑上的 Persona 打开了 {used} 个文件，到了上限 {limit}，没有启动 Agent。在这台电脑上重启 Persona，再重试。",
   "data_dir_too_long": "这台电脑上的对话启动不了：Persona 数据文件夹（{folder}）的路径太长。请改用路径短一些的数据文件夹。",
-  "visitor_system_unsupported": "这台电脑的系统无法告诉 Persona 一条命令来自哪个会话，所以访客的会话暂时不能在这里用 {launcher} 运行，没有启动任何内容。请换一个启动器，或换一台电脑。"
+  "visitor_system_unsupported": "这台电脑的系统无法告诉 Persona 一条命令来自哪个会话，所以访客的会话暂时不能在这里用 {launcher} 运行，没有启动任何内容。请换一个启动器，或换一台电脑。",
+  "agy_channel_required": "这段 Antigravity 对话需要其原有登录方式或渠道才能恢复，消息尚未发出。请切换到当前登录方式，或在新对话里继续。",
+  "agy_channel_mismatch": "这段 Antigravity 对话属于其他账号或渠道，消息尚未发出。请改用原启动器，或在新对话里继续。"
 }

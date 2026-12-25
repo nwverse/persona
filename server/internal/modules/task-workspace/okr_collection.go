@@ -22,26 +22,26 @@ func collectionKey(direction, tenure string) string {
 	return "b/" + okrIDHash(direction) + "/" + okrIDHash(tenure)
 }
 
-func (s *okrStore) checkCollectionOwner(ctx context.Context, b collectionBinding, enabled bool) (uint64, error) {
+func (s *okrStore) checkCollectionOwner(ctx context.Context, b collectionBinding, enabled bool) (modapi.OwnedSchedule, error) {
 	if s.directions == nil || s.schedules == nil || b.Direction == "" || b.Tenure == "" || b.Task == "" || b.Generation == 0 {
-		return 0, errOKRForbidden
+		return modapi.OwnedSchedule{}, errOKRForbidden
 	}
 	dir, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(b.Direction))
 	if err != nil {
-		return 0, err
+		return modapi.OwnedSchedule{}, err
 	}
 	if string(dir.ID) != b.Direction || !dir.EndedAt.IsZero() || string(dir.TenureID) != b.Tenure {
-		return 0, errOKRForbidden
+		return modapi.OwnedSchedule{}, errOKRForbidden
 	}
 	key := collectionKey(b.Direction, b.Tenure)
 	current, err := s.schedules.Inspect(ctx, key)
 	if err != nil {
-		return 0, err
+		return modapi.OwnedSchedule{}, err
 	}
 	if current.OwnerKey != key || string(current.TaskID) != b.Task || current.Generation != b.Generation || current.Activation == 0 || current.Enabled != enabled || !current.Approved {
-		return 0, errOKRForbidden
+		return modapi.OwnedSchedule{}, errOKRForbidden
 	}
-	return current.Activation, nil
+	return current, nil
 }
 
 // Stage a prepared, disabled task. A racing creator may only reuse the same
@@ -83,6 +83,7 @@ type collectionAdmission struct {
 	binding                                       collectionBinding
 	cycle                                         string
 	activation                                    uint64
+	collector                                     modapi.CollectorGrant
 	bindingRev, pointerRev, controlsRev, cycleRev modapi.RecordRevision
 }
 
@@ -160,11 +161,11 @@ func (s *okrStore) admitCollection(ctx context.Context, direction, tenure string
 	if err != nil {
 		return denied, err
 	}
-	activation, err := s.checkCollectionOwner(ctx, b, true)
+	live, err := s.checkCollectionOwner(ctx, b, true)
 	if err != nil {
 		return denied, err
 	}
-	return collectionAdmission{binding: b, cycle: view.cycle, activation: activation, bindingRev: revisionOf(record), pointerRev: view.pointerRev, controlsRev: view.controlsRev, cycleRev: view.cycleRev}, nil
+	return collectionAdmission{binding: b, cycle: view.cycle, activation: live.Activation, collector: live.Collector, bindingRev: revisionOf(record), pointerRev: view.pointerRev, controlsRev: view.controlsRev, cycleRev: view.cycleRev}, nil
 }
 
 func okrStateCheck(key string, revision modapi.RecordRevision) modapi.RecordOperation {
@@ -174,6 +175,12 @@ func okrStateCheck(key string, revision modapi.RecordRevision) modapi.RecordOper
 // Only the scheduler adapter supplies the occurrence and admission. A report
 // cannot select its own destination, receipt identity or mainline order.
 func (s *okrStore) ingestBoundArtifact(ctx context.Context, ticket collectionAdmission, occurrence string, in okrwire.ArtifactIngestRequest) (okrwire.ArtifactIngestResult, error) {
+	return s.ingestBoundArtifactWithRequest(ctx, ticket, occurrence, in, nil)
+}
+
+// ingestBoundArtifactWithRequest additionally commits the manual admission
+// state in the same atomic batch as the artifact receipt.
+func (s *okrStore) ingestBoundArtifactWithRequest(ctx context.Context, ticket collectionAdmission, occurrence string, in okrwire.ArtifactIngestRequest, manual *boundRequestCommit) (okrwire.ArtifactIngestResult, error) {
 	if strings.TrimSpace(occurrence) == "" || len(occurrence) > 256 || in.DirectionID != "" || in.TenureID != "" || in.CycleID != "" || in.MainlineOrder != nil || in.IdempotencyKey != "" || in.ArtifactID != "" {
 		return okrwire.ArtifactIngestResult{}, errOKRForbidden
 	}
@@ -185,5 +192,5 @@ func (s *okrStore) ingestBoundArtifact(ctx context.Context, ticket collectionAdm
 	in.TenureID = okrwire.TenureID(b.Tenure)
 	in.CycleID = okrwire.CycleID(ticket.cycle)
 	in.ArtifactID = okrwire.ArtifactID("bound-" + okrIDHash(ticket.cycle) + "-" + okrIDHash(b.Task) + "-" + okrIDHash(occurrence))
-	return s.ingestArtifactWithAdmission(ctx, in, &ticket)
+	return s.ingestArtifactWithAdmission(ctx, in, &ticket, manual)
 }
