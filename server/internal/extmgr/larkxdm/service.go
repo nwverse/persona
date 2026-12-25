@@ -45,6 +45,7 @@ type guestPolicy struct {
 }
 
 type config struct {
+	rules            guestRules
 	policy           guestPolicy
 	enabled          bool
 	mode             string
@@ -111,10 +112,23 @@ type message struct {
 // their package-local name.
 type Host = guestdm.Host
 
+// seenRequest records the result of the most recent hand-over attempt for a message id. A retry must recover
+// the positive receipt after a lost response without starting another turn, while a topic-gate miss stays silent.
+const (
+	seenPending  = "pending"
+	seenAdmitted = "admitted"
+	seenIgnored  = "ignored"
+)
+
+type seenRequest struct {
+	at      time.Time
+	outcome string
+}
+
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {
 	mu        sync.Mutex
-	seen      map[string]time.Time
+	seen      map[string]seenRequest
 	hours     map[string][]time.Time
 	days      map[string][]time.Time
 	running   map[string]bool

@@ -40,7 +40,7 @@ import { FollowUpModeToggle, type FollowUpModeToggleProps } from "../../chat/Fol
 import { INPUT_MAX } from "../../chat/dock";
 import { ComposerStagedArea } from "../../chat/ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureBudget, pictureRoom } from "../../../lib/image-limits";
-import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
+import { filesBusy, getComposerFiles, isComposerFileBusy, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
 import {
   attachmentPictures,
   canMarkUp,
@@ -315,7 +315,7 @@ function ComposerBody({
   const quotes = useQuotes(draftKey).list;
   // files picked for this conversation (lib/composer-files.ts, #8361): tiles above the input, uploading or there
   const files = useComposerFiles(draftKey);
-  const uploading = files.some((f) => f.state === "waiting" || f.state === "uploading");
+  const uploading = files.some(isComposerFileBusy);
   const filesReady = files.some((f) => f.file);
   const pastedBlocks = useComposerPasted(editingPrompt ? null : draftKey);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);

@@ -3,6 +3,7 @@ package wa
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -105,7 +106,7 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
 	a.mu.Lock()
-	if !r.isOpen() || r.Replies != replies || r.LiveMessageID != liveID {
+	if !a.runActiveLocked(r) || !r.isOpen() || r.Replies != replies || r.LiveMessageID != liveID {
 		a.mu.Unlock()
 		return
 	}
@@ -114,11 +115,13 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 		return
 	}
 	chatJID := r.ChatJID
+	accountJID := r.accountJID
 	a.mu.Unlock()
+	sendCtx := withExpectedAccount(ctx, accountJID)
 
 	if liveID == "" {
 		a.mu.Lock()
-		if !r.isOpen() || r.Working || r.Replies != replies || len(r.PendingChunkIDs) > 0 ||
+		if !a.runActiveLocked(r) || !r.isOpen() || r.Working || r.Replies != replies || len(r.PendingChunkIDs) > 0 ||
 			r.ProgressTries >= agentPostTries || (r.ProgressRetryAt != nil && now.Before(*r.ProgressRetryAt)) ||
 			a.supersededByNewerRunLocked(r) {
 			a.mu.Unlock()
@@ -139,7 +142,7 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 
 		ids, err := a.sendRawQuotedChunksWithIDs(ctx, r, []string{body}, []string{sendID})
 		if err != nil || len(ids) == 0 {
-			if err != nil {
+			if err != nil && !errors.Is(err, errRunInvalidated) {
 				a.logf("whatsapp agent: live progress for %s: %v", r.MessageID, err)
 			}
 			return
@@ -147,6 +150,10 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 		id := ids[0]
 		nowUTC := now.UTC()
 		a.mu.Lock()
+		if !a.runActiveLocked(r) {
+			a.mu.Unlock()
+			return
+		}
 		if r.isOpen() && r.Replies == replies {
 			r.LiveMessageID = id
 			r.LiveCreatedAt = &nowUTC
@@ -167,24 +174,30 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
 		return
 	}
-	editCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	editCtx, cancel := context.WithTimeout(sendCtx, 20*time.Second)
 	err := a.conn.backend.EditText(editCtx, chatJID, liveID, body)
 	cancel()
 	if err != nil {
-		a.logf("whatsapp agent: edit live progress for %s: %v", r.MessageID, err)
+		if !errors.Is(err, errRunInvalidated) {
+			a.logf("whatsapp agent: edit live progress for %s: %v", r.MessageID, err)
+		}
 		return
-	}
-	if a.conn.store != nil {
-		_ = a.conn.store.ApplyEdit(chatJID, liveID, body)
 	}
 	nowUTC := now.UTC()
 	a.mu.Lock()
+	if !a.runActiveLocked(r) {
+		a.mu.Unlock()
+		return
+	}
 	if r.LiveMessageID == liveID {
 		r.LiveDigest = digest
 		r.LiveUpdatedAt = &nowUTC
 		r.LiveEdits++
 	}
 	a.mu.Unlock()
+	if a.conn.store != nil {
+		_ = a.conn.store.ApplyEdit(chatJID, liveID, body)
+	}
 	a.save()
 }
 
@@ -205,9 +218,14 @@ func (a *agentRunner) retireLiveProgressSendLocked(ctx context.Context, r *Agent
 		return
 	}
 	a.mu.Lock()
+	if !a.runActiveLocked(r) {
+		a.mu.Unlock()
+		return
+	}
 	id := r.LiveMessageID
 	state := r.State
 	chatJID := r.ChatJID
+	accountJID := r.accountJID
 	canEdit := a.canEditLiveMessage(r, a.now())
 	r.LiveMessageID, r.LiveCreatedAt, r.LiveDigest, r.LiveUpdatedAt, r.LiveEdits = "", nil, "", nil, 0
 	a.mu.Unlock()
@@ -226,16 +244,28 @@ func (a *agentRunner) retireLiveProgressSendLocked(ctx context.Context, r *Agent
 	}
 	body := whatsappAgentReply(text, a.cfg().agentReplySuffix())
 	if a.conn != nil && a.conn.backend != nil && a.conn.backend.IsConnected() {
-		editCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		editCtx, cancel := context.WithTimeout(withExpectedAccount(ctx, accountJID), 10*time.Second)
 		err := a.conn.backend.EditText(editCtx, chatJID, id, body)
 		cancel()
 		if err != nil {
-			a.logf("whatsapp agent: close live progress for %s: %v", r.MessageID, err)
+			if !errors.Is(err, errRunInvalidated) {
+				a.logf("whatsapp agent: close live progress for %s: %v", r.MessageID, err)
+			}
 		} else if a.conn.store != nil {
-			_ = a.conn.store.ApplyEdit(chatJID, id, body)
+			a.mu.Lock()
+			stillActive := a.runActiveLocked(r)
+			a.mu.Unlock()
+			if stillActive {
+				_ = a.conn.store.ApplyEdit(chatJID, id, body)
+			}
 		}
 	}
-	a.save()
+	a.mu.Lock()
+	stillActive := a.runActiveLocked(r)
+	a.mu.Unlock()
+	if stillActive {
+		a.save()
+	}
 }
 
 func liveEditCanFallback(err error) bool {

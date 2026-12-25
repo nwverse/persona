@@ -1,6 +1,7 @@
 package clientop
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -145,7 +146,7 @@ func TestKeepableMessageMigrateAuthMode(t *testing.T) {
 			{"gemini-api-key", proto.AgyAuthModeGeminiAPIKey},
 			{" GEMINI-API-KEY ", proto.AgyAuthModeGeminiAPIKey},
 		} {
-			got := KeepableMessage(map[string]any{
+			got := KeepableMessage(context.Background(), map[string]any{
 				"text":                "resume conversation",
 				"client_msg_id":       "m-1",
 				"launcher":            "agy",
@@ -155,7 +156,7 @@ func TestKeepableMessageMigrateAuthMode(t *testing.T) {
 				"live_snapshot":       "must-not-keep",
 				"recover_owner_input": true,
 				"steer":               false,
-			})
+			}, true)
 			if got["migrate_auth_mode"] != tc.want {
 				t.Fatalf("in=%q: migrate_auth_mode=%#v, want %q", tc.in, got["migrate_auth_mode"], tc.want)
 			}
@@ -172,16 +173,16 @@ func TestKeepableMessageMigrateAuthMode(t *testing.T) {
 
 	t.Run("drops absent, empty, non-string, and unknown migrate_auth_mode fail-closed", func(t *testing.T) {
 		for _, bad := range []any{nil, "", "   ", true, 42, []string{"oauth"}, map[string]any{"mode": "oauth"}, "api-key", "agy@work", "native"} {
-			got := KeepableMessage(map[string]any{
+			got := KeepableMessage(context.Background(), map[string]any{
 				"text":              "hello",
 				"client_msg_id":     "m-bad",
 				"migrate_auth_mode": bad,
-			})
+			}, true)
 			if _, exists := got["migrate_auth_mode"]; exists {
 				t.Fatalf("bad=%#v: unexpected migrate_auth_mode kept: %#v", bad, got)
 			}
 		}
-		got := KeepableMessage(map[string]any{"text": "hello", "client_msg_id": "m-absent"})
+		got := KeepableMessage(context.Background(), map[string]any{"text": "hello", "client_msg_id": "m-absent"}, true)
 		if _, exists := got["migrate_auth_mode"]; exists {
 			t.Fatalf("absent migrate_auth_mode unexpectedly populated: %#v", got)
 		}
@@ -218,7 +219,7 @@ func TestRapidKeepableMessageMigrateAuthMode(t *testing.T) {
 			in["migrate_auth_mode"] = rapid.SampledFrom([]any{true, 7, []any{"oauth"}, map[string]any{}}).Draw(t, "badType")
 		}
 
-		got := KeepableMessage(in)
+		got := KeepableMessage(context.Background(), in, true)
 		if _, leaked := got[extraKey]; leaked {
 			t.Fatalf("non-whitelisted key %q leaked: %#v", extraKey, got)
 		}

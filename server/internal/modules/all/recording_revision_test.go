@@ -41,6 +41,23 @@ func (m *countingModel) CompleteJSON(context.Context, string, string, string, in
 // recordingWriters are the recording extension's writers over e's real store, reached the way the extension reaches it.
 func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) (*docwriter.Service, func(...summarywriter.Option) *summarywriter.Service) {
 	tb.Helper()
+	client := recordingBridge(tb, e)
+	return docwriter.New(client, docwriter.WithClock(clock)), func(opts ...summarywriter.Option) *summarywriter.Service {
+		return summarywriter.New(client, model, append(opts, summarywriter.WithClock(clock))...)
+	}
+}
+
+// recordingProgram makes both writers connected as the program connects them, anew at each call (a restart).
+func recordingProgram(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) func(...summarywriter.Option) (*docwriter.Service, *summarywriter.Service) {
+	tb.Helper()
+	client := recordingBridge(tb, e)
+	return func(opts ...summarywriter.Option) (*docwriter.Service, *summarywriter.Service) {
+		return summarywriter.NewWithDocs(client, model, []docwriter.Option{docwriter.WithClock(clock)}, append(opts, summarywriter.WithClock(clock))...)
+	}
+}
+
+func recordingBridge(tb testing.TB, e *kb.Engine) *kbport.Client {
+	tb.Helper()
 	adapter := kbdocadapt.New(e)
 	ln, err := net.Listen("unix", filepath.Join(tb.TempDir(), "kb.sock"))
 	if err != nil {
@@ -55,9 +72,7 @@ func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelComp
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = client.Close(); _ = srv.Close() })
-	return docwriter.New(client, docwriter.WithClock(clock)), func(opts ...summarywriter.Option) *summarywriter.Service {
-		return summarywriter.New(client, model, append(opts, summarywriter.WithClock(clock))...)
-	}
+	return client
 }
 
 func phoneSends(tb testing.TB, d *docwriter.Service, revision int64, at time.Time, complete bool, lines ...string) docwriter.RecordingStatus {

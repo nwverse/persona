@@ -395,8 +395,11 @@ func BoundaryConstraintsFromParams(params map[string]any) *proto.BoundaryConstra
 }
 
 // FindOpenSuccessor walks a continuation graph in breadth-first sorted order and returns the first
-// descendant id for which isOpen returns true.
+// descendant id for which isOpen returns true. An empty id names no to-do, so nothing continues it.
 func FindOpenSuccessor(id string, childrenOf func(string) []string, isOpen func(string) bool) (string, bool) {
+	if id == "" {
+		return "", false
+	}
 	seen := map[string]bool{id: true}
 	next := []string{id}
 	for len(next) > 0 {

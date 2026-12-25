@@ -10,15 +10,20 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -76,6 +81,7 @@ func argAfter(argv []string, flag string) string {
 // the ones after it wait, as they do in Claude Code's queue. While it runs, "late" has a line written just before the first cancel is
 // answered, which is then too late: that very message ("waiting") or one Claude Code started itself ("other"); and with "deaf" it
 // says nothing of a message that arrives and answers no cancel. A run that finds "slow" does not start before it is gone.
+// With "written" it writes one more reply of these words when it is stopped.
 func fakeClaude(home string, argv []string) int {
 	if slices.Contains(argv, "--version") {
 		fmt.Println(claudeVersion + " (Claude Code)")
@@ -117,6 +123,15 @@ func fakeClaude(home string, argv []string) int {
 	}
 	running := ""
 	knob := func(name string) string { raw, _ := os.ReadFile(filepath.Join(home, name)); return string(raw) }
+	var under atomic.Value // the running message, for the last words
+	lastWords := sync.OnceFunc(func() {
+		if text, of := knob("written"), under.Load(); text != "" && of != nil {
+			appendLine(path, line("assistant", "last", of.(string), text))
+		}
+	})
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() { <-term; lastWords(); os.Exit(0) }()
 	texts := map[string]json.RawMessage{}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 16<<20)
@@ -138,6 +153,7 @@ func fakeClaude(home string, argv []string) int {
 		case "control_request":
 			cancel := m.Request.Subtype == "cancel_async_message"
 			if cancel && knob("deaf") != "" {
+				_ = os.WriteFile(filepath.Join(home, "cancelling"), nil, 0o600)
 				continue
 			}
 			cancelled := cancel && m.Request.Message != running
@@ -166,6 +182,7 @@ func fakeClaude(home string, argv []string) int {
 			parent = m.UUID
 			if hold {
 				running = m.UUID
+				under.Store(running)
 				continue
 			}
 			appendLine(path, line("assistant", m.UUID+"A", parent, "answered"))
@@ -174,6 +191,7 @@ func fakeClaude(home string, argv []string) int {
 			_ = out.Encode(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": "answered", "session_id": id})
 		}
 	}
+	lastWords()
 	return 0
 }
 
@@ -200,7 +218,8 @@ func transcriptPath(home string) string {
 type storedRewind struct {
 	Anchor string `json:"pending_rewind_anchor"`
 	Held   []struct {
-		Text string `json:"text"`
+		Text     string `json:"text"`
+		FailedAt int64  `json:"failed_at"`
 	} `json:"rewind_held"`
 }
 
@@ -208,6 +227,7 @@ type storedRewind struct {
 type keptMessage struct {
 	SessionID string `json:"session_id"`
 	Message   struct {
+		ID          string `json:"id"`
 		Text        string `json:"text"`
 		ClientMsgID string `json:"client_msg_id"`
 	} `json:"message"`
@@ -226,12 +246,31 @@ type computer struct {
 	puts   []storedRewind
 	kept   []keptMessage // the messages the node said the conversation refused
 	deaf   bool          // the manager keeps none of them
+	old    bool          // the manager is one from before it stored rewinds
+	// noLauncher: what the manager says the conversation runs cannot be it, so a held message fails for now.
+	noLauncher bool
+	refusals   int           // how often it was asked to keep a message and did not
+	loadAsked  chan struct{} // closed when it was asked with loadGate set
+	loadGate   chan struct{} // when set, the hub answers state.load once it is closed, and has not configured the node yet
 
-	peer *rpc.Peer
-	stop func()
+	// manager answers a request in place of the harness when it says so (a computer with a store).
+	manager func(ctx context.Context, method string, params json.RawMessage) (out any, handled bool, err error)
+	store   *db.DB        // when set, the hub is the real manager on this store (manager_test.go)
+	states  devices.Store // and has the nodes' states here, nil for the same
+
+	remote interface {
+		Call(ctx context.Context, method string, params, out any) error
+	}
+	stop   func()
+	loaded chan struct{} // closed when the node was given its state
 }
 
 func newComputer(t *testing.T, lines []any) *computer {
+	t.Helper()
+	return newComputerOn(t, nil, lines)
+}
+
+func newComputerOn(t *testing.T, store *db.DB, lines []any) *computer {
 	t.Helper()
 	home, err := os.MkdirTemp("", "rw") // short: the runner's sockets live under it
 	if err != nil {
@@ -258,14 +297,92 @@ func newComputer(t *testing.T, lines []any) *computer {
 	t.Setenv("PERSONA_SKILLS_DIR", filepath.Join(home, "skills"))
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 	state, _ := json.Marshal(map[string]any{"launcher": "claude", "cwd": cwd, "origin_known": true})
-	c := &computer{t: t, home: home, stored: map[string]json.RawMessage{conversation: state}, rows: map[string]proto.Session{}}
+	c := &computer{t: t, home: home, store: store, stored: map[string]json.RawMessage{conversation: state}, rows: map[string]proto.Session{}}
 	t.Cleanup(func() { c.stop() })
 	c.start()
 	return c
 }
 
-func (c *computer) start() {
+// answer is what the hub says to a node's request.
+func (c *computer) answer(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "state.load":
+		c.mu.Lock()
+		if gate := c.loadGate; gate != nil {
+			close(c.loadAsked)
+			c.mu.Unlock()
+			<-gate
+			c.mu.Lock()
+		}
+		defer c.mu.Unlock()
+		sessions := map[string]json.RawMessage{}
+		for id, st := range c.stored {
+			sessions[id] = st
+		}
+		return map[string]any{"sessions": sessions, "keeps_rewinds": !c.old}, nil
+	case "assistant.model":
+		c.mu.Lock()
+		gate, unready := c.gate, c.noLauncher
+		c.mu.Unlock()
+		if unready {
+			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "visitor": true}, nil
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
+	case "assistant.held_refused":
+		var q keptMessage
+		_ = json.Unmarshal(params, &q)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.deaf {
+			c.refusals++
+			return nil, errors.New("not now")
+		}
+		c.kept = append(c.kept, q)
+		return struct{}{}, nil
+	case "assistant.context":
+		return map[string]any{"context": ""}, nil
+	}
+	return map[string]any{"ok": true, "tools": []any{}}, nil
+}
+
+// saw is an event of the node's.
+func (c *computer) saw(method string, params json.RawMessage) {
+	var p struct {
+		SessionID string          `json:"session_id"`
+		State     json.RawMessage `json:"state"`
+		Sessions  []proto.Session `json:"sessions"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch method {
+	case "state.put":
+		c.stored[p.SessionID] = p.State
+		var st storedRewind
+		_ = json.Unmarshal(p.State, &st)
+		c.puts = append(c.puts, st)
+	case "sessions.changed":
+		for _, s := range p.Sessions {
+			c.rows[s.SessionID] = s
+		}
+	}
+}
+
+func (c *computer) startAsync() {
 	c.t.Helper()
+	if c.store != nil {
+		c.startManaged()
+		return
+	}
 	n, err := node.New("test")
 	if err != nil {
 		c.t.Fatal(err)
@@ -274,81 +391,57 @@ func (c *computer) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	loaded := make(chan struct{})
 	var once sync.Once
-	c.peer = rpc.New("hub", cHub)
-	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		switch method {
-		case "state.load":
+	peer := rpc.New("hub", cHub)
+	c.remote = peer
+	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "state.load" {
 			defer once.Do(func() { close(loaded) })
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			sessions := map[string]json.RawMessage{}
-			for id, st := range c.stored {
-				sessions[id] = st
-			}
-			return map[string]any{"sessions": sessions}, nil
-		case "assistant.model":
-			c.mu.Lock()
-			gate := c.gate
-			c.mu.Unlock()
-			if gate != nil {
-				select {
-				case <-gate:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}
-			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
-		case "assistant.held_refused":
-			var q keptMessage
-			_ = json.Unmarshal(params, &q)
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.deaf {
-				return nil, errors.New("not now")
-			}
-			c.kept = append(c.kept, q)
-			return struct{}{}, nil
-		case "assistant.context":
-			return map[string]any{"context": ""}, nil
 		}
-		return map[string]any{"ok": true, "tools": []any{}}, nil
+		return c.answer(ctx, method, params)
 	}
-	c.peer.OnEvent = func(method string, params json.RawMessage) {
-		var p struct {
-			SessionID string          `json:"session_id"`
-			State     json.RawMessage `json:"state"`
-			Sessions  []proto.Session `json:"sessions"`
-		}
-		if json.Unmarshal(params, &p) != nil {
-			return
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		switch method {
-		case "state.put":
-			c.stored[p.SessionID] = p.State
-			var st storedRewind
-			_ = json.Unmarshal(p.State, &st)
-			c.puts = append(c.puts, st)
-		case "sessions.changed":
-			for _, s := range p.Sessions {
-				c.rows[s.SessionID] = s
-			}
-		}
-	}
+	peer.OnEvent = c.saw
 	served, hubDone := make(chan struct{}), make(chan struct{})
 	go func() { defer close(served); _ = n.Serve(ctx, cNode, cNode, nil) }()
-	go func() { defer close(hubDone); _ = c.peer.Serve(ctx, cHub) }()
+	go func() { defer close(hubDone); _ = peer.Serve(ctx, cHub) }()
 	var stopped sync.Once
 	c.stop = func() {
 		stopped.Do(func() { cancel(); _ = cHub.Close(); _ = cNode.Close(); <-served; <-hubDone })
 	}
-	c.call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{}}, nil)
+	c.loaded = loaded
+	if c.loadGate == nil {
+		c.configure()
+	}
+}
+
+func (c *computer) start() {
+	c.t.Helper()
+	c.startAsync()
+	if c.store != nil {
+		return
+	}
 	select {
-	case <-loaded:
+	case <-c.loaded:
 	case <-time.After(10 * time.Second):
 		c.t.Fatal("the node did not ask for its state")
 	}
+}
+
+func (c *computer) configure() {
+	c.t.Helper()
+	c.call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{}}, nil)
+}
+
+// age is a restart after the first held message has failed for this long.
+func (c *computer) age(failing time.Duration) {
+	c.t.Helper()
+	c.stop()
+	var st map[string]any
+	if err := json.Unmarshal(c.stored[conversation], &st); err != nil {
+		c.t.Fatal(err)
+	}
+	st["rewind_held"].([]any)[0].(map[string]any)["failed_at"] = time.Now().Add(-failing).Unix()
+	c.stored[conversation], _ = json.Marshal(st)
+	c.start()
 }
 
 // restart is the node's next life: the same home and what the hub kept, nothing in memory.
@@ -361,7 +454,7 @@ func (c *computer) restart() {
 func (c *computer) try(method string, params, out any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return c.peer.Call(ctx, method, params, out)
+	return c.remote.Call(ctx, method, params, out)
 }
 
 func (c *computer) call(method string, params, out any) {

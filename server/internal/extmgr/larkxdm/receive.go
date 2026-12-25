@@ -18,6 +18,8 @@ import (
 func parseConfig(raw json.RawMessage) config {
 	var in struct {
 		guestPolicy
+		People        ruleRows      `json:"guest_sender_rules"`
+		Rooms         ruleRows      `json:"guest_group_rules"`
 		Enabled       bool          `json:"guest_dm_enabled"`
 		Mode          string        `json:"guest_dm_mode"`
 		Senders       []string      `json:"guest_dm_allowed_senders"`
@@ -54,6 +56,10 @@ func parseConfig(raw json.RawMessage) config {
 		guestPrompt: strings.TrimSpace(in.GuestPrompt),
 		holdNotice:  strings.TrimSpace(in.HoldNotice), hourly: in.Hourly, daily: in.Daily,
 		questionMax: in.QuestionMax, answerMax: in.AnswerMax, idleHours: in.IdleHours}
+	if !c.rules.load(in.People, in.Rooms) ||
+		(c.rules.active() && (len(in.Senders) > 32 || !validIDs(in.Chats) || !validIDs(in.Excluded) || !validIDs(in.Groups) || !slices.Contains([]string{"", "off", "allowlist", "all_except"}, in.Scope))) {
+		return config{mode: modeOff}
+	}
 	for _, id := range in.Senders {
 		if id = strings.TrimSpace(id); id != "" {
 			c.senders[id] = true
@@ -155,7 +161,18 @@ func (p guestPolicy) groupAllowed(chat string) bool {
 	return false
 }
 
+func (c config) forMessage(m message) config {
+	if m.Guest == nil {
+		return c
+	}
+	return c.resolve(m.Guest.SenderID, m.ChatID, m.ChatKind == string(channel.ChatKindGroup))
+}
+
 func admission(c config, m message) string {
+	return c.forMessage(m).validate(m)
+}
+
+func (c config) validate(m message) string {
 	if !c.enabled || c.mode == "" || c.mode == modeOff {
 		return "off"
 	}
@@ -167,11 +184,14 @@ func admission(c config, m message) string {
 		return "not_guest_dm"
 	}
 	g := m.Guest
+	if g.Version == 3 && !c.rules.active() {
+		return "bad_descriptor"
+	}
 	if group {
-		if g.Version != 2 || g.Trigger != "mention" || strings.TrimSpace(m.TopicRoot) != m.TopicRoot || m.TopicRoot == "" || m.TopicRoot == "0" || len(m.TopicRoot) > 256 || strings.ContainsAny(m.TopicRoot, ":\r\n") {
+		if (g.Version != 2 && g.Version != 3) || g.Trigger != "mention" || strings.TrimSpace(m.TopicRoot) != m.TopicRoot || m.TopicRoot == "" || m.TopicRoot == "0" || len(m.TopicRoot) > 256 || strings.ContainsAny(m.TopicRoot, ":\r\n") {
 			return "bad_descriptor"
 		}
-	} else if (g.Version != guestVersion && g.Version != 2) || (g.Trigger != "agent" && g.Trigger != "mention" && !(g.Version == 2 && c.policy.Plain && g.Trigger == "plain")) {
+	} else if (g.Version != guestVersion && g.Version != 2 && g.Version != 3) || (g.Trigger != "agent" && g.Trigger != "mention" && !(g.Version >= 2 && c.policy.Plain && g.Trigger == "plain")) {
 		return "bad_descriptor"
 	}
 	if m.ID == "" || g.RequestID != m.ID || g.ChatID != m.ChatID || m.ChatID == "" || g.SenderID == "" || g.SenderID == "me" {
@@ -201,7 +221,7 @@ func (s *Service) init() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen == nil {
-		s.seen = map[string]time.Time{}
+		s.seen = map[string]seenRequest{}
 	}
 	if s.hours == nil {
 		s.hours = map[string][]time.Time{}
@@ -214,17 +234,21 @@ func (s *Service) init() {
 	}
 }
 
-// Take reserves one request: "", duplicate, busy or rate_limited.
+// Take reserves one request: "", duplicate, ignored, busy or rate_limited. A duplicate of an admitted or still
+// pending request is an idempotent receipt; a duplicate of a topic-gate miss stays ignored.
 func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) string {
 	s.init()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, at := range s.seen {
-		if now.Sub(at) > 24*time.Hour {
+	for id, req := range s.seen {
+		if now.Sub(req.at) > 24*time.Hour {
 			delete(s.seen, id)
 		}
 	}
-	if _, ok := s.seen[messageID]; ok {
+	if req, ok := s.seen[messageID]; ok {
+		if req.outcome == seenIgnored {
+			return "ignored"
+		}
 		return "duplicate"
 	}
 	if s.running[key] {
@@ -242,11 +266,42 @@ func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) 
 		s.hours[key], s.days[key] = hour, day
 		return "rate_limited"
 	}
-	s.seen[messageID] = now
+	s.seen[messageID] = seenRequest{at: now, outcome: seenPending}
 	s.hours[key] = append(hour, now)
 	s.days[key] = append(day, now)
 	s.running[key] = true
 	return ""
+}
+
+// outcome reports the recorded state of a message id, or "" when it is unknown or expired.
+func (s *Service) outcome(messageID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		return req.outcome
+	}
+	return ""
+}
+
+// MarkAdmitted records that the assistant accepted the request. A later transport retry then receives the same
+// positive acknowledgement without starting another turn.
+func (s *Service) MarkAdmitted(messageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		req.outcome = seenAdmitted
+		s.seen[messageID] = req
+	}
+}
+
+// MarkIgnored records that the topic gate deliberately did not start a turn, so retries keep the silent semantics.
+func (s *Service) MarkIgnored(messageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		req.outcome = seenIgnored
+		s.seen[messageID] = req
+	}
 }
 
 // Release forgets an assistant rejection so a retry of the same id is not a duplicate and the failed hand-over does
@@ -254,7 +309,7 @@ func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) 
 func (s *Service) Release(key, messageID string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.seen[messageID].Equal(at) {
+	if req, ok := s.seen[messageID]; ok && req.at.Equal(at) {
 		delete(s.seen, messageID)
 	}
 	s.hours[key] = dropTime(s.hours[key], at)
@@ -284,9 +339,9 @@ func (s *Service) HourlyCount(key string) int {
 	return len(s.hours[key])
 }
 
-// A v2 refusal must not open the connector's local answer guard.
+// A guarded refusal must not open the connector's local answer guard.
 func (m message) refused() error {
-	if m.Guest != nil && m.Guest.Version == 2 {
+	if m.Guest != nil && m.Guest.Version >= 2 {
 		return &rpc.Error{Code: assistantwire.CodeGuestIgnored, Message: "not_admitted"}
 	}
 	return nil
@@ -299,8 +354,8 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return true, err
 	}
-	cfg := parseConfig(h.ConfigRaw())
-	if why := admission(cfg, m); why != "" {
+	cfg := parseConfig(h.ConfigRaw()).forMessage(m)
+	if why := cfg.validate(m); why != "" {
 		if why != "off" && why != "sender_not_allowed" && why != "not_guest_dm" {
 			h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		}
@@ -313,7 +368,15 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	case "busy":
 		h.Audit("refused", guestBusy, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "another visitor request is being handed over"}
+	case "duplicate":
+		// The first hand-over already reserved this message id and may have started its turn; its receipt can be
+		// lost on the transport. Recover the same positive acknowledgement so the connector binds the answer target
+		// to this request, without calling the assistant a second time.
+		h.Audit("duplicate", "", map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
+		return true, nil
 	default:
+		// "ignored" repeats a topic-gate miss and "rate_limited" a throttled request: both stay silent to the
+		// connector's answer guard.
 		h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, m.refused()
 	}
@@ -365,6 +428,7 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 				reason = "topic_miss"
 			}
 			h.Audit("ignored", reason, map[string]any{"request_id": m.ID})
+			s.MarkIgnored(m.ID)
 			return true, err
 		}
 		s.Release(key, m.ID, now)
@@ -374,8 +438,11 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 			reason = re.Code
 		}
 		h.Audit("failed", reason, map[string]any{"request_id": m.ID})
+		return true, err
 	}
-	return true, err
+	// The assistant accepted the request. Keep the id as admitted so a retried receipt is idempotent.
+	s.MarkAdmitted(m.ID)
+	return true, nil
 }
 
 // Audit forwards assistant metadata with the fixed larkx_dm_ prefix. No question or draft is accepted.
