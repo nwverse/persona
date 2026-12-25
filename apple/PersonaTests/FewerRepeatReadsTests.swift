@@ -361,4 +361,34 @@ struct FewerRepeatReadsTests {
         _ = try await app.assistantLauncherModelOptions(box, launcher: "team")
         #expect(hub.sent("GET", path).count == 4, "a typed model was forgotten")
     }
+
+    /// A read begun before a typed model is forgotten answers from before: it is neither kept nor shown. Its caller gets
+    /// the list as it is after (#41159 review), and two callers at once share one read.
+    @Test func aLauncherModelsReadFromBeforeAForgetIsNotKeptOrShown() async throws {
+        let box = MachineRef(id: "box")
+        let path = "/api/v1/machines/box/launchers/team/models"
+        let hub = FakeHub()
+        let held = Held()
+        var answers = [#"{"models":[{"id":"typed-old"}]}"#, #"{"models":[]}"#]
+        hub.onAsync("GET", path) { _ in
+            let answer = answers.removeFirst()
+            if answer.contains("typed-old") { await held.wait() }
+            return Data(answer.utf8)
+        }
+        let app = AppModel()
+        app.apiForTests = hub.client
+        let early = Task { try await app.assistantLauncherModelOptions(box, launcher: "team") }
+        try await waitForRefreshTest { held.started }
+        let joined = Task { try await app.assistantLauncherModelOptions(box, launcher: "team") }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(hub.sent("GET", path).count == 1, "a second caller shares the read under way")
+        app.forgetAssistantLauncherModels()
+        let after = try await app.assistantLauncherModelOptions(box, launcher: "team")
+        #expect(after.isEmpty)
+        held.release()
+        #expect(try await early.value.isEmpty, "the early caller gets the list after the forget")
+        #expect(try await joined.value.isEmpty)
+        #expect(try await app.assistantLauncherModelOptions(box, launcher: "team").isEmpty, "the copy kept is the newer one")
+        #expect(hub.sent("GET", path).count == 2)
+    }
 }

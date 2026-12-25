@@ -1124,12 +1124,17 @@ final class AppModel {
             if assistantLauncherCache.isEmpty {
                 assistantLauncherCachedAt = [:]
                 assistantLauncherModelCache = [:]
+                assistantLauncherModelDrops += 1
             }
         }
     }
     /// Each launcher's model list for the main chat's top bar (`assistantLauncherModelOptions`), dropped with
     /// `assistantLauncherCache`.
     @ObservationIgnored private var assistantLauncherModelCache: [AssistantLauncherModelsKey: (at: Date, options: [AgentModelOption])] = [:]
+    /// Bumped whenever those copies are dropped: a read begun before answers from before the drop.
+    @ObservationIgnored private var assistantLauncherModelDrops = 0
+    /// The read of each launcher's models under way, and the drop it began after: callers meanwhile share it.
+    @ObservationIgnored private var assistantLauncherModelReads: [AssistantLauncherModelsKey: (drops: Int, revision: Int, read: Task<[AgentModelOption], any Error>)] = [:]
     nonisolated struct AssistantLauncherModelsKey: Hashable {
         var machine: MachineRef
         var manager: String?
@@ -7762,17 +7767,31 @@ final class AppModel {
         let key = AssistantLauncherModelsKey(machine: machine, manager: api.currentAssistantSettings().managerID, launcher: launcher)
         if let kept = assistantLauncherModelCache[key],
            assistantLauncherClock().timeIntervalSince(kept.at) < Self.assistantLauncherModelsFresh { return kept.options }
-        let revision = assistantLauncherRequestRevision
-        let options = try await api.launcherModels(machine: machine.id, launcher: launcher, purpose: "assistant")
-        if revision == assistantLauncherRequestRevision {
-            if assistantLauncherModelCache[key] == nil && assistantLauncherModelCache.count >= 64 { assistantLauncherModelCache.removeAll() }
-            assistantLauncherModelCache[key] = (assistantLauncherClock(), options)
+        let revision = assistantLauncherRequestRevision, drops = assistantLauncherModelDrops
+        let read: Task<[AgentModelOption], any Error>
+        if let running = assistantLauncherModelReads[key], running.drops == drops, running.revision == revision {
+            read = running.read
+        } else {
+            read = Task { try await api.launcherModels(machine: machine.id, launcher: launcher, purpose: "assistant") }
+            assistantLauncherModelReads[key] = (drops, revision, read)
         }
+        defer { if assistantLauncherModelReads[key]?.read == read { assistantLauncherModelReads[key] = nil } }
+        let options = try await read.value
+        // The copies were dropped meanwhile (a typed model forgotten, Model Settings, another manager; #41159 review):
+        // this answer may be from before, so it is neither kept nor shown; the list is read again under the new state.
+        guard revision == assistantLauncherRequestRevision, drops == assistantLauncherModelDrops else {
+            return try await assistantLauncherModelOptions(machine, launcher: launcher)
+        }
+        if assistantLauncherModelCache[key] == nil && assistantLauncherModelCache.count >= 64 { assistantLauncherModelCache.removeAll() }
+        assistantLauncherModelCache[key] = (assistantLauncherClock(), options)
         return options
     }
 
     /// A typed model ID was forgotten: the top bar reads its lists again.
-    func forgetAssistantLauncherModels() { assistantLauncherModelCache = [:] }
+    func forgetAssistantLauncherModels() {
+        assistantLauncherModelCache = [:]
+        assistantLauncherModelDrops += 1
+    }
 
     /// Keeps a launcher / model / effort pick for the assistant conversation `key` (#5033, PUT
     /// …/assistant/conversations/{id}/model): drawn at once, put back with the hub's words if it says no. The pick
