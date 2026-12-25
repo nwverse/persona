@@ -1,11 +1,17 @@
 package supervisionpolicy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"pgregory.net/rapid"
 )
 
 type fakeAgentCallHost struct {
@@ -148,6 +154,16 @@ func TestAgentCallRefusal(t *testing.T) {
 			wantDeny: "",
 		},
 		{
+			// tail folding re-marshals the map in ASCII order: SESSION_ID sorts before session_id, so the handler's
+			// last-key-wins target is "closed-agent". The gate must judge that same target, not "unbound-agent" (#41795).
+			name:        "duplicate case keys reordered by tail fold resolve to the handler winner and are denied",
+			call:        AgentCall{session: "leader", name: "agent_read", assistant: true, args: json.RawMessage(`{"machine":"box","session_id":"closed-agent","SESSION_ID":"unbound-agent","tail":1}`)},
+			host:        &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			wantDeny:    closedMsg,
+			wantMachine: "box",
+			wantSession: "closed-agent",
+		},
+		{
 			name:     "closed task still allows main",
 			call:     AgentCall{session: "conv1", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
 			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask, main: true}},
@@ -176,4 +192,144 @@ func TestAgentCallRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// agentReadHandlerArgs mirrors the strict agent_read handler schema in tools.go.
+type agentReadHandlerArgs struct {
+	Machine      string `json:"machine"`
+	SessionID    string `json:"session_id"`
+	Turns        int    `json:"turns"`
+	IncludeTools bool   `json:"include_tools"`
+	MaxBytes     int    `json:"max_bytes"`
+	Mode         string `json:"mode"`
+	Offset       *int   `json:"offset"`
+}
+
+// agentSendHandlerArgs mirrors the agent_send handler target fields; the extra RawMessage fields tolerate the
+// handler's other typed arguments while leaving machine/session resolution identical.
+type agentSendHandlerArgs struct {
+	assistantwire.AgentSendInput
+	CommunicationScope json.RawMessage `json:"communication_scope"`
+	ReplyWake          json.RawMessage `json:"reply_wake"`
+	Message            json.RawMessage `json:"message"`
+	RawTask            json.RawMessage `json:"task"`
+	Handoff            json.RawMessage `json:"handoff"`
+}
+
+var agentCallReadKeys = []string{
+	"machine", "MACHINE", "Machine",
+	"session_id", "SESSION_ID", "Session_Id", "SeSsIoN_Id",
+	"id", "ID", "Id",
+	"turns", "TURNS", "tail", "TAIL",
+	"mode", "include_tools", "max_bytes", "offset", "note", "extra",
+}
+
+var agentCallSendKeys = []string{
+	"machine", "MACHINE", "Machine",
+	"session_id", "SESSION_ID", "Session_Id",
+	"id", "ID", "Id",
+	"text", "TEXT", "effort", "wait", "communication_scope", "inbox_item", "resume", "extra",
+}
+
+func agentCallJSONValue(t *rapid.T) json.RawMessage {
+	switch rapid.IntRange(0, 7).Draw(t, "value kind") {
+	case 0:
+		raw, _ := json.Marshal(rapid.SampledFrom([]string{"box", "closed-agent", "unbound-agent", "a1", "", "x"}).Draw(t, "string"))
+		return raw
+	case 1:
+		return json.RawMessage(strconv.Itoa(rapid.IntRange(-3, 9).Draw(t, "integer")))
+	case 2:
+		return json.RawMessage(rapid.SampledFrom([]string{"true", "false", "null"}).Draw(t, "literal"))
+	case 3:
+		raw, _ := json.Marshal(map[string]any{"n": rapid.IntRange(0, 5).Draw(t, "n")})
+		return raw
+	case 4:
+		raw, _ := json.Marshal([]any{rapid.IntRange(0, 3).Draw(t, "n")})
+		return raw
+	case 5:
+		return json.RawMessage(`"unterminated`)
+	case 6:
+		return json.RawMessage(`{broken`)
+	default:
+		return json.RawMessage(`undefined`)
+	}
+}
+
+func randomAgentCallArgs(t *rapid.T, keys []string) json.RawMessage {
+	switch rapid.IntRange(0, 4).Draw(t, "payload shape") {
+	case 1:
+		return json.RawMessage(rapid.SampledFrom([]string{
+			`["box","a1"]`, `"box"`, `42`, `true`, `null`, ``, `   `,
+		}).Draw(t, "non-object"))
+	case 2:
+		return json.RawMessage(`{`)
+	case 3:
+		return json.RawMessage(`{"machine":"box","session_id":"a1",`)
+	default:
+		var buf bytes.Buffer
+		buf.WriteByte('{')
+		for i := range rapid.IntRange(1, 8).Draw(t, "pair count") {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			key := rapid.SampledFrom(keys).Draw(t, "key")
+			rawKey, _ := json.Marshal(key)
+			buf.Write(rawKey)
+			buf.WriteByte(':')
+			buf.Write(agentCallJSONValue(t))
+		}
+		buf.WriteByte('}')
+		if rapid.Bool().Draw(t, "trailing tokens") {
+			buf.WriteString(rapid.SampledFrom([]string{` {"x":1}`, ` garbage`, `,`}).Draw(t, "suffix"))
+		}
+		return buf.Bytes()
+	}
+}
+
+func agentCallFor(name string, raw json.RawMessage, host *fakeAgentCallHost) string {
+	return AgentCallRefusal(context.Background(), host, AgentCall{
+		machine: "caller-box", session: "caller-side", name: name, assistant: true, args: raw,
+	})
+}
+
+// TestRapidAgentReadGateTargetMatchesHandler proves the live gate hands the host exactly the target the strict
+// agent_read handler resolves for arbitrary JSON, including duplicate case-insensitive keys and alias folds (#41795).
+func TestRapidAgentReadGateTargetMatchesHandler(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		raw := randomAgentCallArgs(rt, agentCallReadKeys)
+		var handler agentReadHandlerArgs
+		if err := reqbody.DecodeAgentReadArgs(raw, &handler); err != nil {
+			return
+		}
+		if strings.TrimSpace(handler.SessionID) == "" {
+			return
+		}
+		host := &fakeAgentCallHost{found: false}
+		_ = agentCallFor("agent_read", raw, host)
+		if host.gotMachine != handler.Machine || host.gotSession != handler.SessionID {
+			rt.Fatalf("gate target %q/%q != handler %q/%q for %s",
+				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
+		}
+	})
+}
+
+// TestRapidAgentSendGateTargetMatchesHandler is the agent_send equivalent; its handler uses ordinary JSON matching
+// over AgentSendInput (no id alias), and the gate must resolve the same target.
+func TestRapidAgentSendGateTargetMatchesHandler(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		raw := randomAgentCallArgs(rt, agentCallSendKeys)
+		var handler agentSendHandlerArgs
+		if err := json.Unmarshal(raw, &handler); err != nil {
+			return
+		}
+		if strings.TrimSpace(string(handler.SessionID)) == "" {
+			return
+		}
+		host := &fakeAgentCallHost{found: false}
+		_ = agentCallFor("agent_send", raw, host)
+		if host.gotMachine != handler.Machine || host.gotSession != string(handler.SessionID) {
+			rt.Fatalf("gate target %q/%q != handler %q/%q for %s",
+				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
+		}
+	})
 }
