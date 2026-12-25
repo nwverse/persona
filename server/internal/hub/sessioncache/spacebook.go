@@ -2,6 +2,7 @@ package sessioncache
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -64,6 +65,7 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 	} else if last.holds(list) {
 		return nil // as nearly every list
 	}
+	maps.DeleteFunc(last.at, func(_ string, was place) bool { return !was.Gone.IsZero() && now.Sub(was.Gone) > placeMemory })
 	next := placedSessions{at: make(map[string]place, len(list))}
 	answered := map[string]bool{}                                 // the kinds the list has a session of
 	names, spaces := map[string][]string{}, map[string][]string{} // the names of each workspace, the workspaces of each name
@@ -121,9 +123,7 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 		if was.Left = was.Left || answered[was.Kind]; was.Gone.IsZero() {
 			was.Gone = now
 		}
-		if now.Sub(was.Gone) <= placeMemory {
-			next.at[id] = was
-		}
+		next.at[id] = was
 	}
 	if b.machines == nil {
 		b.machines = map[string]*placedSessions{}
@@ -207,7 +207,7 @@ func (b *SpaceBook) UnmarshalJSON(raw []byte) error {
 	defer b.mu.Unlock()
 	b.machines = make(map[string]*placedSessions, len(in))
 	for machine, at := range in {
-		b.machines[machine] = &placedSessions{at: at}
+		b.machines[machine] = &placedSessions{at: at, listed: -1} // as no list yet: the first one is news, an empty one too
 	}
 	return nil
 }

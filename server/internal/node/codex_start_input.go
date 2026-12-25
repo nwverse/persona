@@ -10,12 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-// codexFirstPromptShown reports whether the draft already holds the complete
-// first prompt; the matching core lives in codexstart (paste chips included).
-func codexFirstPromptShown(draft, prompt string) bool {
-	return codexstart.FirstPromptShown(draft, prompt)
-}
-
 // typeCodexFirst handles only startup, including a waiting row's first message.
 // The skip/replay state machine lives in codexstart.FirstInput; this method
 // binds the node's pane, screen and localization boundaries.

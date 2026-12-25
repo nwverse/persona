@@ -659,7 +659,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	msysCmdLine(cmd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
-	instructions := instructionsDigest(cwd)
+	instructions := nodeassistant.InstructionsDigest(cwd)
 	if runner != nil {
 		ctx, cancel := context.WithTimeout(startCtx, 30*time.Second)
 		if proto.IsExternalLauncher(launcher) {
@@ -728,7 +728,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if runner != nil {
 		stderrLogger = log.New(io.Discard, "", 0)
 	}
-	go watchAssistantStderr(stderrLogger, p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, stderrLogger, stderr)
 	go n.readAssistant(p, stdout)
 	go n.watchClaudeExit(p, cmd, cacheProxy, cleanupMCP, cleanupAdapter, releaseGates)
 	if proto.IsExternalLauncher(launcher) {
@@ -744,19 +744,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		}
 	}
 	return p, nil
-}
-
-func assistantStderrPipe(cmd *exec.Cmd) (io.ReadCloser, func(), error) {
-	return nodeassistant.StderrPipe(cmd)
-}
-
-// watchAssistantStderr logs an assistant process's error lines, and, when its stderr ends (it exited) within
-// assistantEarlyExit of born, its last lines whatever they say: it did not start. WSL's "open terminal failed: not a
-// terminal" has no "error" in it, and the assistant stayed silent with nothing in any log (#1994).
-// The tail is kept on the process too (without blank lines and terminal colors): a send that started it reports it when
-// it exits before starting (awaitStart).
-func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCloser) {
-	nodeassistant.WatchStderr(w123StartProc{p}, logger, stderr)
 }
 
 // ansiRe: terminal color and style sequences (an interactive zsh's prompt plugins print them on stderr).
