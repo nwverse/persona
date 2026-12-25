@@ -1,5 +1,10 @@
 # larkx changelog
 
+## 0.10.2 - 2026-12-25
+
+- Retry a visitor request whose first receipt was lost with idempotent success, so the answer target is still registered without starting a second turn.
+- Declare the `plain` guest trigger and `topic_root` field in the public channel contract.
+
 ## 0.10.1 - 2026-12-25
 
 - Include the indexed topic lookup and guarded inbox settlement from 0.9.8 in the visitor release.
