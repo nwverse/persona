@@ -607,7 +607,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;
-  of several with none named after the folder, none, since which one is the folder's is not known.
+  one of Orca's folder workspaces is the folder's under whatever name it has in Orca; of several with none named after
+  the folder, none, since which one is the folder's is not known.
 - **Else the folder's own space**: `codex-project:<physical folder>`, named as the Codex App names its project there and
   numbered by its place in the App's sidebar, else by the folder's name.
 

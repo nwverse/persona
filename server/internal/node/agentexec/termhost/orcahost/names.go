@@ -10,8 +10,8 @@ import (
 // What Orca's workspaces and chats are called in Persona (docs/integrations/orca.md "Names", #41187). Every row, pane and
 // closed chat of a workspace has its name from SpaceName, and every chat its title from ChatTitle.
 
-// homeTitle is what Orca calls each bot's Home Chat until somebody names it: one word, the same in every language
-// (Orca 1.4.277 to 1.4.322).
+// homeTitle is what Orca calls each bot's Home Chat until somebody names it, in whatever language it runs (Orca 1.4.277
+// to 1.4.322).
 const homeTitle = "Home"
 
 // SpaceName is what a workspace is called. A folder workspace has the name it has in Orca, which its folder's need not
