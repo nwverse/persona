@@ -19,11 +19,13 @@ table), `server/internal/extmgr/extension_cloud.go` (the routes, calling a progr
 routes' handlers), `server/internal/extmgr/extension_cloud_recovery.go` (start and reconnect),
 `server/internal/extmgr/extension_cloud_tools.go` (the assistant's tools); the web's client and its rules
 `web/src/lib/cloud-hosts.ts`, and `web/src/views/machines/CloudSection.tsx` (the computer's page), `CloudOffline.tsx`
-(the offline sheet's Start and reconnect), `CloudUnbound.tsx` (the computers' list's line of unbound instances) and
+(the offline sheet's cloud panel), `CloudRecovery.tsx` (what both share: status, next step, steps, targets; rules in
+`web/src/lib/cloud-recovery.ts`), `CloudUnbound.tsx` (the computers' list's line of unbound instances) and
 `CloudParts.tsx` (what they share). Tests: `server/internal/extension/cloud_hosts_test.go`,
 `server/internal/extmgr/extension_cloud_test.go`, `server/internal/extmgr/extension_cloud_tools_test.go`,
-`web/src/lib/cloud-hosts.test.ts`, `web/src/views/machines/CloudSection.test.tsx`, `web/src/views/Machines.cloud.test.tsx`,
-`web/src/views/machines/AlertOffline.cloud.test.tsx`. Types:
+`web/src/lib/cloud-hosts.test.ts`, `web/src/lib/cloud-recovery.test.ts`, `web/src/views/machines/CloudSection.test.tsx`, `web/src/views/Machines.cloud.test.tsx`,
+`web/src/views/machines/AlertOffline.cloud.test.tsx`, and in a browser `web/e2e/cloud-recovery.mjs` against
+`scripts/mock/machine_cloud_mock.py`. Types:
 `schema/extension/cloud.schema.json` and `CloudHostItem`, `CloudCustomAction`, `CloudSafety` in
 `schema/extension/manifest.schema.json`.
 
@@ -283,20 +285,35 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
 - **A computer's page** (`MachineDetail`, `CloudSection`): a "Cloud server" section, drawn only when the computer has
   a binding or a provider is enabled. Unbound: one line and **Link a cloud server…**, which reads the instances
   (`GET …/-/cloud/instances`) and lists the unbound ones. Bound (`GET …/machines/{mid}/cloud`): the provider and
-  vendor, the state as a plain word, the address, place and spec (CPUs, memory, disk), the lifecycle notes (a spot
-  instance, the end of what was paid for, the next renewal, the activity rule), Refresh (with `refresh=1`), and the
+  vendor, the status tiles below, the address, place and spec (CPUs, memory, disk), Refresh (with `refresh=1`), and the
   actions the instance offers: Start, Shut down, Restart in the row; Force restart, Power off, Snapshots, custom
   actions, Open console and Unlink in the menu. A `read` action runs at once; a `confirm` one opens a dialog naming the
   computer; a `destructive` one a dialog in the danger tone that says what may be lost and sends the instance's id
   back. The row shows progress and the outcome. The section reads the host again after a write and every 4 seconds
   while the instance is on its way or a recovery runs, not while the page is hidden and for at most 8 minutes. With a
-  `problem` (the provider off or failing) it shows the provider's words and only Unlink.
-- **The offline sheet** (`AlertOffline`, `CloudOffline`): only for a bound computer, it reads the computer's host when
-  the sheet opens; when the host offers `start` and has no problem, **Start and reconnect** is the first action, with
-  the recovery's phase under it, read again every 3 seconds until it ends (while the page is shown, for at most 8
-  minutes). Without a binding the sheet is as before.
+  `problem` (the provider off or failing) it shows the provider's words. While the computer is offline the section also
+  stands first on its Work page, with the panel below in place of the row's Start.
+- **The offline sheet** (`AlertOffline`, `CloudOffline`): for a bound computer it reads the computer's host when the
+  sheet opens, puts the panel before the checklist, and reads again every 3 seconds while the server is on its way
+  (while the page is shown, for at most 8 minutes). Without a binding the sheet is as before.
+- **The panel** (`CloudRecovery`, shared by both; the rules are `cloud-recovery.ts`):
+  - *Status*: **Power** (what the provider says of the server, and when it was read), **Connection to Persona** (online
+    or offline, last seen) and **Credits and rules** (`state_detail` and the lifecycle notes) are three tiles. None
+    stands in for another, and each reads "Unknown" when nobody said: a provider `problem` makes the power unknown, not
+    the state the binding last had.
+  - *Next step*: one sentence and one primary button. A server that offers `start`: **Start and reconnect** (the press
+    is the confirmation). One that runs: **Reconnect** only, so the retry of a lost connection never starts anything.
+    One whose state is unknown: **Check again**. On its way: the button waits. Deleted: no button.
+  - *Steps*: ask the provider to start, wait for the server to run, connect to Persona again, from the recovery's phase
+    and this page's own press. A failure stays on its step with the hub's or provider's reason, and the same button
+    tries again. A recovery that ended before the computer was last online is not shown.
+  - *Other computers*: those that can take work now, best first (`rankTargets`), each with **New Agent**, and
+    **Reassign work…** (the hand-off, `docs/web/web.md` "Machines") when this computer holds work linked to to-dos.
+    A hand-off from an offline computer waits for it to reconnect, up to 24 hours, and the panel says so. See
+    "Not in this version" for what the core would need to move it at once.
 - **The computers' list** (`Machines`): a bound computer shows a small vendor badge with the state the binding last
-  had; while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
+  had, and offline its card's button is **Bring back…**, which opens the offline sheet (Reconnect alone does nothing for
+  a server that is off); while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
   computer is bound to, each with **Link…**, which asks which of the computers not linked yet runs on it.
 
 Loading the list asks `GET …/-/cloud` and `GET …/-/cloud/bindings` once (no program is asked; the list and the
@@ -339,4 +356,11 @@ Test a provider with the SDK's fake hub (`exttest.Start`) and hold every answer 
 - Creating, resizing or deleting instances, restoring or deleting snapshots, firewall rules and billing.
 - Rewriting how the hub reaches a computer when its address changed (it is reported, not acted on).
 - The Apple, Android and HarmonyOS clients: the types are generated for them, the interface is the web's for now.
+- Moving work off a computer that is off, at once. The hand-off waits for the source because only the source can confirm
+  that its Agent stopped. A fresh `cloud.instance` that says `stopped`, `preempted` or `terminated` is as good a proof;
+  the hand-off would need to ask the extension manager for it, and to fence the old Agent from resuming when the server
+  comes back.
+- Credits as numbers. A provider puts them in `state_detail` as words. A typed field (remaining, unit, next grant) is a
+  new public contract, which needs a second provider that has it; `CloudInstance` takes no unknown field, so the hub
+  must ship it before any provider sends it.
 - Events: a binding changed on one client is read by another when it next opens the page.

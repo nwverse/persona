@@ -32,7 +32,7 @@ import type {
   CloudSpec,
   UnknownCloudSafety,
 } from "./extension-wire";
-import { cloudMachineID, parseCloudActionKind, parseCloudInstanceState, parseCloudRecoveryPhase, parseCloudSafety, parseCloudSnapshotState } from "./extension-wire";
+import { cloudMachineID, parseCloudActionKind, parseCloudInstanceState, parseCloudSafety, parseCloudSnapshotState } from "./extension-wire";
 
 // ── calls ──
 
@@ -447,18 +447,6 @@ export function vendorLabel(b: Pick<CloudBinding, "vendor" | "provider_name" | "
 
 // ── start and reconnect ──
 
-/** Whether the offline sheet offers Start and reconnect: bound, and the host offers start now. */
-export function canStartAndReconnect(cm: CloudMachine | null | undefined): boolean {
-  return !!cm?.bound && !cm.problem && hasAction(cm.host, "start");
-}
-
 export function startAndReconnectRequest(): CloudActionRequest {
   return { action: "start", confirm: true, reconnect: true };
-}
-
-/** The recovery's phase in words; failed carries its reason. */
-export function recoveryText(r: CloudRecovery): string {
-  if (r.phase === "failed") return r.error?.trim() ? t("machines-cloud.recovery_failed_reason", { error: r.error.trim() }) : t("machines-cloud.recovery_failed");
-  const phase = parseCloudRecoveryPhase(r.phase);
-  return typeof phase === "string" ? t(`machines-cloud.recovery_${phase}`) : phase.unknown;
 }

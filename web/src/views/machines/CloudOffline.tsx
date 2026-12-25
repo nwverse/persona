@@ -1,43 +1,55 @@
-// The offline sheet's "Start and reconnect" (docs/design/machine-cloud-ops.md "Start and reconnect", "The web"), loaded
-// only for a computer that has a binding. It reads the computer's cloud host when the sheet opens; when the host offers
-// start, the press is the first action, before Reconnect, and it is the confirmation for start: one press sends
-// {action: start, confirm: true, reconnect: true}. The recovery's phase then shows under the actions (starting,
-// reconnecting, done or failed, and a changed address), read again every few seconds until it ends, while the page is
-// shown and for a bounded time. A failure says why and leaves Reconnect as it was.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+// The offline sheet's cloud panel (docs/design/machine-cloud-ops.md "The web"), loaded only for a computer that has a
+// binding. It reads the computer's cloud host when the sheet opens and shows the shared panel (CloudRecovery.tsx):
+// power, connection and the provider's notes, the next step with its one primary button and three steps, and the
+// computers that can take the work. The host is read again every few seconds while it is on its way, while the page is
+// shown and for a bounded time. A press on "Start and reconnect" is the confirmation for start.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
-import { canStartAndReconnect, cloudFailure, fetchMachineCloud, recoveryRunning, recoveryText, reloadCloud, runCloudAction, startAndReconnectRequest, type CloudFailure } from "../../lib/cloud-hosts";
+import { cloudFailure, fetchMachineCloud, shouldPoll, type CloudFailure } from "../../lib/cloud-hosts";
+import { currentCloud } from "../../lib/cloud-recovery";
+import { isAbort } from "../../lib/api";
 import type { CloudMachine } from "../../lib/extension-wire";
+import type { Machine, MachineMetrics } from "../../lib/types";
 import { documentPage } from "../../lib/visible-poll";
-import { Button, cx, Spinner } from "../../ui/atoms";
+import { Loading } from "../../ui/atoms";
 import { FailureLine } from "./CloudParts";
+import { CloudNext, CloudStatus, CloudTargets, useCloudRecovery } from "./CloudRecovery";
 
 export const RECOVERY_POLL_MS = 3_000;
 export const RECOVERY_POLL_LIMIT_MS = 8 * 60_000;
 
-/** `row(lead, quiet)`: the sheet's own row of actions, with `lead` before Reconnect and Reconnect then secondary. */
-export function OfflineCloud({ mid, row }: { mid: string; row: (lead?: ReactNode, quiet?: boolean) => ReactNode }) {
-  const [cm, setCm] = useState<CloudMachine | null>(null);
-  const [busy, setBusy] = useState(false);
+export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHandoff, more }: {
+  machine: Machine;
+  machines: readonly Machine[];
+  metrics: readonly MachineMetrics[] | null;
+  launcherIssues?: (mid: string) => number;
+  onHandoff?: () => void;
+  more?: ReactNode;
+}) {
+  const mid = machine.id;
+  const [raw, setCm] = useState<CloudMachine | null>(null);
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [visible, setVisible] = useState(() => documentPage.visible());
   const live = useRef(true);
   const since = useRef(Date.now());
+  const cm = useMemo(() => currentCloud(raw, machine.last_seen), [raw, machine.last_seen]);
 
-  const read = useCallback(async (signal?: AbortSignal) => {
+  const read = useCallback(async (refresh = false, signal?: AbortSignal) => {
     try {
-      const next = await fetchMachineCloud(mid, { signal });
-      if (live.current) setCm(next);
-    } catch {
-      // no host to read (an older hub, a provider that failed): the sheet stays as it is without a cloud host; a
-      // poll that failed keeps the last phase on screen until the next one
+      const next = await fetchMachineCloud(mid, { refresh, signal });
+      if (!live.current) return;
+      setCm(next);
+      setFailure(null);
+    } catch (e) {
+      // the last read stays on screen: a poll that failed must not take the steps away
+      if (live.current && !isAbort(e)) setFailure(cloudFailure(e));
     }
   }, [mid]);
 
   useEffect(() => {
     live.current = true;
     const ctl = new AbortController();
-    void read(ctl.signal);
+    void read(false, ctl.signal);
     return () => {
       live.current = false;
       ctl.abort();
@@ -46,58 +58,33 @@ export function OfflineCloud({ mid, row }: { mid: string; row: (lead?: ReactNode
 
   useEffect(() => documentPage.subscribe(() => setVisible(documentPage.visible())), []);
 
-  const running = recoveryRunning(cm?.recovery);
+  const following = shouldPoll(cm);
   // every poll, read or failed, counts a tick that schedules the next one (a failed read leaves `cm` as it was)
   const [tick, setTick] = useState(0);
   useEffect(() => {
-    if (!running || !visible || Date.now() - since.current > RECOVERY_POLL_LIMIT_MS) return;
+    if (!following || !visible || Date.now() - since.current > RECOVERY_POLL_LIMIT_MS) return;
     const timer = setTimeout(() => void read().finally(() => {
       if (live.current) setTick((n) => n + 1);
     }), RECOVERY_POLL_MS);
     return () => clearTimeout(timer);
-  }, [running, visible, cm, read, tick]);
+  }, [following, visible, cm, read, tick]);
 
-  const start = async () => {
-    setBusy(true);
-    setFailure(null);
-    try {
-      const out = await runCloudAction(mid, startAndReconnectRequest());
-      if (!live.current) return;
+  const recovery = useCloudRecovery({
+    mid, online: machine.online, cm, read,
+    onStarted: (next) => {
       since.current = Date.now();
-      setCm((c) => (c ? { ...c, host: out.host ?? c.host, recovery: out.recovery ?? { phase: "starting", started_at: new Date().toISOString() } } : c));
-      void reloadCloud();
-    } catch (e) {
-      if (live.current) setFailure(cloudFailure(e));
-    } finally {
-      if (live.current) setBusy(false);
-    }
-  };
+      setCm((c) => (c ? next(c) : c));
+    },
+  });
 
-  const offer = canStartAndReconnect(cm) && !running;
-  const recovery = cm?.recovery;
-  if (!offer && !recovery) return <>{row()}</>;
-  const lead = offer ? (
-    <Button tone="primary" icon="power" busy={busy} onClick={() => void start()} testId="cloud-start-reconnect">
-      {t("machines-cloud.start_reconnect")}
-    </Button>
-  ) : running ? (
-    <Button tone="primary" icon="power" busy disabled testId="cloud-start-reconnect">
-      {t("machines-cloud.start_reconnect")}
-    </Button>
-  ) : undefined;
+  if (!cm && !failure) return <Loading />;
   return (
-    <div data-testid="cloud-offline">
-      {row(lead, !!lead)}
-      {recovery && (
-        <p className={cx("mt-1.5 flex items-start gap-1.5 text-meta", recovery.phase === "failed" ? "text-red" : recovery.phase === "done" ? "text-green" : "text-ink-2")} role="status" data-testid="cloud-recovery" data-phase={recovery.phase}>
-          {running && <span className="mt-1 shrink-0"><Spinner /></span>}
-          <span className="min-w-0 break-words">
-            {recoveryText(recovery)}
-            {recovery.ip_changed && <span className="block text-submeta text-ink-3">{t("machines-cloud.ip_changed")}</span>}
-          </span>
-        </p>
-      )}
-      <FailureLine failure={failure} className="mt-1.5" />
+    <div className="space-y-3" data-testid="cloud-offline">
+      <CloudStatus machine={machine} cm={cm} />
+      <CloudNext machine={machine} cm={cm} recovery={recovery} more={more} />
+      {cm?.problem && <FailureLine failure={{ code: cm.problem.code, error: t("machines-cloud.problem_line", { provider: cm.problem.provider_name, error: cm.problem.error }) }} />}
+      <FailureLine failure={failure} />
+      {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} />}
     </div>
   );
 }

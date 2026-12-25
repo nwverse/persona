@@ -6,6 +6,7 @@
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
+import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -167,6 +168,10 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const sessions = useMemo(() => full.sessions.filter((s) => s.machine_id === mid), [full.sessions, mid]);
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
+  const cloudBound = !!bindingOf(useCloudStore(), mid);
+  // once seen away, its cloud panel stays while this page is open, so a computer that came back shows its steps done
+  const [seenAway, setSeenAway] = useState(false);
+  if (m && !online && !seenAway) setSeenAway(true);
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -424,6 +429,11 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         <span className="inline-flex items-center gap-2 text-sm font-medium text-ink"><Icon name="archive" size={14} className="text-orange" />{alertLabel(disk)}</span>
         <Button tone="quiet" className="min-h-11" onClick={() => openUsageMap(mid)}>{t("machines-usagemap.reclaim_open")}</Button>
       </div>}
+
+      {/* a rented computer that is away: how to bring it back comes before its (unreadable) work */}
+      {work && seenAway && cloudBound && <Suspense fallback={null}>
+        <CloudSection mid={mid} machineName={m.name} heading={(title, right) => <Heading title={title} right={right} />} />
+      </Suspense>}
 
       {work && <>
         <PersonaSessionFilterChip key={`persona-filter-chip-${mid}`} machineID={mid} manager={m.manager} />

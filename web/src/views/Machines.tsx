@@ -515,8 +515,9 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         </div>
         {!m.online && !expectedDisconnect && !pending && !managerOffline && (
           /* host-owned offline machine reconnect control */
-          <Button tone="secondary" icon="retry" onClick={() => onReconnect(m.id)}>
-            {t("machines.reconnect")}
+          <Button tone="secondary" icon={cloud ? "power" : "retry"} onClick={() => (cloud ? onAlert(m.id, "offline") : onReconnect(m.id))} testId={cloud ? "cloud-bring-back" : undefined}>
+            {/* a rented computer may be powered off, where Reconnect alone does nothing: its sheet starts it */}
+            {cloud ? t("machines-cloud.bring_back") : t("machines.reconnect")}
           </Button>
         )}
       </div>
