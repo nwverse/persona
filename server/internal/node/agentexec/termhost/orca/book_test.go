@@ -201,3 +201,33 @@ func TestBookFlushConcurrentWritesStayValidAndKeepAllEntries(t *testing.T) {
 		}
 	}
 }
+
+// The chat behind a session: the one listed now, else the book's by the id it has or its agent's own session, the one
+// seen last of two.
+func TestChatOf(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chats.json")
+	now := time.Unix(1_700_000_000, 0)
+	b := OpenBook(path)
+	b.Note(Entry{Orca: "oc-old", Agent: "claude", Provider: "3029711c-1234-4678-90ab-cdef12345678"}, now)
+	b.Note(Entry{Orca: "oc-new", Agent: "claude", Provider: "3029711c-1234-4678-90ab-cdef12345678"}, now.Add(time.Hour))
+	b.Note(Entry{Orca: "oc-codex", Agent: "codex", Provider: "thread-1"}, now)
+	b.Flush(now, true)
+	listed := map[string]string{"oc-open": "persona-1", "oc-unnamed": ""}
+	for _, tc := range []struct {
+		want string
+		ids  []string
+	}{
+		{"oc-open", []string{"persona-1", ""}},
+		{"oc-new", []string{"3029711c-1234-4678-90ab-cdef12345678", ""}},
+		{"oc-codex", []string{"oc-codex"}},
+		{"oc-codex", []string{"codex-public-id", "thread-1"}},
+		{"", []string{"another-session", ""}},
+	} {
+		if got := ChatOf(listed, path, tc.ids...); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.ids, got, tc.want)
+		}
+	}
+	if got := ChatOf(nil, "", "persona-1"); got != "" {
+		t.Errorf("without a bridge or a book: %q", got)
+	}
+}

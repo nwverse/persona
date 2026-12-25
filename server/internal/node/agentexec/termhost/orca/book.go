@@ -184,6 +184,27 @@ func (b *Book) Entry(orca string) (Entry, bool) {
 	return Entry{}, false
 }
 
+// ChatOf is the Orca session id of the chat a Persona session is, "" when none is known: one the bridge lists now
+// (listed: Orca session id → Persona session id), else the one of the book at path seen last. ids are the session's id
+// and, where it has one, its agent's own: a chat no longer listed is found by its agent's session too, which is what its
+// transcript goes by then.
+func ChatOf(listed map[string]string, path string, ids ...string) string {
+	for orca, persona := range listed {
+		if persona != "" && slices.Contains(ids, persona) {
+			return orca
+		}
+	}
+	best := Entry{}
+	for _, e := range OpenBook(path).byOrca {
+		for _, id := range ids {
+			if id != "" && (e.Persona == id || e.Provider == id) && (e.Seen > best.Seen || e.Seen == best.Seen && e.Orca > best.Orca) {
+				best = *e
+			}
+		}
+	}
+	return best.Orca
+}
+
 // Flush writes the book when it changed, at most every few seconds (any time when force), keeping the BookMax chats
 // seen last. Disk writes are serialized through writeMu and staged through a unique 0600 temp file so concurrent
 // flushes cannot corrupt chats.json or reorder snapshots, and failed writes keep dirty set for retry.

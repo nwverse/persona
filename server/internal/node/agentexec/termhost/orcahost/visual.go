@@ -1,0 +1,179 @@
+package orcahost
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"html"
+	"strconv"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+// The HTML pages an agent shows in an Orca chat (docs/integrations/orca.md "Inline visuals"). A reply names one by its
+// bare file name (transcript.OrcaVisualFile). Orca alone reads the chat's folder: the node asks it for the page and the
+// page's pictures by the chat, and opens no path that a model wrote.
+const (
+	// visualPageMost is the most a page is served with, its pictures filled in: the limit every visualization has
+	// (secgate.MaxBytes; Orca takes pages of up to 512 KB).
+	visualPageMost = 1 << 20
+	// visualPictureMost is the longest data URL of one picture: more is not drawn in the web's card (IMAGE_BYTES_MOST).
+	visualPictureMost = 256 << 10
+	// visualPicturesMost pictures of a page are read, each of at most visualSourceMost bytes and all together
+	// visualSourcesMost (Orca's own limits).
+	visualPicturesMost = 32
+	visualSourceMost   = 8 << 20
+	visualSourcesMost  = 16 << 20
+	// visualRows are read back from an item's place in the journal to find it: rows written together share a sequence.
+	visualRows = 20
+)
+
+// orcaTheme gives the variables Orca offers its pages (--background, --chart-1…) Persona's values. Every client hands a
+// page its own colors, light or dark, as --p-*, so this is the only place that knows both names. One a client does not
+// give stays unset, and the page falls back to its own color. Primary is the ink: --p-accent-ink is the text on an accent
+// on the phones and an accent-colored text on the web. The charts take a client's chart colors where it gives them.
+var orcaTheme = "<style>:root{" + strings.Join([]string{
+	"--background:var(--p-surface)", "--foreground:var(--p-ink)",
+	"--card:var(--p-inset)", "--card-foreground:var(--p-ink)",
+	"--popover:var(--p-surface)", "--popover-foreground:var(--p-ink)",
+	"--primary:var(--p-ink)", "--primary-foreground:var(--p-surface)",
+	"--secondary:var(--p-inset)", "--secondary-foreground:var(--p-ink)",
+	"--muted:var(--p-inset)", "--muted-foreground:var(--p-ink-2)",
+	"--accent:var(--p-hover)", "--accent-foreground:var(--p-ink)",
+	"--destructive:var(--p-red)", "--destructive-foreground:var(--p-surface)",
+	"--border:var(--p-border-strong)", "--input:var(--p-border-strong)", "--ring:var(--p-accent)",
+	"--radius:var(--p-radius-control)", "--font-sans:var(--p-font-sans)", "--font-mono:var(--p-font-mono)",
+	"--chart-1:var(--p-chart-1,var(--p-accent))", "--chart-2:var(--p-chart-2,var(--p-orange))", "--chart-3:var(--p-chart-3,var(--p-green))",
+	"--chart-4:var(--p-chart-4,var(--p-ai))", "--chart-5:var(--p-chart-5,var(--p-red))",
+}, ";") + "}</style>"
+
+var (
+	// visualHeadRe is what may stand before a page's own content: a doctype, <html> and <head>, comments between them.
+	visualHeadRe = lazyre.New(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)*(?:<!doctype[^>]*>\s*)?(?:<!--.*?-->\s*)*` +
+		`(?:<html(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>\s*)?(?:<!--.*?-->\s*)*(?:<head(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)?`)
+	visualPictureRe = lazyre.New(`(?i)(<img\b[^>]*?\ssrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
+	// elsewhereRe: a picture that is no file of this computer: a web address, data: and the like (not C:\…, nor file:).
+	elsewhereRe = lazyre.New(`(?i)^(?://|[a-z][a-z0-9+.-]+:)`)
+)
+
+// ReadVisual is the page named file of Orca's chat, ready for a client's HTML sandbox: Persona's theme given to Orca's
+// variables, and the pictures of the chat's folder in the page. smaller draws a picture that is too large for that at a
+// given size. chat is "" for a session no Orca chat is behind. An error is an *rpc.Error: not_found, unsupported (an
+// Orca without the method), runtime_away (Orca is not running).
+func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func(*proto.Image, int) (*proto.Image, error)) (string, error) {
+	if chat == "" {
+		return "", visualGone("no Orca chat of this computer is behind the session")
+	}
+	page, err := c.Visual(ctx, chat, file)
+	var refused *orcart.Error
+	switch {
+	case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
+		return "", orcaUnsupported("agentSession.readVisual")
+	case errors.Is(err, orcart.ErrNotRunning):
+		return "", orcaWriteErr(err)
+	case errors.As(err, &refused):
+		return "", visualGone("Orca has no page " + strconv.Quote(file) + " in the chat: " + refused.Code)
+	case err != nil:
+		return "", err
+	case len(page)+len(orcaTheme) > visualPageMost:
+		return "", visualGone("the page is too large")
+	}
+	at := visualHeadRe.FindStringIndex(page)[1]
+	p := visualPictures{c: c, chat: chat, smaller: smaller, room: visualPageMost - len(page) - len(orcaTheme), left: visualSourcesMost}
+	return page[:at] + orcaTheme + p.fill(ctx, page[at:]), nil
+}
+
+func visualGone(why string) error { return &rpc.Error{Code: "not_found", Message: why} }
+
+// visualPictures fills the pictures of one page in.
+type visualPictures struct {
+	c       *Runtime
+	chat    string
+	smaller func(*proto.Image, int) (*proto.Image, error)
+	room    int // bytes the page may still grow
+	left    int // bytes of pictures still read
+}
+
+// fill is page with the source of each <img> that names a picture of the chat's folder replaced by the picture. One Orca
+// does not give, one that cannot be made small enough and one there is no room for keep their source, which no client
+// loads. CSS and scripts are left as they are.
+func (p *visualPictures) fill(ctx context.Context, page string) string {
+	var b strings.Builder
+	at := 0
+	read := map[string]string{}
+	for _, m := range visualPictureRe.FindAllStringSubmatchIndex(page, -1) {
+		src := html.UnescapeString(strings.TrimSpace(page[max(m[4], m[6], m[8]):max(m[5], m[7], m[9])]))
+		if src == "" || elsewhereRe.MatchString(src) && !strings.HasPrefix(strings.ToLower(src), "file:") {
+			continue
+		}
+		url, known := read[src]
+		if !known && len(read) < visualPicturesMost {
+			url = p.read(ctx, src)
+			read[src] = url
+		}
+		if url == "" || len(url) > p.room {
+			continue
+		}
+		p.room -= len(url)
+		b.WriteString(page[at:m[3]] + `"` + url + `"`)
+		at = m[1]
+	}
+	return b.String() + page[at:]
+}
+
+// read is the picture src as a data URL a client draws, "" when there is none.
+func (p *visualPictures) read(ctx context.Context, src string) string {
+	mime, data, err := p.c.VisualImage(ctx, p.chat, src, min(visualSourceMost, p.left))
+	if err != nil {
+		return ""
+	}
+	p.left -= len(data)
+	img := &proto.Image{Mime: mime, Data: base64.StdEncoding.EncodeToString(data)}
+	for _, size := range []int{0, 1024, 768, 512, 256} {
+		drawn := img
+		if size > 0 {
+			if drawn, err = p.smaller(img, size); err != nil {
+				return ""
+			}
+		}
+		url := "data:" + drawn.Mime + ";base64," + drawn.Data
+		switch drawn.Mime {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+			if len(url) <= visualPictureMost {
+				return url
+			}
+		}
+	}
+	return ""
+}
+
+// visualization answers session.visualization for an item read from the chat's journal: the page that item names.
+func (b *Bridge) visualization(ctx context.Context, orca, itemID string) (string, error) {
+	seq, _, _ := strings.Cut(itemID, "#")
+	n, err := strconv.ParseInt(seq, 10, 64)
+	if err != nil || n < 0 {
+		return "", visualGone("no visualization " + itemID)
+	}
+	head, err := b.c.Journal(ctx, orca, "tail", nil, 1)
+	if err != nil {
+		return "", orcaWriteErr(err)
+	}
+	page, err := b.c.Journal(ctx, orca, "before", &orcart.HistoryCursor{Epoch: head.Epoch, Sequence: n + 1}, visualRows)
+	if err != nil {
+		return "", orcaWriteErr(err)
+	}
+	for _, it := range orcaItems(page.Items) {
+		if it.ID != itemID || it.Visualization == nil {
+			continue
+		}
+		if file, ok := transcript.OrcaVisualFile(it.Visualization.Path); ok {
+			return ReadVisual(ctx, b.c, orca, file, b.local.PicturePreview)
+		}
+	}
+	return "", visualGone("no visualization " + itemID)
+}

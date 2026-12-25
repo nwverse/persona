@@ -99,6 +99,8 @@ type BridgeLocal interface {
 	ToolSummary(string, json.RawMessage) string
 	ReadonlyStartUnsupported() error
 	RealPath(string) string
+	// PicturePreview is a picture drawn again with its long side at most size (session.image's previews).
+	PicturePreview(img *proto.Image, size int) (*proto.Image, error)
 	LauncherModelLimit() int
 	StartPrefix() string
 	StartID(string) string
@@ -908,6 +910,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		ClientMsgID    string        `json:"client_msg_id"`
 		PermissionMode string        `json:"permission_mode"`
 		Effort         string        `json:"effort"`
+		ItemID         string        `json:"item_id"`
 		orcaItemsParams
 		orcaControlParams
 	}
@@ -932,6 +935,8 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	switch method {
 	case "session.items": // a chat whose content is not a transcript here, or a Claude chat's before its file is written
 		return b.items(ctx, orca, p.orcaItemsParams)
+	case "session.visualization": // a page a reply of the journal names; one of a transcript the node asks for (ReadVisual)
+		return b.visualization(ctx, orca, p.ItemID)
 	case "session.send":
 		if closed { // closed in Orca: opened there again first, so the message goes to the chat and not to a terminal
 			if err = b.reopen(ctx, orca); err != nil {
@@ -979,8 +984,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		}
 		err = b.seen(ctx, orca)
 	default:
-		// The words stay what they were; the hub words it by its reason (apierr's bridgeReasonKeys, #17057).
-		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
+		return nil, orcaUnsupported(method)
 	}
 	if err != nil {
 		return nil, orcaWriteErr(err)
@@ -1032,6 +1036,12 @@ func orcaChatErr(code, reason string, data *chatErrorData, detail string) *rpc.E
 		args["program"] = data.Program // the provider its words name (orca_chat_runtime_missing), as the hub's do
 	}
 	return &rpc.Error{Code: code, Message: i18n.T(i18n.Default, "rpc-errors."+reason, args), Data: raw}
+}
+
+// orcaUnsupported refuses what Orca, or this Orca, has no method for. The words stay what they were; the hub words it by
+// its reason (apierr's bridgeReasonKeys, #17057).
+func orcaUnsupported(method string) error {
+	return &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
 }
 
 // orcaWriteErr is a failed write in the user's words: Orca is not running, turned it down (nothing happened), or it is
