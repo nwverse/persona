@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,10 +25,11 @@ import (
 // settling is the managers of one conversation, on the real store and node: what they raise and tell of rewound messages. A message
 // "sup" and one after it are task supervision's, "rel" is another conversation's.
 type settling struct {
-	c    *computer
-	host *branchesHost
-	did  []string
-	keep bool // what becomes of a signal or a notice can be kept
+	c     *computer
+	host  *branchesHost
+	did   []string
+	looks logicalhistory.Host // what SettleRewinds runs on
+	keep  bool                // what becomes of a signal or a notice can be kept
 }
 
 func newSettling(t *testing.T) *settling {
@@ -48,6 +51,7 @@ func newSettling(t *testing.T) *settling {
 	}
 	c := newManagedComputer(t, lines)
 	s := &settling{c: c, host: &branchesHost{FakeBase: platformtest.NewBase(t), c: c}, keep: true}
+	s.looks = s.host
 	m := s.manager(s.host)
 	signal := func(slots ...string) map[string]json.RawMessage {
 		out := map[string]json.RawMessage{}
@@ -90,7 +94,7 @@ func (s *settling) settles(when string, ago time.Duration, want ...string) {
 		t.Fatal(err)
 	}
 	s.did = nil
-	s.manager(s.host).SettleRewinds(t.Context())
+	s.manager(s.looks).SettleRewinds(t.Context())
 	slices.Sort(s.did)
 	if !slices.Equal(s.did, want) {
 		t.Fatalf("%s: did %q, want %q", when, s.did, want)
@@ -162,26 +166,37 @@ func TestARewindThatLeavesTheRest(t *testing.T) {
 	s.settles("an earlier message that is not there", time.Minute, fmt.Sprintf(raised, "four"), fmt.Sprintf(raised, "one"))
 }
 
+// holding is the store while the computer holds messages to send them once more. A node that has them would be sending them meanwhile.
+type holding struct {
+	*branchesHost
+	held string
+}
+
+type holdingStore struct {
+	*db.DB
+	held string
+}
+
+func (h *holding) Store() platform.Store { return &holdingStore{h.c.store, h.held} }
+
+func (s *holdingStore) NodeSessionStop(ctx context.Context, m, id string) (db.NodeSession, bool, error) {
+	row, found, err := s.DB.NodeSessionStop(ctx, m, id)
+	row.RewindHeld = json.RawMessage(s.held)
+	return row, found, err
+}
+
 // A message the computer holds to send it once more is not gone, and a conversation that cannot be read says nothing about it.
 func TestAMessageThatGoesInAgainIsNotRaised(t *testing.T) {
 	s := newSettling(t)
 	if err := s.rewind(s.c.remote.(managed).d, "rel"); err != nil {
 		t.Fatal(err)
 	}
+	s.looks = &holding{s.host, `[{"id":"x","text":"please look","once_id":"relay-rel"},{"id":"y","text":"again","once_id":"relay-late"}]`}
+	s.settles("held", time.Minute)
+	s.looks = s.host
 	s.c.stop()
 	s.settles("the computer is off", time.Minute)
-	saved := s.c.saved()[conversation]
-	kept := saved.RewindHeld
-	saved.RewindHeld = json.RawMessage(`[{"id":"x","text":"please look","once_id":"relay-rel","refused":"later"},{"id":"y","text":"again","once_id":"relay-late","refused":"later"}]`)
-	if err := s.c.store.PutNodeSession(t.Context(), machine, conversation, saved); err != nil {
-		t.Fatal(err)
-	}
-	s.host.c.start()
+	s.c.start()
 	s.c.until("the computer to list the conversation", func() bool { return s.c.row().SessionID == conversation })
-	s.settles("held", time.Minute)
-	saved.RewindHeld = kept
-	if err := s.c.store.PutNodeSession(t.Context(), machine, conversation, saved); err != nil {
-		t.Fatal(err)
-	}
 	s.settles("no longer held", time.Minute, fmt.Sprintf(raised, "three"), fmt.Sprintf(raised, "two"), toldPeer)
 }

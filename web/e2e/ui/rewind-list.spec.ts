@@ -163,7 +163,7 @@ for (const v of [
     await page.keyboard.press("Enter");
     const confirm = page.locator("[data-rewind-confirm]");
     await expect(confirm.locator("[data-rewind-count]")).toHaveText("Removes 2 turns, this one included.");
-    await expect(confirm.locator("[data-rewind-delivered]")).toHaveText("That includes 1 task supervision message. Messages already delivered are not sent again.");
+    await expect(confirm.locator("[data-rewind-delivered]")).toHaveText("That includes 1 task supervision message. Nothing is sent again as it was. Tasks that still need attention are brought up once more, in short, and other chats see that their message was rewound.");
     await expect(confirm).toContainText("messages sent, task decisions and file changes stay");
     await shot(page, `confirm-${v.mode}`);
     await page.getByTestId("rewind-confirm").click();
