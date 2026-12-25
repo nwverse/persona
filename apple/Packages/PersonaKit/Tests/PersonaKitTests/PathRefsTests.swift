@@ -403,11 +403,21 @@ struct ProtectedRangesTests {
         #expect(paths("[a][n]\n\n[n]: /work/a.md\n[n]: /work/b.md") == ["/work/a.md"]) // the first counts
         #expect(paths("[n]: /work/a.md 'T'\n[m]: /work/b.md\n\n[a][n] [b][m]") == ["/work/a.md", "/work/b.md"])
         // No definition: words go before it in the paragraph, more after it, a code block, not defined at all.
-        for text in ["[a][n] 看\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md 和别的", "[a][n]\n\n```\n[n]: /work/a.md\n```", "[a][n]\n\n#标签\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md \"没写完", "[a][n]\n\n    [n]: /work/a.md", "[a][n]"] {
+        for text in ["[a][n] 看\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md 和别的", "[a][n]\n\n```\n[n]: /work/a.md\n```", "[a][n]\n\n#标签\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md \"没写完", "[a][]\n\n[ ]: /work/a.md", "[a][ ]\n\n[ ]: /work/a.md", "[a][n]\n\n    [n]: /work/a.md", "[a][n]"] {
             #expect(paths(text).isEmpty, "\(text)")
             let parsed = try AttributedString(markdown: text, options: .init(interpretedSyntax: .full))
             #expect(!parsed.runs.contains { $0.link != nil }, "\(text)")
         }
+    }
+
+    /// `!` right before a link makes it a picture: a path or a code span there stays as it was written.
+    @Test func nothingAfterAnExclamationMarkBecomesALink() {
+        for text in ["注意!src/a.ts 改了", "注意!/work/a.md", "注意!`/work/a.md`", "**注意!**`make` !`x`"] {
+            #expect(!PathMarkdown(text).linked { _ in true }.markdown.contains("!["), "\(text)")
+            #expect(!CodeCopyMarkdown.linked(text).contains("!["), "\(text)")
+        }
+        #expect(PathMarkdown("注意！src/a.ts，! src/b.ts").paths == ["src/a.ts", "src/b.ts"]) // a full-width one is no mark, nor one apart
+        #expect(CodeCopyMarkdown.linked("**注意!**`make`").contains("[`make`](persona-copy:make)"))
     }
 
     @Test func aWrittenLinksPathIsReadAsMarkdownDoes() {

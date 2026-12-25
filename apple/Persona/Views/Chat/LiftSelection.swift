@@ -157,20 +157,23 @@ private struct SelectableInLift: ViewModifier {
 
 #if os(iOS)
 extension LinkedMarkdown {
+    /// The view over the words is drawn again and again while they are selected: what does not change is worked out once (P4).
+    private static let mendedMemo = TextMemo<String>(limit: 8), pathsMemo = TextMemo<PathMarkdown>(limit: 64)
+
     /// A reply's text with its files as its rows draw them, for the text view over them: its bold beside Chinese punctuation mended
     /// first (`CJKEmphasis`), as the rows' is, or the two would not agree on which paths are links; a block's translation under it as
     /// it is, as its slot draws it.
     static func drawn(_ text: String, parts: [Int], model: AppModel?, scope: FileScope?) -> String {
         guard let scope else { return text }
-        let written = text.components(separatedBy: "\n"), mended = CJKEmphasis.apply(text)
+        let written = text.components(separatedBy: "\n"), mended = Self.mendedMemo(text) { CJKEmphasis.apply($0) }
         var lines = mended.components(separatedBy: "\n")
         if lines.count == written.count {
             for (n, line) in written.enumerated() where [ReplyTranslationText.translationLine, ReplyTranslationText.headingTranslationLine].contains(line.first) { lines[n] = line }
         }
         // Each part of a long answer by itself, as its row draws it.
-        let all = PathMarkdown(mended).nameable, starts = parts.filter { $0 > 0 && $0 < lines.count }
+        let all = Self.pathsMemo(mended) { PathMarkdown($0) }.nameable, starts = parts.filter { $0 > 0 && $0 < lines.count }
         return zip([0] + starts, starts + [lines.count]).map { from, to in
-            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = PathMarkdown(part)
+            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = Self.pathsMemo(part) { PathMarkdown($0) }
             let there = Self.linkable(paths, model: model, scope: scope)
             guard !there.isEmpty else { return part }
             let drawn = Self.settled(there, model: model, scope: scope, pin: nil)
