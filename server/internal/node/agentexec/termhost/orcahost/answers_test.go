@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -334,5 +336,80 @@ func TestOrcaModesOnlyOrcaChanges(t *testing.T) {
 	head(&orcart.Options{PermissionMode: "accept-edits", InteractionMode: "plan"})
 	if err := set("acceptEdits", ""); err != nil || sent() != "interactionMode default" {
 		t.Fatalf("leaving plan: %v", err)
+	}
+}
+
+// A card to read keeps both the chat row (even with an Orca activity read mark) and the bot's row in needs_you while
+// Orca waits, and both let go as soon as the request is answered in Orca.
+func TestOrcaCardToReadKeepsChatAndBotWaitingUntilAnsweredInOrca(t *testing.T) {
+	// 1. Chat row with activity marks: a blocked chat stays StatusBlocked even when Orca marks the pane read.
+	o := onlyInOrca(t)
+	o.Fake.SetStatus(map[string]any{"capabilities": orcaisotest.QueueCaps})
+	o.ReadInOrca(true)
+	o.Set("blocked", aBashRequest)
+	h := runCards(t, o)
+	ix := h.card(1)
+	if !ix.AnsweredElsewhere() {
+		t.Fatalf("want card to read, got %+v", ix)
+	}
+	h.eventually("blocked chat row", func() bool {
+		r := h.row(orcaisotest.ChatID)
+		return r != nil && r.Status == proto.StatusBlocked
+	})
+	o.Set("done", "[]")
+	h.eventually("card withdrawn and chat idle after Orca answer", func() bool {
+		r := h.row(orcaisotest.ChatID)
+		return h.takenBack(ix.ID) && r != nil && r.Status == proto.StatusIdle
+	})
+
+	// 2. Bot's row (BotRoster + agents.RowOfBot): blocked Home Chat makes the bot needs_you, even with 0 bot items,
+	// and leaves needs_you once the chat resumes working/done after answering in Orca.
+	bots := orcaisotest.NewBots(t)
+	bots.Set(func(b *orcaisotest.Bots) { b.Status, b.Question = "done", "" })
+	setHomeState := func(state string) {
+		bots.Fake.SetWorktrees(map[string]any{
+			"worktreeId": "repo::" + orcaisotest.BotFolder, "path": orcaisotest.BotFolder, "hostId": "local",
+			"agents": []any{map[string]any{
+				"paneKey": "structured-agent-session-" + orcaisotest.BotHome + ":aa", "agentType": "claude",
+				"state": state, "mainAgent": map[string]any{"state": state}, "updatedAt": 1795756239000,
+			}},
+		})
+	}
+	var roster BotRoster
+	client := &orcart.Client{MetaPath: bots.Fake.MetaPath}
+	sessions := map[string]string{orcaisotest.BotHome: "persona-home"}
+
+	botStatus := func(b proto.OrcaBot) proto.BotStatus {
+		reg := agents.NewBotRegistry(nil, nil)
+		reg.UseLookup(func(machineID, botID string) (agents.BotRow, bool) {
+			return agents.RowOfBot(wireids.MachineID(machineID), "Box", b, true), true
+		})
+		src, err := reg.Source(agents.DiscoveredBot("box", string(b.BotID), b.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := src.Sessions(t.Context())
+		if err != nil || len(list) != 1 || list[0].Bot == nil {
+			t.Fatalf("bot sessions = %+v, %v", list, err)
+		}
+		return list[0].Bot.Status
+	}
+
+	setHomeState("blocked")
+	got, err := roster.Read(t.Context(), client, sessions, nil)
+	if err != nil || len(got.Bots) != 1 {
+		t.Fatalf("blocked roster = %+v, %v", got, err)
+	}
+	if st := botStatus(got.Bots[0]); got.Bots[0].State != proto.StatusBlocked || st != proto.BotNeedsYou {
+		t.Fatalf("blocked bot row: state=%q botStatus=%q, want needs_you", got.Bots[0].State, st)
+	}
+
+	setHomeState("working")
+	got, err = roster.Read(t.Context(), client, sessions, nil)
+	if err != nil || len(got.Bots) != 1 {
+		t.Fatalf("working roster = %+v, %v", got, err)
+	}
+	if st := botStatus(got.Bots[0]); st != proto.BotWorking {
+		t.Fatalf("working bot row: botStatus=%q, want working", st)
 	}
 }
