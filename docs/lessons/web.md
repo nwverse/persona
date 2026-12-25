@@ -2577,4 +2577,7 @@ was not on the list, so the copy stayed at the moment before a turn ended, and e
 the fields the chat reads, and leave kinds and optional fields open: the live chat already draws such items. A page the
 conversation has long moved past (`feedCacheOutdated`) also waits for the newest one, up to 5 seconds, instead of being
 painted first. Whenever it is shown, offline too, it says when it is from, until the newest page is read or a catch-up's last
-frame (no `more_after`, no `batch_more`, no hole) has joined on.
+frame (no `more_after`, no `batch_more`, no hole) has joined on. An update of the last item is a frame too and says nothing
+about what follows it, so the time also stays while missing items are owed or a read is on its way. Clear the time when the
+newest page comes in instead of hiding it: a later rewrite would show it again. A page held back still gets the older
+history from IndexedDB, or a reader without the hub has nothing to scroll through.
