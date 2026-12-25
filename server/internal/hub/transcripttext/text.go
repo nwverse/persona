@@ -80,6 +80,8 @@ func localizedItem(l i18n.Lang, it proto.Item) (proto.Item, bool) {
 	case it.Kind == proto.KindText && it.Role == "user" && it.From != "":
 		set(&it.From, fromName(l, it.From))
 		set(&it.Text, teammateText(l, it.Text))
+	case it.Kind == proto.KindText && it.Role == "assistant" && it.CodexHeartbeatQuiet && it.Text == transcript.OrcaQuietText:
+		set(&it.Text, T(l, "quiet_end"))
 	case it.Kind == proto.KindText && it.Role == "assistant" && it.CodexHeartbeatQuiet:
 		set(&it.Text, T(l, "codex_heartbeat_quiet"))
 	case it.Kind == proto.KindText && it.Role == "assistant" && strings.Contains(it.Text, codexNewChatLink):

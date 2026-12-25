@@ -50,17 +50,21 @@ export function revealSidebarRow(el: HTMLElement): "visible" | "scrolled" | "cli
     if (b.height <= 0) return "none";
     // A row under the pinned Persona row (#5581) or a sticky group heading is obscured, not fully visible.
     const pinned = p.querySelector<HTMLElement>(":scope > [data-sidebar-sticky]");
-    let top = pinned && !pinned.contains(el) ? pinned.getBoundingClientRect().bottom : b.top;
+    const start = pinned && !pinned.contains(el) ? pinned.getBoundingClientRect().bottom : b.top;
+    let covered = start, headings = 0;
     for (let group = el.closest("[data-sidebar-group]"); group; group = group.parentElement?.closest("[data-sidebar-group]") ?? null) {
       const heading = group.querySelector<HTMLElement>(":scope > [data-sidebar-group-heading]");
-      if (heading && !heading.contains(el)) top = Math.max(top, heading.getBoundingClientRect().bottom);
+      if (!heading || heading.contains(el)) continue;
+      const h = heading.getBoundingClientRect();
+      covered = Math.max(covered, h.bottom);
+      headings += h.height;
     }
-    // Keep top bounded inside the scroller so degenerate geometry never inverts the visible band.
-    top = Math.min(Math.max(top, b.top), b.bottom);
-    if (r.top >= top && r.bottom <= b.bottom) return "visible";
-    const visibleHeight = Math.max(0, b.bottom - top);
-    const visibleCenter = top + visibleHeight / 2;
-    let delta = r.top + r.height / 2 - visibleCenter;
+    if (r.top >= covered && r.bottom <= b.bottom) return "visible";
+    // The row goes to the middle of the space below its headings. That space starts where they stick, each below the one
+    // around it, not where they are now: a heading past the list's lower edge left none, and its first row went to that
+    // edge, just out of view (#41518). Keep top bounded inside the scroller so degenerate geometry never inverts the band.
+    const top = Math.min(start + headings, b.bottom);
+    let delta = r.top + r.height / 2 - (top + b.bottom) / 2;
     // If centering would tuck the top edge under a sticky heading (e.g. very short viewport), align its top below `top`.
     if (r.top - delta < top) delta = r.top - top;
     p.scrollTop += delta;

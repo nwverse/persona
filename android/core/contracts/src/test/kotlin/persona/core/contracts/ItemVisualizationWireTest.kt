@@ -19,6 +19,12 @@ class ItemVisualizationWireTest {
         assertEquals(orca, JsonCodec.decodeFromString<Item>(JsonCodec.encodeToString(orca)))
     }
 
+    /** The room a page was made for is one of a few; a value from a newer hub is none of them. */
+    @Test fun aPagesModeIsKnownOrUnknown() {
+        fun mode(field: String) = item("""{"path":"a.html"$field}""").visualization?.mode
+        assertEquals(listOf("regular", "wide", "unknown", "regular"), listOf(mode(""), mode(""","mode":"wide""""), mode(""","mode":"tall""""), mode(""","mode":7""")))
+    }
+
     @Test fun otherItemsHaveNone() {
         assertNull(JsonCodec.decodeFromString<Item>("""{"id":"a1#0","kind":"text","text":"Hi"}""").visualization)
     }

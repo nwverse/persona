@@ -359,7 +359,7 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
   onRegister?: (l: LauncherView) => void;
 }) {
   const machines = useStore((s) => s.machines);
-  const unifiedTier = useStore((s) => s.assistant?.permission_tier);
+  const unifiedTier = useStore((s) => s.assistant?.permission_tier_explicit ? s.assistant.permission_tier : undefined);
   const unifiedManager = useStore((s) => s.assistant?.manager);
   const more = useMenu();
   const [l, setL] = useState<LauncherView | null>(null);

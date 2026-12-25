@@ -56,14 +56,17 @@ type Delivery struct {
 }
 
 // Delivery rejects unready snapshots on a replacement connection so retained
-// pre-reconnect rows never clear the Hub's unknown states. A live partial
-// snapshot still delivers as a non-pruning whole list on a replacement
-// connection so healthy runtimes and new sessions keep syncing, while leaving
-// full convergence pending until a complete snapshot arrives.
-func (h *History) Delivery(machine string, generation *byte, readiness Readiness, segments map[string]*byte) (Delivery, bool) {
+// pre-reconnect rows never clear the Hub's unknown states. When allowIncomplete
+// is true (the Hub advertised IncompleteSessions), a live partial snapshot
+// still delivers as a non-pruning whole list on a replacement connection so
+// healthy runtimes and new sessions keep syncing, while leaving full
+// convergence pending until a complete snapshot arrives. When allowIncomplete
+// is false (an older Hub that replaces its whole list on EventFleetSessions),
+// partial replacement snapshots are rejected and Incomplete is never sent.
+func (h *History) Delivery(machine string, generation *byte, readiness Readiness, segments map[string]*byte, allowIncomplete bool) (Delivery, bool) {
 	prior, published := h.sources[machine]
 	changed := published && prior.generation != generation
-	if changed && !readiness.listed {
+	if changed && (!readiness.listed || (!allowIncomplete && !readiness.complete)) {
 		return Delivery{}, false
 	}
 	// Logical roots can remain on the same connection (or have none)
@@ -76,14 +79,19 @@ func (h *History) Delivery(machine string, generation *byte, readiness Readiness
 			break
 		}
 	}
-	nextComplete := readiness.complete
-	nextIncomplete := readiness.listed && !readiness.complete
-	if !changed && published && !readiness.listed {
-		// Same connection became unready/offline: retain its last wire
-		// completeness so an unchanged retained snapshot stays suppressed
-		// instead of overwriting Hub's unknown states.
-		nextComplete = prior.complete
-		nextIncomplete = prior.incomplete
+	var nextComplete, nextIncomplete bool
+	if allowIncomplete {
+		nextComplete = readiness.complete
+		nextIncomplete = readiness.listed && !readiness.complete
+		if !changed && published && !readiness.listed {
+			// Same connection became unready/offline: retain its last wire
+			// completeness so an unchanged retained snapshot stays suppressed
+			// instead of overwriting Hub's unknown states.
+			nextComplete = prior.complete
+			nextIncomplete = prior.incomplete
+		}
+	} else {
+		nextComplete = readiness.complete || prior.complete
 	}
 	next := source{
 		generation: generation,
@@ -95,8 +103,8 @@ func (h *History) Delivery(machine string, generation *byte, readiness Readiness
 }
 
 // DeliveryState is Delivery with raw listed/complete flags from a snapshot read.
-func (h *History) DeliveryState(machine string, generation *byte, listed, complete bool, segments map[string]*byte) (Delivery, bool) {
-	return h.Delivery(machine, generation, SourceReadiness(listed, complete), segments)
+func (h *History) DeliveryState(machine string, generation *byte, listed, complete bool, segments map[string]*byte, allowIncomplete bool) (Delivery, bool) {
+	return h.Delivery(machine, generation, SourceReadiness(listed, complete), segments, allowIncomplete)
 }
 
 // Incomplete reports whether this delivery must be sent with Incomplete: true

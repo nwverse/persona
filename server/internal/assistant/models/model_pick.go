@@ -1643,6 +1643,51 @@ func (c *Component) ResetConversationPick(ctx context.Context, id string) error 
 	return nil
 }
 
+// pruneRemovedLauncherPicks drops persisted conversation picks (and matching pick pins / direction pins) whose
+// launcher matches match. Called after a managed launcher or channel is deleted, or after discovered opt-in disables
+// a launcher, so existing conversations do not remain stuck on launcher_missing.
+func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(machine, launcher string) bool) int {
+	if c.host.Store() == nil || match == nil {
+		return 0
+	}
+	b := &c.modelPicks
+	b.mu.Lock()
+	if !c.modelPicksLocked(ctx) {
+		b.mu.Unlock()
+		return 0
+	}
+	picks := maps.Clone(b.m)
+	b.mu.Unlock()
+	if _, hasLogical := c.host.Store().(interface {
+		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
+	}); hasLogical && c.host.StoreInstalled() {
+		if rows, _, err := c.host.LogicalIndex(); err == nil {
+			for _, lc := range rows {
+				if lc.Deleted {
+					continue
+				}
+				if a, ok := lc.Active(); ok && a.Ordinal > 1 {
+					route := lc.Route(a.ID)
+					picks[lc.SessionID] = ModelPick{MachineID: lc.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Source: assistantwire.ModelPickSourceSwitch, Runtime: route.Runtime, Channel: route.Channel}
+				}
+			}
+		}
+	}
+	pruned := 0
+	for sid, p := range picks {
+		if p.Launcher == "" || proto.IsExternalLauncher(p.Launcher) || !match(p.MachineID, p.Launcher) {
+			continue
+		}
+		if err := c.ResetConversationPick(WithPickMachine(ctx, p.MachineID), sid); err != nil {
+			c.host.Logf("prune stale model pick (%s/%s on %s): %v", p.MachineID, textfmt.Short(sid), p.Launcher, err)
+			continue
+		}
+		pruned++
+	}
+	c.pruneDirectionPinsForLauncher(ctx, match)
+	return pruned
+}
+
 // editPick keeps PUT replacement semantics for old clients. A field edit may
 // include a full fallback for an older server; never replay its stale sibling.
 func (c *Component) editPick(ctx context.Context, sid, machine, change string, in proto.ModelPick, lang i18n.Lang) (ModelPick, error) {
@@ -1725,6 +1770,10 @@ func (c *Component) InheritSendModel(ctx context.Context, machine string, def *D
 	if followsSetting && !c.DefaultLeavesProfile(ctx, machine, def, row.Launcher) {
 		return "", false, nil
 	}
+	if !followsSetting && !handedOff && row.Launcher != "" && !proto.IsExternalLauncher(row.Launcher) &&
+		c.sideRowLauncherGone(ctx, machine, def, row) {
+		return "", false, nil
+	}
 	if row.Launcher != "" {
 		p["launcher"] = row.Launcher
 	} else if handedOff {
@@ -1742,6 +1791,44 @@ func (c *Component) InheritSendModel(ctx context.Context, machine string, def *D
 		}
 	}
 	return row.Launcher, false, nil
+}
+
+// sideRowLauncherGone reports whether a non-default-following side conversation's last launcher is confirmed gone
+// from machine and the purpose default can safely continue the same agent kind in place without leaving an active
+// managed private profile or crossing a runtime adapter boundary.
+func (c *Component) sideRowLauncherGone(ctx context.Context, machine string, def *Default, row proto.Session) bool {
+	if def == nil || row.Launcher == "" || row.Launcher == "claude" || proto.IsExternalLauncher(row.Launcher) {
+		return false
+	}
+	if _, managed := c.ManagedOn(ctx, machine, row.Launcher); managed {
+		return false // still configured as a managed launcher (out-of-scope or own-service stays an explicit refusal)
+	}
+	if fit, _ := c.MainChatFit(ctx, machine, row.Launcher); fit != MainChatGone {
+		return false
+	}
+	b, err := def.resolve(ctx)
+	if err != nil {
+		return false
+	}
+	target, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || target == "" || target == row.Launcher || proto.IsExternalLauncher(target) {
+		return false
+	}
+	if c.LauncherRuntimeSource(ctx, machine, target) != "" {
+		return false
+	}
+	convKind := AssistantKind(row.Agent)
+	if convKind == "" {
+		convKind = "claude"
+	}
+	targetKind := AssistantKind(c.LauncherAgent(ctx, machine, target))
+	if targetKind == "" || targetKind != convKind {
+		return false
+	}
+	if c.DefaultLeavesProfile(ctx, machine, def, row.Launcher) {
+		return false
+	}
+	return c.host.LogicalAdapterPick(ctx, machine, row, target) == nil
 }
 
 // sessionPick is the common baseline for the first field edit and a follow-up

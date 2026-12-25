@@ -144,11 +144,25 @@ func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	case journalwire.RoleUser:
 		w.userWords(body, block.Text)
 	case journalwire.RoleAssistant:
-		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: block.Text})
+		w.reply(block.Text)
 	case journalwire.RoleReasoning:
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: block.Text})
 	case journalwire.RoleSystem:
 		w.said(block.Text, block.Tone)
+	}
+}
+
+// reply is what the agent said, and after its words the pages it shows in them (visual.go). A page has the number after the
+// one before it and the words the first, also while a reply that begins with a page has none yet.
+func (w *itemWriter) reply(text string) {
+	words, pages := transcript.OrcaVisuals(text)
+	if words == "" {
+		w.n++
+	} else {
+		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: words})
+	}
+	for _, page := range pages {
+		w.add(proto.Item{Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: page.Path, Title: page.Title}})
 	}
 }
 
