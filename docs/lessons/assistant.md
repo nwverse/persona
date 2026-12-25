@@ -620,6 +620,10 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
   CLAUDE.md each process started with and resumes the conversation in a fresh process on the next idle message once it
   changed (`instructionsStale`). For "the new prompt has no effect" look first at the CLAUDE.md's modification time in
   the assistant's directory on its machine and at `wrote the CLAUDE.md` in the hub's log.
+  That check covered the assistant's own machine alone, so a direction's lead on another computer kept the old About me
+  until someone started a conversation there (#41459). A loop that keeps a file current has to cover every computer
+  where a conversation reads it: the check now includes the online computers with an unarchived conversation in the
+  assistant's directory (`refreshInstructions`, `instprep.Refresh`).
 - **What is handed out only once must not be dropped by a shortcut** (#4256). `plugins.assistant` gives a machine a
   skill's files once and counts them as sent when it answers, but the minute refresh asked for them before deciding that
   an unchanged CLAUDE.md needed no `assistant.prepare`, and dropped them: after an upgrade that changed only a skill, the

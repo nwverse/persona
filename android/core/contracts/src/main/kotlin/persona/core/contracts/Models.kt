@@ -1302,7 +1302,7 @@ data class Item(
     @SerialName("seq") val seq: Int = 0,
     @WireTime @SerialName("ts") val ts: String? = null,
     @SerialName("role") val role: String = "",
-    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "unknown")
+    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "visualization", "unknown")
     @SerialName("kind") val kind: String = "unknown",
     @SerialName("text") val text: String? = null,
     @SerialName("tool_use_id") val toolUseId: String? = null,
@@ -1374,7 +1374,24 @@ data class Item(
     @SerialName("branch_group") val branchGroup: BranchGroup? = null,
     /** Durable-copy completeness marker for an oversized/truncated history row (#36137); absent when complete. */
     @SerialName("stored") val stored: StoredItem? = null,
+    /** On a `visualization` item: the HTML page the reply shows there. */
+    val visualization: Visualization? = null,
 )
+
+/** The `client_hello` / `X-Persona-Features` feature that says this app draws a reply's HTML pages ([Visualization]). */
+const val VisualizationsFeature = "visualizations"
+
+/**
+ * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
+ * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
+ */
+@Serializable
+data class Visualization(val path: String = "", val mode: String? = null, val title: String? = null) {
+    /** What the page is called: its title on one line, else its file name. */
+    val name: String get() = title.orEmpty().trim().replace(blankRuns, " ").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
+}
+
+private val blankRuns = Regex("\\s+")
 
 /**
  * Wire `proto.StoredItem`: [complete] is false when the persisted row is truncated, so its arguments cannot prove an

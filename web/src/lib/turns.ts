@@ -480,6 +480,14 @@ export function withoutOldest(items: Item[], start: number): Item[] {
   return rest;
 }
 
+/** What of a catch-up (`batch`) joins the loaded rows. It can bring a line from before them again, written again where it
+ *  stands (a command that ran for long and has ended, #41364). While older pages are not loaded (`more`) the page it is on
+ *  brings it: in front of the rows it would be what the next older page starts before, and the lines between would never
+ *  load. */
+export function fromLoaded(rows: readonly Item[], more: boolean, batch: Item[]): Item[] {
+  return more && rows.length ? batch.filter((it) => it.seq >= rows[0].seq) : batch;
+}
+
 /** `it` with what the item it replaces was marked with. */
 function carryOver(old: Item | undefined, it: Item): Item {
   let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;

@@ -1,6 +1,9 @@
 package assistant
 
 import (
+	"bytes"
+	"io"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -109,5 +112,48 @@ func TestStartFailureRedactsWithoutConversationID(t *testing.T) {
 	// the redactor still receives and masks the raw tail.
 	if !strings.Contains(proc.redactInput, startFailureToken) {
 		t.Fatalf("redactor should receive the raw tail for masking: %q", proc.redactInput)
+	}
+}
+
+type watchStderrProc struct {
+	StartProc
+
+	id       string
+	launcher string
+	born     time.Time
+	tail     []string
+}
+
+func (p *watchStderrProc) ID() string                    { return p.id }
+func (p *watchStderrProc) Launcher() string              { return p.launcher }
+func (p *watchStderrProc) Born() time.Time               { return p.born }
+func (p *watchStderrProc) StderrDone() <-chan struct{}   { return nil }
+func (p *watchStderrProc) RedactSecrets(s string) string { return s }
+func (p *watchStderrProc) StripANSI(s string) string     { return s }
+func (p *watchStderrProc) TailLimit() int                { return 5 }
+func (p *watchStderrProc) SetStderrTail(lines []string)  { p.tail = append([]string(nil), lines...) }
+func (p *watchStderrProc) StopReason() string            { return "" }
+func (p *watchStderrProc) EarlyExit() time.Duration      { return 30 * time.Second }
+
+func TestAnAssistantThatDoesNotStartSaysWhy(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New(&buf, "", 0)
+	const id = "0c000000-0000-4000-8000-000000000021"
+	lines := "Welcome\nopen terminal failed: not a terminal\n"
+	WatchStderr(&watchStderrProc{id: id, launcher: "claude", born: time.Now()}, logger, io.NopCloser(strings.NewReader(lines)))
+	if out := buf.String(); !strings.Contains(out, "assistant 0c000000: claude exited") || !strings.Contains(out, "Welcome | open terminal failed: not a terminal") {
+		t.Fatalf("log: %q", out)
+	}
+
+	buf.Reset()
+	WatchStderr(&watchStderrProc{id: id, launcher: "claude", born: time.Now().Add(-time.Hour)}, logger, io.NopCloser(strings.NewReader("bye\nAPI Error: overloaded\n")))
+	if out := buf.String(); out != "assistant 0c000000: API Error: overloaded\n" {
+		t.Fatalf("log: %q", out)
+	}
+
+	buf.Reset()
+	WatchStderr(&watchStderrProc{id: id, launcher: "claude", born: time.Now()}, logger, io.NopCloser(strings.NewReader("")))
+	if buf.Len() != 0 {
+		t.Fatalf("log: %q", buf.String())
 	}
 }
