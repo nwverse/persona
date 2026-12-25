@@ -539,7 +539,8 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 // Answer picks a turn's answer out of its items: every text the assistant wrote after the last message it was given
 // (a message taken mid-turn) or notice, in order, but the passing lines said right before a tool call
 // (transcript.AnswerParts, the rule the push body follows); without any after those, its last text. A report written
-// before a tool call is part of the answer, not only the words after the last call.
+// before a tool call is part of the answer, not only the words after the last call. A turn that ended with nothing to say
+// (CodexHeartbeatQuiet) has none, whatever it wrote on the way.
 func Answer(items []proto.Item) []proto.Item {
 	var texts []proto.Item
 	var parts []transcript.AnswerPart
@@ -550,6 +551,8 @@ func Answer(items []proto.Item) []proto.Item {
 	var last *proto.Item
 	for i, it := range items {
 		switch {
+		case it.CodexHeartbeatQuiet:
+			last, texts, parts, placeholderMarks = nil, nil, nil, map[int]bool{}
 		case it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "":
 			last = &items[i]
 			texts = append(texts, it)

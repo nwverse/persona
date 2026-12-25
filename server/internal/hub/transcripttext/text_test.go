@@ -114,6 +114,26 @@ func TestLocalizedCodexHeartbeatAnswer(t *testing.T) {
 	}
 }
 
+// The quiet end of a turn in an Orca chat, as the node reads it, says the same thing in the app's language; zh-Hans is
+// what the node writes. The words themselves, said by an Agent, stay as written.
+func TestLocalizedQuietEnd(t *testing.T) {
+	line := `{"type":"assistant","entrypoint":"orca","uuid":"a1","message":{"id":"m1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"NO_REPLY"}]}}`
+	items := transcript.ParseLine(1, []byte(line), &transcript.Meta{})
+	if len(items) != 1 || !items[0].CodexHeartbeatQuiet {
+		t.Fatalf("the node's items: %+v", items)
+	}
+	said := proto.Item{Kind: proto.KindText, Role: "assistant", Text: items[0].Text}
+	for lang, want := range map[i18n.Lang]string{i18n.En: "Nothing to report.", i18n.ZhHans: "没有新情况", i18n.Ja: "特に報告はありません"} {
+		got := Items(lang, []proto.Item{items[0], said})
+		if got[0].Text != want || T(lang, "quiet_end") != want {
+			t.Errorf("%s: %q, want %q", lang, got[0].Text, want)
+		}
+		if got[1].Text != said.Text {
+			t.Errorf("%s: an Agent's own words became %q", lang, got[1].Text)
+		}
+	}
+}
+
 // Every heading the node writes for a task note (transcript/tasknote.go noteText) is one the hub knows: its zh-Hans
 // text is the node's, word for word, so en and ja get theirs instead of the node's Chinese.
 func TestTaskNoteHeadsMatchTheNode(t *testing.T) {

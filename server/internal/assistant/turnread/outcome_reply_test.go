@@ -41,3 +41,35 @@ func TestOutcomeReplySkipsLeadIn(t *testing.T) {
 		}
 	}
 }
+
+// A turn that ended with nothing to say has no answer, whatever the agent wrote on the way: what it answered in the turn
+// before stands.
+func TestQuietTurnHasNoReply(t *testing.T) {
+	said := func(text string, quiet bool) proto.Item {
+		return proto.Item{Kind: proto.KindText, Role: "assistant", Text: text, CodexHeartbeatQuiet: quiet}
+	}
+	ask := proto.Item{Kind: proto.KindText, Role: "user", Text: "Check the inbox."}
+	report := []proto.Item{ask, said("All merged.", false)}
+	quiet := []proto.Item{ask, said("Three new mails.", false), {Kind: proto.KindToolUse, Role: "assistant"}, said("Nothing to report.", true)}
+	if !turnread.Quiet(quiet) || turnread.Quiet(report) || turnread.Quiet(nil) {
+		t.Fatal("which turn was quiet")
+	}
+	if got, reply := turnread.Exchange(quiet); got != ask.Text || reply != "" || turnread.ReplyItem(quiet).Text != "" {
+		t.Fatalf("a quiet turn answered %q", reply)
+	}
+	if reply, leadIn := turnread.OutcomeReply(quiet); reply != "" || leadIn {
+		t.Fatalf("a quiet turn came to %q, %v", reply, leadIn)
+	}
+	if turnread.Silent(quiet) {
+		t.Fatal("a quiet turn is no failed one")
+	}
+	if before, turn := turnread.Answering(report, quiet); len(before) != 0 || turnread.ReplyItem(turn).Text != "All merged." {
+		t.Fatalf("the answer after a quiet turn: %+v", turn)
+	}
+	if before, turn := turnread.Answering(quiet, report); len(before) != len(quiet) || turnread.ReplyItem(turn).Text != "All merged." {
+		t.Fatalf("the answer after an ordinary turn: %+v", turn)
+	}
+	if _, turn := turnread.Answering(nil, quiet); !turnread.Quiet(turn) {
+		t.Fatal("a quiet turn with none before it")
+	}
+}
