@@ -593,22 +593,21 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     }
     const recent = (sent: { at: number }) => at - sent.at <= CLAIM_WINDOW_MS + 1_000;
     // A restart forgets lately. The receipts keep the last minute: a message sent soon after it needs them.
-    const mark = `sent ${digest(words)} `, receipts = (journal.state(rawId)?.receipts ?? []).filter(({ onceId }) =>
-      !onceId?.startsWith("sent ") || recent(JSON.parse(onceId.slice(mark.length))));
+    const said = digest(words), notes: { of: string; at: number; images: number }[] = [];
+    const receipts = (journal.state(rawId)?.receipts ?? []).filter(({ onceId = "" }) => {
+      const [kind, of, at, images] = onceId.split(" ") as [string, string, string, string], note = { of, at: +at, images: +images };
+      return kind !== "sent" || recent(note) && notes.push(note);
+    });
     lately = lately.filter(sent => recent(sent) || sent.running());
     if (input?.dispatch) {
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
-      const noted = same.map(sent => sent.at);
-      for (const { onceId } of receipts) {
-        const sent = onceId?.startsWith(mark) && JSON.parse(onceId.slice(mark.length)) as OtherSend;
-        if (sent && !noted.includes(sent.at)) same.push(sent);
-      }
-      add(input, same);
+      const known = same.map(sent => sent.at);
+      add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]);
     }
     lately.push({ rawId, words, at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
-    try { journal.remark(rawId, markers, [...receipts, { onceId: mark + JSON.stringify({ at, images: images.length }) }]); } catch {}
+    try { journal.remark(rawId, markers, [...receipts, { onceId: `sent ${said} ${at} ${images.length}` }]); } catch {}
   }
   const verifiedMedia = new WeakMap<NativeStep, VerifiedMediaEntry>();
   const verifiedMediaByKey = new Map<string, string[] | null>();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -869,6 +869,16 @@ test('a message queued after a restart is not confirmed by the same words sent d
     assert.equal(next.lookup(SESSION, 'later'), found ? 'confirmed' : 'uncertain', what)
     t.mock.timers.reset()
   }
+})
+
+test('a branch that brings a copy of another conversation\'s queue has none of its own', t => {
+  const { dir, q, queue, restarted } = lostMessage(t), branch = '99999999-9999-4999-8999-999999999999'
+  queue('one', 1, 10)
+  cpSync(join(dir, 'brain', SESSION), join(dir, 'brain', branch), { recursive: true })
+  const next = restarted(), input = { text: 'Go on here', images: [], clientMsgId: 'here' }
+  assert.deepEqual([next.restore(branch), next.unavailable(branch)], [[], false])
+  next.replace(branch, [], [input])
+  assert.deepEqual([restarted().restore(branch), q.lookup(SESSION, 'one'), restarted().restore(SESSION).length], [[input], 'uncertain', 1])
 })
 
 test('the notes of what went out stay few and push no real receipt out', async t => {

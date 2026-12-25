@@ -117,7 +117,8 @@ function kcRun(
   });
 }
 
-async function kcDates(
+/** The item's dates, read without its secret: a cheap check of whether the item was written at all. */
+export async function kcDates(
   opts: KeychainCommandOptions = {},
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>,
 ): Promise<[string | null, string?, string?]> {
@@ -140,11 +141,6 @@ async function kcDates(
     }
   }
   return ["keychain:none"];
-}
-
-// The item's dates, read without its secret: a cheap check of whether the item was written at all.
-export async function keychainStamp(options?: KeychainCommandOptions): Promise<string | null> {
-  return (await kcDates(options))[0];
 }
 
 const hasResolvedIdentity = (stamp: string | undefined): stamp is string =>

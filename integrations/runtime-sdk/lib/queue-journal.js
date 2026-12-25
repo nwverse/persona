@@ -37,7 +37,8 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     if (sessions.has(id)) return sessions.get(id).inputs
     try {
       const data = read(id, MAX_BYTES)
-      if (data === undefined) return []
+      // A branch can bring along a copy of the queue of the conversation that it came from.
+      if (data === undefined || data?.owner === owner && typeof data.id === 'string' && data.id !== id) return []
       const { receipts, onceReceipts = [] } = data
       if (data.version !== 1 || data.owner !== owner || data.id !== id ||
           !Array.isArray(data.inputs) || !data.inputs.every(validInput) ||

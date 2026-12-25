@@ -11,7 +11,9 @@ import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { createAgyRuntime } from './fast-timing.mjs'
 import { legacyDaemonBinOption } from '../lib/compat.js'
-import { credentialStampReader, keychainStamp } from '../lib/sign-in.js'
+import { credentialStampReader, kcDates } from '../lib/sign-in.js'
+
+const keychainStamp = async options => (await kcDates(options))[0]
 
 const MODELS = [{ modelId: 'gemini-flash-high', name: 'Gemini Flash (High)' }]
 const QUOTA = /Individual quota reached/

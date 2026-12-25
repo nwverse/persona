@@ -1682,7 +1682,10 @@ The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueue
 from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
 queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
 recovers a task.
-The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart. Among them is a
+note for each message of the last minute, from the queue or sent directly: a digest of its words, the time and the
+number of photos, no text. So a restart does not forget what else can have left an input. The file exists as soon as a
+message was sent. A branch ignores a copy of the file that names the conversation it came from.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).
 For local Antigravity maintenance the node sends bare `/compact` when the generated `AGENTS.md` already

@@ -125,9 +125,9 @@
       "outSha256": "8c3cfc8a64cbe146595dd432535146754853526b80925e918ba82aaecec32390"
     },
     "src/queued-inputs.ts": {
-      "srcSha256": "0166fe501ac3bce42877fc3e8338fbed1aa463c235eb1595222d920c307eb8a9",
+      "srcSha256": "e321c789b453bbbef1aa2bc6383ac24bf3068948a352770acedbbede81fc28d4",
       "out": "lib/queued-inputs.js",
-      "outSha256": "489c1675deb9fe1862d76632f29ffa5a070923d1fb39bbc5dfcd6114f73a7965"
+      "outSha256": "909d84026b3c4df88fef7cff42cffd8be3479a3f8523f38b3566e4bc64de865c"
     },
     "src/remote-agent.ts": {
       "srcSha256": "bc71637543862ca74f3f32d7e8a25c9c7fccd11f2469d351b545ce3000df9de9",
@@ -145,9 +145,9 @@
       "outSha256": "51a5e997af0851512cf63572afc3d0ffdf84164ac091df17a40bc7b15b02ce8c"
     },
     "src/sign-in.ts": {
-      "srcSha256": "11635fb9daf8a7373dc83be03d24343aa8f4cac04fbf57985a6dd4f57eac83da",
+      "srcSha256": "83463654c1cfb7b716feefbc825f26e9df49cd1db781281f35fa6448420f1834",
       "out": "lib/sign-in.js",
-      "outSha256": "d417464571d72dc44dcaf56cc17b110cd1b9967d7664e645672b39c477c948c6"
+      "outSha256": "3321841a63de13200cb59c2cc71a65d55a0b10411796c02f14908c042d678b7c"
     },
     "src/start-gate.ts": {
       "srcSha256": "2b61961b765a4afbdd1313e811e20a6bd8d997ffddbcb178d076dad61e30f1aa",
