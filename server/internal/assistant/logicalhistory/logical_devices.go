@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 
@@ -50,6 +51,7 @@ type LogicalDeviceState struct {
 	handoffs convswitch.FollowHandoffs
 	// recentStarts keeps newly started assistant conversations visible until the node's full sessions.list catches up.
 	recentStarts fleetinventory.RecentStarts
+	projCache    projectionCache
 }
 
 // FollowHandoffs is the shared follow-handoff book the root follow path passes to the switch planner.
@@ -130,6 +132,7 @@ func (c *Component) ReadLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.L
 
 func (c *Component) LogicalChanged() {
 	c.logical.index.Invalidate()
+	c.logical.projCache.Invalidate()
 	c.w.ForgetSearchRefusals()
 }
 
@@ -665,6 +668,26 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	now := time.Now()
+	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
+	var cacheKey projectionCacheKey
+	if fleetVer != 0 {
+		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
+			cacheKey = projectionCacheKey{
+				machine:   machine,
+				fleetVer:  fleetVer,
+				indexVer:  indexVer,
+				recentVer: d.s.logical.recentStarts.Version(),
+			}
+			if cached, ok := d.s.logical.projCache.get(cacheKey, segments != nil, now); ok {
+				out := append(dst, cached.list...)
+				if segments != nil && len(cached.segments) > 0 {
+					maps.Copy(segments, cached.segments)
+				}
+				return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
+			}
+		}
+	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
@@ -684,7 +707,7 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 		clear(physical[len(out):])
 	} else if d.Devices.Has(machine) {
 		known = true
-		_, _, okListed, okComplete := fleetinventory.SnapshotDeviceSessionsState(d.Devices, nil, d.Devices.Canonical(machine))
+		_, okListed, okComplete := fleetinventory.DeviceSessionsState(d.Devices, d.Devices.Canonical(machine))
 		if !okListed {
 			listed = false
 		}
@@ -695,10 +718,12 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 	sourceListed, sourceComplete := listed, complete
 	start := len(out)
 	checkedMachines := map[string]bool{machine: true}
+	var segMap map[string]*byte
+	needSegs := segments != nil || fleetVer != 0
 	for i := range rows {
 		c := &rows[i]
 		if c.MachineID == machine {
-			if a, ok := c.Active(); ok && (complete || segments != nil) {
+			if a, ok := c.Active(); ok && (complete || needSegs) {
 				am := d.Devices.Canonical(a.MachineID)
 				if am != "" && !checkedMachines[am] {
 					checkedMachines[am] = true
@@ -706,13 +731,21 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 					// segment can restore the Hub's unknown rows. Keep only
 					// evidence read on the connection that produced the rows.
 					var generation *byte
-					if segments != nil {
+					if needSegs {
 						generation = PublicationGeneration(d.Devices, am)
 					}
-					if _, found, ready := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, am); !ready {
+					if found, ready := fleetinventory.DeviceSessionsComplete(d.Devices, am); !ready {
 						complete = false
-					} else if segments != nil && found {
-						segments[am] = generation
+					} else if found && needSegs {
+						if segments != nil {
+							segments[am] = generation
+						}
+						if fleetVer != 0 {
+							if segMap == nil {
+								segMap = map[string]*byte{}
+							}
+							segMap[am] = generation
+						}
 					}
 				}
 			}
@@ -722,11 +755,40 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 			}
 		}
 	}
+	hasPlaceholderSpace := false
+	for i := start; i < len(out); i++ {
+		if out[i].LogicalPlaceholder && out[i].Assistant && out[i].Space == "" {
+			hasPlaceholderSpace = true
+			break
+		}
+	}
 	d.s.FillPlaceholderSpaces(machine, out[start:], index)
 	beforeRecent := len(out)
-	out = d.s.logical.recentStarts.Merge(machine, out, time.Now(), d.sameMachine)
+	out = d.s.logical.recentStarts.Merge(machine, out, now, d.sameMachine)
 	if len(out) > beforeRecent {
 		known = true
+	}
+	if cacheKey.indexVer != 0 && !hasPlaceholderSpace &&
+		fleetinventory.FleetSessionsVersion(d.Devices) == cacheKey.fleetVer &&
+		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer {
+		ttl := projectionCacheCompleteTTL
+		if !complete || !sourceListed || !sourceComplete {
+			ttl = projectionCacheIncompleteTTL
+		}
+		expiresAt := now.Add(ttl)
+		if nextExp := d.s.logical.recentStarts.NextExpiry(); !nextExp.IsZero() && nextExp.Before(expiresAt) {
+			expiresAt = nextExp
+		}
+		d.s.logical.projCache.put(cacheKey, projectionCacheEntry{
+			list:           out[len(dst):],
+			known:          known,
+			complete:       complete,
+			sourceListed:   sourceListed,
+			sourceComplete: sourceComplete,
+			segments:       segMap,
+			hasSegments:    true,
+			expiresAt:      expiresAt,
+		})
 	}
 	return out, known, complete, sourceListed, sourceComplete
 }

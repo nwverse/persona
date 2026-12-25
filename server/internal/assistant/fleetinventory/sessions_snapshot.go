@@ -28,6 +28,61 @@ type AtomicSessionStateSnapshotter interface {
 	AtomicSessionsSnapshotState([]proto.Session, string) ([]proto.Session, bool, bool, bool)
 }
 
+// VersionedSessionSource is an opt-in interface for test doubles that expose a
+// monotonic fleet-wide version counter advanced whenever any machine's session list
+// or connection completeness state changes. Production *devices.Devices is dispatched
+// by concrete type so wrappers embedding *devices.Devices never inherit its version.
+type VersionedSessionSource interface {
+	AtomicFleetSessionsVersion() uint64
+}
+
+// FleetSessionsVersion returns the monotonic fleet session version when devs tracks
+// one (such as production *devices.Devices), or 0 when version tracking is unavailable.
+func FleetSessionsVersion(devs SessionListSource) uint64 {
+	if real, ok := devs.(*devices.Devices); ok {
+		return real.FleetSessionsVersion()
+	}
+	if v, ok := devs.(VersionedSessionSource); ok {
+		return v.AtomicFleetSessionsVersion()
+	}
+	return 0
+}
+
+// DeviceSessionsComplete reports whether machine exists in devs and its current
+// session list snapshot is complete enough to prune absent state marks, without
+// cloning machine's session slice when devs is a concrete *devices.Devices.
+func DeviceSessionsComplete(devs SessionListSource, machine string) (found, ready bool) {
+	if real, ok := devs.(*devices.Devices); ok {
+		if !real.Has(machine) {
+			return false, true
+		}
+		return true, real.CurrentConnectionListComplete(machine)
+	}
+	if snap, ok := devs.(AtomicSessionSnapshotter); ok {
+		_, found, complete := snap.AtomicSessionsSnapshot(nil, machine)
+		return found, !found || complete
+	}
+	_, found = devs.Sessions(machine)
+	if !found {
+		return false, true
+	}
+	return true, CurrentConnectionFresh(devs, machine)
+}
+
+// DeviceSessionsState reports whether machine exists in devs, whether its current live
+// connection has supplied a snapshot, and whether that snapshot is complete, without
+// cloning machine's session slice when devs is a concrete *devices.Devices.
+func DeviceSessionsState(devs SessionListSource, machine string) (found, listed, ready bool) {
+	if real, ok := devs.(*devices.Devices); ok {
+		if !real.Has(machine) {
+			return false, true, true
+		}
+		return true, real.CurrentConnectionListed(machine), real.CurrentConnectionListComplete(machine)
+	}
+	_, found, listed, ready = SnapshotDeviceSessionsState(devs, nil, machine)
+	return found, listed, ready
+}
+
 // CurrentConnectionFresh reports whether machine has a live node connection that has
 // listed sessions outside any reconnect/warm/reload grace window.
 func CurrentConnectionFresh(devs SessionListSource, machine string) bool {

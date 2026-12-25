@@ -8,10 +8,16 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+const (
+	defaultIncompleteMinInterval = 5 * time.Second
+	defaultIncompleteMaxInterval = 30 * time.Second
 )
 
 // SentList tracks what the manager holds of this node's session list: the params of the last
@@ -50,6 +56,30 @@ type SentList struct {
 	// engine switch); pending counts in-flight sessions.list answers, blocking dedupe while non-zero.
 	epoch   atomic.Uint64
 	pending atomic.Int32
+
+	// Bounded exponential backoff + trailing coalescing for repeated incomplete whole-list sends
+	// on the same (peer, epoch), preventing rapid full-list bursts from saturating the manager queue.
+	nowFn       func() time.Time
+	afterFn     func(time.Duration, func()) func() bool
+	incMin      time.Duration
+	incMax      time.Duration
+	incInterval time.Duration
+	incNextAt   time.Time
+	incPending  []byte
+	incPeer     *rpc.Peer
+	incEpoch    uint64
+	incArmed    bool
+	incStop     func() bool
+	incSeq      uint64
+}
+
+// SetIncompleteThrottle overrides the minimum/maximum backoff intervals and clock/timer hooks
+// used to coalesce repeated incomplete whole-list sends. Zero durations restore defaults.
+func (s *SentList) SetIncompleteThrottle(minInterval, maxInterval time.Duration, now func() time.Time, after func(time.Duration, func()) func() bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.incMin, s.incMax = minInterval, maxInterval
+	s.nowFn, s.afterFn = now, after
 }
 
 // Send writes list as sessions.changed unless the manager already holds these exact bytes,
@@ -77,11 +107,41 @@ func (s *SentList) Send(peer *rpc.Peer, list []proto.Session, incomplete, allowP
 	epoch := s.epoch.Load()
 	held := s.last != nil && s.peer == peer && s.at == epoch && idle
 	if held && !s.revs && bytes.Equal(s.last, b) {
+		s.clearIncompletePendingLocked()
 		return
 	}
+	if incomplete {
+		now := s.nowLocked()
+		if held && s.incInterval > 0 && now.Before(s.incNextAt) {
+			s.incPending = append(s.incPending[:0], b...)
+			s.incPeer = peer
+			s.incEpoch = epoch
+			if !s.incArmed {
+				s.incArmed = true
+				seq := s.incSeq
+				wait := s.incNextAt.Sub(now)
+				s.incStop = s.scheduleIncompleteLocked(wait, func() { s.flushIncomplete(seq) })
+			}
+			return
+		}
+		s.clearIncompletePendingLocked()
+		if !held {
+			s.resetIncompleteBackoffLocked()
+		}
+		if err := peer.Notify("sessions.changed", rpc.Marshaled(b)); err != nil {
+			s.unknown()
+			return
+		}
+		s.patches = 0
+		s.wrote(peer, epoch, b, false)
+		s.advanceIncompleteBackoffLocked(now)
+		return
+	}
+	s.clearIncompletePendingLocked()
+	s.resetIncompleteBackoffLocked()
 	// Incomplete lists never establish or consume a patch base, so the transition back to a complete list always goes whole.
 	// While a source stays persistently unavailable, incremental patching remains paused until a complete list succeeds.
-	indexed := !incomplete && allowPatch && s.index(list, b, offs)
+	indexed := allowPatch && s.index(list, b, offs)
 	if held && indexed && s.rows != nil {
 		if p := s.encodePatch(len(b)); p != nil {
 			if err := peer.Notify(nodeproto.EventSessionsPatch, rpc.Marshaled(p)); err != nil {
@@ -155,6 +215,99 @@ func (s *SentList) wrote(peer *rpc.Peer, epoch uint64, b []byte, indexed bool) {
 
 func (s *SentList) unknown() {
 	s.last, s.rows = nil, nil
+	s.clearIncompletePendingLocked()
+	s.resetIncompleteBackoffLocked()
+}
+
+func (s *SentList) nowLocked() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *SentList) incompleteBoundsLocked() (time.Duration, time.Duration) {
+	minD := s.incMin
+	if minD <= 0 {
+		minD = defaultIncompleteMinInterval
+	}
+	maxD := s.incMax
+	if maxD <= 0 {
+		maxD = defaultIncompleteMaxInterval
+	}
+	if maxD < minD {
+		maxD = minD
+	}
+	return minD, maxD
+}
+
+func (s *SentList) advanceIncompleteBackoffLocked(now time.Time) {
+	minD, maxD := s.incompleteBoundsLocked()
+	next := s.incInterval * 2
+	if next < minD {
+		next = minD
+	}
+	if next > maxD {
+		next = maxD
+	}
+	s.incInterval = next
+	s.incNextAt = now.Add(next)
+}
+
+func (s *SentList) resetIncompleteBackoffLocked() {
+	s.incInterval = 0
+	s.incNextAt = time.Time{}
+}
+
+func (s *SentList) clearIncompletePendingLocked() {
+	if !s.incArmed && s.incPending == nil {
+		return
+	}
+	s.incSeq++
+	if s.incStop != nil {
+		s.incStop()
+		s.incStop = nil
+	}
+	s.incArmed = false
+	s.incPeer = nil
+	s.incEpoch = 0
+	s.incPending = nil
+}
+
+func (s *SentList) scheduleIncompleteLocked(wait time.Duration, fn func()) func() bool {
+	if s.afterFn != nil {
+		return s.afterFn(wait, fn)
+	}
+	t := time.AfterFunc(wait, fn)
+	return t.Stop
+}
+
+func (s *SentList) flushIncomplete(seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.incSeq != seq || !s.incArmed || len(s.incPending) == 0 || s.incPeer == nil {
+		return
+	}
+	peer, epoch, b := s.incPeer, s.incEpoch, s.incPending
+	s.incArmed = false
+	s.incStop = nil
+	s.incPending = nil
+	s.incPeer = nil
+	s.incEpoch = 0
+	if s.peer != peer || s.epoch.Load() != epoch || s.pending.Load() != 0 {
+		return
+	}
+	if !s.revs && bytes.Equal(s.last, b) {
+		return
+	}
+	if err := peer.Notify("sessions.changed", rpc.Marshaled(b)); err != nil {
+		s.unknown()
+		return
+	}
+	s.patches = 0
+	s.peer, s.at, s.revs = peer, epoch, false
+	s.last, s.rows = b, nil
+	s.advanceIncompleteBackoffLocked(s.nowLocked())
 }
 
 func (s *SentList) index(list []proto.Session, b []byte, offs []int) bool {

@@ -132,6 +132,7 @@ func (m *Machine) warmExpired(ch chan struct{}) {
 	}
 	why := m.err
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.d.logf("[%s] offline: its node did not come back in time", m.cfg.ID)
 	if why != "" {
 		m.tellLinks(false, why)

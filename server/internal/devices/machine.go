@@ -1221,6 +1221,7 @@ func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete b
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
@@ -1408,12 +1409,17 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if json.Unmarshal(params, &p) == nil {
 			m.mu.Lock()
+			revChanged := false
 			for i := range m.sessions {
-				if r, ok := p.Revs[m.sessions[i].SessionID]; ok {
+				if r, ok := p.Revs[m.sessions[i].SessionID]; ok && m.sessions[i].Rev != r {
 					m.sessions[i].Rev = r
+					revChanged = true
 				}
 			}
 			m.mu.Unlock()
+			if revChanged {
+				m.d.bumpSessionsSeq()
+			}
 		}
 	case "session.items":
 		var p struct {

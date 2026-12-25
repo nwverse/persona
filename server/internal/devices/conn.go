@@ -340,6 +340,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			m.nodeUpdateHandoverLocked(params)
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 	}
 	var lanesLate atomic.Int32
 	lanesLateLog := func() {
@@ -468,6 +469,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	launchersReady, listed, now := make(chan struct{}), make(chan struct{}), time.Now().UTC()
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen, m.connectedAt = c.peer, c.info, true, "", now, now
+	m.d.bumpSessionsSeq()
 	m.listBase.attached()
 	m.sessionGeneration = new(byte)
 	m.launchersReady, m.sessionsListed, m.initialListDone, m.sessionsComplete, m.sessionsReady = launchersReady, false, false, false, listed
@@ -892,6 +894,7 @@ func (m *Machine) detach(err error, planned bool) {
 		}
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.fenceCapabilityManifest(false)
 	if warm {
 		m.slog().Info("disconnected; holding warm grace", slog.String("event", "warm_disconnect"), slog.String("machine_id", m.cfg.ID), slog.Duration("grace", m.reconnectGrace), slog.Any("reason", err))
@@ -920,6 +923,7 @@ func (m *Machine) markOffline(err error) {
 		m.err, m.dialErrAt = err.Error(), time.Now()
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.d.logf("[%s] offline: %v", m.cfg.ID, err)
 	if err != nil {
 		m.tellLinks(false, err.Error())
