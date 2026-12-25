@@ -2358,6 +2358,29 @@ describe("a queued message restored after reload", () => {
     expect(resend()).not.toBeNull();
   });
 
+  it("does not take a reply read or a hub restart for the end of the turn", async () => {
+    const resting = { ...row, state: "idle" as const, status: "idle" as const };
+    const work = { phase: "done" as const, turn_at: iso(sentAt - 5_000) };
+    await show({ ...resting, state_since: iso(sentAt - 5_000), work });
+    await checkReceipt();
+    expectWaiting();
+    // the old reply is read: state_since moves past the message, the last turn's end does not
+    await show({ ...resting, state_since: iso(sentAt + 5_000), work });
+    await checkReceipt();
+    expectWaiting();
+    // the message's own turn ends
+    await show({ ...resting, state_since: iso(sentAt + 5_000), work: { ...work, turn_at: iso(sentAt + 9_000) } });
+    await flush();
+    expect(resend()).not.toBeNull();
+  });
+
+  it("falls back to state_since when the work state names no turn", async () => {
+    await show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250), work: { phase: "", running: 0 } });
+    await checkReceipt();
+    await flush();
+    expect(resend()).not.toBeNull();
+  });
+
   it("waits through a disconnect and the socket reconnect grace", async () => {
     await show();
     await checkReceipt();

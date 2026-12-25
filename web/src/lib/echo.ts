@@ -14,9 +14,10 @@ export const CLOCK_SLACK_MS = 120_000;
 // i18n-ignore: matches the words the hub writes into the text it cut
 const CUT_MARK = "\n…（已截断";
 
-/** A picture as the terminal runner types it, before the message's words (node tuiMessageText): the transcript then has
- *  no image item for it. */
-const TYPED_IMAGE = /\[Image attached: [^\]\n]*\]/g;
+/** A picture as the terminal runner types it, before the message's words (node tuisubmit.MessageText): the transcript then
+ *  has no image item for it. Only the runner's own form, its persona-tui directory and image-N-I file, as the node
+ *  matches it (echomatch.go tuiImageMarkers): a similar note a person typed keeps its words and is no picture. */
+const TYPED_IMAGE = /\[Image attached: [^\]]*persona-tui-[^\]]*image-\d+-\d+\.(?:png|jpe?g|gif|webp)\]/g;
 
 /** Comparable form: the phone's image note, pasted wrappers and Claude's "[Image #21]" placeholders removed, no whitespace. */
 export function normalizeWords(s: string): string {

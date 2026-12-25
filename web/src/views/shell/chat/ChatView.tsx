@@ -1330,7 +1330,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (clearTargetOnline === false || state === "offline" || session.status === "interrupted") {
       outboxSettledAt = Infinity;
     } else if (!streaming && !compacting && (idle || stateOf(session) === "error")) {
-      outboxSettledAt = Date.parse(session.state_since ?? session.updated_at ?? "") || Infinity;
+      // state_since also moves when a reply is read or the hub restarts, which ends no turn
+      outboxSettledAt = Date.parse(session.work?.turn_at ?? session.state_since ?? session.updated_at ?? "") || Infinity;
     }
   }
   // when this page learnt it: only a receipt read since then may offer Resend
