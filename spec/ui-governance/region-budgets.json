@@ -546,6 +546,14 @@
       }
     },
     {
+      "region": "core/model.picker-views",
+      "tier": "core-high-density",
+      "pinned_budget": {
+        "web:compact": 0,
+        "web:regular": 0
+      }
+    },
+    {
       "region": "core/navigation.assistant-switcher",
       "tier": "core-high-density",
       "pinned_budget": {

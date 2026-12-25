@@ -232,6 +232,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ...items("core/model.agy-accounts", "core/model.agy-manage-accounts"),
       migratedHosts: ["web/src/ui/model-panel/AgyAccountStrip.tsx"],
     },
+    {
+      ...items("core/model.picker-views", "core/model.engine-matrix"),
+      migratedHosts: ["web/src/ui/model-panel/HarnessMatrix.tsx"],
+    },
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [

@@ -31,7 +31,6 @@ export interface GatewayModel {
   id: string;
   name?: string;
   uses?: number;
-  aa_index?: number;
 }
 
 export interface LauncherGateway {
@@ -45,13 +44,10 @@ export interface LauncherGateway {
   uses_at?: string;
 }
 
-export type MatrixSort = "uses" | "aa";
-
-/** The columns a search leaves, highest figure first; those without one last, in the hub's order. */
-export function matrixColumns(models: readonly GatewayModel[], sort: MatrixSort, query: string): GatewayModel[] {
+/** The columns a search leaves, most used first; those without a figure last, in the hub's order. */
+export function matrixColumns(models: readonly GatewayModel[], query: string): GatewayModel[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const figure = (m: GatewayModel) => (sort === "uses" ? m.uses : m.aa_index) ?? -1;
-  return models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id}`.toLowerCase().includes(w))).sort((a, b) => figure(b) - figure(a));
+  return models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id}`.toLowerCase().includes(w))).sort((a, b) => (b.uses ?? -1) - (a.uses ?? -1));
 }
 
 const bare = (id: string) => id.toLowerCase().replace(/^.*\//, "").replace(/\[1m\]$/, "").replace(/-(minimal|low|medium|high|xhigh|max)$/, "");

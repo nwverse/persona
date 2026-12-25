@@ -2,13 +2,15 @@
 // picks both. The hub judges each cell. One that can't run, or that the hub can't tell, is never pickable and says why
 // above the grid when it is pointed at, focused or tapped. The engine column stays put while the models scroll sideways.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { formatNumber, t } from "../../i18n";
-import { matrixColumns, type GatewayHarness, type GatewayModel, type HarnessCell, type LauncherGateway, type MatrixSort } from "../../lib/launcher-gateways";
+import { t } from "../../i18n";
+import { matrixColumns, type GatewayHarness, type GatewayModel, type HarnessCell, type LauncherGateway } from "../../lib/launcher-gateways";
 import { ago } from "../../lib/format";
 import { cx } from "../atoms";
 import { Icon } from "../icons";
 import { ProviderMark } from "./ProviderMark";
-import { onSegmentKey, SegmentedTrack } from "../Segmented";
+import { NARROW_QUERY, useMedia } from "../overlay";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { MODEL_ENGINE_MATRIX, projectModelPickerViews } from "../../views/chat/engine-matrix-placements";
 
 export interface HarnessMatrixProps {
   gateway: LauncherGateway;
@@ -24,15 +26,16 @@ export interface HarnessMatrixProps {
   onPick: (harness: GatewayHarness, cell: HarnessCell) => void;
 }
 
-const SORTS: readonly MatrixSort[] = ["uses", "aa"];
 const at = (row: number, column: number) => `${row}:${column}`;
 
 export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked, onPick }: HarnessMatrixProps) {
   const id = useId();
-  const [sort, setSort] = useState<MatrixSort>("uses");
+  const publicPlacements = usePublicUIPlacements();
+  const compact = useMedia(NARROW_QUERY);
+  const views = useMemo(() => projectModelPickerViews(publicPlacements, compact ? "compact" : "regular"), [publicPlacements, compact]);
   const [query, setQuery] = useState("");
   const grid = useRef<HTMLTableElement>(null);
-  const models = useMemo(() => matrixColumns(gateway.models ?? [], sort, query), [gateway.models, sort, query]);
+  const models = useMemo(() => matrixColumns(gateway.models ?? [], query), [gateway.models, query]);
   const [said, setSaid] = useState("");
   const name = (m: GatewayModel) => m.name || m.id;
   const rowWhy = (h: GatewayHarness) => (h.cells ? undefined : h.reason) ?? blocked(h);
@@ -70,13 +73,8 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
     next?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
 
-  const metric = (m: GatewayModel) => {
-    const value = sort === "uses" ? m.uses : m.aa_index;
-    if (value === undefined || value === null) return t("ui-modelpanel.matrix_no_data");
-    return sort === "uses" ? t("ui-modelpanel.matrix_uses", { count: value }) : formatNumber(value, { maximumFractionDigits: 1 });
-  };
-  const scope = sort === "uses" ? [t("ui-modelpanel.matrix_uses_scope", { days: gateway.use_days ?? 30 }), gateway.uses_at && t("ui-modelpanel.matrix_updated", { when: ago(gateway.uses_at) })].filter(Boolean).join(" · ")
-    : (gateway.models ?? []).some((m) => m.aa_index != null) ? t("ui-modelpanel.matrix_aa_scope") : t("ui-modelpanel.matrix_aa_none");
+  const metric = (m: GatewayModel) => m.uses == null ? t("ui-modelpanel.matrix_no_data") : t("ui-modelpanel.matrix_uses", { count: m.uses });
+  const scope = [t("ui-modelpanel.matrix_uses_scope", { days: gateway.use_days ?? 30 }), gateway.uses_at && t("ui-modelpanel.matrix_updated", { when: ago(gateway.uses_at) })].filter(Boolean).join(" · ");
 
   return (
     <section ref={section} data-harness-matrix={gateway.id} aria-label={t("ui-modelpanel.matrix_label", { gateway: gateway.name })} className="flex w-0 min-w-full flex-col gap-1.5 pb-1.5">
@@ -86,15 +84,6 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
           <input type="search" value={query} data-matrix-search onChange={(e) => setQuery(e.target.value)} placeholder={t("ui-modelpanel.matrix_search")} aria-label={t("ui-modelpanel.matrix_search")}
             spellCheck={false} autoComplete="off" className="min-w-0 flex-1 bg-transparent text-label text-ink outline-none placeholder:text-ink-3" />
         </label>
-        <SegmentedTrack role="radiogroup" label={t("ui-modelpanel.matrix_sort")} className="flex gap-0.5 rounded-control p-0.5" thumbClassName="rounded-chip">
-          {SORTS.map((v, i) => (
-            <button key={v} type="button" role="radio" tabIndex={sort === v ? 0 : -1} aria-checked={sort === v} data-selected={sort === v} data-matrix-sort={v}
-              onClick={() => setSort(v)} onKeyDown={(e) => { e.stopPropagation(); onSegmentKey(e, i, SORTS.length, (n) => setSort(SORTS[n]!)); }}
-              className={cx("relative z-[1] min-h-7 rounded-chip px-2.5 py-1 text-label whitespace-nowrap transition-colors duration-150 [@media(pointer:coarse)]:min-h-9", sort === v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2")}>
-              {t(v === "uses" ? "ui-modelpanel.matrix_sort_uses" : "ui-modelpanel.matrix_sort_aa")}
-            </button>
-          ))}
-        </SegmentedTrack>
       </div>
       <p id={`${id}-scope`} className="px-1 text-submeta leading-[1.4] text-ink-3">{scope}</p>
       <p role="status" aria-live="polite" data-matrix-said className="min-h-[1.4em] px-1 text-label leading-[1.4] break-words text-ink-2">{said || t("ui-modelpanel.matrix_hint")}</p>
@@ -148,8 +137,9 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
                         const label = [`${h.name} · ${name(m)}`, state, reason !== state && reason].filter(Boolean).join(". ");
                         return (
                           <td key={m.id} role="gridcell" aria-selected={chosen} className={cx("p-0.5 text-center", r > 0 && "border-t border-line", !chosen && (running || current?.model === m.id) && "bg-hover-2/60")}>
-                            <button
+                            {views.showEngineMatrix && <button
                               type="button"
+                              data-ui-placement={MODEL_ENGINE_MATRIX}
                               data-matrix-at={at(r, c)}
                               data-matrix-cell={`${h.runtime}:${m.id}`}
                               data-state={chosen ? "current" : cell.state}
@@ -166,7 +156,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
                               )}
                             >
                               <Mark state={chosen ? "current" : cell.state} />
-                            </button>
+                            </button>}
                           </td>
                         );
                       })

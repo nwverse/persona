@@ -1,5 +1,7 @@
 // Shared launcher-first model column (#10249). Selection and setup controls stay in Row and Flyout.
 import { HarnessMatrix } from "./HarnessMatrix";
+import { projectModelPickerViews } from "../../views/chat/engine-matrix-placements";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { foldGateways, gatewayOf, harnessOf, harnessProvider, matrixCurrent, type LauncherGateway } from "../../lib/launcher-gateways";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -154,7 +156,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, gateways, intent, onManageAccounts }: ModelPanelProps): ReactNode {
+export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, gateways: offeredGateways, intent, onManageAccounts }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope, machineId);
   const accountData = useAgyProfiles(machineId ?? "", providers.some(provider => isAgyAccount(provider.id)));
   const profiles = accountData.data?.profiles ?? [];
@@ -200,6 +202,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   // The model-first layout has no launcher column. Its level column also fits alone on phones.
   const focused = Boolean(effortFocus);
   const columns = useMedia(COLUMNS_QUERY) || focused;
+  // Without the matrix (engine-matrix-placements.ts) a gateway's engines are launchers like any other.
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(NARROW_QUERY) ? "compact" : "regular";
+  const gateways = useMemo(() => (projectModelPickerViews(publicPlacements, formFactor).showEngineMatrix ? offeredGateways : undefined), [publicPlacements, formFactor, offeredGateways]);
   const [side, setSide] = useState<string>(() => initialProvider ?? shownProviders.find((p) => !p.notLoggedIn)?.id ?? shownProviders[0]?.id ?? SAVED_SIDE);
   // the model whose levels and extras the right column and the footer show: the one picked here, else the one that runs
   const [selectedKey, setSelectedKey] = useState<string | null>(null);

@@ -397,7 +397,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(56);
+    expect(WORKBENCH_REGIONS.length).toBe(57);
     for (const id of [
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
@@ -408,6 +408,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/conversation.rewind",
       "core/conversation.compact-window",
       "core/model.agy-accounts",
+      "core/model.picker-views",
       "core/shell.side-workspace",
       "core/schedules.attention",
       "core/usage.task-outcomes",

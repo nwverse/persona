@@ -739,13 +739,15 @@ in the provider's page (`web/src/views/settings/LauncherHarnesses.tsx`), with no
 When a gateway has two or more harnesses, the pickers' answer (`GET /api/v1/machines/{mid}/launchers`) lists it in
 `gateways`: its harnesses, its models and, per pair, `ready`, `unavailable` or `unknown` with a reason
 (`launcher_matrix.go`). A computer that is offline or never synced, and a model the gateway said nothing about, are
-`unknown`, never `ready`. The Web's model panel shows it as a grid, a row a harness and a column a model; one cell picks
-both. Columns sort by:
+`unknown`, never `ready`. The Web's model panel can show it as a grid, a row a harness and a column a model; one cell picks
+both. The grid is an optional view, `core/model.engine-matrix`, hidden until the owner turns it on in Settings ›
+Interface Layout; until then, and on a hub that does not list the placement, each harness keeps a row of its own.
 
-- **Usage** (default): requests by Agents on every computer in the last 30 days (`machine_usage`, by model id without
+- **Order**: most used first. Use is requests by Agents on every computer in the last 30 days (`machine_usage`, by model id without
   date, window marker or level), whichever provider they went through. Counted at most every ten minutes.
+  A model without a figure reads "No data" and comes last.
 - **AA index**: the Artificial Analysis Intelligence Index. The hub has no source for it, so `aa_index` is never sent
-  and every model reads "No data"; models without a figure always come last.
+  and no app shows it or sorts by it.
 
 ## Direct-API providers
 
