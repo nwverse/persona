@@ -1635,9 +1635,18 @@ function discover(source, imports, line, offers, config, facts = {}) {
       const list = ts.isCallExpression(node) ? ref(node.expression.expression) : (collection(node) || derivedCollection(node));
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
+          // Row collections such as the sidebar hover-card progress list are built by
+          // pushing stable row descriptors (`{key,title}`); credit the descriptor too so a
+          // catalog-declared `items` builder keeps its live coverage after push refactors.
+          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item);
+          const rowFields = rowDescriptor ? props(item) : {};
+          const isRow = rowDescriptor &&
+            (rowFields.key || rowFields.id) &&
+            (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
-              ts.isCallExpression(item) || ts.isSpreadElement(item))
-            add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
+              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
+            add(item, "item " + list, rowDescriptor ? rowFields : {},
+                target(ts.isSpreadElement(item) ? item.expression : item), "", rowDescriptor ? list : "");
         }
       }
     }
