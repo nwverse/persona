@@ -114,6 +114,38 @@ struct FewerRepeatReadsTests {
         #expect(hub.sent("GET", "/api/v1/extensions").count == 4)
     }
 
+    @Test func pushGradingsSwitchIsReadOncePerConnectionUnlessAnEventLeavesItOut() async {
+        var on = true
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/notifications", json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/ln-mode") { _ in Data(#"{"enabled":\#(on)}"#.utf8) }
+        hub.on("GET", "/api/v1/push/intercepts", json: #"{"intercepts":[]}"#)
+        let store = AssistantNotificationsStore(deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+                                                knownTodoIDs: { [] })
+        func reads() -> Int { hub.sent("GET", "/api/v1/push/ln-mode").count }
+        store.configure(group: "g1")
+        await store.load()
+        await store.load()
+        await store.invalidateAndWait(manager: nil)
+        #expect(reads() == 1, "known after the first read")
+        #expect(hub.sent("GET", "/api/v1/assistant/notifications").count == 3)
+
+        on = false
+        await store.handlePushGradingChangedAndWait(enabled: false)
+        #expect(reads() == 1 && !store.lowDistractionEnabled, "the event named it")
+        await store.handlePushGradingChangedAndWait(enabled: nil)
+        #expect(reads() == 2, "an event without it")
+
+        store.connected()
+        await store.load()
+        #expect(reads() == 3, "a new connection")
+        await store.reloadAll()
+        #expect(reads() == 4, "a pull to refresh")
+        store.configure(group: "g2")
+        await store.load()
+        #expect(reads() == 5, "another hub")
+    }
+
     @Test func theTopBarReadsALaunchersModelsOnceInTwoMinutesAndAfterSettingsChange() async throws {
         let box = MachineRef(id: "box")
         let path = "/api/v1/machines/box/launchers/team/models"

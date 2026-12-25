@@ -4808,6 +4808,10 @@ final class AppModel {
         let plan = ReconnectPlan(resumed: link.live.resumed)
         // Manual mark as read (#7356): each hub's own switch, read again on every connect (another device may have flipped it)
         Task { await refreshReadSettings(group) }
+        #if os(iOS)
+        // Push grading's switch likewise: the next notifications read asks for it (#41159).
+        if group == hub?.group { AssistantNotificationsStore.shared.connected() }
+        #endif
         // A resumed socket can have missed the last total too. Reserve the read before the first replayed push.
         if link.refreshSidebarOnConnect {
             let totals = AssistantSidebarTotals()
