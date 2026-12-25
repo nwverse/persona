@@ -174,6 +174,7 @@ type Service struct {
 	pushChannels []string
 	keySeq       atomic.Uint64
 	process      string // this process's part of every save key (commit)
+	later        laterTries
 }
 
 // New builds a Service over a store and model completer.

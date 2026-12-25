@@ -539,32 +539,34 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	return []byte(res.Text), nil
 }
 
+// classifyModelError says by the host's error code whether the model itself failed on this input (it refused, ran out
+// of time or answered no JSON) or there is none to call now. Everything else (the provider's error, no connection, the
+// host's settings or database out of reach) says nothing about the recording. The words of a message are never read: a
+// database's "connection refused" counted as the model refusing, and three of those failed the minutes for good.
 func classifyModelError(err error) error {
 	if err == nil {
 		return nil
 	}
-	msg := strings.ToLower(err.Error())
+	class := summarywriter.ErrModelFailed
 	var se *sessionport.Error
-	if errors.As(err, &se) {
+	switch {
+	case errors.As(err, &se):
 		switch se.Code() {
 		case "model_unavailable", "unsupported":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
+			class = summarywriter.ErrModelUnavailable
 		case "model_paused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
+			class = summarywriter.ErrModelPaused
 		case "model_refused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
+			class = summarywriter.ErrModelRefused
+		case "timeout":
+			class = summarywriter.ErrModelTimeout
+		case "invalid_output":
+			class = summarywriter.ErrModelNoObject
 		}
-	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelTimeout, err)
-	case strings.Contains(msg, "paused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
-	case strings.Contains(msg, "refused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
-	case strings.Contains(msg, "unavailable") || strings.Contains(msg, "503"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
-	default:
+	case errors.Is(err, context.Canceled):
 		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		class = summarywriter.ErrModelTimeout
 	}
+	return fmt.Errorf("%w: %w", class, err)
 }

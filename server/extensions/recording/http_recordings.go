@@ -326,7 +326,7 @@ func (a *recordingAPI) handleRename(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		ID       string `json:"id"`
 		Revision int64  `json:"revision"`
-	}{ID: r.PathValue("id"), Revision: out.Revision})
+	}{ID: r.PathValue("id"), Revision: out.MetaRevision})
 }
 
 type appendRecordingRequest struct {

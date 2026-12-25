@@ -1464,6 +1464,16 @@ fake store raised its own counter and left the number inside the record alone.
 - A fake store has to change the record the way the real one does. Run the flow twice through the real store: the second
   round after a success is where a missed "already done" shows (`TestRecordingContentRevisionThroughTheRealStore`).
 
+## Sort errors by their code, not by their words (#40924)
+
+"refused" in a message was read as "the model declined to answer". The database was down, and its error said
+`connect: connection refused`: three rounds of that, and the meeting's minutes were `failed` for good. Text from another
+layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
+be reached", which never counts against the thing being worked on.
+
+A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
+call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
+
 ## Maintenance in front of a message is the message's wait (#35565)
 
 An Antigravity Assistant conversation at its soft window (`assistant.main_compact_window`) was compacted before the

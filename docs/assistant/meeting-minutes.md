@@ -1249,6 +1249,13 @@ When `assistant.recording_writer` is absent or its `mode` is empty, the Manager 
 
 **What has minutes made again.** New text, a request (`POST /api/v1/recordings/{id}/minutes`), a photo added or deleted, and a document shared with the meeting. One that comes while the model writes is not settled by the minutes of the one before: the next round makes them again, and only those are announced. Finished minutes made again for a photo or a document are not announced.
 
+**One call per text.** Once the candidate has saved a meeting's minutes, only new text or a new request calls the model for it again. An upload that says the same text once more (the phone renamed the meeting) keeps them.
+
+- A minutes or recap call may take 600 seconds, the most the host gives one call.
+- What counts against a recording is what the host's error code says about the model: it refused, it ran out of time, it answered no JSON. Each text has its own tries: new text starts at none, and a try that ends after new text came does not count. A call that failed on the way (the provider's error, no connection, the host's settings or database out of reach) never does. The recording waits 2, 4, 8 and then every 15 minutes, and the others go on. With no model to call, or a paused one, the round ends and the next one tries again. The words of an error message are never read.
+- Minutes the store did not take (a full disk) are kept in memory and only saved again, with the same waits. A new process asks the model once more.
+- Failed minutes get another chance with the phone's next upload.
+
 Before changing the writer, update the Hub and the Manager to versions that understand the same recording routes and private host ports. In a rolling-upgrade window, a newer Hub keeps using the native recording route for an older Manager that publishes no candidate API report, and an older Hub does not relay a route absent from its own route table. Writer-switch operations require the current Manager; mixed-version read compatibility is not permission to run both writers.
 
 **Roll back to the legacy writer.** Use this when a candidate-mode installation must return to the previous writer on the same knowledge base:

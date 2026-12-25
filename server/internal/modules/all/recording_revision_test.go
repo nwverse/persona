@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
 	"github.com/nwverse/persona/server/extensions/recording/summarywriter"
@@ -172,4 +174,94 @@ func TestRecordingLeftBehindGetsItsMinutesOnce(t *testing.T) {
 	if r, ok := e.Store.Recording(cutoverReplayID); !ok || model.calls != 2 || r.Revision != upload(1)+208 || r.MinutesRev != r.Revision {
 		t.Fatalf("%d calls, want one more; revision %d, minutes of %d", model.calls, r.Revision, r.MinutesRev)
 	}
+}
+
+// Minutes that are saved are never paid for again, whatever comes after them: rounds, restarts, names, the same text
+// sent once more, a disk that takes no writes. Only new text or a new request asks the model, and once each.
+func TestRecordingMinutesAreWrittenOncePerText(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a read-only folder does not stop root")
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return now }
+		e := openCutoverEngine(t, t.TempDir())
+		model := &countingModel{}
+		docs, newSummaries := recordingWriters(t, e, model, clock)
+		summaries := newSummaries()
+		lines, sent, full := []string{"one", "two"}, upload(1), false
+		phoneSends(t, docs, sent, now, true, lines...)
+		folder := e.Store.Path(kb.KindRecording, cutoverReplayID)
+		disk := func(isFull bool) {
+			full = isFull
+			mode := os.FileMode(0o700)
+			if full {
+				mode = 0o500
+			}
+			if err := os.Chmod(folder, mode); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		defer disk(false)
+		settled := func() bool {
+			r, _ := e.Store.Recording(cutoverReplayID)
+			return r.MinutesState == recordingwire.MinutesReady && r.MinutesRev >= r.Revision
+		}
+		allowed := 1 // calls the text and the requests so far may cost
+		for range rapid.IntRange(1, 24).Draw(rt, "steps") {
+			step := rapid.SampledFrom([]string{"round", "round", "round", "restart", "rename", "private", "same text", "new text", "ask", "disk full", "disk free"}).Draw(rt, "step")
+			had, before := settled(), model.calls
+			now = now.Add(time.Duration(rapid.IntRange(1, 70).Draw(rt, "minutes")) * time.Minute)
+			switch step {
+			case "round":
+				_, _ = summaries.WriteMinutes(t.Context(), 2)
+			case "restart":
+				if !had && model.calls > 0 {
+					allowed++ // what the old process had not saved is gone with it
+				}
+				summaries = newSummaries()
+			case "disk full", "disk free":
+				disk(step == "disk full")
+			case "ask":
+				if _, err := summaries.AskMinutes(t.Context(), cutoverReplayID); err == nil {
+					allowed++
+					had = false
+				}
+			default:
+				if full {
+					continue // the phone and the web try again later
+				}
+				switch step {
+				case "rename":
+					_, _ = docs.Rename(t.Context(), docwriter.RenameRequest{ID: cutoverReplayID, Title: rapid.StringMatching(`[A-Z][a-z]{3,8}`).Draw(rt, "name")})
+				case "private":
+					_, _ = docs.SetPrivate(t.Context(), cutoverReplayID, rapid.Bool().Draw(rt, "private"))
+				case "same text", "new text":
+					if step == "new text" {
+						lines = append(lines, rapid.StringMatching(`[a-z]{4,9}`).Draw(rt, "line"))
+						allowed++
+						had = false
+					}
+					sent++
+					if got := phoneSends(t, docs, sent, now, true, lines...); got != docwriter.StatusStored {
+						rt.Fatalf("the phone's upload %d: %q", sent, got)
+					}
+				}
+			}
+			if had && (model.calls != before || !settled()) {
+				rt.Fatalf("%s: finished minutes cost %d more calls, still finished: %t", step, model.calls-before, settled())
+			}
+			if model.calls > allowed {
+				rt.Fatalf("%s: %d calls, at most %d for this text and these requests", step, model.calls, allowed)
+			}
+		}
+		disk(false)
+		for range 3 {
+			now = now.Add(2 * time.Hour)
+			_, _ = summaries.WriteMinutes(t.Context(), 2)
+		}
+		if !settled() || model.calls > allowed {
+			rt.Fatalf("in the end: finished %t, %d calls, at most %d", settled(), model.calls, allowed)
+		}
+	})
 }
