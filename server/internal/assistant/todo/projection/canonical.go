@@ -92,6 +92,109 @@ func (r *reading) awaitsUserCheck() (at time.Time, ok bool) {
 	return cmp.Or(review.At, f.Supervision.UpdatedAt), true
 }
 
+// liveOwnerAsk finds a linked session that itself waits for the owner even though the canonical axes have not recorded
+// that ask: a terminal dialog or an approval on the screen (the fleet's needs-you row) while the stored section still
+// says working/todo, and a Codex empty start waiting for its first message. Cards the supervisor still holds are its
+// work, not the owner's.
+func (r *reading) liveOwnerAsk() (run, bool) {
+	for _, rn := range r.runs {
+		if !rn.found {
+			continue
+		}
+		switch runReading(rn, r.now) {
+		case runAsks:
+			if !r.supervisorHoldsAsk(rn) {
+				return rn, true
+			}
+		case runIdle:
+			if rn.s.AwaitingFirstMessage && !r.supervisorHoldsAsk(rn) {
+				return rn, true
+			}
+		}
+	}
+	return run{}, false
+}
+
+// supervisorHoldsAsk reports that every pending card on run is delegated to its supervising conversation; a run with
+// no card (a screen dialog) is the owner's own wait.
+func (r *reading) supervisorHoldsAsk(rn run) bool {
+	var total, delegating int
+	for i := range r.f.Interactions {
+		c := &r.f.Interactions[i]
+		if !cardForRun(c, rn.link) {
+			continue
+		}
+		total++
+		if c.Delegating {
+			delegating++
+		} else {
+			return false
+		}
+	}
+	return total > 0 && delegating == total
+}
+
+// settledSupervisedFinish recognizes an open supervised task whose Agent stopped after work and whose execution axis
+// was settled back to idle after judgment (SettleTodoWork), with no review, wait or live run holding it. The judge may
+// be unable to assess (check verdict waiting/unsure, e.g. the model is unconfigured) or the Agent may have reported done
+// itself (supervision progress kind done). The work ended, so the row is finished work to look at rather than a task
+// that never started. at is the newest finish evidence and title the leading stopped run's title.
+func (r *reading) settledSupervisedFinish() (at time.Time, title string, ok bool) {
+	f, state := r.f, r.f.Canonical
+	if state.Lifecycle != "open" || state.ExecutionState != "idle" || !r.supervised() || f.ExternalRun != nil {
+		return time.Time{}, "", false
+	}
+	switch reviewState(f) {
+	case reviewPending, reviewUserCheck, reviewNeedsUser, reviewParked:
+		return time.Time{}, "", false
+	}
+	if f.RepoGate != nil || f.BlockerReadFailed || f.ledgerWait() != nil || r.runtimeWait() != nil ||
+		!f.StartQueuedAt.IsZero() {
+		return time.Time{}, "", false
+	}
+	if slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
+		return b.State == assistantwire.TodoBlockerStateActive
+	}) >= 0 || len(f.BlockerWaits) > 0 {
+		return time.Time{}, "", false
+	}
+	fresh := func(t time.Time) bool {
+		return !t.IsZero() && (f.ReopenedAt == nil || !t.Before(*f.ReopenedAt))
+	}
+	if c := f.Check; c != nil && fresh(c.At) {
+		switch c.Verdict {
+		case checkVerdictDone, checkVerdictWaiting, checkVerdictUnsure:
+			at = c.At
+		}
+	}
+	if p := f.Supervision.Progress; p != nil && p.Kind == progressKindDone && fresh(p.At) && p.At.After(at) {
+		at = p.At
+	}
+	if at.IsZero() {
+		return time.Time{}, "", false
+	}
+	var lead run
+	var haveLead bool
+	for _, rn := range r.runs {
+		if !rn.found {
+			return time.Time{}, "", false
+		}
+		switch runReading(rn, r.now) {
+		case runIdle, runUnread:
+		default:
+			return time.Time{}, "", false
+		}
+		if !haveLead || rn.since().After(lead.since()) {
+			lead, haveLead = rn, true
+		}
+	}
+	if haveLead {
+		title = lead.title()
+	} else if len(f.Agents) > 0 {
+		title = f.Agents[0].Title
+	}
+	return at, title, true
+}
+
 func (r *reading) canonicalPlace() placement {
 	f, state := r.f, r.f.Canonical
 	section := string(state.Section)
@@ -106,6 +209,9 @@ func (r *reading) canonicalPlace() placement {
 	stopSeen := stop != nil && r.seenSince(stop.since())
 	checkAt, userCheck := r.awaitsUserCheck()
 	checkSeen := userCheck && r.seenSince(checkAt)
+	finishAt, finishTitle, settledFinish := r.settledSupervisedFinish()
+	finishSeen := settledFinish && r.seenSince(finishAt)
+	_, liveAsk := r.liveOwnerAsk()
 	switch {
 	case state.Lifecycle == "open" && r.blockedAsk() != nil: // its answer refused: the owner's again, whatever state says (#25490)
 		section = "needs_you"
@@ -120,6 +226,9 @@ func (r *reading) canonicalPlace() placement {
 		if !externalSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
 			section = "pending_review"
 		}
+	case state.Lifecycle == "open" && (section == "working" || section == "todo") && liveAsk:
+		// A screen dialog or first-message wait the canonical axes did not record as an ask.
+		section = "needs_you"
 	case userCheck: // accepted, left to the owner to verify: finished work, never Persona working (#29491)
 		section = "todo"
 		if !checkSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
@@ -128,6 +237,11 @@ func (r *reading) canonicalPlace() placement {
 	case stopped: // read as its runs, the way a finished external run is (#27083)
 		section = "todo"
 		if stopUnread && (!stopSeen || r.now.Before(f.SeenAt.Add(justFinishedFor))) {
+			section = "pending_review"
+		}
+	case settledFinish: // supervised work settled after its judgment: finished evidence, not "not started"
+		section = "todo"
+		if !finishSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
 			section = "pending_review"
 		}
 	case state.Lifecycle == "open" && (state.ExecutionState == "idle" || state.ExecutionState == "queued"):
@@ -151,7 +265,7 @@ func (r *reading) canonicalPlace() placement {
 		}
 	}
 	display := canonicalListSections[section]
-	if (externalDone || stopped || userCheck) && section == "pending_review" {
+	if (externalDone || stopped || userCheck || settledFinish) && section == "pending_review" {
 		display.phase, display.section, display.reason = assistantwire.TodoPhaseReady,
 			assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen
 	}
@@ -245,6 +359,13 @@ func (r *reading) canonicalPlace() placement {
 				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
 			}
 			r.canonicalStepRollup(&p, false)
+		case settledFinish:
+			p.Line, p.Since, p.Seen = line(assistantwire.TodoLineKeyFinished, "run", finishTitle), utc(finishAt), finishSeen
+			if finishSeen {
+				p.Reason = assistantwire.TodoReasonFinishedRecent
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+			r.canonicalStepRollup(&p, false)
 		default:
 			p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(f))
 		}
@@ -289,6 +410,9 @@ func (r *reading) canonicalPlace() placement {
 			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
 		case userCheck:
 			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(checkAt), true
+			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
+		case settledFinish:
+			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(finishAt), true
 			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
 		}
 	}
@@ -437,6 +561,14 @@ func (r *reading) canonicalAttention(p *placement) {
 			p.addAsk(ask, src)
 			p.Line = line(assistantwire.TodoLineKeyDecision, "text", ask.Text, "recommend", ask.Recommend)
 			p.Since = utc(src.AskedAt)
+		}
+	default:
+		// The canonical axes stayed running/todo while the session itself waits on a screen dialog or its first message.
+		if rn, ok := r.liveOwnerAsk(); ok {
+			p.Reason = assistantwire.TodoReasonAgentAsks
+			ask := runAsk(rn)
+			p.Asks = []assistantwire.OwnerAsk{ask}
+			p.Line, p.Since = line(assistantwire.TodoLineKeyAgentAsks, "run", rn.title(), "text", ask.Text), utc(rn.since())
 		}
 	}
 }
