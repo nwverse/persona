@@ -137,7 +137,7 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 // lastWords are bot's newest words when the row of home, its Home Chat, has none: a reply that only says there is
 // nothing to say leaves the ones before it standing. They come from the chat's history; when that cannot be read, or its
 // newest page holds none, they are the ones last found in the same chat.
-func (r *BotRoster) lastWords(ctx context.Context, c *orcart.Client, bot proto.OrcaRef, home orcaChat) string {
+func (r *BotRoster) lastWords(ctx context.Context, c *orcart.Client, bot proto.OrcaRef, home *orcaChat) string {
 	r.mu.Lock()
 	last := r.words[bot]
 	r.mu.Unlock()
@@ -204,15 +204,17 @@ func waitingItems(items []proto.OrcaBotItem, now time.Time) (n int, ask string) 
 	return n, ask
 }
 
-// botChats are Orca's chats on this computer, by their Orca session and by the workspace they run in.
+// botChats are Orca's chats on this computer, by their Orca session and by the workspace they run in. The bridge looks
+// at them at every refresh: they are pointed to, not copied.
 type botChats struct {
-	bySession map[string]orcaChat
-	bySpace   map[string][]orcaChat
+	bySession map[string]*orcaChat
+	bySpace   map[string][]*orcaChat
 }
 
 func botChatsOf(chats []orcaChat) botChats {
-	out := botChats{bySession: make(map[string]orcaChat, len(chats)), bySpace: map[string][]orcaChat{}}
-	for _, c := range chats {
+	out := botChats{bySession: make(map[string]*orcaChat, len(chats)), bySpace: map[string][]*orcaChat{}}
+	for i := range chats {
+		c := &chats[i]
 		out.bySession[c.orca] = c
 		out.bySpace[c.tree.WorktreeID] = append(out.bySpace[c.tree.WorktreeID], c)
 	}
@@ -264,9 +266,11 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 	if meta == nil {
 		return
 	}
-	sessions := make(map[string]string, len(orcaOf))
+	sessions := make(map[string]string, len(meta.homes))
 	for persona, orca := range orcaOf {
-		sessions[orca] = persona
+		if meta.homes[orca] {
+			sessions[orca] = persona
+		}
 	}
 	all := botChatsOf(chats)
 	now := make(map[string]proto.OrcaBot, len(meta.homes))

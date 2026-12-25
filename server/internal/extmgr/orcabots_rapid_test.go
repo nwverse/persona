@@ -2,6 +2,7 @@ package extmgr
 
 // Property tests for the rows of Agents → Bots (orcabots_rows.go), driven through the manager's own reads and lists:
 //   - a computer's last answer has one row for each of its bots, whatever order it lists them in;
+//   - a bot is unavailable exactly while the last look did not find it there, or it has no chat open;
 //   - an app that pulls again only what it is told of shows what the rows say, whatever happens to the bots and their
 //     computer, and is told of nothing that did not change;
 //   - a computer is read once at a time, and what is said of it during a read is read after it.
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/agents"
@@ -112,16 +114,32 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 		h.agents.Updated("bot_mine", []string{agents.BotSessionKey})
 		told()
 		app := pull(rt)
-		shown := map[string]bool{"bot_mine:endpoint": true} // the bot registered by hand always has its row
-		read := func() {                                    // a read that is answered shows the bots of the roster
+		// What the last look left of each bot, by its row, and whether it found the bot there. The one registered by hand
+		// has a row from the start, and is known once a roster has had it.
+		type looked struct{ there, chat bool }
+		last := map[string]looked{}
+		look := func() {
 			peer.set(func(p *orcaBotsPeer) {
-				if p.fail || !m.isOnline() {
-					return
+				if m.isOnline() && p.fail {
+					return // no answer: everything stays
 				}
-				shown = map[string]bool{"bot_mine:endpoint": true}
+				mine, known := last["bot_mine:endpoint"]
+				if m.isOnline() {
+					clear(last) // the roster is all of them
+				}
+				for id, b := range last {
+					last[id] = looked{chat: b.chat}
+				}
+				if known {
+					last["bot_mine:endpoint"] = looked{chat: mine.chat}
+				}
 				for _, b := range p.roster.Bots {
-					if b.BotID != "bot-1" {
-						shown[botSource(string(b.BotID), b.Name)+":endpoint"] = true
+					id := botSource(string(b.BotID), b.Name) + ":endpoint"
+					if b.BotID == "bot-1" {
+						id = "bot_mine:endpoint"
+					}
+					if m.isOnline() {
+						last[id] = looked{there: true, chat: b.HomeSessionID != ""}
 					}
 				}
 			})
@@ -144,11 +162,11 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 				peer.set(func(p *orcaBotsPeer) { p.roster = roster })
 			case "look":
 				h.discoverOrcaBots(ctx)
-				read()
+				look()
 			case "told":
 				if h.readsOrcaBots(m) {
 					h.readOrcaBots(ctx, m)
-					read()
+					look()
 				}
 			case "online":
 				online(!m.isOnline())
@@ -166,8 +184,19 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 				h.agents.PollOnce(ctx)
 			}
 			now := said(rt)
-			if ids := slices.Collect(maps.Keys(now)); len(ids) != len(shown) || slices.ContainsFunc(ids, func(id string) bool { return !shown[id] }) {
-				rt.Fatalf("%s: rows of %v, the computer's last answer has %v", step, ids, shown)
+			for id, said := range now {
+				b, known := last[id]
+				if !known && (id != "bot_mine:endpoint" || strings.Contains(said, `"bot":`)) {
+					rt.Fatalf("%s: a row of a bot no look found: %s", step, said)
+				}
+				if known && strings.Contains(said, `"status":"unavailable"`) == (b.there && b.chat) {
+					rt.Fatalf("%s: the last look left %+v, the row says %s", step, b, said)
+				}
+			}
+			for id := range last {
+				if now[id] == "" {
+					rt.Fatalf("%s: %s has no row", step, id)
+				}
 			}
 			for _, e := range told() {
 				ids := e["session_ids"].([]any)
