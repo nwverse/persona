@@ -2186,17 +2186,21 @@ private struct AgentsList: View {
             // A card of its own on the page, as the agents' cards. The capsules: several groups of hubs,
             // the card says whose (one group: as it always was, no machine); State Cards: as the
             // grouped list's card says, the machine and the agent.
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
-                                   inCell: false, sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
+                                   inCell: false, sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .listRowInsets(Self.capsuleInsets)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("agents.interaction")
         } else {
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: machine(ix.machineRef)?.title,
-                                   agentLabel: session(ix.sessionKey)?.agentLabel ?? "Claude", inCell: true,
-                                   sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: cardSession?.agentLabel ?? "Claude", inCell: true,
+                                   sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .alignmentGuide(.listRowSeparatorLeading) { _ in 0 } // rows of different shapes: one line
                 .accessibilityIdentifier("agents.interaction")
         }
@@ -2207,10 +2211,12 @@ private struct AgentsList: View {
     @ViewBuilder private func stackedCards(_ cards: [Interaction], dividers: Bool) -> some View {
         ForEach(Array(cards.enumerated()), id: \.element.uid) { i, ix in
             if i > 0 && dividers { Divider().padding(.vertical, Theme.Space.s) }
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
                                    inCell: true, showsPlace: i == 0,
-                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix)) { openCard(ix) }
+                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix),
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .padding(.top, i > 0 && !dividers ? Theme.Space.m : 0)
                 .accessibilityIdentifier("agents.interaction")
         }

@@ -195,6 +195,14 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case computer
     case codexTerminal
     case sourceUnavailable
+    /// Another app takes the answer (`terminal_only: true` with known `answer_in`, #41220).
+    case answerInApp(AnswerApp)
+
+    /// True when the block is a quiet informational line naming the external app that takes the answer.
+    var isAnswerInApp: Bool {
+        if case .answerInApp = self { return true }
+        return false
+    }
 
     var message: String {
         switch self {
@@ -202,6 +210,9 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
         case .computer: String(localized: "This session can't be answered from here. Answer it on the computer.")
         case .codexTerminal: String(localized: "Review the hooks in the original Codex terminal.")
         case .sourceUnavailable: String(localized: "Waiting for the original Codex question to become available again.")
+        case .answerInApp(let app):
+            let name = MachineEngine.displayName(app.rawValue)
+            return String(localized: "This version of \(name) takes the answer only in \(name) itself, on the computer or in its phone app.")
         }
     }
 }
@@ -211,8 +222,21 @@ nonisolated extension Interaction {
     /// session the node could tie it to (docs/integrations/script-cli.md「Attribution」).
     var isSessionless: Bool { sessionID.isEmpty }
 
+    /// Whether another app takes this card's answer (`terminal_only: true` with non-empty `answer_in`, #41220;
+    /// matches server's `proto.Interaction.AnsweredElsewhere()`). Stays the owner's until answered there.
+    var answeredElsewhere: Bool { terminalOnly == true && answerIn != nil }
+
+    /// The known external app whose read-only card this client renders (`terminal_only: true` with `answer_in: "orca"`,
+    /// #41220; web's `cardToRead`). Nil for every other card, including an app a later hub names (which stays locked
+    /// with the generic "answer it on the computer" line).
+    var readInApp: AnswerApp? {
+        guard terminalOnly == true, case .orca? = answerIn else { return nil }
+        return .orca
+    }
+
     var codexSourceBlock: AnswerBlock? {
         if questionSourceUnavailable == true { return .sourceUnavailable }
+        if let app = readInApp { return .answerInApp(app) }
         if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }
         return nil
     }

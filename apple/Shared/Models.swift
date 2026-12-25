@@ -4572,6 +4572,28 @@ nonisolated func interactionRemovalMatches(_ candidate: Interaction, resolved: I
     return candidate.createdAtWire == occurrence
 }
 
+/// The external app that takes a card's answer when Persona cannot (`Interaction.answer_in`, #41220).
+/// An unrecognized value from a newer hub decodes to `.unknown(raw)` without dropping the card.
+nonisolated enum AnswerApp: Hashable, Sendable {
+    case orca
+    case unknown(String)
+
+    var rawValue: String {
+        switch self {
+        case .orca: "orca"
+        case .unknown(let raw): raw
+        }
+    }
+
+    init?(wire: String?) {
+        guard let raw = wire?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        switch raw {
+        case "orca": self = .orca
+        default: self = .unknown(raw)
+        }
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -4601,6 +4623,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Whether the hub can accept an answer before it reaches the Agent (#18270).
     var canQueueAnswer: Bool?
     var terminalOnly: Bool?
+    /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
+    var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
     var answerDelivery: String?
     var plan: String?
@@ -4824,7 +4848,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
-        case terminalOnly = "terminal_only", questionSourceUnavailable = "question_source_unavailable"
+        case terminalOnly = "terminal_only", answerIn = "answer_in", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -4867,6 +4891,11 @@ nonisolated extension Interaction {
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
         canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
         terminalOnly = try c.decodeIfPresent(Bool.self, forKey: .terminalOnly)
+        if let rawAnswerIn = try? c.decodeIfPresent(String.self, forKey: .answerIn) {
+            answerIn = AnswerApp(wire: rawAnswerIn)
+        } else {
+            answerIn = nil
+        }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
@@ -4953,6 +4982,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
         try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
+        try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
