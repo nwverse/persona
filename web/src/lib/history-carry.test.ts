@@ -30,6 +30,15 @@ describe("the same item in a history told anew", () => {
     const shifted = old.map((i, n) => ({ ...i, id: old[(n + 6) % old.length]!.id })); // ids that are positions now name others
     expect(matchItems(old, shifted).get("u1#0")).toMatchObject({ text: "words of u1" });
   });
+  it("is not taken for the one that has its line number now, when ids are only that", () => {
+    const lined = (items: Item[]) => items.map((i, n) => ({ ...i, seq: n + 1, id: `${n + 1}#0` }));
+    const old = lined([...chat(12), { ...chat(12).at(-1)!, kind: "image", text: undefined, ts: at(90) } as Item]), cut = lined(old.slice(18)); // the first three turns are gone
+    const found = matchItems(old, cut);
+    expect(found.size).toBe(cut.length - 1); // all but the picture, which says nothing
+    for (const [id, item] of found) expect([item.ts, item.text, item.tool_input], id).toEqual([old[+id.split("#")[0]! - 1]!.ts, old[+id.split("#")[0]! - 1]!.text, old[+id.split("#")[0]! - 1]!.tool_input]);
+    expect(carryReader(old, cut, found, ["27#0"])).toEqual({ from: "27#0", id: "9#0", exact: true });
+    expect(matchItems(old, old).size).toBe(old.length); // and an unchanged one is known whole
+  });
   it("is not guessed when two say the same in the same second, or when it has no time", () => {
     const [u, , c] = chat(1) as [Item, Item, Item];
     const twice = [u, c, { ...c, id: "c1b#0", seq: 9 }];
@@ -83,6 +92,15 @@ describe("reading back to the reader", () => {
     const moved = search({ reading: () => (looks++ ? ["c20#0"] : ["c2#0"]) });
     await moved.run();
     expect(moved.older).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    let here: string[] | undefined = ["c2#0"], asked: AbortSignal | undefined;
+    const stuck = search({ reading: () => here, older: vi.fn((_: number, signal: AbortSignal) => { asked = signal; return new Promise<ItemsPage>(() => {}); }) }).run();
+    await vi.advanceTimersByTimeAsync(500);
+    here = undefined; // went to the end while a page was on its way
+    await vi.advanceTimersByTimeAsync(150);
+    expect(span((await stuck).page)).toEqual(["new-u29#0", 12, true]);
+    expect([asked!.aborted, vi.getTimerCount()]).toEqual([true, 0]);
+    vi.useRealTimers();
     const left = search({ reading: () => undefined });
     expect(span((await left.run()).page)).toEqual(["new-u29#0", 12, true]);
     expect(left.older).not.toHaveBeenCalled();

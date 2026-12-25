@@ -1084,6 +1084,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         const bytes = overlapBytes(b, MAX_OVERLAP_BYTES - pendingBytes + 1);
         if (pendingFrames.length >= MAX_OVERLAP_FRAMES || pendingItemCount + b.length > MAX_OVERLAP_ITEMS || pendingBytes + bytes > MAX_OVERLAP_BYTES) {
           pageHub.invalidThrough = ticket;
+          stopBack?.();
           pendingFrames = [];
           pendingItemCount = 0;
           pendingBytes = 0;
@@ -1875,11 +1876,12 @@ export function useTranscript(mid: string, sid: string, opts: {
       },
     });
 
-    // The rows shown give way to `next`: what the reader was at and had opened goes by the new history's names.
+    // The rows shown give way to `next`: what the reader was at and had opened goes by the new history's names. Only the
+    // chat itself does this: another view of the session (Background activity) shares what is opened.
     const carry = (next: Item[]) => {
       const prev = itemsRef.current;
       carried.current = undefined;
-      if (!cachedCarry || !prev.length || !next.length) return;
+      if (!cachedCarry || !reading.current || !prev.length || !next.length) return;
       const found = cachedCarry.matchItems(prev, next), ids = reading.current?.(), last = next[next.length - 1]!;
       const names = cachedCarry.carriedNames(prev, found);
       rekeyExpanded(`${mid}/${sid}:`, names.key, names.line);
@@ -1889,29 +1891,48 @@ export function useTranscript(mid: string, sid: string, opts: {
       };
     };
     let reached: Item[] = []; // the placeholders whose steps came with the page (reachReader)
-    /** A history told anew that joins the loaded rows nowhere: the newest page, read back to what the reader looks at. */
+    /** A page of a changed history while the reader is above the end. */
+    const awayFrom = (p: ItemsPage) => (replacing.current || Boolean(p.history && history.current && p.history !== history.current)) &&
+      !p.fallback && !p.more_after && Boolean(p.items?.length) && itemsRef.current.length > 0 && (authoritative || everAuthoritative) &&
+      !expandedClear.current && (p.clear_floor_seq === undefined || p.clear_floor_seq === clearFloor.current) && Boolean(reading.current?.()?.length);
+    /** Whether it joins the loaded rows nowhere, so that all of them would go (transcript-reconcile.ts). */
+    const unjoined = (p: ItemsPage) => Boolean(cachedCarry && cachedReconcile && !cachedReconcile({
+      prevItems: itemsRef.current, prevHistory: history.current, prevCommittedToSeq: committedWatermark.current,
+      prevHasMore: hasMoreRef.current, expanded: expanded.current, page: p, pushes: [],
+    }).reconciled);
+    let backs = { history: "", times: 0 }; // how often a history was read back: a busy chat can outrun it
+    let stopBack: (() => void) | undefined;
+    let broughtBack: ItemsPage | undefined;
+    let outrun = false; // another view of the session committed a newer page meanwhile
+    /** The newest page, read back to what the reader looks at when it would take all rows' place. */
     async function readBack(p: ItemsPage, pageQuery: string, signal: AbortSignal): Promise<ItemsPage> {
-      const rotated = replacing.current || Boolean(p.history && history.current && p.history !== history.current);
-      if (!rotated || p.fallback || p.more_after || !p.items?.length || !itemsRef.current.length || !(authoritative || everAuthoritative) ||
-        expandedClear.current || (p.clear_floor_seq !== undefined && p.clear_floor_seq !== clearFloor.current) || !reading.current?.()?.length) return p;
+      if (!awayFrom(p)) return p;
       await loadReconcile();
-      if (signal.aborted || !cachedCarry || cachedReconcile?.({
-        prevItems: itemsRef.current, prevHistory: history.current, prevCommittedToSeq: committedWatermark.current,
-        prevHasMore: hasMoreRef.current, expanded: expanded.current, page: p, pushes: [],
-      }).reconciled) return p;
+      if (signal.aborted || !cachedCarry || !unjoined(p)) return p;
+      const told = p.history ?? "";
+      backs = { history: told, times: backs.history === told ? backs.times + 1 : 1 };
+      if (backs.times > 2) return p;
       if (!replacing.current) {
-        pendingHistory = p.history ?? "";
+        pendingHistory = told;
         setReplacing(true);
       }
-      const ask = (query: string) => api<ItemsPage>(`${pageReadKey}/items?${query}`, { signal, dedupe: false });
+      const stop = new AbortController();
+      stopBack = () => stop.abort();
+      signal.addEventListener("abort", stopBack);
+      const ask = (query: string, asked: AbortSignal) => api<ItemsPage>(`${pageReadKey}/items?${query}`, { signal: asked, dedupe: false });
       const older = pageQuery.replace(/\bturns=\d+/, `turns=${cachedCarry.OLDER_TURNS}`);
-      const back = await cachedCarry.reachReader({
-        prev: () => itemsRef.current, page: p, reading: () => reading.current?.(), opened: expanded.current,
-        older: (before) => ask(`${older}&before_seq=${before}`),
-        range: (from, through) => ask(`from_seq=${from}&through_seq=${through}&lazy_images=1`),
-      });
-      reached = back.opened;
-      return back.page;
+      try {
+        const back = await cachedCarry.reachReader({
+          prev: () => itemsRef.current, page: p, reading: () => reading.current?.(), opened: expanded.current, signal: stop.signal,
+          older: (before, asked) => ask(`${older}&before_seq=${before}`, asked),
+          range: (from, through, asked) => ask(`from_seq=${from}&through_seq=${through}&lazy_images=1`, asked),
+        });
+        reached = back.opened;
+        return back.page;
+      } finally {
+        signal.removeEventListener("abort", stopBack);
+        stopBack = undefined;
+      }
     }
 
     function commitPage(p: ItemsPage, fromWs = false, ticket?: number) {
@@ -2239,6 +2260,12 @@ export function useTranscript(mid: string, sid: string, opts: {
         rewritten(); // Take a fresh snapshot after both conflicting observations.
         return;
       }
+      if (p !== broughtBack && awayFrom(p) && unjoined(p)) {
+        // Another view of the session read it, and only the newest turns. This one's own read goes back to its reader.
+        if (replacing.current && !ready) outrun = true;
+        else rewritten(p.history);
+        return;
+      }
       commitPage(p, false, ticket);
       if (pageHub.invalidThrough && !p.fallback && authoritative && !replacing.current) {
         queueGapFill();
@@ -2373,9 +2400,15 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (catchUpSignal && (pageCtl.signal.aborted || p.fallback || !p.items?.length)) return false;
         if (ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
         receivedItems = Boolean(p.items?.length);
+        outrun = false;
         p = await readBack(p, pageQuery, pageCtl.signal);
-        if (dead || version !== pageRequest || ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
-        publishPageRead(pageReadHubKey, ticket, p);
+        if (dead || version !== pageRequest || ticket <= pageHub.invalidThrough || (!outrun && pageReadSuperseded(pageReadHubKey, ticket))) return false;
+        broughtBack = p;
+        if (outrun) {
+          // The other view's page is newer than this one's end: this one goes in here only, and what came since is asked for.
+          commitPage(p, false, ticket);
+          queueGapFill();
+        } else publishPageRead(pageReadHubKey, ticket, p);
         if (dead || version !== pageRequest) return false;
         if (p.fallback || emptyConfirmTimer !== undefined) {
           setNotLive(true);

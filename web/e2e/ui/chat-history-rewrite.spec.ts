@@ -7,17 +7,17 @@ import { AT, MACHINE, MAIN_ID, expect, test, type OpenAppFn } from "./fixtures/m
 // that has it: PERSONA_UI_E2E_BROWSER=webkit npx playwright test e2e/ui/chat-history-rewrite.spec.ts
 
 type Row = Item & { ts: string };
-const items = (turns: number): Row[] => {
+const items = (turns: number, long?: { turn: number; steps: number }): Row[] => {
   const out: Row[] = [];
   for (let turn = 1; turn <= turns; turn++) {
     const add = (second: number, item: Omit<Item, "seq" | "ts">) => out.push({ ...item, seq: out.length + 1, ts: new Date(Date.parse(AT) + (turn * 60 + second) * 1000).toISOString() });
     add(0, { id: `u${turn}#0`, role: "user", kind: "text", text: `Question ${turn}: what does this step do?` });
     add(2, { id: `t${turn}#0`, role: "assistant", kind: "thinking", text: `Thinking about step ${turn}. `.repeat(12) });
-    for (const part of [1, 2]) {
+    for (let part = 1; part <= (long?.turn === turn ? long.steps : 2); part++) {
       add(3 + part, { id: `c${turn}-${part}#0`, role: "assistant", kind: "tool_use", tool_use_id: `call-${turn}-${part}`, tool_name: "Bash", tool_input: { command: `echo step ${turn} part ${part}` } });
       add(4 + part, { id: `r${turn}-${part}#0`, role: "user", kind: "tool_result", tool_use_id: `call-${turn}-${part}`, text: `output ${turn}.${part}` });
     }
-    add(20, { id: `a${turn}#0`, role: "assistant", kind: "text", text: `Answer ${turn}. ${"It explains the step in a few plain sentences. ".repeat(6)}` });
+    add(long?.turn === turn ? 59 : 20, { id: `a${turn}#0`, role: "assistant", kind: "text", text: `Answer ${turn}. ${"It explains the step in a few plain sentences. ".repeat(6)}` });
   }
   return out;
 };
@@ -31,8 +31,8 @@ const folded = (all: Row[]): Row[] => all.flatMap((item): Row[] => {
 });
 
 /** The chat over a hub that pages as the real one does: the newest two turns, then ten at a time. */
-async function openChat(openApp: OpenAppFn, turns: number, folds = false) {
-  const hub = { all: items(turns), history: "first", reads: [] as string[], answer: undefined as undefined | (() => Promise<void>) };
+async function openChat(openApp: OpenAppFn, turns: number, folds = false, all = items(turns)) {
+  const hub = { all, history: "first", reads: [] as string[], answer: undefined as undefined | (() => Promise<void>) };
   let send: ((message: Record<string, unknown>) => void) | undefined;
   const page = await openApp({
     path: `/persona/${MAIN_ID}`, viewport: { width: 1000, height: 760 },
@@ -67,6 +67,8 @@ async function openChat(openApp: OpenAppFn, turns: number, folds = false) {
     await page.evaluate(() => { const view = document.querySelector("[data-chat-scroll]")!; view.scrollTop = view.scrollHeight; });
     return before === asked && await toEnd(page) <= 2;
   }, { intervals: [400] }).toBe(true);
+  // WebKit tells of a scroll a frame later: one still on its way would make the first step up look like a step down.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   /** One more line at the end, told by the socket. */
   const say = (text: string) => {
     const last = hub.all.at(-1)!;
@@ -120,6 +122,8 @@ const again = (all: Row[], turn: number) => all.map((item) => (new RegExp(`^[cra
 
 /** The same history under other ids and line numbers, as when a runtime's own items give way to its transcript. */
 const renamed = (all: Row[]): Row[] => all.map((item) => ({ ...item, id: `new-${item.id}`, seq: item.seq + 1000, ...(item.tool_use_id ? { tool_use_id: `new-${item.tool_use_id}` } : {}) }));
+/** Ids that are only line numbers, as several runtimes make them. */
+const lined = (all: Row[]): Row[] => all.map((item, line) => ({ ...item, id: `${line + 1}#0`, seq: line + 1 }));
 const without = (all: Row[], turn: number) => all.filter((item) => !new RegExp(`^[utcra]${turn}(-|#)`).test(item.id));
 
 for (const turns of [14, 40]) { // drawn whole, and as a window of rows
@@ -151,6 +155,37 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     expect(Math.abs((await place(page, turns - 10)).top! - before.top!)).toBeLessThanOrEqual(2);
     expect(hub.reads.filter((read) => read === "steps")).toHaveLength(1);
     await expect(page.locator("[data-line]", { hasText: `Question ${turns - 10}:` }).locator("[data-action-row]")).toHaveCount(2);
+  });
+
+  test(`${turns} turns: ids that are line numbers do not open another row, nor take its place`, async ({ openApp }) => {
+    const { page, hub, rewrite } = await openChat(openApp, turns, false, lined(items(turns)));
+    await readAt(page, turns - 8);
+    const before = await place(page, turns - 8);
+    await rewrite(lined(hub.all.slice(7 * 3))); // the first three turns are gone
+    expect((await place(page, turns - 8)).open).toEqual(before.open);
+    expect(Math.abs((await place(page, turns - 8)).top! - before.top!)).toBeLessThanOrEqual(2);
+    await expect(page.locator("[data-chat-scroll] [data-work-group] > button[aria-expanded=true]")).toHaveCount(1);
+  });
+
+  test(`${turns} turns: deep in a long opened summary, the step stays where it is`, async ({ openApp }) => {
+    const turn = turns - 5, { page, hub, rewrite } = await openChat(openApp, turns, false, items(turns, { turn, steps: 150 }));
+    await readAt(page, turn);
+    const step = () => page.evaluate((command) => {
+      const view = document.querySelector("[data-chat-scroll]")!;
+      const row = [...view.querySelectorAll("[data-action-row]")].find((el) => el.textContent!.includes(command));
+      return row ? row.getBoundingClientRect().top - view.getBoundingClientRect().top : null;
+    }, `echo step ${turn} part 120`);
+    await expect.poll(step).not.toBeNull(); // drawn a part at a time
+    await page.evaluate(async (by) => {
+      const view = document.querySelector("[data-chat-scroll]")!;
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }));
+      view.scrollTop += by;
+    }, (await step())! - 200);
+    await page.waitForTimeout(400);
+    const before = await step();
+    await rewrite(renamed(hub.all));
+    await page.waitForTimeout(1500);
+    expect(Math.abs((await step())! - before!)).toBeLessThanOrEqual(2);
   });
 
   test(`${turns} turns: the old rows stay and scroll while the new history is read, and the place is where the reader is then`, async ({ openApp }) => {

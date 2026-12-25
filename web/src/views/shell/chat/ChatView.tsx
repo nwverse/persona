@@ -51,7 +51,7 @@ import { PREVIEW_FEATURE } from "../../../lib/preview-link";
 import { buildSessionTaskIndex, loopCadence, loopNext, stableSubagents, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../../lib/tasks";
 import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
-import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
+import { turnWorkId, spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
@@ -197,7 +197,7 @@ import { backgroundTurn, waitingOnSubagents } from "../../../lib/background-work
 import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, splitSubagentLink, useOverviewSubagentsAsk, useSubagentLink, useSubagentPanelAsk } from "../../../lib/subagent-link";
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../../lib/child-cards";
 import { useChildRow, useChildSessions } from "../../../lib/use-child-sessions";
-import { openExpanded } from "../../chat/expanded";
+import { expandedEntries, openExpanded } from "../../chat/expanded";
 import { containsInput } from "../../../lib/user-input-entry";
 import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
@@ -1830,6 +1830,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     keptLateTimer.current = 0;
     kept.current.place = undefined;
   }, []);
+  // After a history told anew: the reader's item under its new name, until its row is drawn and held (`landCarried`).
+  const carriedTo = useRef<{ id?: string; line: string; at: number; rowAt: number; whole: string[]; until: number } | null>(null);
   const cancelNavigation = useCallback((opts?: { keepPlace?: boolean }) => {
     navigation.current++;
     pendingTarget.current = undefined;
@@ -1840,6 +1842,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     jumping.current = 0;
     clearTimeout(landing.current?.quiet);
     landing.current = null;
+    carriedTo.current = null;
     clearDisclosureAnchor();
     if (!opts?.keepPlace) clearKeptPlace();
     if (scrollMode.current === "jumping_to_end" || scrollMode.current === "landing_target") {
@@ -2127,13 +2130,21 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const line = linesNow.current.find(({ id }) => id === at.segmentId), ids = [...(at.itemId ? [at.itemId] : []), ...(line ? lineItemIds(line) : [])];
     return ids.length ? ids : undefined;
   };
-  // After a history told anew: the reader's item under its new name, until its row is drawn and held (`land`).
-  const carriedTo = useRef<{ id: string; line: string; at: number } | null>(null);
   const landCarried = useCallback((el: HTMLElement) => {
-    const to = carriedTo.current, row = to && chatLineRow(el, to.line);
-    if (!to || !row) return;
+    const to = carriedTo.current;
+    if (!to) return;
+    if (performance.now() > to.until) carriedTo.current = null;
+    const row = carriedTo.current && chatLineRow(el, to.line);
+    if (!row) return;
+    const item = to.id === undefined ? row : row.querySelector(`[data-items~="${CSS.escape(to.id)}"]`);
+    if (!item && to.whole.length) {
+      // A long summary draws its first steps only (work-budget.ts); asked from outside it draws them all, and the change
+      // of size comes back here.
+      openExpanded(to.whole.splice(0));
+      return;
+    }
     carriedTo.current = null;
-    land(row.querySelector(`[data-items~="${CSS.escape(to.id)}"]`) ?? row, to.at);
+    land(item ?? row, item ? to.at : to.rowAt);
   }, [land]);
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
@@ -2378,6 +2389,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (!sc) return;
     if (gliding.current || scrollMode.current === "jumping_to_end") return;
+    landCarried(sc);
     const height = sc.scrollHeight;
     const settled = settledHistory.current;
     if (settled?.el === sc) settled.height = height;
@@ -2422,7 +2434,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const shift = shiftAbove(changes, viewTop);
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
+  }, [holdLanding, landCarried, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
@@ -3984,7 +3996,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         // The same item goes where it was. One before it, when the item is gone, starts there, or at the view's top.
         const inRow = carried.exact && carried.from === was.itemId, at = carried.exact ? was.offset : Math.max(0, was.offset - was.intraOffset);
         semanticAnchor.current = { sessionKey, segmentId: carriedLine, itemId: carried.id, offset: at, intraOffset: inRow ? was.intraOffset : 0, scrollTop: el.scrollTop };
-        carriedTo.current = { id: inRow || !carried.exact ? carried.id : "", line: carriedLine, at };
+        const scope = `${mid}/${sid}:`, work = scope + turnWorkId(carriedLine);
+        carriedTo.current = {
+          id: inRow || !carried.exact ? carried.id : undefined, line: carriedLine, at, rowAt: inRow ? was.offset - was.intraOffset : at, until: performance.now() + 1500,
+          whole: expandedEntries(scope).filter(([key, open]) => open && (key === work || key.startsWith(`${work}:`))).map(([key]) => key),
+        };
+        pinLineFor(carriedLine);
         restoreSemanticAnchor(el, semanticAnchor.current, { offsetOfLine: (id) => virtualRef.current?.offsetOfLine(id) }, (top) => setScrollTop(el, top));
         landCarried(el);
       } else if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {

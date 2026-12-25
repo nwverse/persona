@@ -11,7 +11,8 @@ import { expandedEntries, forgetExpanded, openExpanded } from "./expanded";
 
 interface Call { url: string; resolve: (page: ItemsPage) => void; reject: (error: unknown) => void }
 const calls: Call[] = [];
-let push: (event: Partial<ItemsEvent>) => void;
+const heard = new Set<(event: ItemsEvent) => void>();
+const push = (event: Partial<ItemsEvent>) => heard.forEach((h) => h({ machine_id: "m", session_id: "s", items: [], ...event } as ItemsEvent));
 vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   api: (url: string) => new Promise((resolve, reject) => calls.push({ url, resolve, reject })),
@@ -19,8 +20,8 @@ vi.mock("../../lib/api", async (orig) => ({
 vi.mock("../../lib/store", async (orig) => ({
   ...(await orig<typeof import("../../lib/store")>()),
   listenSession: (_mid: string, _sid: string, h: { items?: (e: ItemsEvent) => void }) => {
-    push = (event) => h.items?.({ machine_id: "m", session_id: "s", items: [], ...event } as ItemsEvent);
-    return () => {};
+    if (h.items) heard.add(h.items);
+    return () => { if (h.items) heard.delete(h.items); };
   },
   send: () => {},
 }));
@@ -31,6 +32,12 @@ let host: HTMLDivElement, root: Root, shown: Transcript, reading: string[] | und
 const look = () => reading;
 function Probe() {
   shown = useTranscript("m", "s", { reading: look });
+  return null;
+}
+/** Another view of the same session (Background activity): it has no reader of its own. */
+let other: Transcript;
+function Drawer() {
+  other = useTranscript("m", "s", {});
   return null;
 }
 const row = (id: string, seq: number, role: Item["role"] = "assistant"): Item => ({ id: `${id}#0`, seq, role, kind: "text", text: `words of ${id}`, ts: new Date(Date.UTC(2026, 10, 28, 8, 0, seq)).toISOString() });
@@ -121,6 +128,54 @@ describe("a history told anew while the reader is above the end", () => {
     await answer("before_seq=213", page("h3", third.slice(0, 12), { has_more: false }));
     expect(ids()).toEqual(third.map((i) => i.id.replace("#0", "")));
     expect(shown.replaceEpoch).toBe(1);
+  });
+
+  it("shows the new history at once when the reader goes to the end on the way", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      reading = ["a2#0"];
+      act(() => push({ history: "h2", to_seq: 116 }));
+      await answer("turns=2", page("h2", told.slice(12)));
+      expect(shown.replacing).toBe(true);
+      reading = undefined;
+      await act(async () => { vi.advanceTimersByTime(150); await vi.dynamicImportSettled(); });
+      expect([shown.replacing, ids()]).toEqual([false, ["new-u7", "new-a7", "new-u8", "new-a8"]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not start over for ever in a chat that says more than can be kept meanwhile", async () => {
+    reading = ["a2#0"];
+    act(() => push({ history: "h2", to_seq: 116 }));
+    let seq = 116;
+    const flood = () => act(() => { for (let i = 0; i < 65; i++) push({ history: "h2", from_seq: seq, to_seq: ++seq, items: [row(`more${seq}`, seq)] }); });
+    for (let round = 0; round < 2; round++) {
+      await answer("turns=2", page("h2", told.slice(12)));
+      expect(calls.some((c) => c.url.includes("before_seq"))).toBe(true);
+      flood();
+      await settle();
+      calls.splice(0, calls.findIndex((c) => c.url.includes("turns=2")));
+    }
+    await answer("turns=2", page("h2", told.slice(12)));
+    await settle();
+    expect([shown.replacing, ids().slice(0, 4)]).toEqual([false, ["new-u7", "new-a7", "new-u8", "new-a8"]]);
+  });
+
+  it("is not cut short by another view of the session, which leaves what is opened alone", async () => {
+    const drawer = document.createElement("div"), second = createRoot(drawer);
+    act(() => second.render(<Drawer />));
+    await answer("after_seq=16", page("h1", [], { to_seq: 16, has_more: false })); // it starts from the saved copy
+    reading = ["a2#0"];
+    openExpanded(["m/s:thinking:a2#0"]);
+    act(() => push({ history: "h2", to_seq: 116 }));
+    await answer("turns=2", page("h2", told.slice(12))); // the chat's own
+    await answer("turns=2", page("h2", told.slice(12))); // the drawer's
+    expect(other.items.map((i) => i.id)[0]).toBe("new-u7#0");
+    expect(ids()[0]).toBe("u1");
+    await answer("before_seq=113", page("h2", told.slice(0, 12), { has_more: false }));
+    expect(ids()).toEqual(told.map((i) => i.id.replace("#0", "")));
+    expect(shown.carried?.reader).toEqual({ from: "a2#0", id: "new-a2#0", exact: true });
+    expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true]]);
+    act(() => second.unmount());
   });
 
   it("shows what it has when an older page fails", async () => {

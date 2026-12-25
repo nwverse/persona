@@ -8,6 +8,8 @@ import type { Item, ItemsPage } from "./types";
 export const OLDER_TURNS = 10;
 export const OLDER_PAGES = 10;
 export const SEARCH_MS = 8_000;
+/** How often a page on its way is weighed against a reader who went to the end meanwhile. */
+const LEFT_MS = 100;
 /** How many of the summaries the reader had opened are read before the new history shows, the nearest first. */
 const OPENED_FOLDS = 6;
 
@@ -17,14 +19,24 @@ export interface Reached { page: ItemsPage; opened: Item[] }
 export interface CarriedReader { from: string; id: string; exact: boolean }
 
 const isMessage = (item: Item) => item.role === "user" && item.kind === "text";
+/** Block `x#2` of an entry: its part, 0 for the first. */
+const block = (id: string) => id.split("#")[1] ?? "0";
+const entry = (id: string) => id.split("#")[0]!;
+
+const words = (item: Item) => item.text ?? (item.tool_input === undefined ? "" : JSON.stringify(item.tool_input));
 /** What an item says, with the time its own computer gave it. Line numbers and ids start over with a history; the time
  *  and the words do not. None without a time or words. */
-function telling(item: Item): string | undefined {
-  const words = item.text ?? (item.tool_input === undefined ? undefined : JSON.stringify(item.tool_input));
-  return item.ts && words?.trim() ? JSON.stringify([item.role, item.kind, item.ts, item.tool_name ?? "", words]) : undefined;
+const telling = (item: Item) => item.ts && words(item).trim() ? JSON.stringify([item.role, item.kind, item.ts, item.tool_name ?? "", words(item)]) : undefined;
+/** Whether an id is made of its line's number, as several runtimes make them (`29#2`): another line has it next time. */
+const byNumber = (item: Item) => { const id = entry(item.id), line = String(item.seq); return id.endsWith(line) && !/\d/.test(id.at(-line.length - 1) ?? ""); };
+/** The item under the same id is the same one unless its time or its words speak against it (a reply still being written
+ *  goes on from its words). When the id is only a line number, both have to be there and the same. */
+function sameItem(a: Item, b: Item): boolean {
+  if (a.role !== b.role || a.kind !== b.kind || (a.tool_name ?? "") !== (b.tool_name ?? "") || (a.ts && b.ts && a.ts !== b.ts)) return false;
+  const said = words(a), says = words(b);
+  if (byNumber(a) || byNumber(b)) return Boolean(a.ts && b.ts) && said === says;
+  return said.startsWith(says) || says.startsWith(said);
 }
-/** An id can be a position in the history, and then names another item in the next one: one of the two must agree. */
-const sameItem = (a: Item, b: Item) => a.role === b.role && a.kind === b.kind && (a.ts === b.ts || (a.text ?? "") === (b.text ?? ""));
 
 /** Each old item's place in the new history: by its id, else by what it says. Two that say the same are not told apart. */
 export function matchItems(prev: readonly Item[], next: readonly Item[]): Map<string, Item> {
@@ -81,47 +93,59 @@ interface Search {
   /** What the reader is at now, the likeliest item first; none once they are at the end. */
   reading: () => readonly string[] | undefined;
   opened: ReadonlyMap<string, Fold>;
-  older: (before: number) => Promise<ItemsPage>;
-  range: (from: number, through: number) => Promise<ItemsPage>;
+  older: (before: number, signal: AbortSignal) => Promise<ItemsPage>;
+  range: (from: number, through: number, signal: AbortSignal) => Promise<ItemsPage>;
+  /** The read of the newest page this belongs to. */
+  signal?: AbortSignal;
 }
 
 /** Goes back from the newest page until it holds what the reader is looking at, and reads the summaries they opened, so
  *  that all of it can take the old rows' place at once. Where the reader is is asked again after each page. */
-export async function reachReader({ prev, page, reading, opened, older, range }: Search): Promise<Reached> {
-  const until = Date.now() + SEARCH_MS, current = (p: ItemsPage) => !p.fallback && (!p.history || p.history === page.history);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<undefined>((done) => { timer = setTimeout(() => done(undefined), SEARCH_MS); });
+export async function reachReader({ prev, page, reading, opened, older, range, signal }: Search): Promise<Reached> {
+  const current = (p: ItemsPage) => !p.fallback && (!p.history || p.history === page.history);
+  const stop = new AbortController(), end = () => stop.abort();
+  const stopped = new Promise<undefined>((done) => stop.signal.addEventListener("abort", () => done(undefined)));
+  const timer = setTimeout(end, SEARCH_MS), watch = setInterval(() => { if (!reading()?.length) end(); }, LEFT_MS);
+  signal?.addEventListener("abort", end);
+  if (signal?.aborted) end();
+  const ask = (read: Promise<ItemsPage>) => Promise.race([read.catch(() => undefined), stopped]);
   let items = page.items ?? [], more = Boolean(page.has_more);
-  for (let n = 0; more && n < OLDER_PAGES && Date.now() < until; n++) {
-    const ids = reading();
-    if (!ids?.length || reaches(prev(), items, ids)) break;
-    const p = await Promise.race([older(items[0]!.seq).catch(() => undefined), late]);
-    if (!p || !current(p) || !p.items?.length || p.items[0]!.seq >= items[0]!.seq) break;
-    items = mergeItems(p.items, items);
-    more = Boolean(p.has_more);
-  }
-  const folds = openedFolds(prev(), items, opened, reading());
-  const work = await Promise.all(folds.map(async (fold) => {
-    const steps: Item[] = [];
-    for (let from = fold.seq; Date.now() < until;) {
-      const p = await Promise.race([range(from, fold.fold!.through_seq).catch(() => undefined), late]);
-      if (!p || !current(p)) return [];
-      steps.push(...(p.items ?? []));
-      if (!p.more || !p.items?.length) return p.more ? [] : steps.filter((item) => insideFold(item, fold));
-      from = p.items.at(-1)!.seq + 1;
+  try {
+    for (let n = 0; more && n < OLDER_PAGES && !stop.signal.aborted; n++) {
+      const ids = reading();
+      if (!ids?.length || reaches(prev(), items, ids)) break;
+      const p = await ask(older(items[0]!.seq, stop.signal));
+      if (!p || !current(p) || !p.items?.length || p.items[0]!.seq >= items[0]!.seq) break;
+      items = mergeItems(p.items, items);
+      more = Boolean(p.has_more);
     }
-    return [];
-  }));
-  clearTimeout(timer);
-  for (const steps of work) if (steps.length) items = mergeItems(items, steps);
-  return { page: { ...page, items, has_more: more }, opened: folds.filter((_, i) => work[i]!.length > 0) };
+    const ids = reading(), folds = stop.signal.aborted || !ids?.length ? [] : openedFolds(prev(), items, opened, ids);
+    const work = await Promise.all(folds.map(async (fold) => {
+      const steps: Item[] = [];
+      for (let from = fold.seq; !stop.signal.aborted;) {
+        const p = await ask(range(from, fold.fold!.through_seq, stop.signal));
+        if (!p || !current(p)) return [];
+        steps.push(...(p.items ?? []));
+        if (!p.more || !p.items?.length) return p.more ? [] : steps.filter((item) => insideFold(item, fold));
+        from = p.items.at(-1)!.seq + 1;
+      }
+      return [];
+    }));
+    for (const steps of work) if (steps.length) items = mergeItems(items, steps);
+    return { page: { ...page, items, has_more: more }, opened: folds.filter((_, i) => work[i]!.length > 0) };
+  } finally {
+    clearTimeout(timer);
+    clearInterval(watch);
+    signal?.removeEventListener("abort", end);
+    end();
+  }
 }
 
 /** The new history's placeholders for the summaries the reader had opened: in the same message's turn, the same one
  *  counted from its start. */
-function openedFolds(prev: readonly Item[], items: readonly Item[], opened: ReadonlyMap<string, Fold>, ids: readonly string[] | undefined): Item[] {
+function openedFolds(prev: readonly Item[], items: readonly Item[], opened: ReadonlyMap<string, Fold>, ids: readonly string[]): Item[] {
   if (!opened.size) return [];
-  const found = matchItems(prev, items), reader = prev.find((item) => ids?.includes(item.id))?.seq ?? Infinity;
+  const found = matchItems(prev, items), reader = prev.find((item) => ids.includes(item.id))?.seq ?? Infinity;
   const near = [...opened.values()].sort((a, b) => Math.abs(a.seq - reader) - Math.abs(b.seq - reader)).slice(0, OPENED_FOLDS);
   const places: Item[] = [];
   for (const fold of near) {
@@ -134,10 +158,6 @@ function openedFolds(prev: readonly Item[], items: readonly Item[], opened: Read
   }
   return places;
 }
-
-/** Block `x#2` of an entry: its part, 0 for the first. */
-const block = (id: string) => id.split("#")[1] ?? "0";
-const entry = (id: string) => id.split("#")[0]!;
 
 /** The names what the reader opened goes by (views/chat/expanded.ts keys) under the new history: `key` for a kept choice,
  *  `line` for a line number. A name made of a line number that found no place has none: another row has that number now. */
