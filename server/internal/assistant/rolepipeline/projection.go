@@ -360,7 +360,9 @@ func BindStageSession(p *assistantwire.RolePipeline, session assistantwire.RoleP
 	if session.StageIndex == p.Current && StageBoundToAgent(p, session.MachineID, session.SessionID) {
 		return false
 	}
-	session.Model, session.At = cmpOr(session.Model, p.Stages[session.StageIndex].Model), now
+	if session.At = now; session.InsteadOf == "" { // the stage's model is its role's, not a stand-in's
+		session.Model = cmpOr(session.Model, p.Stages[session.StageIndex].Model)
+	}
 	p.StageSessions = append(p.StageSessions, session)
 	if session.StageIndex == p.Current {
 		p.ReceiptNudge = nil
