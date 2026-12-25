@@ -848,6 +848,27 @@ struct TaskListOpenReadTests {
         #expect(hub.listReads == 4, "the first opening after coming back to the front")
     }
 
+    /// The socket reconnects between two openings and no read lands in between (a resumed reconnect reads nothing): the
+    /// first opening on the new connection reads. So does one through another account's client.
+    @Test func anOpeningReadsOnANewConnectionAndForAnotherAccount() async throws {
+        let hub = PushedHub(), clock = PushClock(), socket = Socket(), open = Opener()
+        let (todos, tasks) = rig(clock: clock, hub: hub, socket: socket)
+        defer { todos.forget() }
+        let api = FakeHub().client
+        try await open(tasks, todos, api: api)
+        try await open(tasks, todos, api: api)
+        #expect(hub.listReads == 1)
+        socket.connection = 2
+        try await open(tasks, todos, api: api)
+        #expect(hub.listReads == 2, "the first opening on the new connection")
+        try await open(tasks, todos, api: api)
+        #expect(hub.listReads == 2)
+        var other = api
+        other.config.token = "another-account"
+        try await open(tasks, todos, api: other)
+        #expect(hub.listReads == 3, "another account's client")
+    }
+
     @Test func anOpeningDoesNotShortenThePushCooldown() async throws {
         let hub = PushedHub(), clock = PushClock(), socket = Socket(), open = Opener()
         let (todos, tasks) = rig(clock: clock, hub: hub, socket: socket)

@@ -800,12 +800,12 @@ final class TodoStore {
             default: break
             }
         }
-        let thrown = lastThrownByChange
+        let begunBefore = readsBegun
         await automaticReload(api: injected).value // a push's read: no owner window
-        // Its answer thrown away for a change made here meanwhile (a rename, a tick) and no read begun after it landed
-        // (a write's confirmation brings what the push said): the push is still unread, so it is read again at once.
-        // Openings used to cover it by reading the list each time (#41256).
-        if generation == requested, lastThrownByChange != thrown, lastLanded < lastThrownByChange {
+        // A read begun for this push or after it was thrown away for a change made here meanwhile (a rename, a tick), and
+        // none begun after the push landed (a write's confirmation would bring what the push said): the push is still
+        // unread, so it is read again at once. Openings used to cover it by reading the list each time (#41256).
+        if generation == requested, lastThrownByChange > begunBefore, lastLanded <= begunBefore {
             pushDirty = true
             pushUrgent = true
         }
