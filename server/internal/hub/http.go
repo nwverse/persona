@@ -755,14 +755,18 @@ func (h *Hub) markIncrementalReplyPlaceholders(ctx context.Context, m *Machine, 
 
 	// A client declaration survives a hub restart and names the item already in its cache. Resolve its owner before
 	// processing this delta so a non-empty delta updates that same row instead of appending a second copy.
+	declaredOwner := proto.Item{}
+	declaredOK := false
 	if pendingID != "" {
-		if _, ok := m.replyPending.owner(machineID, sid, pendingID); !ok {
-			_, _ = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, pendingID)
+		declaredOwner, declaredOK = m.replyPending.owner(machineID, sid, pendingID)
+		if !declaredOK {
+			declaredOwner, declaredOK = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, pendingID)
 		}
 	}
 
 	changed := false
 	missingID := ""
+	unsettled := map[string]bool{}
 	out := slices.Clone(rows)
 	for i := range out {
 		it := out[i]
@@ -778,6 +782,7 @@ func (h *Hub) markIncrementalReplyPlaceholders(ctx context.Context, m *Machine, 
 		}
 		marked, settled := transcripttext.MarkItemWithOwner(callCtx, machineID, sid, it, ownerItem, call)
 		if !settled {
+			unsettled[it.ID] = true
 			continue
 		}
 		out[i] = marked
@@ -798,12 +803,17 @@ func (h *Hub) markIncrementalReplyPlaceholders(ctx context.Context, m *Machine, 
 	}
 	var pending proto.Item
 	ok := false
-	if candidateID != "" {
-		pending, ok = m.replyPending.owner(machineID, sid, candidateID)
-		if !ok {
-			pending, ok = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, candidateID)
+	switch {
+	case candidateID != "":
+		if candidateID == pendingID && declaredOK {
+			pending, ok = declaredOwner, true
+		} else {
+			pending, ok = m.replyPending.owner(machineID, sid, candidateID)
+			if !ok {
+				pending, ok = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, candidateID)
+			}
 		}
-	} else {
+	case !unsettled[missingID]:
 		var candidate replyPlaceholder
 		candidate, ok = m.replyPending.latest(machineID, sid)
 		if ok {
@@ -811,7 +821,7 @@ func (h *Hub) markIncrementalReplyPlaceholders(ctx context.Context, m *Machine, 
 			candidateID = candidate.itemID
 		}
 	}
-	if !ok {
+	if !ok || unsettled[candidateID] {
 		return rows
 	}
 	marked, settled := transcripttext.MarkItemWithOwner(callCtx, machineID, sid, proto.Item{
