@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit/tuisubmittest"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -99,15 +98,6 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 	})
 	t.Run("exit", func(t *testing.T) { _, s, submit := setup(t); s.CheckWaitingSurvives(submit) })
 	t.Run("failed replay", func(t *testing.T) { _, s, submit := setup(t); s.CheckFailedReplay(submit) })
-	t.Run("abandoned resend", func(t *testing.T) {
-		n, s, submit := setup(t)
-		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
-		s.CheckAbandonedResend(&p.stdin, func(id, words string) error {
-			return p.writeInput(assistantInput{recoverID: id, content: []map[string]any{{"type": "text", "text": words}}})
-		}, func() { _ = n.assistantInterrupt(sidA) }, func() {
-			_, _ = tuisubmit.FlushInputReports(t.Context(), p.inputJournal, func(context.Context, devicewire.ModelInputReport) error { return nil })
-		}, submit)
-	})
 	t.Run("fallback", func(t *testing.T) {
 		n, s, _ := setup(t)
 		t.Setenv("PATH", t.TempDir()) // no tmux
@@ -122,12 +112,12 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 			n.passTUIInputs(context.WithValue(t.Context(), tuiOwnerInputKey{}, "newer"), &assistantProc{id: sidA})
 		})
 	})
-	t.Run("accepted before the send is answered", func(t *testing.T) {
-		n, _, _ := setup(t)
+	t.Run("accepted before the send is answered, not after it was given up on", func(t *testing.T) {
+		n, s, submit := setup(t)
 		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
-		tuisubmittest.CheckAccepted(t, p.inputJournal, &p.stdin, func() error {
-			return p.writeInput(assistantInput{recoverID: "owner", content: []map[string]any{{"type": "text", "text": "words"}}})
-		})
+		write := func(id string, content ...map[string]any) error { return p.writeInput(assistantInput{recoverID: id, content: content}) }
+		tuisubmittest.CheckAccepted(t, p.inputJournal, &p.stdin, write)
+		s.CheckAbandonedResend(&p.stdin, write, func() { _ = n.assistantInterrupt(sidA) }, submit)
 	})
 }
 
