@@ -80,7 +80,7 @@ func unitRefs(us []Unit) map[string]Unit {
 	return m
 }
 
-// a document written days ago and stored on the day is read on that day, not on a day before it was stored
+// A document written days ago and stored on the day is read on that day, not on a day before it was stored
 // (a later day reads it when it comes to it).
 func TestPickupBelongsToTheDayTheHubStoredIt(t *testing.T) {
 	kb := docKB(
@@ -105,7 +105,7 @@ func TestPickupBelongsToTheDayTheHubStoredIt(t *testing.T) {
 	}
 }
 
-// a pickup read and committed is not read again while it is as it was, however often the hub fetches its body; a
+// A pickup read and committed is not read again while it is as it was, however often the hub fetches its body; a
 // change (a new revision with other text) reads it once more; the day that read it may be read again.
 func TestPickupIsReadOnceUntilItChanges(t *testing.T) {
 	ctx := context.Background()
@@ -151,7 +151,7 @@ func TestPickupIsReadOnceUntilItChanges(t *testing.T) {
 	}
 }
 
-// what a normal day read is recorded too, so a later pickup of the same document is not read twice.
+// What a normal day read is recorded too, so a later pickup of the same document is not read twice.
 func TestDocumentReadOnItsOwnDayIsNotReadAgainAsAPickup(t *testing.T) {
 	ctx := context.Background()
 	spec := docSpec{id: "plain-doc", updated: obsDay1.Add(5 * time.Hour), revision: 1, content: "Bed rotation plan for the new year."}
@@ -168,7 +168,7 @@ func TestDocumentReadOnItsOwnDayIsNotReadAgainAsAPickup(t *testing.T) {
 	}
 }
 
-// a day reads no more than docObsPickupCap pickups it has no record of, so a hub that fetched many old bodies at
+// A day reads no more than docObsPickupCap pickups it has no record of, so a hub that fetched many old bodies at
 // once cannot flood it; the documents written that day are not counted.
 func TestPickupsWithoutRecordAreBoundedPerDay(t *testing.T) {
 	var specs []docSpec
@@ -282,7 +282,7 @@ func lineWith(t *testing.T, u Unit, sub string) norm.Line {
 	return norm.Line{}
 }
 
-// in a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
+// In a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
 // a quote block, a chat excerpt and the hub's summary line never are.
 func TestAuthoredDocOwnLinesAreTheUsersAndQuotesAreNot(t *testing.T) {
 	u := authoredUnit(t, []string{"authored"}, "Hub summary: a herb bed plan.")
@@ -431,5 +431,64 @@ func TestPickupWhoseBodyArrivedAfterTheDayBelongsToTheDayItWasStored(t *testing.
 	c.commitDocObserved("2026-03-10", docObservations(us))
 	if us, err = c.units(context.Background(), "2026-03-11"); err != nil || len(us) != 0 {
 		t.Errorf("the next day read it again: %d units, err %v", len(us), err)
+	}
+}
+
+func authoredContentUnit(t *testing.T, content string) Unit {
+	t.Helper()
+	kb := docKB(docSpec{id: "trellis-plan", updated: obsDay1.Add(time.Hour), signals: []string{"authored"}, content: content})
+	us, err := obsCurator(t, kb).units(context.Background(), "2026-03-10")
+	if err != nil || len(us) != 1 {
+		t.Fatalf("units: %d, %v", len(us), err)
+	}
+	return us[0]
+}
+
+func decideUnit(u Unit) triage.Decision {
+	return triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, Who: u.Who}, Defaults().triage())
+}
+
+// A line of the document that carries an agent's trace is not the user's words, though the user kept it in the
+// document; the lines around it still are.
+func TestAuthoredDocAgentDraftedLineIsNotTheUsers(t *testing.T) {
+	u := authoredContentUnit(t, "My own note on the trellis spacing.\n\nDrafted outline of the plan.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)")
+	own := lineWith(t, u, "My own note")
+	if u.Who[own.N] != entry.WhoSelf {
+		t.Errorf("the user's line: who %q", u.Who[own.N])
+	}
+	ghost := lineWith(t, u, "Generated with")
+	if ghost.Speaker != voice.Ghost || u.Who[ghost.N] != "" || voice.Role(ghost, "") == voice.RoleUser {
+		t.Errorf("an agent's line was taken for the user's: speaker %q who %q", ghost.Speaker, u.Who[ghost.N])
+	}
+}
+
+// When the only body line is an agent's, no line is the user's: the document is not raised to the user's own tier or
+// to the authored base score.
+func TestAuthoredDocWithOnlyAgentLinesIsNotRaised(t *testing.T) {
+	u := authoredContentUnit(t, "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
+	d := decideUnit(u)
+	if d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore || d.Score == triage.AuthoredLongDocScore {
+		t.Errorf("tier %q score %v", d.Tier, d.Score)
+	}
+}
+
+// A reply lead-in, the unmarked reply under it and a fenced paste are not the author's; the author's own line is.
+func TestAuthoredDocReplyAndFencedPasteAreNotTheUsers(t *testing.T) {
+	u := authoredContentUnit(t, "Intro line about the trellis.\n```\nfenced paste line\n```\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\nUnmarked reply text.")
+	if l := lineWith(t, u, "Intro line"); u.Who[l.N] != entry.WhoSelf {
+		t.Errorf("the author's line: who %q", u.Who[l.N])
+	}
+	for _, sub := range []string{"fenced paste line", "wrote:", "Unmarked reply text"} {
+		if l := lineWith(t, u, sub); l.Speaker != "" || u.Who[l.N] != "" {
+			t.Errorf("%q was taken for the user's: speaker %q who %q", sub, l.Speaker, u.Who[l.N])
+		}
+	}
+}
+
+// A body the pass renders as nothing of the user's (all of it in a quote) leaves the authored document as engaged.
+func TestAuthoredDocWholeBodyQuotedIsNotTierOwn(t *testing.T) {
+	u := authoredContentUnit(t, "> Quoted handbook paragraph one.\n> Quoted handbook paragraph two.")
+	if d := decideUnit(u); d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore {
+		t.Errorf("tier %q score %v", d.Tier, d.Score)
 	}
 }

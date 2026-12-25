@@ -94,7 +94,7 @@ func OwnBodyLines(body string) []bool {
 			own = append(own, false)
 			prevBlank = false
 			continue
-		case afterLead:
+		case afterLead && !docBlockStart.MatchString(t):
 			quote, inQuote = true, true // the reply paragraph under the lead-in, quoted without a marker
 		case inQuote && !prevBlank && !docBlockStart.MatchString(t):
 			quote = true // the lazy continuation of a quote paragraph
