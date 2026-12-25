@@ -1,5 +1,6 @@
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 import CoreText
 import UIKit
