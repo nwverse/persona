@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -125,7 +126,7 @@ func openRolloutsOf(pid uint32, fileType uint32) ([]string, error) {
 			continue
 		}
 		if t, err := windows.GetFileType(dup); err == nil && t == windows.FILE_TYPE_DISK {
-			if p := finalPath(dup); rolloutIDRe.MatchString(p) {
+			if p := finalPath(dup); codexhistory.RolloutIDPattern.MatchString(p) {
 				out = append(out, p)
 			}
 		}

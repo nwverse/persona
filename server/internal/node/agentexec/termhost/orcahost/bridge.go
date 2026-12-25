@@ -87,11 +87,16 @@ type rewindReply struct {
 }
 
 type BridgeLocal interface {
-	NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (session, savedTitle string, revision int64)
+	// NoteChat records an open chat in the book and answers its entry: the Persona session it has, or gets now.
+	NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry
+	// NameChat records the name somebody gave a chat in Persona.
+	NameChat(orca, name string)
 	AppendClosed([]*orcawire.SessionRow, map[string]bool, map[string]string, map[string]bool, time.Time) []*orcawire.SessionRow
 	ChatAgent(string) string
 	Flush()
 	ForgetChat(string)
+	BotQuestions() []orcawire.BotQuestion // as KeepBotQuestions had them last, before a restart too
+	KeepBotQuestions([]orcawire.BotQuestion)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
 	Preview(string) string
@@ -121,6 +126,7 @@ type Bridge struct {
 	logf               func(format string, args ...any)
 	local              BridgeLocal
 	tabsPoll, botsPoll time.Duration
+	now                func() time.Time // the clock of the bots' questions (bots.go)
 
 	mu              sync.Mutex
 	treesID         string
@@ -183,7 +189,7 @@ type orcaAsk struct {
 }
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
-	return &Bridge{c: c, conn: conn, logf: logf, local: local, orcaOf: map[string]string{}, closed: map[string]bool{},
+	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
 		heads: map[string]*orcaHead{}, asks: map[string]*orcaAsk{}, sends: map[string]time.Time{}, readChanged: make(chan struct{}, 1)}
 }
 
@@ -247,7 +253,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	b.mu.Unlock()
 	tabs, tabTitles, tabCustomTitles := b.chatTabs(ctx, running)
 	chats := orcaOpenChats(trees, tabs)
-	botMeta := b.bots.botMeta()
+	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
 	if running {
@@ -278,11 +284,14 @@ func (b *Bridge) refresh(ctx context.Context) {
 		if h == nil {
 			continue
 		}
-		persona, title, updated := b.local.NoteChat(c.orca, c.agent, h.provider, resolveChatTitle(c, tabTitles[c.orca], tabCustomTitles[c.orca], botMeta), c.tree, c.rev, now)
+		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
+		entry.Title, entry.Named, entry.Bot, entry.Home = name.title, name.named, name.bot, name.home
+		entry = b.local.NoteChat(entry, now)
+		persona := entry.Persona
 		if orcaOf[persona] != "" {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
-		row := b.orcaRow(c, h, persona, title, updated)
+		row := b.orcaRow(c, h, entry)
 		if st.Has(orcart.CapActivityMarks) {
 			if target, ok := b.projectRead(c, row); ok {
 				targets[c.orca] = target
@@ -308,8 +317,9 @@ func (b *Bridge) refresh(ctx context.Context) {
 		orcaOf[string(row.SessionID)] = startedOrca[i]
 	}
 	b.pushLaunchers(orcaLaunchers(agents, st, opts, b.local.LauncherModelLimit()))
-	closed := map[string]bool{}
+	closed, stillOpen := map[string]bool{}, len(rows)
 	rows = b.local.AppendClosed(rows, open, orcaOf, closed, now)
+	nameSpaces(rows[stillOpen:], trees)
 	b.mu.Lock()
 	changed := !maps.Equal(b.orcaOf, orcaOf)
 	b.mu.Unlock()
@@ -428,7 +438,7 @@ func resolveChatTitle(c orcaChat, tabTitle, tabCustomTitle string, meta *botChat
 	wtTitle := strings.TrimSpace(c.title())
 	custom := strings.TrimSpace(tabCustomTitle)
 	tTitle := strings.TrimSpace(tabTitle)
-	botName, isBotChat := meta.botNameFor(c.orca)
+	botName, isBotChat := c.bot(meta)
 	if !isBotChat {
 		if custom != "" {
 			return custom
@@ -533,20 +543,20 @@ func AgentFields(row *orcawire.SessionRow, agent, provider string) {
 	}
 }
 
-// orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md).
-func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revision int64) *orcawire.SessionRow {
+// orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md), e its entry in the book.
+func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawire.SessionRow {
 	rev := c.rev
 	if rev <= 0 {
-		rev = revision // a chat with no turn yet: when the bridge first saw it
+		rev = e.Updated // a chat with no turn yet: when the bridge first saw it
 	}
 	updated := time.UnixMilli(rev).UTC()
 	status := proto.StatusIdle
 	if c.row != nil {
 		status = orcaChatStatus(*c.row)
 	}
-	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(persona), Title: firstOf(title, filepath.Base(c.tree.Path)), Cwd: c.tree.Path,
+	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: ChatTitle(e), Cwd: c.tree.Path,
 		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
-		SpaceName: SpaceLabel(c.tree.Branch, c.tree.Path)}
+		SpaceName: SpaceName(c.tree)}
 	AgentFields(row, c.agent, h.provider)
 	if parent := Parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); parent != "" {
 		row.ParentSpaceID = orcawire.SpaceID(parent) // folds under its parent worktree like the terminals' sessions (#2073)
@@ -563,6 +573,9 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revisio
 		}
 		if o.Model != "" {
 			row.Model = o.Model
+		}
+		if row.Transcript == "" { // a Claude chat's come from its transcript, which has them first
+			row.ContextTokens, row.ContextWindow = proto.Tokens32(o.ContextTokens), proto.Tokens32(o.ContextWindow)
 		}
 	}
 	return row
@@ -955,6 +968,8 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	switch method {
 	case "session.items": // a chat whose content is not a transcript here, or a Claude chat's before its file is written
 		return b.items(ctx, orca, p.orcaItemsParams)
+	case "session.item": // an item of one, whose text its page cut
+		return b.item(ctx, orca, p.ItemID)
 	case "session.send":
 		if closed { // closed in Orca: opened there again first, so the message goes to the chat and not to a terminal
 			if err = b.reopen(ctx, orca); err != nil {

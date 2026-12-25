@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
 
 func TestCodexUpdateOfferUsesEscapeOnly(t *testing.T) {
@@ -53,14 +54,14 @@ func TestCodexFirstPromptWithPasteChips(t *testing.T) {
 		{"[Pasted Content 13 chars]final tail middle line", false},
 		{"final tail[Pasted Content 13 chars]context body", false},
 	} {
-		if got := codexFirstPromptShown(tc.draft, prompt); got != tc.want {
+		if got := codexstart.FirstPromptShown(tc.draft, prompt); got != tc.want {
 			t.Errorf("%q: %v, want %v", tc.draft, got, tc.want)
 		}
 	}
-	if !codexFirstPromptShown("[Pasted Content 5 chars]m[Pasted Content 5 chars] #2tail", "abcdemfghijtail") {
+	if !codexstart.FirstPromptShown("[Pasted Content 5 chars]m[Pasted Content 5 chars] #2tail", "abcdemfghijtail") {
 		t.Fatal("equal-sized chips with Codex's disambiguation suffix were rejected")
 	}
-	if !codexFirstPromptShown("[Pasted Content 4 chars]", "a\r\nb\r\n") {
+	if !codexstart.FirstPromptShown("[Pasted Content 4 chars]", "a\r\nb\r\n") {
 		t.Fatal("paste counts must use Codex's normalized line endings")
 	}
 }

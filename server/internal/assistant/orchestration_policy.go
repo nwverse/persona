@@ -13,6 +13,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
@@ -53,16 +54,20 @@ type backlogHintBook struct {
 	byDir  map[string]backlogHintStamp
 }
 
+func permissionTierOf(v Settings) string {
+	return dispatchcap.ResolveGlobalTier(v.PermissionTier, v.DefaultPermissionMode, v.OrchestrationPolicy)
+}
+
 func orchestrationPolicyOf(v Settings) string {
-	return settings.NormalizeOrchestrationPolicy(v.OrchestrationPolicy)
+	return settings.NormalizeOrchestrationPolicy(dispatchcap.EffectiveOrchestrationPolicy(v.PermissionTier, v.OrchestrationPolicy))
 }
 
 func (v Settings) modelLedOn() bool {
-	return settings.UsesModelLedOrchestration(v.OrchestrationPolicy)
+	return settings.UsesModelLedOrchestration(orchestrationPolicyOf(v))
 }
 
 func (v Settings) autonomousOn() bool {
-	return settings.IsAutonomousOrchestration(v.OrchestrationPolicy)
+	return settings.IsAutonomousOrchestration(orchestrationPolicyOf(v))
 }
 
 // retireModelLedPolicy moves a stored model_led to guided once on start (settings.RetireStoredModelLed, audited when
@@ -417,23 +422,39 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 	).WithExtensionConfig(s.ext).WithLayout(s.layoutSetting(), &s.tasks.trustMu)
 }
 
-func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	policy, summary, unchanged, class, cardFn, err := autonomy.OrchestrationPolicyChange(raw, orchestrationPolicyOf(s.settings(ctx)), orchestrationPolicyKey, s.store() != nil)
-	if err != nil {
-		return nil, err
-	}
-	if unchanged {
-		return &ownChange{summary: summary}, nil
-	}
-	assign := func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }
-	return &ownChange{decisionClass: class, batchProfile: &reversibleSetting{assign: assign, applied: summary}, cardText: cardFn,
+func (s *Service) tierSyncedChange(summary string, class proto.DecisionClass, cardFn func(i18n.Lang) string, assign func(*Settings) error) *ownChange {
+	syncCursor := func(ctx context.Context) { s.models().SyncCursorPermissionMode(ctx) }
+	return &ownChange{decisionClass: class, batchProfile: &reversibleSetting{assign: assign, applied: summary, afterSave: syncCursor}, cardText: cardFn,
 		apply: func(ctx context.Context) (string, error) {
 			if _, err := s.updateSettings(ctx, assign); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
+			syncCursor(ctx)
 			return summary, nil
-		}}, nil
+		}}
+}
+
+func (s *Service) setPermissionTier(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	tier, summary, unchanged, class, cardFn, err := settings.PermissionTierChange(raw, permissionTierOf(s.settings(ctx)), s.store() != nil)
+	if err != nil || unchanged {
+		return &ownChange{summary: summary}, err
+	}
+	return s.tierSyncedChange(summary, class, cardFn, func(v *Settings) error {
+		settings.ApplyTierEffects(tier, &v.PermissionTier, &v.DefaultPermissionMode, &v.OrchestrationPolicy, &v.AutoApproveReversibleSettings, &v.ParkWatchAutoApprove)
+		return nil
+	}), nil
+}
+
+func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	policy, summary, unchanged, class, cardFn, err := autonomy.OrchestrationPolicyChange(raw, orchestrationPolicyOf(s.settings(ctx)), orchestrationPolicyKey, s.store() != nil)
+	if err != nil || unchanged {
+		return &ownChange{summary: summary}, err
+	}
+	return s.tierSyncedChange(summary, class, cardFn, func(v *Settings) error {
+		settings.ReconcileOrchestrationPolicyWrite(policy, &v.PermissionTier, &v.DefaultPermissionMode, &v.OrchestrationPolicy, &v.AutoApproveReversibleSettings, &v.ParkWatchAutoApprove)
+		return nil
+	}), nil
 }
 
 func validMaxReworkRounds(n int) bool { return n >= 1 && n <= maxTotalReworkRounds }

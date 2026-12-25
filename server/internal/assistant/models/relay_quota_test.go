@@ -118,19 +118,27 @@ func TestSupervisionQuotaMatchesManagedModelAliases(t *testing.T) {
 	}
 }
 
-func TestSupervisionRuntimeMismatchIsCodedBeforeSend(t *testing.T) {
+func TestSupervisionBindingDoesNotOverrideOtherSessionRuntime(t *testing.T) {
 	s, f := profileFixture(t)
 	withRootHostM8(f)
 	f.setSessions("server", proto.Session{SessionID: "chat", Assistant: true, SourceKind: proto.SourceRuntime, Launcher: "agy"})
 	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "opus"})
 	params := map[string]any{"session_id": "chat"}
-	err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, true, false, params)
-	var refusal *rpc.Error
-	if !errors.Is(err, rpc.ErrNotSent) || !errors.As(err, &refusal) || refusal.Code != "supervision_model_incompatible" || len(params) != 1 {
-		t.Fatalf("want a coded, unsent mismatch with untouched parameters, got %v (%v)", err, params)
+	if err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, true, false, params); err != nil {
+		t.Fatalf("main conversation kept its own runtime: %v", err)
+	}
+	if _, ok := params["launcher"]; ok {
+		t.Fatalf("main relay switched runtimes: %v", params)
 	}
 	if err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, false, false, params); err != nil {
 		t.Fatalf("supervision binding blocked an ordinary relay: %v", err)
+	}
+
+	bgParams := map[string]any{"session_id": "chat"}
+	err := s.ApplyRelay(t.Context(), "server", "chat", PurposeSupervise, true, false, bgParams)
+	var refusal *rpc.Error
+	if !errors.Is(err, rpc.ErrNotSent) || !errors.As(err, &refusal) || refusal.Code != "supervision_model_incompatible" || len(bgParams) != 1 {
+		t.Fatalf("dedicated background mismatch must be coded and unsent: err=%v params=%v", err, bgParams)
 	}
 }
 
@@ -146,7 +154,7 @@ func TestSupervisionLookupFailureIsNotAModelMismatch(t *testing.T) {
 	s.host = unavailableAdapterHost{s.host}
 	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "opus"})
 	for _, sid := range []string{"native", "unlisted"} {
-		err := s.ApplyRelay(t.Context(), "server", sid, PurposeMain, true, false, map[string]any{})
+		err := s.ApplyRelay(t.Context(), "server", sid, PurposeSupervise, true, false, map[string]any{})
 		var refusal *rpc.Error
 		if !errors.Is(err, rpc.ErrNotSent) || errors.As(err, &refusal) && refusal.Code == assistantwire.CodeSupervisionModelIncompatible {
 			t.Fatalf("%s: unavailable session or adapter must wait without blaming the binding: %v", sid, err)
