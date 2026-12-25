@@ -16,6 +16,8 @@ struct EchoedSendFailureTests {
     private final class Gate {
         var error: Error?
         var open = false
+        /// Off: the test answers the sends itself.
+        var answers = true
         /// The chat's lines so far, as the hub serves them.
         var lines: [JSONValue] = []
     }
@@ -25,7 +27,8 @@ struct EchoedSendFailureTests {
     private func op(_ id: UUID) -> String { "/api/v1/ops/\(id.uuidString.lowercased())" }
 
     /// The app connected to `hub`, with the chat in its list; a send waits for `gate`. `folder`: another run's disk.
-    private func connected(_ hub: FakeHub, _ gate: Gate, features: [String] = SyncHub.features,
+    /// `row`: more fields of the chat's row.
+    private func connected(_ hub: FakeHub, _ gate: Gate, features: [String] = SyncHub.features, row more: [String: JSONValue] = [:],
                            folder: URL? = nil) async throws -> (AppModel, SyncSocket) {
         hub.on("GET", "/api/v1/sessions/m/echoed/items") { request in
             let after = request.query["after_seq"].flatMap(Int.init)
@@ -34,10 +37,12 @@ struct EchoedSendFailureTests {
             if let after { page["from_seq"] = .number(Double(after)) }
             return SyncHub.json(page)
         }
-        hub.onAsync("POST", messages) { _ in
-            while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
-            if let error = gate.error { throw error }
-            return Data(#"{"ok":true}"#.utf8)
+        if gate.answers {
+            hub.onAsync("POST", messages) { _ in
+                while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
+                if let error = gate.error { throw error }
+                return Data(#"{"ok":true}"#.utf8)
+            }
         }
         let model = AppModel(stateFolder: folder ?? FileManager.default.temporaryDirectory.appending(path: "echoed-\(UUID().uuidString)"))
         if folder != nil { model.restoreOutbox() }
@@ -46,8 +51,9 @@ struct EchoedSendFailureTests {
         LiveConnection.makeLocal = nil
         model.connectOnly(.demo)
         try await until { socket.deliver != nil }
-        let row: JSONValue = .object(["machine_id": .string(key.machineID), "session_id": .string(key.sessionID), "title": .string("Chat"),
-                                      "cwd": .string("/tmp/p"), "status": .string("idle"), "state": .string("idle"), "rev": .number(1)])
+        let plain: [String: JSONValue] = ["machine_id": .string(key.machineID), "session_id": .string(key.sessionID), "title": .string("Chat"),
+                                          "cwd": .string("/tmp/p"), "status": .string("idle"), "state": .string("idle"), "rev": .number(1)]
+        let row = JSONValue.object(plain.merging(more) { _, new in new })
         socket.send(.object(["type": .string("hello"), "server_version": .string("test"), "resumed": .bool(false),
                              "features": .array(features.map { .string($0) })]))
         socket.send(.object(["type": .string("sessions"), "machine_id": .string(key.machineID), "sessions": .array([row])]))
@@ -302,26 +308,25 @@ struct EchoedSendFailureTests {
         #expect(model.chat(key).pending.map(\.id) == [failed.id] && hub.sent("POST", messages).count == 1)
     }
 
-    /// Retry asks the hub about the first try, and the same words come in again meanwhile: checked, not forgotten.
+    /// Retry asks the hub about the first try, and the same words come in meanwhile: checked, not forgotten.
     @Test func aRetryWhoseBubbleGoesMeanwhileIsSaidToo() async throws {
         let hub = FakeHub(), gate = Gate()
-        let (model, socket) = try await connected(hub, gate)
-        defer { finish(model) }
-        let sent = try await sendBehind(model, socket, hub, gate)
-        hub.on("GET", op(sent.id), json: #"{"state":"unknown"}"#)
         gate.error = Self.unknown
         gate.open = true
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "继续"))
         try await until { model.chat(key).pending.first?.state == .failed }
         let failed = try #require(model.chat(key).pending.first)
 
-        let asked = Gate(), before = hub.sent("GET", op(sent.id)).count
+        let sent = failed, asked = Gate(), before = hub.sent("GET", op(failed.id)).count
         hub.onAsync("GET", op(sent.id)) { _ in
             while !asked.open { try await Task.sleep(for: .milliseconds(5)) }
             return Data(#"{"state":"unknown"}"#.utf8)
         }
         model.retry(key, failed)
         try await until { hub.sent("GET", op(sent.id)).count > before }
-        try await line(2, model, socket, gate)
+        try await line(1, model, socket, gate)
         #expect(model.chat(key).pending.isEmpty)
         asked.open = true
         try await until { model.chat(key).pending.first?.state == .failed }
@@ -378,5 +383,250 @@ struct EchoedSendFailureTests {
         try await until { result != nil }
         #expect(try #require(result).delivered)
         #expect(hub.sent("POST", messages).count == 1)
+    }
+}
+
+// MARK: - Every end of a send, in every situation
+
+/// What became of the request, by where its message was then or what the person did next. One
+/// hub answers as docs/protocol/protocol.md says ("Operation receipts"): an id is typed once, and a repeat gets the first
+/// answer. The rules it holds: never typed twice unless the person sent it again after reading that it may have arrived; never
+/// gone without having arrived, unless the person deleted it; and nothing left behind keeps a later message from going.
+extension EchoedSendFailureTests {
+    nonisolated enum Fate: String, CaseIterable, Sendable {
+        /// The hub refused it and typed nothing. / It got lost on its way. / It arrived, the answer got lost. / The hub cannot say.
+        case refused, neverArrived, arrived, unknown
+        /// It arrived and the hub is still at it. / It arrived, and the hub cannot be asked. / It arrived; an older hub with no receipts.
+        case running, outOfReach, noReceipts
+    }
+
+    nonisolated enum Moment: String, CaseIterable, Sendable {
+        /// The bubble is there. / The same words took it while the request was out. / The same words came afterwards.
+        case there, taken, after
+        /// Deleted. / Deleted, then Undo. / Retry Now while it waits. / Retry once it failed, without and with the same words in the chat.
+        case deleted, undone, retriedNow, retried, retriedAfter
+        /// Killed while the request was out, and started again; the same after the words had come. / Killed later, then the words.
+        case reopened, reopenedTaken, reopenedAfter
+    }
+
+    /// The bubble at the end: sent, gone, waiting, failed with nothing typed, or failed and maybe typed.
+    nonisolated enum End: Sendable { case sent, gone, waits, refused, unsure }
+
+    private static let ends: [Moment: [End]] = [
+        //              refused   lost   arrived  unknown  running  out of reach  no receipts
+        .there:         [.refused, .sent, .sent, .unsure, .sent, .waits, .sent],
+        .taken:         [.refused, .sent, .gone, .unsure, .gone, .waits, .gone],
+        .after:         [.refused, .sent, .gone, .unsure, .gone, .waits, .gone],
+        .deleted:       [.gone, .gone, .gone, .gone, .gone, .gone, .gone],
+        .undone:        [.refused, .sent, .sent, .unsure, .sent, .waits, .sent],
+        .retriedNow:    [.refused, .sent, .sent, .unsure, .sent, .waits, .sent],
+        .retried:       [.sent, .sent, .sent, .sent, .sent, .waits, .sent],
+        .retriedAfter:  [.sent, .sent, .gone, .sent, .gone, .unsure, .gone],
+        .reopened:      [.sent, .sent, .sent, .unsure, .sent, .waits, .sent],
+        .reopenedTaken: [.refused, .sent, .gone, .unsure, .gone, .waits, .gone],
+        .reopenedAfter: [.refused, .sent, .gone, .unsure, .gone, .waits, .gone],
+    ]
+
+    /// The hub: what it keeps of each id, and which it typed.
+    private final class Receipts {
+        var kept: [String: String] = [:]
+        var typed: [String] = [], posted: [String] = []
+        var reachable = true
+        private var askedWhileRunning = false
+
+        /// What it says of an id; one it is still at is done by the next question.
+        func state(_ id: String) throws -> String? {
+            guard reachable else { throw EchoedSendFailureTests.noAnswer }
+            guard kept[id] == "pending" else { return kept[id] }
+            defer { askedWhileRunning = true }
+            if askedWhileRunning { kept[id] = "done" }
+            return kept[id]
+        }
+    }
+
+    /// No answer came. It has a code, so it is not one of the gaps that a send tries again through by itself.
+    nonisolated private static let noAnswer = APIError(status: 504, message: "No answer", fields: ["code": "timeout"])
+
+    private func answer(_ hub: FakeHub, _ receipts: Receipts, _ first: Fate, _ gate: Gate) {
+        gate.answers = false
+        hub.onAsync("POST", messages) { request in
+            let id = (request.headers[OpRetry.header] ?? "").lowercased(), isFirst = receipts.posted.isEmpty
+            receipts.posted.append(id)
+            hub.on("GET", "/api/v1/ops/\(id)") { _ in
+                let state = try receipts.state(id)
+                guard let state, first != .noReceipts else { throw APIError(status: 404, message: "no such op") }
+                return Data(#"{"state":"\#(state)"}"#.utf8)
+            }
+            if isFirst {
+                switch first {
+                case .refused: receipts.kept[id] = "failed"
+                case .neverArrived: break
+                case .arrived, .outOfReach, .noReceipts: receipts.kept[id] = "done"
+                case .unknown: receipts.kept[id] = "unknown"
+                case .running: receipts.kept[id] = "pending"
+                }
+                if first != .refused, first != .neverArrived { receipts.typed.append(id) }
+                if first == .outOfReach { receipts.reachable = false }
+                while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
+                switch first {
+                case .refused:
+                    throw APIError(status: 409, message: "Finish the draft on the computer first", fields: ["code": "input_draft", "delivered": "none"])
+                case .unknown: throw Self.unknown
+                default: throw Self.noAnswer
+                }
+            }
+            switch try receipts.state(id) {
+            case "done"?: break
+            case let state? where state != "failed": return Data(#"{"state":"\#(state)"}"#.utf8)
+            default: // never seen, or refused with nothing typed: it is typed now
+                receipts.typed.append(id)
+                receipts.kept[id] = "done"
+            }
+            return Data(#"{"ok":true}"#.utf8)
+        }
+    }
+
+    private func end(_ model: AppModel) -> End? {
+        guard let message = model.chat(key).pending.first else { return model.echoed.isEmpty ? .gone : nil }
+        switch message.state {
+        case .sent: return .sent
+        case .waiting: return .waits
+        case .failed: return message.refused == true ? .refused : message.mayHaveArrived == true ? .unsure : nil
+        case .sending: return nil
+        }
+    }
+
+    @Test(arguments: Moment.allCases, Fate.allCases) func everyEndOfASend(moment: Moment, fate: Fate) async throws {
+        try await play(moment, fate, withSwitch: false)
+    }
+
+    /// The same with a message that takes the chat to another Agent engine.
+    @Test(arguments: Moment.allCases, Fate.allCases) func everyEndOfASendWithAnEngineSwitch(moment: Moment, fate: Fate) async throws {
+        try await play(moment, fate, withSwitch: true)
+    }
+
+    private func play(_ moment: Moment, _ fate: Fate, withSwitch: Bool) async throws {
+        let hub = FakeHub(), gate = Gate(), receipts = Receipts()
+        defer { gate.open = true }
+        answer(hub, receipts, fate, gate)
+        let features = SyncHub.features.filter { fate != .noReceipts || $0 != "client_ops" } + (withSwitch ? ["engine_switch"] : [])
+        let row: [String: JSONValue] = withSwitch ? [
+            "agent": .string("claude"), "launcher": .string("claude"), "pane_id": .string("herdr:1"),
+            "capabilities": .object(["read": .bool(true), "send": .bool(true), "model": .bool(true)]),
+            "pending_switch": .object(["launcher": .string("codex"), "agent": .string("codex"), "at": .string("2026-11-12T10:00:00Z")])] : [:]
+        var (model, socket) = try await connected(hub, gate, features: features, row: row)
+        defer { finish(model) }
+
+        #expect(model.sendNow(key, text: "继续", isOwnerComposer: true))
+        let sent = try #require(model.chat(key).pending.first), id = sent.id.uuidString.lowercased()
+        try #require((sent.switchIntent != nil) == withSwitch)
+        try await until { receipts.posted == [id] }
+        try #require(receipts.posted == [id])
+        if moment == .taken || moment == .reopenedTaken {
+            try await line(1, model, socket, gate)
+            try #require(model.chat(key).pending.isEmpty)
+        }
+        if moment != .reopened, moment != .reopenedTaken { // the send ends
+            gate.open = true
+            try await until { model.echoed.isEmpty && model.chat(key).pending.first?.state != .sending }
+        }
+        switch moment {
+        case .there, .taken: break
+        case .after: try await line(1, model, socket, gate)
+        case .deleted, .undone:
+            let shown = try #require(model.chat(key).pending.first)
+            model.discard(key, shown)
+            try #require(model.chat(key).pending.isEmpty)
+            if moment == .undone { model.undoDiscard(key, shown, at: 0) }
+        case .retriedNow:
+            if let waiting = model.chat(key).pending.first(where: { $0.state == .waiting }) { model.retry(key, waiting) }
+        case .retried, .retriedAfter:
+            if moment == .retriedAfter { try await line(1, model, socket, gate) }
+            try await giveUp(model, receipts)
+            receipts.reachable = fate != .outOfReach
+            if let failed = model.chat(key).pending.first { model.retry(key, failed) }
+        case .reopened, .reopenedTaken, .reopenedAfter:
+            model.writeOutbox()
+            await CacheWrites.drain()
+            finish(model)
+            if moment == .reopenedAfter { // the next launch reads the words with the chat
+                gate.lines.append(.object(["id": .string("l1#0"), "seq": .number(1), "role": .string("user"), "kind": .string("text"),
+                                           "text": .string("继续"), "ts": .string(ISO8601DateFormatter().string(from: .now))]))
+            }
+            (model, socket) = try await connected(hub, gate, features: features, row: row, folder: model.stateFolder)
+            if moment == .reopenedAfter, model.chat(key).items.isEmpty { await model.loadInitial(key) }
+        }
+
+        let column = try #require(Fate.allCases.firstIndex(of: fate))
+        let expected = try #require(Self.ends[moment])[column]
+        try await until {
+            model.flushOutbox()
+            return end(model) == expected
+        }
+        for _ in 0..<5 { // and it stays so
+            model.flushOutbox()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await until { model.chat(key).pending.first?.state != .sending }
+        #expect(end(model) == expected, "\(model.chat(key).pending.map { "\($0.state) refused \($0.refused == true) unsure \($0.mayHaveArrived == true)" })")
+        #expect(model.chat(key).pending.count <= 1)
+
+        // Typed once, or not at all when it never arrived; twice only where the person sent it again after "It may have reached…".
+        let arrivedFirst = fate != .refused && fate != .neverArrived
+        let sentAgain = fate == .unknown && (moment == .retried || moment == .retriedAfter)
+        #expect(receipts.typed.count == (arrivedFirst || expected == .sent ? 1 : 0) + (sentAgain ? 1 : 0), "typed \(receipts.typed)")
+        // Another id only by the person's Retry on a failed one.
+        let renewed = sentAgain || fate == .refused && (moment == .retried || moment == .retriedAfter) || fate == .neverArrived && moment == .retriedAfter
+        #expect(Set(receipts.posted).count == (renewed ? 2 : 1), "\(receipts.posted)")
+        if expected == .unsure { #expect(model.chat(key).pending.first?.failure?.isEmpty == false, "nothing says why") }
+
+        // Whatever is left can be deleted, and then the next message goes.
+        receipts.reachable = true
+        if let left = model.chat(key).pending.first(where: \.onlyHere) { model.discard(key, left) }
+        var later = PendingMessage(text: "And then the tests", images: [])
+        later.dispatched = false
+        later.state = .waiting
+        model.chat(key).pending.append(later)
+        try await until {
+            model.flushOutbox()
+            return receipts.typed.last == later.id.uuidString.lowercased()
+        }
+        #expect(receipts.typed.last == later.id.uuidString.lowercased(), "the next message is held up")
+    }
+
+    /// The link is up and nothing answers for a minute: the message fails. One that failed already stays as it is.
+    private func giveUp(_ model: AppModel, _ receipts: Receipts) async throws {
+        guard model.chat(key).pending.first?.state == .waiting else { return }
+        receipts.reachable = false
+        model.chat(key).pending[0].stalledSince = Date.now.addingTimeInterval(-OutboxWait.connectedLimit)
+        try await until {
+            model.flushOutbox()
+            return model.chat(key).pending.first?.state == .failed
+        }
+        try #require(model.chat(key).pending.first?.state == .failed)
+    }
+
+    /// Deleted while the hub is being asked: whatever it answers, nothing goes and nothing comes back.
+    @Test(arguments: ["none", "done", "unknown"]) func deletedWhileTheHubIsAsked(hubSays: String) async throws {
+        let hub = FakeHub(), gate = Gate(), asked = Gate()
+        gate.open = true
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        var waiting = PendingMessage(text: "继续", images: [])
+        waiting.dispatched = true
+        waiting.state = .waiting
+        model.chat(key).pending = [waiting]
+        hub.onAsync("GET", op(waiting.id)) { _ in
+            while !asked.open { try await Task.sleep(for: .milliseconds(5)) }
+            guard hubSays != "none" else { throw APIError(status: 404, message: "no such op") }
+            return Data(#"{"state":"\#(hubSays)"}"#.utf8)
+        }
+        try await line(1, model, socket, gate)
+        model.flushOutbox()
+        try await until { !hub.sent("GET", op(waiting.id)).isEmpty }
+        model.discard(key, try #require(model.chat(key).pending.first))
+        asked.open = true
+        try await until { model.flushingOutbox.isEmpty }
+        #expect(model.chat(key).pending.isEmpty && hub.sent("POST", messages).isEmpty)
     }
 }

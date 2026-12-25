@@ -65,6 +65,7 @@ extension AppModel {
             toast = Toast(reason, style: .error)
         }
         if wait.outcome == .sent { _ = completeInboxHandOff(key, store.pending[i]) }
+        if wait.outcome == .sent, store.pending[i].wordsSeen == true { store.settleSeen(id) } // its copy is in the chat
         saveOutbox()
         switch wait.outcome {
         case .sent:
@@ -157,9 +158,9 @@ extension AppModel {
             return true
         }
         changeSending(key, id) {
-            $0.wordsSeen = nil
             $0.state = .failed
             if state == "failed" {
+                $0.wordsSeen = nil
                 $0.refused = true // the hub answers this id with that failure from now on
                 $0.mayHaveArrived = nil
             } else {

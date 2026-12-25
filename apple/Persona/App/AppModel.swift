@@ -6722,9 +6722,7 @@ final class AppModel {
             if state == "done" {
                 chat(key).pending[j].mayHaveArrived = nil
                 agentSwitch.noteSendEchoed(key, id: msg.id)
-                let copyShown = chat(key).pending[j].wordsSeen == true
                 settleSend(key, msg.id, .sent)
-                if copyShown { chat(key).settleSeen(msg.id) }
                 return
             }
             if state == "pending" {
