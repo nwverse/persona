@@ -27,6 +27,7 @@ data class SpatialHubOpsBackupsState(
     val activeBackupId: String? = null,
     val activeBackupEntries: HubBackupEntriesResponse? = null,
     val lastApplyStatus: HubUpdateStatus? = null,
+    val restoreInProgressBackupId: String? = null,
     val lastSavedRetain: Int? = null,
     val channelsSupported: Boolean = true,
     val channels: List<HubChannel> = emptyList(),
@@ -60,6 +61,7 @@ object SpatialHubOpsBackupsPolicy {
     const val ERROR_CHANNEL_CONFLICT = "channel_conflict"
     const val ERROR_CHANNEL_REJECTED = "channel_rejected"
     const val ERROR_INVALID_RETAIN = "invalid_retain"
+    const val ERROR_INVALID_DIRECTORY = "invalid_directory"
     const val ERROR_REQUEST_FAILED = "request_failed"
 
     private val SECRET_REGEX = Regex(
@@ -73,12 +75,11 @@ object SpatialHubOpsBackupsPolicy {
 
     /**
      * Preserves `""` so callers can reset to the Hub's recommended backup directory
-     * (`{"development_backup_directory":""}`). Returns `null` when unchanged (`null`) or containing NUL.
+     * (`{"development_backup_directory":""}`). Callers must reject NUL via [hasInvalidDirectory].
      */
-    fun normalizeBackupDirectory(raw: String?): String? {
-        if (raw == null || raw.contains('\u0000')) return null
-        return raw.trim()
-    }
+    fun hasInvalidDirectory(raw: String?): Boolean = raw != null && raw.contains('\u0000')
+
+    fun normalizeBackupDirectory(raw: String?): String? = raw?.trim()
 
     fun sortedBackups(items: List<HubUpdateBackup>): List<HubUpdateBackup> =
         items
@@ -116,7 +117,9 @@ object SpatialHubOpsBackupsPolicy {
             ),
         )
 
-    fun canUnbind(channel: HubChannel): Boolean = !channel.readOnly && channel.account != null
+    fun canUnbind(channel: HubChannel): Boolean =
+        !channel.readOnly && channel.bind != "none" && channel.bind != "config" &&
+            (channel.account != null || channel.state == "connected")
     fun canToggleEnabled(channel: HubChannel): Boolean = !channel.readOnly && channel.installed
     fun canSendTest(channel: HubChannel): Boolean = channel.installed && channel.enabled && channel.state == "connected"
 
@@ -195,11 +198,41 @@ object SpatialHubOpsBackupsReducer {
         status: HubUpdateStatus,
     ): SpatialHubOpsBackupsState {
         if (state.hubGeneration != hubGeneration) return state
+        val prevRestoreKey = state.restoreInProgressBackupId?.let { SpatialHubOpsBackupsPolicy.busyApplyBackup(it) }
+        val clearedPrev = if (prevRestoreKey != null && prevRestoreKey != SpatialHubOpsBackupsPolicy.busyApplyBackup(backupId)) {
+            state.busyKeys - prevRestoreKey
+        } else {
+            state.busyKeys
+        }
         return state.copy(
-            busyKeys = state.busyKeys - SpatialHubOpsBackupsPolicy.busyApplyBackup(backupId),
+            busyKeys = if (status.working) {
+                clearedPrev + SpatialHubOpsBackupsPolicy.busyApplyBackup(backupId)
+            } else {
+                clearedPrev - SpatialHubOpsBackupsPolicy.busyApplyBackup(backupId)
+            },
             lastApplyStatus = status,
+            restoreInProgressBackupId = if (status.working) backupId else null,
             errorKey = null,
             errorDetail = null,
+        )
+    }
+
+    fun applyUpdateStatus(
+        state: SpatialHubOpsBackupsState,
+        hubGeneration: Long,
+        status: HubUpdateStatus,
+    ): SpatialHubOpsBackupsState {
+        if (state.hubGeneration != hubGeneration) return state
+        if (status.working) return state.copy(lastApplyStatus = status)
+        // Clear pending restore only on terminal outcomes, not unrelated idle/checking/available broadcasts.
+        if (status.state !in setOf("updated", "rolled_back", "failed")) {
+            return state
+        }
+        val prevKey = state.restoreInProgressBackupId?.let { SpatialHubOpsBackupsPolicy.busyApplyBackup(it) }
+        return state.copy(
+            busyKeys = if (prevKey != null) state.busyKeys - prevKey else state.busyKeys,
+            lastApplyStatus = status,
+            restoreInProgressBackupId = null,
         )
     }
 

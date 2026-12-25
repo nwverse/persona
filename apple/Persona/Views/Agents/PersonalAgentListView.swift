@@ -12,10 +12,9 @@ struct PersonalAgentListView: View {
     @State private var list = PersonalAgentListModel()
     @State private var paginationArmed = false
     private var sessions: [PersonalAgentSession] { (list.page?.rows ?? []).filter { !list.going.contains($0.id) } }
-    @State private var sources: [PersonalAgentSourceStatus] = []
-    @State private var error: String?
+    private var sources: [PersonalAgentSourceStatus] { list.sources }
     private var loaded: Bool { list.page?.loaded == true }
-    private var shownError: String? { list.page?.error ?? error }
+    private var shownError: String? { list.page?.error ?? list.error }
     @State private var query = ""
     @State private var naming = false
     @State private var newSection = ""
@@ -101,7 +100,7 @@ struct PersonalAgentListView: View {
                     .accessibilityIdentifier("personalAgents.nextPage")
                     .task(id: paginationArmed) { if paginationArmed { await list.page?.next() } }
             }
-            if loaded && sessions.isEmpty && error == nil {
+            if loaded && sessions.isEmpty && shownError == nil {
                 if sourceHints.isEmpty {
                     Text("No bot chats yet").foregroundStyle(.secondary)
                 } else {
@@ -109,7 +108,7 @@ struct PersonalAgentListView: View {
                         Label(hint, systemImage: Theme.Icon.info).foregroundStyle(.secondary)
                     }
                 }
-            } else if loaded && groups.isEmpty && error == nil {
+            } else if loaded && groups.isEmpty && shownError == nil {
                 Text("No matching sessions").foregroundStyle(.secondary)
             }
             if !list.removed.isEmpty { removedSection }
@@ -128,22 +127,21 @@ struct PersonalAgentListView: View {
                 newSection = ""
             }
         } message: { Text("Long-press a session to move it into this group.") }
-        .overlay { if !loaded && error == nil { ProgressView() } }
-        .refreshable { await list.page?.reload(); await load() }
+        .overlay { if !loaded && shownError == nil { ProgressView() } }
+        .refreshable { if let api = model.api { await list.refresh(api, query: listQuery, prefs: store) } }
         .task(id: listQuery) {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
-            guard !Task.isCancelled else { return }
-            await load()
+            guard !Task.isCancelled, let api = model.api else { return }
+            await list.load(api, query: listQuery, prefs: store)
         }
-        .onChange(of: model.api?.config) { _, _ in Task { await load() } }
-        .onChange(of: model.api?.group) { _, _ in Task { await load() } }
+        .onChange(of: model.api?.config) { _, _ in Task { if let api = model.api { await list.load(api, query: listQuery, prefs: store) } } }
+        .onChange(of: model.api?.group) { _, _ in Task { if let api = model.api { await list.load(api, query: listQuery, prefs: store) } } }
         .onScrollPhaseChange { _, phase in if phase != .idle { paginationArmed = true } }
         .task {
-            for await _ in PersonalAgentSync.shared.changes() {
-                await load() // prefs/source status and changed credentials follow the hub; an unchanged row baseline is reused
-                // a delta only updates rows already shown, so an empty page (a source that started answering) reads afresh
-                if list.page?.rows.isEmpty == true { await list.page?.reload() } else { list.page?.invalidate() }
+            for await change in PersonalAgentSync.shared.changes() {
+                guard !Task.isCancelled, let api = model.api else { continue }
+                await list.handle(change, api: api, query: listQuery, prefs: store)
             }
         }
     }
@@ -263,24 +261,6 @@ struct PersonalAgentListView: View {
                 model.toast = Toast(String(localized: "Couldn't restore: \(error.localizedDescription)"), style: .error)
             }
         }
-    }
-
-    private func load() async {
-        guard let api = model.api else { return }
-        async let p: Void = store.load(api)
-        do {
-            list.connect(api)
-            async let st = api.personalAgentSources()
-            await list.page?.select(listQuery)
-            if let failure = list.page?.error { throw APIError(status: 0, message: failure) }
-            sources = (try? await st) ?? sources
-            error = nil
-        } catch {
-            // Say it plainly instead of showing stale rows as if they were current (§6 step 1).
-            self.error = String(localized: "Can't connect to personal agents: \(error.localizedDescription)")
-        }
-        await list.loadRemoved(api)
-        _ = await p
     }
 }
 

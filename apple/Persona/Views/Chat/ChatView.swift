@@ -7661,6 +7661,7 @@ struct ChatView: View {
             AssistantToolsRow(steps: steps)
         case .notice(let i): NoticeRow(item: i)
         case .recap(let i): RecapCard(item: i)
+        case .page(let i): ReplyPageCard(item: i).equatable()
         case .backgroundFold: EmptyView()
         case .image(let i):
             if let p = i.image {

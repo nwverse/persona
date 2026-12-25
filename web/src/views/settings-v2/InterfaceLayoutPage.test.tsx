@@ -2447,7 +2447,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The per-chat context window presets and apply-global button (#41052) add two.
     // The question outline pinned above conversations (core/conversation.question-outline, #38708) adds one.
     // Extension panels in a conversation's header (core/conversation.extension-panels) adds one.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("47");
+    // Message reactions add one opt-in footer entry.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("48");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

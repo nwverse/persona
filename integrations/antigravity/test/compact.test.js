@@ -6,9 +6,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { cleanUserText, isCompactCommand, stepsToItems, transcriptStatus } from '../lib/map.js'
+import { cleanUserText, isCompactCommand, stepsToItems, transcriptState } from '../lib/map.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { createAgyRuntime } from './fast-timing.mjs'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`

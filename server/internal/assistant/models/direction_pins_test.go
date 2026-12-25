@@ -11,6 +11,8 @@ import (
 
 type pinLeadHost struct {
 	*roleLaunchTestHost
+	stubDirectionPort
+	stubConversationPolicyPort
 	leads  map[string]bool
 	order  []string
 	titles map[string]string
@@ -27,12 +29,15 @@ func TestDirectionPinListResolvesTitleAndFallsBackToShortID(t *testing.T) {
 	namedID := "agy-11112222-3333-4444-5555-666677778888"
 	blankID := "agy-a1b2c3d4-0000-4000-8000-000000000001"
 	missingID := "agy-e6e69999-0000-4000-8000-000000000002"
-	c.host = pinLeadHost{
+	ph := pinLeadHost{
 		roleLaunchTestHost: h,
 		leads:              map[string]bool{namedID: true, blankID: true, missingID: true},
 		order:              []string{namedID, blankID, missingID},
 		titles:             map[string]string{namedID: "  Platform supervisor  ", blankID: "   "},
 	}
+	c.host = ph
+	c.directions = ph
+	c.policy = ph
 	got, err := c.directionPinList(t.Context())
 	if err != nil {
 		t.Fatalf("directionPinList: %v", err)
@@ -51,7 +56,10 @@ func TestDirectionPinListResolvesTitleAndFallsBackToShortID(t *testing.T) {
 func TestResolveLaunchFollowsTheDirectionPin(t *testing.T) {
 	c, h := newRoleLaunchComponent(t)
 	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {Launcher: "claude", Model: "preset-model"}})
-	c.host = pinLeadHost{roleLaunchTestHost: h, leads: map[string]bool{"lead-1": true}}
+	ph := pinLeadHost{roleLaunchTestHost: h, leads: map[string]bool{"lead-1": true}}
+	c.host = ph
+	c.directions = ph
+	c.policy = ph
 	if err := h.MemStore().PutSetting(t.Context(), DirectionPinsKey, map[string]assistantwire.ModelDirectionPin{
 		"lead-1": {Provider: "launcher.codex", Model: "pinned-model", Effort: "high"},
 		"gone":   {Provider: "launcher.codex", Model: "pinned-model"},
@@ -95,7 +103,10 @@ func TestTaskStartLauncherIsTheLauncherResolveLaunchStarts(t *testing.T) {
 	pool := ModelTier{Launcher: "codex", Model: "m1", Balanced: true, CandidatePolicy: CandidatePolicyPace,
 		Candidates: []TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "codex", Model: "m2"}}}
 	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": pool, "review": {Launcher: "claude", Model: "r1"}})
-	c.host = pinLeadHost{roleLaunchTestHost: h, leads: map[string]bool{"lead-1": true}}
+	ph := pinLeadHost{roleLaunchTestHost: h, leads: map[string]bool{"lead-1": true}}
+	c.host = ph
+	c.directions = ph
+	c.policy = ph
 	if err := h.MemStore().PutSetting(ctx, DirectionPinsKey, map[string]assistantwire.ModelDirectionPin{"lead-1": {Provider: "launcher.pinned"}}); err != nil {
 		t.Fatal(err)
 	}

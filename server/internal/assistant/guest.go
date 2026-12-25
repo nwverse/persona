@@ -181,7 +181,7 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
-	s.guests.dm.SetUnrestrictedPolicy(larkxdm.BoolPolicy(s.settings(context.Background()).LarkxGuestFullSessionUnrestricted))
+	s.guests.dm.SetUnrestrictedPolicy(larkxdm.SettingsPolicy(s.savedSettings, func(v Settings) *bool { return v.LarkxGuestFullSessionUnrestricted }))
 	return &s.guests.dm
 }
 
@@ -221,7 +221,7 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 	s, run := h.s, func(p StartParams) (string, error) { sess, err := h.s.Start(ctx, p); return sess.SessionID, err }
 	return larkxdm.RunStartGuest(fullSession, tools,
 		func() (string, error) {
-			visitor, dmVisitor := larkxdm.FullStartVisitor(larkxdm.BoolOn(s.settings(ctx).LarkxGuestFullSessionUnrestricted), id)
+			visitor, dmVisitor := larkxdm.FullStartVisitor(s.guests.dm.UnrestrictedEnabled(ctx), id)
 			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: visitor, Purpose: purpose, DMVisitor: dmVisitor})
 		},
 		func(t []string) error { return larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, t) },

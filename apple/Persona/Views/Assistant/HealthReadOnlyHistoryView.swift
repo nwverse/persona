@@ -174,7 +174,7 @@ struct HealthReadOnlyHistoryView: View {
                 title: String(localized: "Couldn't load health records"),
                 message: error,
                 action: (String(localized: "Retry [Components b8784c]"), {
-                    Task { await history.retry() }
+                    Task { await history.retry(for: ds) }
                 })
             )
             .listRowBackground(Color.clear)
@@ -202,7 +202,7 @@ struct HealthReadOnlyHistoryView: View {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     LoadProblem(text: moreError)
                     Button {
-                        Task { await history.retry() }
+                        Task { await history.retry(for: ds) }
                     } label: {
                         Text("Retry [Components b8784c]").lineLimit(1)
                     }
