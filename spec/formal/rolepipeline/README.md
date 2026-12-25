@@ -224,27 +224,30 @@ exported rolepipeline functions with no stubs or fakes for pipeline rules:
 memory without writing traces and asserts the same 100% action and milestone
 coverage.
 
-## Production edge case pinned by a repro test
+## Completed terminal absorption on cancelled review
 
-`TestFormalTraceReproCompletedCancelledAbsorption` records a production
-behavior that the strict terminal-absorption transition in `RolePipeline.tla`
-deliberately does not model:
+`TestFormalTraceReproCompletedCancelledAbsorption` began as a repro pin for a
+production defect and now guards the fixed behavior:
 
 - `CloseForTask`, `Decide`, `PrepareResume` and `ClaimDelivery` treat a
-  `completed` pipeline as terminal; `CloseForTask` returns false, `Decide` /
+  `completed` pipeline as terminal: `CloseForTask` returns false, `Decide` /
   `PrepareResume` return `ErrInvalid`, and `ClaimDelivery` returns `ErrConflict`.
-- `SyncTaskReviewWithRequest` handles the `cancelled` verdict in its own switch
-  arm without calling `CloseForTask` and without checking `completed`. Calling
-  `SyncTaskReviewDetailed(completed, "cancelled", ...)` therefore mutates a
-  completed pipeline to `cancelled` with `ClosedReason = task_cancelled`, and
-  `EffectiveState` projects `closed` instead of `completed`.
+- The `cancelled` verdict in `SyncTaskReviewWithRequest` routes through
+  `CloseForTask`, so `SyncTaskReviewDetailed(completed, "cancelled", ...)`
+  reports `changed = false` without mutating the document, keeps
+  `State = completed` and an empty `ClosedReason`, and `EffectiveState` stays
+  `completed`. `PlanTaskReview` likewise plans no next document and no refusal
+  for `completed` plus `cancelled`.
+- `TaskRework` from `completed` (supervisor rework reopening a completed
+  pipeline) is a separate, intentional behavior and remains modeled (`TaskRework`
+  from `completed`, scenario `task_rework_completed_reopen`).
 
-The repro test asserts the current behavior so the defect stays visible; if
-production routes `cancelled` through `CloseForTask` or adds a completed guard,
-the test fails closed and must be flipped. `TaskRework` from `completed`
-(supervisor rework reopening a completed pipeline) is a separate, intentional
-behavior and is modeled (`TaskRework` from `completed`, scenario
-`task_rework_completed_reopen`).
+This matches the model's terminal absorption: `CloseTask` is guarded out of
+terminal states and `Quiesce` is a terminal no-op. The regression tests
+`TestFormalTraceReproCompletedCancelledAbsorption` and
+`TestCompletedPipelineTerminalAbsorptionOnCancelledReview` cover
+`SyncTaskReviewDetailed`, `SyncTaskReviewWithRequest`, `SyncTaskReview` and
+`PlanTaskReview`, plus rework reopening from `completed`.
 
 ## Running it
 
@@ -279,7 +282,8 @@ states (1,928 generated); graph 238 states / 1,927 edges / 1 initial state.
 - DB/CAS retry loops, manager routing and device RPC effects, personal Agent
   turns, hot-swap role changes, REST route encoding, and task fact side-state
   beyond the effective-state projection.
-- The completed-to-cancelled `SyncTaskReviewDetailed` edge described above; it
-  is pinned in the Go repro test, not a TLA transition.
+- The completed-to-cancelled `SyncTaskReviewDetailed` edge: production now
+  treats it as a terminal no-op (like `CloseTask`/`Quiesce` in the model); it is
+  covered by Go regression tests, not a separate TLA transition.
 - Hosted CI and Lean 4: this lane stays local opt-in and never edits
   `.github/workflows/*`; no Lean toolchain is required or installed.

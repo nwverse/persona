@@ -61,10 +61,10 @@ func (n *Node) cacheWarmPool() *assistantCachePool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.cacheWarm == nil {
-		n.cacheWarm = &assistantCachePool{entries: map[string]*assistantCacheEntry{}}
+	if n.assistantState.cacheWarm == nil {
+		n.assistantState.cacheWarm = &assistantCachePool{entries: map[string]*assistantCacheEntry{}}
 	}
-	return n.cacheWarm
+	return n.assistantState.cacheWarm
 }
 func (b *assistantCachePool) put(id string, p assistantCacheProxy, launcher string, e modelExecution, stamp string) {
 	b.mu.Lock()

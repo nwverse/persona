@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -259,6 +260,51 @@ func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
 				r.meanwhile(moment, func() { r.move("run_2", "works") })
 				check(fmt.Sprintf("a run changed when %s, with a list from before %t", moment, kept), "1+1", "0+0")
 				advance(time.Minute)
+			}
+		}
+	})
+}
+
+// together sends the page's two reads at once, the second while the list is built for the first, and says how many lists
+// that takes. meanwhile happens during that build.
+func (r *runsReader) together(first, second string, meanwhile func()) int32 {
+	built, asked, done := r.store.builds.Load(), make(chan struct{}), make(chan struct{})
+	r.meanwhile("the states are read", func() {
+		go func() {
+			defer close(done)
+			close(asked)
+			r.read(second, "full")
+		}()
+		<-asked
+		for range 1000 {
+			runtime.Gosched() // it gets to where it waits for the first one; synctest.Wait does not see a wait for a mutex
+		}
+		meanwhile()
+	})
+	r.read(first, "full")
+	<-done
+	return r.store.builds.Load() - built
+}
+
+// The page asks for its open and its closed tasks at once. That builds no more lists than one read after the other
+// (TestListBuiltWhileRunsChangeIsKept), whichever comes first: one, and two when the runs change during the build.
+func TestOpenAndClosedTasksReadTogetherBuildNoMoreLists(t *testing.T) {
+	withRuns(t, func(r *runsReader) {
+		for _, reads := range [][2]string{{openTasksRead, closedTasksRead}, {closedTasksRead, openTasksRead}} {
+			for _, c := range []struct {
+				what          string
+				do, meanwhile func()
+				want          int32
+			}{
+				{"a task was written", func() { r.write("Before " + reads[0]) }, func() {}, 1},
+				{"a run went on", func() { r.move("run_1", "works") }, func() {}, 1},
+				{"a run went on, and another during the build", func() { r.move("run_1", "works") }, func() { r.move("run_2", "works") }, 2},
+			} {
+				advance(time.Minute)
+				c.do()
+				if got := r.together(reads[0], reads[1], c.meanwhile); got != c.want {
+					t.Errorf("%s, %s first: %d lists built, want %d", c.what, reads[0], got, c.want)
+				}
 			}
 		}
 	})

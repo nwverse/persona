@@ -204,10 +204,10 @@ func isFiniteNumber(value float64) bool {
 // ingestArtifact atomically persists all observations from one report, its durable idempotency receipt and the
 // recomputed rollups. A retry after a restart therefore cannot settle the same artifact twice.
 func (s *okrStore) ingestArtifact(ctx context.Context, in okrwire.ArtifactIngestRequest) (okrwire.ArtifactIngestResult, error) {
-	return s.ingestArtifactWithAdmission(ctx, in, nil)
+	return s.ingestArtifactWithAdmission(ctx, in, nil, nil)
 }
 
-func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission) (okrwire.ArtifactIngestResult, error) {
+func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, manual *boundRequestCommit) (okrwire.ArtifactIngestResult, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.ArtifactIngestResult{}, err
 	}
@@ -222,6 +222,13 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 	tenure, err := s.resolveTenure(ctx, direction, string(in.TenureID))
 	if err != nil {
 		return okrwire.ArtifactIngestResult{}, err
+	}
+	// Ordinary reports (the HTTP/tool entry point) cannot write into a protected tenure. Only the
+	// scheduler-bound admission path (ticket != nil) may proceed, and it explicitly enables protection.
+	if ticket == nil {
+		if err := s.requireOrdinaryWriteAllowed(ctx, direction, tenure); err != nil {
+			return okrwire.ArtifactIngestResult{}, err
+		}
 	}
 	in.MeasuredAt = in.MeasuredAt.UTC()
 	in.MainCommit = strings.ToLower(in.MainCommit)
@@ -345,7 +352,13 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 			})
 		}
 		result := okrwire.ArtifactIngestResult{ArtifactID: in.ArtifactID, Results: results}
-		receiptData, err := okrEncode(okrObservationReceipt{Fingerprint: fingerprint, Artifact: &result})
+		receipt := okrObservationReceipt{Fingerprint: fingerprint, Artifact: &result}
+		receiptSort := []byte("q/" + okrIDHash(direction) + "/" + okrIDHash(tenure))
+		if ticket != nil {
+			receipt.BoundMeasuredAt = in.MeasuredAt
+			receiptSort = append(boundReceiptPrefix(ticket.binding, cycleID), okrTimeKey(in.MeasuredAt)...)
+		}
+		receiptData, err := okrEncode(receipt)
 		if err != nil {
 			return okrwire.ArtifactIngestResult{}, err
 		}
@@ -356,7 +369,7 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 			Collection: modapi.RecordCollection(okrStateCollection),
 			Key:        okrKey(receiptKey),
 			Expected:   0,
-			SortKey:    []byte("q/" + okrIDHash(direction) + "/" + okrIDHash(tenure)),
+			SortKey:    receiptSort,
 			Data:       receiptData,
 		}
 		ops = append(ops, receiptOp)
@@ -385,6 +398,31 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 				return okrwire.ArtifactIngestResult{}, errOKRForbidden
 			}
 			ops = append(ops, okrStateCheck(okrActiveKey(direction, tenure), ticket.pointerRev), okrStateCheck(collectionKey(direction, tenure), ticket.bindingRev))
+			if manual != nil {
+				committed := manual.request
+				committed.State = modapi.ManualStateCommitted
+				committed.Reason = ""
+				committed.UpdatedAt = now
+				requestData, encodeErr := okrEncode(committed)
+				if encodeErr != nil {
+					return okrwire.ArtifactIngestResult{}, encodeErr
+				}
+				ops = append(ops, modapi.RecordOperation{
+					Op:         modapi.RecordOpPut,
+					Collection: modapi.RecordCollection(okrStateCollection),
+					Key:        okrKey(manual.key),
+					Expected:   manual.rev,
+					SortKey:    okrManualSortKey(ticket.binding.Direction, ticket.binding.Tenure, manual.request.RequestID, committed.UpdatedAt),
+					Data:       requestData,
+				})
+			}
+			protectionOp, enableProtection, err := s.protectionEnableOp(ctx, direction, tenure, cycleID)
+			if err != nil {
+				return okrwire.ArtifactIngestResult{}, err
+			}
+			if enableProtection {
+				ops = append(ops, protectionOp)
+			}
 		}
 		req := modapi.RecordCommitRequest{RequestID: requestID, Ops: ops}
 		if ticket != nil {

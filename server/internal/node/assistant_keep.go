@@ -422,7 +422,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 	n.state.persistMu.Lock()
 	defer n.state.persistMu.Unlock()
 	n.mu.Lock()
-	if n.recoveryClosed {
+	if n.assistantState.recoveryClosed {
 		n.mu.Unlock()
 		return
 	}
@@ -446,7 +446,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 func (n *Node) handOverAssistants() {
 	n.execution().Held().Wait() // the next connection would find the one being sent in the state still
 	n.mu.Lock()
-	n.recoveryClosed = true
+	n.assistantState.recoveryClosed = true
 	// The table was published empty at AttachWithTransport before handoff, so gap failures write this same table (#33387).
 	snapshot := n.recoveryReg().Clone()
 	recovering := make([]string, 0, len(snapshot))

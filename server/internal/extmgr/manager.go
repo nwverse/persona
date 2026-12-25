@@ -79,6 +79,9 @@ type Options struct {
 	// ClaimedModule is the owning host adapter's exact installation contract and durable authority source for one
 	// module whose records survive package replacement. Nil keeps ordinary extension behavior.
 	ClaimedModule modapi.ClaimedModulePolicy
+	// ClaimMigration executes an explicit owner-confirmed cutover for a claimed module. Nil keeps the read-only
+	// status surface unavailable and prevents any implicit migration.
+	ClaimMigration ClaimMigrationService
 	// HostSpaceBound classifies an extension tool as a product of a host-managed builtin conversation space that
 	// has no manifest track kind. HostSpaceAdmit validates the caller's evidence and binding against the live
 	// installation and the domain's claim state. The extension manager stays domain-neutral: composition supplies

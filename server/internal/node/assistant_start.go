@@ -943,6 +943,24 @@ func (d w123StartProc) CmdExitCode() (int, bool) {
 	return d.p.cmd.ProcessState.ExitCode(), true
 }
 
+// RecordUnreadError stores the first stdout-read failure under the process
+// lock for the StopUnreadAssistant port.
+func (d w123StartProc) RecordUnreadError(err error) {
+	d.p.mu.Lock()
+	defer d.p.mu.Unlock()
+	if d.p.unreadErr == nil {
+		d.p.unreadErr = err
+	}
+}
+
+// Stop is the runner-aware lifecycle cleanup: assistantProc.stop marks the
+// process stopped, signals its runner (term then kill escalation), or stops a
+// direct child group. A runner-hosted local launcher needs it so the runner
+// reaps the orphaned interactive child and frees its slot.
+func (d w123StartProc) Stop() {
+	d.p.stop()
+}
+
 func (d w123StartProc) StopProcessGroup() {
 	if d.p.cmd != nil && d.p.cmd.Process != nil {
 		_ = osproc.StopGroup(d.p.cmd.Process.Pid, true)

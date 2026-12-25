@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -492,4 +493,30 @@ func TestMCPToolsHostManagedOwnerMayDeclareReservedName(t *testing.T) {
 			t.Fatal("without a host owner callback the reserved declaration must be refused")
 		}
 	})
+}
+
+// TestPublishedHealthManifestPassesOnHubsWithoutOwnerSeam pins the P0 compatibility contract: the shipped Health
+// manifest leaves the five host-managed device names out of mcp_tools, so a hub that predates the generic
+// HostManagedTool exemption (including the f26b5b74 build) still previews and installs it. The engines floor is
+// what keeps hubs without HostTools from taking this release.
+func TestPublishedHealthManifestPassesOnHubsWithoutOwnerSeam(t *testing.T) {
+	raw, err := os.ReadFile("../../../extensions/health/persona-extension.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := m.Items("mcp_tools"); len(names) != 0 {
+		t.Fatalf("health manifest mcp_tools = %v, want no host-managed declarations", names)
+	}
+	r, _, _ := newTestRegistry(t)
+	// The assistant reserves the device family before installation discovery.
+	r.Reserve("mcp_tools", "health_devices_query", "health_tell_list", "health_tell_receive",
+		"health_workout_receipt", "health_workout_report", "health_intake")
+	r.HostManagedTool = nil // an older hub has no owner exemption callback
+	if err := r.conflictsCandidates(m, nil); err != nil {
+		t.Fatalf("the host-managed Health release must pass conflict checks on a pre-exemption hub: %v", err)
+	}
 }

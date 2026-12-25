@@ -130,9 +130,25 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 		t.Fatalf("expected newest 4 entries [msg-4..msg-7], got %+v", all)
 	}
 
-	// Test rolling eviction when saving >100 meetings cleans up evicted JSONL files.
+	// Test rolling eviction when saving >100 meetings cleans up evicted finished JSONL files,
+	// while retaining still-active meetings and their transcript files.
 	st.maxTranscriptLines = 0
 	st.maxTranscriptBytes = 0
+	if err := st.AppendMeetingTranscript("mt_still_active", TranscriptEntry{
+		Speaker: "Alice",
+		Text:    "live meeting caption",
+		At:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeeting(MeetingRecord{
+		ID:        "mt_still_active",
+		BotID:     "bot1",
+		MeetingID: "vc_live",
+		Status:    "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for i := 1; i <= 105; i++ {
 		id := fmt.Sprintf("mt_roll_%03d", i)
 		if err := st.AppendMeetingTranscript(id, TranscriptEntry{
@@ -157,13 +173,20 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 	if len(listed) != 100 {
 		t.Fatalf("expected 100 retained meetings, got %d", len(listed))
 	}
-	for i := 1; i <= 5; i++ {
+	if rec, ok := st.FindMeeting("bot1", "mt_still_active"); !ok || rec.Status != "active" {
+		t.Fatalf("expected still-active meeting to be retained during eviction, got %+v (%v)", rec, ok)
+	}
+	activePath := filepath.Join(dir, "meetings", "mt_still_active.jsonl")
+	if _, err := os.Stat(activePath); err != nil {
+		t.Fatalf("expected still-active transcript %s to remain on disk, err=%v", activePath, err)
+	}
+	for i := 1; i <= 6; i++ {
 		evictedPath := filepath.Join(dir, "meetings", fmt.Sprintf("mt_roll_%03d.jsonl", i))
 		if _, err := os.Stat(evictedPath); !os.IsNotExist(err) {
 			t.Fatalf("expected evicted transcript %s to be deleted, stat err=%v", evictedPath, err)
 		}
 	}
-	keptPath := filepath.Join(dir, "meetings", "mt_roll_006.jsonl")
+	keptPath := filepath.Join(dir, "meetings", "mt_roll_007.jsonl")
 	if _, err := os.Stat(keptPath); err != nil {
 		t.Fatalf("expected retained transcript %s to exist, err=%v", keptPath, err)
 	}

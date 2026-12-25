@@ -233,6 +233,16 @@ func TestResolveInitialPromptFallbackAndDistinctOpeningTurn(t *testing.T) {
 		}
 	})
 
+	t.Run("out_of_bounds_after_the_prompt_deduplicates", func(t *testing.T) {
+		notes := "Fix the race condition in auth refresh."
+		opening := notes + "\n\n" + prompts.RenderTaskOutOfBounds([]string{"Do not change the wire schema."})
+		turns := []prompts.TodoContextTurn{{Speaker: "user", Text: opening}}
+		initial, _, remaining, preserveOpening := ResolveInitialPrompt(notes, "todo_4", "box", "sess_4", turns, false)
+		if initial != notes || preserveOpening || len(remaining) != 0 {
+			t.Fatalf("the dispatched prompt was repeated: initial=%q preserve=%v remaining=%+v", initial, preserveOpening, remaining)
+		}
+	})
+
 	t.Run("runtime_trailer_and_agy_mode_prefix_deduplicate_without_dropping_user_text", func(t *testing.T) {
 		notes := "Fix the race condition in auth refresh."
 		withTrailer := "/boost " + notes + "\n\n" + prompts.RenderWorkspaceRepositories("[]", "English")

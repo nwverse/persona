@@ -407,10 +407,20 @@ type MeetingRecord struct {
 	Error          string    `json:"error,omitempty"`
 }
 
-// Public returns a copy of MeetingRecord safe for external MCP/UI listing (omitting internal poll cursors).
+var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
+
+// Public returns a copy of MeetingRecord safe for external MCP/HTTP/UI listing
+// (omitting internal poll cursors and stripping any page_token embedded in error URLs).
 func (m MeetingRecord) Public() MeetingRecord {
 	cp := m
+	rawCursor := strings.TrimSpace(cp.PollPageToken)
 	cp.PollPageToken = ""
+	if cp.Error != "" {
+		cp.Error = pageTokenParamRe.ReplaceAllString(cp.Error, "${1}[REDACTED]")
+		if rawCursor != "" {
+			cp.Error = strings.ReplaceAll(cp.Error, rawCursor, "[REDACTED]")
+		}
+	}
 	return cp
 }
 
@@ -603,6 +613,7 @@ type stateFile struct {
 type Store struct {
 	mu                 sync.RWMutex
 	transcriptMu       sync.Mutex
+	transcriptStats    map[string]transcriptFileStats
 	path               string
 	keyring            *KeyRing
 	secretErrs         map[string]string
@@ -1087,7 +1098,8 @@ func (s *Store) MarkChatsSeen(botID string, chatIDs []string) ([]string, bool, e
 }
 
 // SaveMeeting appends or updates a meeting record (keeping the latest 100) and
-// removes persisted transcript JSONL files for any evicted meetings.
+// removes persisted transcript JSONL files for any evicted finished meetings.
+// Still-active/joining meetings are never evicted so live transcript files stay intact.
 func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	var evictedIDs []string
 
@@ -1106,13 +1118,19 @@ func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	if !replaced {
 		s.data.Meetings = append(s.data.Meetings, rec)
 		if len(s.data.Meetings) > 100 {
-			evicted := s.data.Meetings[:len(s.data.Meetings)-100]
-			for _, old := range evicted {
-				if old.ID != "" {
-					evictedIDs = append(evictedIDs, old.ID)
+			toEvict := len(s.data.Meetings) - 100
+			kept := make([]MeetingRecord, 0, len(s.data.Meetings))
+			for _, existing := range s.data.Meetings {
+				if toEvict > 0 && existing.Status != "active" && existing.Status != "joining" {
+					if existing.ID != "" {
+						evictedIDs = append(evictedIDs, existing.ID)
+					}
+					toEvict--
+					continue
 				}
+				kept = append(kept, existing)
 			}
-			s.data.Meetings = append([]MeetingRecord(nil), s.data.Meetings[len(s.data.Meetings)-100:]...)
+			s.data.Meetings = kept
 		}
 	}
 	err := s.saveLocked()

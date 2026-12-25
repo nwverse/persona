@@ -601,8 +601,8 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	}
 	defer session.End()
 	// Compression maintenance (RetagMail, ClearStaleCompressBackoff) belongs to the selected writer in the
-	// chat-compression lane; this archive pass keeps the six archive-wide maintenance steps.
-	for step := c.kb.startupStep; step < 6; step++ {
+	// chat-compression lane; only archive-wide maintenance runs here.
+	for step := c.kb.startupStep; step < 7; step++ {
 		if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 			return
 		}
@@ -641,6 +641,13 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		case 5:
 			if n := e.DedupeLarkSyncChats(); n > 0 {
 				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
+			}
+		case 6:
+			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
+				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
+			} else if rep.Writes > 0 {
+				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",
+					rep.Writes, rep.BodyStatesSet, rep.AuthoredAdded)
 			}
 		}
 	}

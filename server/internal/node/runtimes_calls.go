@@ -511,7 +511,7 @@ func (n *Node) hasOwnSession(id string) bool {
 	if n.transcriptPath(id) != "" {
 		return true
 	}
-	if _, ok := n.cursorChat(id); ok {
+	if n.cursor.on.Load() && n.cursor.history.Handles(n.home, id) {
 		return true
 	}
 	for _, p := range []string{n.codexPath(id), n.traexPath(id)} {
@@ -872,7 +872,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						input["env"] = env
 					}
 				}
-				if err := n.applyAgySessionParams(ctx, h, p.SessionID, launcher, input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
+				if err := n.applyAgySessionParams(runtimeextras.WithAgyMigrateAuthMode(ctx, params), h, p.SessionID, launcher, input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
 					return err
 				}
 				if h.agent() == cursorAgent && n.state != nil {

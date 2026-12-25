@@ -1,6 +1,7 @@
 package tuisubmittest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
@@ -207,6 +209,85 @@ func (s *Session) CheckFailedReplay(submit func(context.Context, *Bridge)) {
 	s.want(strings.Join(got, ", "), "read third, unconfirmed first, unconfirmed second")
 }
 
+// CheckNodeWrites: a message the node writes is on disk first, and goes in once although a second send was given up on.
+func (s *Session) CheckNodeWrites(stdin *io.WriteCloser, write func(id string, content ...map[string]any) error, stop func(), submit func(context.Context, *Bridge)) {
+	s.t.Helper()
+	checkAccepted(s.t, s.journal, stdin, write)
+	s.checkAbandonedResend(stdin, write, stop, submit)
+}
+
+// checkAbandonedResend: a message was typed and stopped, and the owner's second send of it waits behind one that does not
+// go in. The owner is told and writes the words again, so they go in once. write makes the node write a message.
+func (s *Session) checkAbandonedResend(stdin *io.WriteCloser, write func(id string, content ...map[string]any) error, stop func(), submit func(context.Context, *Bridge)) {
+	s.t.Helper()
+	send := func(id, words string) []byte {
+		out := &written{}
+		*stdin = out
+		if err := write(id, text(words)); err != nil || !bytes.Contains(out.line, []byte(words)) {
+			s.t.Fatalf("the process got %q: %v", out.line, err)
+		}
+		return out.line
+	}
+	run := func(typeText func(context.Context, string) error, told func(), messages ...[2]string) {
+		ctx, cancel := context.WithTimeout(s.t.Context(), 20*time.Second)
+		defer cancel()
+		started := time.Now()
+		var lines [][]byte
+		for _, m := range messages {
+			lines = append(lines, send(m[0], m[1]))
+		}
+		b := s.open(nil, lines...)
+		defer b.Journal.Close()
+		b.Replay = tuisubmit.SentBefore(b.Replay, started) // the rest comes on stdin
+		b.TypeText = func(ctx context.Context, text string) error {
+			if len(b.Lines) == 0 {
+				defer cancel()
+			}
+			return typeText(ctx, text)
+		}
+		b.Notice = func(text string) {
+			if strings.Contains(text, "did not get") {
+				told()
+				cancel()
+			}
+		}
+		submit(ctx, b)
+	}
+	report := func() {
+		if _, err := tuisubmit.FlushInputReports(s.t.Context(), s.journal, func(context.Context, devicewire.ModelInputReport) error { return nil }); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	run(func(_ context.Context, text string) error { s.queue(text); return nil }, func() {}, [2]string{"one", "do once"})
+	stop()
+	s.want(s.recovered(), "cancelled one")
+	report()
+	s.want(s.recovered(), "")
+	told := 0
+	run(func(context.Context, string) error { return errors.New("the paste failed") }, func() { told++ }, [2]string{"ahead", "ahead"}, [2]string{"one", "do once"})
+	if told != 1 {
+		s.t.Fatalf("the owner was told %d times", told)
+	}
+	report()
+	var typed []string
+	run(func(_ context.Context, text string) error {
+		typed = append(typed, strings.SplitN(text, "\n", 2)[0])
+		return nil
+	}, func() {}, [2]string{"manual", "do once"})
+	s.want(strings.Join(typed, ", "), "do once")
+}
+
+func text(words string) map[string]any { return map[string]any{"type": "text", "text": words} }
+
+type written struct{ line []byte }
+
+func (w *written) Write(line []byte) (int, error) {
+	w.line = append(w.line, line...)
+	return len(line), nil
+}
+
+func (w *written) Close() error { return nil }
+
 // CheckFallback: Claude Code's interactive screen does not start, so claude -p takes the new message. run runs the
 // bridge, started now, with it on stdin.
 func (s *Session) CheckFallback(run func(started time.Time, line []byte)) {
@@ -262,13 +343,13 @@ func (w *nodeStdin) Write(line []byte) (int, error) {
 
 func (w *nodeStdin) Close() error { return nil }
 
-// CheckAccepted: the message is on disk before the process gets it, and only while it can still go in.
-func CheckAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write func() error) {
+// checkAccepted: the message is on disk before the process gets it, and only while it can still go in.
+func checkAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write func(id string, content ...map[string]any) error) {
 	t.Helper()
 	for _, fail := range []error{errors.New("the process is gone"), nil} {
 		got := &nodeStdin{journal: journal, fail: fail}
 		*stdin = got
-		if err := write(); (err != nil) != (fail != nil) {
+		if err := write("owner", text("words")); (err != nil) != (fail != nil) {
 			t.Fatalf("write: %v, want %v", err, fail)
 		}
 		if !got.accepted {
@@ -278,6 +359,7 @@ func CheckAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write fu
 			t.Fatalf("accepted after a write that returned %v: %v", fail, kept)
 		}
 	}
+	tuisubmit.ReleaseOwner(journal, "owner")
 }
 
 // Open is a stdin the node has not closed.

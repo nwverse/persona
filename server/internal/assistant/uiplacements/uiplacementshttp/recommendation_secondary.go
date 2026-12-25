@@ -54,6 +54,8 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 			Scope: "global", RegionID: "core/tasks.direction-okr",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("module/task-workspace/direction-okr", pinned),
+				// Optional manual collection action; hidden until the owner opts in (#41000).
+				web("module/task-workspace/direction-okr-collection", hidden),
 			},
 		},
 		{

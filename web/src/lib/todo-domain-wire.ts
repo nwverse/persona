@@ -132,6 +132,7 @@ export function coreWaitToTodoWait(wait: CoreTaskWait): TodoWait {
     ...(wait.reason ? { reason: wait.reason } : {}),
     ...(wait.wake_at ? { wake_at: wait.wake_at } : {}),
     ...(wait.until ? { until: wait.until } : {}),
+    ...(wait.since ? { since: wait.since } : {}),
     ...(first ? { waiting_on: first.title.trim(), handoff_todo_id: first.id as unknown as TodoWait["handoff_todo_id"] } : {}),
   };
 }

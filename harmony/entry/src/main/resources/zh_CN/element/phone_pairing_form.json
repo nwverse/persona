@@ -119,6 +119,10 @@
     {
       "name": "phone_pair_qr_unrecognized",
       "value": "未识别到 Persona Hub 配对二维码。"
+    },
+    {
+      "name": "hub_identity_error",
+      "value": "Hub 身份或 TLS 指纹校验失败，请重新扫码或检查地址与指纹。"
     }
   ]
 }

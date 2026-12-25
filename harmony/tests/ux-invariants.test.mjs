@@ -20,13 +20,12 @@ import './support/client-model-host.mjs';
  *   permission preview, owner confirmation, permission-start and permission_preview_changed recheck path,
  *   including the three committed spec/fixtures/counterexamples/u1-*.json fixtures.
  * - U2 is verified through InteractionDecision, AgentDecisionQueue and ClientModel/ClientInteractionController
- *   pending-decision reconciliation. A confirmed pre-existing resurrection defect is pinned below.
+ *   pending-decision reconciliation, including that settled cards never resurrect from a stale open snapshot.
  * - U3 is verified through Domain transcript projection, BackgroundActivity round splitting, UnifiedBackgroundFold,
- *   SupervisionActivity, AgentEvents and BubbleFold. Confirmed pre-existing Interrupted/Handled and supervision
- *   marker defects are pinned below.
+ *   SupervisionActivity, AgentEvents and BubbleFold, including cross-locale Interrupted notices and supervision
+ *   marker stripping.
  * - U4 is verified through ConversationReading, ConversationTimeline, ChatSendFeedback, ClientModel optimistic
- *   outbox reconciliation and AllChatActions archive. Confirmed pre-existing archive Undo and case-variant echo
- *   reconciliation defects are pinned below.
+ *   outbox reconciliation and AllChatActions archive, including archive Undo and case-variant echo reconciliation.
  * - U5 is verified through Markdown.ts, StreamMarkdown.ts, CardActions.ts, ViewExpr.ts and AssistantHTMLCard.ts,
  *   including the shared spec/fixtures/markdown/strikethrough.json and spec/fixtures/stream-chunks/split.json
  *   fixtures. Harmony's documented non-strikethrough baseline means only the single-tilde/literal Markdown cases
@@ -586,18 +585,10 @@ test('U2: reconnect reconciliation preserves locally resolved and pending cards'
   }
 });
 
-test('U2 repro pin: expired and cancelled cards currently resurrect from a stale open snapshot', () => {
-  // Confirmed pre-existing HarmonyOS production defect (U2). ClientInteractionController.ets:241-247 keeps
-  // only a locally resolved or pending card when an incoming snapshot reopens the same raw request:
-  //   if (old.status === 'resolved' && request.status === 'open' || old.status === 'pending' && request.status === 'open') {
-  //     request = old;
-  //   } else {
-  //     old.status = request.status;
-  //     request = old;
-  //   }
-  // Expired, cancelled and other settled statuses fall into the else branch and are reopened. A server-side
-  // expired card whose raw status changes to open also replaces the settled object. This pin asserts today's
-  // reopened behavior; flip both expectations to keep the settled status together with the production fix.
+test('U2: expired and cancelled cards never resurrect from a stale open snapshot', () => {
+  // ClientInteractionController.replacePendingDecisions keeps every settled card when an incoming snapshot
+  // still lists the same request as open: locally resolved or pending cards, server-side expired cards whose
+  // raw payload flips back to open, and locally cancelled cards. None of them re-enter the agent pending stack.
   const model = pendingModelFixture();
   try {
     const rawOpen = {
@@ -611,16 +602,490 @@ test('U2 repro pin: expired and cancelled cards currently resurrect from a stale
     replace(rawExpired);
     assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
     replace(rawOpen);
-    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
-      'repro pin: an expired card currently resurrects from a stale open snapshot');
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'an expired card keeps its settled status when a stale open snapshot arrives');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+      'an expired card stays out of the pending stack');
 
     replace(rawOpen);
     model.pendingDecisions[0].status = 'cancelled';
     replace(rawOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a locally cancelled card keeps its settled status when the same open snapshot arrives');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+      'a cancelled card stays out of the pending stack');
+
+    for (const settled of ['resolved', 'pending', 'closed', 'dismissed', 'ended']) {
+      replace(rawOpen);
+      model.pendingDecisions[0].status = settled;
+      replace(rawOpen);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card keeps its settled status when a stale open snapshot arrives');
+      if (settled !== 'pending') {
+        assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+          'a ' + settled + ' card stays out of the pending stack');
+      }
+    }
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: stale open snapshots with reordered keys never resurrect settled cards', () => {
+  // The payload comparison ignores JSON object key order at every depth, while array order and nested
+  // status fields inside prompt/options/details remain payload differences. A changed payload or revision
+  // is still a different request and replaces the settled card.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const rawOpen = {
+      id: 'ix-order', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    const rawExpired = { ...rawOpen, status: 'expired' };
+    const reorderedOpen = {
+      created_at: rawOpen.created_at, session_id: rawOpen.session_id,
+      machine_id: rawOpen.machine_id, kind: rawOpen.kind, id: rawOpen.id,
+    };
+    replace(rawExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(reorderedOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'reordered top-level keys do not resurrect an expired card');
+
+    const nestedExpired = {
+      interaction: {
+        id: 'ix-nested', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+        created_at: '2026-12-01T00:00:00Z', status: 'expired',
+      },
+    };
+    const nestedReorderedOpen = {
+      interaction: {
+        created_at: '2026-12-01T00:00:00Z', session_id: 'chat-one', machine_id: 'machine-one',
+        kind: 'permission', id: 'ix-nested',
+      },
+    };
+    replace(nestedExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(nestedReorderedOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'reordered nested interaction keys do not resurrect an expired card');
+    model.pendingDecisions[0].status = 'cancelled';
+    replace(nestedReorderedOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a locally cancelled card survives a reordered stale open snapshot');
+
+    const nestedDetailsExpired = {
+      interaction: {
+        id: 'ix-details', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+        created_at: '2026-12-01T00:00:00Z', status: 'expired', details: { status: 'before' },
+      },
+    };
+    const nestedDetailsOpen = {
+      interaction: {
+        id: 'ix-details', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+        created_at: '2026-12-01T00:00:00Z', details: { status: 'after' },
+      },
+    };
+    replace(nestedDetailsExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(nestedDetailsOpen);
     assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
-      'repro pin: a locally cancelled card currently resurrects from the same open snapshot');
-    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions).map((card) => card.id), ['ix-exp'],
-      'repro pin: the resurrected card re-enters the pending stack');
+      'nested details.status remains a payload difference');
+
+    const nestedOptionsExpired = {
+      interaction: {
+        id: 'ix-options', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+        created_at: '2026-12-01T00:00:00Z', status: 'expired', options: ['a', 'b'],
+      },
+    };
+    const nestedOptionsReordered = {
+      interaction: {
+        id: 'ix-options', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+        created_at: '2026-12-01T00:00:00Z', options: ['b', 'a'],
+      },
+    };
+    replace(nestedOptionsExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(nestedOptionsReordered);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'array order remains a payload difference');
+
+    replace(nestedExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    const changedPayload = {
+      interaction: { ...nestedReorderedOpen.interaction, summary: 'changed' },
+    };
+    replace(changedPayload);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'a changed payload replaces the settled card');
+    assert.equal(model.pendingDecisions[0].prompt, 'changed');
+
+    replace(nestedExpired);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace({ ...nestedReorderedOpen, revision: 'rev-2' });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'a changed revision replaces the settled card');
+    assert.equal(model.pendingDecisions[0].revision, 'rev-2');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: outcome-only settlement metadata keeps settled cards fenced against delayed stale open snapshots', () => {
+  // InteractionRecord (server/internal/db/interactions.go) and the history wire serialize outcome-only
+  // settlement metadata beside the interaction payload: status, resolution, resolved_at, ended_by,
+  // answered_via, reanswerable and the flat answered_by. A delayed stale open snapshot of the same
+  // occurrence and revision that omits or alters any of them must still hit the settled-card guard.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const rawOpen = {
+      id: 'ix-outcome', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash', summary: 'Check status',
+      tool_input: { command: 'git status' },
+    };
+    const answeredVia = {
+      kind: 'device', device_id: 'dev-1', device: 'Phone', platform: 'harmonyos', role: 'full', owner: true,
+    };
+    const metadata = {
+      resolved_at: '2026-12-01T00:05:00Z',
+      ended_by: 'device',
+      answered_via: answeredVia,
+      reanswerable: true,
+      answered_by: 'assistant',
+      resolution: { answers: { 'Check status': 'yes' }, answered_by: 'assistant', reason: 'ok' },
+    };
+    const altered = {
+      resolved_at: '2026-12-02T00:00:00Z',
+      ended_by: 'assistant',
+      answered_via: { kind: 'channel', channel: 'lark' },
+      reanswerable: false,
+      answered_by: 'device',
+      resolution: { allow: true },
+    };
+
+    for (const field of Object.keys(metadata)) {
+      replace({ ...rawOpen, status: 'expired', [field]: metadata[field] });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a settled snapshot carrying ' + field + ' starts settled');
+      replace(rawOpen);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a delayed stale open snapshot omitting ' + field + ' never resurrects the card');
+      assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+        'omitting ' + field + ' keeps the card out of the pending stack');
+      assert.equal(model.decision, undefined, 'omitting ' + field + ' leaves no blocking decision');
+      replace({ ...rawOpen, [field]: altered[field] });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a delayed stale open snapshot altering ' + field + ' never resurrects the card');
+      assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+        'altering ' + field + ' keeps the card out of the pending stack');
+    }
+
+    replace({ ...rawOpen, status: 'expired', ...metadata });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(rawOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'omitting every outcome-only settlement field keeps the settled card fenced');
+    assert.equal(model.decision, undefined, 'the fenced card is not actionable');
+    replace({ ...rawOpen, ...altered });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'altering every outcome-only settlement field keeps the settled card fenced');
+    assert.equal(model.decision, undefined, 'the altered stale card is not actionable');
+
+    for (const settled of ['resolved', 'closed', 'dismissed', 'expired', 'ended']) {
+      replace({ ...rawOpen, status: settled, ...metadata });
+      replace({ ...rawOpen });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card with outcome metadata refuses a stale open snapshot that omits it');
+      replace({ ...rawOpen, ...altered });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card with outcome metadata refuses a stale open snapshot that alters it');
+      assert.equal(model.decision, undefined, 'a ' + settled + ' card with outcome metadata stays non-blocking');
+    }
+
+    // A cancelled card with a recorded resolution keeps its settlement when the stale open snapshot drops
+    // both the resolution and the other outcome-only metadata.
+    const cancelledOpen = { ...rawOpen, id: 'ix-outcome-cancelled' };
+    replace({
+      ...cancelledOpen, status: 'cancelled', resolution: { cancel: true },
+      resolved_at: metadata.resolved_at, ended_by: 'expired', answered_via: answeredVia,
+      reanswerable: false, answered_by: 'device',
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled']);
+    replace(cancelledOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a cancelled card with a recorded resolution stays settled when stale metadata disappears');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    assert.equal(model.decision, undefined);
+
+    // Nested InteractionRecord shapes: outcome-only metadata on the envelope and inside interaction.
+    const rawQuestion = {
+      id: 'ix-outcome-question', kind: 'question', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'ask_user',
+      questions: [{ header: 'Database', question: 'Which database?', options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }] }],
+    };
+    replace({ interaction: rawQuestion, status: 'resolved', ...metadata });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved']);
+    replace({ interaction: rawQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'envelope-level outcome metadata never resurrects a nested settled card');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    replace({ interaction: rawQuestion, ...altered });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'altered envelope-level outcome metadata never resurrects a nested settled card');
+
+    replace({
+      interaction: {
+        ...rawQuestion, id: 'ix-outcome-question-nested', status: 'resolved',
+        resolved_at: metadata.resolved_at, ended_by: metadata.ended_by, answered_via: answeredVia,
+        reanswerable: true, answered_by: 'assistant',
+        resolution: metadata.resolution,
+      },
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved']);
+    replace({ interaction: { ...rawQuestion, id: 'ix-outcome-question-nested' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'nested outcome metadata never resurrects a nested settled card');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    replace({
+      interaction: {
+        ...rawQuestion, id: 'ix-outcome-question-nested', resolved_at: altered.resolved_at,
+        ended_by: altered.ended_by, answered_via: altered.answered_via, reanswerable: false,
+        answered_by: 'device', resolution: altered.resolution,
+      },
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'altered nested outcome metadata never resurrects a nested settled card');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: outcome-only settlement metadata never masks real request content, occurrence or revision changes', () => {
+  // Excluding outcome-only settlement metadata must keep every request-identity/content field
+  // (prompt, options, body, details, reason, created_at, revision, id) strictly compared.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const metadata = {
+      resolved_at: '2026-12-01T00:05:00Z',
+      ended_by: 'device',
+      answered_via: { kind: 'device', device_id: 'dev-1', device: 'Phone', platform: 'harmonyos', role: 'full', owner: true },
+      reanswerable: true,
+      answered_by: 'assistant',
+      resolution: { answers: { 'Which database?': 'PostgreSQL' }, answered_by: 'assistant', reason: 'ok' },
+    };
+    const permissionOpen = {
+      id: 'ix-content', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash', summary: 'Check status', reason: 'checks repository state',
+      tool_input: { command: 'git status' },
+    };
+    const settledPermission = { ...permissionOpen, status: 'expired', ...metadata };
+    const expectReopen = (nextRaw, label, assertRequest) => {
+      replace(settledPermission);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'], label + ': settled baseline');
+      replace(nextRaw);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'], label + ': reopens the card');
+      assert.ok(InteractionDecision.agentPendingCards(model.pendingDecisions).some((card) => card.id === model.pendingDecisions[0].id),
+        label + ': returns to the pending stack');
+      if (assertRequest) assertRequest(model.pendingDecisions[0]);
+    };
+
+    expectReopen({ ...permissionOpen, summary: 'Delete build output' }, 'changed summary',
+      (card) => assert.equal(card.prompt, 'Delete build output'));
+    expectReopen({ ...permissionOpen, tool_input: { command: 'rm -rf build' } }, 'changed tool_input',
+      (card) => assert.ok(card.raw.includes('rm -rf build')));
+    expectReopen({ ...permissionOpen, reason: 'different agent reason' }, 'changed request reason',
+      (card) => assert.ok(card.raw.includes('different agent reason')));
+    expectReopen({ ...permissionOpen, created_at: '2026-12-01T00:00:01Z' }, 'changed occurrence created_at',
+      (card) => assert.ok(card.raw.includes('2026-12-01T00:00:01Z')));
+    expectReopen({ ...permissionOpen, revision: 'rev-2' }, 'changed revision',
+      (card) => assert.equal(card.revision, 'rev-2'));
+    expectReopen({ ...permissionOpen, id: 'ix-content-new' }, 'new occurrence id',
+      (card) => assert.equal(card.id, 'ix-content-new'));
+
+    // A flat details.status stays a request-content difference rather than being stripped globally.
+    replace({ ...permissionOpen, id: 'ix-details-meta', status: 'expired', ...metadata, details: { status: 'before' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace({ ...permissionOpen, id: 'ix-details-meta', details: { status: 'after' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'nested details.status remains request content');
+    assert.equal(model.decision?.id, 'ix-details-meta');
+
+    const questionOpen = {
+      id: 'ix-question-content', kind: 'question', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'ask_user',
+      questions: [{ header: 'Database', question: 'Which database?', options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }] }],
+    };
+    const settledQuestion = { interaction: { ...questionOpen, status: 'resolved', ...metadata }, status: 'resolved' };
+    const expectQuestionReopen = (interaction, label) => {
+      replace(settledQuestion);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'], label + ': settled baseline');
+      replace({ interaction });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'], label + ': reopens the card');
+      assert.ok(InteractionDecision.agentPendingCards(model.pendingDecisions).some((card) => card.id === interaction.id),
+        label + ': returns to the pending stack');
+    };
+
+    const changedQuestion = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which storage engine?',
+        options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
+      }],
+    };
+    replace(settledQuestion);
+    replace({ interaction: changedQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'a changed question reopens the settled card');
+    assert.equal(model.pendingDecisions[0].fields[0].title, 'Which storage engine?',
+      'the reopened card shows the changed question');
+
+    const changedOptions = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which database?',
+        options: [{ label: 'MySQL' }, { label: 'SQLite' }],
+      }],
+    };
+    replace(settledQuestion);
+    replace({ interaction: changedOptions });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'changed options reopen the settled card');
+    assert.deepEqual(model.pendingDecisions[0].fields[0].choices, ['MySQL', 'SQLite'],
+      'the reopened card shows the changed options');
+
+    const changedHeader = {
+      ...questionOpen,
+      questions: [{ ...questionOpen.questions[0], header: 'Storage' }],
+    };
+    expectQuestionReopen(changedHeader, 'changed question header');
+
+    const reorderedOptions = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which database?',
+        options: [{ label: 'SQLite' }, { label: 'PostgreSQL' }],
+      }],
+    };
+    expectQuestionReopen(reorderedOptions, 'reordered options');
+
+    // Envelope metadata must not mask a changed nested request either.
+    replace({ interaction: questionOpen, status: 'resolved', ...metadata });
+    replace({ interaction: changedQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'envelope outcome metadata never masks a changed nested request payload');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: authoritative server relist reopens a same-occurrence non-resumable cancelled card', () => {
+  // server/internal/db/interactions.go InsertInteraction allows a non-resumable occurrence cancelled by
+  // startup cleanup (status cancelled with no owner resolution) to be listed as open again under the same
+  // created_at, revision and payload apart from status. That authoritative relist returns the card to
+  // pending; the stale-open guard must distinguish it from a local or resumable cancellation.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const rawOpen = {
+      id: 'ix-reopen', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash',
+    };
+    replace({ ...rawOpen, status: 'cancelled' });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled']);
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+      'a server-cancelled non-resumable card is initially out of the pending stack');
+    replace(rawOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'the authoritative server relist reopens the same non-resumable cancelled occurrence');
+    assert.deepEqual(model.pendingDecisions.map((card) => card.id), ['ix-reopen']);
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions).map((card) => card.id), ['ix-reopen'],
+      'the reopened card returns to the pending stack');
+    assert.equal(model.decision?.id, 'ix-reopen', 'the reopened card is blocking again');
+
+    // The nested envelope shape follows the same rule.
+    const nestedOpen = { interaction: { ...rawOpen, id: 'ix-reopen-nested' } };
+    replace({ interaction: { ...nestedOpen.interaction, status: 'cancelled' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled']);
+    replace(nestedOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'a nested non-resumable cancelled occurrence reopens on the authoritative relist');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions).map((card) => card.id),
+      ['ix-reopen-nested'], 'the reopened nested card returns to the pending stack');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: owner-resolved, resumable and terminal cancellations refuse stale open resurrection', () => {
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const base = {
+      id: 'ix-settled', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash',
+    };
+    const open = { ...base };
+
+    // An owner-resolved cancellation recorded in the snapshot never reopens.
+    replace({ ...base, status: 'cancelled', resolution: { cancel: true } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled']);
+    replace(open);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a cancelled occurrence with a recorded resolution stays settled');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+
+    // A resumable cancellation never reopens from a stale open snapshot with the same payload.
+    const resumableOpen = { ...base, resumable: true };
+    replace({ ...resumableOpen, status: 'cancelled' });
+    replace(resumableOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a resumable cancelled occurrence stays settled');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+
+    // The nested envelope shape refuses resumable cancellations too.
+    const nestedResumableOpen = { interaction: { ...base, resumable: true } };
+    replace({ interaction: { ...nestedResumableOpen.interaction, status: 'cancelled' } });
+    replace(nestedResumableOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a nested resumable cancelled occurrence stays settled');
+
+    // A decision carrying a local resolution object never reopens.
+    replace(open);
+    model.pendingDecisions[0].status = 'cancelled';
+    model.pendingDecisions[0].resolution = { cancel: true };
+    replace(open);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a locally recorded resolution keeps the cancellation settled');
+    model.pendingDecisions[0].resolution = undefined;
+
+    // Every other terminal status refuses the stale open snapshot.
+    for (const settled of ['resolved', 'closed', 'dismissed', 'expired', 'ended', 'pending']) {
+      replace({ ...base, status: settled });
+      replace(open);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card refuses the stale open snapshot');
+    }
+
+    // A local cancellation (status set locally while the raw snapshot stays open) never reopens.
+    replace(open);
+    model.pendingDecisions[0].status = 'cancelled';
+    replace(open);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a local cancellation never reopens from a stale open snapshot');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
   } finally {
     stopClientTimers(model);
   }
@@ -719,42 +1184,36 @@ test('U3: cross-locale Interrupted notices stay fail-visible', () => {
   ), false, 'a retrying notice is not terminal');
 });
 
-test('U3 repro pin: supervision activity currently reports cross-locale Interrupted notices as Handled', () => {
-  // Confirmed pre-existing HarmonyOS production defect (U3). SupervisionActivity.ts:69-80 defines
-  // supervisionRun so a non-running run ends 'stopped' only for a provider_error or an assistant text error;
-  // a localized transcript notice whose text is Interrupted / \u5df2\u4e2d\u65ad / \u4e2d\u65ad\u3057\u307e\u3057\u305f falls
-  // through to 'done'. The UI maps 'done' to supervision_activity_done ("Handled") and 'stopped' to
-  // supervision_activity_stopped ("Stopped") in resources/base/element/collaboration_roles.json. The same run
-  // backs both projectTranscriptRows and BackgroundActivity.splitBackgroundRounds. This pin asserts today's
-  // 'done' classification; flip all three expectations to 'stopped' together with the production fix.
+test('U3: supervision activity reports cross-locale Interrupted notices as Stopped', () => {
+  // SupervisionActivity.supervisionRun maps the hub's localized Interrupted transcript notice in en, zh-Hans
+  // and ja to 'stopped' (supervision_activity_stopped, "Stopped") instead of 'done' ("Handled"). The same run
+  // backs both projectTranscriptRows and BackgroundActivity.splitBackgroundRounds.
   for (const [locale, text] of INTERRUPTED_TEXTS) {
     const notice = { id: 'notice-' + locale, seq: 2, role: 'system', kind: 'notice', text };
-    assert.equal(SupervisionActivity.supervisionRun([supervisionInputItem, notice], false).status, 'done',
-      'repro pin: ' + locale + ' Interrupted currently maps to Handled');
+    assert.equal(SupervisionActivity.supervisionRun([supervisionInputItem, notice], false).status, 'stopped',
+      locale + ' Interrupted maps to Stopped');
     const rows = Domain.projectTranscriptRows([supervisionInputItem, notice], false, [], '', undefined, undefined, undefined, true);
     const activity = rows.find((row) => row.supervisionActivity)?.supervisionActivity;
-    assert.equal(activity?.status, 'done', 'repro pin: transcript row for ' + locale + ' reports Handled');
+    assert.equal(activity?.status, 'stopped', 'transcript row for ' + locale + ' reports Stopped');
     const split = BackgroundActivity.splitBackgroundRounds([supervisionInputItem, silentFinish, silentReceipt, notice], false, true, false);
     assert.equal(split.rounds.length, 1);
-    assert.equal(split.rounds[0].supervisionActivity?.status, 'done', 'repro pin: background round for ' + locale + ' reports Handled');
+    assert.equal(split.rounds[0].supervisionActivity?.status, 'stopped', 'background round for ' + locale + ' reports Stopped');
   }
 });
 
-test('U3 repro pin: the supervision fallback body currently leaks the internal persona-supervision marker', () => {
-  // Confirmed pre-existing HarmonyOS production defect (U3). SupervisionActivity.ts:29-35 supervisionBody strips
-  // leading persona-context/jarvis-context envelopes but not standalone <persona-supervision ... /> lines.
-  // SupervisionRoleActivity.ets:181 renders supervisionBody(this.original || this.activity.text) as the card body
-  // whenever parseSupervisionPrompt returns undefined, so an unrecognized or future prompt format exposes the
-  // internal marker to the owner. This pin asserts today's leaked marker; flip both expectations to a marker-free
-  // body together with the production fix.
+test('U3: the supervision fallback body strips internal persona-supervision markers', () => {
+  // SupervisionActivity.supervisionBody strips leading persona-context envelopes and standalone
+  // <persona-supervision ... /> lines, so SupervisionRoleActivity renders a marker-free fallback body
+  // whenever parseSupervisionPrompt returns undefined.
   const raw = 'Owner words\n<persona-supervision level="info" />';
   assert.equal(SupervisionActivity.parseSupervisionPrompt(raw), undefined, 'the fallback path is taken');
   const body = SupervisionActivity.supervisionBody(raw);
-  assert.ok(body.includes('<persona-supervision level="info" />'), 'repro pin: the fallback body currently leaks the marker');
+  assert.equal(body, 'Owner words', 'the fallback body is marker-free');
   const wrapped = '<persona-context kind="message-source">{"kind":"supervision"}</persona-context>\n' + raw;
   const unwrapped = SupervisionActivity.supervisionBody(wrapped);
-  assert.equal(unwrapped.startsWith('Owner words'), true, 'the context envelope is stripped');
-  assert.ok(unwrapped.includes('<persona-supervision level="info" />'), 'repro pin: the marker remains after envelope stripping');
+  assert.equal(unwrapped, 'Owner words', 'the context envelope and marker are both stripped');
+  assert.equal(SupervisionActivity.supervisionBody('Owner words <persona-supervision level="info" />'),
+    'Owner words <persona-supervision level="info" />', 'inline owner text is preserved');
   const activitySource = readFileSync(new URL('components/SupervisionRoleActivity.ets', ETS_ROOT), 'utf8');
   assert.match(activitySource, /supervisionBody\(this\.original \|\| this\.activity\.text\)/,
     'the card body renders supervisionBody on the fallback path');
@@ -864,13 +1323,11 @@ test('U4: optimistic sends reconcile one-to-one with authoritative echoes withou
   }
 });
 
-test('U4 repro pin: a case-variant client_msg_id echo currently leaves the optimistic entry unsettled', async () => {
-  // Confirmed pre-existing HarmonyOS production defect (U4). ClientModel.ets:3113 and 3128 build
-  // echoedMessageIdsLower() for publishMessages, but ClientModel.ets:3315 reconcileMessageCopies matches
-  // `this.echoedMessages.has(entry.id)` with exact case. A UUID client_msg_id echoed in another case settles
-  // the visible bubble only until the next snapshot without client_msg_id, then the uncompleted local entry
-  // reappears as a duplicate user bubble and its durable delivery completion is never called. This pin asserts
-  // today's duplicate; flip it to no local entry and no duplicate together with the production fix.
+test('U4: a case-variant client_msg_id echo settles the optimistic entry without duplicates', async () => {
+  // ClientModel.reconcileMessageCopies matches echoed client_msg_id case-insensitively, like the
+  // echoedMessageIdsLower() set used by publishMessages. A UUID client_msg_id echoed in another case settles
+  // the visible bubble and calls durable delivery completion once; a later snapshot without client_msg_id
+  // never reappears as a duplicate user bubble.
   const model = pendingModelFixture();
   try {
     const target = model.target();
@@ -882,21 +1339,22 @@ test('U4 repro pin: a case-variant client_msg_id echo currently leaves the optim
     ], false);
     await flush();
     assert.deepEqual(model.messages.map((message) => message.id), ['echo-1']);
-    assert.deepEqual(model.localMessages.map((entry) => entry.id), ['local-1'],
-      'repro pin: the case-variant echo currently leaves the local entry unsettled');
-    assert.deepEqual(delivered, [], 'repro pin: durable delivery completion is currently skipped');
+    assert.deepEqual(model.localMessages, [], 'the case-variant echo settles the local entry');
+    assert.deepEqual(delivered, ['local-1'], 'durable delivery completion runs once');
     model.publishTranscript([
       { id: 'echo-1', seq: 1, role: 'user', kind: 'text', text: 'Continue' },
     ], false);
     await flush();
-    assert.deepEqual(model.messages.map((message) => message.id), ['echo-1', 'local:local-1'],
-      'repro pin: the unsettled entry currently reappears beside its echo');
+    assert.deepEqual(model.messages.map((message) => message.id), ['echo-1'],
+      'the settled entry never reappears beside its echo');
+    assert.deepEqual(model.localMessages, [], 'no local entry returns after a snapshot without client_msg_id');
+    assert.deepEqual(delivered, ['local-1'], 'durable delivery completion still ran exactly once');
   } finally {
     stopClientTimers(model);
   }
 });
 
-async function archiveFixture() {
+async function archiveFixture(change) {
   const rows = ['main', 'background', 'inbox-item', 'lead'].map((id) => {
     const row = ResourceRow.from({ session_id: id, machine_id: 'studio', title: id }, 'conversation');
     row.group = 'group';
@@ -929,30 +1387,337 @@ async function archiveFixture() {
         if (method === 'GET') return { directions: [{ id: 'lead', name: 'Design' }, { id: 'main', name: 'Main', secretary: true }] };
         if (admit && !admit()) throw new Error('request_updated');
         calls.push({ path, method, body });
-        return { ok: true };
+        return change ? change(path, method, body) : { ok: true };
       },
     }),
   };
   const model = new AllChatActions();
   model.bind(client);
   await flush();
-  return { model, client, calls, target: () => new ChatActionTarget(client, rows[2]) };
+  return { model, client, calls, target: (index = 2) => new ChatActionTarget(client, rows[index]) };
 }
 
-test('U4 repro pin: archiving a conversation currently offers no Undo action', async () => {
-  // Confirmed pre-existing HarmonyOS production defect (U4). AllChatActions.ets:282-291 archives a conversation
-  // and sets notice = 'phone_chat_archived' without assigning the FilingUndo action that file() sets for moves
-  // (AllChatActions.ets:391, undoMove at 395); AutoConversationsSheet.ets:287 shows the same archive toast with
-  // no action. PhoneAllChats.ets:774 renders the Undo button only when actions.undo is set. The archive endpoint
-  // is reversible through /unarchive, so the shared invariant requires an Undo action. This pin asserts today's
-  // missing Undo; flip it to a present undo and an /unarchive request together with the production fix.
+test('U4: AutoConversationsSheet archives through AllChatActions and offers toast Undo', () => {
+  const source = readFileSync(new URL('components/AutoConversationsSheet.ets', ETS_ROOT), 'utf8');
+  assert.match(source, /const undoEntry = await this\.actions\.archive\(this\.targetOf\(row\)\)/,
+    'archiveRow delegates to AllChatActions and captures the FilingUndo entry created by that archive');
+  assert.match(source, /toastCenter\.success\(tr\('phone_chat_archived'\), tr\('phone_chat_undo'\), undoAction\)/,
+    'archive success toast offers the Undo action');
+  assert.match(source, /this\.actions\.undoEntry\(undoEntry\)/,
+    'the Undo action is bound to the captured FilingUndo entry');
+  assert.doesNotMatch(source, /this\.actions\.undoMove\(\)/,
+    'the toast Undo never calls the shared undoMove that could act on a newer entry');
+  assert.match(source, /@Monitor\('actions\.undo'\)/,
+    'a newer write clearing actions.undo invalidates the stale archive toast');
+  assert.match(source, /toastCenter\.dismissAction\(action\)/,
+    'the stale archive toast is dismissed by exact action identity');
+  assert.doesNotMatch(source, /owner\.repo\(\)\.call\(/,
+    'archiveRow no longer bypasses AllChatActions with a direct repository call');
+  assert.doesNotMatch(source, /setConversationArchived/,
+    'optimistic archive state is owned by AllChatActions');
+});
+
+test('U4: archiving a conversation offers Undo that unarchives and restores it', async () => {
+  // AllChatActions.archive assigns a FilingUndo action after a successful archive; undoMove() posts
+  // /api/v1/assistant/conversations/<id>/unarchive, restores the archived row and clears the action.
   const fixture = await archiveFixture();
   await fixture.model.archive(fixture.target());
   assert.equal(fixture.model.notice, 'phone_chat_archived');
-  assert.equal(fixture.model.undo, undefined, 'repro pin: archiving currently leaves no Undo action');
+  assert.ok(fixture.model.undo, 'archiving offers an Undo action');
   assert.deepEqual(fixture.calls.map((call) => call.path), ['/api/v1/assistant/conversations/inbox-item/archive']);
-  assert.equal(fixture.calls.some((call) => call.path.endsWith('/unarchive')), false);
   assert.equal(fixture.client.conversations.some((row) => row.id === 'inbox-item'), false, 'the archived row leaves the active list');
+
+  await fixture.model.undoMove();
+  assert.deepEqual(fixture.calls.map((call) => [call.method, call.path]), [
+    ['POST', '/api/v1/assistant/conversations/inbox-item/archive'],
+    ['POST', '/api/v1/assistant/conversations/inbox-item/unarchive'],
+  ]);
+  assert.equal(fixture.model.notice, 'unarchived_toast');
+  assert.equal(fixture.model.failure, false);
+  assert.equal(fixture.model.undo, undefined, 'unarchiving is not itself reversible');
+  const restored = fixture.client.conversations.find((row) => row.id === 'inbox-item');
+  assert.ok(restored, 'the archived row returns to the active list');
+  assert.equal(restored.machine, 'studio');
+  assert.equal(restored.group, 'group');
+  assert.equal(restored.manager, 'assistant');
+});
+
+test('U4: a failed unarchive undo fails closed without restoring the archived row', async () => {
+  const fixture = await archiveFixture((path) => {
+    if (path.endsWith('/unarchive')) throw Object.assign(new Error('offline'), { code: 'offline', status: 503 });
+    return { ok: true };
+  });
+  await fixture.model.archive(fixture.target());
+  assert.ok(fixture.model.undo, 'archiving offers an Undo action');
+  await fixture.model.undoMove();
+  assert.deepEqual(fixture.calls.map((call) => call.path), [
+    '/api/v1/assistant/conversations/inbox-item/archive',
+    '/api/v1/assistant/conversations/inbox-item/unarchive',
+  ]);
+  assert.equal(fixture.model.failure, true, 'the failed unarchive reports a failure');
+  assert.equal(fixture.model.notice, 'offline');
+  assert.equal(fixture.model.undo, undefined, 'a failed undo is not left actionable');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'inbox-item'), false,
+    'the archived row stays out of the active list until unarchive succeeds');
+});
+
+test('U4: archive undo identity guards concurrent archives', async () => {
+  let releaseUnarchive;
+  const unarchiveGate = new Promise((resolve) => { releaseUnarchive = resolve; });
+  const fixture = await archiveFixture((path) => {
+    if (path.endsWith('/unarchive')) return unarchiveGate;
+    return { ok: true };
+  });
+  await fixture.model.archive(fixture.target(2));
+  const firstUndo = fixture.model.undo;
+  assert.ok(firstUndo, 'the first archive offers Undo');
+  const undoing = fixture.model.undoMove();
+  await flush();
+  assert.deepEqual(fixture.calls.map((call) => call.path), [
+    '/api/v1/assistant/conversations/inbox-item/archive',
+    '/api/v1/assistant/conversations/inbox-item/unarchive',
+  ]);
+
+  await fixture.model.archive(fixture.target(3));
+  const secondUndo = fixture.model.undo;
+  assert.ok(secondUndo && secondUndo !== firstUndo, 'the second archive installs a new Undo action');
+  releaseUnarchive({ ok: true });
+  assert.equal(await undoing, true, 'the first unarchive still completes');
+  assert.equal(fixture.model.undo, secondUndo,
+    'the old unarchive completion does not clear the newer archive Undo action');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'inbox-item'), true,
+    'the first archived row is restored');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), false,
+    'the second archived row remains archived');
+
+  assert.equal(await fixture.model.undoMove(), true, 'the newer archive Undo remains actionable');
+  assert.equal(fixture.model.undo, undefined, 'the newer unarchive clears its own Undo action');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), true,
+    'the second archived row is restored by its own Undo');
+});
+
+test('U4: blocked or foreign archive undo clears the stale undo action', async () => {
+  const blocked = await archiveFixture();
+  await blocked.model.archive(blocked.target());
+  assert.ok(blocked.model.undo, 'archiving offers Undo');
+  blocked.client.operationBlocked = (path) => path.endsWith('/unarchive');
+  assert.equal(await blocked.model.undoMove(), false, 'a blocked unarchive does not dispatch');
+  assert.equal(blocked.model.undo, undefined, 'a blocked unarchive clears the stale Undo action');
+  assert.equal(blocked.model.failure, true);
+  assert.equal(blocked.model.notice, 'pending_action');
+  assert.deepEqual(blocked.calls.map((call) => call.path), ['/api/v1/assistant/conversations/inbox-item/archive']);
+
+  const foreign = await archiveFixture();
+  await foreign.model.archive(foreign.target());
+  assert.ok(foreign.model.undo, 'archiving offers Undo');
+  foreign.client.owns = () => false;
+  assert.equal(await foreign.model.undoMove(), false, 'a foreign target does not dispatch');
+  assert.equal(foreign.model.undo, undefined, 'a foreign target clears the stale Undo action');
+  assert.deepEqual(foreign.calls.map((call) => call.path), ['/api/v1/assistant/conversations/inbox-item/archive']);
+});
+
+test('U4: archive Undo stays bound to its captured entry and a newer write invalidates it', async () => {
+  let releaseSecondArchive;
+  const secondArchiveGate = new Promise((resolve) => { releaseSecondArchive = resolve; });
+  const fixture = await archiveFixture((path) => {
+    if (path.endsWith('/lead/archive')) return secondArchiveGate;
+    return { ok: true };
+  });
+  const entryA = await fixture.model.archive(fixture.target(2));
+  assert.ok(entryA, 'archive returns the FilingUndo entry it created');
+  assert.equal(fixture.model.undo, entryA);
+  assert.equal(fixture.model.notice, 'phone_chat_archived');
+
+  // A second archive starts and synchronously clears the notice and undo entry while its write is in flight.
+  const secondArchive = fixture.model.archive(fixture.target(3));
+  await flush();
+  assert.equal(fixture.model.undo, undefined, 'a newer write clears the previous undo entry');
+  assert.equal(fixture.model.notice, '', 'a newer write clears the previous notice');
+  const staleOutcome = await fixture.model.undoEntry(entryA);
+  assert.equal(staleOutcome.succeeded, false, 'the invalidated entry cannot dispatch');
+  assert.equal(staleOutcome.current, false, 'the invalidated entry must not drive a completion toast');
+  assert.deepEqual(fixture.calls.filter((call) => call.path.endsWith('/unarchive')), [],
+    'tapping the invalidated Undo dispatches no unarchive request');
+
+  releaseSecondArchive({ ok: true });
+  const entryB = await secondArchive;
+  assert.ok(entryB && entryB !== entryA, 'the newer archive creates its own Undo entry');
+  assert.equal(fixture.model.undo, entryB);
+  assert.equal(fixture.model.notice, 'phone_chat_archived');
+
+  const mismatched = await fixture.model.undoEntry(entryA);
+  assert.equal(mismatched.succeeded, false, 'an old entry can never act on the newer archive');
+  assert.equal(mismatched.current, false);
+  assert.deepEqual(fixture.calls.filter((call) => call.path.endsWith('/unarchive')), [],
+    'the mismatched old entry dispatches nothing');
+  assert.equal(fixture.model.undo, entryB, 'the newer undo entry stays actionable');
+
+  const current = await fixture.model.undoEntry(entryB);
+  assert.equal(current.succeeded, true, 'the captured current entry undoes its own archive');
+  assert.equal(current.current, true, 'the current entry may show its completion toast');
+  assert.equal(fixture.calls.at(-1).path, '/api/v1/assistant/conversations/lead/unarchive');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), true);
+  assert.equal(fixture.model.undo, undefined);
+  assert.equal(fixture.model.notice, 'unarchived_toast');
+});
+
+async function undoRaceFixture(change) {
+  const rows = ['main', 'background', 'inbox-item', 'lead'].map((id) => {
+    const row = ResourceRow.from({ session_id: id, machine_id: 'studio', title: id }, 'conversation');
+    row.group = 'group';
+    row.manager = 'assistant';
+    return row;
+  });
+  const calls = [];
+  const refreshes = [];
+  const client = {
+    connected: true,
+    demo: false,
+    features: ['direction_sessions'],
+    profile: { id: 'group', manager: 'assistant' },
+    mainId: 'main',
+    mainMachineId: 'studio',
+    sidebarConfig: JSON.stringify({
+      background_supervisor: 'background',
+      leaders: ['inbox-item'],
+      conversation_pins_supported: true,
+      pinned_conversations: [
+        { conversation_id: 'inbox-item', machine_id: 'studio' },
+        { conversation_id: 'lead', machine_id: 'studio' },
+      ],
+    }),
+    conversations: rows,
+    sessions: [],
+    todos: [],
+    scope: () => 'group/assistant',
+    connectionGeneration: () => 1,
+    owns: (generation, scope) => generation === 1 && scope === 'group/assistant',
+    operationBlocked: () => false,
+    refresh: async () => { refreshes.push(calls.length); },
+    refreshAssistantSettings: async () => ({}),
+    repo: () => ({
+      call: async (path, method = 'GET', body = {}, _token, admit) => {
+        if (method === 'GET') return { directions: [{ id: 'lead', name: 'Design' }, { id: 'main', name: 'Main', secretary: true }] };
+        if (admit && !admit()) throw new Error('request_updated');
+        calls.push({ path, method, body });
+        return change ? change(path, method, body) : { ok: true };
+      },
+    }),
+  };
+  const model = new AllChatActions();
+  model.bind(client);
+  await flush();
+  const sidebar = () => JSON.parse(client.sidebarConfig);
+  const pinnedIds = () => (sidebar().pinned_conversations || []).map((entry) => entry.conversation_id || entry);
+  return { model, client, calls, refreshes, sidebar, pinnedIds, target: (index) => new ChatActionTarget(client, rows[index]) };
+}
+
+test('U4: a stale unarchive acknowledgement never clobbers a newer archive or its Undo toast', async () => {
+  let releaseUnarchive;
+  const unarchiveGate = new Promise((resolve) => { releaseUnarchive = resolve; });
+  const fixture = await undoRaceFixture((path) => {
+    if (path.endsWith('/inbox-item/unarchive')) return unarchiveGate;
+    return { ok: true };
+  });
+  const entryA = await fixture.model.archive(fixture.target(2));
+  assert.ok(entryA);
+  assert.deepEqual(fixture.pinnedIds(), ['lead'], 'archiving A removes only A from the sidebar pins');
+  assert.deepEqual(fixture.sidebar().leaders, [], 'archiving A removes A from the direction leaders');
+
+  const undoing = fixture.model.undoEntry(entryA);
+  await flush();
+  // B archives successfully while A's unarchive is still in flight.
+  const entryB = await fixture.model.archive(fixture.target(3));
+  assert.ok(entryB && entryB !== entryA);
+  assert.equal(fixture.model.notice, 'phone_chat_archived');
+  assert.equal(fixture.model.undo, entryB);
+  assert.deepEqual(fixture.pinnedIds(), [], 'archiving B removes B from the sidebar pins');
+
+  const beforeRefreshes = fixture.refreshes.length;
+  releaseUnarchive({ ok: true });
+  const outcome = await undoing;
+  assert.equal(outcome.succeeded, true, 'the stale unarchive still completes');
+  assert.equal(outcome.current, false, 'a stale ack must not show its completion toast over a newer Undo toast');
+  assert.equal(fixture.model.notice, 'phone_chat_archived',
+    'the stale ack never sets unarchived_toast next to the newer archive Undo');
+  assert.equal(fixture.model.undo, entryB, 'the stale ack never clears or replaces the newer archive Undo');
+  assert.equal(fixture.model.failure, false);
+  assert.deepEqual(fixture.pinnedIds(), ['inbox-item'],
+    'the stale ack restores only A and never resurrects the newer archive B removal');
+  assert.deepEqual(fixture.sidebar().leaders, ['inbox-item'],
+    'the stale ack restores only A leader membership without disturbing other leaders');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'inbox-item'), true,
+    'the unarchived row returns to the active list');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), false,
+    'the newer archived row stays archived');
+  assert.ok(fixture.refreshes.length > beforeRefreshes,
+    'a stale ack still asks the hub to reconcile authoritative state');
+
+  const newer = await fixture.model.undoEntry(entryB);
+  assert.equal(newer.succeeded, true, 'the newer archive Undo remains actionable');
+  assert.equal(newer.current, true);
+  assert.equal(fixture.model.notice, 'unarchived_toast');
+  assert.equal(fixture.model.undo, undefined);
+  assert.deepEqual(fixture.pinnedIds().slice().sort(), ['inbox-item', 'lead']);
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), true);
+});
+
+test('U4: a stale unarchive failure never clobbers a newer archive notice or Undo action', async () => {
+  let rejectUnarchive;
+  const unarchiveGate = new Promise((_resolve, reject) => { rejectUnarchive = reject; });
+  const fixture = await undoRaceFixture((path) => {
+    if (path.endsWith('/inbox-item/unarchive')) return unarchiveGate;
+    return { ok: true };
+  });
+  const entryA = await fixture.model.archive(fixture.target(2));
+  const undoing = fixture.model.undoEntry(entryA);
+  await flush();
+  const entryB = await fixture.model.archive(fixture.target(3));
+  assert.equal(fixture.model.notice, 'phone_chat_archived');
+  assert.equal(fixture.model.undo, entryB);
+
+  rejectUnarchive(Object.assign(new Error('offline'), { code: 'offline', status: 503 }));
+  const outcome = await undoing;
+  assert.equal(outcome.succeeded, false);
+  assert.equal(outcome.current, false, 'a stale failure must not show its error toast over a newer Undo toast');
+  assert.equal(fixture.model.notice, 'phone_chat_archived', 'the newer archive notice stays intact');
+  assert.equal(fixture.model.failure, false, 'the newer archive state stays clean');
+  assert.equal(fixture.model.undo, entryB, 'the newer archive Undo stays actionable');
+  assert.deepEqual(fixture.pinnedIds(), [], 'the failed stale unarchive does not restore sidebar pins');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'inbox-item'), false,
+    'the failed unarchive leaves its row archived');
+
+  const newer = await fixture.model.undoEntry(entryB);
+  assert.equal(newer.succeeded, true, 'the newer archive Undo still works after the stale failure');
+  assert.equal(fixture.model.notice, 'unarchived_toast');
+  assert.equal(fixture.client.conversations.some((row) => row.id === 'lead'), true);
+});
+
+test('U4: a stale unarchive acknowledgement preserves a newer pin mutation and its notice', async () => {
+  let releaseUnarchive;
+  const unarchiveGate = new Promise((resolve) => { releaseUnarchive = resolve; });
+  const fixture = await undoRaceFixture((path) => {
+    if (path.endsWith('/inbox-item/unarchive')) return unarchiveGate;
+    return { ok: true };
+  });
+  const entryA = await fixture.model.archive(fixture.target(2));
+  const undoing = fixture.model.undoEntry(entryA);
+  await flush();
+  assert.equal(await fixture.model.unpinConversation(fixture.target(3)), true,
+    'a newer unpin succeeds while the unarchive is in flight');
+  assert.equal(fixture.model.notice, 'phone_chat_unpinned_ordinary');
+  assert.deepEqual(fixture.pinnedIds(), []);
+
+  releaseUnarchive({ ok: true });
+  const outcome = await undoing;
+  assert.equal(outcome.succeeded, true);
+  assert.equal(outcome.current, false);
+  assert.equal(fixture.model.notice, 'phone_chat_unpinned_ordinary',
+    'the stale ack does not replace the newer pin notice');
+  assert.equal(fixture.model.undo, undefined, 'the pin owns the notice state');
+  assert.deepEqual(fixture.pinnedIds(), ['inbox-item'],
+    'the stale ack restores only A and preserves the newer unpin of B');
+  assert.deepEqual(fixture.sidebar().leaders, ['inbox-item']);
 });
 
 // ---------------------------------------------------------------------------

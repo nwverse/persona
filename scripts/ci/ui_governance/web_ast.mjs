@@ -1535,11 +1535,27 @@ function discover(source, imports, line, offers, config, facts = {}) {
     // The command-waiting gate now keys off the direct-send capability instead of the old canCompose alias.
     if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "CommandWaitingNotice")
       visible = visible.replace(/\bcanCompose\b/g, "canDirectSend");
+    // #41029: PromptCacheNotice used to shadow ContextRestartNotice as the true branch of a ternary;
+    // retiring PromptCacheNotice drops that negated branch while ContextRestartNotice keeps its own gate.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "ContextRestartNotice")
+      visible = visible.replace(
+        " && !session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent && !session.read_only_reason && !compacting",
+        "",
+      );
     // startNew keeps its onClick handler; the disabled/busy gate belonged to the removed resume flow.
     const keptGuards = source.fileName.endsWith("views/shell/chat/ReadOnlyAgentLine.tsx") && name === "startNew"
       ? guards.filter(guard => !/^(disabled|busy)=/.test(guard))
       : guards;
     filters.push(name + ":essential " + visible + " " + keptGuards.join(","));
+  }
+  function isObjectEntry(fields, list) {
+    return Boolean(
+      fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+      fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
+      (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
+      lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
+      fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)
+    );
   }
   function visit(node) {
     if (checkRoots) rootEntry(node);
@@ -1613,11 +1629,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
           else add(node, "entry preference", { visible: fields[key] }, key);
         }
       }
-      if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
-          fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
-          (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
-          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
-          fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
+      if (isObjectEntry(fields, list)) {
         const wbRegion = workbenchRegionDescriptor(fields, list);
         add(node, "item " + list, fields);
         if (wbRegion) entries.at(-1).workbenchRegion = wbRegion;
@@ -1635,9 +1647,20 @@ function discover(source, imports, line, offers, config, facts = {}) {
       const list = ts.isCallExpression(node) ? ref(node.expression.expression) : (collection(node) || derivedCollection(node));
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
+          // Row collections such as the sidebar hover-card progress list are built by
+          // pushing stable row descriptors (`{key,title}`); credit descriptors that the
+          // object-literal branch will not already record so a catalog-declared `items`
+          // builder keeps its live coverage without double-counting action items.
+          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item) && !offers.has(item);
+          const rowFields = rowDescriptor ? props(item) : {};
+          const isRow = rowDescriptor &&
+            !isObjectEntry(rowFields, collection(item)) &&
+            (rowFields.key || rowFields.id) &&
+            (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
-              ts.isCallExpression(item) || ts.isSpreadElement(item))
-            add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
+              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
+            add(item, "item " + list, isRow ? rowFields : {},
+                target(ts.isSpreadElement(item) ? item.expression : item), "", isRow ? list : "");
         }
       }
     }

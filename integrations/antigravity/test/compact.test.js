@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { cleanUserText, isCompactCommand, stepsToItems, transcriptStatus } from '../lib/map.js'
 import { AgyAcpClient } from '../lib/acp.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`
@@ -980,6 +980,43 @@ test('replacing a loaded record on the same worker before the ACP write refuses 
   })
   await assert.rejects(compact('lost'), unsent)
   assert.equal(calls().filter(c => c.method === 'session/prompt').length, 1)
+})
+
+// Antigravity dates its steps to the second. The write is put late in its second, so that the checkpoint of the same
+// second reads as earlier.
+async function lateInTheSecond() {
+  await until('late in a second', () => { const ms = Date.now() % 1_000; return ms > 300 && ms < 600 })
+}
+const wholeSecond = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+
+test('a checkpoint dated to the second of the write lets the next input in', async t => {
+  const { compact, deliver, settled, calls, idle } = await idleTask(t, [{ ...checkpointPlan, wholeSeconds: true }, { reply: 'Sent.' }])
+  await lateInTheSecond()
+  await compact('same-second')
+  await settled('same-second', true)
+  await deliver('same-second')
+  await until('delivered', idle)
+  assert.deepEqual(calls().filter(c => c.method === 'session/prompt').map(c => c.params.prompt[0].text), ['first', '/compact', 'next'])
+})
+
+test('a checkpoint of the same second that was there before the write does not', async t => {
+  const { home, compact, deliver, settled, calls } = await idleTask(t, [{ ...checkpointPlan, checkpoint: false, holdUntil: 'release' }])
+  const path = join(home, 'trajectory.json')
+  const native = JSON.parse(readFileSync(path))
+  const step_index = native.trajectory.steps.length
+  await lateInTheSecond()
+  native.trajectory.steps.push({ type: 'CORTEX_STEP_TYPE_CHECKPOINT' })
+  writeFileSync(`${path}.next`, JSON.stringify(native)) // swapped in whole: the fake reads it at any time
+  renameSync(`${path}.next`, path)
+  const created_at = wholeSecond()
+  await compact('before')
+  await until('prompt received', () => calls().filter(c => c.method === 'session/prompt').length === 2)
+  // It reaches the transcript only now, after the write.
+  const transcript = join(home, 'config', 'brain', RAW, '.system_generated', 'logs', 'transcript_full.jsonl')
+  appendFileSync(transcript, JSON.stringify({ type: 'CHECKPOINT', source: 'SYSTEM', step_index, status: 'DONE', created_at }) + '\n')
+  writeFileSync(join(home, 'release'), '')
+  await settled('before', false)
+  await assert.rejects(deliver('before'), unsent)
 })
 
 test('a missing native tail cannot authorize compaction from disk alone', async t => {

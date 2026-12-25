@@ -421,10 +421,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	isAgy := h.agent() == agyAgent
 	localAgy := isAgy && localAgyCompactionRuntime(h)
 	if isAgy {
-		var err error
 		agyCtx, _ := sourceproxy.WithSessionSource(ctx, rtSource, id, newUUID)
-		agyChannel, err = n.agyChannelForRuntime(agyCtx, h, launcher)
-		if err != nil {
+		var err error
+		if agyChannel, err = n.agyChannelForRuntime(agyCtx, h, launcher); err != nil {
 			return "", err
 		}
 		if startedNew && agyChannel != nil {
@@ -499,11 +498,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if environment != nil {
 		turn["env"] = environment
 	}
-	if agyChannel != nil {
-		turn["channel"] = agyChannel
-	} else if isAgy && !startedNew && st.Launcher != launcher {
-		// Omitting the channel keeps a warm worker on its previous account.
-		turn["native_channel"] = true
+	if err := runtimeextras.ApplyAgyAssistantChannelFromContext(ctx, turn, isAgy, startedNew, noOwnerData, st.Launcher != launcher, agyChannel); err != nil {
+		releaseEnv()
+		return "", err
 	}
 	runtimeextras.ApplyRuntimeTurnModel(turn, pickedModel, pickedEffort, supervisionTurn)
 	if orch != nil {
@@ -1407,8 +1404,8 @@ func (d w123GateDeps) SyncSkillDir(cwd, target string) {
 	d.n.syncRuntimeSkillDir(cwd, target)
 }
 
-func (d w123GateDeps) LockSkills()   { d.n.assistantSkillsMu.Lock() }
-func (d w123GateDeps) UnlockSkills() { d.n.assistantSkillsMu.Unlock() }
+func (d w123GateDeps) LockSkills()   { d.n.assistantState.assistantSkillsMu.Lock() }
+func (d w123GateDeps) UnlockSkills() { d.n.assistantState.assistantSkillsMu.Unlock() }
 
 func (d w123GateDeps) Logf(format string, args ...any) {
 	d.n.logger.Printf(format, args...)

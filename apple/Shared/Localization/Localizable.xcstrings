@@ -1989,54 +1989,6 @@
       },
       "extractionState": "manual"
     },
-    "%@ The next message rewrites about %@ tokens and costs much more than usual.": {
-      "comment": "The expired prompt cache line without a price: the first sentence (idle for how long), the tokens",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@ The next message rewrites about %2$@ tokens and costs much more than usual."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@次のメッセージで約 %2$@ トークンを再書き込みするため、普段よりかなり高くなります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@下一条消息要重写约 %2$@ token，会比平时贵很多。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "%@ The next message rewrites about %@ tokens, about %@ more at list prices.": {
-      "comment": "The expired prompt cache line: the first sentence (idle for how long), the tokens, the extra cost",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@ The next message rewrites about %2$@ tokens, about %3$@ more at list prices."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@次のメッセージで約 %2$@ トークンを再書き込みし、定価で約 %3$@ 多くかかります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@下一条消息要重写约 %2$@ token，按标价约多花 %3$@。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "%@ Wants to Run a Command": {
       "extractionState": "manual",
       "localizations": {
@@ -60750,29 +60702,6 @@
       },
       "extractionState": "manual"
     },
-    "Compact First": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Compact First"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "先に圧縮"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "先压缩"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Compact List [Agents Menus 06829c]": {
       "localizations": {
         "en": {
@@ -73967,6 +73896,29 @@
         }
       }
     },
+    "Couldn't send the message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't send the message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージを送信できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息未能发送"
+          }
+        }
+      }
+    },
     "Couldn't resume “%@”. Try again.": {
       "localizations": {
         "en": {
@@ -85614,29 +85566,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "关掉这条提示"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Dismiss cache notice": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dismiss cache notice"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "キャッシュの通知を閉じる"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭缓存提醒"
           }
         }
       },
@@ -111733,75 +111662,6 @@
           }
         }
       }
-    },
-    "Idle for a while, so its cache may have expired.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Idle for a while, so its cache may have expired."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "しばらく操作がなかったため、キャッシュが期限切れの可能性があります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "闲置较久，缓存可能已过期。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Idle for over 5 minutes, so its cache has likely expired.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Idle for over 5 minutes, so its cache has likely expired."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "5 分以上操作がなかったため、キャッシュは期限切れの可能性が高いです。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "闲置超过 5 分钟，缓存多半已过期。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Idle for over an hour, so its cache has likely expired.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Idle for over an hour, so its cache has likely expired."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 時間以上操作がなかったため、キャッシュは期限切れの可能性が高いです。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "闲置超过 1 小时，缓存多半已过期。"
-          }
-        }
-      },
-      "extractionState": "manual"
     },
     "If it isn't signed in or doesn't work, you can pick a provider and paste its API key.": {
       "localizations": {
@@ -247838,6 +247698,29 @@
         }
       }
     },
+    "The session resumed, but isn't ready to take messages yet. Try sending again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session resumed, but isn't ready to take messages yet. Try sending again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションは再開されましたが、まだメッセージを受け取れる状態ではありません。もう一度送信してみてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话已恢复，但暂时还不能接收消息，请再试一次。"
+          }
+        }
+      }
+    },
     "The settings below take effect only after you allow Persona to send notifications in Settings.": {
       "localizations": {
         "en": {
@@ -275459,29 +275342,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "用 %@"
-          }
-        }
-      }
-    },
-    "Use %@ [Meeting Speech Setup]": {
-      "comment": "The link at the end of the Meetings page's transcription line that opens the steps of the speech service the hub recommends; %@ is the service's name.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Use %@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@を使う"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "用%@"
           }
         }
       }
@@ -336370,6 +336230,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "覆盖所有已置顶对话与进行中的方向。每条说明仅作用于对应对话及它新发起的任务。"
+          }
+        }
+      }
+    },
+    "%@ saved “%@” for next start": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ saved “%2$@” for next start"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@が「%2$@」を保存しました（次回起動時に反映）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@已将权限模式保存为「%2$@」，下次启动时生效"
+          }
+        }
+      }
+    },
+    "Saved. Takes effect on next start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved. Takes effect on next start."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存しました。次回起動時に反映されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存，下次启动时生效"
+          }
+        }
+      }
+    },
+    "Takes effect on next start": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Takes effect on next start"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次回起動時に反映されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下次启动时生效"
           }
         }
       }

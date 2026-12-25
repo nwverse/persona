@@ -322,10 +322,13 @@ type Store struct {
 	audioRangeSyncPCM func(*os.File) error
 	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
-	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
-	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
-	itemFullReads     atomic.Int64               // full-body Item reads, for N+1 regression assertions
-	recordingRemove   func(string) error         // per-store commit fault injection
+	// legacyItemWriteFault is a test-only fault seam for the one-time legacy
+	// metadata reconciliation; it is consulted before each conditional write.
+	legacyItemWriteFault func(kind, id string) error
+	recordingReadWait    func()             // per-store read-entry observation for concurrency tests
+	itemMetaReadDone     func()             // per-store metadata-miss observation for cancellation tests
+	itemFullReads        atomic.Int64       // full-body Item reads, for N+1 regression assertions
+	recordingRemove      func(string) error // per-store commit fault injection
 	// kbdocRollbackWrite overrides the durable restore primitive used by a
 	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
 	// normal archiveWrite); forward writes keep bypassing it so recovery and

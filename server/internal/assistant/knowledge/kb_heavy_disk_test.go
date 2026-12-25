@@ -205,6 +205,9 @@ func TestStartupPassesWaitForTheHeavyDiskLock(t *testing.T) {
 	if !c.kb.passed {
 		t.Fatal("startup passes did not finish once the lock was free")
 	}
+	if report, err := e.ReconcileLegacyItemMetadata(t.Context()); err != nil || !report.Skipped {
+		t.Fatalf("startup did not complete legacy metadata reconciliation: %+v, %v", report, err)
+	}
 }
 
 func TestArchiveScanStaysDueWhileTheLockIsHeld(t *testing.T) {

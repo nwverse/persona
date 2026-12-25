@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"pgregory.net/rapid"
 )
 
 type planHistory struct {
@@ -144,4 +145,75 @@ func TestConversationPlanQueueIndex(t *testing.T) {
 		t.Fatalf("missing partial queue index:\n%s", plan)
 	}
 	t.Log(plan)
+}
+
+// Whatever a conversation's history, the bounded read is its whole history filtered: the plans started or dismissed and
+// last changed at since or later, in the same order, from Postgres and from a store without the bounded read.
+func TestRecentlyDecidedTaskPlansMatchHistory(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	run := 0
+	rapid.Check(t, func(rt *rapid.T) {
+		run++
+		conversation := fmt.Sprintf("recent-%d", run)
+		for i := range rapid.IntRange(0, 8).Draw(rt, "plans") {
+			conv := conversation
+			if rapid.Bool().Draw(rt, "elsewhere") {
+				conv += "-other"
+			}
+			if err := d.CreateTaskPlan(ctx, TaskPlanRow{ID: fmt.Sprintf("%s-%d", conversation, i), Conversation: conv,
+				State: rapid.SampledFrom([]string{"open", "started", "dismissed"}).Draw(rt, "state"), Tasks: json.RawMessage(`[{}]`),
+				CreatedAt: base.Add(time.Duration(i) * time.Second),
+				UpdatedAt: base.Add(time.Duration(rapid.IntRange(0, 6).Draw(rt, "changed")) * time.Minute)}); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		since := base.Add(time.Duration(rapid.IntRange(0, 7).Draw(rt, "since")) * time.Minute)
+		all, err := d.TaskPlans(ctx, conversation)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		var want []TaskPlanRow
+		for _, r := range all {
+			if r.State != "open" && !r.UpdatedAt.Before(since) {
+				want = append(want, r)
+			}
+		}
+		for name, st := range map[string]conversationPlans{"postgres": d, "fallback": planHistory{rows: all}} {
+			got, err := RecentlyDecidedTaskPlans(ctx, st, conversation, since)
+			if err != nil || len(got) != len(want) || len(want) > 0 && !reflect.DeepEqual(got, want) {
+				rt.Fatalf("%s: got %v, %v; want %v", name, got, err, want)
+			}
+		}
+	})
+	down := planHistory{err: errors.New("history unavailable")}
+	if _, err := RecentlyDecidedTaskPlans(ctx, down, "sample", base); !errors.Is(err, down.err) {
+		t.Fatalf("a failed read must not look like an empty history: %v", err)
+	}
+}
+
+// BenchmarkConversationTaskPlans reads a conversation with 260 plans of 8 KB, two of them decided within the window:
+// all of them, as every message's live snapshot did, and only the two it shows.
+func BenchmarkConversationTaskPlans(b *testing.B) {
+	d, now := open(b), time.Now().UTC()
+	tasks := json.RawMessage(`[{"prompt":"` + strings.Repeat("p", 8<<10) + `"}]`)
+	for i := range 260 {
+		row := TaskPlanRow{ID: fmt.Sprintf("plan_%03d", i), Conversation: "main1", State: "started", Tasks: tasks, CreatedAt: now.Add(time.Duration(i-260) * time.Hour)}
+		if row.UpdatedAt = row.CreatedAt; i >= 258 {
+			row.UpdatedAt = now
+		}
+		if err := d.CreateTaskPlan(b.Context(), row); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for name, since := range map[string][]time.Time{"all": nil, "recent": {now.Add(-15 * time.Minute)}} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if rows, err := ConversationTaskPlans(b.Context(), d, "main1", since...); err != nil || len(rows) != 2+258*(1-len(since)) {
+					b.Fatal(len(rows), err)
+				}
+			}
+		})
+	}
 }

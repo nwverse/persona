@@ -404,6 +404,17 @@ func (ps *extensions) voiceDefaultTranscriber(p *extension.Extension) bool {
 	return ps.isVoice(p) || ps.voiceOfficialPackage(p)
 }
 
+// voiceArchiveSet says whether p's saved settings name a computer to archive calls on (archive_machine): the
+// official package cannot write that archive until a narrow, archive_dir-bounded machine files capability is opened
+// to extension tokens, so such a hub keeps the built-in (voiceStaysBuiltin, builtinMarketUpgrade).
+func voiceArchiveSet(config json.RawMessage) bool {
+	var f struct {
+		ArchiveMachine string `json:"archive_machine"`
+	}
+	_ = json.Unmarshal(config, &f)
+	return strings.TrimSpace(f.ArchiveMachine) != ""
+}
+
 const gatewaySecretKey = "gateway_key"
 
 // voiceSpec gives the built-in voice extension what the hub.json entry it took over had (docs/assistant/voice.md "How the
@@ -441,6 +452,18 @@ func (ps *extensions) voiceSpec(p *extension.Extension, s *host.Spec) {
 	if len(deepseek) > 0 {
 		s.Env = append(s.Env, "PERSONA_VOICE_DEEPSEEK_CONFIG="+string(deepseek))
 	}
+}
+
+// volcSpeechID is the built-in Volcengine speech extension's id.
+const volcSpeechID = "volc"
+
+// trustedVolcSpeech says whether provider is the trusted built-in Volcengine speech extension that declares a
+// meeting transcription provider: the built-in program or a verified handoff package, never an unrelated package
+// that merely carries the same id.
+func trustedVolcSpeech(provider *extension.Extension) bool {
+	return provider != nil && provider.Record.ID == volcSpeechID && provider.Problem == "" && provider.PendingBuiltin == nil &&
+		provider.SpeechProvider() != nil && provider.SpeechProvider().MeetingTranscription != "" &&
+		(provider.Record.Source == extension.SourceBuiltin && provider.Record.UsesPublicRuntime() || provider.Record.TrustedBuiltin())
 }
 
 // volcOldConsole says the Volcengine Speech extension holds the old console's App ID and Access Token (its advanced.app_id):

@@ -10,6 +10,7 @@ import { contextLabel, contextTier, contextTooltip, contextUsage, currentContext
 import { bareModel } from "../../lib/model-change";
 import { formatTokens } from "../../lib/tokens";
 import { cx } from "../../ui/atoms";
+import { ICON_CHIP_420, ICON_CHIP_600 } from "./ChatControlAtoms";
 import { ContextUsageBar } from "../../ui/ContextUsageBar";
 import { Icon } from "../../ui/icons";
 import type { Item, Session } from "../../lib/types";
@@ -120,9 +121,11 @@ export interface ContextMeterPopoverProps {
   anchor: RefObject<HTMLElement | null>;
   session: Session;
   items?: readonly Item[];
+  hasUnloadedHistory?: boolean;
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
+  compactBusy?: boolean;
   onJumpToItem?: (id: string) => void;
   onClose: () => void;
 }
@@ -138,9 +141,11 @@ export interface ContextMeterProps {
   /** Rendered directly inside `@container/composer`: degrades to a compact ring at narrow widths. */
   inComposer?: boolean;
   items?: readonly Item[];
+  hasUnloadedHistory?: boolean;
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
+  compactBusy?: boolean;
   onJumpToItem?: (id: string) => void;
   /** Controlled popover open state; omitted uses internal toggle state. */
   open?: boolean;
@@ -162,9 +167,11 @@ export function ContextMeter({
   refined = false,
   inComposer = false,
   items,
+  hasUnloadedHistory,
   assistant,
   onCompact,
   compactBlocked,
+  compactBusy,
   onJumpToItem,
   open: controlledOpen,
   onOpenChange,
@@ -247,7 +254,9 @@ export function ContextMeter({
       data-context-tier={usage ? tier : undefined}
       className={cx(
         buttonClass,
-        compactInComposer && "mx-0 h-[30px] rounded-full px-1.5 hover:bg-hover",
+        compactInComposer && cx("mx-0 h-[30px] rounded-full px-1.5 hover:bg-hover",
+          // a warning beside the ring keeps the chip's own width
+          tier === "ok" && (!usage || variant === "percent" ? ICON_CHIP_600 : ICON_CHIP_420)),
         menuLabel && "mx-0! h-9 w-full rounded-control! px-2! text-meta hover:bg-hover",
       )}
     >
@@ -288,9 +297,11 @@ export function ContextMeter({
           anchor: buttonRef,
           session,
           items,
+          hasUnloadedHistory,
           assistant,
           onCompact,
           compactBlocked,
+          compactBusy,
           onJumpToItem,
           onClose: close,
         })
@@ -300,9 +311,11 @@ export function ContextMeter({
             anchor={buttonRef}
             session={session}
             items={items}
+            hasUnloadedHistory={hasUnloadedHistory}
             assistant={assistant}
             onCompact={onCompact}
             compactBlocked={compactBlocked}
+            compactBusy={compactBusy}
             onJumpToItem={onJumpToItem}
             onClose={close}
           />

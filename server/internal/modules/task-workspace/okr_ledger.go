@@ -215,6 +215,11 @@ func (s *okrStore) recordObservation(ctx context.Context, in okrwire.Observation
 	if err != nil {
 		return okrwire.ObservationWriteResult{}, err
 	}
+	// A source-protected tenure accepts measurements only through the bound collection path;
+	// ordinary observation writes are rejected before any receipt replay or ledger mutation.
+	if err := s.requireOrdinaryWriteAllowed(ctx, direction, tenure); err != nil {
+		return okrwire.ObservationWriteResult{}, err
+	}
 	idempotencyKey := raw.IdempotencyKey
 	if idempotencyKey == "" {
 		idempotencyKey = "observation:" + string(raw.ID)
@@ -514,6 +519,7 @@ func (s *okrStore) board(ctx context.Context, query okrwire.DirectionQuery) (okr
 		return board, nil
 	}
 	board.Cycle = &snapshot
+	board.CollectionBinding = s.boardCollection(ctx, board, pointer)
 	now := s.now().UTC()
 	observations, err := s.loadObservations(ctx, direction, tenure, string(snapshot.Cycle.ID))
 	if err != nil {

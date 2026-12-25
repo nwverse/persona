@@ -288,7 +288,7 @@ type ChairDecisionRequest struct {
 	NextSpeakerOrder      []ParticipantID
 	RequiresOwnerDecision bool
 	ProposedTodoIDs       []wireids.TodoID // a suggestion: only the owner links (LinkResolutionRequest)
-	ProposedCardRef       string
+	ProposedCardRef       wireids.InteractionID
 }
 
 // LinkResolutionRequest is the owner's decision on what a run's resolution links to. It replaces the links; an empty one
@@ -298,7 +298,7 @@ type LinkResolutionRequest struct {
 	RunID           GroupRunID
 	ActorID         ParticipantID
 	TodoIDs         []wireids.TodoID
-	DecisionCardRef string
+	DecisionCardRef wireids.InteractionID
 }
 
 // Most of what a resolution links to (schema/wire/collab.schema.json).

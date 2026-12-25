@@ -1849,3 +1849,1160 @@ func TestCloseDuringSubscribeStartup(t *testing.T) {
 		}
 	})
 }
+
+// startupEntry returns the starting subscription registered under id, or nil.
+func startupEntry(bus *Bus, id string) *startingSub {
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	return bus.starting[id]
+}
+
+// startupSnapshot copies a starting subscription's bounded buffer state.
+func startupSnapshot(st *startingSub) (buffered []bufferedEvent, dropped int, topics []string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return append([]bufferedEvent(nil), st.buffered...), st.dropped, append([]string(nil), st.topics...)
+}
+
+// bufferedTags decodes the payload tag of each buffered startup event.
+func bufferedTags(t *testing.T, events []bufferedEvent) []string {
+	t.Helper()
+	tags := make([]string, len(events))
+	for i, ev := range events {
+		var payload map[string]any
+		if err := json.Unmarshal(ev.payload, &payload); err != nil {
+			t.Fatalf("buffered event %d payload %s: %v", i, ev.payload, err)
+		}
+		tag, _ := payload["tag"].(string)
+		tags[i] = tag
+	}
+	return tags
+}
+
+// The startup buffer is bounded by the subscription's effective queue
+// capacity. A burst during a blocked Store.Load keeps at most capacity events,
+// drops the oldest ones, and reports the exact dropped range as a gap once the
+// restored state is known.
+func TestSubscribeStartupBufferBoundedDuringLoad(t *testing.T) {
+	hostTopics := HostTopics()
+	if len(hostTopics) < 2 {
+		t.Fatalf("need at least two host topics, got %v", hostTopics)
+	}
+	topic, other := hostTopics[0], hostTopics[1]
+	cases := []struct {
+		name     string
+		queue    int
+		capacity int
+	}{
+		{name: "capacity-1", queue: 1, capacity: 1},
+		{name: "capacity-2", queue: 2, capacity: 2},
+		{name: "capacity-3", queue: 3, capacity: 3},
+		{name: "capacity-4", queue: 4, capacity: 4},
+		{name: "default", queue: 0, capacity: DefaultQueue},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStartupGateStore()
+			loadGate := store.blockLoad()
+			rec := &recorder{}
+			bus := New(store)
+			subErr := make(chan error, 1)
+			go func() {
+				subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(tc.queue))
+			}()
+			awaitSignal(t, "Load to start", loadGate.entered)
+			st := startupEntry(bus, "example/kb")
+			if st == nil {
+				t.Fatal("starting subscription entry missing during Load")
+			}
+
+			const extra = 3
+			total := tc.capacity + extra
+			var wantBuffered []string
+			for i := 1; i <= total; i++ {
+				bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+				// Non-matching host topics are not buffered for this subscription.
+				bus.Publish(other, map[string]any{"tag": fmt.Sprintf("x%d", i)})
+				buffered, dropped, _ := startupSnapshot(st)
+				if len(buffered) > tc.capacity {
+					t.Fatalf("after publish %d: buffered len = %d, want <= %d", i, len(buffered), tc.capacity)
+				}
+				if want := max(0, i-tc.capacity); dropped != want {
+					t.Fatalf("after publish %d: dropped = %d, want %d", i, dropped, want)
+				}
+				start := max(1, i-tc.capacity+1)
+				wantBuffered = wantBuffered[:0]
+				for seq := start; seq <= i; seq++ {
+					wantBuffered = append(wantBuffered, fmt.Sprintf("e%d", seq))
+				}
+				if i <= tc.capacity+1 || i == total {
+					if got := bufferedTags(t, buffered); !reflect.DeepEqual(got, wantBuffered) {
+						t.Fatalf("after publish %d: buffered tags = %v, want %v", i, got, wantBuffered)
+					}
+				}
+			}
+
+			close(loadGate.release)
+			err := awaitErr(t, "Subscribe", subErr)
+			wantDropped := extra
+			if !errors.Is(err, ErrGap) {
+				t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+			}
+			var gap *GapError
+			if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != uint64(wantDropped) {
+				t.Fatalf("Subscribe() gap = %+v, want 1..%d", gap, wantDropped)
+			}
+			if topics := gap.Topics(); !reflect.DeepEqual(topics, []string{topic}) {
+				t.Fatalf("gap topics = %v, want [%s]", topics, topic)
+			}
+
+			wantEvents := tc.capacity + 1 // gap plus retained events
+			waitFor(t, "startup deliveries", func() bool { return rec.count() == wantEvents })
+			events := rec.snapshot()
+			if events[0].event != "event.gap" || events[0].params["from"] != 1 || events[0].params["to"] != wantDropped {
+				t.Fatalf("first delivery = %+v, want gap 1..%d", events[0], wantDropped)
+			}
+			if topics, ok := events[0].params["topics"].([]string); !ok || !reflect.DeepEqual(topics, []string{topic}) {
+				t.Fatalf("gap delivery topics = %v, want [%s]", events[0].params["topics"], topic)
+			}
+			for i := 1; i < len(events); i++ {
+				wantTag := fmt.Sprintf("e%d", wantDropped+i)
+				if events[i].event != "event."+topic || events[i].params["tag"] != wantTag {
+					t.Fatalf("delivery %d = %+v, want event.%s %s", i, events[i], topic, wantTag)
+				}
+			}
+			waitFor(t, "final offset", func() bool {
+				state, ok := store.state("example/kb")
+				return ok && state.delivered == uint64(total) && state.nextSeq == uint64(total+1) &&
+					state.floor == uint64(wantDropped) && len(state.pending) == 0
+			})
+			bus.Close()
+		})
+	}
+}
+
+// A burst during the blocked initial Store.Save is bounded the same way. Its
+// overflow gap merges with the live queue overflow that drops the earlier
+// pending event during the commit drain.
+func TestSubscribeStartupBufferBoundedDuringInitialSave(t *testing.T) {
+	topic := HostTopics()[0]
+	const capacity = 3
+	store := newStartupGateStore()
+	loadGate := store.blockLoad()
+	saveGate := store.blockSave(1)
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(capacity))
+	}()
+	awaitSignal(t, "Load to start", loadGate.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting subscription entry missing during Load")
+	}
+	// One event lands during Load and becomes pending with sequence 1.
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	close(loadGate.release)
+	awaitSignal(t, "initial Save to start", saveGate.entered)
+
+	// Five events land during the initial Save: the buffer keeps the newest
+	// three and drops the oldest two.
+	for i := 2; i <= 6; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+		buffered, dropped, _ := startupSnapshot(st)
+		if len(buffered) > capacity {
+			t.Fatalf("after publish e%d: buffered len = %d, want <= %d", i, len(buffered), capacity)
+		}
+		if want := max(0, i-1-capacity); dropped != want {
+			t.Fatalf("after publish e%d: dropped = %d, want %d", i, dropped, want)
+		}
+	}
+	buffered, dropped, topics := startupSnapshot(st)
+	if len(buffered) != capacity || dropped != 2 {
+		t.Fatalf("buffered=%d dropped=%d before commit, want %d and 2", len(buffered), dropped, capacity)
+	}
+	if got := bufferedTags(t, buffered); !reflect.DeepEqual(got, []string{"e4", "e5", "e6"}) {
+		t.Fatalf("buffered tags = %v, want [e4 e5 e6]", got)
+	}
+	if !reflect.DeepEqual(topics, []string{topic}) {
+		t.Fatalf("dropped topics = %v, want [%s]", topics, topic)
+	}
+
+	close(saveGate.release)
+	err := awaitErr(t, "Subscribe", subErr)
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+	}
+	// The live queue drops e1 while draining e4..e6, so the gap starts at 1.
+	var gap *GapError
+	if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != 3 {
+		t.Fatalf("Subscribe() gap = %+v, want 1..3", gap)
+	}
+	waitFor(t, "startup deliveries", func() bool { return rec.count() == 4 })
+	events := rec.snapshot()
+	if events[0].event != "event.gap" || events[0].params["from"] != 1 || events[0].params["to"] != 3 {
+		t.Fatalf("first delivery = %+v, want gap 1..3", events[0])
+	}
+	for i, want := range []string{"e4", "e5", "e6"} {
+		got := events[i+1]
+		if got.event != "event."+topic || got.params["tag"] != want {
+			t.Fatalf("delivery %d = %+v, want event.%s %s", i+1, got, topic, want)
+		}
+	}
+	waitFor(t, "final offset", func() bool {
+		state, ok := store.state("example/kb")
+		return ok && state.delivered == 6 && state.nextSeq == 7 && state.floor == 3 && len(state.pending) == 0
+	})
+	st.mu.Lock()
+	done, leftBuffered, leftDropped, leftTopics := st.done, len(st.buffered), st.dropped, len(st.topics)
+	st.mu.Unlock()
+	if !done || leftBuffered != 0 || leftDropped != 0 || leftTopics != 0 {
+		t.Fatalf("after commit: done=%v buffered=%d dropped=%d topics=%d, want done and empty",
+			done, leftBuffered, leftDropped, leftTopics)
+	}
+	bus.Close()
+}
+
+// Startup overflow merges with a restored state's pending queue and existing
+// gap: the restored in-flight head is dropped by the live queue, the restored
+// gap and the startup drop range join into one contiguous gap, and every
+// sequence is covered exactly once.
+func TestSubscribeStartupOverflowGapMergesWithRestoredState(t *testing.T) {
+	topic := HostTopics()[0]
+	const capacity = 3
+	store := newStartupGateStore()
+	store.seed(Subscription{
+		id: "example/kb", extension: "example", topics: []string{topic}, durable: true,
+		nextSeq: 5, delivered: 0, floor: 3,
+		pending: []Record{
+			{seq: 1, topic: topic, payload: json.RawMessage(`{"tag":"r1"}`), at: time.Unix(1, 0).UTC()},
+			{seq: 4, topic: topic, payload: json.RawMessage(`{"tag":"r4"}`), at: time.Unix(2, 0).UTC()},
+		},
+	})
+	loadGate := store.blockLoad()
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(capacity))
+	}()
+	awaitSignal(t, "Load to start", loadGate.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting subscription entry missing during Load")
+	}
+	for i := 1; i <= 5; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+		buffered, dropped, _ := startupSnapshot(st)
+		if len(buffered) > capacity {
+			t.Fatalf("after publish e%d: buffered len = %d, want <= %d", i, len(buffered), capacity)
+		}
+		if want := max(0, i-capacity); dropped != want {
+			t.Fatalf("after publish e%d: dropped = %d, want %d", i, dropped, want)
+		}
+	}
+	close(loadGate.release)
+	err := awaitErr(t, "Subscribe", subErr)
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+	}
+	var gap *GapError
+	if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != 6 {
+		t.Fatalf("Subscribe() gap = %+v, want 1..6", gap)
+	}
+	if topics := gap.Topics(); !reflect.DeepEqual(topics, []string{topic}) {
+		t.Fatalf("gap topics = %v, want [%s]", topics, topic)
+	}
+	waitFor(t, "merged gap and retained deliveries", func() bool { return rec.count() == 4 })
+	events := rec.snapshot()
+	if events[0].event != "event.gap" || events[0].params["from"] != 1 || events[0].params["to"] != 6 {
+		t.Fatalf("first delivery = %+v, want gap 1..6", events[0])
+	}
+	for i, want := range []string{"e3", "e4", "e5"} {
+		got := events[i+1]
+		if got.event != "event."+topic || got.params["tag"] != want {
+			t.Fatalf("delivery %d = %+v, want event.%s %s", i+1, got, topic, want)
+		}
+	}
+	waitFor(t, "final offset", func() bool {
+		state, ok := store.state("example/kb")
+		return ok && state.delivered == 9 && state.nextSeq == 10 && state.floor == 6 && len(state.pending) == 0
+	})
+	bus.Close()
+}
+
+// Repeated overflow bursts across Store.Load and the initial Store.Save extend
+// the same gap monotonically instead of freezing or resetting it.
+func TestSubscribeStartupRepeatedOverflowExtendsGap(t *testing.T) {
+	topic := HostTopics()[0]
+	const capacity = 2
+	store := newStartupGateStore()
+	loadGate := store.blockLoad()
+	saveGate := store.blockSave(1)
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(capacity))
+	}()
+	awaitSignal(t, "Load to start", loadGate.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting subscription entry missing during Load")
+	}
+	// Burst during Load: a1..a4, overflowing by two.
+	for i := 1; i <= 4; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("a%d", i)})
+	}
+	close(loadGate.release)
+	awaitSignal(t, "initial Save to start", saveGate.entered)
+
+	// Two bursts during the initial Save: b1..b3 then c1..c2. Each overflow
+	// extends the gap instead of resetting it.
+	for i := 1; i <= 3; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("b%d", i)})
+		buffered, dropped, _ := startupSnapshot(st)
+		if len(buffered) > capacity {
+			t.Fatalf("after b%d: buffered len = %d, want <= %d", i, len(buffered), capacity)
+		}
+		if want := max(0, i-capacity); dropped != want {
+			t.Fatalf("after b%d: dropped = %d, want %d", i, dropped, want)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("c%d", i)})
+		buffered, dropped, _ := startupSnapshot(st)
+		if len(buffered) > capacity {
+			t.Fatalf("after c%d: buffered len = %d, want <= %d", i, len(buffered), capacity)
+		}
+		if want := max(0, 3+i-capacity); dropped != want {
+			t.Fatalf("after c%d: dropped = %d, want %d", i, dropped, want)
+		}
+	}
+	if buffered, _, _ := startupSnapshot(st); !reflect.DeepEqual(bufferedTags(t, buffered), []string{"c1", "c2"}) {
+		t.Fatalf("buffered before commit = %v, want [c1 c2]", bufferedTags(t, buffered))
+	}
+	close(saveGate.release)
+	err := awaitErr(t, "Subscribe", subErr)
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+	}
+	var gap *GapError
+	if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != 7 {
+		t.Fatalf("Subscribe() gap = %+v, want 1..7", gap)
+	}
+	waitFor(t, "startup deliveries", func() bool { return rec.count() == 3 })
+	events := rec.snapshot()
+	if events[0].event != "event.gap" || events[0].params["from"] != 1 || events[0].params["to"] != 7 {
+		t.Fatalf("first delivery = %+v, want gap 1..7", events[0])
+	}
+	for i, want := range []string{"c1", "c2"} {
+		got := events[i+1]
+		if got.event != "event."+topic || got.params["tag"] != want {
+			t.Fatalf("delivery %d = %+v, want event.%s %s", i+1, got, topic, want)
+		}
+	}
+	waitFor(t, "final offset", func() bool {
+		state, ok := store.state("example/kb")
+		return ok && state.delivered == 9 && state.nextSeq == 10 && state.floor == 7 && len(state.pending) == 0
+	})
+	bus.Close()
+}
+
+// Startup failures, cancellation and Close free the bounded startup buffer and
+// remove the starting entry, leaving no buffered events behind.
+func TestSubscribeStartupBufferReleasedOnFailureAndClose(t *testing.T) {
+	topic := HostTopics()[0]
+	sentinel := errors.New("startup failure")
+	const capacity = 2
+
+	cases := []struct {
+		name    string
+		block   string
+		outcome string
+	}{
+		{name: "load-error", block: "load", outcome: "error"},
+		{name: "load-cancel", block: "load", outcome: "cancel"},
+		{name: "load-close", block: "load", outcome: "close"},
+		{name: "save-error", block: "save", outcome: "error"},
+		{name: "save-cancel", block: "save", outcome: "cancel"},
+		{name: "save-close", block: "save", outcome: "close"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStartupGateStore()
+			var gate *startupGate
+			if tc.block == "load" {
+				gate = store.blockLoad()
+				if tc.outcome == "error" {
+					store.failLoad(sentinel)
+				}
+			} else {
+				gate = store.blockSave(1)
+				if tc.outcome == "error" {
+					store.failSave(1, sentinel)
+				}
+			}
+			rec := &recorder{}
+			bus := New(store)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			subErr := make(chan error, 1)
+			go func() {
+				subErr <- bus.Subscribe(ctx, durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(capacity))
+			}()
+			awaitSignal(t, tc.block+" to start", gate.entered)
+			st := startupEntry(bus, "example/kb")
+			if st == nil {
+				t.Fatal("starting subscription entry missing")
+			}
+			// Overflow the startup buffer before the outcome.
+			for i := 1; i <= capacity+3; i++ {
+				bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+				buffered, dropped, _ := startupSnapshot(st)
+				if len(buffered) > capacity {
+					t.Fatalf("after publish %d: buffered len = %d, want <= %d", i, len(buffered), capacity)
+				}
+				if want := max(0, i-capacity); dropped != want {
+					t.Fatalf("after publish %d: dropped = %d, want %d", i, dropped, want)
+				}
+			}
+
+			switch tc.outcome {
+			case "cancel":
+				cancel()
+				close(gate.release)
+			case "close":
+				closed := make(chan struct{})
+				go func() {
+					bus.Close()
+					close(closed)
+				}()
+				awaitSignal(t, "Close while blocked", closed)
+				close(gate.release)
+			default:
+				close(gate.release)
+			}
+			err := awaitErr(t, "Subscribe", subErr)
+			switch tc.outcome {
+			case "error":
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Subscribe() error = %v, want context.Canceled", err)
+				}
+			case "close":
+				if !errors.Is(err, ErrClosed) {
+					t.Fatalf("Subscribe() error = %v, want ErrClosed", err)
+				}
+			}
+			buffered, dropped, topics := startupSnapshot(st)
+			st.mu.Lock()
+			failed, done := st.failed, st.done
+			st.mu.Unlock()
+			if !failed || done {
+				t.Fatalf("starting state failed=%v done=%v, want failed true done false", failed, done)
+			}
+			if len(buffered) != 0 || dropped != 0 || len(topics) != 0 {
+				t.Fatalf("startup state after %s: buffered=%d dropped=%d topics=%v, want empty",
+					tc.outcome, len(buffered), dropped, topics)
+			}
+			if entry := startupEntry(bus, "example/kb"); entry != nil {
+				t.Fatal("starting entry leaked after failure")
+			}
+			if got := bus.DurableSubscriptions(); got != 0 {
+				t.Fatalf("DurableSubscriptions() = %d, want 0", got)
+			}
+			// Publishing after the failed start neither panics nor delivers.
+			bus.Publish(topic, map[string]any{"tag": "after-failure"})
+			if got := rec.count(); got != 0 {
+				t.Fatalf("deliveries after failed start = %d, want 0", got)
+			}
+			bus.Close()
+		})
+	}
+}
+
+// seedShrunkRestored seeds a subscription whose restored pending queue is
+// larger than the capacity the new subscription uses.
+func seedShrunkRestored(store *startupGateStore, topic string, pendingN int) {
+	state := Subscription{
+		id: "example/kb", extension: "example", topics: []string{topic}, durable: true,
+		nextSeq: uint64(pendingN) + 1, delivered: 0, floor: 0,
+	}
+	for i := 1; i <= pendingN; i++ {
+		seq := uint64(i)
+		state.pending = append(state.pending, Record{
+			seq: seq, topic: topic, payload: json.RawMessage(fmt.Sprintf(`{"tag":"r%d"}`, seq)), at: time.Unix(int64(seq), 0).UTC(),
+		})
+	}
+	store.seed(state)
+}
+
+// startupDrainState is a snapshot of the subscription queue after a startup
+// drain, used to check boundedness and gap disjointness before delivery.
+type startupDrainState struct {
+	pending   []uint64
+	gapFrom   uint64
+	gapTo     uint64
+	hasGap    bool
+	floor     uint64
+	nextSeq   uint64
+	delivered uint64
+}
+
+func snapshotStartupDrain(s *subscription) startupDrainState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := startupDrainState{floor: s.floor, nextSeq: s.nextSeq, delivered: s.delivered}
+	for _, rec := range s.pending {
+		st.pending = append(st.pending, rec.seq)
+	}
+	if s.gap != nil {
+		st.hasGap = true
+		st.gapFrom, st.gapTo = s.gap.from, s.gap.to
+	}
+	return st
+}
+
+func assertStartupDrainDisjoint(t *testing.T, st startupDrainState, capacity int) {
+	t.Helper()
+	if len(st.pending) > capacity {
+		t.Fatalf("pending len = %d, want <= %d", len(st.pending), capacity)
+	}
+	for i, seq := range st.pending {
+		if i > 0 && seq <= st.pending[i-1] {
+			t.Fatalf("pending sequence not increasing: %d after %d", seq, st.pending[i-1])
+		}
+		if st.hasGap && seq >= st.gapFrom && seq <= st.gapTo {
+			t.Fatalf("pending seq %d overlaps gap %d..%d", seq, st.gapFrom, st.gapTo)
+		}
+	}
+}
+
+// A restored queue larger than the new subscription's capacity is trimmed to
+// the newest events, and any startup burst drains without duplicating or
+// losing sequences: the gap range is disjoint from retained events and every
+// sequence is covered exactly once.
+func TestSubscribeStartupCapacityShrinkGapDisjoint(t *testing.T) {
+	topic := HostTopics()[0]
+	cases := []struct {
+		name     string
+		capacity int
+		pendingN int
+		during   string
+		burst    int
+	}{
+		{name: "load-overflow", capacity: 2, pendingN: 5, during: "load", burst: 3},
+		{name: "save-overflow", capacity: 2, pendingN: 5, during: "save", burst: 3},
+		{name: "load-overflow-capacity-one", capacity: 1, pendingN: 3, during: "load", burst: 2},
+		{name: "one-event-no-overflow", capacity: 2, pendingN: 5, during: "load", burst: 1},
+		{name: "no-startup-events", capacity: 2, pendingN: 5, during: "none", burst: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allTags := make([]string, 0, tc.pendingN+tc.burst)
+			for i := 1; i <= tc.pendingN; i++ {
+				allTags = append(allTags, fmt.Sprintf("r%d", i))
+			}
+			for i := 1; i <= tc.burst; i++ {
+				allTags = append(allTags, fmt.Sprintf("e%d", i))
+			}
+			dropped := max(0, len(allTags)-tc.capacity)
+			wantEvents := allTags[dropped:]
+			wantNext := uint64(len(allTags) + 1)
+
+			store := newStartupGateStore()
+			seedShrunkRestored(store, topic, tc.pendingN)
+			var loadGate *startupGate
+			var saveGate1, saveGate2 *startupGate
+			switch tc.during {
+			case "load":
+				loadGate = store.blockLoad()
+				saveGate1 = store.blockSave(1)
+			case "save":
+				saveGate1 = store.blockSave(1)
+				saveGate2 = store.blockSave(2)
+			case "none":
+				saveGate1 = store.blockSave(1)
+			}
+			rec := &recorder{}
+			bus := New(store)
+			subErr := make(chan error, 1)
+			go func() {
+				subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(tc.capacity))
+			}()
+			switch tc.during {
+			case "load":
+				awaitSignal(t, "Load to start", loadGate.entered)
+				st := startupEntry(bus, "example/kb")
+				if st == nil {
+					t.Fatal("starting subscription entry missing during Load")
+				}
+				for i := 1; i <= tc.burst; i++ {
+					bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+					buffered, stDropped, _ := startupSnapshot(st)
+					if len(buffered) > tc.capacity {
+						t.Fatalf("after e%d: buffered len = %d, want <= %d", i, len(buffered), tc.capacity)
+					}
+					if want := max(0, i-tc.capacity); stDropped != want {
+						t.Fatalf("after e%d: dropped = %d, want %d", i, stDropped, want)
+					}
+				}
+				close(loadGate.release)
+				awaitSignal(t, "initial Save to start", saveGate1.entered)
+			case "save":
+				awaitSignal(t, "initial Save to start", saveGate1.entered)
+				st := startupEntry(bus, "example/kb")
+				if st == nil {
+					t.Fatal("starting subscription entry missing during initial Save")
+				}
+				for i := 1; i <= tc.burst; i++ {
+					bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+					buffered, stDropped, _ := startupSnapshot(st)
+					if len(buffered) > tc.capacity {
+						t.Fatalf("after e%d: buffered len = %d, want <= %d", i, len(buffered), tc.capacity)
+					}
+					if want := max(0, i-tc.capacity); stDropped != want {
+						t.Fatalf("after e%d: dropped = %d, want %d", i, stDropped, want)
+					}
+				}
+				close(saveGate1.release)
+				awaitSignal(t, "post-drain Save to start", saveGate2.entered)
+			case "none":
+				awaitSignal(t, "initial Save to start", saveGate1.entered)
+			}
+			// Inspect the queue after the drain that ran before the blocked Save.
+			st := startupEntry(bus, "example/kb")
+			if st == nil {
+				t.Fatal("starting subscription entry missing at drain inspection")
+			}
+			drain := snapshotStartupDrain(st.s)
+			assertStartupDrainDisjoint(t, drain, tc.capacity)
+			if len(drain.pending) != len(wantEvents) {
+				t.Fatalf("pending len = %d, want %d (seqs %v)", len(drain.pending), len(wantEvents), drain.pending)
+			}
+			for i := range wantEvents {
+				wantSeq := uint64(dropped + 1 + i)
+				if drain.pending[i] != wantSeq {
+					t.Fatalf("pending[%d] seq = %d, want %d", i, drain.pending[i], wantSeq)
+				}
+			}
+			if drain.nextSeq != wantNext {
+				t.Fatalf("nextSeq = %d, want %d", drain.nextSeq, wantNext)
+			}
+			if drain.floor != uint64(dropped) {
+				t.Fatalf("floor = %d, want %d", drain.floor, dropped)
+			}
+			if dropped > 0 {
+				if !drain.hasGap || drain.gapFrom != 1 || drain.gapTo != uint64(dropped) {
+					t.Fatalf("gap = %+v, want 1..%d", drain, dropped)
+				}
+			} else if drain.hasGap {
+				t.Fatalf("gap = %d..%d, want none", drain.gapFrom, drain.gapTo)
+			}
+			if tc.during == "save" {
+				close(saveGate2.release)
+			} else {
+				close(saveGate1.release)
+			}
+			err := awaitErr(t, "Subscribe", subErr)
+			if dropped > 0 {
+				if !errors.Is(err, ErrGap) {
+					t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+				}
+				var gap *GapError
+				if !errors.As(err, &gap) || gap.From() != 1 || gap.To() != uint64(dropped) {
+					t.Fatalf("Subscribe() gap = %+v, want 1..%d", gap, dropped)
+				}
+			} else if err != nil {
+				t.Fatalf("Subscribe() error = %v, want nil", err)
+			}
+			wantDeliveries := len(wantEvents)
+			if dropped > 0 {
+				wantDeliveries++
+			}
+			waitFor(t, "startup deliveries", func() bool { return rec.count() == wantDeliveries })
+			events := rec.snapshot()
+			idx := 0
+			if dropped > 0 {
+				if events[0].event != "event.gap" || events[0].params["from"] != 1 || events[0].params["to"] != dropped {
+					t.Fatalf("first delivery = %+v, want gap 1..%d", events[0], dropped)
+				}
+				idx = 1
+			}
+			seen := map[string]bool{}
+			for i, wantTag := range wantEvents {
+				got := events[idx+i]
+				if got.event != "event."+topic || got.params["tag"] != wantTag {
+					t.Fatalf("delivery %d = %+v, want event.%s %s", idx+i, got, topic, wantTag)
+				}
+				if seen[wantTag] {
+					t.Fatalf("event %s delivered twice", wantTag)
+				}
+				seen[wantTag] = true
+			}
+			waitFor(t, "final offset", func() bool {
+				state, ok := store.state("example/kb")
+				return ok && state.delivered == uint64(len(allTags)) && state.nextSeq == wantNext &&
+					state.floor == uint64(dropped) && len(state.pending) == 0
+			})
+			bus.Close()
+		})
+	}
+}
+
+// startupBlockingPayload blocks json.Marshal inside Publish so a test can
+// abort the starting subscription before publishStarting locks its state.
+type startupBlockingPayload struct {
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func newStartupBlockingPayload() *startupBlockingPayload {
+	return &startupBlockingPayload{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (p *startupBlockingPayload) MarshalJSON() ([]byte, error) {
+	p.enteredOnce.Do(func() { close(p.entered) })
+	<-p.release
+	return []byte(`{}`), nil
+}
+
+func (p *startupBlockingPayload) unblock() {
+	p.releaseOnce.Do(func() { close(p.release) })
+}
+
+// A failed post-drain Save rolls the starting subscription back, frees the ID
+// and leaves no delivery worker behind.
+func TestSubscribePostDrainSaveErrorRollsBack(t *testing.T) {
+	topic := HostTopics()[0]
+	sentinel := errors.New("post-drain save failure")
+	store := newStartupGateStore()
+	saveGate1 := store.blockSave(1)
+	saveGate2 := store.blockSave(2)
+	store.failSave(2, sentinel)
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(2))
+	}()
+	awaitSignal(t, "initial Save to start", saveGate1.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting entry missing during initial Save")
+	}
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	bus.Publish(topic, map[string]any{"tag": "e2"})
+	close(saveGate1.release)
+	awaitSignal(t, "post-drain Save to start", saveGate2.entered)
+	close(saveGate2.release)
+	err := awaitErr(t, "Subscribe", subErr)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+	}
+	buffered, dropped, topics := startupSnapshot(st)
+	st.mu.Lock()
+	failed, done := st.failed, st.done
+	st.mu.Unlock()
+	if !failed || !done {
+		t.Fatalf("starting state failed=%v done=%v, want true true", failed, done)
+	}
+	if len(buffered) != 0 || dropped != 0 || len(topics) != 0 {
+		t.Fatalf("buffer after failed post-drain Save: buffered=%d dropped=%d topics=%v", len(buffered), dropped, topics)
+	}
+	if entry := startupEntry(bus, "example/kb"); entry != nil {
+		t.Fatalf("starting entry leaked: %+v", entry)
+	}
+	if got := bus.DurableSubscriptions(); got != 0 {
+		t.Fatalf("DurableSubscriptions() = %d, want 0", got)
+	}
+	if got := rec.count(); got != 0 {
+		t.Fatalf("deliveries after failed start = %d, want 0", got)
+	}
+	state, ok := store.state("example/kb")
+	if !ok || state.nextSeq != 1 || state.delivered != 0 || len(state.pending) != 0 {
+		t.Fatalf("persisted state after failed post-drain Save = %+v ok=%v, want empty fresh state", state, ok)
+	}
+	retry := &recorder{}
+	if err := bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, retry).WithQueue(2)); err != nil {
+		t.Fatalf("retry Subscribe() error = %v", err)
+	}
+	bus.Publish(topic, map[string]any{"tag": "after-retry"})
+	waitFor(t, "delivery after retry", func() bool { return retry.count() == 1 })
+	if got := retry.snapshot()[0]; got.event != "event."+topic || got.params["tag"] != "after-retry" {
+		t.Fatalf("retry delivery = %+v, want after-retry", got)
+	}
+	bus.Close()
+}
+
+// A Publish that lands in the commit window after the buffer drained but while
+// the post-drain Save is blocked records directly through the done path,
+// without losing order or letting the earlier snapshot overwrite it.
+func TestSubscribeCommitWindowPublishUsesDonePath(t *testing.T) {
+	topic := HostTopics()[0]
+	store := newStartupGateStore()
+	saveGate1 := store.blockSave(1)
+	saveGate2 := store.blockSave(2)
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(4))
+	}()
+	awaitSignal(t, "initial Save to start", saveGate1.entered)
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	close(saveGate1.release)
+	awaitSignal(t, "post-drain Save to start", saveGate2.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting entry missing during post-drain Save")
+	}
+	st.mu.Lock()
+	done := st.done
+	st.mu.Unlock()
+	if !done {
+		t.Fatal("starting entry is not marked done during post-drain Save")
+	}
+	var wg sync.WaitGroup
+	for i, tag := range []string{"e2", "e3"} {
+		wg.Add(1)
+		go func(tag string) {
+			defer wg.Done()
+			bus.Publish(topic, map[string]any{"tag": tag})
+		}(tag)
+		wantNext := uint64(2 + i + 1)
+		waitFor(t, "commit-window publish append "+tag, func() bool {
+			st.s.mu.Lock()
+			defer st.s.mu.Unlock()
+			return st.s.nextSeq == wantNext
+		})
+	}
+	close(saveGate2.release)
+	if err := awaitErr(t, "Subscribe", subErr); err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	wg.Wait()
+	waitFor(t, "commit-window deliveries", func() bool { return rec.count() == 3 })
+	events := rec.snapshot()
+	for i, want := range []string{"e1", "e2", "e3"} {
+		if events[i].event != "event."+topic || events[i].params["tag"] != want {
+			t.Fatalf("delivery %d = %+v, want event.%s %s", i, events[i], topic, want)
+		}
+	}
+	waitFor(t, "final offset", func() bool {
+		state, ok := store.state("example/kb")
+		return ok && state.delivered == 3 && state.nextSeq == 4 && state.floor == 0 && len(state.pending) == 0
+	})
+	bus.Close()
+}
+
+// A Publish captured before startup aborts drops its event once abort marks the
+// starting subscription failed, even when it runs after the failed post-drain
+// Save.
+func TestSubscribeCommitWindowPublishFailedPath(t *testing.T) {
+	topic := HostTopics()[0]
+	sentinel := errors.New("post-drain save failure")
+	store := newStartupGateStore()
+	saveGate1 := store.blockSave(1)
+	saveGate2 := store.blockSave(2)
+	store.failSave(2, sentinel)
+	rec := &recorder{}
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec).WithQueue(4))
+	}()
+	awaitSignal(t, "initial Save to start", saveGate1.entered)
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	close(saveGate1.release)
+	awaitSignal(t, "post-drain Save to start", saveGate2.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting entry missing during post-drain Save")
+	}
+	payload := newStartupBlockingPayload()
+	defer payload.unblock()
+	pubDone := make(chan struct{})
+	go func() {
+		bus.Publish(topic, map[string]any{"tag": "late", "gate": payload})
+		close(pubDone)
+	}()
+	awaitSignal(t, "commit-window Publish to enter marshal", payload.entered)
+	close(saveGate2.release)
+	err := awaitErr(t, "Subscribe", subErr)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Subscribe() error = %v, want %v", err, sentinel)
+	}
+	payload.unblock()
+	awaitSignal(t, "commit-window Publish to return", pubDone)
+	if entry := startupEntry(bus, "example/kb"); entry != nil {
+		t.Fatalf("starting entry leaked: %+v", entry)
+	}
+	buffered, dropped, topics := startupSnapshot(st)
+	st.mu.Lock()
+	failed, done := st.failed, st.done
+	st.mu.Unlock()
+	if !failed || !done {
+		t.Fatalf("starting state failed=%v done=%v, want true true", failed, done)
+	}
+	if len(buffered) != 0 || dropped != 0 || len(topics) != 0 {
+		t.Fatalf("buffer after failed commit-window Publish: buffered=%d dropped=%d topics=%v", len(buffered), dropped, topics)
+	}
+	if got := bus.DurableSubscriptions(); got != 0 {
+		t.Fatalf("DurableSubscriptions() = %d, want 0", got)
+	}
+	if got := rec.count(); got != 0 {
+		t.Fatalf("deliveries after failed start = %d, want 0", got)
+	}
+	state, ok := store.state("example/kb")
+	if !ok || state.nextSeq != 1 || state.delivered != 0 || len(state.pending) != 0 {
+		t.Fatalf("persisted state after failed start = %+v ok=%v, want empty fresh state", state, ok)
+	}
+	retry := &recorder{}
+	if err := bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, retry).WithQueue(4)); err != nil {
+		t.Fatalf("retry Subscribe() error = %v", err)
+	}
+	bus.Publish(topic, map[string]any{"tag": "after-retry"})
+	waitFor(t, "delivery after retry", func() bool { return retry.count() == 1 })
+	bus.Close()
+}
+
+// An unmarshalable payload during startup or after commit is logged and never
+// recorded or delivered.
+func TestPublishUnmarshalablePayloadLogsWithoutRecording(t *testing.T) {
+	topic := HostTopics()[0]
+	store := newStartupGateStore()
+	loadGate := store.blockLoad()
+	var mu sync.Mutex
+	var logs []string
+	rec := &recorder{}
+	bus := New(store, WithLogf(func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}))
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec))
+	}()
+	awaitSignal(t, "Load to start", loadGate.entered)
+	st := startupEntry(bus, "example/kb")
+	if st == nil {
+		t.Fatal("starting entry missing during Load")
+	}
+	bad := map[string]any{"bad": make(chan int)}
+	bus.Publish(topic, bad)
+	buffered, dropped, topics := startupSnapshot(st)
+	if len(buffered) != 0 || dropped != 0 || len(topics) != 0 {
+		t.Fatalf("startup buffer changed on marshal error: buffered=%d dropped=%d topics=%v", len(buffered), dropped, topics)
+	}
+	close(loadGate.release)
+	if err := awaitErr(t, "Subscribe", subErr); err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	bus.Publish(topic, bad)
+	state, ok := store.state("example/kb")
+	if !ok || state.nextSeq != 1 || state.delivered != 0 || len(state.pending) != 0 {
+		t.Fatalf("persisted state after marshal errors = %+v ok=%v, want empty fresh state", state, ok)
+	}
+	if got := rec.count(); got != 0 {
+		t.Fatalf("deliveries after marshal errors = %d, want 0", got)
+	}
+	mu.Lock()
+	n := len(logs)
+	mu.Unlock()
+	if n < 2 {
+		t.Fatalf("logged %d marshal errors, want at least 2", n)
+	}
+	bus.Close()
+}
+
+// The bounded startup buffer also drops the new event at capacity zero and
+// counts a dropped event with an empty topic.
+func TestStartingSubBufferCapacityZeroDrops(t *testing.T) {
+	st := &startingSub{s: &subscription{capacity: 0}}
+	st.bufferLocked(bufferedEvent{topic: "", payload: json.RawMessage(`{"tag":"e1"}`)})
+	st.bufferLocked(bufferedEvent{topic: "kb.changed", payload: json.RawMessage(`{"tag":"e2"}`)})
+	buffered, dropped, topics := startupSnapshot(st)
+	if len(buffered) != 0 || dropped != 2 || !reflect.DeepEqual(topics, []string{"kb.changed"}) {
+		t.Fatalf("capacity zero buffer: buffered=%d dropped=%d topics=%v, want 0 2 [kb.changed]", len(buffered), dropped, topics)
+	}
+}
+
+// recordDropRangeLocked matches recording each sequence in the range one at a
+// time, including existing gaps and floors.
+func TestRecordDropRangeMatchesSequentialDrops(t *testing.T) {
+	cases := []struct {
+		name        string
+		delivered   uint64
+		floor       uint64
+		pendingSeqs []uint64
+		gap         *GapError
+		from, to    uint64
+	}{
+		{name: "no-gap", delivered: 0, floor: 0, from: 1, to: 5},
+		{name: "existing-gap-extends", delivered: 0, floor: 3, gap: &GapError{from: 1, to: 3}, from: 4, to: 7},
+		{name: "gap-behind-floor", delivered: 0, floor: 10, gap: &GapError{from: 5, to: 8}, from: 11, to: 12},
+		{name: "range-below-gap", delivered: 2, floor: 6, gap: &GapError{from: 3, to: 6}, from: 1, to: 2},
+		{name: "range-wider-than-gap", delivered: 0, floor: 4, gap: &GapError{from: 2, to: 3}, from: 1, to: 6},
+		{name: "floor-ahead-of-gap", delivered: 0, floor: 10, gap: &GapError{from: 5, to: 8}, from: 6, to: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mk := func() *subscription {
+				s := &subscription{delivered: tc.delivered, floor: tc.floor, gap: tc.gap.clone()}
+				for _, seq := range tc.pendingSeqs {
+					s.pending = append(s.pending, Record{seq: seq})
+				}
+				return s
+			}
+			rangeSub, seqSub := mk(), mk()
+			rangeSub.recordDropRangeLocked(tc.from, tc.to)
+			for seq := tc.from; seq <= tc.to; seq++ {
+				seqSub.recordDropLocked(Record{seq: seq})
+			}
+			if rangeSub.floor != seqSub.floor || (rangeSub.gap == nil) != (seqSub.gap == nil) {
+				t.Fatalf("range state floor=%d gap=%+v, sequential floor=%d gap=%+v", rangeSub.floor, rangeSub.gap, seqSub.floor, seqSub.gap)
+			}
+			if rangeSub.gap != nil && (rangeSub.gap.from != seqSub.gap.from || rangeSub.gap.to != seqSub.gap.to) {
+				t.Fatalf("range gap = %d..%d, sequential gap = %d..%d", rangeSub.gap.from, rangeSub.gap.to, seqSub.gap.from, seqSub.gap.to)
+			}
+		})
+	}
+}
+
+// appendLocked with a zero waiting-slot limit evicts any leftover pending
+// events in order before dropping the new event, and clamps a negative limit.
+func TestAppendLockedLimitZeroEvictsPending(t *testing.T) {
+	topic := HostTopics()[0]
+	cases := []struct {
+		name      string
+		capacity  int
+		inflight  *Record
+		pending   []uint64
+		nextSeq   uint64
+		wantNext  uint64
+		wantFloor uint64
+		wantFrom  uint64
+		wantTo    uint64
+	}{
+		{
+			name: "capacity-one-inflight", capacity: 1, inflight: &Record{seq: 1, topic: topic},
+			pending: []uint64{2, 3}, nextSeq: 4, wantNext: 5, wantFloor: 4, wantFrom: 2, wantTo: 4,
+		},
+		{
+			name: "capacity-zero-inflight", capacity: 0, inflight: &Record{seq: 1, topic: topic},
+			pending: []uint64{2}, nextSeq: 3, wantNext: 4, wantFloor: 3, wantFrom: 2, wantTo: 3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &subscription{capacity: tc.capacity, nextSeq: tc.nextSeq, inflight: tc.inflight, wake: make(chan struct{}, 1)}
+			for _, seq := range tc.pending {
+				s.pending = append(s.pending, Record{
+					seq: seq, topic: topic, payload: json.RawMessage(`{}`), at: time.Unix(int64(seq), 0).UTC(),
+				})
+			}
+			s.appendLocked(topic, json.RawMessage(`{"tag":"e"}`), time.Unix(9, 0).UTC())
+			if len(s.pending) != 0 {
+				t.Fatalf("pending len = %d, want 0", len(s.pending))
+			}
+			if s.nextSeq != tc.wantNext || s.floor != tc.wantFloor {
+				t.Fatalf("nextSeq=%d floor=%d, want %d %d", s.nextSeq, s.floor, tc.wantNext, tc.wantFloor)
+			}
+			if s.gap == nil || s.gap.from != tc.wantFrom || s.gap.to != tc.wantTo {
+				t.Fatalf("gap = %+v, want %d..%d", s.gap, tc.wantFrom, tc.wantTo)
+			}
+		})
+	}
+}
+
+type failingSaveStore struct{ err error }
+
+func (f failingSaveStore) Load(context.Context) ([]Subscription, error) { return nil, nil }
+func (f failingSaveStore) Save(context.Context, Subscription) error     { return f.err }
+func (f failingSaveStore) Delete(context.Context, string) error         { return nil }
+
+// enqueue and enqueueRaw log Save errors without losing the queued event, and
+// both return without recording when the subscription is closed.
+func TestEnqueueClosedAndSaveErrorBranches(t *testing.T) {
+	topic := HostTopics()[0]
+	var mu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	bus := New(failingSaveStore{err: errors.New("save failed")}, WithLogf(logf))
+	defer bus.Close()
+	cfg := NewSubscriber("example/kb", "example", []string{topic}, func(context.Context, string, map[string]any) error {
+		return nil
+	}).WithDurable()
+	s := &subscription{cfg: cfg, capacity: 2, nextSeq: 1, wake: make(chan struct{}, 1)}
+	bus.enqueue(s, topic, map[string]any{"tag": "e1"})
+	select {
+	case <-s.wake:
+	default:
+		t.Fatal("enqueue did not kick the worker")
+	}
+	bus.enqueueRaw(s, topic, json.RawMessage(`{"tag":"e2"}`), time.Unix(2, 0).UTC())
+	select {
+	case <-s.wake:
+	default:
+		t.Fatal("enqueueRaw did not kick the worker")
+	}
+	if s.nextSeq != 3 || len(s.pending) != 2 {
+		t.Fatalf("open subscription state nextSeq=%d pending=%d, want 3 2", s.nextSeq, len(s.pending))
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	bus.enqueue(s, topic, map[string]any{"tag": "e3"})
+	bus.enqueueRaw(s, topic, json.RawMessage(`{"tag":"e4"}`), time.Unix(3, 0).UTC())
+	if s.nextSeq != 3 || len(s.pending) != 2 {
+		t.Fatalf("closed subscription state nextSeq=%d pending=%d, want 3 2", s.nextSeq, len(s.pending))
+	}
+	mu.Lock()
+	n := len(logs)
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("logged %d save errors, want 2: %v", n, logs)
+	}
+}
+
+// A durable subscription without a store is refused, and a second Subscribe
+// with an ID already starting is refused without disturbing the first start.
+func TestSubscribeNoStoreAndDuplicateStartingID(t *testing.T) {
+	topic := HostTopics()[0]
+	noStoreBus := New(nil)
+	if err := noStoreBus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, &recorder{})); !errors.Is(err, ErrNoStore) {
+		t.Fatalf("durable Subscribe without store error = %v, want ErrNoStore", err)
+	}
+	noStoreBus.Close()
+
+	store := newStartupGateStore()
+	loadGate := store.blockLoad()
+	bus := New(store)
+	subErr := make(chan error, 1)
+	go func() {
+		subErr <- bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, &recorder{}))
+	}()
+	awaitSignal(t, "Load to start", loadGate.entered)
+	err := bus.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, &recorder{}))
+	if !errors.Is(err, ErrInvalidSubscription) {
+		t.Fatalf("duplicate starting Subscribe() error = %v, want ErrInvalidSubscription", err)
+	}
+	close(loadGate.release)
+	if err := awaitErr(t, "first Subscribe", subErr); err != nil {
+		t.Fatalf("first Subscribe() error = %v", err)
+	}
+	bus.Close()
+}

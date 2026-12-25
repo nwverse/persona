@@ -39,6 +39,13 @@ type StartProc interface {
 	StdoutDone() <-chan struct{}
 	RunnerExitStatus() (int, bool)
 	CmdExitCode() (int, bool)
+	// Stop mirrors assistantProc.stop(): it marks the process stopped and asks
+	// the runner to terminate (then escalates), or stops a direct child's group.
+	// It is the lifecycle-aware cleanup for a local launcher handshake failure.
+	Stop()
+	// StopProcessGroup kills the child process group directly, bypassing the
+	// runner and the stopped mark; the external-adapter timeout path owns that
+	// raw group sweep.
 	StopProcessGroup()
 	// ControlInitialize sends the JSON-RPC initialize control request; the
 	// node adapter owns the request document.
