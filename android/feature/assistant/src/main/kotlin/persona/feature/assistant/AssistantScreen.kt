@@ -499,7 +499,11 @@ private class AssistantPageContext(
     // New chat's page takes @ (iOS: the shell's starter composer; Health's has none). Its picked sessions go with its message.
     val mentionsHere: Boolean get() = active == null && !view.viewingMainQueue.value && !healthPage && !spacePage && inputs.mentionSessions != null
     val starterQuotes: List<persona.feature.chat.ChatLinkContext> get() = if (mentionsHere) starterMentions.quotes else emptyList()
-    val onHealthChat: Boolean get() = active != null && active in view.healthKeys.value
+    val onHealthChat: Boolean
+        get() = active != null && (active in view.healthKeys.value ||
+            snapshot.conversations.firstOrNull { it.key == active }?.isHealth == true)
+    val healthReadOnly: Boolean
+        get() = (healthPage || onHealthChat) && !healthEntry.canCompose
     /** The domain space the open chat is in, as far as this page knows. */
     val onSpaceChat: String? get() = active?.let { view.spaceKeys.value[it] }
     /** The space in front: its chat or its home. */
@@ -1567,6 +1571,7 @@ private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderAc
                 }),
                 HeaderAction.NewChat.icon,
                 enabled = !ctx.composerState.sendState.sending.value && ctx.managers.offline == null &&
+                    !(health && !ctx.healthEntry.canCompose && !ctx.inputs.demo) &&
                     (ctx.active != null || ctx.view.viewingMainQueue.value),
             ) {
                 if (health) ctx.startHealthConversation()
@@ -1775,6 +1780,8 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
         openConversation = { wanted -> ctx.openEmptyForStarter(wanted) },
     )
     val starterHeld = ctx.flags.starterHeld.value
+    val composerReadOnlyNote = ctx.managers.offline
+        ?: if (ctx.healthReadOnly && !inputs.demo) stringResource(R.string.assistant_health_readonly_banner_body) else null
     LargeWindowComposer(
         uploadTarget, composer, working = false, sending = sending || !draftReady,
         canClear = false, service = assistantComposerService,
@@ -1785,9 +1792,8 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
         onNotice = { message ->
             if (ctx.feedback?.notice(message) != true) ctx.toast.show(persona.core.designsystem.FeedbackNotice(message))
         },
-        enabled = draftReady && !sending && !starterHeld && ctx.managers.offline == null && !(active == null && firstMessage != null) &&
-            !(ctx.healthPage && !ctx.healthEntry.canCompose),
-        placeholder = ctx.managers.offline ?: if (ctx.healthPage) stringResource(R.string.assistant_health_placeholder)
+        enabled = draftReady && !sending && !starterHeld && composerReadOnlyNote == null && !(active == null && firstMessage != null),
+        placeholder = composerReadOnlyNote ?: if (ctx.healthPage) stringResource(R.string.assistant_health_placeholder)
         else if (ctx.spacePage) stringResource(
             R.string.assistant_spaces_ask_placeholder,
             homeSpace?.let { ctx.spaces?.track(it)?.name } ?: homeSpace.orEmpty(),
@@ -1870,9 +1876,15 @@ private fun AssistantMainBodyContent(
                         persona.feature.chat.LocalComposerFocusAsk provides ctx.focusAsk,
                         persona.feature.chat.LocalAssistantChatPlaceholder provides chatPlaceholder,
                     ) {
+                        val activeReadOnlyNote = ctx.managers.offline
+                            ?: if (ctx.onHealthChat && !ctx.healthEntry.canCompose && !inputs.demo) {
+                                stringResource(R.string.assistant_health_readonly_banner_body)
+                            } else {
+                                null
+                            }
                         if (inputs.assistantChatContent != null) inputs.assistantChatContent.invoke(
                             active, AssistantChatOptions(
-                                readOnlyNote = ctx.managers.offline, healthChat = ctx.onHealthChat,
+                                readOnlyNote = activeReadOnlyNote, healthChat = ctx.onHealthChat,
                                 onLatestItemChanged = ctx.onLatestItemChanged,
                             ),
                         )
@@ -1925,6 +1937,7 @@ private fun AssistantMainBodyContent(
             hubScope = ctx.healthEntry.hubScope,
             defaultManager = ctx.healthEntry.defaultManager,
             historyApi = ctx.healthEntry.historyApi,
+            unsupportedHistoryScopes = ctx.healthEntry.unsupportedHistoryScopes,
             contentPadding = padding,
             onOpenExtensionHome = if (ctx.healthEntry.mode == persona.feature.assistant.health.HealthEntryRouteMode.ExtensionHome) ({
                 ctx.openHealthExtensionHome()
