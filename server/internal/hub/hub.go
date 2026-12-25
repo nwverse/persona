@@ -380,7 +380,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
 	h.upd.requestCutoverStop = requestStop
-	h.upd.confirmed = !updating // an update under way is confirmed by this process (its watchdog waits for that)
+	h.upd.confirmed.Store(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
 	h.upd.logSource()
 	var replayCutover func()
 	if controlled != nil {
