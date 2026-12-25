@@ -27,8 +27,8 @@
     <string name="assistant_governance_reply_wake_default">Wake Persona after Agent replies</string>
     <string name="assistant_governance_reply_wake_immediate">Wake now (default)</string>
     <string name="assistant_governance_reply_wake_deferred">Combine within 10 min</string>
-    <string name="assistant_governance_reply_wake_none">Don't wake</string>
-    <string name="assistant_governance_reply_wake_caption">After Persona sends a follow-up message to an Agent working on a task, this decides whether the Agent's ordinary reply wakes Persona again at once. The two later options use fewer model runs; completion, failure, blocked and questions still wake Persona immediately.</string>
+    <string name="assistant_governance_reply_wake_none">Don\'t wake</string>
+    <string name="assistant_governance_reply_wake_caption">After Persona sends a follow-up message to an Agent working on a task, this decides whether the Agent\'s ordinary reply wakes Persona again at once. The two later options use fewer model runs; completion, failure, blocked and questions still wake Persona immediately.</string>
     <string name="assistant_governance_task_lessons">Learn from accepted tasks</string>
     <string name="assistant_governance_task_lessons_caption">Record short reusable lessons from accepted tasks and attach them to future work.</string>
     <string name="assistant_governance_agent_tasks">Supervise Agent tasks</string>

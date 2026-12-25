@@ -222,3 +222,123 @@ func TestDeviceSavesRevokeDrainsInFlightAndNewerRegistrationWins(t *testing.T) {
 		t.Fatalf("persisted = %v, want [old-tok fresh-tok]", got)
 	}
 }
+
+func TestRegSnapshotStaleMatrix(t *testing.T) {
+	zero := app.RegSnapshot{}
+	if zero.Present() || zero.Stale(func(string) bool { return true }, false, "", "", 9) {
+		t.Fatal("zero snapshot should not be marked present or stale")
+	}
+
+	snap := app.NewRegSnapshot("cred-old", "cred-old", 1)
+	if !snap.Present() || !snap.MatchesCredential("cred-old") || snap.MatchesCredential("cred-new") {
+		t.Fatal("credential match mismatch")
+	}
+	newer := app.NewRegSnapshot("cred-new", "cred-new", 2)
+	if !snap.OlderThan(newer) || newer.OlderThan(snap) {
+		t.Fatal("epoch ordering mismatch")
+	}
+
+	notRevoked := func(string) bool { return false }
+	oldRevoked := func(id string) bool { return id == "cred-old" }
+
+	// Same non-revoked credential refreshing its APNs token (higher epoch) stays valid.
+	if snap.Stale(notRevoked, true, "cred-old", "cred-old", 2) {
+		t.Fatal("same non-revoked credential token refresh should not be stale")
+	}
+	// Revoked credential is stale even if device is still present or already re-paired.
+	if !snap.Stale(oldRevoked, true, "cred-old", "cred-old", 1) {
+		t.Fatal("revoked credential should be stale")
+	}
+	if !snap.Stale(notRevoked, true, "cred-new", "cred-new", 2) {
+		t.Fatal("replaced credential should be stale")
+	}
+	if !snap.Stale(notRevoked, false, "", "", 2) {
+		t.Fatal("missing device should be stale")
+	}
+	// New credential snapshot is NOT stale when only old credential is revoked.
+	if newer.Stale(oldRevoked, true, "cred-new", "cred-new", 2) {
+		t.Fatal("new credential should not be marked stale by old credential revocation")
+	}
+	// Legacy empty-credential snapshot fences on epoch.
+	legacy := app.NewRegSnapshot("", "", 1)
+	if legacy.Stale(notRevoked, true, "", "", 1) {
+		t.Fatal("matching legacy epoch should not be stale")
+	}
+	if !legacy.Stale(notRevoked, true, "", "", 2) {
+		t.Fatal("superseded legacy epoch should be stale")
+	}
+}
+
+func TestDeviceSavesFlushSkipsStaleSnapshotAndDrainsNewerGeneration(t *testing.T) {
+	type taggedSave struct {
+		cred string
+		tok  string
+	}
+	var saves app.DeviceSaves[taggedSave]
+	var gate app.WriteGate
+
+	inStaleCheck := make(chan struct{})
+	releaseStaleCheck := make(chan struct{})
+	var mu sync.Mutex
+	var persisted []string
+
+	t1 := saves.Enqueue("dev1", taggedSave{cred: "cred-old", tok: "stale-tok"})
+	flush1Done := make(chan error, 1)
+	go func() {
+		flush1Done <- saves.Flush(context.Background(), gate, t1, func(v taggedSave) bool {
+			if v.cred == "cred-old" {
+				close(inStaleCheck)
+				<-releaseStaleCheck
+				return true
+			}
+			return false
+		}, func(_ context.Context, v taggedSave) error {
+			mu.Lock()
+			persisted = append(persisted, v.tok)
+			mu.Unlock()
+			return nil
+		})
+	}()
+
+	select {
+	case <-inStaleCheck:
+	case <-time.After(time.Second):
+		t.Fatal("gen 1 did not enter isStale check")
+	}
+
+	// Re-pair under cred-new and enqueue fresh-tok while gen 1 is in isStale.
+	t2 := saves.Enqueue("dev1", taggedSave{cred: "cred-new", tok: "fresh-tok"})
+	flush2Done := make(chan error, 1)
+	go func() {
+		flush2Done <- saves.Flush(context.Background(), gate, t2, func(v taggedSave) bool {
+			return v.cred == "cred-old"
+		}, func(_ context.Context, v taggedSave) error {
+			mu.Lock()
+			persisted = append(persisted, v.tok)
+			mu.Unlock()
+			return nil
+		})
+	}()
+
+	close(releaseStaleCheck)
+	for i, ch := range []chan error{flush1Done, flush2Done} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("flush %d error = %v, want nil", i+1, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("flush %d did not finish", i+1)
+		}
+	}
+
+	mu.Lock()
+	got := slices.Clone(persisted)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"fresh-tok"}) {
+		t.Fatalf("persisted = %v, want [fresh-tok]", got)
+	}
+	if leaked := saves.WaiterCount(); leaked != 0 {
+		t.Fatalf("waiters leaked: %d", leaked)
+	}
+}

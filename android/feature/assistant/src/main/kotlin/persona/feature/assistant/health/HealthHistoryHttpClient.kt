@@ -9,9 +9,11 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
-import java.nio.charset.StandardCharsets
+import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -105,14 +107,22 @@ internal fun rememberHealthReadOnlyHistoryApi(demo: Boolean): HealthReadOnlyHist
  * - Explicit non-default Manager: attaches `space=health`, `RequestManager(target)`, and `X-Persona-Manager: target`.
  */
 internal class HttpHealthReadOnlyHistoryApi private constructor(
-    private val execute: suspend (path: String, headers: Map<String, String>, managerOverride: String?, isExport: Boolean) -> HttpPayload,
+    private val executePage: suspend (
+        path: String,
+        headers: Map<String, String>,
+        managerOverride: String?,
+        dataset: HealthHistoryDataset,
+        fallbackAfter: String?,
+    ) -> HealthHistoryPage<HealthHistoryRow>,
+    private val executeExport: suspend (
+        path: String,
+        headers: Map<String, String>,
+        managerOverride: String?,
+        dataset: HealthHistoryDataset,
+        destination: OutputStream,
+    ) -> HealthHistoryExportResult,
     private val onClose: () -> Unit = {},
 ) : HealthReadOnlyHistoryApi, AutoCloseable {
-
-    private data class HttpPayload(
-        val body: String,
-        val contentDisposition: String?,
-    )
 
     private data class FallbackClientKey(
         val scopePath: String,
@@ -123,8 +133,16 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
 
     /** Direct constructor for tests or explicit `OkHttpHubConnection` callers. */
     constructor(connection: OkHttpHubConnection) : this(
-        execute = { path, headers, managerOverride, isExport ->
-            executeOnConnection(connection, path, headers, managerOverride, isExport)
+        executePage = { path, headers, managerOverride, dataset, fallbackAfter ->
+            executeOnConnection(connection, path, headers, managerOverride, buffered = true, isExport = false) { response ->
+                parsePageResponse(response, dataset, fallbackAfter)
+            }
+        },
+        executeExport = { path, headers, managerOverride, dataset, destination ->
+            executeOnConnection(connection, path, headers, managerOverride, buffered = false, isExport = true) { response ->
+                val ctx = currentCoroutineContext()
+                streamExportResponse(response, dataset, destination, onChunk = { ctx.ensureActive() })
+            }
         },
     )
 
@@ -135,8 +153,36 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
         token: () -> String,
         pinDefaultManagerQuery: Boolean = false,
     ) : this(
-        execute = { path, headers, managerOverride, isExport ->
-            executeOnHttpClient(client, baseUrl, token(), path, headers, managerOverride, isExport, pinDefaultManagerQuery)
+        executePage = { path, headers, managerOverride, dataset, fallbackAfter ->
+            executeOnHttpClient(
+                client = client,
+                baseUrl = baseUrl,
+                token = token(),
+                path = path,
+                headers = headers,
+                managerOverride = managerOverride,
+                buffered = true,
+                isExport = false,
+                pinDefaultManagerQuery = pinDefaultManagerQuery,
+            ) { response ->
+                parsePageResponse(response, dataset, fallbackAfter)
+            }
+        },
+        executeExport = { path, headers, managerOverride, dataset, destination ->
+            executeOnHttpClient(
+                client = client,
+                baseUrl = baseUrl,
+                token = token(),
+                path = path,
+                headers = headers,
+                managerOverride = managerOverride,
+                buffered = false,
+                isExport = true,
+                pinDefaultManagerQuery = pinDefaultManagerQuery,
+            ) { response ->
+                val ctx = currentCoroutineContext()
+                streamExportResponse(response, dataset, destination, onChunk = { ctx.ensureActive() })
+            }
         },
     )
 
@@ -168,35 +214,56 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
                 }
             }
 
+            suspend fun <T> dispatch(
+                path: String,
+                headers: Map<String, String>,
+                managerOverride: String?,
+                buffered: Boolean,
+                isExport: Boolean,
+                consume: suspend (Response) -> T,
+            ): T {
+                val liveConnection = runCatching {
+                    extensions?.nativeStream?.firstOrNull()?.connection as? OkHttpHubConnection
+                }.getOrNull()
+                return if (liveConnection != null) {
+                    executeOnConnection(liveConnection, path, headers, managerOverride, buffered, isExport, consume)
+                } else {
+                    val scoped = dataStore.restore()
+                        ?: throw HubFailure(HubError.NoNetwork, retryable = false)
+                    val creds = scoped.credentials
+                    val rawBase = (hubConnection as? ConnectionEndpoints)?.state?.value?.activeUrl
+                        ?.takeIf { it.isNotBlank() }
+                        ?: creds.hubAddress
+                    val baseUrl = rawBase.toHttpUrlOrNull()
+                        ?: throw HubFailure(HubError.Protocol, retryable = false)
+                    val access = runCatching { dataStore.tunnels(scoped.scope).access }.getOrNull()
+                    val hubClient = clientFor(scoped.scope.path, creds)
+                    hubClient.access = { url -> if (url.isHttps) access else null }
+                    executeOnHttpClient(
+                        client = hubClient.client,
+                        baseUrl = baseUrl,
+                        token = creds.deviceToken,
+                        path = path,
+                        headers = headers,
+                        managerOverride = managerOverride,
+                        buffered = buffered,
+                        isExport = isExport,
+                        pinDefaultManagerQuery = true,
+                        consume = consume,
+                    )
+                }
+            }
+
             return HttpHealthReadOnlyHistoryApi(
-                execute = { path, headers, managerOverride, isExport ->
-                    val liveConnection = runCatching {
-                        extensions?.nativeStream?.firstOrNull()?.connection as? OkHttpHubConnection
-                    }.getOrNull()
-                    if (liveConnection != null) {
-                        executeOnConnection(liveConnection, path, headers, managerOverride, isExport)
-                    } else {
-                        val scoped = dataStore.restore()
-                            ?: throw HubFailure(HubError.NoNetwork, retryable = false)
-                        val creds = scoped.credentials
-                        val rawBase = (hubConnection as? ConnectionEndpoints)?.state?.value?.activeUrl
-                            ?.takeIf { it.isNotBlank() }
-                            ?: creds.hubAddress
-                        val baseUrl = rawBase.toHttpUrlOrNull()
-                            ?: throw HubFailure(HubError.Protocol, retryable = false)
-                        val access = runCatching { dataStore.tunnels(scoped.scope).access }.getOrNull()
-                        val hubClient = clientFor(scoped.scope.path, creds)
-                        hubClient.access = { url -> if (url.isHttps) access else null }
-                        executeOnHttpClient(
-                            client = hubClient.client,
-                            baseUrl = baseUrl,
-                            token = creds.deviceToken,
-                            path = path,
-                            headers = headers,
-                            managerOverride = managerOverride,
-                            isExport = isExport,
-                            pinDefaultManagerQuery = true,
-                        )
+                executePage = { path, headers, managerOverride, dataset, fallbackAfter ->
+                    dispatch(path, headers, managerOverride, buffered = true, isExport = false) { response ->
+                        parsePageResponse(response, dataset, fallbackAfter)
+                    }
+                },
+                executeExport = { path, headers, managerOverride, dataset, destination ->
+                    dispatch(path, headers, managerOverride, buffered = false, isExport = true) { response ->
+                        val ctx = currentCoroutineContext()
+                        streamExportResponse(response, dataset, destination, onChunk = { ctx.ensureActive() })
                     }
                 },
                 onClose = {
@@ -209,35 +276,41 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
             )
         }
 
-        private suspend fun executeOnConnection(
+        private suspend fun <T> executeOnConnection(
             connection: OkHttpHubConnection,
             path: String,
             headers: Map<String, String>,
             managerOverride: String?,
+            buffered: Boolean,
             isExport: Boolean,
-        ): HttpPayload {
+            consume: suspend (Response) -> T,
+        ): T {
             val pin = managerOverride.orEmpty()
             return withContext(Dispatchers.IO + RequestManager(pin)) {
                 connection.request(
                     path = path,
                     method = "GET",
                     headers = headers,
-                    buffered = true,
+                    buffered = buffered,
                     readTimeoutSeconds = if (isExport) EXPORT_READ_TIMEOUT_SECONDS else null,
-                ).use(::readPayload)
+                ).use { response ->
+                    consume(response)
+                }
             }
         }
 
-        private suspend fun executeOnHttpClient(
+        private suspend fun <T> executeOnHttpClient(
             client: OkHttpClient,
             baseUrl: HttpUrl,
             token: String,
             path: String,
             headers: Map<String, String>,
             managerOverride: String?,
+            buffered: Boolean,
             isExport: Boolean,
             pinDefaultManagerQuery: Boolean,
-        ): HttpPayload = withContext(Dispatchers.IO) {
+            consume: suspend (Response) -> T,
+        ): T = withContext(Dispatchers.IO) {
             val resolved = baseUrl.hubUrl(path).let { url ->
                 if (pinDefaultManagerQuery && managerOverride == null) {
                     // Explicit empty pin causes HubHttpClient's interceptor to strip `?manager=` and skip
@@ -258,16 +331,46 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
             } else {
                 client
             }
-            callClient.newCall(request).awaitResponse(buffered = true).use { response ->
+            callClient.newCall(request).awaitResponse(buffered = buffered).use { response ->
                 if (!response.isSuccessful) throw HubFailure.from(response)
-                readPayload(response)
+                consume(response)
             }
         }
 
-        private fun readPayload(response: Response): HttpPayload {
+        private fun parsePageResponse(
+            response: Response,
+            dataset: HealthHistoryDataset,
+            fallbackAfter: String?,
+        ): HealthHistoryPage<HealthHistoryRow> {
             val text = response.body?.string().orEmpty()
-            val disposition = response.header("Content-Disposition")
-            return HttpPayload(body = text, contentDisposition = disposition)
+            return HealthHistoryContract.parsePage(dataset, text, fallbackAfter = fallbackAfter)
+        }
+
+        private fun streamExportResponse(
+            response: Response,
+            dataset: HealthHistoryDataset,
+            destination: OutputStream,
+            onChunk: () -> Unit,
+        ): HealthHistoryExportResult {
+            val filename = HealthHistoryContract.parseExportFilename(response.header("Content-Disposition"), dataset)
+            val body = response.body
+            val stats = if (body == null) {
+                HealthHistoryContract.StreamedNdjsonStats(bytes = 0L, recordCount = 0)
+            } else {
+                body.byteStream().use { input ->
+                    HealthHistoryContract.copyAndCountNdjson(
+                        input = input,
+                        output = destination,
+                        onChunk = onChunk,
+                    )
+                }
+            }
+            return HealthHistoryExportResult(
+                dataset = dataset,
+                filename = filename,
+                recordCount = stats.recordCount,
+                bytes = stats.bytes,
+            )
         }
     }
 
@@ -278,35 +381,26 @@ internal class HttpHealthReadOnlyHistoryApi private constructor(
         val path = HealthHistoryContract.historyPath(dataset, query)
         val managerOverride = HealthHistoryContract.effectiveManagerOverride(query.manager, query.defaultManager)
         val headers = HealthHistoryContract.managerHeaders(query.manager, query.defaultManager)
-        val payload = try {
-            execute(path, headers, managerOverride, false)
+        return try {
+            executePage(path, headers, managerOverride, dataset, query.after)
         } catch (cancelled: CancellationException) {
             throw cancelled
         }
-        return HealthHistoryContract.parsePage(dataset, payload.body, fallbackAfter = query.after)
     }
 
     override suspend fun exportNdjson(
         dataset: HealthHistoryDataset,
         query: HealthHistoryQuery,
+        destination: OutputStream,
     ): HealthHistoryExportResult {
         val path = HealthHistoryContract.exportPath(dataset, query)
         val managerOverride = HealthHistoryContract.effectiveManagerOverride(query.manager, query.defaultManager)
         val headers = HealthHistoryContract.managerHeaders(query.manager, query.defaultManager)
-        val payload = try {
-            execute(path, headers, managerOverride, true)
+        return try {
+            executeExport(path, headers, managerOverride, dataset, destination)
         } catch (cancelled: CancellationException) {
             throw cancelled
         }
-        val filename = HealthHistoryContract.parseExportFilename(payload.contentDisposition, dataset)
-        val bytes = payload.body.toByteArray(StandardCharsets.UTF_8).size
-        return HealthHistoryExportResult(
-            dataset = dataset,
-            filename = filename,
-            ndjson = payload.body,
-            recordCount = HealthHistoryContract.countNdjsonLines(payload.body),
-            bytes = bytes,
-        )
     }
 
     override fun close() = onClose()
