@@ -181,6 +181,31 @@ struct ActionBarModelTests {
         #expect(model.worked == worked, "worked out in that draw, not waited for")
     }
 
+    /// Away while only the clock moved (a supervisor's review turned overdue meanwhile): coming back works it out again
+    /// at once in the background, not at the next minute's tick (#41247 review).
+    @Test func aReturnAfterOnlyTheClockMovedWorksItOutAgain() async throws {
+        let source = Source()
+        source.todos = (0..<5).map { todo("t\($0)", at: Double($0)) }
+        var clock = now
+        let model = ActionBarModel { [self] in
+            var read = inputs("main", source)
+            read.now = clock
+            return read
+        }
+        model.appeared()
+        _ = model.current()
+        try await settle(model)
+        model.disappeared()
+        clock = now + 3600
+        let worked = model.worked
+        model.appeared()
+        try await settle(model)
+        #expect(model.worked == worked + 1, "worked out again for the clock")
+        var expected = inputs("main", source)
+        expected.now = clock
+        #expect(model.content == AssistantActionBar.work(expected))
+    }
+
     /// A background result still under way while the bar went away and came back with newer data does not replace what
     /// that return worked out.
     @Test func aLateResultDoesNotReplaceANewerDraw() async throws {

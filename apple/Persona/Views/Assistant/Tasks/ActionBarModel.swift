@@ -117,8 +117,9 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     func appeared() {
         shown += 1
         guard shown == 1, content != nil else { return }
-        // Changed while away: the next draw works it out at once, so ask for that draw.
-        if changedWhileAway { revision &+= 1 } else { schedule() }
+        // Changed while away: the next draw works it out at once, so ask for that draw. Otherwise only the clock may have
+        // moved meanwhile (a review turned overdue): worked out again in the background, as at the minute's tick.
+        if changedWhileAway { revision &+= 1 } else { tick() }
     }
 
     func disappeared() { shown = max(0, shown - 1) }

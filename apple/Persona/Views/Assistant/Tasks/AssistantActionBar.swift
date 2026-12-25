@@ -954,6 +954,8 @@ struct AssistantActionBar: View {
             Text("Questions, decisions, and approvals still need individual attention.")
         }
         .tabActiveTask(id: conversation) {
+            // In front again (the tab, the app): what turned with the clock meanwhile is worked out now, not a minute on.
+            ActionBarModel.model(conversation, key: key).tick()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 minute &+= 1

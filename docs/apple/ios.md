@@ -3139,7 +3139,7 @@ and the count are unchanged (`ActionTrayContent.grouped`); with one group the tr
 the stores on the main thread, as values (the store lookups the split used to call into come as sets); `work` works them
 out from those values alone. A closed bar draws `ActionBarModel`'s result: one model per conversation, hub group and key's computer (the main conversation's key moves with its route),
 which reads the inputs under observation, works them out off the main thread only when they changed (the clock apart; the
-minute's tick for that), one at a time with one more for a change meanwhile, and replaces the whole content, so a count
+minute's tick for that, and one at each return to the bar, its tab or the app), one at a time with one more for a change meanwhile, and replaces the whole content, so a count
 never disagrees with its list; an equal result does not redraw. The first draw, and the first after the data changed while
 no bar showed it, work it out at once; an open tray works it out at each draw, so what the person opens is the latest.
 Tests `ActionBarModelTests`.
