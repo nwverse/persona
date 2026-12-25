@@ -186,8 +186,8 @@ func TestScoreSignalsTable(t *testing.T) {
 				RemindAt:       hoursAgo(1),
 				Priority:       "high",
 			},
-			// 45 + 30 remind overdue + 40 priority high
-			wantScore: 115,
+			// needs_recheck adds no urgency score: 30 remind overdue + 40 priority high
+			wantScore: 70,
 			wantCodes: []string{
 				overviewdigest.CodeLifecycleNeedsRecheck,
 				overviewdigest.CodeOverdue,
@@ -428,8 +428,9 @@ func TestRecheckItemsRankAfterCurrent(t *testing.T) {
 		{ID: "expired_state", Open: true, AskWaiting: true, WaitingSince: hoursAgo(5), LifecycleState: "expired", PushLevel: "p0"},
 		{ID: "recipient_gone", Open: true, LifecycleState: "recipient_invalid"},
 		{ID: "expiry_passed", Open: true, AskWaiting: true, WaitingSince: hoursAgo(4), ExpiresAt: hoursAgo(1)},
+		{ID: "sweep_stale", Open: true, AskWaiting: true, WaitingSince: hoursAgo(49), LifecycleState: "needs_recheck"},
 		{ID: "aged_wait", Open: true, AskWaiting: true, WaitingSince: hoursAgo(14 * 24)},
-		{ID: "almost_aged", Open: true, AskWaiting: true, WaitingSince: hoursAgo(14*24 - 1)},
+		{ID: "almost_aged", Open: true, AskWaiting: true, WaitingSince: hoursAgo(7*24 - 1)},
 	}
 	d := overviewdigest.Build(in)
 	ids := topIDs(d)

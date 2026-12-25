@@ -949,7 +949,9 @@ func (c *IdleCompactor) RunCompaction(ctx context.Context, host IdleCompactHost,
 		c.completeAttempt(host, h, id, rowUpdatedAt, attempt, err, "idle")
 		return
 	}
-	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting warm=%t warm_window_expired=%t",
+		id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold, match.warm,
+		!match.warm && now.Sub(row.UpdatedAt) > WarmCompactMaxAge)
 	handOffSlot = true
 	go func() {
 		defer c.ReleaseSlot()

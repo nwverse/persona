@@ -49,12 +49,14 @@ nonisolated enum HealthPlaceRouteResolver {
         features.hasExtensionFeature("ui_slots")
     }
 
+    static func isHealthExtensionHomeSlot(_ place: ExtensionUIPlace) -> Bool {
+        place.owner == HealthExtensionRoute.extensionID
+            && place.id == HealthExtensionRoute.homeUIID
+            && (place.placement.isEmpty || place.placement == HealthExtensionRoute.navPlacement)
+    }
+
     static func hasHealthExtensionHomeSlot(in places: [ExtensionUIPlace]) -> Bool {
-        places.contains { place in
-            place.owner == HealthExtensionRoute.extensionID
-                && place.id == HealthExtensionRoute.homeUIID
-                && (place.placement.isEmpty || place.placement == HealthExtensionRoute.navPlacement)
-        }
+        places.contains(where: isHealthExtensionHomeSlot)
     }
 
     static func supportsExtensionHomePageVersion(_ version: Int) -> Bool {
@@ -107,10 +109,12 @@ nonisolated enum HealthPlaceRouteResolver {
 
 /// Probes the Health space's default Manager for the `health/home` `nav_page` extension contribution.
 ///
-/// Reuses `ExtensionSlots.shared` when the active scope already targets the default Manager, and otherwise
-/// queries `api.manager(nil).extensionCatalog(placement: "nav_page")` so selecting a secondary Manager in the
-/// sidebar never breaks default-Manager Health takeover or leaks secondary-Manager slots.
+/// Tracks the Hub's default Manager independently of whichever secondary Manager is selected in the sidebar,
+/// reusing `ExtensionSlots.shared` only when its loaded scope already targets the matching default Manager
+/// and otherwise querying `api.manager(nil).extensionCatalog(placement: "nav_page")`.
 @MainActor @Observable final class HealthExtensionHomeProbe {
+    static let shared = HealthExtensionHomeProbe()
+
     struct Deps {
         var api: () -> APIClient?
         var slotsScope: () -> ExtensionSlots.Scope?
@@ -131,34 +135,74 @@ nonisolated enum HealthPlaceRouteResolver {
     }
 
     nonisolated struct ScopeKey: Hashable, Sendable {
+        var hubURL: String = ""
         var hubGroup: String
         var hubHellos: Int
         var isDemo: Bool
         var connected: Bool
         var slotsSupported: Bool
-        var assistantManagerID: String?
+        var defaultManagerID: String? = nil
+
+        var normalizedDefaultManagerID: String? {
+            let trimmed = defaultManagerID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    static func scope(for model: AppModel) -> ScopeKey {
+        ScopeKey(
+            hubURL: model.hub?.config.url.absoluteString ?? "",
+            hubGroup: model.hubGroup,
+            hubHellos: model.hubHellos,
+            isDemo: model.isDemo,
+            connected: model.hub != nil && !model.hubFeatures.isEmpty,
+            slotsSupported: HealthPlaceRouteResolver.supportsExtensionUISlots(model.hubFeatures),
+            defaultManagerID: model.managerRoster?.defaultID
+        )
     }
 
     private(set) var ready = false
     private(set) var hasExtensionHome = false
     private(set) var extensionHomeUnsupported = false
+    private(set) var probedScope: ScopeKey?
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var probedScope: ScopeKey?
+    @ObservationIgnored private var bypassSharedSlots = false
     @ObservationIgnored private let deps: Deps
 
     init(deps: Deps = .live()) {
         self.deps = deps
     }
 
+    func matches(_ scope: ScopeKey) -> Bool {
+        probedScope == scope && ready
+    }
+
+    func hasPendingDefaultManagerSwitch(for scope: ScopeKey) -> Bool {
+        guard let previous = probedScope else { return false }
+        return previous.hubURL == scope.hubURL
+            && previous.hubGroup == scope.hubGroup
+            && previous.normalizedDefaultManagerID != scope.normalizedDefaultManagerID
+    }
+
     func markExtensionHomeUnsupported() {
         extensionHomeUnsupported = true
     }
 
-    func syncFromSharedSlots(scope: ScopeKey) {
-        guard !scope.isDemo, scope.connected, scope.slotsSupported, scope.assistantManagerID == nil else { return }
-        guard let loaded = deps.slotsScope(),
+    private func canReuseSharedSlots(for scope: ScopeKey) -> Bool {
+        guard !bypassSharedSlots,
+              !scope.isDemo,
+              scope.connected,
+              scope.slotsSupported,
+              let loaded = deps.slotsScope(),
               loaded.group == scope.hubGroup,
-              loaded.manager == nil else { return }
+              loaded.manager == nil else {
+            return false
+        }
+        return scope.hubURL.isEmpty || loaded.hub == scope.hubURL
+    }
+
+    func syncFromSharedSlots(scope: ScopeKey) {
+        guard !hasPendingDefaultManagerSwitch(for: scope), canReuseSharedSlots(for: scope) else { return }
         let hasHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: deps.slotsPages())
         if !ready || hasExtensionHome != hasHome || probedScope != scope {
             probedScope = scope
@@ -170,10 +214,26 @@ nonisolated enum HealthPlaceRouteResolver {
 
     func probe(scope: ScopeKey, force: Bool = false) async {
         if !force, probedScope == scope, ready { return }
+        let previous = probedScope
+        let connectionChanged = previous?.hubURL != scope.hubURL
+            || previous?.hubGroup != scope.hubGroup
+            || previous?.hubHellos != scope.hubHellos
+        let defaultManagerChanged = previous != nil
+            && previous?.normalizedDefaultManagerID != scope.normalizedDefaultManagerID
+
         generation += 1
         let current = generation
-        if probedScope?.hubGroup != scope.hubGroup || probedScope?.hubHellos != scope.hubHellos {
+        if connectionChanged || defaultManagerChanged {
             extensionHomeUnsupported = false
+        }
+        if connectionChanged {
+            bypassSharedSlots = false
+            hasExtensionHome = false
+        } else if defaultManagerChanged {
+            // `ExtensionSlots.shared` does not include raw default-manager ID in its Source key, so after a
+            // `managers` push replaces the default manager its cached pages may still belong to the previous default.
+            bypassSharedSlots = true
+            hasExtensionHome = false
         }
         probedScope = scope
 
@@ -183,10 +243,7 @@ nonisolated enum HealthPlaceRouteResolver {
             return
         }
 
-        if scope.assistantManagerID == nil,
-           let loaded = deps.slotsScope(),
-           loaded.group == scope.hubGroup,
-           loaded.manager == nil {
+        if !force, !defaultManagerChanged, canReuseSharedSlots(for: scope) {
             ready = true
             hasExtensionHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: deps.slotsPages())
             return

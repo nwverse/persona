@@ -65,6 +65,7 @@ class SpaceProWave53BackupsChannelsTest {
                     enabled = true,
                     state = "connected",
                     revision = "rev-1",
+                    bind = "qr",
                     account = ChannelAccount(id = "u1", name = "Owner"),
                 ),
                 HubChannel(
@@ -87,6 +88,7 @@ class SpaceProWave53BackupsChannelsTest {
                     enabled = change.enabled ?: true,
                     state = if (change.enabled == false) "disabled" else "connected",
                     revision = "rev-2",
+                    bind = "qr",
                     account = ChannelAccount(id = "u1", name = "Owner"),
                 ),
             )
@@ -136,8 +138,20 @@ class SpaceProWave53BackupsChannelsTest {
 
         assertFalse(coordinator.saveBackupSettings("/tmp/b", retain = 200))
         assertEquals(SpatialHubOpsBackupsPolicy.ERROR_INVALID_RETAIN, coordinator.state.value.errorKey)
+        assertFalse(coordinator.saveBackupSettings("/tmp/bad\u0000dir", retain = 5))
+        assertEquals(SpatialHubOpsBackupsPolicy.ERROR_INVALID_DIRECTORY, coordinator.state.value.errorKey)
         assertTrue(coordinator.saveBackupSettings("/tmp/b", retain = 5))
         assertEquals(5, coordinator.state.value.lastSavedRetain)
+        assertTrue(
+            SpatialHubOpsBackupsPolicy.canUnbind(
+                HubChannel(id = "wx", bind = "qr", state = "connected", account = null, readOnly = false),
+            ),
+        )
+        ops.applyHandler = { HubUpdateStatus(state = "applying_backup") }
+        assertTrue(coordinator.applyBackup("b1"))
+        assertEquals("b1", coordinator.state.value.restoreInProgressBackupId)
+        assertTrue(SpatialHubOpsBackupsPolicy.busyApplyBackup("b1") in coordinator.state.value.busyKeys)
+        ops.applyHandler = { HubUpdateStatus(state = "idle") }
 
         assertTrue(coordinator.setChannelEnabled("feishu", false))
         assertEquals("rev-1", channels.lastChange?.expectedRevision)
