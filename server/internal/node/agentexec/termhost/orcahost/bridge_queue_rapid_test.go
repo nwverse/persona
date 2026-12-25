@@ -112,7 +112,7 @@ func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session st
 	}
 	m.b = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, queueLocal{}, func(string, ...any) {})
 	m.b.peer = rpc.New("o", m.app)
-	m.b.tabsPoll, m.b.botsPoll = time.Hour, time.Hour
+	m.b.bots.at, m.b.tabsPoll, m.b.botsPoll = time.Now(), time.Hour, time.Hour // the chat alone, no bots
 	m.read(rt)
 	return m
 }
@@ -125,6 +125,10 @@ func (queueLocal) Preview(s string) string        { return s }
 func (queueLocal) LauncherModelLimit() int        { return 10 }
 func (queueLocal) PublishChats(map[string]string) {}
 func (queueLocal) PublishBotHomes(*BotHomes)      {}
+func (queueLocal) BotQuestions() []orcawire.BotQuestion {
+	return nil
+}
+func (queueLocal) KeepBotQuestions([]orcawire.BotQuestion) {}
 func (queueLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
 	e.Persona = "p-" + e.Orca
 	return e
