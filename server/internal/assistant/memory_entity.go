@@ -1,17 +1,16 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
-	"slices"
+
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
-	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,7 +23,7 @@ import (
 // memoryMainEntityMax caps the non-sensitive local memory attached automatically to a main-chat turn when the
 // current user message mentions high-discriminability entities (projects, repos, people, machines, tools/services).
 const (
-	memoryMainEntityMax        = 1536
+	memoryMainEntityMax        = memoryapp.MainEntityMax
 	memoryMainKBStyleMaxCount  = 2
 	memoryMainKBStyleTimeLimit = 100 * time.Millisecond
 )
@@ -70,21 +69,21 @@ func (s *Service) memoryEntityNonMainOn(ctx context.Context) bool {
 }
 
 func (s *Service) entityMemorySection(ctx context.Context, machine, session, query string) string {
-	return s.entityMemorySectionWith(ctx, machine, session, query, nil)
+	return s.entityMemorySectionWith(ctx, machine, session, query, nil, s.canReadPersonalMemory(ctx, machine, session))
 }
 
-func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup) string {
+func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup, personal bool) string {
 	if strings.TrimSpace(query) == "" {
 		return ""
 	}
-	if !s.canReadPersonalMemory(ctx, machine, session) {
+	if !personal {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
 	f.Scene = f.Scene.WithQuery(query)
 	limit := memoryMainEntityMax
 	if f.Scene.InSpace() {
-		limit = 2560
+		limit = memoryapp.SpaceEntityMax
 	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
 		return ""
 	}
@@ -129,137 +128,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		// Authorization boundary: unknown visibility policy must fail closed.
 		return nil
 	}
-	visCfg := cfg.Visibility
-	deadline, hasDeadline := lookupCtx.Deadline()
-	if !hasDeadline {
-		deadline = time.Now().Add(memoryMainKBStyleTimeLimit)
-	}
-	peopleDeadline := deadline
-	if rem := time.Until(deadline); rem > 0 {
-		peopleDeadline = time.Now().Add(rem / 2)
-	}
-
-	type styleHit struct {
-		kind       string
-		id         string
-		name       string
-		style      string
-		longestHit int
-		relevance  int
-	}
-	var hits []styleHit
-
-	for _, p := range e.Store.PeopleWithCommunicationStyle(peopleDeadline) {
-		if lookupCtx.Err() != nil || time.Now().After(peopleDeadline) {
-			break
-		}
-		if p == nil || p.Status == "ignored" || p.Status == "self" {
-			continue
-		}
-		hitLen, ok := memrecall.MatchEntityInQuery(queryLower, p.Name)
-		if !ok {
-			continue
-		}
-		siblings, okSib := ownerstyle.PersonSiblingsStrict(e, p)
-		if !okSib {
-			continue
-		}
-		sensitive := false
-		for _, sp := range siblings {
-			if ownerstyle.EntitySensitive(e, sp.Tagging, sp.Projects) {
-				sensitive = true
-				break
-			}
-			for _, cid := range sp.Chats {
-				c, exists, chatErr := e.Store.ChatStrict(cid)
-				if chatErr != nil || (exists && c != nil && ownerstyle.EntitySensitive(e, c.Tagging, c.Projects)) {
-					sensitive = true
-					break
-				}
-			}
-			if sensitive {
-				break
-			}
-		}
-		if sensitive {
-			continue
-		}
-		style, safe := ownerstyle.ProfileContentSafe(p.CommunicationStyle)
-		if !safe {
-			continue
-		}
-		// Enforce visibility/privacy boundaries for the contact, sibling records, and linked chats.
-		personTarget := ownerstyle.Target{Source: ownerstyle.PersonConnector(p), Conversation: p.SourceID, ContactID: p.SourceID, IsDirect: true}
-		if s.ownerstyle().VisibilityExcluded(lookupCtx, personTarget, nil, ownerstyle.TargetIDs(personTarget, nil), visCfg) {
-			continue
-		}
-		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
-			continue
-		}
-		hits = append(hits, styleHit{kind: kb.KindPerson, id: p.ID, name: p.Name, style: style, longestHit: hitLen, relevance: p.Relevance})
-	}
-
-	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
-		if lookupCtx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		if c == nil || c.Ended() {
-			continue
-		}
-		hitLen, ok := memrecall.MatchEntityInQuery(queryLower, c.Name)
-		if !ok {
-			continue
-		}
-		if ownerstyle.EntitySensitive(e, c.Tagging, c.Projects) || ownerstyle.ChatDirectPersonSensitive(e, c) {
-			continue
-		}
-		style, safe := ownerstyle.ProfileContentSafe(c.CommunicationStyle)
-		if !safe {
-			continue
-		}
-		ct := ownerstyle.Target{Source: knowledge.ChatConnector(c), Conversation: c.SourceID, KbChat: c.ID, IsDirect: c.Kind != "group"}
-		chats, okChats := ownerstyle.ResolveChats(e, ct)
-		if !okChats {
-			continue
-		}
-		if len(chats) == 0 {
-			chats = []*kb.Chat{c}
-		}
-		peerBlocked := false
-		for _, pc := range chats {
-			if ownerstyle.EntitySensitive(e, pc.Tagging, pc.Projects) ||
-				ownerstyle.ChatDirectPersonSensitive(e, pc) ||
-				s.ownerstyle().ChatDirectPeopleExcluded(lookupCtx, e, pc, visCfg) {
-				peerBlocked = true
-				break
-			}
-		}
-		if peerBlocked {
-			continue
-		}
-		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
-			continue
-		}
-		hits = append(hits, styleHit{kind: kb.KindChat, id: c.ID, name: c.Name, style: style, longestHit: hitLen, relevance: c.Relevance})
-	}
-
-	if len(hits) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(hits, func(x, y styleHit) int {
-		return cmp.Or(cmp.Compare(y.longestHit, x.longestHit), cmp.Compare(y.relevance, x.relevance),
-			cmp.Compare(x.kind, y.kind), cmp.Compare(x.id, y.id))
-	})
-	if len(hits) > memoryMainKBStyleMaxCount {
-		hits = hits[:memoryMainKBStyleMaxCount]
-	}
-	out := make([]string, 0, len(hits))
-	for _, h := range hits {
-		if line := prompts.FormatEntityCommunicationStyle(lang, h.name, h.style); line != "" {
-			out = append(out, line)
-		}
-	}
-	return out
+	return s.ownerstyle().EntityLines(lookupCtx, e, cfg.Visibility, queryLower, lang, memoryMainKBStyleMaxCount)
 }
 
 func appendSnapshotSection(snapshot, section string) string {

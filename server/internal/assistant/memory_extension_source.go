@@ -29,8 +29,8 @@ var _ memorySourceReader = (*extmgr.Manager)(nil)
 
 const (
 	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
-	memoryRecallMax = 3072
-	memoryInboxMax  = 1 << 10
+	memoryRecallMax = memoryapp.RecallBytes
+	memoryInboxMax  = memoryapp.InboxBytes
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
@@ -149,9 +149,9 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 }
 
 // Scene reads are bounded separately from the asynchronous full pool refresh.
-func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch, personal ...bool) memoryExtensionBatch {
+func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
-	if !ok || len(personal) > 0 && !personal[0] {
+	if !ok {
 		return pool
 	}
 	cached := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops, pool.SourceGeneration)
@@ -173,12 +173,12 @@ func (s *Service) canReadPersonalMemory(ctx context.Context, machine, session st
 
 // standingMemorySection renders session's standing extension entries, or "" when none/owner-personal is not allowed.
 func (s *Service) standingMemorySection(ctx context.Context, machine, session string) string {
-	return s.standingMemorySectionWith(ctx, machine, session, nil)
+	return s.standingMemorySectionWith(ctx, machine, session, nil, s.canReadPersonalMemory(ctx, machine, session))
 }
 
-func (s *Service) standingMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
+func (s *Service) standingMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup, personal bool) string {
 	// The cheap checks first: a guest's conversation or a work computer never takes the batch.
-	if !s.canReadPersonalMemory(ctx, machine, session) {
+	if !personal {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
@@ -201,11 +201,11 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 
 // withStandingMemory is snapshot with the standing memory section after it (standingMemorySection).
 func (s *Service) withStandingMemory(ctx context.Context, machine, session, snapshot string) string {
-	return s.withStandingMemoryWith(ctx, machine, session, snapshot, nil)
+	return s.withStandingMemoryWith(ctx, machine, session, snapshot, nil, s.canReadPersonalMemory(ctx, machine, session))
 }
 
-func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup) string {
-	snapshot = appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
+func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup, personal bool) string {
+	snapshot = appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup, personal))
 	// Space contexts return before the direction snapshot adds its rulebooks.
 	if seat, _ := s.activeSupervisor(ctx, session); seat.IsSpace() {
 		snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))

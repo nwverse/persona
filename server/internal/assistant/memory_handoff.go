@@ -7,12 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
-	if s.memoryEntrySrc() == nil && s.memoryExtension == nil || s.visitorTodo(ctx, t.TodoID) != "" { // a visitor's Agent gets none
+	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && !s.workerMemoryEnabled(ctx) || s.visitorTodo(ctx, t.TodoID) != "" { // a visitor's Agent gets none
 		return assembled{}
 	}
 	personal := machine != "" && machine == s.settings(ctx).MachineID
@@ -42,21 +43,44 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
-	ext := s.memoryExtensionEntries(ctx, personal)
-	if memoryapp.SceneConfigured(s.memoryExtension) {
-		ext = s.sceneBatch(ctx, f.Scene, false, ext, personal)
+	var ext memoryExtensionBatch
+	if personal && memoryapp.SceneConfigured(s.memoryExtension) {
+		ext = s.cachedExtensionMemoryBatch(ctx)
+		if primary, ok := s.ext.(interface{ PrimaryMemoryConfigured() bool }); !ok || !primary.PrimaryMemoryConfigured() {
+			ext = s.sceneBatch(ctx, f.Scene, false, ext)
+		}
+	} else {
+		ext = s.memoryExtensionEntries(ctx, personal)
 	}
 	all, info := s.memorySources(ctx, entries, ext, f)
-	if len(all) == 0 {
-		return assembled{}
+	var a assembled
+	if rulesOn {
+		f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
+		a = assembleHandoffChannels(all, f, info, ext)
+	} else if len(all) > 0 {
+		a = assembleEntries(all, f, info)
 	}
-	if !rulesOn {
-		a := assembleEntries(all, f, info)
-		a.project = t.Project
-		return a
+	if personal && !f.Scene.InSpace() && s.workerMemoryEnabled(ctx) {
+		authorize := func(ctx context.Context) bool {
+			origin := cmp.Or(t.Origin, t.Supervisor)
+			if origin == "" || t.InboxItem != "" || !s.workerMemoryEnabled(ctx) || !s.agentKnowledgeDestination(ctx, machine) || !s.canReadPersonalMemory(ctx, machine, origin) || s.visitorTodo(ctx, t.TodoID) != "" {
+				return false
+			}
+			if denied, known := s.notOwnerSession(ctx, machine, origin); !known || denied {
+				return false
+			}
+			if t.TodoID != "" {
+				todo, ok := s.todoNow(t.TodoID)
+				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || todo.Project != "" && todo.Project != project {
+					return false
+				}
+			}
+			space, known := s.conversationSpace(ctx, origin)
+			return known && space == "" && (t.OwnerStarted || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
+		}
+		shared := kbtools.NewWithSync(kbToolsHost{s}, s.ext).HandoffFacts(ctx, f.Query, project, f.MemoryLang, authorize)
+		a.Entries = memoryapp.MergeHandoff(a.Entries, shared)
 	}
-	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	a := assembleHandoffChannels(all, f, info, ext)
 	a.project = t.Project
 	return a
 }

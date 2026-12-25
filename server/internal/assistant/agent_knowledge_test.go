@@ -153,6 +153,12 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 				s.todos.todos[task.ID].DoneAt = new(time.Now())
 				s.todos.mu.Unlock()
 			}
+			if tc.allow {
+				opening, _ := s.handOffMemoryContext(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: "example"}, "mac")
+				if !strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis") {
+					t.Fatal("unexpected opening", opening)
+				}
+			}
 			got := resultText(call(t, "mac", "worker", assistantwire.KBAgentSearch, map[string]string{"scope": "memory", "query": query}))
 			if strings.Contains(got, "memory_status") != tc.allow || strings.Contains(got, "Shared synthesis") != tc.allow || strings.Contains(got, "Private synthesis") {
 				t.Fatalf("source %+v: %s", tc, got)
