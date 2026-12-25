@@ -89,6 +89,8 @@ type SessionCaps struct {
 type SessionRow struct {
 	Agent               string       `json:"agent"`
 	AgentLabel          string       `json:"agent_label,omitempty"`
+	Asks                string       `json:"asks,omitempty"`
+	AsksRead            bool         `json:"asks_read,omitempty"`
 	BypassAvailable     bool         `json:"bypass_available,omitempty"`
 	Capabilities        *SessionCaps `json:"capabilities,omitempty"`
 	CodexThread         string       `json:"codex_thread,omitempty"`
@@ -103,10 +105,12 @@ type SessionRow struct {
 	ParentSpaceID       SpaceID      `json:"parent_space_id,omitempty"`
 	PermissionMode      string       `json:"permission_mode,omitempty"`
 	Queued              []string     `json:"queued,omitempty"`
+	QuietEnd            bool         `json:"quiet_end,omitempty"`
 	Rev                 int64        `json:"rev"`
 	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
 	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
 	RuntimeReadAt       time.Time    `json:"runtime_read_at,omitzero"`
+	SaidAt              time.Time    `json:"said_at,omitzero"`
 	SessionID           SessionID    `json:"session_id"`
 	SpaceID             SpaceID      `json:"space_id"`
 	SpaceName           string       `json:"space_name"`
