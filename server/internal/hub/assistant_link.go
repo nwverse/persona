@@ -56,15 +56,12 @@ type assistantState struct {
 	// toolsFresh: tools were asked for since it last connected (another manager's are asked when needed).
 	toolsFresh bool
 
-	helloMu   sync.Mutex
-	lastHello string      // the hello answer it last got (manager.hello, manager.updated), as JSON
-	updating  atomic.Bool // a manager.updated check is on its way
+	helloMu       sync.Mutex
+	lastHello     string      // the hello answer it last got (manager.hello, manager.updated), as JSON
+	updating      atomic.Bool // a manager.updated check is on its way
+	skipTaskDelay atomic.Bool // tests: settle tasks immediately for this hub's assistant
 
 }
-
-// taskSettleDelay is how long the assistant lets a task's agents stay still before the task counts as done: the
-// delay of the hub's own finished push (tests shorten it).
-var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() }
 
 // authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
 func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
@@ -79,6 +76,13 @@ func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, 
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
+			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
+				p := principalOf(r.Context())
+				return p.Role, userDeviceWrite(p)
+			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
+			continue
+		}
 		if httpauth.PTCRouteAllowed(pattern) { // an integration route: a ptc_ principal, to the manager that vouched for it
 			api.HandleFunc(pattern, httpauth.PTCOnly(func(r *http.Request) (string, bool) { p := principalOf(r.Context()); return p.Manager, p.ptc != nil }, h.forwardHTTP))
 			continue
@@ -353,9 +357,11 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
 	out.Assistant.Machines = h.machineIDs()
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
-	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
+	if !h.assistant.skipTaskDelay.Load() {
+		out.DoneDelayMS = h.cfg.Notify.doneDelay().Milliseconds()
+	}
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
-	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(),
+	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: out.DoneDelayMS,
 		LongTurnMS: h.cfg.Notify.longTurn().Milliseconds(), BackgroundHoldMS: h.cfg.Notify.backgroundHold().Milliseconds()}
 	out.Models = h.hubModels() // the launchers hub.json's machines add (assistant_models.go)
 	return out

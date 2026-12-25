@@ -19,10 +19,12 @@ import (
 // waiting longer proves nothing. The supervisor then gets it, once, and is told to look before passing it on.
 const (
 	// The HandbackReason of an answer handed over because nobody could say it arrived, of one a stopped Agent keeps
-	// queued and does not take by itself, and of one its runtime holds for review because it may have arrived.
+	// queued and does not take by itself, of one its runtime holds for review because it may have arrived, and of one
+	// that left with the start of a new Agent, which may run without anybody knowing.
 	handbackUnconfirmed = "unconfirmed"
 	handbackParked      = "parked"
 	handbackHeld        = "held"
+	handbackSuccessor   = "successor"
 	// confirmAtRest is how long an Agent that is not busy has to show the answer.
 	confirmAtRest = 30 * time.Minute
 	// confirmMost is how long any Agent has.
@@ -61,6 +63,7 @@ var handoffTexts = map[string]string{
 	handbackUnconfirmed: "assistant-reports.decision_not_confirmed",
 	handbackParked:      "assistant-reports.decision_parked",
 	handbackHeld:        "assistant-reports.decision_held",
+	handbackSuccessor:   "assistant-reports.decision_with_new_agent",
 }
 
 type unconfirmedAnswer struct {
@@ -159,12 +162,18 @@ func (r *decisionAnswerReceipt) Overdue(rows []proto.Session, now time.Time, lan
 	next := *r
 	wait, reason, why := r.Wait.see(r.RelayText, r.ProbeID, row, found, r.ProbeMachine != "" && len(rows) > 0, now)
 	if next.Wait = wait; reason != "" {
-		if r.neverSent() {
+		switch {
+		case r.neverSent():
 			reason, why = supervisorHandoff, neverSentText
-		} else {
+		case r.WithSuccessor:
+			reason, why = handbackSuccessor, "assistant-reports.answer_start_unheard"
+		default:
 			next.TemporaryLinkedAt = time.Time{} // the Agent may be at work on it: it keeps the task
 		}
 		next.LastError = i18n.T(lang, why)
+		if r.WithSuccessor {
+			next.LastError = r.SuccessorRuntime + ": " + cmp.Or(r.LastError, next.LastError) // which engine, and what its start ended with
+		}
 		return true, (decisionProbe{receipt: r, persist: persist}).handback(next, reason)
 	}
 	if next.Wait == r.Wait {

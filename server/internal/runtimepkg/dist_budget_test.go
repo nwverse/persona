@@ -852,11 +852,9 @@ func TestDistBudget(t *testing.T) {
 	// setup-failure rollback, and definite non-delivery channel_mismatch receipts (`integrations/antigravity/{src,lib}/pool.js`,
 	// `lib/runtime.js`, #36259) adds 420 B packed over main at ff58105f3e (570,029 B -> 570,449 B, measured on
 	// Linux with Go 1.27.3).
-	// Retiring the temporary supervision model chain (#40944; #41268 PR 7) removes the Antigravity and OpenCode
-	// borrowed-model switch/restore, dirty-state and BORROWED_MODEL_CONTEXT machinery: main measures 566,409 B at
-	// 27b49f4d382, and this change measures 560,597 B on Linux with Go 1.27.3, a net 5,812 B decrease, so the
-	// ceiling drops to the measured size.
-	const budget = 560_597
+	// The parts are zstd instead of gzip (#41626): 566,409 B at 005e33a6db become 520,321 B. Lower the ceiling to 535,000 B,
+	// which leaves about 14 KB, so that a fix of a few hundred bytes needs no other change first. It only goes down.
+	const budget = 535_000
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

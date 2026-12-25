@@ -113,11 +113,42 @@ type healthTellPorts struct {
 	UserSpoke         func(ctx context.Context, ref assistantwire.SessionRef)
 }
 
-// NewHealthTell constructs Tell Health on the root's narrow ports and its claimed-tool surface.
+// NewHealthTell constructs Tell Health on the root's narrow ports and its claimed-tool surface. Required platform,
+// claim, delivery, and Health-disabled gate ports are verified at construction time so none can be silently dropped.
 func NewHealthTell(base platform.Base, routes platform.Routes, claim healthtell.ClaimHost, p HealthTellPorts) *healthtell.Component {
-	c := healthtell.New(healthTellHost{Base: base, Routes: routes, healthTellPorts: p})
+	requireHealthTellPorts(base, routes, claim, p)
+	c := healthtell.New(
+		healthTellHost{Base: base, Routes: routes, healthTellPorts: p},
+		healthtell.WithHealthDisabled(p.HealthDisabled),
+	)
 	c.SetClaimHost(claim)
 	return c
+}
+
+func requireHealthTellPorts(base platform.Base, routes platform.Routes, claim healthtell.ClaimHost, p HealthTellPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"ClaimHost", claim != nil},
+		{"AnswerOnly", p.AnswerOnly != nil},
+		{"ClaudeHealthStart", p.ClaudeHealthStart != nil},
+		{"HealthDisabled", p.HealthDisabled != nil},
+		{"MachineID", p.MachineID != nil},
+		{"NoteReportTurn", p.NoteReportTurn != nil},
+		{"SendText", p.SendText != nil},
+		{"SendUnknown", p.SendUnknown != nil},
+		{"StartUserSignedIn", p.StartUserSignedIn != nil},
+		{"TrainingChatOpen", p.TrainingChatOpen != nil},
+		{"UserSpoke", p.UserSpoke != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewHealthTell: missing required port " + check.name)
+		}
+	}
 }
 
 type healthTellHost struct {
@@ -126,11 +157,12 @@ type healthTellHost struct {
 	healthTellPorts
 }
 
+var _ healthtell.Host = healthTellHost{}
+
 func (h healthTellHost) AnswerOnly(r *http.Request) bool { return h.healthTellPorts.AnswerOnly(r) }
 func (h healthTellHost) ClaudeHealthStart(ctx context.Context, machine string) bool {
 	return h.healthTellPorts.ClaudeHealthStart(ctx, machine)
 }
-func (h healthTellHost) HealthDisabled() bool { return h.healthTellPorts.HealthDisabled() }
 func (h healthTellHost) MachineID(ctx context.Context) string {
 	return h.healthTellPorts.MachineID(ctx)
 }

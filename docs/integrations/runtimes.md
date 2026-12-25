@@ -44,8 +44,9 @@ that provider A2A tools for its own session and should stay in its MCP environme
 
 A runtime that runs each session in a process of its own, and does not isolate a
 visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
-process, and puts the answer in front of the program and its arguments. It is
-always a list: empty for a session that is not a visitor's, and on systems other
+process, and puts the answer in front of the program and its arguments. It waits
+until the node has answered `hello`, and rejects when the node cannot say: do not
+start the program then. The answer is always a list: empty for a session that is not a visitor's, and on systems other
 than Linux. There it is `personad visitor-run <session> --`: whatever leaves the
 program stays that session's for as long as it runs
 (`server/internal/node/nodekit/visitor_left.go`).
@@ -503,8 +504,10 @@ To avoid going to the computer and clicking every time, the plugin is split into
 - **Package**: a set of files and their hash (sorted by path, one `path\0sha256 of content\n` per file, then a sha256 over the whole). Which files belong to a package is listed twice, in Go
   (`Packages` in `server/internal/runtimepkg`) and JS (`PACKAGES` in `runtime-sdk/lib/package.js`), and the two must match
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
-  (gzipped, a directory several packages share stored once; a package is unpacked the first time node needs it)
+  (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
+  The compressed form never leaves the program that carries it. A part is named `<directory>-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
+  it looks for that name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
   (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
@@ -638,9 +641,10 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 
 ### Visitor sessions
 
-A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
-conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
-visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+A private-chat visitor's session can run on Hermes, Kiro and OpenCode (`proto.RuntimeTakesSessionID`): Agents on Hermes
+and Kiro, conversations on Kiro and OpenCode. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` (for OpenCode
+`visitor_opencode_v1`; `proto.VisitorRuntimeCapability`) refuses a
 start that would go to another runtime, or to one the start does not name (`visitor_unsupported`, nothing started), and saves the visitor mark and the process the session will run in before it
 asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
 The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
@@ -654,7 +658,9 @@ These runtimes run each session in a process of its own and tell the node which:
 and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
 session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
 was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
-gets Persona's tools only when it names that session.
+gets Persona's tools only when it names that session. On OpenCode the owner's Agents share a process that is not told. A
+visitor's conversation there runs in its own process or not at all, so while that process is known, what else runs below
+the companion keeps its tools ([opencode.md](opencode.md)).
 
 On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
 refused there (`visitor_system_unsupported`). The visitor is told why in their language.

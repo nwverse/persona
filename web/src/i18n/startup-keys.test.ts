@@ -348,7 +348,7 @@ describe("startupMatcher", () => {
     for (const key of ["start_cause_", "handoff_wake_"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(true);
     }
-    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {
+    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_inherited", "dispatch_reason_first", "review_title"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(false);
     }
   });
