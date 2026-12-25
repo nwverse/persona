@@ -1,8 +1,10 @@
 package tuisubmit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -80,4 +82,39 @@ func (s *Submitter) skipStopped(line []byte) bool {
 	}
 	s.undelivered(ErrInputStopped, 1)
 	return true
+}
+
+// ForwardFallback hands the print process pending messages first, except those stopped before they reached it.
+func (s *Submitter) ForwardFallback(ctx context.Context, w io.WriteCloser, pending [][]byte, lines <-chan []byte) {
+	write := func(l []byte) error {
+		if s.skipStopped(l) {
+			return nil
+		}
+		ReleaseInput(s.file, l) // it tracks none
+		_, err := w.Write(l)
+		if err != nil {
+			_ = AcceptInput(s.file, l)
+		}
+		return err
+	}
+
+	defer w.Close()
+	for _, l := range pending {
+		if write(l) != nil {
+			return
+		}
+	}
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				return
+			}
+			if write(l) != nil {
+				return
+			}
+		case <-ctx.Done():
+			return // the node stops us: the group's signal reaches claude -p too
+		}
+	}
 }
