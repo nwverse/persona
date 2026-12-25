@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,16 +20,18 @@ func TestPlainListsEveryToolAsItIs(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
 	listed := filepath.Join(t.TempDir(), "listed")
 	t.Setenv("PERSONA_MCP_PLAIN", listed)
-	dial := dialNode
-	t.Cleanup(func() { dialNode = dial })
+	dial, timeout := dialNode, toolsListTimeout
+	t.Cleanup(func() { dialNode, toolsListTimeout = dial, timeout })
 	says := func() string { b, _ := os.ReadFile(listed); return string(b) }
 	if err := os.WriteFile(listed, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dialNode = func(context.Context, any) ([]byte, error) { return nil, errors.New("not yet") }
+	toolsListTimeout = 10 * time.Millisecond
 	if _, rerr := handle(t.Context(), "test", request{Method: "tools/list"}); rerr == nil || says() != "" {
 		t.Fatalf("no list, and it says %q", says())
 	}
+	toolsListTimeout = timeout
 	schema := json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`)
 	long := proto.TextResult(strings.Repeat("a line\n", 30_000), false)
 	var asked map[string]any
