@@ -252725,6 +252725,29 @@
       },
       "extractionState": "manual"
     },
+    "This chat can't be messaged from Persona": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat can't be messaged from Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このチャットにはPersonaからメッセージを送れません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法在 Persona 中向此会话发送消息"
+          }
+        }
+      }
+    },
     "This chat can't be deleted while it's working or waiting for a response.": {
       "localizations": {
         "en": {

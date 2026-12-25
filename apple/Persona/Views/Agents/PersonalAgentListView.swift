@@ -332,9 +332,9 @@ private struct PersonalAgentRow: View {
             }
             .padding(.leading, session.parentSessionKey == nil ? 0 : Theme.Space.l)
             .frame(maxWidth: session.bot == nil ? nil : .infinity, alignment: .leading) // so the time stands at the row's end
-            if session.bot == nil { Spacer(minLength: Theme.Space.s) }
-            if !session.canSend, needsYou == 0 {
-                ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
+            if session.bot == nil { // a bot's line says it when its computer can't be reached
+                Spacer(minLength: Theme.Space.s)
+                if !session.canSend { ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary) }
             }
             if needsYou > 0 || session.unreadCount > 0 {
                 CountBadge(count: needsYou > 0 ? needsYou : session.unreadCount,

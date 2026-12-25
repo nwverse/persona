@@ -114,7 +114,9 @@ struct PersonalAgentSessionView: View {
     @ViewBuilder private var composer: some View {
         VStack(spacing: Theme.Space.xs) {
             if !session.canSend {
-                Text("You can't send messages to this session from Persona. Reply on the Lark gateway's web page.")
+                // An Orca bot is on no page of the Lark gateway's.
+                Text(session.bot == nil ? String(localized: "You can't send messages to this session from Persona. Reply on the Lark gateway's web page.")
+                    : String(localized: "This chat can't be messaged from Persona"))
                     .font(Theme.Font.caption).foregroundStyle(.secondary)
             }
             HStack(alignment: .bottom, spacing: Theme.Space.s) {
