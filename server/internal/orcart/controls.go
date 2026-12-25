@@ -11,7 +11,7 @@ import (
 )
 
 // A chat's controls beyond sending (#17046): its name (agentSession.rename), going back to before one of the user's
-// messages (agentSession.rewind), and its unread mark (agentSession.acknowledgeAttention). Each is a capability of
+// messages (agentSession.rewind), and its notifications (agentSession.acknowledgeAttention). Each is a capability of
 // status.get that an older Orca does not have. Checked on Orca 1.4.277 (docs/integrations/orca.md "Structured
 // sessions").
 
@@ -104,8 +104,7 @@ func RewindRefusal(err error) string {
 	return reason
 }
 
-// Seen is agentSession.acknowledgeAttention: the chat was seen up to sequence seq of its journal's epoch, so Orca
-// clears its unread mark.
+// Seen acknowledges notifications through a journal cursor. Conversation read marks use agentActivity.setRead.
 func (c *Client) Seen(ctx context.Context, sessionID, epoch string, seq int64) error {
 	return c.Call(ctx, CallTimeout, "agentSession.acknowledgeAttention", map[string]any{"sessionId": sessionID,
 		"observedCursor": HistoryCursor{Epoch: epoch, Sequence: seq}}, nil)

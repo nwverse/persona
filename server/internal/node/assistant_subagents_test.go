@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,7 +91,7 @@ func TestSpaceSystemDenyRules(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cwd, "trips"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rules := spaceSystemDenyRules(filepath.Join(cwd, "trips"))
+	rules := nodeassistant.SpaceSystemDenyRules(filepath.Join(cwd, "trips"))
 	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
 		want := "Edit(/" + filepath.ToSlash(filepath.Join(cwd, name)) + ")"
 		if !slices.Contains(rules, want) {
@@ -109,7 +110,7 @@ func TestSpaceSystemDenyRules(t *testing.T) {
 			t.Fatalf("ordinary user directories were denied: %q", rules)
 		}
 	}
-	if got := spaceSystemDenyRules(filepath.Join(home, ".persona", "assistant")); len(got) != 0 {
+	if got := nodeassistant.SpaceSystemDenyRules(filepath.Join(home, ".persona", "assistant")); len(got) != 0 {
 		t.Fatalf("main assistant directory got Space rules: %q", got)
 	}
 
@@ -132,7 +133,7 @@ func TestSpaceGuardStopsAtMainAndFollowsSymlink(t *testing.T) {
 	if err := os.MkdirAll(mainDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if rules := spaceSystemDenyRules(mainDir); len(rules) != 0 {
+	if rules := nodeassistant.SpaceSystemDenyRules(mainDir); len(rules) != 0 {
 		t.Fatalf("main assistant climbed into an ancestor .space: %q", rules)
 	}
 
@@ -153,7 +154,7 @@ func TestSpaceGuardStopsAtMainAndFollowsSymlink(t *testing.T) {
 	}
 	wantLink := "Edit(/" + filepath.ToSlash(filepath.Join(filepath.Clean(link), ".space")) + "/**)"
 	wantResolved := "Edit(/" + filepath.ToSlash(filepath.Join(resolved, ".space")) + "/**)"
-	rules := spaceSystemDenyRules(link)
+	rules := nodeassistant.SpaceSystemDenyRules(link)
 	for _, want := range []string{wantLink, wantResolved} {
 		if !slices.Contains(rules, want) {
 			t.Fatalf("symlinked Space rules %q miss %s", rules, want)

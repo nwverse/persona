@@ -734,6 +734,259 @@ test('U2: stale open snapshots with reordered keys never resurrect settled cards
   }
 });
 
+test('U2: outcome-only settlement metadata keeps settled cards fenced against delayed stale open snapshots', () => {
+  // InteractionRecord (server/internal/db/interactions.go) and the history wire serialize outcome-only
+  // settlement metadata beside the interaction payload: status, resolution, resolved_at, ended_by,
+  // answered_via, reanswerable and the flat answered_by. A delayed stale open snapshot of the same
+  // occurrence and revision that omits or alters any of them must still hit the settled-card guard.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const rawOpen = {
+      id: 'ix-outcome', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash', summary: 'Check status',
+      tool_input: { command: 'git status' },
+    };
+    const answeredVia = {
+      kind: 'device', device_id: 'dev-1', device: 'Phone', platform: 'harmonyos', role: 'full', owner: true,
+    };
+    const metadata = {
+      resolved_at: '2026-12-01T00:05:00Z',
+      ended_by: 'device',
+      answered_via: answeredVia,
+      reanswerable: true,
+      answered_by: 'assistant',
+      resolution: { answers: { 'Check status': 'yes' }, answered_by: 'assistant', reason: 'ok' },
+    };
+    const altered = {
+      resolved_at: '2026-12-02T00:00:00Z',
+      ended_by: 'assistant',
+      answered_via: { kind: 'channel', channel: 'lark' },
+      reanswerable: false,
+      answered_by: 'device',
+      resolution: { allow: true },
+    };
+
+    for (const field of Object.keys(metadata)) {
+      replace({ ...rawOpen, status: 'expired', [field]: metadata[field] });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a settled snapshot carrying ' + field + ' starts settled');
+      replace(rawOpen);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a delayed stale open snapshot omitting ' + field + ' never resurrects the card');
+      assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+        'omitting ' + field + ' keeps the card out of the pending stack');
+      assert.equal(model.decision, undefined, 'omitting ' + field + ' leaves no blocking decision');
+      replace({ ...rawOpen, [field]: altered[field] });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+        'a delayed stale open snapshot altering ' + field + ' never resurrects the card');
+      assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), [],
+        'altering ' + field + ' keeps the card out of the pending stack');
+    }
+
+    replace({ ...rawOpen, status: 'expired', ...metadata });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace(rawOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'omitting every outcome-only settlement field keeps the settled card fenced');
+    assert.equal(model.decision, undefined, 'the fenced card is not actionable');
+    replace({ ...rawOpen, ...altered });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'],
+      'altering every outcome-only settlement field keeps the settled card fenced');
+    assert.equal(model.decision, undefined, 'the altered stale card is not actionable');
+
+    for (const settled of ['resolved', 'closed', 'dismissed', 'expired', 'ended']) {
+      replace({ ...rawOpen, status: settled, ...metadata });
+      replace({ ...rawOpen });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card with outcome metadata refuses a stale open snapshot that omits it');
+      replace({ ...rawOpen, ...altered });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), [settled],
+        'a ' + settled + ' card with outcome metadata refuses a stale open snapshot that alters it');
+      assert.equal(model.decision, undefined, 'a ' + settled + ' card with outcome metadata stays non-blocking');
+    }
+
+    // A cancelled card with a recorded resolution keeps its settlement when the stale open snapshot drops
+    // both the resolution and the other outcome-only metadata.
+    const cancelledOpen = { ...rawOpen, id: 'ix-outcome-cancelled' };
+    replace({
+      ...cancelledOpen, status: 'cancelled', resolution: { cancel: true },
+      resolved_at: metadata.resolved_at, ended_by: 'expired', answered_via: answeredVia,
+      reanswerable: false, answered_by: 'device',
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled']);
+    replace(cancelledOpen);
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['cancelled'],
+      'a cancelled card with a recorded resolution stays settled when stale metadata disappears');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    assert.equal(model.decision, undefined);
+
+    // Nested InteractionRecord shapes: outcome-only metadata on the envelope and inside interaction.
+    const rawQuestion = {
+      id: 'ix-outcome-question', kind: 'question', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'ask_user',
+      questions: [{ header: 'Database', question: 'Which database?', options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }] }],
+    };
+    replace({ interaction: rawQuestion, status: 'resolved', ...metadata });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved']);
+    replace({ interaction: rawQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'envelope-level outcome metadata never resurrects a nested settled card');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    replace({ interaction: rawQuestion, ...altered });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'altered envelope-level outcome metadata never resurrects a nested settled card');
+
+    replace({
+      interaction: {
+        ...rawQuestion, id: 'ix-outcome-question-nested', status: 'resolved',
+        resolved_at: metadata.resolved_at, ended_by: metadata.ended_by, answered_via: answeredVia,
+        reanswerable: true, answered_by: 'assistant',
+        resolution: metadata.resolution,
+      },
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved']);
+    replace({ interaction: { ...rawQuestion, id: 'ix-outcome-question-nested' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'nested outcome metadata never resurrects a nested settled card');
+    assert.deepEqual(InteractionDecision.agentPendingCards(model.pendingDecisions), []);
+    replace({
+      interaction: {
+        ...rawQuestion, id: 'ix-outcome-question-nested', resolved_at: altered.resolved_at,
+        ended_by: altered.ended_by, answered_via: altered.answered_via, reanswerable: false,
+        answered_by: 'device', resolution: altered.resolution,
+      },
+    });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'],
+      'altered nested outcome metadata never resurrects a nested settled card');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('U2: outcome-only settlement metadata never masks real request content, occurrence or revision changes', () => {
+  // Excluding outcome-only settlement metadata must keep every request-identity/content field
+  // (prompt, options, body, details, reason, created_at, revision, id) strictly compared.
+  const model = pendingModelFixture();
+  try {
+    const replace = (raw) => model.replacePendingDecisions(
+      [raw], model.selected, model.target(), model.connectionGeneration(), model.scope(), 1
+    );
+    const metadata = {
+      resolved_at: '2026-12-01T00:05:00Z',
+      ended_by: 'device',
+      answered_via: { kind: 'device', device_id: 'dev-1', device: 'Phone', platform: 'harmonyos', role: 'full', owner: true },
+      reanswerable: true,
+      answered_by: 'assistant',
+      resolution: { answers: { 'Which database?': 'PostgreSQL' }, answered_by: 'assistant', reason: 'ok' },
+    };
+    const permissionOpen = {
+      id: 'ix-content', kind: 'permission', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'Bash', summary: 'Check status', reason: 'checks repository state',
+      tool_input: { command: 'git status' },
+    };
+    const settledPermission = { ...permissionOpen, status: 'expired', ...metadata };
+    const expectReopen = (nextRaw, label, assertRequest) => {
+      replace(settledPermission);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired'], label + ': settled baseline');
+      replace(nextRaw);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'], label + ': reopens the card');
+      assert.ok(InteractionDecision.agentPendingCards(model.pendingDecisions).some((card) => card.id === model.pendingDecisions[0].id),
+        label + ': returns to the pending stack');
+      if (assertRequest) assertRequest(model.pendingDecisions[0]);
+    };
+
+    expectReopen({ ...permissionOpen, summary: 'Delete build output' }, 'changed summary',
+      (card) => assert.equal(card.prompt, 'Delete build output'));
+    expectReopen({ ...permissionOpen, tool_input: { command: 'rm -rf build' } }, 'changed tool_input',
+      (card) => assert.ok(card.raw.includes('rm -rf build')));
+    expectReopen({ ...permissionOpen, reason: 'different agent reason' }, 'changed request reason',
+      (card) => assert.ok(card.raw.includes('different agent reason')));
+    expectReopen({ ...permissionOpen, created_at: '2026-12-01T00:00:01Z' }, 'changed occurrence created_at',
+      (card) => assert.ok(card.raw.includes('2026-12-01T00:00:01Z')));
+    expectReopen({ ...permissionOpen, revision: 'rev-2' }, 'changed revision',
+      (card) => assert.equal(card.revision, 'rev-2'));
+    expectReopen({ ...permissionOpen, id: 'ix-content-new' }, 'new occurrence id',
+      (card) => assert.equal(card.id, 'ix-content-new'));
+
+    // A flat details.status stays a request-content difference rather than being stripped globally.
+    replace({ ...permissionOpen, id: 'ix-details-meta', status: 'expired', ...metadata, details: { status: 'before' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['expired']);
+    replace({ ...permissionOpen, id: 'ix-details-meta', details: { status: 'after' } });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'nested details.status remains request content');
+    assert.equal(model.decision?.id, 'ix-details-meta');
+
+    const questionOpen = {
+      id: 'ix-question-content', kind: 'question', machine_id: 'machine-one', session_id: 'chat-one',
+      created_at: '2026-12-01T00:00:00Z', tool_name: 'ask_user',
+      questions: [{ header: 'Database', question: 'Which database?', options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }] }],
+    };
+    const settledQuestion = { interaction: { ...questionOpen, status: 'resolved', ...metadata }, status: 'resolved' };
+    const expectQuestionReopen = (interaction, label) => {
+      replace(settledQuestion);
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['resolved'], label + ': settled baseline');
+      replace({ interaction });
+      assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'], label + ': reopens the card');
+      assert.ok(InteractionDecision.agentPendingCards(model.pendingDecisions).some((card) => card.id === interaction.id),
+        label + ': returns to the pending stack');
+    };
+
+    const changedQuestion = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which storage engine?',
+        options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
+      }],
+    };
+    replace(settledQuestion);
+    replace({ interaction: changedQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'a changed question reopens the settled card');
+    assert.equal(model.pendingDecisions[0].fields[0].title, 'Which storage engine?',
+      'the reopened card shows the changed question');
+
+    const changedOptions = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which database?',
+        options: [{ label: 'MySQL' }, { label: 'SQLite' }],
+      }],
+    };
+    replace(settledQuestion);
+    replace({ interaction: changedOptions });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'changed options reopen the settled card');
+    assert.deepEqual(model.pendingDecisions[0].fields[0].choices, ['MySQL', 'SQLite'],
+      'the reopened card shows the changed options');
+
+    const changedHeader = {
+      ...questionOpen,
+      questions: [{ ...questionOpen.questions[0], header: 'Storage' }],
+    };
+    expectQuestionReopen(changedHeader, 'changed question header');
+
+    const reorderedOptions = {
+      ...questionOpen,
+      questions: [{
+        header: 'Database', question: 'Which database?',
+        options: [{ label: 'SQLite' }, { label: 'PostgreSQL' }],
+      }],
+    };
+    expectQuestionReopen(reorderedOptions, 'reordered options');
+
+    // Envelope metadata must not mask a changed nested request either.
+    replace({ interaction: questionOpen, status: 'resolved', ...metadata });
+    replace({ interaction: changedQuestion });
+    assert.deepEqual(model.pendingDecisions.map((card) => card.status), ['open'],
+      'envelope outcome metadata never masks a changed nested request payload');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
 test('U2: authoritative server relist reopens a same-occurrence non-resumable cancelled card', () => {
   // server/internal/db/interactions.go InsertInteraction allows a non-resumable occurrence cancelled by
   // startup cleanup (status cancelled with no owner resolution) to be listed as open again under the same

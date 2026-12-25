@@ -1221,6 +1221,8 @@ if [ "$ALL" -eq 0 ]; then
     _re=""
     case "$f" in
       spec/fixtures/*) _re='spec/fixtures|"spec", *"fixtures"' ;;
+      # A formal model's folder, which its Go tests name in pieces: "spec", "formal", "jobrunner", "traces".
+      spec/formal/*/*) _m=${f#spec/formal/}; _m=${_m%%/*}; _re="spec/formal/$_m|\"formal\", *\"$_m\"" ;;
       # Each schema family (extension, wire, configuration, ...): internal/configuration reads schema/configuration.
       schema/*/*) _s=${f#schema/}; _s=${_s%%/*}; _re="schema/$_s|\"schema\", *\"$_s\"" ;;
       integrations/*/*) _re='integrations/|"integrations"' ;;

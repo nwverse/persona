@@ -948,6 +948,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["enforce_readonly"] = true
 	}
 	if t.BoundaryConstraints.Active() {
+		if err := s.requireNodeBoundary(m, t.BoundaryConstraints); err != nil {
+			return "", "", err
+		}
 		params[proto.ParamBoundaryConstraints] = t.BoundaryConstraints.Clone()
 	}
 	deferredImages, _ := params["images"].([]proto.Image)

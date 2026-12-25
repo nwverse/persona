@@ -195,6 +195,20 @@ func subtleEqualHex(text string, digest [32]byte) bool {
 	return expected == digest
 }
 
+func healthSourceManifestEmpty(manifest db.HealthMigrationSourceManifest) bool {
+	if manifest.TotalRows != 0 || manifest.Settings.Rows != 0 || manifest.Settings.WaterPending {
+		return false
+	}
+	// Assistant task and run records are source data even though they live outside Health's own tables. A nonempty
+	// host pointer means the legacy dataset has workout evidence that must be migrated and backed up.
+	for _, key := range []string{"assistant.tasks", "assistant.runs"} {
+		if strings.TrimSpace(manifest.HostPointers[key]) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func migrationReportCheck(r *MigrationPreflightReport, id string, passed bool) {
 	r.Checks = append(r.Checks, MigrationCheck{ID: id, Passed: passed})
 	if !passed {
@@ -264,6 +278,10 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 	}
 	report.SourceDigest = hex.EncodeToString(source.Digest[:])
 	report.SourceRows = source.Manifest.TotalRows
+	// A new user can legitimately own no legacy Health records or settings. There is no source dataset to restore,
+	// so the protected-backup gate must not force a fabricated backup or fake twelve-table history. Any row, setting
+	// or pending watermark keeps the recoverable-backup requirement.
+	report.EmptySource = healthSourceManifestEmpty(source.Manifest)
 	facts, err := s.cfg.store.HealthLegacyPreflight(ctx, installation.Target.StorageKey)
 	if err != nil {
 		return report, err
@@ -273,8 +291,9 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 	report.UnknownTells = facts.UnknownTellStatuses
 	report.HeldArchiveReconcile = facts.HeldArchiveReconcile
 	report.ActiveTargetSpaces = facts.ActiveTargetSpaces
-	migrationReportCheck(&report, "recoverable_protected_backup", in.Backup.ID != "" && in.Backup.Digest != "" &&
+	backupReady := report.EmptySource || (in.Backup.ID != "" && in.Backup.Digest != "" &&
 		in.Backup.Verified && in.Backup.Protected)
+	migrationReportCheck(&report, "recoverable_protected_backup", backupReady)
 	required := facts.SourceRelationBytes*3 + 64<<20
 	if required < facts.SourceRelationBytes { // overflow
 		required = 1<<62 - 1
@@ -500,11 +519,18 @@ func (s *MigrationService) convertPlan(ctx context.Context, run *db.HealthMigrat
 
 // Import converts the frozen source and commits globally ordered bounded batches. Each batch is atomic with its head
 // accounting and checkpoint; repeating an already committed batch is safe after a lost response.
-func (s *MigrationService) Import(ctx context.Context, migrationID string) error {
+func (s *MigrationService) Import(ctx context.Context, migrationID string) (err error) {
 	run, err := s.cfg.store.HealthMigrationRun(ctx, migrationID)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		// A batch pause intentionally keeps the converter warm for the next Import. Every failure and completed import
+		// releases the process; the composition adapter also clears a process after a canceled/failed RPC.
+		if !errors.Is(err, ErrMigrationPaused) {
+			s.closeConverter()
+		}
+	}()
 	plan, digest, manifest, err := s.convertPlan(ctx, run)
 	if err != nil {
 		return err
@@ -583,6 +609,7 @@ var migrationVerificationDomains = map[string]string{
 
 // Verify independently reads the committed target and compares normalized facts with the frozen-source conversion.
 func (s *MigrationService) Verify(ctx context.Context, migrationID string) (*db.HealthMigrationVerificationReadback, error) {
+	defer s.closeConverter()
 	run, err := s.cfg.store.HealthMigrationRun(ctx, migrationID)
 	if err != nil {
 		return nil, err
@@ -621,6 +648,7 @@ func (s *MigrationService) Verify(ctx context.Context, migrationID string) (*db.
 // Claim atomically flips ownership and then starts the exact trusted runtime outside the database transaction. A
 // startup failure after commit leaves CLAIMED intact; it never restores LEGACY or attempts reverse sync.
 func (s *MigrationService) Claim(ctx context.Context, migrationID string, verificationDigest [32]byte) (db.HealthAuthority, error) {
+	defer s.closeConverter()
 	if err := s.requireTrigger(); err != nil {
 		return db.HealthAuthority{}, err
 	}
@@ -650,10 +678,97 @@ func (s *MigrationService) Claim(ctx context.Context, migrationID string, verifi
 	return authority, nil
 }
 
+// Resume validates the durable interrupted attempt against the current authority and installation before the owner
+// API continues Import -> Verify -> Claim. It never accepts a different epoch, target, manager or installation.
+func (s *MigrationService) Resume(ctx context.Context, migrationID string) (*db.HealthMigrationRun, error) {
+	if err := s.requireTrigger(); err != nil {
+		return nil, err
+	}
+	authority, err := s.cfg.store.HealthAuthoritySnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if authority.State != db.HealthAuthorityFrozen {
+		return nil, fmt.Errorf("%w: authority is %s", ErrMigrationConfirmation, authority.State)
+	}
+	run, err := s.CurrentRun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("%w: no durable migration run exists", ErrMigrationConfirmation)
+	}
+	if migrationID != "" && migrationID != run.MigrationID {
+		return nil, fmt.Errorf("%w: migration id mismatch", db.ErrHealthMigrationConflict)
+	}
+	if run.ManagerID != s.cfg.managerID || run.Epoch != authority.Epoch {
+		return nil, fmt.Errorf("%w: manager or epoch changed", db.ErrHealthMigrationConflict)
+	}
+	switch run.Phase {
+	case db.HealthMigrationFrozen, db.HealthMigrationImporting, db.HealthMigrationVerified:
+	default:
+		return nil, fmt.Errorf("%w: phase %s cannot resume", db.ErrHealthMigrationConflict, run.Phase)
+	}
+	if err := s.validateResumeInstallation(ctx, authority, run); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
+func (s *MigrationService) validateResumeInstallation(ctx context.Context, authority db.HealthAuthority,
+	run *db.HealthMigrationRun) error {
+	if s.cfg.installations == nil {
+		return errors.New("health migration installation inspector is unavailable")
+	}
+	installation, err := s.cfg.installations.InspectHealthMigrationTarget(ctx)
+	if err != nil {
+		return err
+	}
+	if !healthInstallationReady(installation) {
+		return fmt.Errorf("%w: installation is not ready", db.ErrHealthMigrationConflict)
+	}
+	target := run.Target
+	current := installation.Target
+	if target.Extension != current.Extension || target.StorageKey != current.StorageKey ||
+		target.SpaceID != current.SpaceID || target.PluginID != current.PluginID ||
+		target.PublicID != current.PublicID || target.InstallationID != current.InstallationID ||
+		target.InstallationGeneration != current.InstallationGeneration ||
+		target.PackageDigest != current.PackageDigest || target.PackageVersion != current.PackageVersion ||
+		target.GrantDigest != current.GrantDigest ||
+		authority.Target.Extension != target.Extension || authority.Target.StorageKey != target.StorageKey ||
+		authority.Target.SpaceID != target.SpaceID ||
+		authority.Target.InstallationGeneration != target.InstallationGeneration ||
+		authority.Evidence.PackageDigest != target.PackageDigest {
+		return fmt.Errorf("%w: target or installation changed", db.ErrHealthMigrationConflict)
+	}
+	return nil
+}
+
+func healthInstallationReady(in db.HealthMigrationInstallation) bool {
+	target := in.Target
+	return in.Official && in.Signed && !in.Remote && in.Problem == "" &&
+		in.GrantsComplete && in.ContributionsComplete && in.ConverterSupported &&
+		target.Extension == ProviderID && target.StorageKey != "" && target.SpaceID != "" &&
+		target.InstallationGeneration > 0 && target.PackageDigest != ""
+}
+
+func (s *MigrationService) closeConverter() {
+	if s.cfg.converter != nil {
+		_ = s.cfg.converter.Close()
+	}
+}
+
 // Abort clears only the exact isolated migration space after a full target-digest proof and restores LEGACY atomically.
+// An empty migration id is the process-crash recovery path for a freeze that committed before BeginHealthMigration:
+// there is deliberately no run to prove or clear, so the authority row itself is rolled back after checking that no
+// checkpoint or active run owns it.
 func (s *MigrationService) Abort(ctx context.Context, migrationID string) (db.HealthMigrationRecoveryManifest, error) {
 	if err := s.requireTrigger(); err != nil {
 		return db.HealthMigrationRecoveryManifest{}, err
+	}
+	defer s.closeConverter()
+	if migrationID == "" {
+		return s.abortFrozenWithoutRun(ctx)
 	}
 	run, err := s.cfg.store.HealthMigrationRun(ctx, migrationID)
 	if err != nil {
@@ -671,8 +786,47 @@ func (s *MigrationService) Abort(ctx context.Context, migrationID string) (db.He
 	return manifest, nil
 }
 
+func (s *MigrationService) abortFrozenWithoutRun(ctx context.Context) (db.HealthMigrationRecoveryManifest, error) {
+	before, err := s.cfg.store.HealthAuthoritySnapshot(ctx)
+	if err != nil {
+		return db.HealthMigrationRecoveryManifest{}, err
+	}
+	if before.State != db.HealthAuthorityFrozen {
+		return db.HealthMigrationRecoveryManifest{}, fmt.Errorf("%w: authority is %s", ErrMigrationConfirmation, before.State)
+	}
+	run, err := s.CurrentRun(ctx)
+	if err != nil {
+		return db.HealthMigrationRecoveryManifest{}, err
+	}
+	if run != nil {
+		return db.HealthMigrationRecoveryManifest{}, fmt.Errorf("%w: migration run %s owns this freeze",
+			db.ErrHealthMigrationConflict, run.MigrationID)
+	}
+	authority, err := s.cfg.store.AbortHealthAuthority(ctx, before.Epoch)
+	if err != nil {
+		return db.HealthMigrationRecoveryManifest{}, err
+	}
+	manifest := db.HealthMigrationRecoveryManifest{
+		Epoch: authority.Epoch, AuthorityState: authority.State, Phase: db.HealthMigrationAborted,
+		SpaceID: before.Target.SpaceID, InstallationGeneration: before.Target.InstallationGeneration,
+		PackageVersion: before.Evidence.PackageVersion, PackageDigest: before.Evidence.PackageDigest,
+		Cleaned: true, AllowedDirections: []string{"legacy_authority_restored", "retry_preflight_after_fix"},
+	}
+	if s.cfg.drain != nil {
+		if err := s.cfg.drain.ResumeLegacyHealth(context.WithoutCancel(ctx)); err != nil {
+			return manifest, fmt.Errorf("health authority restored but legacy runtime resume failed: %w", err)
+		}
+	}
+	return manifest, nil
+}
+
 func (s *MigrationService) Recovery(ctx context.Context, migrationID string) (db.HealthMigrationRecoveryManifest, error) {
 	return s.cfg.store.HealthMigrationRecovery(ctx, migrationID)
+}
+
+// CurrentRun exposes the durable active or interrupted run for owner diagnostics and recovery.
+func (s *MigrationService) CurrentRun(ctx context.Context) (*db.HealthMigrationRun, error) {
+	return s.cfg.store.CurrentHealthMigrationRun(ctx)
 }
 
 func migrationErrorClass(err error) string {
