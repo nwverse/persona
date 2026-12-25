@@ -169,7 +169,7 @@ func (b *tuiBridge) submitter() *tuisubmit.Submitter {
 		defer b.mu.Unlock()
 		return cmp.Or(path, b.path)
 	}
-	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).
+	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).Following(b.tr).
 		Telling(b.stderr, b.emitInputOutcomes, b.undelivered)
 }
 

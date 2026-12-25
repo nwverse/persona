@@ -3,7 +3,7 @@ import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCr
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
-import { EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
+import { clearEdgeAuthReloadLock, EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
 import { noteSignInRecovered } from "./sign-in-preservation";
 import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
@@ -692,7 +692,10 @@ function noteHubResponseRecovered(
   const { notModified = false, isJson = false, readFailed, allowHtmlResponse, owner, token, isAuthContextCurrent } = options;
   if (readFailed || allowHtmlResponse || !authMatches(owner, token, true, isAuthContextCurrent)) return;
   const fromHub = res.ok || notModified || isJson || Boolean(hubRequestId(res)) || hubAuthRejected(res);
-  if (fromHub) noteSignInRecovered();
+  if (fromHub) {
+    clearEdgeAuthReloadLock();
+    noteSignInRecovered();
+  }
 }
 
 function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {

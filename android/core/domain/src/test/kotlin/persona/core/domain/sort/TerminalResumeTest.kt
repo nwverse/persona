@@ -281,6 +281,45 @@ class TerminalResumeTest {
         assertNull(req3.effort)
     }
 
+    @Test fun pendingPermissionModeDecodesFromWireAndTakesPriorityOnResume() {
+        val decoded = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m","session_id":"s1","status":"offline","permission_mode":"bypassPermissions","pending_permission_mode":"default","capabilities":{"read":true,"terminal":true}}""",
+        )
+        assertEquals("bypassPermissions", decoded.permissionMode)
+        assertEquals("default", decoded.pendingPermissionMode)
+        assertEquals("default", stoppedResumeStartRequest(decoded).permissionMode)
+
+        val omitted = JsonCodec.decodeFromString<Session>("""{"machine_id":"m","session_id":"s1"}""")
+        assertNull(omitted.pendingPermissionMode)
+        val explicitNull = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m","session_id":"s1","pending_permission_mode":null}""",
+        )
+        assertNull(explicitNull.pendingPermissionMode)
+
+        // Explicit pending_permission_mode wins over both legacy bypassPending and stale effective permissionMode.
+        val pendingDowngradeWithStaleBypass = stopped().copy(
+            permissionMode = "bypassPermissions",
+            pendingPermissionMode = "  plan  ",
+            bypassPending = true,
+        )
+        assertEquals("plan", stoppedResumeStartRequest(pendingDowngradeWithStaleBypass).permissionMode)
+
+        // Blank pending_permission_mode falls back to legacy bypassPending, then effective permissionMode.
+        val blankPendingWithBypass = stopped().copy(
+            permissionMode = "default",
+            pendingPermissionMode = "   ",
+            bypassPending = true,
+        )
+        assertEquals("bypassPermissions", stoppedResumeStartRequest(blankPendingWithBypass).permissionMode)
+
+        val savedWithoutPending = stopped().copy(
+            permissionMode = "acceptEdits",
+            pendingPermissionMode = null,
+            bypassPending = false,
+        )
+        assertEquals("acceptEdits", stoppedResumeStartRequest(savedWithoutPending).permissionMode)
+    }
+
     @Test fun coordinatorDeduplicatesConcurrentResumesAndAllowsRetryAfterFailure() = runTest {
         val calls = AtomicInteger(0)
         val gate = CompletableDeferred<AgentStartResult>()
