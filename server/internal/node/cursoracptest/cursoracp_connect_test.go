@@ -101,8 +101,14 @@ func TestCursorACPConnectionAnnouncesTheLaunchers(t *testing.T) {
 	if assistant {
 		t.Fatal("Cursor can run the assistant before its bridge connected")
 	}
-	time.Sleep(200 * time.Millisecond) // the list's own refresh has been announced by now
-	before := len(announced())
+	// The list's own background refresh may still announce itself: count from where the announcements have settled.
+	before, since := len(announced()), time.Now()
+	waitUntil(t, 5*time.Second, "the list's own refresh to settle", func() bool {
+		if n := len(announced()); n != before {
+			before, since = n, time.Now()
+		}
+		return time.Since(since) >= 200*time.Millisecond
+	})
 
 	conn, err := net.Dial("unix", cfg.RuntimePath)
 	if err != nil {

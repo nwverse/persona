@@ -255,7 +255,7 @@ func TestCursorAssistantReadinessIsAnnounced(t *testing.T) {
 		}
 		before = c.launcherNotices()
 		c.mustCall("node.configure", map[string]any{"cursor_acp": on}, nil)
-		time.Sleep(50 * time.Millisecond)
+		// The node sends the event before it answers node.configure, and the harness reads both in that order.
 		if got := c.launcherNotices(); got != before {
 			t.Fatalf("an unchanged switch announced the launchers again (%d, was %d)", got, before)
 		}
