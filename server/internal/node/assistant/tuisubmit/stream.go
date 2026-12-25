@@ -191,6 +191,15 @@ func (t *Translator) Undeliverable(note string) []map[string]any {
 	return append(t.start(), t.end(note, true, "")...)
 }
 
+// Stopped ends the turn the node expects of a message that a Stop cancelled before it was typed. Nothing failed, so a turn
+// under way keeps its own outcome.
+func (t *Translator) Stopped() []map[string]any {
+	if t.busy {
+		return nil
+	}
+	return append(t.start(), t.end("Request interrupted by user", false, "")...)
+}
+
 func (t *Translator) Busy() bool { return t.busy }
 
 func (t *Translator) HasUndelivered() bool { return t.undelivered != "" }

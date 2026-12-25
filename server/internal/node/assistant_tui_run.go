@@ -191,7 +191,8 @@ func (b *tuiBridge) typeIn(ctx context.Context, text string) error {
 	return b.submit(ctx, text)
 }
 
-// undelivered tells the node that count messages never reached Claude Code, and why.
+// undelivered tells the node that count messages never reached Claude Code, and why. The receipt of one that a Stop
+// cancelled says so already: it is no failed turn.
 func (b *tuiBridge) undelivered(err error, count int) {
 	fmt.Fprintf(b.stderr, "assistant-tui: %d message(s) not submitted: %v\n", count, err)
 	note := "Interactive Claude Code did not get your message (" + err.Error() + "). Send it again."
@@ -200,6 +201,12 @@ func (b *tuiBridge) undelivered(err error, count int) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if errors.Is(err, tuisubmit.ErrInputStopped) {
+		for _, ev := range b.tr.Stopped() {
+			b.out.emit(ev)
+		}
+		return
+	}
 	for _, ev := range b.tr.Undeliverable(note) {
 		b.out.emit(ev)
 	}

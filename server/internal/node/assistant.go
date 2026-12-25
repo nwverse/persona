@@ -2217,18 +2217,21 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		} else if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
 			return "", externalAdapterError(ctx, ctx.Err())
 		}
-		// During cooldown the print process has no bridge to check Stop or report the cancellation.
-		if !p.tui && p.tuiNote != "" && in.recoverID != "" {
-			if stopped, err := tuisubmit.CancelPrintInput(ctx, n.tuiInputPath(id), in.recoverID, in.hubAt); stopped {
+		// Stop came first. A process started for this message, or one with no bridge to check it, does not get it.
+		if tracked := p.inputJournal != ""; in.recoverID != "" && (tracked || !p.tui && p.tuiNote != "") && tuisubmit.InputStopped(n.tuiInputPath(id), in.hubAt) {
+			previousStopAt = -1 // the conversation stays stopped
+			if fresh || !tracked {
+				err := tuisubmit.CancelInput(ctx, n.tuiInputPath(id), in.recoverID, in.hubAt, tracked)
 				if fresh {
 					n.stopAssistantProcess(id)
 				}
-				note := i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered")
+				if rewindBackupPath != "" { // the rewind waits for the next message
+					n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
+				}
 				if err != nil {
-					return "", refusal(notDelivered, note, nil)
+					return "", refusal(notDelivered, i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered"), nil)
 				}
 				n.scheduleTUIInputReports(id)
-				n.rememberAssistantExitError(id, note, notDelivered, p)
 				n.notifySessionsSoon()
 				return id, nil
 			}

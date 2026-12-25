@@ -71,24 +71,26 @@ func StopInputsAtHub(path string, local, hub time.Time) error {
 	return raiseInputMark(path+".stop", mark.Local)
 }
 
-// CancelPrintInput settles an owner message that would bypass the bridge on
-// a direct print start. Never put its text in the print process or replay queue.
-func CancelPrintInput(ctx context.Context, path, id string, hub time.Time) (bool, error) {
+// InputStopped says that a Stop came after the hub received an owner message the node is about to write.
+func InputStopped(path string, hub time.Time) bool {
+	return path != "" && inputStopped(path, tuiPendingInput{Sent: time.Now(), HubAt: hub})
+}
+
+// CancelInput settles a stopped owner message that no process gets. Its text goes nowhere. A bridge holds the journal
+// until it ends (held), and the recovery after it reports the message.
+func CancelInput(ctx context.Context, path, id string, hub time.Time, held bool) error {
 	at := time.Now()
-	if path == "" || !inputStopped(path, tuiPendingInput{Sent: at, HubAt: hub}) {
-		return false, nil
+	line, err := json.Marshal(map[string]any{"client_msg_id": id, "uuid": "stopped-" + at.UTC().Format(time.RFC3339Nano), "sent_at": at, "hub_input_at": hub})
+	if err != nil || held {
+		return errors.Join(err, AcceptInput(path, line))
 	}
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
-		return true, err
+		return err
 	}
 	defer j.Close()
-	line, err := json.Marshal(map[string]any{"client_msg_id": id, "uuid": "print-" + at.UTC().Format(time.RFC3339Nano), "sent_at": at, "hub_input_at": hub})
-	if err != nil {
-		return true, err
-	}
 	_, err = j.Settle([][]byte{line})
-	return true, err
+	return err
 }
 
 // skipStopped checks a tracked input before a fallback would bypass StageLine.

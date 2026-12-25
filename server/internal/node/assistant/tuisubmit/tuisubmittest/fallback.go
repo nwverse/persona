@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
@@ -70,8 +69,9 @@ func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtyp
 	}
 }
 
-// CheckStopBeforeWrite sends a delayed owner message through a real node after Stop.
-func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, call func(string, []byte) error, notice func() string, write func(io.WriteCloser) error) {
+// CheckStopBeforeWrite sends a delayed owner message through a real node after Stop. It is reported cancelled, starts no
+// turn and leaves the conversation stopped (wrong says what is not so). The next message goes in once.
+func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, call func(string, []byte) error, wrong func() string, write func(io.WriteCloser) error) {
 	t.Helper()
 	hub := time.Now().Add(5 * time.Second)
 	raw, _ := json.Marshal(map[string]any{"session_id": id, "interactive": true, "hub_input_at": hub})
@@ -84,46 +84,40 @@ func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, ca
 			t.Fatal(err)
 		}
 	}
+	send("delayed", hub.Add(-time.Second))
+	if data, err := os.ReadFile(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected print input %s, error %v", data, err)
+	}
+	if text := wrong(); text != "" {
+		t.Fatalf("after a cancelled message: %s", text)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) { // settled once the process is gone
+		if raw, _ := os.ReadFile(path); bytes.Contains(raw, []byte(`"status":"cancelled"`)) && bytes.Contains(raw, []byte(`"id":"delayed"`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("nothing reported the cancelled message")
+		}
+	}
+	send("fresh", hub.Add(time.Second))
 	if cooldown {
-		send("delayed", hub.Add(-time.Second))
-		if data, err := os.ReadFile(dest); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("unexpected print input %s, error %v", data, err)
-		}
-		if notice() == "" {
-			t.Fatal("missing non-delivery notice")
-		}
-		j, err := tuisubmit.OpenInputJournal(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lines, reports, err := j.Recover(t.Context())
-		j.Close()
-		if err != nil || len(lines) != 0 || len(reports) != 1 || reports[0].State != devicewire.ModelInputCancelled || reports[0].ClientMsgID != "delayed" {
-			t.Fatalf("unexpected recovery %q %v %v", lines, reports, err)
-		}
-		send("fresh", hub.Add(time.Second))
 		data, err := os.ReadFile(dest)
 		if err != nil || !bytes.Contains(data, []byte("fresh")) || bytes.Contains(data, []byte("delayed")) {
 			t.Fatalf("print input %q, error %v", data, err)
 		}
 		return
 	}
+	var buf bytes.Buffer
+	if err := write(orderWriter{&buf}); err != nil {
+		t.Fatal(err)
+	}
 	j, err := tuisubmit.OpenInputJournal(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer j.Close()
-	send("delayed", hub.Add(-time.Second))
-	var buf bytes.Buffer
-	if err := write(orderWriter{&buf}); err != nil {
-		t.Fatal(err)
-	}
-	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); send || !errors.Is(err, tuisubmit.ErrInputStopped) {
-		t.Fatalf("late write sent=%v err=%v", send, err)
-	}
-	_, out, err := j.Recover(t.Context())
-	if err != nil || len(out) != 1 || out[0].State != devicewire.ModelInputCancelled {
-		t.Fatalf("missing cancellation: %v %v", out, err)
+	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); !send || err != nil {
+		t.Fatalf("the message after Stop: sent=%v err=%v", send, err)
 	}
 }
 

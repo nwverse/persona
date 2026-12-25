@@ -618,6 +618,87 @@ func TestFallbackGetsThePrintModePWD(t *testing.T) {
 	}
 }
 
+// A message Stop cancelled fails no turn, idle or during one: only its receipt says so. A turn the model service failed
+// and a message that did not go in for another reason still fail theirs.
+func TestTUIStoppedInputFailsNoTurn(t *testing.T) {
+	const prompt, failed, over = `{"type":"user","message":{"content":"first"}}`,
+		`{"type":"assistant","isApiErrorMessage":true,"message":{"id":"m","content":[{"type":"text","text":"API Error: 500"}]}}`, `{"type":"system","subtype":"turn_duration"}`
+	for _, c := range []struct {
+		name  string
+		err   error
+		rows  []string
+		isErr bool
+	}{
+		{"stopped while idle", tuisubmit.ErrInputStopped, nil, false},
+		{"stopped during a turn", tuisubmit.ErrInputStopped, []string{prompt, over}, false},
+		{"stopped during a turn the model fails", tuisubmit.ErrInputStopped, []string{prompt, failed, over}, true},
+		{"not typed while idle", errors.New("the input box did not take a message"), nil, true},
+		{"not typed during a turn", errors.New("the input box did not take a message"), []string{prompt, over}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			b := &tuiBridge{out: &tuiOut{w: &out}, stderr: io.Discard, tr: tuisubmit.NewTranslator()}
+			emit := func(rows []string) {
+				for _, row := range rows {
+					for _, ev := range b.tr.Row([]byte(row)) {
+						b.out.emit(ev)
+					}
+				}
+			}
+			emit(c.rows[:min(1, len(c.rows))])
+			b.undelivered(c.err, 1)
+			emit(c.rows[min(1, len(c.rows)):])
+			n, _ := testNode(t)
+			p := &assistantProc{id: sidA, agent: "claude", busy: true}
+			n.readAssistant(p, bytes.NewReader(out.Bytes()))
+			if (p.turnError != "") != c.isErr || p.busy {
+				t.Fatalf("turn error %q, busy %v\n%s", p.turnError, p.busy, out.String())
+			}
+			if strings.Contains(out.String(), "API Error: 500") != (len(c.rows) == 3) {
+				t.Fatalf("the model's own failure is not the turn's:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// A stopped message that still finds a process goes to its bridge, which cancels it. It does not lift the Stop that has
+// yet to end that process.
+func TestTUIStoppedInputKeepsTheStop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("interactive Claude Code uses a Unix terminal")
+	}
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\n")
+	resetTUICooldown(t)
+	n := codexTestNode(t)
+	withFakeHub(t, n)
+	fakeTUIBridge(t, n)
+	execution := modelExecution{Interactive: true, OriginKnown: true}
+	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.stopAssistant(id)
+	resetTUICooldown(t)
+	p, hub := n.localSessionProc(id), time.Now()
+	if err := tuisubmit.StopInputsAtHub(n.tuiInputPath(id), time.Unix(0, n.state.stopped(id, proto.StopUser)), hub); err != nil {
+		t.Fatal(err)
+	}
+	send := func(words string, at time.Time) {
+		ctx := context.WithValue(context.WithValue(t.Context(), tuiOwnerInputKey{}, words), tuiHubTimeKey{}, at)
+		if _, err := n.assistantSend(ctx, id, "", "claude", words, nil, "", "", execution); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopped := func() bool { st, _ := n.state.get(id); return st.StopCause.UserStopped() }
+	send("before", hub.Add(-time.Second))
+	if n.localSessionProc(id) != p || !stopped() {
+		t.Fatalf("same process %v, stopped %v", n.localSessionProc(id) == p, stopped())
+	}
+	if send("after", hub.Add(time.Second)); stopped() {
+		t.Fatal("the message after Stop did not lift it")
+	}
+}
+
 func TestTUIStopBeforeNodeWrite(t *testing.T) { checkStopBeforeWrite(t, false) }
 
 func TestTUICooldownStop(t *testing.T) { checkStopBeforeWrite(t, true) }
@@ -650,13 +731,19 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 	}, func() string {
 		row := proto.Session{SessionID: id, Status: proto.StatusIdle}
 		n.decorateAssistantExitError(&row)
+		if st, _ := n.state.get(id); !st.StopCause.UserStopped() {
+			return "the conversation no longer counts as stopped by the owner"
+		}
+		if n.localSessionProc(id) != nil {
+			return "a process was left running"
+		}
 		return row.TurnError
 	}, func(w io.WriteCloser) error {
 		p := n.localSessionProc(id)
 		p.mu.Lock()
 		in := p.written[len(p.written)-1]
 		p.mu.Unlock()
-		if in.recoverID != "delayed" {
+		if in.recoverID != "fresh" {
 			t.Fatal("owner input was not tracked")
 		}
 		return (&assistantProc{inputJournal: n.tuiInputPath(id), stdin: w}).writeInput(in)
