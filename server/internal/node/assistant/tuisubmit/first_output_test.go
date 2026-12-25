@@ -1,6 +1,6 @@
-//go:build !node_shard || node_assistant
+//go:build unix
 
-package node
+package tuisubmit_test
 
 import (
 	"context"
@@ -17,6 +17,10 @@ import (
 
 const firstTextRow = `{"type":"assistant","message":{"content":[{"type":"text","text":"A"}]}}`
 
+func outputSubmitter(j *tuisubmit.InputJournal, tr *tuisubmit.Translator, typeText func(context.Context, string) error) *tuisubmit.Submitter {
+	return tuisubmit.NewSubmitter(j, "", tuisubmit.InputPane{}).Typing("", typeText, func() string { return "" }).Following(tr)
+}
+
 func TestTUIFirstOutput(t *testing.T) {
 	for name, row := range map[string]string{
 		"text":    firstTextRow,
@@ -26,13 +30,13 @@ func TestTUIFirstOutput(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b := &tuiBridge{tr: tuisubmit.NewTranslator()}
+				tr := tuisubmit.NewTranslator()
 				var typed []string
-				b.typeText = func(_ context.Context, text string) error {
+				typeText := func(_ context.Context, text string) error {
 					typed = append(typed, text)
 					return nil
 				}
-				s := b.submitter()
+				s := outputSubmitter(nil, tr, typeText)
 				submit := func(i int) error {
 					return s.Submit(t.Context(), []byte(fmt.Sprintf(`{"type":"user","message":{"content":"%d"}}`, i)), i, false)
 				}
@@ -43,10 +47,10 @@ func TestTUIFirstOutput(t *testing.T) {
 				go func() { done <- submit(2) }()
 				synctest.Wait()
 				// Output still belonging to the previous turn cannot release this pair.
-				b.tr.Row([]byte(firstTextRow))
-				b.tr.Row([]byte(`{"type":"user","message":{"content":"1"}}`))
-				b.tr.Row([]byte(`{"type":"assistant","isSidechain":true,"message":{"content":"other"}}`))
-				b.tr.Row([]byte(`{"type":"assistant","message":{"model":"<synthetic>","content":"No response requested."}}`))
+				tr.Row([]byte(firstTextRow))
+				tr.Row([]byte(`{"type":"user","message":{"content":"1"}}`))
+				tr.Row([]byte(`{"type":"assistant","isSidechain":true,"message":{"content":"other"}}`))
+				tr.Row([]byte(`{"type":"assistant","message":{"model":"<synthetic>","content":"No response requested."}}`))
 				synctest.Wait()
 				if len(typed) != 1 {
 					t.Fatalf("Claude can combine both inputs before the first output, leaving input 1 without a reply: %v", typed)
@@ -59,7 +63,7 @@ func TestTUIFirstOutput(t *testing.T) {
 					}
 					time.Sleep(time.Millisecond)
 				} else {
-					b.tr.Row([]byte(row))
+					tr.Row([]byte(row))
 				}
 				synctest.Wait()
 				select {
@@ -76,7 +80,7 @@ func TestTUIFirstOutput(t *testing.T) {
 }
 
 func TestTUIFirstOutputLifecycle(t *testing.T) {
-	for _, action := range []string{"stop", "restart", "delete", "output"} {
+	for _, action := range []string{"stop", "restart", "delete", "output", "queued"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "inputs.json")
@@ -85,16 +89,21 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer j.Close()
-				b := &tuiBridge{tr: tuisubmit.NewTranslator(), inputJournal: j}
+				tr := tuisubmit.NewTranslator()
 				var typed []string
-				b.typeText = func(_ context.Context, text string) error {
+				typeText := func(_ context.Context, text string) error {
 					typed = append(typed, strings.SplitN(text, "\n", 2)[0])
 					row := []byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text))
+					if action == "queued" && len(typed) == 1 {
+						tr.Row([]byte(`{"type":"queue-operation","operation":"enqueue"}`))
+						tr.Row([]byte(firstTextRow))
+						row = []byte(fmt.Sprintf(`{"type":"attachment","uuid":"read","attachment":{"type":"queued_command","commandMode":"prompt","prompt":%q}}`, text))
+					}
 					j.Observe(row)
-					b.tr.Row(row)
+					tr.Row(row)
 					return nil
 				}
-				s := b.submitter()
+				s := outputSubmitter(j, tr, typeText)
 				if err := s.Submit(t.Context(), tuisubmittest.Line("one"), 1, false); err != nil {
 					t.Fatal(err)
 				}
@@ -122,7 +131,7 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					tuisubmit.ReleaseInput(path, second)
 				}
 				if action != "restart" {
-					b.tr.Row([]byte(firstTextRow))
+					tr.Row([]byte(firstTextRow))
 				}
 				synctest.Wait()
 				select {
@@ -145,18 +154,18 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 					if err != nil || len(replay) != 1 {
 						t.Fatalf("replay count %d, error %v", len(replay), err)
 					}
-					b.tr = tuisubmit.NewTranslator()
-					next := b.submitter()
+					tr = tuisubmit.NewTranslator()
+					next := outputSubmitter(j, tr, typeText)
 					if err := next.Submit(t.Context(), replay[0], 1, true); err != nil {
 						t.Fatal(err)
 					}
-					b.tr.Row([]byte(firstTextRow))
+					tr.Row([]byte(firstTextRow))
 					if err := next.Submit(t.Context(), replay[0], 2, true); err != nil {
 						t.Fatal(err)
 					}
 				}
 				want := "one"
-				if action == "restart" || action == "output" {
+				if action == "restart" || action == "output" || action == "queued" {
 					want = "one,two"
 				}
 				if strings.Join(typed, ",") != want {
@@ -172,23 +181,23 @@ func TestTUIFirstOutputLifecycle(t *testing.T) {
 // A settled input with no reply is the web client's emptyResponse case.
 func TestTUIBusyPairReplies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := &tuiBridge{tr: tuisubmit.NewTranslator()}
+		tr := tuisubmit.NewTranslator()
 		var pending string
 		replies := map[string]int{}
-		b.typeText = func(_ context.Context, text string) error {
+		typeText := func(_ context.Context, text string) error {
 			pending = text
-			b.tr.Row([]byte(fmt.Sprintf(`{"type":"user","message":{"content":%q}}`, text)))
+			tr.Row([]byte(fmt.Sprintf(`{"type":"user","message":{"content":%q}}`, text)))
 			return nil
 		}
 		answer := func() {
 			if pending != "" {
 				replies[pending]++
 				pending = ""
-				b.tr.Row([]byte(firstTextRow))
+				tr.Row([]byte(firstTextRow))
 			}
 		}
-		b.tr.Row([]byte(firstTextRow)) // busy with earlier work
-		s := b.submitter()
+		tr.Row([]byte(firstTextRow)) // busy with earlier work
+		s := outputSubmitter(nil, tr, typeText)
 		done := make(chan error, 1)
 		go func() {
 			for i := 1; i <= 2; i++ {
