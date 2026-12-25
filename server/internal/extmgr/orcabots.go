@@ -100,11 +100,10 @@ func (h *Manager) discoverOrcaBots(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, m := range machines {
 		listed[m.cfg.ID] = true
-		switch {
-		case !m.isOnline():
-			h.holdOrcaBots(m.cfg.ID, nil, true)
-		case h.readsOrcaBots(m):
+		if h.readsOrcaBots(m) {
 			wg.Go(func() { h.readOrcaBots(ctx, m) })
+		} else {
+			h.holdOrcaBots(m.cfg.ID, nil, true) // offline, or its node no longer says them: they cannot be reached
 		}
 	}
 	wg.Wait()

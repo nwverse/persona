@@ -80,5 +80,9 @@ func botLine(text string) string {
 	return textfmt.Clip(textfmt.OneLine(textfmt.PushText(text)), botLineMax)
 }
 
-// SilentReply: a bot's reply says only that it has nothing to say. Refs #41190: transcript.ReadOrcaReply, once on main.
-func SilentReply(text string) bool { return strings.TrimSpace(text) == "NO_REPLY" }
+// SilentReply: a bot's reply has no words, or only Orca's for having nothing to say. Refs #41190: that one is
+// transcript.ReadOrcaReply's to tell, once it is on main.
+func SilentReply(text string) bool {
+	text = strings.TrimSpace(text)
+	return text == "" || text == "NO_REPLY"
+}

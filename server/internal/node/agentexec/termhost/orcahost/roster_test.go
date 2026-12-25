@@ -2,6 +2,7 @@ package orcahost
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -159,6 +160,55 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 	if roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, nil); err == nil {
 		t.Errorf("a roster without the workspaces: %+v", roster)
 	}
+	if bad := f.Invalid(); len(bad) > 0 {
+		t.Errorf("Orca's schema refused %v", bad)
+	}
+}
+
+// A reply that only says there is nothing to say leaves a chat's row without words in Orca (older ones show the marker),
+// and so does a turn that has only begun. The bot's last words are then the ones before it in the chat, read once for
+// each change of the chat and kept while it cannot be read.
+func TestBotRosterWordsBehindASilentReply(t *testing.T) {
+	f := newRosterFake(t)
+	message := func(sequence int, role, text string) any {
+		return orcarttest.Params{"itemId": role + strconv.Itoa(sequence), "sequence": sequence, "revision": 1, "observedAt": sequence,
+			"body": orcarttest.Params{"kind": "message", "role": role, "blocks": []any{orcarttest.Params{"type": "text", "text": text}}}}
+	}
+	green := []any{message(1, "assistant", "Looking."), message(2, "assistant", "The build is\n**green**."), message(3, "user", "Anything new?"),
+		message(4, "reasoning", "Nothing since."), message(5, "assistant", " NO_REPLY\n")}
+	busy := false
+	journal := green
+	f.Handle("agentSession.history", func(p orcarttest.Params) any {
+		if busy || p["sessionId"] != "asks-home" {
+			return orcarttest.Fail{Code: "runtime_busy"}
+		}
+		return orcarttest.Params{"ok": true, "page": orcarttest.Params{"sessionId": "asks-home", "epoch": "e", "items": journal, "window": orcarttest.Params{}}}
+	})
+	var r BotRoster
+	step := func(name string, updated int, words, want string, reads int) {
+		t.Helper()
+		f.chats["folder:ws-asks"][0] = rosterRow("asks-home", "claude", "done", updated, updated, words)
+		f.tree()
+		bots, _ := f.read(t, &r, nil)
+		if got := f.Count("agentSession.history"); bots["asks"].LastSaid != want || got != reads {
+			t.Errorf("%s: %q after %d reads of the chat, want %q after %d", name, bots["asks"].LastSaid, got, want, reads)
+		}
+	}
+	const words = "The build is\n**green**."
+	step("a row with words", 100, "Hello.", "Hello.", 0)
+	step("a silent reply", 101, "", words, 1)
+	step("nothing since", 101, "", words, 0)
+	step("another silent reply, as an older Orca has it", 102, "NO_REPLY", words, 1)
+	busy = true
+	step("the chat cannot be read", 103, "", words, 1)
+	busy, journal = false, []any{message(9, "assistant", "NO_REPLY")}
+	step("so many silent replies that the newest page has no words", 103, "", words, 1)
+	step("words again", 104, "Done.", "Done.", 0)
+
+	slices.Reverse(green)
+	journal = green
+	r = BotRoster{}
+	step("a page that runs from the newest item", 105, "", words, 1)
 	if bad := f.Invalid(); len(bad) > 0 {
 		t.Errorf("Orca's schema refused %v", bad)
 	}

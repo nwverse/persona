@@ -332,7 +332,6 @@ type Node struct {
 	lastRevs         map[string]int64           // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas            map[string]quickMeta       // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
 	orcaHeads        orcaWorkerHeads            // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
-	orcaRoster       orcaBotRoster              // what agentbot.roster answers of the computer's Orca bots (orcabridge.go)
 	goneDirs         map[string]time.Time       // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
 	bgScans          map[string]*bgScan         // transcript path -> incremental background-task scan
 	panePIDs         map[string]panePID         // pane -> its claude pid (machines without herdr's claude integration)

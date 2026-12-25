@@ -10,9 +10,10 @@ import (
 )
 
 // The rows of Agents → Bots (#41188). The manager keeps each bot as its computer's roster last had it, for the bots it
-// found and those an endpoint in manager.json registers by hand, and their sources make their rows from that
-// (heldOrcaBot): a list asks no computer. The apps are told of a bot when something its row shows changed, and only of
-// that one. A computer is read every orcaBotsEvery, and at once when it connects or its node says its bots changed.
+// found and those an endpoint in manager.json registers by hand, and their sources make their rows from that alone
+// (heldOrcaBot): a list asks no computer, and a row says nothing else until the apps are told of it, which they are for
+// every change and only for the bots that changed. A computer is read every orcaBotsEvery, and at once when it connects
+// or its node says its bots changed.
 
 // orcaBotRef is one bot on one computer.
 type orcaBotRef struct {
@@ -20,7 +21,8 @@ type orcaBotRef struct {
 	bot     proto.OrcaRef
 }
 
-// orcaBotHeld is a bot as last read. away: its computer is offline or its Orca stopped since, or Orca no longer has it.
+// orcaBotHeld is a bot as last read. away: at the last look its computer was offline, its Orca did not run, or Orca no
+// longer had it.
 type orcaBotHeld struct {
 	bot  proto.OrcaBot
 	away bool
@@ -54,22 +56,8 @@ func (h *Manager) readsOrcaBots(m *Machine) bool {
 	return false
 }
 
-// orcaBotsConnected reads the bots of a computer that has just connected. Their rows may have said unavailable since the
-// last read, so the apps are told of each, whether or not it changed meanwhile.
-func (h *Manager) orcaBotsConnected(machine string) {
-	d := &h.orcaBots
-	d.mu.Lock()
-	for ref, held := range d.held {
-		if ref.machine == machine {
-			held.away = true
-			d.held[ref] = held
-		}
-	}
-	d.mu.Unlock()
-	h.orcaBotsChanged(machine)
-}
-
-// orcaBotsChanged reads machine's bots now, off the caller's goroutine.
+// orcaBotsChanged reads machine's bots now, off the caller's goroutine: its node said they changed, or it has just
+// connected.
 func (h *Manager) orcaBotsChanged(machine string) {
 	m := h.machineByID(machine)
 	if m == nil || !h.readsOrcaBots(m) {
@@ -125,8 +113,7 @@ func (d *orcaBotDiscovery) readAgain(machine string, running bool) bool {
 }
 
 // holdOrcaBots keeps bots as machine's last read and tells the apps of those whose rows changed; only bots that have a
-// source are kept. complete: they are all it has now, so any other kept of it is away. A reply that only says there is
-// nothing to say leaves the words before it in place.
+// source are kept. complete: they are all that can be reached there now, so any other kept of it is away.
 func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bool) {
 	d := &h.orcaBots
 	d.mu.Lock()
@@ -151,9 +138,6 @@ func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bo
 		now := old
 		if i := slices.IndexFunc(bots, func(b proto.OrcaBot) bool { return b.BotID == ref.bot }); i >= 0 {
 			now = orcaBotHeld{bot: bots[i]}
-			if known && agents.SilentReply(now.bot.LastSaid) && now.bot.HomeSessionID == old.bot.HomeSessionID {
-				now.bot.LastSaid = old.bot.LastSaid
-			}
 		} else if !known {
 			continue // registered by hand and never read: its source asks the computer, as before
 		} else if complete {
@@ -184,5 +168,5 @@ func (h *Manager) heldOrcaBot(machineID, botID string) (bot proto.OrcaBot, machi
 	if m == nil {
 		return held.bot, "", false, true
 	}
-	return held.bot, m.name(), !held.away && m.isOnline(), true
+	return held.bot, m.name(), !held.away, true
 }

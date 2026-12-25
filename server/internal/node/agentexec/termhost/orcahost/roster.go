@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -22,12 +23,14 @@ import (
 
 // BotRoster answers agentbot.roster from the computer's local Orca: bots.roster for the bots and what each is for,
 // bots.list for their Home Chats and what waits on the owner, worktree.ps for what their chats are doing. A current Orca
-// is asked for all of that in one call each; one without bots.list is asked for each bot's chats and items. How many
-// items a bot has open always takes a call per bot, so the count is remembered: a bot's items are read again while some
-// wait on the owner, once one of its chats has done something, and after botItemsKeep. The zero value is ready.
+// is asked for all of that in one call each; one without bots.list is asked for each bot's chats and items. Two things
+// always take a call per bot, so what they said is remembered. How many items it has open: its items are read again
+// while some wait on the owner, once one of its chats has done something, and after botItemsKeep. What it said before a
+// reply without words: its Home Chat's history is read once for each such change. The zero value is ready.
 type BotRoster struct {
 	mu    sync.Mutex
 	items map[proto.OrcaRef]botItemsRead
+	words map[proto.OrcaRef]botWordsRead
 }
 
 // botItemsRead is what a bot's items said when they were last read: how many waited on the owner and were open, and the
@@ -41,6 +44,16 @@ type botItemsRead struct {
 // botItemsKeep: an item its owner closes in Orca, or an event does, moves none of the bot's chats. It is counted anew
 // after this at the latest.
 const botItemsKeep = 2 * time.Minute
+
+// botWordsRead is the newest reply with words that a Home Chat's history held, and the chat and its newest change then.
+type botWordsRead struct {
+	chat  string
+	rev   int64
+	words string
+}
+
+// botWordsPage is how many of a chat's newest history items are looked through for the bot's last words.
+const botWordsPage = 40
 
 // botTextMax bounds the words the roster carries of a bot's reply or question, in characters.
 const botTextMax = 400
@@ -77,6 +90,9 @@ func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[str
 			b.HomeSessionID, b.HomeTitle, b.LastActiveMs = home, title, active
 		}
 		changed := chats.describe(b, homes[b.BotID], sessions)
+		if home, ok := chats.bySession[string(b.HomeSessionID)]; ok && agents.SilentReply(b.LastSaid) {
+			b.LastSaid = r.lastWords(ctx, c, b.BotID, home)
+		}
 		r.countItems(ctx, c, b, at >= 0 && counted, changed)
 	}
 	r.forget(bots)
@@ -116,13 +132,56 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 	r.items[b.BotID] = botItemsRead{at: now, waiting: b.NeedsYou, open: b.Open, changed: changed}
 }
 
-// forget drops what is remembered of bots Orca no longer has.
-func (r *BotRoster) forget(bots []proto.OrcaBot) {
+// lastWords are bot's newest words when the row of home, its Home Chat, has none: a reply that only says there is
+// nothing to say leaves the ones before it standing. They come from the chat's history; when that cannot be read, or its
+// newest page holds none, they are the ones last found in the same chat.
+func (r *BotRoster) lastWords(ctx context.Context, c *orcart.Client, bot proto.OrcaRef, home orcaChat) string {
+	r.mu.Lock()
+	last := r.words[bot]
+	r.mu.Unlock()
+	if last.chat != home.orca {
+		last = botWordsRead{chat: home.orca}
+	} else if last.rev == home.rev {
+		return last.words
+	}
+	page, err := c.History(ctx, home.orca, "", botWordsPage)
+	if err != nil {
+		return last.words
+	}
+	last.rev = home.rev
+	newest := int64(0)
+	for _, item := range page.Items { // whichever order the page came in
+		if item.Body.Kind != "message" || item.Body.Role != "assistant" || item.Sequence < newest {
+			continue
+		}
+		var said []string
+		for _, block := range item.Body.Blocks {
+			if block.Type == "text" {
+				said = append(said, block.Text)
+			}
+		}
+		if words := strings.Join(said, "\n"); !agents.SilentReply(words) {
+			last.words, newest = textfmt.Cut(words, botTextMax), item.Sequence
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	maps.DeleteFunc(r.items, func(id proto.OrcaRef, _ botItemsRead) bool {
+	if r.words == nil {
+		r.words = map[proto.OrcaRef]botWordsRead{}
+	}
+	r.words[bot] = last
+	return last.words
+}
+
+// forget drops what is remembered of bots Orca no longer has.
+func (r *BotRoster) forget(bots []proto.OrcaBot) {
+	gone := func(id proto.OrcaRef) bool {
 		return !slices.ContainsFunc(bots, func(b proto.OrcaBot) bool { return b.BotID == id })
-	})
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.DeleteFunc(r.items, func(id proto.OrcaRef, _ botItemsRead) bool { return gone(id) })
+	maps.DeleteFunc(r.words, func(id proto.OrcaRef, _ botWordsRead) bool { return gone(id) })
 }
 
 // waitingItems is how many of items wait on the owner now, and the newest question among them: what it asks to decide,

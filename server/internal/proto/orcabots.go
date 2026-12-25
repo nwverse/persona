@@ -43,8 +43,8 @@ type OrcaBot struct {
 	// State is what the bot's chats are doing, in the sessions' words: StatusBlocked while one waits for an approval or an
 	// answer, else StatusWorking while one works, else StatusIdle; empty when none of them is listed.
 	State string `json:"state,omitempty"`
-	// LastSaid is the Home Chat's newest reply and Ask the newest question waiting on the owner, both as Orca has them:
-	// cut short, with their Markdown.
+	// LastSaid is the Home Chat's newest reply with words in it and Ask the newest question waiting on the owner, both as
+	// Orca has them: cut short, with their Markdown.
 	LastSaid string `json:"last_said,omitempty"`
 	Ask      string `json:"ask,omitempty"`
 }

@@ -47,6 +47,8 @@ type orcaBridgeState struct {
 	// instance is the runtime.hello instance of the bridge's current connection ("" between connections): the update
 	// inventory tells the built-in bridge from any other runtime by it (orcaBridgeInstance).
 	instance string
+	// roster answers agentbot.roster, with or without a bridge; it has its own lock.
+	roster orcahost.BotRoster
 }
 
 // orcaBridgeInstance is the hello instance of the built-in Orca bridge's current connection, "" when none runs.
@@ -113,8 +115,7 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 	}()
 	instance := newUUID()
 	local := orcaBridgeLocal{loadOrcaBook(orcaBookPath()), rh}
-	defer rh.tellOrcaBots()       // the bridge's connection ended: the bots' rows name no session until it lists them again
-	defer rh.setOrcaBotHomes(nil) // nothing folds until it reads the bots again
+	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
 	defer rh.setOrcaChats(nil)    // and no worker folds under a chat until it lists them again
 	rh.orca().mu.Lock()
 	rh.orca().instance = instance
@@ -191,22 +192,20 @@ const orcaImageKeep = orca.ImageKeep
 func orcaImages(images []proto.Image) ([]string, error) { return orca.Images(images) }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	if method == "agentbot.roster" {
-		return n.orcaRoster.Read(ctx, orcaClient(), n.orcaChatSessions())
+	if rh := n.runtimeHost; rh != nil && method == "agentbot.roster" {
+		return rh.orca().roster.Read(ctx, orcaClient(), n.orcaChatSessions())
 	}
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
 }
 
 // tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.
 func (rh *RuntimeHost) tellOrcaBots() {
-	if n := rh.current(); n != nil {
+	if n := rh.current(); n != nil && n.runtimePeer() != nil {
 		_ = n.runtimePeer().Notify(proto.EventOrcaBotsChanged, map[string]any{})
 	}
 }
 
 type orcaBotHomes = orcahost.BotHomes
-
-type orcaBotRoster = orcahost.BotRoster
 
 func linkOrcaBotRuns(list []proto.Session, homes *orcaBotHomes) { orcahost.LinkBotRuns(list, homes) }
 

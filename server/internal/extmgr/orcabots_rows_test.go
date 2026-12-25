@@ -108,8 +108,7 @@ func TestOrcaBotRowsComeFromTheRoster(t *testing.T) {
 	}
 }
 
-// The apps are told of the bots whose rows changed and of no other, once, and of none after a read with nothing new. A
-// reply that only says there is nothing to say does not take the words before it away.
+// The apps are told of the bots whose rows changed and of no other, once, and of none after a read with nothing new.
 func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 	h, peer := orcaBotsManager(t, true)
 	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
@@ -125,7 +124,7 @@ func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 	}
 	peer.set(func(p *orcaBotsPeer) {
 		b := &p.roster.Bots[1]
-		b.State, b.LastSaid, b.LastActiveMs = proto.StatusIdle, "NO_REPLY", 3000
+		b.State, b.LastSaid, b.LastActiveMs = proto.StatusIdle, "Nothing broke.", 3000
 	})
 	h.discoverOrcaBots(t.Context())
 	h.agents.PollOnce(t.Context())
@@ -133,13 +132,13 @@ func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 		t.Fatalf("told of %v, want the bot that came to rest", ids)
 	}
 	list, err := h.agents.Sessions(t.Context(), botSource("bot-2", "Nightly"), "")
-	if err != nil || len(list) != 1 || list[0].Bot.Status != proto.BotIdle || list[0].PreviewText != "Looking." || list[0].RankTimeMs != 3000 {
-		t.Fatalf("after a silent turn: %+v %v", list, err)
+	if err != nil || len(list) != 1 || list[0].Bot.Status != proto.BotIdle || list[0].PreviewText != "Nothing broke." || list[0].RankTimeMs != 3000 {
+		t.Fatalf("after its turn: %+v %v", list, err)
 	}
 }
 
-// A computer that goes offline keeps its bots, which say they cannot be reached; when it is back they are read at once
-// and the apps are told of each, though nothing about them changed.
+// A computer that goes offline keeps its bots, which say they cannot be reached, and are read again as soon as it is
+// back. The apps are told of each both times, and of nothing when it was back before anybody could see it gone.
 func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 	h, peer := orcaBotsManager(t, true)
 	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
@@ -164,6 +163,28 @@ func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 	}
 
 	online(false)
+	if got := statuses(); got["Helper"] != proto.BotNeedsYou || got["Nightly"] != proto.BotWorking {
+		t.Fatalf("a row changed before the apps were told: %v", got)
+	}
+	read := func() { // the read a connect starts, to its end
+		t.Helper()
+		peer.set(func(p *orcaBotsPeer) { p.calls = nil })
+		h.orcaBotsChanged("machine-b")
+		eventually(t, 5*time.Second, "the bots read again", func() bool {
+			asked := false
+			peer.set(func(p *orcaBotsPeer) { asked = len(p.calls) > 0 })
+			h.orcaBots.mu.Lock()
+			defer h.orcaBots.mu.Unlock()
+			return asked && len(h.orcaBots.reading) == 0
+		})
+	}
+	online(true)
+	read()
+	if ids := toldOf(h, &seen); len(ids) != 0 {
+		t.Fatalf("back before anybody noticed: told of %v", ids)
+	}
+
+	online(false)
 	h.discoverOrcaBots(t.Context())
 	if ids := toldOf(h, &seen); !slices.Equal(ids, both) {
 		t.Fatalf("offline: told of %v", ids)
@@ -177,11 +198,10 @@ func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 	}
 
 	online(true)
-	h.orcaBotsConnected("machine-b")
-	eventually(t, 5*time.Second, "the bots read again", func() bool {
-		got := statuses()
-		return got["Helper"] == proto.BotNeedsYou && got["Nightly"] == proto.BotWorking
-	})
+	read()
+	if got := statuses(); got["Helper"] != proto.BotNeedsYou || got["Nightly"] != proto.BotWorking {
+		t.Fatalf("back online: %v", got)
+	}
 	if ids := toldOf(h, &seen); !slices.Equal(ids, both) {
 		t.Fatalf("back online: told of %v", ids)
 	}
