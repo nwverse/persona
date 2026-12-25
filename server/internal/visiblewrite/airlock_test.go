@@ -1147,6 +1147,11 @@ func TestStructuredIMCalendarLocalizationAndAntiBypass(t *testing.T) {
 		{"full_iso_to_full_cjk", "2026-12-18\u4e0a\u7ebf", "2026\u5e7412\u670818\u65e5\u4e0a\u7ebf"},
 		{"full_iso_to_short_cjk", "2026-12-18\u4e0a\u7ebf", "12\u670818\u65e5\u4e0a\u7ebf"},
 		{"full_iso_to_short_slash", "2026-12-18 release", "12/18 release"},
+		{"full_slash_date_to_cjk", "2026/10/10 release", "10\u670810\u65e5 release"},
+		{"cjk_label_equals_full_iso_to_cjk", "\u53d1\u5e03\u65e5\u671f=2026-10-10", "10\u670810\u65e5\u53d1\u5e03"},
+		{"short_slash_verbatim_preserved", "10/10 failed", "10/10 failed"},
+		{"backtick_cjk_date_verbatim_preserved", "`10\u670810\u65e5` failed", "`10\u670810\u65e5` failed"},
+		{"backtick_cjk_date_unwrapped_to_prose", "`10\u670810\u65e5` failed", "10\u670810\u65e5 failed"},
 		{"eta_short_date_to_cjk", "ETA 12-25 ready", "\u9884\u8ba112\u670825\u65e5\u5b8c\u6210"},
 		{"paren_date_to_cjk", "release(12-25) planned", "12\u670825\u65e5\u53d1\u5e03"},
 		{"paren_date_unchanged_preserved", "release(12-25) planned", "release(12-25) confirmed"},
@@ -1199,6 +1204,18 @@ func TestStructuredIMCalendarLocalizationAndAntiBypass(t *testing.T) {
 		{"ratio_2_20_to_bare_20", "2/20 failed", "20 failed"},
 		{"ratio_10_10_to_dash", "10/10 failed", "10-10 failed"},
 		{"ratio_10_10_to_bare_10", "10/10 failed", "10 failed"},
+		{"ratio_10_10_to_cjk_date", "10/10 failed", "10\u670810\u65e5 failed"},
+		{"ratio_12_25_to_cjk_date", "12/25 passed", "12\u670825\u65e5 passed"},
+		{"ratio_03_05_to_cjk_colloq_date", "03/05 passed", "3\u67085\u53f7 passed"},
+		{"ratio_10_10_with_independent_10_to_cjk_date", "10 tests, 10/10 failed", "10\u670810\u65e5 failed"},
+		{"ratio_10_10_with_independent_10_to_backtick_cjk_date", "10 tests, 10/10 failed", "`10\u670810\u65e5` failed"},
+		{"ratio_10_10_with_independent_10_to_colon_cjk_date", "10 tests, 10/10 failed", "\u5931\u8d25\u65e5\u671f:10\u670810\u65e5"},
+		{"ratio_10_10_with_independent_10_to_ascii_colon_cjk_date", "10 tests, 10/10 failed", "date:10\u670810\u65e5"},
+		{"ratio_10_10_with_digit_label_colon_cjk_date", "P1: 10 tests, 10/10 failed", "P1:10\u670810\u65e5"},
+		{"ratio_10_10_with_equals_prefix_cjk_date", "ETA=10 days, 10 tests, 10/10 failed", "ETA=10\u670810\u65e5"},
+		{"ratio_10_10_with_independent_10_to_dash_cjk_date", "10 tests, 10/10 failed", "\u5931\u8d25\u65e5\u671f-10\u670810\u65e5"},
+		{"independent_counts_fabricated_cjk_date", "3 bugs and 5 checks", "3\u67085\u65e5 checks"},
+		{"attached_bracket_short_slash_extracted", "release(10/10) failed", "10/10 failed"},
 		// Ranges MUST NEVER be parsed as dates or leak bare numbers.
 		{"range_1_3_to_bare_1", "1-3 weeks needed", "1 week needed"},
 		{"range_1_3_to_slash", "1-3 weeks needed", "1/3 weeks needed"},
@@ -1313,6 +1330,50 @@ func TestStructuredIMCalendarLocalizationAndAntiBypass(t *testing.T) {
 	if got := StripMissingRefNoticePrefix("__missing_ref__:"); got != "" {
 		t.Fatalf("StripMissingRefNoticePrefix empty = %q, want empty", got)
 	}
+
+	// 5. RegisterEngineer retention with localization enabled and omission disabled:
+	//    preserving an existing verbatim ratio (`10/10 failed`) MUST NOT mark a separate full date
+	//    (`2026-10-10`) as covered, whereas localizing the full date into a second `10/10` or CJK date passes.
+	retOpts := []ValidateOption{WithAllowCalendarDateLocalization(true)}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "10/10 failed. Release 2026-10-10", "10/10 failed", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("preserved verbatim ratio 10/10 falsely covered dropped date 2026-10-10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "10/10 failed. Release 2026-10-10", "10/10 failed. Release 10/10", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("preserved ratio + localized second 10/10 should pass: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "10/10 failed. Release 2026-10-10", "10/10 failed. Release 10\u670810\u65e5", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("preserved ratio + localized CJK date should pass: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "`10/10` failed. Release 2026-10-10", "10/10 failed", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("backticked source ratio 10/10 falsely covered dropped date 2026-10-10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "`10/10` failed. Release 2026-10-10", "`10/10` failed. Release 10/10", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("backticked source ratio + localized second 10/10 should pass: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "Release 2026-10-10", "Release 10/10", RegisterEngineer, []string{"10/10 failed"}, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("optional snippet ratio 10/10 must not block localizing draft 2026-10-10 -> 10/10: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "10/10 failed. Release 10\u670810\u65e5", "Release 10\u670810\u65e5", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("preserved CJK date 10\u670810\u65e5 falsely covered dropped short-slash ratio 10/10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "`score=10/10` 10/10 failed. Release 2026-10-10", "`score=10/10` 10/10 failed", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("embedded backtick score=10/10 falsely consumed standalone ratio reservation and covered 2026-10-10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "score=10/10 10/10 failed. Release 2026-10-10", "score=10/10 10/10 failed", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("unquoted score=10/10 falsely consumed standalone ratio reservation and covered 2026-10-10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "failed:10/10. Release 2026-10-10", "failed:10/10. Release 10/10", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("colon-prefixed ratio + localized 10/10 should pass strict retention: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "failed:10/10. Release 2026-10-10", "failed:10/10", RegisterEngineer, nil, FormatPlain, retOpts...); res.Valid() {
+		t.Fatalf("colon-prefixed ratio alone must not cover dropped 2026-10-10")
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "10/10(passed). Release 2026-10-10", "10/10(passed). Release 10/10", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("right-bracketed ratio 10/10(passed) must not consume standalone 10/10 localization quota: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
+	if res := ValidateComposedOutputWithOptions(SlotTable{}, "score[0]=10/10. Release 2026-10-10", "score[0]=10/10. Release 10/10", RegisterEngineer, nil, FormatPlain, retOpts...); !res.Valid() {
+		t.Fatalf("indexed assignment score[0]=10/10 must not consume standalone 10/10 localization quota: diags=%+v dropped=%v mutated=%v", res.Diagnostics(), res.DroppedSymbols(), res.MutatedSymbols())
+	}
 }
 
 func TestStructuredIMCalendarLocalizationRapid(t *testing.T) {
@@ -1339,6 +1400,9 @@ func TestStructuredIMCalendarLocalizationRapid(t *testing.T) {
 		{"1-3", "1"},
 		{"8-10", "10"},
 		{"10/10", "10-10"},
+		{"10/10", "10\u670810\u65e5"},
+		{"12/25", "12\u670825\u65e5"},
+		{"03/05", "3\u67085\u65e5"},
 	}
 	identPairs := [][2]string{
 		{"relay_ci", "relay_prod"},
