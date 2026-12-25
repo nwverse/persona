@@ -25,7 +25,7 @@ func longTurn(started time.Time, age, idle time.Duration) *resumeHarness {
 func (h *resumeHarness) sweepTwice(t *testing.T, started time.Time) {
 	t.Helper()
 	for range 2 {
-		New(h.host).Sweep(t.Context(), started)
+		New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(t.Context(), started)
 	}
 }
 

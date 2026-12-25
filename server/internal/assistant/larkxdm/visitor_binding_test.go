@@ -45,7 +45,8 @@ func TestVisitorAgyBinding(t *testing.T) {
 			rec.FullSession = true
 			store := &flakyStore{testStore: h.store}
 			stopped := []string{}
-			s.host = storeHost{stopHost{h, &stopped}, store}
+			sh := storeHost{stopHost{h, &stopped}, store}
+			s.host, s.workspace = sh, sh
 			const id = "agy-fresh"
 			var finish func(string) (bool, error)
 			before := func(context.Context, string) (func(string) (bool, error), error) {
@@ -235,7 +236,8 @@ func TestVisitorAgyBindingInterrupted(t *testing.T) {
 			case "superseded DM":
 				rec.RequestID = "new-request"
 			case "DM save failure":
-				s.host = storeHost{stopHost{h, new([]string)}, failDMSave{h.store}}
+				sh := storeHost{stopHost{h, new([]string)}, failDMSave{h.store}}
+				s.host, s.workspace = sh, sh
 				want = given // keep the isolation mark, grant no reply authority
 			case "call ended":
 				s.EndBinding(p)

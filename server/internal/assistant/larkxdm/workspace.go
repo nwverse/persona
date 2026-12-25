@@ -16,8 +16,8 @@ import (
 // cannot keep burning the per-request call budget on a broken provider or malformed repeated calls.
 const MaxConsecutiveWorkspaceFailures = 3
 
-// WorkspaceHost is the root surface needed by the native workspace research path. The base Host covers the reply
-// flow; these extra methods are implemented by the root adapter and asserted only when a workspace request runs.
+// WorkspaceHost is the root surface needed by the native workspace research and guest-stop paths. The base Host covers
+// the reply flow; callers wire this collaborator explicitly via WithWorkspaceHost.
 type WorkspaceHost interface {
 	Host
 	// AppCall performs a hub app/plugin RPC (the workspace provider lives behind AppPlugins).
@@ -34,8 +34,7 @@ func (r *record) workspaceBinding() assistantwire.LarkxWorkspaceBinding {
 }
 
 func (s *Service) workspaceHost() (WorkspaceHost, bool) {
-	wh, ok := s.host.(WorkspaceHost)
-	return wh, ok
+	return s.workspace, s.workspace != nil
 }
 
 func (s *Service) workspaceCheck(ctx context.Context, binding assistantwire.LarkxWorkspaceBinding) bool {
