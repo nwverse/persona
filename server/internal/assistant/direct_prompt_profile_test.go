@@ -90,14 +90,13 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 		escDone <- s.toolPersonaSettings(escCtx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`))
 	}()
 	var escCard proto.Interaction
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(t, 2*time.Second, "owner-only orchestration_policy escalation card", func() bool {
 		if pending := s.pendingInteractions(); len(pending) > 0 {
 			escCard = pending[0]
-			break
+			return true
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 	if escCard.ID == "" || escCard.DecisionClass != proto.DecisionInPerson || s.settings(ctx).directPromptOn() {
 		t.Fatalf("the model raised the tier without an owner-only card: card=%+v direct=%v", escCard, s.settings(ctx).directPromptOn())
 	}
