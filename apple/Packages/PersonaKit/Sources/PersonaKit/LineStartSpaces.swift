@@ -13,9 +13,8 @@ import Foundation
 public nonisolated enum LineStartSpaces {
     public static func apply(_ markdown: String) -> String {
         guard !markdown.utf8.contains(13) else { return markdown }
-        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false), tagged = markdown.utf8.contains(UInt8(ascii: "<"))
-        guard !tagged || verbatim.firstMatch(in: markdown, range: NSRange(location: 0, length: markdown.utf16.count)) == nil else { return markdown }
-        guard tagged || lines.indices.dropFirst().contains(where: {
+        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
+        guard markdown.utf8.contains(UInt8(ascii: "<")) || lines.indices.dropFirst().contains(where: {
             !words(lines[$0 - 1]).isEmpty && startsFormatted(words(lines[$0]))
         }) else { return markdown }
         let prose = SingleTildeEscape.prose(lines)
@@ -24,23 +23,24 @@ public nonisolated enum LineStartSpaces {
             if i < lines.count, prose[i] {
                 start = start ?? i
             } else if let from = start {
-                mend(&out, from..<i)
+                guard mend(&out, from..<i) else { break }
                 start = nil
             }
         }
         return out.joined(separator: "\n")
     }
 
-    /// Lines of words with none between them that is not.
-    private static func mend(_ lines: inout [Substring], _ block: Range<Int>) {
+    /// Lines of words with none between them that is not. False: tags opened there go on past them.
+    private static func mend(_ lines: inout [Substring], _ block: Range<Int>) -> Bool {
         // Six spaces in, in a list, may be code in it; four or five go on with an item (outside a list, `prose` has taken them for code).
         let head = lines[block.lowerBound], indent = SingleTildeEscape.leadingIndent(head)
         let quoted = head[..<words(head).startIndex].split(separator: ">", omittingEmptySubsequences: false).dropFirst()
-        guard indent < 6, quoted.allSatisfy({ SingleTildeEscape.leadingIndent($0) < 5 }) else { return }
+        guard indent < 6, quoted.allSatisfy({ SingleTildeEscape.leadingIndent($0) < 5 }) else { return true }
         let text = lines[block].joined(separator: "\n")
-        guard !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return }
+        guard !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return true }
         let code = text.contains("`") ? PathMarkdown.codeSpans(Array(text.utf16)).map(\.whole) : []
-        var at = 0, span = 0, inList = indent >= 4 // where the line starts in `text`, and the code from there on
+        var at = 0, span = 0 // where the line starts in `text`, and the code from there on
+        var inList = indent >= 4, afterWords = false
         /// Asked from the start on.
         func inCode(_ at: Int) -> Bool {
             while span < code.count, NSMaxRange(code[span]) <= at { span += 1 }
@@ -49,19 +49,28 @@ public nonisolated enum LineStartSpaces {
         for i in block {
             let line = lines[i], end = at + line.utf16.count, deep = SingleTildeEscape.leadingIndent(line) >= 4
             defer { at = end + 1 }
-            if isTags(words(line)) { return } // a block of them is drawn as written
-            if !deep { inList = SingleTildeEscape.listContent(String(words(line))) != nil || inList && !words(line).hasPrefix("#") }
-            if deep, !inList { continue } // code under a heading, a rule or a table
+            let words = words(line)
+            if isTags(words) { // drawn as written, up to a blank line or the tag's end
+                return !verbatim.contains { tag, close in
+                    words.prefix(tag.count).lowercased() == tag && !lines[i..<block.upperBound].contains { $0.lowercased().contains(close) }
+                }
+            }
+            if !deep {
+                inList = SingleTildeEscape.listContent(String(words)) != nil || inList && !words.hasPrefix("#")
+                afterWords = !words.hasPrefix("#") && !words.contains("|") && !words.allSatisfy { "-*_= \t".contains($0) }
+            }
+            if deep, !inList, !afterWords { continue } // code under a heading, a rule or a table
             if line.utf8.contains(UInt8(ascii: "<")) { lines[i] = spaced(line) { inCode(at + $0) } }
-            if i + 1 < block.upperBound, startsFormatted(words(lines[i + 1])), !line.hasSuffix("  "),
+            if i + 1 < block.upperBound, startsFormatted(self.words(lines[i + 1])), !line.hasSuffix("  "),
                line.utf8.reversed().prefix(while: { $0 == UInt8(ascii: "\\") }).count.isMultiple(of: 2), !inCode(end) {
                 lines[i] += "  "
             }
         }
+        return true
     }
 
-    /// Tags whose blocks go on past blank lines, up to their end.
-    private static let verbatim = try! NSRegularExpression(pattern: #"^[ \t>]*<(?:pre|script|style|textarea|!--)"#, options: [.anchorsMatchLines, .caseInsensitive])
+    /// Tags whose blocks go on past blank lines, and what ends them.
+    private static let verbatim = ["<!--": "-->", "<pre": "</pre>", "<script": "</script>", "<style": "</style>", "<textarea": "</textarea>"]
     /// An item whose words are code: more than four spaces behind its mark.
     private static let codeItem = try! NSRegularExpression(pattern: #"^[ \t>]*(?:[-+*]|[0-9]{1,9}[.)])(?: {5}| *\t[ \t])"#, options: .anchorsMatchLines)
     /// Marks before a sign or a space may be the end of what they opened before the tag.

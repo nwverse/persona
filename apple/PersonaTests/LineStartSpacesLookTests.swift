@@ -62,6 +62,15 @@ struct LineStartSpacesLookTests {
         #expect(ReplyText.copyText(ReplyText.attributed(source, look: look, width: 360)) == "one\nCheck landscape")
     }
 
+    /// Its blocks are parsed one by one while a reply streams in, and all at once when it is done: no word changes then.
+    @Test func readsTheSameOnceTheReplyIsDone() {
+        let reply = "Two parts\n**Check** the page\n\n```html\n<!-- header -->\n```\n\nThen\n**Run** it", blocks = StreamChunks.split(reply)
+        for texts in [drawn(AssistantRowText(reply).markdown), (blocks.done + [blocks.tail]).flatMap { drawn(MarkdownMemo.lines($0)) }] {
+            let lines = texts.map { $0.map(\.glyphs) }
+            #expect(lines.contains(["Two parts", "Check the page"].map(\.count)) && lines.contains(["Then", "Run it"].map(\.count)), "\(lines)")
+        }
+    }
+
     /// While a reply streams in, a line drawn whole stays as it is through every letter of the next, half a "**" too.
     @Test(arguments: ["Two things\n**Check** landscape\n`make` runs", "- one\n  **Check** landscape\n  *so* on", "> said\n> **Check** landscape\n> [a](https://example.com) b"])
     func aLineStaysAsItIsWhileTheNextIsWritten(_ reply: String) {
