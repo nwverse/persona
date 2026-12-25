@@ -1549,6 +1549,9 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// In-place message editing (`edit_in_place`, #18238): server supports `target_item_id`, `edit_group_id`,
     /// `reuse_images_from_item_id`, and historical branch endpoints.
     var editInPlace: Bool?
+    /// The conversation rewinds to any item, stops a running turn when asked, and answers a preview (`rewind_any_point`,
+    /// `RewindPoint`). Nil from an older node or hub, and for other engines.
+    var rewindAnyPoint: Bool?
     /// The permission modes an agent that is not Claude Code's takes (#8261, `permission_modes`: Paseo's Grok, OpenCode
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
@@ -1577,6 +1580,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
+        case rewindAnyPoint = "rewind_any_point"
         case permissionModes = "permission_modes"
         case queueSendNow = "queue_send_now"
         case queueEdit = "queue_edit"
@@ -1604,6 +1608,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewind = try? c.decodeIfPresent(Bool.self, forKey: .rewind)
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
+        rewindAnyPoint = try? c.decodeIfPresent(Bool.self, forKey: .rewindAnyPoint)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
         queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
         queueEdit = try? c.decodeIfPresent(Bool.self, forKey: .queueEdit)
