@@ -228,10 +228,19 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 }
 
 func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
-	tuisubmittest.CheckPrintFallback(t, unavailableJournal, tuiFallbackSubtype, func(dir, printer, journal string) []byte {
-		spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}, InputJournal: journal})
-		return spec
-	}, AssistantTUI)
+	dir := t.TempDir()
+	printer := filepath.Join(dir, "print")
+	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
+	if err := os.WriteFile(printer, []byte("#!/bin/sh\nwhile IFS= read -r l; do printf 'got %s\\n' \"$l\"; done\nexit 7\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir) // no tmux
+	var journal string
+	if unavailableJournal {
+		journal = filepath.Join(printer, "inputs.json") // The parent is a file.
+	}
+	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}, InputJournal: journal})
+	tuisubmittest.CheckPrintFallback(t, unavailableJournal, tuiFallbackSubtype, spec, AssistantTUI)
 }
 
 // A message contributes its texts and image files without treating its first character as a mode switch.
@@ -647,20 +656,7 @@ func TestTUIStopBeforeNodeWrite(t *testing.T) {
 	if in.recoverID != "delayed" {
 		t.Fatal("owner input was not tracked")
 	}
-	var buf bytes.Buffer
-	sink := &assistantProc{inputJournal: path, stdin: orderWriter{&buf}}
-	if err := sink.writeInput(in); err != nil {
-		t.Fatal(err)
-	}
-	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); send || !errors.Is(err, tuisubmit.ErrInputStopped) {
-		t.Fatalf("late write sent=%v err=%v", send, err)
-	}
-	_, out, err := j.Recover(t.Context())
-	if err != nil || len(out) != 1 || out[0].State != "cancelled" {
-		t.Fatalf("missing cancellation: %v %v", out, err)
-	}
+	tuisubmittest.CheckStoppedWrite(t, j, func(w io.WriteCloser) error {
+		return (&assistantProc{inputJournal: path, stdin: w}).writeInput(in)
+	})
 }
-
-type orderWriter struct{ *bytes.Buffer }
-
-func (orderWriter) Close() error { return nil }

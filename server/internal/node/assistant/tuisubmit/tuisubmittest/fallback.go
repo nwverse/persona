@@ -2,13 +2,15 @@ package tuisubmittest
 
 import (
 	"bytes"
+	"errors"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
 // Output synchronizes writes from the bridge and exec's output copy.
@@ -39,20 +41,8 @@ func (o *Output) String() string {
 
 func (o *Output) Len() int { return len(o.String()) }
 
-func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtype string, specFor func(string, string, string) []byte, run func([]string, io.Reader, io.Writer, io.Writer) int) {
+func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtype string, spec []byte, run func([]string, io.Reader, io.Writer, io.Writer) int) {
 	t.Helper()
-	dir := t.TempDir()
-	printer := filepath.Join(dir, "print")
-	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
-	if err := os.WriteFile(printer, []byte("#!/bin/sh\nwhile IFS= read -r l; do printf 'got %s\\n' \"$l\"; done\nexit 7\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir) // no tmux
-	var journal string
-	if unavailableJournal {
-		journal = filepath.Join(printer, "inputs.json") // The parent is a file.
-	}
-	spec := specFor(dir, printer, journal)
 	in := string(spec) + "\n" + `{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}` + "\n"
 	r, w := io.Pipe()
 	out, errb := Output{CloseAt: "got ", Closer: w}, Output{} // stdin stays open while the start fails, as the node's does
@@ -77,3 +67,22 @@ func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtyp
 		t.Fatalf("stderr: %s", errb.String())
 	}
 }
+
+func CheckStoppedWrite(t *testing.T, j *tuisubmit.InputJournal, write func(io.WriteCloser) error) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := write(orderWriter{&buf}); err != nil {
+		t.Fatal(err)
+	}
+	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); send || !errors.Is(err, tuisubmit.ErrInputStopped) {
+		t.Fatalf("late write sent=%v err=%v", send, err)
+	}
+	_, out, err := j.Recover(t.Context())
+	if err != nil || len(out) != 1 || out[0].State != devicewire.ModelInputCancelled {
+		t.Fatalf("missing cancellation: %v %v", out, err)
+	}
+}
+
+type orderWriter struct{ *bytes.Buffer }
+
+func (orderWriter) Close() error { return nil }
