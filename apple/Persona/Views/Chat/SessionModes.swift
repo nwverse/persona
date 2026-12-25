@@ -577,6 +577,21 @@ nonisolated enum SessionModes {
         return EffortChange(label: label, failed: session?.effortChangeFailed == true)
     }
 
+    /// The one status row under the Thinking Effort choices in the input-box mode menu (#28681 follow-up): a pending or
+    /// failed effort change speaks first, and a stopped Claude session without one explains that its choice applies on
+    /// the next start. Nil where no note belongs. Returning a single value keeps the menu from drawing the same change
+    /// row twice when both conditions apply.
+    enum EffortStatus: Equatable, Sendable {
+        case change(EffortChange)
+        case nextStartNote
+    }
+
+    static func effortStatus(_ session: Session?) -> EffortStatus? {
+        if let change = effortChange(session) { return .change(change) }
+        if session?.canEditStoppedClaudeModes == true { return .nextStartNote }
+        return nil
+    }
+
     /// The shell composer's model button's two words (#1091, #1117), ChatGPT's "6.1 Sol Medium": the model, drawn in the text's
     /// ink, and the effort, in the quieter ink after it.
     struct ComposerTitle: Equatable, Sendable {
@@ -1117,13 +1132,13 @@ struct SessionModesMenu: View, Equatable {
             if UltracodeMenuSection.leadsEffort, let u = shown.ultracode { UltracodeMenuItems(key: key, shown: u) }
             Section("Thinking Effort") { // switches, so the title is drawn (#4322, `MenuChoice`)
                 let effortChange = SessionModes.effortChange(session)
-                if let effortChange {
-                    Label(effortChange.spoken, systemImage: effortChange.symbol)
-                } else if session?.canEditStoppedClaudeModes == true {
-                    Text(SessionModes.nextStartNote)
-                }
-                if let effortChange {
-                    Label(effortChange.spoken, systemImage: effortChange.symbol)
+                if let status = SessionModes.effortStatus(session) {
+                    switch status {
+                    case .change(let effortChange):
+                        Label(effortChange.spoken, systemImage: effortChange.symbol)
+                    case .nextStartNote:
+                        Text(SessionModes.nextStartNote)
+                    }
                 }
                 if let effort, effortChange != nil || shown.keepsEffort {
                     Button("Keep Current Effort") { Task { await model.keepCurrentEffort(key, effort: effort) } }
