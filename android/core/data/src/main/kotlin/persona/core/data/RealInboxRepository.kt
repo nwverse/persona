@@ -21,6 +21,7 @@ import persona.core.contracts.api.*
 import persona.core.contracts.generated.InboxStoredSources
 import persona.core.domain.plainMarkdown
 import persona.core.domain.answer.OutboundSenderRules
+import persona.core.domain.answer.firstQuestionPrompt
 import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
@@ -64,7 +65,7 @@ internal fun inboxInteractionAskLine(interaction: Interaction): String? {
         )
         "screen" -> literal(interaction.dialog?.question?.takeIf(String::isNotBlank) ?: interaction.summary)
         "plan" -> prose((interaction.plan ?: interaction.summary)?.lineSequence()?.firstOrNull(String::isNotBlank))
-        "question" -> prose(interaction.questions?.firstOrNull()?.question?.takeIf(String::isNotBlank) ?: interaction.summary)
+        "question" -> prose(firstQuestionPrompt(interaction.questions) ?: interaction.summary)
         "elicitation" -> prose(interaction.elicitation?.message?.takeIf(String::isNotBlank) ?: interaction.summary)
         else -> prose(interaction.summary)
     }

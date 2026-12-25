@@ -107,8 +107,6 @@ type Host interface {
 	SavedLauncher(ctx context.Context) (string, bool)
 	// SecretRefs is Service.refs.
 	SecretRefs() LauncherSecrets
-	// SendOnPick is Service.sendOnPick.
-	SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick ModelPick, lang i18n.Lang) error
 	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
 	// SettleDelay is Service.settleDelay.
@@ -182,9 +180,10 @@ type Component struct {
 	nativeAuth         nativeAuthBook
 	lastGood           lastGoodBook
 	modelPicks         ModelPickBook
-	follow             followBook  // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
-	pickPinsBook       pickPinBook // conversations whose own model is pinned (model_pick_pins.go)
-	dirPins            dirPinCache // the direction pins as the snapshot reads them (model_pick_pins.go)
+	compactWindows     compactWindowBook // per-conversation, per-model main_compact_window overrides (compact_window.go)
+	follow             followBook        // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
+	pickPinsBook       pickPinBook       // conversations whose own model is pinned (model_pick_pins.go)
+	dirPins            dirPinCache       // the direction pins as the snapshot reads them (model_pick_pins.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
 	purposeHealth      PurposeHealthBook

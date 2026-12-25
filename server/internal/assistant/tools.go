@@ -289,7 +289,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
-		return s.healthTool(ctx, healthhost.ToolCall{Name: name, Machine: machine, Session: self, Args: args})
+		return s.healthTell().Tool(ctx, healthhost.ToolCall{Name: name, Machine: machine, Session: self, Args: args})
 	case "repository_add":
 		return s.toolRepositoryAdd(ctx, machine, self, args)
 	case "repositories_list", "repository_get":
@@ -648,6 +648,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
 		}
+		replyWakeOmitted := agentwait.ReplyWakeOmitted(a.ReplyWake)
 		replyWake, err := agentwait.ParseReplyWake(a.ReplyWake)
 		if err != nil {
 			return "", err
@@ -719,6 +720,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		var handoff *preparedHandoff
+		if replyWakeOmitted && a.Handoff == nil && self != "" {
+			if resolved, applied := s.resolveSendReplyWake(ctx, self, am.ID, c.SessionID, true, false, c); applied {
+				replyWake = resolved
+			}
+		}
 		if a.Handoff != nil {
 			if replyWake.Mode() != agentwait.ReplyWakeImmediate {
 				return "", errors.New("reply_wake deferred or none is not supported with handoff")
@@ -1120,6 +1126,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
 			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
 				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
+				if note := agentwait.ReceiptNote(replyWake, replyWakeOmitted); note != "" {
+					out += "\n" + note
+				}
 			} else if self != "" {
 				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
@@ -1543,10 +1552,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["effort"] = ""
 		}
 		intent.Readonly = resolved.Capability == "readonly"
-		intent.Host = strings.TrimSpace(a.Host)
-		if companion {
-			intent.Host = proto.HostAgy
-		}
+		intent.Host = models.TaskEntryHost(am, params, false)
 		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
@@ -1980,11 +1986,11 @@ func noSendAnswer(message string) bool {
 // Keep the original error for diagnostics without turning it into permission to send again.
 type completedNodeWriteError struct{ error }
 
-func (e *completedNodeWriteError) Unwrap() error { return e.error }
+func (e *completedNodeWriteError) Unwrap() error             { return e.error }
+func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return method == DeviceSessionSend || method == DeviceSessionStart || method == devicewire.MethodCloseTaskTerminal ||
-		method == "session.a2a.send" || method == "session.a2a.wake"
+	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {
@@ -2130,7 +2136,11 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	}
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
-		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, r.RecheckAt, r.RestateAt,
+		recheck := r.RecheckAt
+		if a, ok := s.askCopy(todo); ok && j == len(v.Reviews)-1 && decisionOpen(&a, t) {
+			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
+		}
+		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
 			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {
@@ -2700,7 +2710,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var badgeCards []proto.Interaction
 	for _, ix := range res.Interactions {
 		if orcaOwnerItemCard(ix) {
-			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
+			continue // the owner answers this themselves; listing its id invites an answer that is refused
 		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
 			continue
@@ -3135,11 +3145,15 @@ func agentsListLabel(c proto.Session) string {
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 
-// healthTools are advertised only to callers whose Health space is known from
-// the session snapshot or the node's attested caller directory.
+// healthTools are advertised only to callers the shared Health authorization admits: in LEGACY the known Health
+// space; in CLAIMED the exact claimed installation and a verified owner assistant Health conversation.
 func (s *Service) healthTools(ctx context.Context, machine, session string) []proto.Tool {
-	if !s.legacyHealthOn() || s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
+	if s.legacyHealthOn() {
+		if s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
+			return nil
+		}
+	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(s.legacyHealthOn(), s.ext)), s.toolLanguage(ctx))
 }

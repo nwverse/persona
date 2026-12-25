@@ -1,8 +1,7 @@
 // The page's side of the terminal's focus policy: reads the facts lib/terminal-details.ts `shouldRefocus` decides on.
 import { EDITABLE } from "../../../lib/shortcuts";
+import { overlayAbove } from "../../../lib/overlay-open";
 import type { FocusFacts } from "../../../lib/terminal-details";
-
-const OVERLAYS = '[role="dialog"], [role="alertdialog"], [role="menu"], [aria-modal="true"]';
 
 /** Text selected on the page inside `root` (the rows the page draws, the panel's own text). */
 export function selectionInside(root: HTMLElement): boolean {
@@ -23,7 +22,7 @@ export function focusFacts(root: HTMLElement, driving: boolean, selected: boolea
       root.getClientRects().length > 0 &&
       getComputedStyle(root).visibility !== "hidden",
     selection: selected || selectionInside(root),
-    overlayOpen: Boolean(document.querySelector(OVERLAYS)),
+    overlayOpen: overlayAbove(root),
     otherInput: Boolean(active && !own && (active.matches(EDITABLE) || active.closest('[role="search"]'))), // the find bar counts whole
     outside: Boolean(active && active !== document.body && !root.contains(active)),
   };

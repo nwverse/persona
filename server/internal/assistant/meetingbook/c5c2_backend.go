@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -37,7 +36,7 @@ type C5c2Base interface {
 	MainSession(ctx context.Context) (machine, session string)
 	SameMachine(a, b string) bool
 	InSpaceRecording(ctx context.Context, rawID string) bool
-	ConversationOrigins() (map[string]recordinghost.Origin, bool)
+	ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool)
 	Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification, res assistantwire.NotifyResult)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
@@ -183,23 +182,64 @@ func (b *c5c2Backend) PolicySnapshot(ctx context.Context, _ DomainRef) (PolicySn
 			QuietSeconds: int(policy.GuardQuiet / time.Second), LimitSeconds: int(policy.GuardLimit / time.Second),
 			AutoEnd: policy.GuardAutoEnd,
 		},
-		DebugSpeakerImport: policy.SpeakerTurnsImport,
-		RoomReadPolicy:     policy.RoomWebRead,
-		Glossary:           append([]string{}, policy.Glossary...),
-		DayStaging:         DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		DebugSpeakerImport:     policy.SpeakerTurnsImport,
+		RoomReadPolicy:         policy.RoomWebRead,
+		Glossary:               append([]string{}, policy.Glossary...),
+		DayStaging:             DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		LiveExplainerSupported: true,
+		LiveExplainerEnabled:   policy.LiveExplainerEnabled,
+		LiveExplainerContext:   policy.LiveExplainerContext,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      policy.PrivateAskEnabled,
+		PrivateAskMode:         policy.PrivateAskMode,
 	}
 	var upload bool
-	if _, err := a.Setting(ctx, settings.RecordingDayAudioUploadKey, &upload); err != nil {
-		return PolicySnapshot{}, err
+	// Reading the separate day-audio staging row fails closed to false on error so an unrelated row failure
+	// never breaks guard, glossary, or meeting companion policy reads.
+	if _, err := a.Setting(ctx, settings.RecordingDayAudioUploadKey, &upload); err == nil {
+		out.DayStaging.UploadEnabled = upload
 	}
-	out.DayStaging.UploadEnabled = upload
 	if machine, session := a.MainSession(ctx); machine != "" && session != "" {
 		out.Main = &SessionRef{MachineID: machine, SessionID: session}
 	}
 	if out.Glossary == nil {
 		out.Glossary = []string{}
 	}
+	out.Owner = b.ownerSnapshot(ctx)
 	return out, nil
+}
+
+// recordingOwnerCore is what the recording core says of the owner.
+type recordingOwnerCore interface {
+	Zone() *time.Location
+	OutputLang(r *recordingwire.Recording) recordingwire.Language
+	WritingOwner(lang recordingwire.Language) recordingwire.Owner
+	DayRecapClock() (recordingwire.Clock, bool)
+}
+
+// ownerSnapshot is empty while the knowledge base is not open: the caller keeps what it was told last.
+func (b *c5c2Backend) ownerSnapshot(ctx context.Context) OwnerSnapshot {
+	if b.ports.knowledge == nil {
+		return OwnerSnapshot{}
+	}
+	raw, err := b.ports.RecordingCore(ctx)
+	core, ok := raw.(recordingOwnerCore)
+	if err != nil || !ok {
+		return OwnerSnapshot{}
+	}
+	return ownerSnapshotOf(core)
+}
+
+func ownerSnapshotOf(core recordingOwnerCore) OwnerSnapshot {
+	lang := core.OutputLang(&recordingwire.Recording{})
+	out := OwnerSnapshot{Name: core.WritingOwner(lang).Name, Language: string(lang)}
+	if zone := core.Zone(); zone != nil {
+		out.Zone = zone.String()
+	}
+	if at, ok := core.DayRecapClock(); ok && at.Hour >= 0 && at.Hour < 24 && at.Minute >= 0 && at.Minute < 60 { // -1: it could not be read
+		out.Evening = fmt.Sprintf("%02d:%02d", at.Hour, at.Minute)
+	}
+	return out
 }
 
 const (

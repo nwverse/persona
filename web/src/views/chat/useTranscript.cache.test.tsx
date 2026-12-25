@@ -2,13 +2,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearFeedCache, FEED_CACHE_MAX_BYTES, feedCacheRunner, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
+import { clearFeedCache, clearMemoryPages, FEED_CACHE_MAX_BYTES, feedCacheRunner, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
 import { displayLines, loadedFrom, type FeedItem } from "../../lib/feed";
 import { chatLines } from "../../lib/turns";
 import { getState, markConversationDeleted, type listenSession, type ItemsEvent } from "../../lib/store";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import type { Item, ItemsPage } from "../../lib/types";
-import { FEED_CACHE_SAVE_MS, resetStalePullsForTests, useTranscript, type Transcript, type TranscriptTimelineRead } from "./useTranscript";
+import { OUTDATED_CACHE_WAIT_MS, FEED_CACHE_SAVE_MS, resetStalePullsForTests, useTranscript, type Transcript, type TranscriptTimelineRead } from "./useTranscript";
 
 interface Pending {
   path: string;
@@ -35,21 +35,23 @@ vi.mock("../../lib/store", async (original) => ({
 let root: Root;
 let shown: Transcript;
 let renders: { loading: boolean; ids: string[] }[];
+let histories: (string | undefined)[]; // each render's
 let scope: string;
 const item = (id: string, seq: number, text = id, role: Item["role"] = "assistant"): Item => ({ id, seq, role, kind: "text", text });
 const saved = (patch: Partial<FeedCache> = {}): FeedCache => ({
   machineID: "m", sessionID: "main", items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")], hasMore: true, history: "v1", ...patch,
 });
-function Probe({ sid = "main", main = true, manager = "", isFollowing, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
-  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; readOnly?: boolean;
+function Probe({ sid = "main", main = true, manager = "", isFollowing, viewsDown, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
+  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; viewsDown?: (block: string) => number | undefined; readOnly?: boolean;
   updatedAt?: string; rev?: number; clearFloorSeq?: number; cachedAssistant?: boolean; cacheMain?: boolean;
   foldBackground?: boolean; timeline?: TranscriptTimelineRead; skipCacheSave?: boolean;
 }) {
   const cache = cachedAssistant ? { scope, manager, main: false }
     : cacheMain !== undefined ? { scope, manager, main: cacheMain }
     : main ? { scope, manager } : undefined;
-  shown = useTranscript("m", sid, { cache, isFollowing, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
+  shown = useTranscript("m", sid, { cache, isFollowing, viewsDown, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
   renders.push({ loading: shown.loading, ids: shown.items.map((row) => row.id) });
+  histories.push(shown.history);
   return <div>{shown.items.map((row) => row.text).join("|")}</div>;
 }
 const render = (props: Parameters<typeof Probe>[0] = {}) => act(() => root.render(<Probe {...props} />));
@@ -69,6 +71,7 @@ beforeEach(() => {
   scope = feedCacheScope()!;
   calls.length = 0;
   renders = [];
+  histories = [];
   root = createRoot(document.createElement("div"));
 });
 afterEach(() => {
@@ -240,6 +243,65 @@ describe("main conversation first-screen cache", () => {
     expect(shown.hasMore).toBe(true);
   });
 
+  const picture = (id: string, seq: number): Item => ({ ...item(id, seq, "", "user"), kind: "image", text: undefined });
+  /** `count` steps after `seq`. */
+  const steps = (seq: number, count: number) => Array.from({ length: count }, (_, step) => item(`step-${seq}-${step}`, seq + 1 + step));
+  const oneMore = (seq: number) => push({ history: "v1", items: [item(`note-${seq}`, seq, "Noted", "system")], from_seq: seq - 1, to_seq: seq });
+
+  it("lets older turns go only whole, leaves a view of them above the newest one, and lets many go at a time", async () => {
+    const down: Record<string, number> = { "ask-1": 0, "ask-2": 0.2, "ask-3": 0.4, "ask-5": 1.1 };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    const ask = (n: number, seq: number, wake = false): Item => ({ ...item(`ask-${n}`, seq, "Question", "user"), ...(wake && { wake }) });
+    const rows = [ask(1, 2), ...steps(2, 30), ask(2, 33), ...steps(33, 60), ask(3, 94), ...steps(94, 60), ask(4, 155, true), ...steps(155, 20), ask(5, 176), ...steps(176, 90)];
+    push({ history: "v1", items: rows, from_seq: 1, to_seq: 266 });
+    expect(shown.items).toHaveLength(rows.length + 1); // only what is before turn 1 could go
+    down["ask-5"] = 1.25; // before turn 2: 32 items
+    oneMore(267);
+    expect(shown.items[0]!.id).toBe("first");
+    down["ask-5"] = 1.5; // before turn 3: 93. The scheduled check (4) is no place to start from.
+    oneMore(268);
+    expect(shown.items[0]!.id).toBe("ask-3");
+    expect(shown.hasMore).toBe(true);
+  });
+
+  it.each<[string, Item[], string]>([
+    ["a picture and its words", [picture("ask#0", 300), item("ask#1", 300, "Question", "user")], "ask#0"],
+    ["a picture alone", [picture("ask#0", 300)], "ask#0"],
+    ["view errors and its words", [item("ask#0", 300, "<persona-view-errors>\nBroken\n</persona-view-errors>", "user"), item("ask#1", 300, "Question", "user")], "ask#1"],
+    ["a message taken back", [{ ...item("ask#0", 300, "Question", "user"), withdrawn: true } as Item], ""],
+  ])("finds the newest turn drawn: %s", async (_what, blocks, row) => {
+    // Without a row of its own the newest message belongs to the turn before it.
+    const down: Record<string, number> = { "old#0": 0, "mid#0": 1, "last#0": 2, ...(row && { [row]: 3 }) };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    push({ history: "v1", items: [picture("old#0", 2), item("old#1", 2, "Question", "user"), ...steps(2, 80), picture("mid#0", 100), ...steps(100, 80), item("last#0", 200, "Question", "user"), ...steps(200, 80), ...blocks], from_seq: 1, to_seq: 300 });
+    expect(shown.items[0]!.id).toBe(row ? "last#0" : "mid#0");
+  });
+
+  it("lets a few items go too once more than 2,048 are loaded", async () => {
+    const down: Record<string, number> = { "ask-1": 0, "ask-2": 1, "ask-3": 2 };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("ask-1", 1, "Question", "user")], to_seq: 1, has_more: false });
+    push({ history: "v1", items: [item("say-1", 2), item("ask-2", 3, "Question", "user"), item("say-2", 4), item("ask-3", 5, "Question", "user"), ...steps(5, 2043)], from_seq: 1, to_seq: 2048 });
+    expect(shown.items).toHaveLength(2048);
+    oneMore(2049);
+    expect(shown.items[0]!.id).toBe("ask-2");
+    expect(shown.items).toHaveLength(2047);
+  });
+
+  it.each([
+    ["when no turn can go", 1, [item("ask#0", 1, "Question", "user"), item("say", 1)]],
+    ["when only the first loaded one could, a picture and its words", 2, [picture("ask#0", 1), item("ask#1", 1, "Question", "user")]],
+  ])("cuts to the newest items past 2,048 %s", async (_when, next, first) => {
+    render({ isFollowing: () => true, viewsDown: (block) => (({ "ask#0": 0.5, "next#0": next }) as Record<string, number>)[block] });
+    await answer({ history: "v1", items: first, to_seq: 1, has_more: false });
+    push({ history: "v1", items: [item("next#0", 2, "Question", "user"), ...steps(2, 2045)], from_seq: 1, to_seq: 2047 });
+    expect(shown.items).toHaveLength(2048);
+    oneMore(2048);
+    expect(shown.items).toHaveLength(128);
+  });
+
   it("keeps a reader's window when new turns first cross the limit", async () => {
     let following = false;
     render({ isFollowing: () => following });
@@ -373,6 +435,13 @@ describe("main conversation first-screen cache", () => {
     expect(shown.loading).toBe(false);
     expect(shown.hasMore).toBe(true);
     expect(calls).toHaveLength(1);
+  });
+
+  it("names the cached page's history from its first render, so what is read for it is not read twice", () => {
+    writeFeedCache(scope, saved());
+    render();
+    expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+    expect(new Set(histories)).toEqual(new Set(["v1"]));
   });
 
   it("reports the first read only when the hub answered, not on the cached page", async () => {
@@ -1122,6 +1191,321 @@ describe("stale-while-revalidate freshness", () => {
     expect(shown.cacheRefreshing).toBe(true);
   });
 
+  describe("a page the conversation has long moved past", () => {
+    const later = new Date(stamp + 3 * 60 * 60_000).toISOString();
+    const newest: ItemsPage = { history: "v1", items: [item("late-q", 90, "Later", "user"), item("late-a", 91)], to_seq: 91, has_more: true };
+    const rendered = () => new Set(renders.map((r) => r.ids.join(",")));
+
+    it("is never painted before the newest page", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: true, ids: [] });
+      expect(calls[0].path).toContain("turns=2");
+      await answer(newest);
+      await settle();
+      expect(rendered()).toEqual(new Set(["", "late-q,late-a"]));
+      expect(shown.savedCopyAt).toBeUndefined();
+      expect(readFeedCache(scope)).toMatchObject({ coveredSeq: 91 });
+    });
+
+    it("is shown with its time when the newest page is slow, then replaced", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      act(() => { vi.advanceTimersByTime(OUTDATED_CACHE_WAIT_MS - 1); });
+      expect(ids()).toEqual([]);
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown).toMatchObject({ loading: false, savedCopyAt: stamp });
+      await answer(newest);
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("is shown at once when the read fails or the browser is offline", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown.savedCopyAt).toBe(stamp);
+
+      act(() => root.unmount());
+      root = createRoot(document.createElement("div"));
+      renders = [];
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+    });
+
+    it("says when it is from while the browser is offline, until the newest page is in", async () => {
+      writeFeedCache(scope, cachedAt());
+      const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+      expect(shown.savedCopyAt).toBe(stamp);
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      online.mockReturnValue(true);
+      act(() => { void shown.refresh!(); });
+      await answer(newest, calls.length - 1);
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("does not date a recent copy opened offline", () => {
+      writeFeedCache(scope, cachedAt());
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 9, updatedAt: new Date(stamp + 60_000).toISOString() });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("loses its time once live items have caught it up, and not before", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      // more to come, then a hole, then a frame that names no start: none of them is the whole way
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m2", 13)], from_seq: 12, to_seq: 13, batch_more: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m9", 19)], from_seq: 18, to_seq: 19 });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m3", 14)], from_seq: 13, to_seq: 14 });
+      expect(shown.savedCopyAt).toBe(stamp); // 15 to 18 are still missing
+      push({ history: "v1", items: [item("m4", 16), item("m9", 19)], from_seq: 14, to_seq: 19 });
+      expect(shown.savedCopyAt).toBe(stamp); // the read the first frame asked for has not run yet
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(calls.at(-1)!.path).toContain("after_seq=19");
+      await answer({ history: "v1", items: [], from_seq: 19, to_seq: 19, has_more: false }, calls.length - 1);
+      expect(ids()).toEqual(["question", "answer", "m1", "m2", "m3", "m4", "m9"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("loses its time at once when a catch-up joins on in one frame", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12 });
+      expect(ids()).toEqual(["question", "answer", "m1"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("keeps its time through an update of the last item while missing items are still to be read", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      const update = (text: string) => push({ history: "v1", items: [item("m1", 12, text)], from_seq: 12, to_seq: 12 });
+      update("before the read");
+      expect(shown.savedCopyAt).toBe(stamp);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(calls.at(-1)!.path).toContain("after_seq=12");
+      update("during the read");
+      expect(shown.savedCopyAt).toBe(stamp);
+      await answer({ history: "v1", items: [item("m2", 13)], from_seq: 12, to_seq: 13, has_more: false }, calls.length - 1);
+      expect(ids()).toEqual(["question", "answer", "m1", "m2"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("keeps its time through an update of the last item after the read of the missing items failed", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      await act(async () => calls.pop()!.reject(new Error("offline")));
+      push({ history: "v1", items: [item("m1", 12, "updated")], from_seq: 12, to_seq: 12 });
+      expect(shown.savedCopyAt).toBe(stamp);
+    });
+
+    it("does not bring its time back when the history is rewritten after the newest page came in", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      act(() => { void shown.refresh!(); });
+      await answer(newest, calls.length - 1);
+      expect(shown.savedCopyAt).toBeUndefined();
+      push({ history: "v2", clear_floor_seq: 0, items: [], from_seq: 1, to_seq: 1 });
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown).toMatchObject({ replacing: true, savedCopyAt: undefined });
+      await act(async () => calls.pop()!.reject(new Error("offline")));
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    describe("a replay split into frames", () => {
+      const frame = (patch: Partial<ItemsEvent>) => push({ clear_floor_seq: 0, history: "v2", backlog: true, ...patch });
+      const first = { items: [item("r1", 21, "R1", "user"), item("r2", 22)], from_seq: 20, to_seq: 22, has_more: true, batch_more: true };
+      const middle = { items: [item("r3", 23)], from_seq: 22, to_seq: 23, batch_more: true };
+      const last = { items: [item("r4", 24)], from_seq: 23, to_seq: 24 };
+      const open = async () => {
+        writeFeedCache(scope, cachedAt());
+        render({ rev: 20, updatedAt: later });
+        await fail();
+        expect(shown.savedCopyAt).toBe(stamp);
+      };
+
+      it("keeps the time until its last frame", async () => {
+        await open();
+        frame(first);
+        expect(ids()).toEqual(["r1", "r2"]);
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame(middle);
+        expect(shown.savedCopyAt).toBe(stamp);
+        push({ history: "v2", clear_floor_seq: 0, items: [item("r3", 23, "updated")], from_seq: 23, to_seq: 23 });
+        expect(shown.savedCopyAt).toBe(stamp); // an update of the last item is not the last frame
+        frame(last);
+        expect(ids()).toEqual(["r1", "r2", "r3", "r4"]);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+
+      it("keeps it when the page is reconciled with the one on screen", async () => {
+        vi.useFakeTimers();
+        await import("../../lib/transcript-reconcile");
+        await open();
+        act(() => { void shown.refresh!(); });
+        await answer({ history: "v1", items: [item("q", 20, "Q", "user"), item("r1", 21, "R1", "user"), item("r2", 22)], to_seq: 22, has_more: true, more_after: true }, calls.length - 1);
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame({ ...first, items: [item("q", 20, "Q", "user"), ...first.items], from_seq: 19 });
+        expect(shown.reconcileEpoch).toBeGreaterThan(0);
+        expect(shown.savedCopyAt).toBe(stamp);
+        frame(middle);
+        frame(last);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+
+      it.each([["ends it when the last frame is in already", true], ["waits for the last frame", false]] as const)("taken in place of a read that failed: %s", async (_name, whole) => {
+        await open();
+        push({ history: "v2", clear_floor_seq: 0, items: [], from_seq: 1, to_seq: 1 }); // rewritten: a read is on its way
+        frame(first);
+        frame(middle);
+        if (whole) frame(last);
+        await act(async () => calls.pop()!.reject(new Error("offline")));
+        expect(ids()).toEqual(whole ? ["r1", "r2", "r3", "r4"] : ["r1", "r2", "r3"]);
+        expect(shown.savedCopyAt).toBe(whole ? undefined : stamp);
+        if (!whole) frame(last);
+        expect(shown.savedCopyAt).toBeUndefined();
+      });
+    });
+
+    describe("with older history in IndexedDB", () => {
+      let resolveDeep: (page: FeedCache | null) => void = () => {};
+      const deep = (patch: Partial<FeedCache> = {}) => cachedAt({
+        items: [item("old-q", 1, "Older", "user"), item("old-a", 2), item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
+        hasMore: false, ...patch,
+      });
+      const hydrate = (page: FeedCache | null) => act(async () => { resolveDeep(page); await Promise.resolve(); await Promise.resolve(); });
+      beforeEach(() => {
+        vi.stubGlobal("indexedDB", {});
+        const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+        const run = runner.run;
+        vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) =>
+          op === 5 ? new Promise<FeedCache | null>((done) => { resolveDeep = done; }) : run(op, ...args));
+        writeFeedCache(scope, cachedAt());
+        clearMemoryPages(); // a reload: only localStorage and IndexedDB are left
+        render({ rev: 20, updatedAt: later });
+      });
+
+      it("shows it with the held page when the hub cannot be reached", async () => {
+        await hydrate(deep());
+        expect(ids()).toEqual([]); // still held back: nothing old flashes
+        await fail();
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer"]);
+        expect(shown).toMatchObject({ hasMore: false, savedCopyAt: stamp });
+      });
+
+      it("adds it when it comes in after the held page is on screen", async () => {
+        await fail();
+        expect(ids()).toEqual(["question", "answer"]);
+        await hydrate(deep());
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer"]);
+        expect(shown).toMatchObject({ hasMore: false, savedCopyAt: stamp });
+      });
+
+      it("does not join it to a newest page that took the held one's place", async () => {
+        await answer(newest);
+        await hydrate(deep());
+        expect(ids()).toEqual(["late-q", "late-a"]);
+        expect(shown.hasMore).toBe(true);
+      });
+
+      it("does not join it to a newest page that replaced the held one on screen", async () => {
+        await fail();
+        act(() => { void shown.refresh!(); });
+        await answer(newest, calls.length - 1);
+        await hydrate(deep());
+        expect(ids()).toEqual(["late-q", "late-a"]);
+        expect(shown.hasMore).toBe(true);
+      });
+
+      it("does not join two saved pages with a hole between them", async () => {
+        await hydrate(deep({ items: [item("old-q", 1, "Older", "user"), item("old-a", 2)] }));
+        await fail();
+        expect(ids()).toEqual(["question", "answer"]);
+        expect(shown.hasMore).toBe(true);
+      });
+    });
+
+    it("waits after a reload until the session list says whether it is still the newest", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(stamp + 3 * 60 * 60_000);
+      writeFeedCache(scope, cachedAt());
+      render();
+      expect(renders[0]).toEqual({ loading: true, ids: [] });
+      render({ updatedAt: later });
+      expect(ids()).toEqual([]);
+      render({ updatedAt: new Date(stamp).toISOString() });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown).toMatchObject({ loading: false, savedCopyAt: undefined });
+    });
+
+    it("does not come back over a newest page that is empty", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await answer({ history: "v2", items: [], to_seq: 0, has_more: false });
+      act(() => { vi.advanceTimersByTime(OUTDATED_CACHE_WAIT_MS); });
+      expect(ids()).toEqual([]);
+    });
+  });
+
+  it("keeps the recorded order, each message once, through a cached open, an interjection, a reconnect and a switch", async () => {
+    const record: Item[] = [
+      item("q1", 10, "First question", "user"), item("a1", 11, "First answer"),
+      item("q2#0", 12, "Look at this", "user"), { id: "q2#1", seq: 12, role: "user", kind: "image", image: { mime: "image/png", lazy: true } } as Item,
+      { id: "t1", seq: 13, role: "assistant", kind: "tool_use", tool_name: "Read", tool_use_id: "call" } as Item,
+      { ...item("q3", 14, "And this too", "user"), queued: true },
+      { id: "r1", seq: 15, role: "user", kind: "tool_result", tool_use_id: "call", text: "ok" } as Item,
+      item("a2", 16, "Second answer"), item("q4", 17, "Last question", "user"), item("a4", 18, "Last answer"),
+    ];
+    const upTo = (seq: number, after = 0) => record.filter((row) => row.seq > after && row.seq <= seq);
+    writeFeedCache(scope, cachedAt({ items: upTo(11), rev: 4 }));
+    const live = { rev: 9, updatedAt: new Date(stamp + 60_000).toISOString() };
+    render(live);
+    push({ history: "v1", items: upTo(18, 16), from_seq: 16, to_seq: 18 }); // live, ahead of the read below
+    await answer({ history: "v1", items: upTo(16, 11), from_seq: 11, to_seq: 16 });
+    await settle();
+    expect(ids()).toEqual(record.map((row) => row.id));
+
+    act(() => listener!.reconnected!()); // the hub restarted: the newest page is read again
+    await answer({ history: "v1", items: upTo(18, 11), to_seq: 18, has_more: true });
+    expect(ids()).toEqual(record.map((row) => row.id));
+
+    render({ sid: "other", main: false });
+    calls.length = 0;
+    render(live);
+    expect(ids()).toEqual(record.map((row) => row.id));
+    await answer({ history: "v1", items: [], from_seq: 18, to_seq: 18 });
+    expect(ids()).toEqual(record.map((row) => row.id));
+  });
+
   it("compares cached freshness against the sidebar store's live session row", () => {
     writeFeedCache(scope, cachedAt({ rev: 4 }));
     Object.assign(getState(), {
@@ -1429,7 +1813,7 @@ describe("Batch 2 cached continuation and reconcile fencing", () => {
   const seedComplete = (patch: Partial<FeedCache> = {}) =>
     writeFeedCache(scope, saved({
       items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
-      hasMore: false, history: "v1", coveredSeq: 11, clearFloorSeq: 0, rev: 9, updatedAt: 1_000_000,
+      hasMore: false, history: "v1", coveredSeq: 11, clearFloorSeq: 0, rev: 9, updatedAt: Date.now(),
       ...patch,
     }));
 

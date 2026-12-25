@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -98,8 +99,7 @@ func (s *Service) ciChecks(ctx context.Context, e db.SessionWork, c proto.Sessio
 			return ciResult{}, reset, true
 		}
 		if err != nil {
-			text := strings.ToLower(err.Error())
-			if !strings.Contains(text, " 401 ") && !strings.Contains(text, " 403 ") && !strings.Contains(text, " 404 ") {
+			if !httpstatus.Has(err.Error(), "401", "403", "404") {
 				retryable = true
 			}
 			return ciResult{}, time.Time{}, false
@@ -129,7 +129,7 @@ func (s *Service) ciChecks(ctx context.Context, e db.SessionWork, c proto.Sessio
 	}
 	if err := s.call(ctx, e.MachineID, "git.pr", map[string]any{"cwd": c.Cwd}, &result); err != nil {
 		text := strings.ToLower(err.Error())
-		if strings.Contains(text, "rate limit") || strings.Contains(text, "429") {
+		if strings.Contains(text, "rate limit") || httpstatus.Has(text, "429") {
 			return ciResult{}, time.Now().Add(time.Hour), true
 		}
 		var re *rpc.Error
@@ -437,7 +437,7 @@ func (s *Service) deliverCI(ctx context.Context, e db.SessionWork, now time.Time
 	}
 	s.work.sent[key] = time.Now()
 	s.work.mu.Unlock()
-	sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	sendCtx, cancel := context.WithTimeout(ctx, s.workSendWait(e.MachineID, e.SessionID))
 	err = s.call(sendCtx, e.MachineID, DeviceSessionSendOnce, map[string]any{"session_id": e.SessionID, "text": e.Work.CI.Message, "client_msg_id": id}, nil)
 	cancel()
 	s.work.mu.Lock()

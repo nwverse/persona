@@ -94,6 +94,9 @@ func (l *maintenanceLoop) run(ctx context.Context) {
 	if l.app == nil {
 		return
 	}
+	if l.app.capture != nil {
+		l.app.capture.SweepIdleLiveTranscriptions(ctx, time.Now(), l.app.hasAttachedPhone, 0, 0)
+	}
 	l.app.runGuardChecks(ctx)
 	l.app.retryPendingPhotos(ctx)
 }

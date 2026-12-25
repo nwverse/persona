@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/files/servemime"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
@@ -319,6 +320,10 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
 			return
 		}
+		if p.ptc != nil && httpauth.PTCRouteRefused(h.apiMux, r) { // a ptc_ credential reaches the integration routes only
+			h.securityError(w, r, http.StatusForbidden, "route_forbidden", 0)
+			return
+		}
 		if public && p.ID == "" {
 			h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
 			return
@@ -381,7 +386,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			if !h.authorizeReadOnly(w, r, p) {
 				return
 			}
-		} else if !allowed(p, r.Method, r.URL.Path) {
+		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"
@@ -707,8 +712,54 @@ func (h *Hub) proxy(method string, params func(*http.Request) any) http.HandlerF
 
 func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	lang := h.requestLang(r)
-	return clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout),
-		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
+	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
+}
+
+// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
+// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
+	if m == nil || sid == "" || len(rows) == 0 {
+		return rows
+	}
+	row, listed := m.session(sid)
+	if !listed || !m.isAssistant(row) {
+		return rows
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	call := transcripttext.Caller(h.managerCaller(owner))
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return transcripttext.MarkSettled(callCtx, m.cfg.ID, sid, rows, call)
+}
+
+// refreshSettledReplyProjection republishes the latest page after the manager's missing-reply notice settles a
+// placeholder. It runs only for an open subscriber and never sends or resumes a turn.
+func (h *Hub) refreshSettledReplyProjection(sid string) {
+	m, ok := h.assistantMachineForSession(sid)
+	if !ok {
+		return
+	}
+	key := [2]string{m.cfg.ID, sid}
+	h.mu.Lock()
+	subscribed := h.audienceLocked().subs[key] != nil
+	h.mu.Unlock()
+	if !subscribed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var raw json.RawMessage
+	if err := m.call(ctx, "session.items", map[string]any{
+		"session_id": sid, "turns": 1, "lazy_images": true,
+	}, &raw); err != nil {
+		return
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	out, ok := transcripttext.RefreshPage(ctx, m.cfg.ID, sid, raw, transcripttext.Caller(h.managerCaller(owner)))
+	if !ok {
+		return
+	}
+	m.onEvent("session.items", out)
 }
 
 // sessionItems serves lazy images only when requested.
@@ -760,6 +811,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	defer h.enterForegroundRead(m)()
+	sid := r.PathValue("sid")
+	key, session := m.cacheSession(sid)
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
@@ -777,12 +830,10 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		telemetry.ItemsRead(r.Context(), "user_inputs", sessioncache.AnswerNotCacheable.String())
+		telemetry.ItemsRead(r.Context(), "user_inputs", h.sessionCache.ObserveIndexHistory(key, session, index.History).String())
 		writeJSON(w, index)
 		return
 	}
-	sid := r.PathValue("sid")
-	key, session := m.cacheSession(sid)
 	cacheQuery := sessioncache.QueryFrom(q)
 	res, cached := h.sessionCache.Answer(key, session, cacheQuery, !m.reachable())
 	if !cached.Served() {
@@ -808,9 +859,14 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		hasNewer := res.MoreAfter() || res.More() || atoi(q.Get("before_seq")) > 0 || atoi(q.Get("through_seq")) > 0
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), hasNewer)
 	}
-	res.SetItems(h.formatHTTPItems(r, res.Items()))
+	latestPage := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
+	rows := res.Items()
+	if latestPage {
+		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows)
+	}
+	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
-	allowBind := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0 && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
+	allowBind := latestPage && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
 	h.ttft.Annotate(m.cfg.ID, sid, res.Items(), allowBind)
 	if q.Get("lazy_images") == "1" {
 		res.SetItems(proto.WithoutImageData(res.Items()))
@@ -886,6 +942,17 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 		h.asstOf(h.sessionOwner(m.cfg.ID, r.PathValue("sid"))).notify(assistantwire.EventSessionItems, assistantwire.SessionItems{MachineID: m.cfg.ID, SessionID: r.PathValue("sid"),
 			Items: []proto.Item{it}})
 	}
+	if it.RuntimePlaceholder && transcript.ReplyPlaceholder(it.Text) {
+		if row, listed := m.session(r.PathValue("sid")); listed && m.isAssistant(row) {
+			owner := h.sessionOwner(m.cfg.ID, r.PathValue("sid"))
+			callCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			it = transcripttext.MarkItem(callCtx, m.cfg.ID, r.PathValue("sid"), it, m.call,
+				transcripttext.Caller(h.managerCaller(owner)))
+		}
+	}
+	// MarkItem reads the node's unlocalized page. Run the client projection once over the final item so a settled
+	// Chinese notice is translated and compatibility rewriting still applies.
 	full.Item = h.formatHTTPItems(r, []proto.Item{it})[0]
 	writeItemsJSON(w, full)
 }
@@ -1023,13 +1090,13 @@ func (h *Hub) proxyBodyFor(method string, timeout time.Duration, mutate ...func(
 
 // interruptSession also retires pending follow-ups through the manager; this is the apps' Stop, so the node may answer first.
 func (h *Hub) interruptSession(w http.ResponseWriter, r *http.Request, m *Machine) {
+	sid, received := r.PathValue("sid"), time.Now().UTC()
 	p, ok := optionalObject(w, r, 32<<20)
 	if !ok {
 		return
 	}
-	sid := r.PathValue("sid")
-	p["session_id"], p["interactive"] = sid, true
-	r = h.sharing().CaptureHumanSubmission(r, "")
+	clientop.InterruptParams(p, sid, received)
+	r = h.captureHumanSubmission(r, "")
 	out, ok := h.callNode(w, r, m, "session.interrupt", p, 90*time.Second, "", nil)
 	if !ok {
 		return
@@ -1065,60 +1132,16 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Stream each kept list to avoid copying the fleet before encoding.
-	var lists []stampedList
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	out := sessioncache.NewLegacyList(w, h.requestLang(r))
 	for _, m := range h.machinesNow() {
 		owner := h.machineOwner(m.cfg.ID)
 		if mid != "" && m.cfg.ID != mid || em != "" && owner != em || named != "" && owner != named {
 			continue
 		}
-		lists = append(lists, stampedList{h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner})
+		out.Add(h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner)
 	}
-	writeSessionLists(w, lists, h.requestLang(r))
-}
-
-// stampedList is a machine's list as kept, and the manager its sessions go out with.
-type stampedList struct {
-	list    []proto.Session
-	manager string
-}
-
-const sessionsFlushAt = 32 << 10
-
-// writeSessionLists streams bounded, manager-stamped rows without cloning the retained lists.
-func writeSessionLists(w http.ResponseWriter, lists []stampedList, lang i18n.Lang) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	var buf bytes.Buffer
-	buf.Grow(sessionsFlushAt + 8<<10)
-	buf.WriteString(`{"sessions":[`)
-	enc := json.NewEncoder(&buf) // escapes HTML, as writeJSON does
-	var scratch proto.Session
-	n := 0
-	for _, l := range lists {
-		for i := range l.list {
-			scratch = l.list[i] // a plain struct copy: the slices point into the kept list, only nilled here
-			scratch.Manager = l.manager
-			scratch.AttentionReason = sessioncache.AttentionReason(lang, scratch.AttentionReason)
-			scratch.CutLegacyList()
-			mark := buf.Len()
-			if n > 0 {
-				buf.WriteByte(',')
-			}
-			if enc.Encode(&scratch) != nil {
-				buf.Truncate(mark)
-				continue
-			}
-			buf.Truncate(buf.Len() - 1) // the '\n' Encode ends each value with
-			n++
-			if buf.Len() >= sessionsFlushAt {
-				if _, err := w.Write(buf.Bytes()); err != nil {
-					return // the client is gone
-				}
-				buf.Reset()
-			}
-		}
-	}
-	buf.WriteString("]}\n")
-	_, _ = w.Write(buf.Bytes())
+	out.Close()
 }
 
 type sessionStartRequest struct {
@@ -1239,7 +1262,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		return
 	}
 	if !handoff && !hasSubagent && replay == nil {
-		r = h.sharing().CaptureHumanSubmission(r, p.Prompt)
+		r = h.captureHumanSubmission(r, p.Prompt)
 	}
 	// Taken before the to-do handoff adds its own words and images: only the owner's own input counts.
 	firstInput := p.ResumeSessionID == "" && (strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0)
@@ -1720,6 +1743,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	engine := proto.EngineNames[cmp.Or(p.Host, startEngine(m.info))]
 	m.mu.Unlock()
 	res.LauncherNote = apierr.JoinNotes(h.requestLang(r), note, apierr.StartInstead(h.requestLang(r), engine, m.name(), res.Instead, res.Session))
+	if !listed && res.Session.SessionID != "" {
+		h.rememberRecentStart(m.cfg.ID, owner, res.Session)
+	}
 	res.Session = h.toldTo(r).Row(m.cfg.ID, res.Session)
 	writeJSON(w, res)
 	if p.TabName == "" && p.ResumeSessionID == "" && !desktopStartLauncher(resolvedLauncher) {
@@ -1792,6 +1818,7 @@ type client struct {
 	conn           *websocket.Conn
 	frameMu        sync.Mutex // held for each data frame writeWS writes (rejectClientHello: client_admission.go)
 	out            chan []byte
+	terminal       *socketflow.TerminalQueue
 	bootstrap      *socketBootstrap
 	mu             sync.Mutex
 	meter          *socketTraffic
@@ -2256,11 +2283,9 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
 	type form struct {
-		lang             i18n.Lang
-		lazy             bool
-		markdownCloseout bool
-		ring             bool // draws ```persona-card rings (card_compat.go)
-		toolViews        bool // draws Item.ToolViews / Fold.ToolViews (proto.FeatureToolViews)
+		lang  i18n.Lang
+		lazy  bool
+		draws transcripttext.Draws
 	}
 	// Serialize item batches while their frames are built outside the registry lock.
 	key := [2]string{machineID, sessionID}
@@ -2274,9 +2299,8 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 		canonical bool
 	}
 	variantLocked := func(c *client) variant {
-		features := c.meta.features
-		return variant{form{lang: c.frameLangLocked(), lazy: c.lazy, ring: features[featureCardRing],
-			markdownCloseout: features[featureMarkdownCloseout], toolViews: features[proto.FeatureToolViews]}, c.canonical()}
+		draws := transcripttext.DrawsOf(c.meta.Platform, func(f string) bool { return c.meta.features[f] })
+		return variant{form{lang: c.frameLangLocked(), lazy: c.lazy, draws: draws}, c.canonical()}
 	}
 	type target struct {
 		client     *client
@@ -2299,7 +2323,7 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	framesFor := func(v variant) [][]byte {
 		frames, ok := msgs[v.form]
 		if !ok {
-			its := clientItemsCompat(v.lang, v.ring, v.markdownCloseout, v.toolViews, transcripttext.Items(v.lang, items))
+			its := transcripttext.ClientItems(v.lang, v.draws, transcripttext.Items(v.lang, items))
 			if v.lazy {
 				its = proto.WithoutImageData(its)
 			}
@@ -2425,7 +2449,8 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	c.out = make(chan []byte, 512)
-	c.bootstrap = &socketBootstrap{batches: make(chan [][]byte, 2)}
+	c.terminal = socketflow.NewTerminalQueue(socketflow.DefaultTerminalFrames, socketflow.DefaultTerminalBytes, &h.traffic.flow)
+	c.bootstrap = socketflow.NewBootstrap(nil)
 	c.traffic = h.requestTrafficAttribution(r, who)
 	c.startSocketTraffic(strings.Contains(upgrade.Header().Get("Sec-WebSocket-Extensions"), "permessage-deflate"))
 	c.uiConnection = randomHex(24)
@@ -2472,6 +2497,9 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		h.terminalDrop(c)
 		h.fullDrop(c)
+		if c.terminal != nil {
+			c.terminal.Close()
+		}
 		h.uiConnectionGone(c)
 		for _, manager := range c.extTerm.Managers() {
 			_ = h.notifyBus(manager, extwire.EventExtTerminalConnectionGone, h.uiPrincipal(c))
@@ -2524,7 +2552,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	h.sendPendingInteractions(c, false)
 	h.sendDesktops(c)
-	c.bootstrap.publish(c.out, true)
+	c.bootstrap.Publish(c.out, true)
 
 	for {
 		_, data, readErr := conn.Read(ctx)
@@ -2803,7 +2831,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	defer cancel()
 	defer h.enterForegroundRead(m)()
 	c.mu.Lock()
-	lazy, fold := c.lazy, c.fold
+	lazy, fold, platform := c.lazy, c.fold, c.meta.Platform
 	c.mu.Unlock()
 	key, session := m.cacheSession(sid)
 	after := since
@@ -2822,7 +2850,12 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		if !res.Stale() {
 			h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), res.MoreAfter())
 		}
-		items := clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), transcripttext.Items(c.lang(), h.withInjected(res.Items())))
+		latestPage := page == 0 && since == 0
+		items := res.Items()
+		if latestPage {
+			items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
+		}
+		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {
 			items = proto.WithoutImageData(items)
 		}

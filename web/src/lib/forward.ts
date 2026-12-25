@@ -12,6 +12,7 @@ import { t } from "../i18n";
 import { isAppLink } from "./compatibility";
 import { clock } from "./format";
 import type { MessagePick } from "./message-pick";
+import { plainMarkdownLines } from "./plain-markdown";
 import type { Item, Session } from "./types";
 
 export const FORWARD_KIND = "forward";
@@ -78,10 +79,9 @@ export function forwardMeta(a: Attrs): string {
   return [a?.machine, clock(a?.time)].filter(Boolean).join(" · ");
 }
 
-/** A forward's words in its card: its own lines, blank ones dropped. */
+/** A forward's words in its card: its own lines without their Markdown marks, blank ones dropped. */
 export function forwardSummary(text: string): string {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  return lines.length ? lines.join("\n").slice(0, 1200) : t("chat-forward.no_content");
+  return plainMarkdownLines(text, 1200) || t("chat-forward.no_content");
 }
 
 // ── opening the picker ───────────────────────────────────

@@ -813,3 +813,42 @@ func TestCapacityCooldownConcurrentObserveClearAndHealthReadsRace(t *testing.T) 
 	}
 	wg.Wait()
 }
+
+func TestMultiProtocolEndpointSuccessClearsModelCooldownWhileSiblingFails(t *testing.T) {
+	ctx := t.Context()
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	withRootHostL2(f)
+	s := newTestService(t, f)
+	if err := s.host.Store().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-claude", Agent: "claude", Channel: "ch-multi", BaseURL: "https://relay.example/v1"}},
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", Channel: "ch-multi", BaseURL: "https://relay.example/v1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second)
+	t1 := t0.Add(5 * time.Second)
+
+	// Sibling protocol endpoint (codex) fails, so aggregate channel health stays HealthFailing.
+	s.RecordHealth(ctx, "server", "relay-codex", HealthResult{
+		Ok: false, Agent: "codex", Kind: ErrKindUpstream, Err: "HTTP 503 bad gateway", Source: HealthSourceCheck, At: t0,
+	})
+	// Both protocol endpoints have active per-model capacity cooldowns.
+	s.recordModelCapacityCooldownAtWithKind(ctx, "server", "relay-claude", "", "claude-opus-5-5", "s-claude", assistantwire.LauncherErrorUpstream, "503 no_account: no eligible upstream account", t0, t0)
+	s.recordModelCapacityCooldownAtWithKind(ctx, "server", "relay-codex", "", "gpt-5", "s-codex", assistantwire.LauncherErrorUpstream, "503 no_account: no eligible upstream account", t0, t0)
+
+	// A passing probe on relay-claude succeeds on its endpoint even while relay-codex keeps aggregate out.State failing.
+	out := s.RecordHealth(ctx, "server", "relay-claude", HealthResult{
+		Ok: true, Agent: "claude", Model: "claude-opus-5-5", Source: HealthSourceCheck, At: t1,
+	})
+	if out.State != HealthFailing {
+		t.Fatalf("aggregate multi-protocol state = %q, want %q while sibling endpoint fails", out.State, HealthFailing)
+	}
+	if _, cooling := s.ModelCapacityCooldown(ctx, "server", "relay-claude", "", "claude-opus-5-5", t1.Add(time.Second)); cooling {
+		t.Fatal("passing probe on relay-claude did not clear claude-opus-5-5 capacity cooldown while sibling codex endpoint failed")
+	}
+	if _, cooling := s.ModelCapacityCooldown(ctx, "server", "relay-codex", "", "gpt-5", t1.Add(time.Second)); !cooling {
+		t.Fatal("passing probe on relay-claude must not clear sibling relay-codex gpt-5 capacity cooldown")
+	}
+}

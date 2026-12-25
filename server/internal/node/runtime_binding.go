@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,6 +43,7 @@ type runtimeEndpoint interface {
 	attestSessionOrigin(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	attestSessionGuest(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	allowRuntimeToken(*runtimeConn, string) error
+	visitorRun(context.Context, json.RawMessage) (any, error)
 	recordsLoaded() bool
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
@@ -123,7 +125,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		filterDesktopMCPTools(&res)
 	}
 	if assistant && !p.LeaderOnly && !isGuest && !isVisitor {
-		visibility := discoveryVisibility(res)
+		visibility := localext.DiscoveryVisibility(res)
 		res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 		if h.remoteAgent() {
 			if p.SessionID == "" {
@@ -282,7 +284,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		for _, s := range list {
 			id, to := s.SessionID, observedModes[s.SessionID]
 			requested := n.assistantModeOf(id)
-			if !slices.Contains(permissionModes, to) || !slices.Contains(permissionModes, requested) || !n.runtimes.owns(h, id) {
+			if !slices.Contains(proto.PermissionModes, to) || !slices.Contains(proto.PermissionModes, requested) || !n.runtimes.owns(h, id) {
 				continue
 			}
 			from, report := h.observedModes.Observe(id, requested, to,
@@ -290,7 +292,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			if !report {
 				continue
 			}
-			if !slices.Contains(permissionModes, from) {
+			if !slices.Contains(proto.PermissionModes, from) {
 				from = requested
 			}
 			_ = n.peer.Notify(proto.EventModeObserved, proto.ModeObservedEvent{SessionID: wireids.SessionID(id),

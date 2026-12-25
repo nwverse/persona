@@ -2,6 +2,7 @@ import type { PastedBlock } from "../../lib/composer-pasted";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 import { base64File } from "../../lib/attachments";
 import { useCloseOnBack } from "../../lib/back-close";
 import { focusComposerInput, isComposerTypingKey, registerPreviewEditor } from "../../lib/dock-focus";
@@ -429,7 +430,10 @@ export function DraftPreview({ placements, preview, input, ime, showExpand, draf
   const toggleExpanded = () => {
     if (ime.tracker.current.active) return;
     if (preview) input.current?.focus({ preventScroll: true });
-    else onPreview();
+    else {
+      countUse(COMPOSER_DRAFT_PREVIEW);
+      onPreview();
+    }
   };
   const onKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (!preview || e.defaultPrevented || ime.busy(e.nativeEvent)) return;
@@ -442,7 +446,7 @@ export function DraftPreview({ placements, preview, input, ime, showExpand, draf
     } else if (enterSends(e, false)) {
       // Plain Enter still activates a focused link. Only the explicit send chord belongs to the draft.
       onSend(e);
-    } else if (isComposerTypingKey(e.nativeEvent)) {
+    } else if (isComposerTypingKey(e.nativeEvent, e.currentTarget)) {
       // Reopen this editor before the browser inserts the character. Window shortcuts must not reuse the key.
       e.stopPropagation();
       focusComposerInput(e.currentTarget);

@@ -440,6 +440,13 @@ extension Theme {
         static let sheet = "tablecells"
         /// A slide deck (PowerPoint, Keynote).
         static let slides = "rectangle.on.rectangle.angled"
+        /// A PDF in a list of files (`FileGlyph`); `filePDF` is the filled one on a colored badge.
+        static let pdf = "doc.richtext"
+        /// A Markdown file drawn rather than its source (the viewer's mode button): the page as it reads, as a PDF is.
+        static let rendered = pdf
+        /// A font file and a database file (`FileGlyph`). Not a `textformat` symbol: those turn into words in Chinese.
+        static let fileFont = "a.square"
+        static let fileDatabase = "cylinder"
         /// A database table (Feishu Base).
         static let base = "square.grid.3x2"
         /// A Moments (Feishu Moments) post in the inbox: the company's public feed.
@@ -475,7 +482,7 @@ extension Theme {
         static let allMachines = "square.grid.2x2"
         /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
         static let overview = allMachines
-        /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
+        /// The Bots page: the Lark gateway's personal agents and the computers' bots (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
         static let machine = "desktopcomputer"

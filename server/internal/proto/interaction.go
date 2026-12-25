@@ -77,13 +77,13 @@ func (ix Interaction) UnwaitedAcrossRestart() bool {
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
-// not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
-// cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
-// is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
-// checks it beside this. False otherwise.
+// not raised in a Just me turn (whose push says nothing of what it asks) nor only to read (TerminalOnly), and whose
+// asker did not say going ahead cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first).
+// A space conversation's card is never answered so either; only the hub and the manager can tell one (identity.InSpace
+// on its cwd), and each checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
+		ix.TerminalOnly || len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -204,7 +204,8 @@ const (
 
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
-// ordinary detail rendering. It never carries or changes a gate decision.
+// ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
+// assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
 	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
 	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`
@@ -332,8 +333,13 @@ func editTodoIDs(key string, v any, edit func(id string) string) any {
 
 type Interaction struct {
 	// CanAttachReceipt advertises a tool-result hook for this specific card.
-	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
-	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	CanAttachReceipt bool `json:"can_attach_receipt,omitempty"`
+	// TerminalOnly marks a card to read: only the place that asked takes its answer. The apps lock it and the hub
+	// refuses an answer (terminal_only).
+	TerminalOnly bool `json:"terminal_only,omitempty"`
+	// AnswerIn names the app that takes the answer of a TerminalOnly card, for the line that says where to give it.
+	// Absent: the agent's own terminal or app.
+	AnswerIn                  AnswerApp       `json:"answer_in,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
 	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
@@ -395,8 +401,8 @@ type Interaction struct {
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
-	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
-	// supplied values are discarded.
+	// card can show the target, mentions and full body up front. It decides nothing in the node's gate, but the manager
+	// may let the send go with no card because of it (see ApprovalMessagePreview). Runtime-supplied values are discarded.
 	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// LoopPathsVerified confirms the executing node checked fixed loop operands.
 	LoopPathsVerified bool `json:"loop_paths_verified,omitempty"`
@@ -406,6 +412,10 @@ type Interaction struct {
 	// ReadPathsVerified is set only by the executing node when every path a Bash
 	// inspection names stays in its workspace once links resolve. Older nodes leave it false.
 	ReadPathsVerified bool `json:"read_paths_verified,omitempty"`
+	// ExternalReadVerified is the executing node's proof that a native read-only dispatch
+	// contains a configured external command and every segment is read-only on this exact input.
+	// Older nodes and untrusted runtime-originated cards leave it false.
+	ExternalReadVerified bool `json:"external_read_verified,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
 	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.
@@ -415,6 +425,9 @@ type Interaction struct {
 	ReadPathsUnconfirmed bool `json:"read_paths_unconfirmed,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
 	PlanThen string `json:"plan_then,omitempty"`
+	// PlanSelfEntered is set by the executing node when an ExitPlanMode card came from an agent-initiated
+	// EnterPlanMode transition rather than an owner or launch plan-mode selection.
+	PlanSelfEntered bool `json:"plan_self_entered,omitempty"`
 	// EditableText is the outgoing body text an eligible Lark send/reply approval card (Claude Code Bash PreToolUse,
 	// a local assistant_environment runtime command gate, or the node's MCP command-gate tool) may let the user edit
 	// before allowing. Only those command gates set it; untrusted runtimes and other cards cannot declare it.

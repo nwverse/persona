@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { plainMarkdown } from "./plain-markdown";
+import { plainMarkdown, plainMarkdownLines } from "./plain-markdown";
 
 describe("plainMarkdown (#1508)", () => {
   it("drops headings, emphasis and list markers", () => {
@@ -51,5 +51,31 @@ describe("plainMarkdown (#1508)", () => {
   it("is empty for nothing", () => {
     expect(plainMarkdown(undefined)).toBe("");
     expect(plainMarkdown("  \n")).toBe("");
+  });
+});
+
+describe("plainMarkdownLines (#41717)", () => {
+  it("keeps the lines, an item's number, bullet or box and code as written, and drops the marks", () => {
+    const md = "> **Two** deadlines\n\n## Friday\n1. the `table`\n* a [link](https://example.com)\n- [x] done\n- [ ] not yet\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n```sh\n# not a **heading**\n```";
+    expect(plainMarkdownLines(md, 1200)).toBe("Two deadlines\nFriday\n1. the table\n• a link\n☑ done\n☐ not yet\na · b\n1 · 2\n# not a **heading**");
+  });
+
+  it("reads no more than it was asked for", () => {
+    expect(plainMarkdownLines("**ab**\n".repeat(50_000), 6)).toBe("ab\nab");
+    expect(plainMarkdownLines(undefined, 5)).toBe("");
+    // the rest of a cut line is left out, and nothing after it is shown as if it came next
+    expect(plainMarkdownLines("**abc** defgh\nnext", 10)).toBe("abc de");
+  });
+
+  it("keeps words in angle brackets and code inside a quote", () => {
+    expect(plainMarkdownLines("a List<String> for <me@example.com><br>", 1200)).toBe("a List<String> for <me@example.com>");
+    expect(plainMarkdownLines("> ```sh\n> # a comment\n> ```\n> done", 1200)).toBe("# a comment\ndone");
+    expect(plainMarkdownLines("```\n> git status\n```\n> done", 1200)).toBe("> git status\ndone");
+  });
+
+  it("does not slow down with the length of an unbroken line", () => {
+    const started = performance.now();
+    for (let i = 0; i < 5; i++) plainMarkdownLines("0a1b2c3d".repeat(12_000), 1200);
+    expect(performance.now() - started).toBeLessThan(2_000); // whole, one such line took over 7 s
   });
 });

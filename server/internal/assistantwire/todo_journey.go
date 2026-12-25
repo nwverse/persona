@@ -286,6 +286,8 @@ const (
 	TodoJourneyRelationOrigin     TodoJourneyRelation = "origin"
 	TodoJourneyRelationPR         TodoJourneyRelation = "pr"
 	TodoJourneyRelationRun        TodoJourneyRelation = "run"
+	TodoJourneyRelationDecision   TodoJourneyRelation = "decision"
+	TodoJourneyRelationCriterion  TodoJourneyRelation = "criterion"
 	// TodoJourneyRelationPlanOrigin is the historical plan named by the task, not a current execution assignment.
 	TodoJourneyRelationPlanOrigin TodoJourneyRelation = "plan_origin"
 )

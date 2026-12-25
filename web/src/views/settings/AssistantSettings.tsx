@@ -37,6 +37,7 @@ import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch, SettingMetaBadge } from "./SettingsParts";
 import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
+import { hasMeetingCompanionFields, MeetingCompanionRows, type MeetingCompanionPatch } from "./MeetingCompanionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
@@ -97,6 +98,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
@@ -111,6 +113,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   meeting_transcription_extension?: string;
   meeting_glossary?: string[];
   meeting_transcription_ready?: boolean;
+  meeting_live_explainer?: boolean;
+  meeting_live_explainer_context?: string;
+  meeting_private_ask_enabled?: boolean;
+  meeting_private_ask_mode?: string;
   /** The reminders while a meeting records (#22603): minutes (0: never) and the auto-end; only from a hub that has them. */
   meeting_quiet_minutes?: number;
   meeting_limit_minutes?: number;
@@ -387,6 +393,19 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [replyWakeBusy, setReplyWakeBusy] = useState(false);
+  const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
+    setReplyWakeBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { agent_reply_wake_default: value } });
+      if (r.manager !== manager || r.agent_reply_wake_default !== value) {
+        throw new Error(t("settings-assistantsettings.reply_wake_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, agent_reply_wake_default: r.agent_reply_wake_default } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setReplyWakeBusy(false); }
+  };
   const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
@@ -630,6 +649,47 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setMeetingBusy(false); }
+  };
+
+  const [meetingCompanionBusy, setMeetingCompanionBusy] = useState(false);
+  const saveMeetingCompanion = async (patch: MeetingCompanionPatch): Promise<boolean> => {
+    setMeetingCompanionBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager) throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      if (patch.meeting_live_explainer !== undefined && r.meeting_live_explainer !== patch.meeting_live_explainer) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (
+        patch.meeting_live_explainer_context !== undefined &&
+        (r.meeting_live_explainer_context ?? "") !== patch.meeting_live_explainer_context
+      ) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_enabled !== undefined && r.meeting_private_ask_enabled !== patch.meeting_private_ask_enabled) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_mode !== undefined && r.meeting_private_ask_mode !== patch.meeting_private_ask_mode) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      setInfo((i) =>
+        i
+          ? {
+              ...i,
+              meeting_live_explainer: r.meeting_live_explainer,
+              meeting_live_explainer_context: r.meeting_live_explainer_context,
+              meeting_private_ask_enabled: r.meeting_private_ask_enabled,
+              meeting_private_ask_mode: r.meeting_private_ask_mode,
+            }
+          : i,
+      );
+      return true;
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      return false;
+    } finally {
+      setMeetingCompanionBusy(false);
+    }
   };
 
   const [standingBusy, setStandingBusy] = useState(false);
@@ -1027,6 +1087,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary) ||
+    hasMeetingCompanionFields(info) ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
   const cacheKeepaliveCustomized = info?.cache_keepalive === true ||
@@ -1192,6 +1253,17 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             onChange={(e) => void setWorkspacePreference(e.target.value as "prefer-existing" | "prefer-new")}>
             <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
+          </select>
+        </Row>
+        <Row label={t("settings-assistantsettings.reply_wake_default")} hint={t("settings-assistantsettings.reply_wake_default_hint")} wrapHint stackOnNarrow anchor="reply-wake-default">
+          <select aria-label={t("settings-assistantsettings.reply_wake_default")}
+            value={info?.agent_reply_wake_default ?? "immediate"}
+            disabled={!info || info.manager !== manager || replyWakeBusy}
+            className={cx(settingsFieldClass, "w-full sm:w-auto")}
+            onChange={(e) => void setReplyWakeDefault(e.target.value as "immediate" | "deferred" | "none")}>
+            <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+            <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+            <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
           </select>
         </Row>
         <WorkspaceCleanupRetentionRow
@@ -1586,6 +1658,18 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
               {Array.isArray(info?.meeting_glossary) && (
                 <MeetingGlossaryRow terms={info.meeting_glossary} disabled={info.manager !== manager || meetingTxBusy} onSave={(terms) => saveMeetingTranscription({ meeting_glossary: terms })} />
               )}
+            </Group>
+          )}
+          {hasMeetingCompanionFields(info) && (
+            <Group anchor="meeting-companion" title={t("settings-assistantsettings.meeting_companion_title")} footer={t("settings-assistantsettings.meeting_companion_models_hint")}>
+              <MeetingCompanionRows
+                liveExplainer={info?.meeting_live_explainer}
+                liveExplainerContext={info?.meeting_live_explainer_context}
+                privateAskEnabled={info?.meeting_private_ask_enabled}
+                privateAskMode={info?.meeting_private_ask_mode}
+                disabled={info?.manager !== manager || meetingCompanionBusy}
+                onSave={saveMeetingCompanion}
+              />
             </Group>
           )}
           {/* the reminders while a meeting records (#22603): hub transcription bills by the second */}

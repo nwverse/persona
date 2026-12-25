@@ -52,8 +52,9 @@ var startWrappers = map[string]string{
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
-	"startScheduledConversation":   "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession": "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
+	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -77,6 +78,8 @@ var supervisedStarts = map[string]string{
 	// Stage handoffs and read-only verification seats share the task ledger created by
 	// runPlanTaskStart or prepareAgentTask. Neither replaces or closes its supervision.
 	"startRoleWorker": "startPlanWithReleaseOptions",
+	// Turn-1 zero-progress 503/529 auto-failover replaces the failed worker on the same existing to-do and keeps its ledger.
+	"tryWorkTurn1Failover": "tryWorkTurn1Failover",
 }
 
 // hubStartWrappers are the hub's own starts on a node (a node start method named as a string) that pass a start on:
@@ -122,7 +125,6 @@ var startOptOuts = map[string]string{
 	"Fork":                                "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
 	"StartReplacement":                    "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
 	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
-	"followupSend":                        "a follow-up question the owner asks on a meeting recording: the user's own conversation (modules/recording)",
 	// The hub's own routes, which call the node themselves (internal/hub).
 	"startSession":       "the apps' POST /api/v1/sessions: the user started the Agent by hand (an extension's or a scoped token's start has its origin recorded by the manager)",
 	"busReplayHeldStart": "a start the owner made in the app while its computer was away, played again once it is back: the user's own Agent",

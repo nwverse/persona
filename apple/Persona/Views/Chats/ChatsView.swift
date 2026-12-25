@@ -671,7 +671,7 @@ struct ChatsView: View {
         ToolbarItem(placement: .topBarLeading) { AgentsListMenu(actions: menuActions) }
         if showsPersonalEntry {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { openFromList(PersonalAgentsRoute()) } label: { Label("Personal Agents", systemImage: Theme.Icon.personalAgents) }
+                Button { openFromList(PersonalAgentsRoute()) } label: { Label("Bots", systemImage: Theme.Icon.personalAgents) }
                     .accessibilityIdentifier("agents.personal")
             }
         }
@@ -984,7 +984,7 @@ struct ChatsView: View {
         AppModel.rememberChat(nil)
         spaceAt = [:]
         if rootsMode, let unified {
-            // Personal Agents is the root (#8359), the conversation pushed on it: its ‹ goes back to that list.
+            // The Bots page is the root (#8359), the conversation pushed on it: its ‹ goes back to that list.
             unified.select(.page(AnyHashable(PersonalAgentsRoute())), path: $path)
             var t = Transaction()
             t.disablesAnimations = true
@@ -1037,7 +1037,7 @@ private struct AgentsList: View {
     var personalCount: Int?
     var beginSearch: () -> Void
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
-    /// get a heading of their own with the list's ⋯, Personal Agents and New Session (`UnifiedSidebarColumn`).
+    /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
     var sidebarRows: AnyView? = nil
     @Environment(\.unifiedSidebar) private var unified
     /// The split it is in (the Sidebar layout on a phone: the drawer's, `SplitDetail.drawer`).
@@ -2292,7 +2292,7 @@ private struct AgentsList: View {
 
     #if os(iOS)
     /// The Sidebar layout's Agents heading (#6332), as the web sidebar's: the name, then the list's ⋯ (grouping, sort,
-    /// display, fold all), Personal Agents and New Session, which the Agents page has in its bar.
+    /// display, fold all), Bots and New Session, which the Agents page has in its bar.
     private var unifiedAgentsHeading: some View {
         HStack(spacing: Theme.Space.xs) {
             // The name in the Persona rows' heading box (`SidebarHeadingBox`, #10551): the row is as tall as Pages' and
@@ -2314,7 +2314,7 @@ private struct AgentsList: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Personal Agents")
+                .accessibilityLabel("Bots")
                 .accessibilityIdentifier("agents.personal")
             }
             if directoryLayout.shows(.newAgent) {
