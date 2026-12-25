@@ -166,6 +166,8 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer " + strings.Repeat("while the model wrote ", 5) + "while…"}, state: db.TurnNeedsManual},
 		{name: "a node that says only what kind of error it was", words: "You've hit your session limit", queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorUsageLimit}, state: db.TurnNeedsManual},
+		{name: "a node that says only that it was a passing error", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorTransient}, state: db.TurnResuming, sends: 1},
 		{name: "stopped, with the error's own words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
 		{name: "the turn was stopped after those last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
@@ -213,6 +215,28 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 				t.Fatalf("state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
 			}
 		})
+	}
+}
+
+// A joined message behind an error waits for its conversation to be listed, but not for good.
+func TestJoinedMessageOfAnUnlistedConversationIsLetGo(t *testing.T) {
+	for _, tc := range []struct {
+		age   time.Duration
+		state string
+	}{{turnResumeNoticeAge - time.Hour, db.TurnPending}, {turnResumeNoticeAge + time.Hour, db.TurnNeedsManual}} {
+		h := newResumeHarness()
+		now := time.Now()
+		sent := now.Add(-tc.age)
+		h.fs.rows[rapidOwnerID].CreatedAt, h.fs.rows[rapidOwnerID].UpdatedAt = sent, sent
+		h.fh.items = []proto.Item{
+			{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "earlier", TS: sent.Add(-time.Minute)},
+			{ID: "a0#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "API Error: 503 upstream", IsError: true, TS: sent},
+			{ID: "u1#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check logs", ClientMsgID: rapidOwnerID, Queued: true, TS: sent},
+		}
+		New(h.host).Sweep(t.Context(), now)
+		if row := h.row(); row.State != tc.state || h.sends() != 0 || len(h.fh.restartNotices) != 0 {
+			t.Errorf("%s old: state=%s sends=%d restart notices=%d", tc.age, row.State, h.sends(), len(h.fh.restartNotices))
+		}
 	}
 }
 

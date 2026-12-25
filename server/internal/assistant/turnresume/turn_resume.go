@@ -322,10 +322,12 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		return
 	}
 	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
-		if !listed {
-			return // its row tells whether the conversation still rests with that error
+		if !listed { // its row tells whether the conversation still rests with that error
+			c.abandoned(ctx, t, lastActivity(t, boundary))
+			return
 		}
-		if boundary.MatchesOwnerFailure(failure) || failure == "" && failureKind != "" {
+		// Without words only a lasting error settles it: nothing else would continue the message after a passing one.
+		if boundary.MatchesOwnerFailure(failure) || failure == "" && failureKind != "" && failureKind != proto.TurnErrorTransient {
 			// The conversation still rests with the error of the turn that the message had joined. It is taken care of
 			// like any failed turn: a passing one is continued, the rest waits for the owner. A message that the
 			// runtime had gone on to when the restart killed it is continued below.
