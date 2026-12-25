@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -342,7 +343,7 @@ func linkPersonaSides(list []proto.Session, links map[string]string) {
 	}
 	for i := range list {
 		s := &list[i]
-		if p := parents[s.SessionID]; p != "" && s.ParentAgentID() == "" && !loopsBack(s.SessionID, parents) {
+		if p := parents[s.SessionID]; p != "" && s.ParentAgentID() == "" && !desktop.LoopsBack(s.SessionID, parents) {
 			s.SetParentAgentID(p)
 		}
 	}

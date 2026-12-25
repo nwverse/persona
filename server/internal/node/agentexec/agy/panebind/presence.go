@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -264,9 +265,9 @@ func LockedFile(raw []byte) (LockFile, bool) {
 	return LockFile{Major: uint32(maj), Minor: uint32(min), Ino: inode}, true
 }
 
-// TranscriptWrittenAt returns the latest mtime across a conversation's exported
+// transcriptWrittenAt returns the latest mtime across a conversation's exported
 // transcripts, or zero when neither exists.
-func TranscriptWrittenAt(dir, conversation, compact, full string) time.Time {
+func transcriptWrittenAt(dir, conversation, compact, full string) time.Time {
 	var latest time.Time
 	for _, rel := range []string{full, compact} {
 		info, err := os.Stat(filepath.Join(dir, "brain", conversation, rel))
@@ -295,7 +296,7 @@ func HeldWith(dir, conversation, compact, full string, now time.Time,
 	case LockHeld:
 		return true
 	case LockUnknown, LockUnprobed:
-		writtenAt := TranscriptWrittenAt(dir, conversation, compact, full)
+		writtenAt := transcriptWrittenAt(dir, conversation, compact, full)
 		if writtenAt.IsZero() {
 			return false
 		}
@@ -375,8 +376,50 @@ func ProbeBrainHolders(ctx context.Context, terminals []int, files func(context.
 	return open, ctx.Err() == nil
 }
 
-// ArchiveMethod reports whether method is a native archive or unarchive RPC call.
-func ArchiveMethod(method string) bool {
+// PresenceScanSupported reports whether this platform (Linux or macOS) supports inspecting foreground
+// process file descriptors for agy presence locks.
+func PresenceScanSupported() bool {
+	return runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+}
+
+// PresenceForPane inspects the foreground processes returned by paneProcesses for an open
+// presence/<uuid>.lock within a shared ProbeTimeout deadline (#13603). Returns "" when zero or
+// multiple distinct conversations are found or the context expires.
+func PresenceForPane(ctx context.Context, paneProcesses func(context.Context) ([]int, error), presenceOf func(context.Context, int) string) string {
+	if paneProcesses == nil || presenceOf == nil {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	defer cancel()
+	pids, err := paneProcesses(pctx)
+	if err != nil || len(pids) == 0 {
+		return ""
+	}
+	found := ""
+	for _, pid := range pids {
+		if pctx.Err() != nil {
+			return ""
+		}
+		if pid <= 0 {
+			continue
+		}
+		id := presenceOf(pctx, pid)
+		if id == "" || !presenceUUIDRe.MatchString(id) {
+			continue
+		}
+		if found != "" && found != id {
+			return ""
+		}
+		found = id
+	}
+	if found == "" || pctx.Err() != nil {
+		return ""
+	}
+	return found
+}
+
+// archiveMethod reports whether method is a native archive or unarchive RPC call.
+func archiveMethod(method string) bool {
 	return method == "session.archive" || method == "session.archive_guarded" || method == "session.unarchive"
 }
 
@@ -387,7 +430,7 @@ func OpenCallNeedsPresence(method string, awayRead bool, runtimeArchives func() 
 	if awayRead || method == "session.unwatch" || method == "session.seen" || method == "session.echo_status" {
 		return false
 	}
-	if ArchiveMethod(method) {
+	if archiveMethod(method) {
 		return runtimeArchives != nil && runtimeArchives()
 	}
 	return true

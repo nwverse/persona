@@ -14,8 +14,9 @@ func SecretOrForm(ix proto.Interaction) bool {
 	return ix.Secret || len(ix.Fields) > 0 || ix.Kind == proto.IxElicitation
 }
 
-// OrcaOwnerItemCard reports whether ix is an Orca bot item question (id prefix orcaitem_) that only the owner can
-// answer directly in Orca, or any other card that only the app that asked takes the answer to: the owner gives it there.
+// OrcaOwnerItemCard reports whether ix is an Orca bot item question (id prefix orcaitem_) — only the owner answers it,
+// in the apps or in Orca, since the bot takes the answer as its owner's own words — or any other card that only the app
+// that asked takes the answer to (AnsweredElsewhere): the owner gives it there.
 func OrcaOwnerItemCard(ix proto.Interaction) bool {
 	return ix.Kind == proto.IxQuestion && strings.HasPrefix(ix.ID, "orcaitem_") || ix.AnsweredElsewhere()
 }

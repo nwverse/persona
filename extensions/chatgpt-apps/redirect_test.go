@@ -231,9 +231,13 @@ func TestAuthenticatedBackendDoesNotFollowRedirects(t *testing.T) {
 				t.Fatalf("closed response bodies = %d, want exactly the 3xx body closed", got)
 			}
 			h.assertNoLeak(a.tok.AccessToken, fakeAccount)
-			// The shared client keeps its default redirect policy; the guarded copy is separate.
-			if a.http.CheckRedirect != nil {
-				t.Fatal("a.http.CheckRedirect was changed; the shared client must keep redirects")
+			// The shared client keeps the follow-redirect policy for unauthenticated CDN
+			// downloads (explicit now so the outbound guard sees it); the guarded copy is separate.
+			if a.http.CheckRedirect == nil {
+				t.Fatal("a.http.CheckRedirect must be the explicit CDN follow policy")
+			}
+			if err := a.http.CheckRedirect(nil, nil); err != nil {
+				t.Fatalf("shared client must follow the first redirect hop: %v", err)
 			}
 		})
 	}
@@ -293,8 +297,13 @@ func TestOAuthTokenRequestDoesNotFollowRedirects(t *testing.T) {
 				t.Fatalf("closed response bodies = %d, want exactly the 3xx body closed", got)
 			}
 			h.assertNoLeak(tc.secret)
-			if a.http.CheckRedirect != nil {
-				t.Fatal("a.http.CheckRedirect was changed; the shared client must keep redirects")
+			// The shared client keeps the follow-redirect policy for unauthenticated CDN
+			// downloads (explicit now so the outbound guard sees it); the guarded copy is separate.
+			if a.http.CheckRedirect == nil {
+				t.Fatal("a.http.CheckRedirect must be the explicit CDN follow policy")
+			}
+			if err := a.http.CheckRedirect(nil, nil); err != nil {
+				t.Fatalf("shared client must follow the first redirect hop: %v", err)
 			}
 		})
 	}

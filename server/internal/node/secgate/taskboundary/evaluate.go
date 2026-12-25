@@ -104,6 +104,36 @@ func Evaluate(
 	return Decision{}
 }
 
+// CheckTransferPath enforces bc (no_file_writes and writable_roots) on a receiving-side
+// file-transfer destination path after resolving existing ancestor symlinks via writeboundary.
+func CheckTransferPath(bc *proto.BoundaryConstraints, home, sessionCwd, targetPath string) Decision {
+	if !bc.Active() {
+		return Decision{}
+	}
+	norm, err := bc.Normalize()
+	if err != nil {
+		return deny("invalid_boundary", targetPath, fmt.Sprintf("invalid boundary configuration (%v); refusing fail-closed", err))
+	}
+	if !norm.Active() {
+		return Decision{}
+	}
+	if norm.NoFileWrites {
+		return deny("no_file_writes", targetPath, "file transfer write is forbidden under no_file_writes")
+	}
+	if len(norm.WritableRoots) == 0 {
+		return Decision{}
+	}
+	resolvedRoots, ok := resolveConfiguredRoots(norm.WritableRoots, home, sessionCwd)
+	if !ok {
+		return deny("writable_roots", targetPath, "configured writable_roots could not be resolved safely; refusing fail-closed")
+	}
+	wb := writeboundary.New(writeboundary.ModeEnforce, home, resolvedRoots)
+	if d := wb.CheckPaths(sessionCwd, []string{targetPath}); d.Action() != writeboundary.Allow {
+		return deny("writable_roots", cmp.Or(d.Target(), targetPath), fmt.Sprintf("file transfer target %q is outside allowed writable_roots", cmp.Or(d.Target(), targetPath)))
+	}
+	return Decision{}
+}
+
 func matchDeniedTool(denied []string, toolName, mcpServer string) (string, bool) {
 	if len(denied) == 0 {
 		return "", false

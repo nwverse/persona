@@ -28,7 +28,7 @@ func quotaUsageFixture(t *testing.T, name string) []byte {
 }
 
 // quotaLastCodexSample reproduces the node's lastCodexSample tail driver over already-loaded file
-// bytes: keep the final CodexTailBytes, drop the cut first line when the tail does not start at a
+// bytes: keep the final codexTailBytes, drop the cut first line when the tail does not start at a
 // line boundary, then scan backward through the core.
 func quotaLastCodexSample(t *testing.T, path string) (codexLimitSample, bool) {
 	t.Helper()
@@ -37,8 +37,8 @@ func quotaLastCodexSample(t *testing.T, path string) (codexLimitSample, bool) {
 		return codexLimitSample{}, false
 	}
 	buf := data
-	if len(buf) > CodexTailBytes {
-		buf = buf[len(buf)-CodexTailBytes:]
+	if len(buf) > codexTailBytes {
+		buf = buf[len(buf)-codexTailBytes:]
 		i := bytes.IndexByte(buf, '\n')
 		if i < 0 {
 			return codexLimitSample{}, false
@@ -92,13 +92,13 @@ func TestParseCodexRateLimitsIgnoresWhatIsNotAWindow(t *testing.T) {
 		"bad timestamp": `{"timestamp":"yesterday","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300}}}}`,
 		"not json":      `{"rate_limits": nope`,
 	} {
-		if s, ok := ParseCodexRateLimits([]byte(line)); ok {
+		if s, ok := parseCodexRateLimits([]byte(line)); ok {
 			t.Errorf("%s: parsed %+v", name, s)
 		}
 	}
 	// a limit without an id is Codex's own (older Codex versions)
 	line := `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":-3,"window_minutes":300,"resets_at":0}}}}`
-	s, ok := ParseCodexRateLimits([]byte(line))
+	s, ok := parseCodexRateLimits([]byte(line))
 	if !ok || s.Windows[0].UsedPercent != 0 || s.Windows[0].ResetsAt != nil {
 		t.Errorf("no id: %+v %v", s, ok)
 	}
@@ -106,7 +106,7 @@ func TestParseCodexRateLimitsIgnoresWhatIsNotAWindow(t *testing.T) {
 
 func TestParseCodexRateLimitsCapsOverusedAtAHundred(t *testing.T) {
 	line := `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":130,"window_minutes":300}}}}`
-	s, ok := ParseCodexRateLimits([]byte(line))
+	s, ok := parseCodexRateLimits([]byte(line))
 	if !ok || s.Windows[0].UsedPercent != 100 {
 		t.Errorf("got %+v %v", s, ok)
 	}
@@ -115,7 +115,7 @@ func TestParseCodexRateLimitsCapsOverusedAtAHundred(t *testing.T) {
 func TestLastCodexSampleReadsOnlyTheTailAndSkipsTheCutLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
 	old := `{"timestamp":"2026-11-03T08:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300}}}}` + "\n"
-	pad := `{"timestamp":"2026-11-04T08:00:00.000Z","type":"response_item","payload":{"text":"` + strings.Repeat("x", CodexTailBytes) + `"}}` + "\n"
+	pad := `{"timestamp":"2026-11-04T08:00:00.000Z","type":"response_item","payload":{"text":"` + strings.Repeat("x", codexTailBytes) + `"}}` + "\n"
 	if err := os.WriteFile(path, []byte(old+pad), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestParseCodexRateLimitsCreditsAvailability(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, ok := ParseCodexRateLimits(mkLine(tc.extra))
+			s, ok := parseCodexRateLimits(mkLine(tc.extra))
 			if !ok {
 				t.Fatalf("expected valid sample")
 			}

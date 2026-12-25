@@ -73,11 +73,7 @@ func newGuestSessionID() string {
 }
 
 func guestRecord(machine string, tools []string, kind meetingsessionwire.GuestKind) meetingsessionwire.GuestRecord {
-	return meetingsessionwire.GuestRecord{
-		MachineID: wireids.MachineID(machine),
-		Tools:     slices.Clone(tools),
-		Kind:      kind,
-	}
+	return meetingsessionwire.GuestRecord{MachineID: wireids.MachineID(machine), Tools: slices.Clone(tools), Kind: kind}
 }
 
 // guestSet notes that a conversation the hub is about to start is a guest with tools.
@@ -227,6 +223,7 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
+	s.guests.dm.SetUnrestrictedPolicy(larkxdm.BoolPolicy(s.settings(context.Background()).LarkxGuestFullSessionUnrestricted))
 	return &s.guests.dm
 }
 
@@ -268,7 +265,8 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 	s, run := h.s, func(p StartParams) (string, error) { sess, err := h.s.Start(ctx, p); return sess.SessionID, err }
 	return larkxdm.RunStartGuest(fullSession, tools,
 		func() (string, error) {
-			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
+			visitor, dmVisitor := larkxdm.FullStartVisitor(larkxdm.BoolOn(s.settings(ctx).LarkxGuestFullSessionUnrestricted), id)
+			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: visitor, Purpose: purpose, DMVisitor: dmVisitor})
 		},
 		func(t []string) error { return larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, t) },
 		func(t []string) (string, error) {

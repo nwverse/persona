@@ -3,37 +3,28 @@ package runtimeextras
 import (
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A card under an id of the runtime's own keeps the time the runtime gives, so that asked again it is the same card; a
-// card to read stays a day; the seconds a runtime gives only shorten its life.
-func TestStampCard(t *testing.T) {
-	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+// A runtime's card waits up to the host's cap, or ReadCardWait (24 h) when it is to read; seconds from the runtime only
+// shorten its life.
+func TestCardWait(t *testing.T) {
 	const hook = 30 * time.Minute
-	asked := now.Add(-3 * time.Hour)
 	for _, tc := range []struct {
-		name       string
-		ix         proto.Interaction
-		ownID      bool
-		seconds    int
-		created    time.Time
-		staysUntil time.Time
+		name         string
+		seconds      int
+		terminalOnly bool
+		want         time.Duration
 	}{
-		{"no time given", proto.Interaction{}, true, 0, now, now.Add(hook)},
-		{"its own id and time", proto.Interaction{CreatedAt: asked}, true, 0, asked, now.Add(hook)},
-		{"a time without an id of its own", proto.Interaction{CreatedAt: asked}, false, 0, now, now.Add(hook)},
-		{"a time to come", proto.Interaction{CreatedAt: now.Add(time.Minute)}, true, 0, now, now.Add(hook)},
-		{"to read", proto.Interaction{CreatedAt: asked, TerminalOnly: true}, true, 0, asked, now.Add(24 * time.Hour)},
-		{"shorter", proto.Interaction{}, true, 60, now, now.Add(time.Minute)},
-		{"to read, shorter", proto.Interaction{TerminalOnly: true}, true, 7200, now, now.Add(2 * time.Hour)},
-		{"never longer", proto.Interaction{}, true, 7200, now, now.Add(hook)},
+		{"default", 0, false, hook},
+		{"negative", -10, false, hook},
+		{"shorter", 60, false, time.Minute},
+		{"never longer", 7200, false, hook},
+		{"to read", 0, true, ReadCardWait},
+		{"to read, shorter", 7200, true, 2 * time.Hour},
+		{"to read, never longer", 48 * 3600, true, ReadCardWait},
 	} {
-		ix := tc.ix
-		StampCard(&ix, tc.ownID, now, hook, tc.seconds)
-		if !ix.CreatedAt.Equal(tc.created) || !ix.ExpiresAt.Equal(tc.staysUntil) {
-			t.Errorf("%s: %s until %s, want %s until %s", tc.name, ix.CreatedAt, ix.ExpiresAt, tc.created, tc.staysUntil)
+		if got := CardWait(tc.seconds, hook, tc.terminalOnly); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
 }

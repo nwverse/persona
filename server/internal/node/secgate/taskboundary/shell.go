@@ -1,6 +1,7 @@
 package taskboundary
 
 import (
+	"cmp"
 	"maps"
 	"path/filepath"
 	"strings"
@@ -511,6 +512,7 @@ func checkGitCallPushMerge(args []resolvedArg) (string, bool) {
 
 func checkForgeCallMerge(base string, args []resolvedArg) (string, bool) {
 	var pos []string
+	apiIdx := -1
 	for i := 0; i < len(args); i++ {
 		if !args[i].static {
 			if len(pos) < 2 {
@@ -526,15 +528,115 @@ func checkForgeCallMerge(base string, args []resolvedArg) (string, bool) {
 		if strings.HasPrefix(v, "-") {
 			continue
 		}
-		pos = append(pos, strings.ToLower(v))
+		low := strings.ToLower(v)
+		pos = append(pos, low)
+		if len(pos) == 1 && low == "api" {
+			apiIdx = i
+			break
+		}
 		if len(pos) == 2 {
 			break
 		}
 	}
-	if len(pos) >= 2 && (pos[0] == "pr" || pos[0] == "mr") && pos[1] == "merge" {
-		return base + " " + pos[0] + " merge", true
+	if apiIdx >= 0 {
+		endpoint, mutating, dynamic := parseForgeAPI(args[apiIdx+1:])
+		if dynamic {
+			return base + " api <dynamic>", true
+		}
+		if mutating && forgeAPIEndpointMayPushOrMerge(endpoint) {
+			return base + " api " + cmp.Or(endpoint, "merge"), true
+		}
+		return "", false
+	}
+	if len(pos) >= 2 && (pos[0] == "pr" || pos[0] == "mr") && (pos[1] == "merge" || pos[1] == "update-branch") {
+		return base + " " + pos[0] + " " + pos[1], true
 	}
 	return "", false
+}
+
+// parseForgeAPI inspects arguments after `gh/ghx/glab api` to determine the target endpoint,
+// whether the HTTP call is mutating (explicit non-GET/HEAD method or body/field flags), and
+// whether any argument is non-static.
+func parseForgeAPI(args []resolvedArg) (endpoint string, mutating, dynamic bool) {
+	explicitMethod := ""
+	hasBody := false
+	for i := 0; i < len(args); i++ {
+		if !args[i].static {
+			return "", true, true
+		}
+		v := args[i].val
+		switch {
+		case v == "-X" || v == "--method":
+			if i+1 >= len(args) || !args[i+1].static {
+				return "", true, true
+			}
+			explicitMethod = strings.ToUpper(strings.TrimSpace(args[i+1].val))
+			i++
+		case strings.HasPrefix(v, "--method="):
+			explicitMethod = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(v, "--method=")))
+		case strings.HasPrefix(v, "-X") && len(v) > 2:
+			explicitMethod = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "-X"), "=")))
+		case v == "-f" || v == "-F" || v == "--field" || v == "--raw-field" || v == "--input":
+			hasBody = true
+			if i+1 < len(args) {
+				if !args[i+1].static {
+					return "", true, true
+				}
+				i++
+			}
+		case strings.HasPrefix(v, "-f") && len(v) > 2 ||
+			strings.HasPrefix(v, "-F") && len(v) > 2 ||
+			strings.HasPrefix(v, "--field=") || strings.HasPrefix(v, "--raw-field=") || strings.HasPrefix(v, "--input="):
+			hasBody = true
+		case v == "-H" || v == "--header" || v == "-q" || v == "--jq" || v == "-t" || v == "--template" ||
+			v == "--hostname" || v == "--cache" || v == "-p" || v == "--preview":
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(v, "-"):
+			continue
+		default:
+			if endpoint == "" {
+				endpoint = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+	}
+	if explicitMethod != "" {
+		mutating = explicitMethod != "GET" && explicitMethod != "HEAD"
+	} else {
+		mutating = hasBody
+	}
+	return endpoint, mutating, false
+}
+
+func forgeAPIEndpointMayPushOrMerge(endpoint string) bool {
+	ep := strings.ToLower(strings.TrimSpace(endpoint))
+	if ep == "" || strings.Contains(ep, "%") {
+		return true
+	}
+	ep = strings.TrimPrefix(ep, "/")
+	if idx := strings.IndexAny(ep, "?#"); idx >= 0 {
+		ep = ep[:idx]
+	}
+	ep = strings.TrimSuffix(ep, "/")
+	if ep == "graphql" || strings.HasSuffix(ep, "/graphql") {
+		return true
+	}
+	normEp := "/" + ep
+	if strings.HasSuffix(normEp, "/update-branch") || strings.Contains(normEp, "/update-branch/") ||
+		(strings.Contains(normEp, "/pulls/") && strings.HasSuffix(normEp, "/update")) {
+		return true
+	}
+	for _, marker := range []string{
+		"/merge", "/merges", "/git/refs", "/git/ref/", "/git/commits", "/git/trees", "/git/blobs",
+		"/contents/", "/merge_requests/", "/branches/",
+		"/repository/commits", "/repository/branches", "/repository/files", "/repository/tags",
+	} {
+		if strings.Contains(normEp, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkShellOutwardSend returns (subject, true) if cmd performs or may perform
@@ -668,29 +770,16 @@ func checkForgeCallOutward(base string, args []resolvedArg) (string, bool) {
 		return "", false
 	}
 	if pos[0] == "api" {
+		apiIdx := 0
 		for i := 0; i < len(args); i++ {
-			if !args[i].static {
-				return base + " api", true
+			if args[i].static && strings.EqualFold(args[i].val, "api") {
+				apiIdx = i
+				break
 			}
-			v := args[i].val
-			if v == "-f" || v == "-F" || v == "--field" || v == "--raw-field" || v == "--input" ||
-				strings.HasPrefix(v, "--field=") || strings.HasPrefix(v, "--raw-field=") || strings.HasPrefix(v, "--input=") {
-				return base + " api", true
-			}
-			if v == "-X" || v == "--method" {
-				if i+1 >= len(args) || !args[i+1].static {
-					return base + " api", true
-				}
-				m := strings.ToUpper(args[i+1].val)
-				if m != "GET" && m != "HEAD" {
-					return base + " api " + m, true
-				}
-			}
-			if rest, ok := strings.CutPrefix(v, "--method="); ok {
-				if m := strings.ToUpper(rest); m != "GET" && m != "HEAD" {
-					return base + " api " + m, true
-				}
-			}
+		}
+		_, mutating, dynamic := parseForgeAPI(args[apiIdx+1:])
+		if dynamic || mutating {
+			return base + " api", true
 		}
 		return "", false
 	}
@@ -713,28 +802,60 @@ func checkCurlOutward(args []resolvedArg) bool {
 			return true
 		}
 		v := args[i].val
+		if v == "--" {
+			break
+		}
 		switch {
 		case v == "-X" || v == "--request":
 			if i+1 >= len(args) || !args[i+1].static {
 				return true
 			}
-			m := strings.ToUpper(args[i+1].val)
+			m := strings.ToUpper(strings.TrimSpace(args[i+1].val))
 			if m != "GET" && m != "HEAD" {
 				return true
 			}
 			i++
 		case strings.HasPrefix(v, "--request="):
-			m := strings.ToUpper(strings.TrimPrefix(v, "--request="))
+			m := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(v, "--request=")))
 			if m != "GET" && m != "HEAD" {
 				return true
 			}
-		case v == "-d" || v == "--data" || v == "--data-raw" || v == "--data-binary" || v == "--data-urlencode" || v == "--data-ascii" ||
-			v == "-F" || v == "--form" || v == "--form-string" || v == "-T" || v == "--upload-file" ||
+		case v == "--data" || v == "--data-raw" || v == "--data-binary" || v == "--data-urlencode" || v == "--data-ascii" ||
+			v == "--form" || v == "--form-string" || v == "--upload-file" ||
 			v == "--json" || v == "--mail-from" || v == "--mail-rcpt" ||
-			strings.HasPrefix(v, "-d") && len(v) > 2 ||
 			strings.HasPrefix(v, "--data") || strings.HasPrefix(v, "--form") || strings.HasPrefix(v, "--upload-file=") ||
 			strings.HasPrefix(v, "--json="):
 			return true
+		case strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "--") && len(v) > 1:
+			// Scan POSIX/curl short-option clusters (e.g. -XPOST, -sXPUT, -sd payload).
+			for j := 1; j < len(v); j++ {
+				ch := v[j]
+				switch ch {
+				case 'X':
+					var m string
+					if j+1 < len(v) {
+						m = v[j+1:]
+					} else {
+						if i+1 >= len(args) || !args[i+1].static {
+							return true
+						}
+						m = args[i+1].val
+						i++
+					}
+					m = strings.ToUpper(strings.TrimSpace(m))
+					if m != "GET" && m != "HEAD" {
+						return true
+					}
+					j = len(v)
+				case 'd', 'F', 'T':
+					return true
+				case 'H', 'u', 'A', 'e', 'b', 'c', 'w', 'm', 'x', 'U', 'K', 'E', 'r', 'D', 'y', 'Y', 'z', 'C', 'Q', 'o':
+					if j+1 == len(v) && i+1 < len(args) {
+						i++
+					}
+					j = len(v)
+				}
+			}
 		}
 	}
 	return false
@@ -869,8 +990,32 @@ func verifySimpleCommandWritableRoots(args []string, curCwd *string, wb writebou
 		*curCwd = filepath.Clean(next)
 		return "", true
 
-	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "ls":
+	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "cut", "tr", "ls":
 		// Pure stdout producers; any write redirection was already checked against wb.
+		return "", true
+
+	case "sort":
+		targets, ok := sortOutputTargets(args[1:])
+		if !ok {
+			return "sort", false
+		}
+		for _, target := range targets {
+			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
+				return target, false
+			}
+		}
+		return "", true
+
+	case "uniq":
+		target, ok := uniqOutputTarget(args[1:])
+		if !ok {
+			return "uniq", false
+		}
+		if target != "" {
+			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
+				return target, false
+			}
+		}
 		return "", true
 
 	case "touch", "mkdir", "rmdir", "rm", "tee":
@@ -985,4 +1130,247 @@ func mvAllTargets(args []string) ([]string, bool) {
 		pos = append(pos, a)
 	}
 	return pos, true
+}
+
+const (
+	longOptBool uint8 = iota
+	longOptOptVal
+	longOptValue
+	longOptOutput
+	longOptDeny
+)
+
+type longOptSpec struct {
+	name string
+	kind uint8
+}
+
+// gnuSortLongOpts mirrors GNU coreutils sort's long_options table so getopt_long unambiguous
+// prefix abbreviations (e.g. --o, --ou, --out, --outp, --outpu -> --output) resolve accurately
+// and unrecognized, ambiguous, or unsafe options (--compress-program, --temporary-directory) fail closed.
+var gnuSortLongOpts = []longOptSpec{
+	{"ignore-leading-blanks", longOptBool},
+	{"dictionary-order", longOptBool},
+	{"ignore-case", longOptBool},
+	{"general-numeric-sort", longOptBool},
+	{"ignore-nonprinting", longOptBool},
+	{"month-sort", longOptBool},
+	{"human-numeric-sort", longOptBool},
+	{"numeric-sort", longOptBool},
+	{"random-sort", longOptBool},
+	{"random-source", longOptValue},
+	{"reverse", longOptBool},
+	{"sort", longOptValue},
+	{"version-sort", longOptBool},
+	{"batch-size", longOptValue},
+	{"check", longOptOptVal},
+	{"compress-program", longOptDeny},
+	{"debug", longOptBool},
+	{"files0-from", longOptValue},
+	{"key", longOptValue},
+	{"merge", longOptBool},
+	{"output", longOptOutput},
+	{"stable", longOptBool},
+	{"buffer-size", longOptValue},
+	{"field-separator", longOptValue},
+	{"temporary-directory", longOptDeny},
+	{"parallel", longOptValue},
+	{"unique", longOptBool},
+	{"zero-terminated", longOptBool},
+	{"help", longOptBool},
+	{"version", longOptBool},
+}
+
+var gnuUniqLongOpts = []longOptSpec{
+	{"count", longOptBool},
+	{"repeated", longOptBool},
+	{"all-repeated", longOptOptVal},
+	{"group", longOptOptVal},
+	{"ignore-case", longOptBool},
+	{"unique", longOptBool},
+	{"zero-terminated", longOptBool},
+	{"skip-fields", longOptValue},
+	{"skip-chars", longOptValue},
+	{"check-chars", longOptValue},
+	{"help", longOptBool},
+	{"version", longOptBool},
+}
+
+func resolveLongOpt(table []longOptSpec, name string) (longOptSpec, bool) {
+	if name == "" {
+		return longOptSpec{}, false
+	}
+	var matched longOptSpec
+	count := 0
+	for _, spec := range table {
+		if spec.name == name {
+			return spec, true
+		}
+		if strings.HasPrefix(spec.name, name) {
+			matched = spec
+			count++
+		}
+	}
+	return matched, count == 1
+}
+
+// sortOutputTargets extracts output file operands specified via -o / --output (including GNU
+// getopt_long unambiguous prefixes like --o / --out and clustered short options like -ruo).
+// Unrecognized, ambiguous, or unsafe options (--compress-program, --temporary-directory, -T) fail closed.
+func sortOutputTargets(args []string) ([]string, bool) {
+	var targets []string
+	flagsDone := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !flagsDone && a == "--" {
+			flagsDone = true
+			continue
+		}
+		if flagsDone {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(a, "--"):
+			optName, eqVal, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+			spec, ok := resolveLongOpt(gnuSortLongOpts, optName)
+			if !ok {
+				return nil, false
+			}
+			switch spec.kind {
+			case longOptDeny:
+				return nil, false
+			case longOptBool:
+				if hasEq {
+					return nil, false
+				}
+			case longOptOptVal:
+				continue
+			case longOptValue:
+				if !hasEq {
+					if i+1 >= len(args) {
+						return nil, false
+					}
+					i++
+				}
+			case longOptOutput:
+				var val string
+				if hasEq {
+					val = eqVal
+				} else {
+					if i+1 >= len(args) {
+						return nil, false
+					}
+					val = args[i+1]
+					i++
+				}
+				if strings.TrimSpace(val) == "" {
+					return nil, false
+				}
+				targets = append(targets, val)
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				ch := a[j]
+				switch ch {
+				case 'o':
+					var val string
+					if j+1 < len(a) {
+						val = a[j+1:]
+					} else {
+						if i+1 >= len(args) {
+							return nil, false
+						}
+						val = args[i+1]
+						i++
+					}
+					if strings.TrimSpace(val) == "" {
+						return nil, false
+					}
+					targets = append(targets, val)
+					j = len(a)
+				case 'k', 't', 'S':
+					if j+1 == len(a) {
+						if i+1 >= len(args) {
+							return nil, false
+						}
+						i++
+					}
+					j = len(a)
+				case 'b', 'd', 'f', 'g', 'i', 'M', 'h', 'n', 'R', 'r', 'V', 'c', 'C', 'm', 's', 'u', 'z':
+					continue
+				default:
+					// Reject -T (temporary directory outside writable_roots) and unknown short flags fail-closed.
+					return nil, false
+				}
+			}
+		}
+	}
+	return targets, true
+}
+
+// uniqOutputTarget extracts the optional second positional output operand of uniq ([INPUT [OUTPUT]]).
+// Returns ("", true) when uniq writes only to stdout, (path, true) when writing to OUTPUT, or ok=false
+// when options/operands cannot be proven safe.
+func uniqOutputTarget(args []string) (string, bool) {
+	var pos []string
+	flagsDone := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !flagsDone && a == "--" {
+			flagsDone = true
+			continue
+		}
+		if !flagsDone && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				optName, _, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+				spec, ok := resolveLongOpt(gnuUniqLongOpts, optName)
+				if !ok {
+					return "", false
+				}
+				switch spec.kind {
+				case longOptBool:
+					if hasEq {
+						return "", false
+					}
+				case longOptOptVal:
+				case longOptValue:
+					if !hasEq {
+						if i+1 >= len(args) {
+							return "", false
+						}
+						i++
+					}
+				}
+				continue
+			}
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'f', 's', 'w':
+					if j+1 == len(a) {
+						if i+1 >= len(args) {
+							return "", false
+						}
+						i++
+					}
+					j = len(a)
+				case 'c', 'd', 'D', 'i', 'u', 'z':
+					continue
+				default:
+					return "", false
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) <= 1 {
+		return "", true
+	}
+	if len(pos) > 2 {
+		return "", false
+	}
+	if pos[1] == "-" {
+		return "", true
+	}
+	return pos[1], true
 }

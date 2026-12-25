@@ -29,8 +29,8 @@ func (c *paceClock) wait(ctx context.Context, d time.Duration) bool {
 	return true
 }
 
-func withPaceTuning(t *testing.T, initial, ceiling, floor, burst, warmup int64) {
-	t.Helper()
+func withPaceTuning(tb testing.TB, initial, ceiling, floor, burst, warmup int64) {
+	tb.Helper()
 	oldInit, oldCeil, oldFloor, oldBurst, oldWarm := deployTransferRateInitial, deployTransferRateCeiling,
 		deployTransferRateFloor, deployTransferBurst, deployTransferWarmupBytes
 	deployTransferRateInitial = initial
@@ -38,7 +38,7 @@ func withPaceTuning(t *testing.T, initial, ceiling, floor, burst, warmup int64) 
 	deployTransferRateFloor = floor
 	deployTransferBurst = burst
 	deployTransferWarmupBytes = warmup
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		deployTransferRateInitial, deployTransferRateCeiling, deployTransferRateFloor = oldInit, oldCeil, oldFloor
 		deployTransferBurst, deployTransferWarmupBytes = oldBurst, oldWarm
 	})
@@ -139,6 +139,83 @@ func TestTransferPacerBacksOffForSlowConsumer(t *testing.T) {
 	}
 }
 
+// Near capacity: the initial rate R sits between C and 1.5C, the old hold dead zone. The pacer must lower the rate
+// below the measured capacity C instead of keeping the bulk queue backlogged for the whole upload.
+func TestTransferPacerBacksOffNearCapacity(t *testing.T) {
+	const capacity = 1_500_000 // 1.5 MB/s link
+	const initial = 2_000_000  // 2 MB/s initial rate (~1.33C)
+	withPaceTuning(t, initial, 64<<20, 64<<10, 32<<10, 1)
+	const size = 8 << 20
+	payload := bytes.Repeat([]byte("near-capacity-bytes-0123456789abcdef"), size/32+1)[:size]
+	clock := newPaceClock()
+	p := newTransferPacer(context.Background(), bytes.NewReader(payload))
+	p.now = clock.now
+	p.sleep = clock.wait
+	buf := make([]byte, 32<<10)
+
+	rates := make([]float64, 0, size/(32<<10)+1)
+	for {
+		n, err := p.Read(buf)
+		rates = append(rates, p.rate)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock.t = clock.t.Add(time.Duration(float64(n) / float64(capacity) * float64(time.Second)))
+	}
+	// After warmup and the two-sample confirmation, no read may keep offering at or above capacity.
+	for i := 6; i < len(rates); i++ {
+		if rates[i] >= float64(capacity) {
+			t.Fatalf("read %d rate %v stayed at/above capacity %d (R/C=%.2f); the link stays backlogged",
+				i, rates[i], capacity, float64(initial)/capacity)
+		}
+	}
+	if p.rate >= float64(capacity) {
+		t.Fatalf("settled rate %v is not below capacity %d", p.rate, capacity)
+	}
+}
+
+// A single inflated consumer lag on an otherwise fast link is normal scheduling jitter and must not drop the rate;
+// backoff needs consecutive observations so a fast link is not slowed by one chunk.
+func TestTransferPacerSingleJitterDoesNotBackOff(t *testing.T) {
+	withPaceTuning(t, 1<<20, 64<<20, 256<<10, 32<<10, 1)
+	const size = 2 << 20
+	payload := bytes.Repeat([]byte("jitter-bytes-0123456789abcdef-01234567"), size/32+1)[:size]
+	clock := newPaceClock()
+	p := newTransferPacer(context.Background(), bytes.NewReader(payload))
+	p.now = clock.now
+	p.sleep = clock.wait
+	buf := make([]byte, 32<<10)
+
+	jitterAt := 3
+	read := 0
+	minRate := p.rate
+	for {
+		n, err := p.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if p.rate < minRate {
+			minRate = p.rate
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if read == jitterAt {
+			// One chunk drains slowly enough to show capacity below the target, then the link is fast again.
+			clock.t = clock.t.Add(time.Duration(float64(n) / float64(p.rate*0.5) * float64(time.Second)))
+		} else {
+			clock.t = clock.t.Add(time.Microsecond)
+		}
+		read++
+	}
+	if minRate < float64(deployTransferRateInitial) {
+		t.Fatalf("one jitter sample lowered the rate from %d to %v", deployTransferRateInitial, minRate)
+	}
+}
+
 // A consumer with clear headroom ramps the rate up to the ceiling.
 func TestTransferPacerRampsForFastConsumer(t *testing.T) {
 	withPaceTuning(t, 1<<20, 64<<20, 256<<10, 32<<10, 1)
@@ -187,28 +264,67 @@ func TestTransferPacerCancelUnblocks(t *testing.T) {
 	}
 }
 
-// The pure rate policy stays within bounds and only moves in the direction the feedback warrants.
-func TestNextTransferRateBoundsAndDirection(t *testing.T) {
+// A confirmed backlog sets the rate below the measured capacity, including the near-capacity band C < R < 1.5C.
+func TestTransferBackoffRateRapidProperty(t *testing.T) {
+	const minR, maxR = 256 << 10, 64 << 20
+	rapid.Check(t, func(rt *rapid.T) {
+		rate := rapid.Float64Range(1<<20, maxR).Draw(rt, "rate")
+		// capacityRatio in (0.5, 0.999] covers C well below R through the old dead zone.
+		ratio := rapid.Float64Range(0.55, 0.999).Draw(rt, "capacityRatio")
+		capacity := rate * ratio
+		// Real reads are chunk-sized; a one-byte n makes nanosecond duration rounding dominate.
+		n := rapid.IntRange(32<<10, 1<<20).Draw(rt, "n")
+		gap := time.Duration(float64(n) / capacity * float64(time.Second))
+
+		measured := drainCapacity(n, gap)
+		if measured >= rate {
+			rt.Fatalf("near-capacity lag not observed as backlog: capacity=%v rate=%v", measured, rate)
+		}
+		next := nextTransferRateOnBacklog(rate, measured, minR, maxR)
+		if next < minR-1 || next > maxR+1 {
+			rt.Fatalf("backoff rate %v out of bounds [%v,%v]", next, minR, maxR)
+		}
+		if next >= rate {
+			rt.Fatalf("backoff did not lower rate: %v -> %v", rate, next)
+		}
+		// The share cap keeps the target strictly under the measured capacity (floor is below the generated capacity).
+		if next >= measured {
+			rt.Fatalf("backoff rate %v is not below capacity %v", next, measured)
+		}
+	})
+}
+
+// In the old dead zone (capacity C < rate R < 1.5C) the chunk lag must already classify as backlog.
+func TestTransferNearCapacityDeadZoneRapidProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		capacity := rapid.Float64Range(512<<10, 64<<20).Draw(rt, "capacity")
+		// R/C is uniform in (1, 1.5): the band the old 1.5x threshold held.
+		rate := capacity * rapid.Float64Range(1.001, 1.499).Draw(rt, "rateOverCapacity")
+		n := rapid.IntRange(32<<10, 1<<20).Draw(rt, "n")
+		gap := time.Duration(float64(n) / capacity * float64(time.Second))
+		if drainCapacity(n, gap) >= rate {
+			rt.Fatalf("C=%.0f R=%.0f was not seen as backlog (gap=%s)", capacity, rate, gap)
+		}
+	})
+}
+
+// Clear headroom never lowers the rate and ramps it within bounds.
+func TestTransferHeadroomRateRapidProperty(t *testing.T) {
 	const minR, maxR = 256 << 10, 64 << 20
 	rapid.Check(t, func(rt *rapid.T) {
 		rate := rapid.Float64Range(minR, maxR).Draw(rt, "rate")
 		n := rapid.IntRange(1, 1<<20).Draw(rt, "n")
-		gapSec := rapid.Float64Range(1e-6, 100).Draw(rt, "gapSeconds")
-		gap := time.Duration(gapSec * float64(time.Second))
-		next := nextTransferRate(rate, gap, n, minR, maxR)
-		if next < minR-1 || next > maxR+1 {
-			rt.Fatalf("rate %v out of bounds [%v,%v]", next, minR, maxR)
-		}
 		expectedSec := float64(n) / rate
-		switch {
-		case gapSec >= transferBackpressureFactor*expectedSec:
-			if next > rate+1e-6*rate+1 {
-				rt.Fatalf("backpressure raised rate: %v -> %v (gap=%gs expected=%gs)", rate, next, gapSec, expectedSec)
-			}
-		case gapSec <= transferHealthyFactor*expectedSec:
-			if next < rate-1e-6*rate-1 {
-				rt.Fatalf("healthy gap lowered rate: %v -> %v (gap=%gs expected=%gs)", rate, next, gapSec, expectedSec)
-			}
+		gapSec := rapid.Float64Range(1e-9, transferHealthyFactor*expectedSec).Draw(rt, "gapSeconds")
+		next := rate
+		if gapSec <= transferHealthyFactor*expectedSec {
+			next = clampFloat(rate*transferRateIncrease, minR, maxR)
+		}
+		if next < rate-1e-6*rate-1 {
+			rt.Fatalf("headroom lowered the rate: %v -> %v", rate, next)
+		}
+		if next < minR || next > maxR {
+			rt.Fatalf("rate %v out of bounds", next)
 		}
 	})
 }

@@ -145,7 +145,7 @@ var opencodeBridgeCommand = func(ctx context.Context, rh *RuntimeHost, opencodeB
 		return nil, err
 	}
 	args := []string{filepath.Join(dir, "opencode", "companion.mjs"),
-		"--socket", rh.dialPath(), "--bin", opencodeBin, "--no-update", "--parent-stdin"}
+		"--socket", rh.dialPath(), "--bin", opencodeBin, "--personad-bin", ownProgram(), "--no-update", "--parent-stdin"}
 	if instance != "" {
 		args = append(args, "--instance", instance)
 	}

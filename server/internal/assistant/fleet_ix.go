@@ -165,9 +165,9 @@ func (s *Service) elicitationReachable(ix proto.Interaction) bool {
 
 // ---- telling ----
 
-// orcaOwnerItemCard is a bot item question (id prefix orcaitem_). From Orca 1.4.272 the local socket
-// is a local CLI, and bots.items.owner.comment answers invalid_argument "Only your owner changes items
-// this way, in Orca." An assistant conversation cannot deliver that answer. The card stays with the owner.
+// orcaOwnerItemCard is a bot item question (id prefix orcaitem_). The bot gets its answer as its owner's own
+// words, a comment on the item or a message in its chat (docs/integrations/orca.md "How an answer reaches the bot"),
+// so an assistant conversation never answers it. The card stays with the owner.
 func orcaOwnerItemCard(ix proto.Interaction) bool {
 	return cardpolicy.OrcaOwnerItemCard(ix)
 }
