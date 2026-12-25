@@ -368,6 +368,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			p["interject_background"] = false
 		}
 		asSent = clientop.KeepableMessage(p)
+		// A kept message may be dispatched long after this request, even after a Stop.
+		if timing := hubttft.TimingOf(r.Context()); timing != nil && personSent(r.Context()) {
+			asSent["hub_input_at"] = timing.Start().UTC()
+		}
 		sendCtx := r.Context()
 		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
@@ -432,6 +436,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
 		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
 			p["recover_owner_input"] = true
+			if at, ok := asSent["hub_input_at"]; ok {
+				p["hub_input_at"] = at
+			}
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)

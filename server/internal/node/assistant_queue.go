@@ -33,6 +33,7 @@ func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSup
 // assistantInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type assistantInput struct {
+	hubAt   time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
 	id      string
 	text    string
 	images  []proto.Image
@@ -70,6 +71,9 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 	line, _ := json.Marshal(message)
 	if p.inputJournal != "" && in.recoverID != "" {
 		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+		if !in.hubAt.IsZero() {
+			message["hub_input_at"] = in.hubAt
+		}
 		owned, _ := json.Marshal(message)
 		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
 			line = owned

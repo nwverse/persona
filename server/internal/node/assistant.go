@@ -2177,6 +2177,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
+	in.hubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born

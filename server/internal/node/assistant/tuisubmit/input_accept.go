@@ -37,14 +37,15 @@ func acceptedFile(path, id string) string {
 // ownedInput reads the identity the node gave an owner's message; false for any other line.
 func ownedInput(line []byte) (tuiPendingInput, bool) {
 	var u struct {
-		ID   string    `json:"client_msg_id"`
-		UUID string    `json:"uuid"`
-		Sent time.Time `json:"sent_at"`
+		ID    string    `json:"client_msg_id"`
+		UUID  string    `json:"uuid"`
+		Sent  time.Time `json:"sent_at"`
+		HubAt time.Time `json:"hub_input_at"`
 	}
 	if json.Unmarshal(line, &u) != nil || u.ID == "" || u.UUID == "" || u.Sent.IsZero() {
 		return tuiPendingInput{}, false
 	}
-	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent}, true
+	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent, HubAt: u.HubAt}, true
 }
 
 // AcceptInput makes an owner's message durable before anything answers for it. Another line is left alone.
@@ -162,6 +163,8 @@ func StopInputs(path string, at time.Time) error {
 	if _, err := os.Stat(path + ".lock"); errors.Is(err, os.ErrNotExist) && !HasInputs(path) {
 		return nil
 	}
+	stopMu.Lock()
+	defer stopMu.Unlock()
 	return raiseInputMark(path+".stop", at)
 }
 
@@ -203,6 +206,9 @@ func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, er
 		}
 		if next[i].Status == "" {
 			next[i].Status, next[i].Line = tuiInputUnconfirmed, nil
+			if !next[i].HubAt.IsZero() && j.stopped(next[i]) {
+				next[i].Status = tuiInputCancelled
+			}
 			settled = append(settled, next[i])
 		}
 	}

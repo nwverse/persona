@@ -1,0 +1,83 @@
+package tuisubmit
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+)
+
+// The bridge and the node share a journal. Keep the numeric .stop readable by
+// older bridges and pair it with the hub cutoff for inputs carrying both times.
+type hubStop struct {
+	Local time.Time `json:"local"`
+	Hub   time.Time `json:"hub"`
+}
+
+func readHubStop(path string) (hubStop, error) {
+	var mark hubStop
+	raw, err := os.ReadFile(path + ".stop-hub")
+	if errors.Is(err, os.ErrNotExist) {
+		return mark, nil
+	}
+	if err != nil {
+		return mark, err
+	}
+	err = json.Unmarshal(raw, &mark)
+	return mark, err
+}
+
+var stopMu sync.Mutex
+
+// StopInputsAtHub records the owner's Stop even before the first bridge starts.
+// Concurrent interrupts can reach the node in either order. Advance each clock
+// independently and publish the pair first so recovery can repeat the local mark.
+func StopInputsAtHub(path string, local, hub time.Time) error {
+	if path == "" || hub.IsZero() {
+		return StopInputs(path, local)
+	}
+	stopMu.Lock()
+	defer stopMu.Unlock()
+	mark, err := readHubStop(path)
+	if err != nil {
+		return err
+	}
+	if local.After(mark.Local) {
+		mark.Local = local
+	}
+	if hub.After(mark.Hub) {
+		mark.Hub = hub
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(mark)
+	if err != nil {
+		return err
+	}
+	if err := writeTUIInputFile(path+".stop-hub", raw); err != nil {
+		return err
+	}
+	return raiseInputMark(path+".stop", mark.Local)
+}
+
+// SkipStopped checks a tracked input before a fallback would bypass StageLine.
+// Without a journal the accepted file remains for recovery.
+func (s *Submitter) SkipStopped(line []byte) bool {
+	in, ok := ownedInput(line)
+	if !ok || in.HubAt.IsZero() || s.path() == "" || !inputStopped(s.path(), in) {
+		return false
+	}
+	if s.journal != nil {
+		s.GiveUp([][]byte{line})
+	} else {
+		in.Status = tuiInputCancelled
+		s.outcomes([]devicewire.ModelInputReport{in.report()})
+	}
+	s.undelivered(ErrInputStopped, 1)
+	return true
+}

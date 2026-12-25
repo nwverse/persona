@@ -106,8 +106,12 @@ func (b *tuiBridge) fallback(ctx context.Context, reason string, pending [][]byt
 	}
 	// Said once claude -p runs; the node does not take it for a start (tuiFallbackLine): claude -p's own lines are.
 	b.out.emit(map[string]any{"type": "system", "subtype": tuiFallbackSubtype, "reason": reason})
-	b.submitter().GiveUp(b.replayInputs) // claude -p takes the newer messages now
+	submitter := b.submitter()
+	submitter.GiveUp(b.replayInputs) // claude -p takes the newer messages now
 	write := func(l []byte) error {
+		if submitter.SkipStopped(l) {
+			return nil
+		}
 		tuisubmit.ReleaseInput(b.spec.InputJournal, l) // it tracks none
 		_, err := w.Write(l)
 		if err != nil {

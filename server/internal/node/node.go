@@ -1572,8 +1572,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 
 		// Interactive: assistant.send, session.send and assistant.warm run Claude as interactive Claude Code
 		// (assistant_tui.go).
-		Interactive       bool `json:"claude_interactive"`
-		RecoverOwnerInput bool `json:"recover_owner_input"`
+		Interactive       bool      `json:"claude_interactive"`
+		RecoverOwnerInput bool      `json:"recover_owner_input"`
+		HubInputAt        time.Time `json:"hub_input_at"`
 		// TUISubmitConfirm is the manager's tui_submit_confirm value for the interactive bridge.
 		TUISubmitConfirm *bool `json:"tui_submit_confirm"`
 
@@ -3461,6 +3462,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
 							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
+							msgCtx = context.WithValue(msgCtx, tuiHubTimeKey{}, p.HubInputAt)
 						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
@@ -3633,7 +3635,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err
 	case "session.interrupt":
 		if n.isAssistantSession(p.SessionID) {
-			return ok(n.assistantInterrupt(p.SessionID))
+			return ok(n.assistantInterruptAt(p.SessionID, p.HubInputAt))
 		}
 		if _, live := n.agent(p.SessionID); !live {
 			// A claude outside Persona's panes (the desktop app's, another terminal's): through its inbox (claudebg.go).

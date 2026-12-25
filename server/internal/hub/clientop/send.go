@@ -20,7 +20,7 @@ var reservedSendFields = []string{
 	"creation_id", "incarnation", "caller", "submission", "share_authority", "skill_owner",
 	"owner_subject", "owner_approval_handled", "launcher_note", "todo_creation_id", "share_mode",
 	"share_delegation", "relay_from", "relay_from_machine", "relay_from_runtime",
-	"clear_content_taint", "content_taint", "visitor", "relay_from_session", "recover_owner_input",
+	"clear_content_taint", "content_taint", "visitor", "relay_from_session", "recover_owner_input", "hub_input_at",
 }
 
 // StripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so

@@ -38,6 +38,7 @@ type tuiPendingInput struct {
 	Token     string          `json:"token"`
 	Line      json.RawMessage `json:"line,omitempty"`
 	Sent      time.Time       `json:"sent"`
+	HubAt     time.Time       `json:"hub_input_at,omitzero"`
 	Path      string          `json:"path,omitempty"`
 	Offset    int64           `json:"offset,omitempty"`
 	Anchor    [32]byte        `json:"anchor"`
@@ -178,11 +179,25 @@ func (j *InputJournal) save(inputs []tuiPendingInput) error {
 }
 
 func (j *InputJournal) stopped(in tuiPendingInput) bool {
-	at, err := readInputMark(j.path + ".stop")
-	if err != nil {
-		return !errors.Is(err, os.ErrNotExist)
+	return inputStopped(j.path, in)
+}
+
+func inputStopped(path string, in tuiPendingInput) bool {
+	at, err := readInputMark(path + ".stop")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
 	}
-	return !in.Sent.After(at)
+	if !in.HubAt.IsZero() {
+		mark, readErr := readHubStop(path)
+		if readErr != nil {
+			return true
+		}
+		// A later local-only Stop (including an older node) restores the local comparison.
+		if !mark.Hub.IsZero() && (err != nil || !at.After(mark.Local)) {
+			return !in.HubAt.After(mark.Hub)
+		}
+	}
+	return err == nil && !in.Sent.After(at)
 }
 
 // stage takes the replay budget durably before the first keystroke. If the

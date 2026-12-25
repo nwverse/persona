@@ -58,8 +58,12 @@ const assistantTaskMaxIdle = nodeassistant.TaskMaxIdle
 // assistantInterrupt stops the current turn. claude -p has no interrupt over stdin, so the process is killed;
 // the next message resumes the conversation from its transcript. Codex has turn/interrupt: the process stays.
 func (n *Node) assistantInterrupt(id string) error {
+	return n.assistantInterruptAt(id, time.Time{})
+}
+
+func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 	at := cmp.Or(n.state.stopped(id, proto.StopUser), time.Now().UnixNano())
-	if err := tuisubmit.StopInputs(n.tuiInputPath(id), time.Unix(0, at)); err != nil {
+	if err := tuisubmit.StopInputsAtHub(n.tuiInputPath(id), time.Unix(0, at), hubAt); err != nil {
 		return err
 	}
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
