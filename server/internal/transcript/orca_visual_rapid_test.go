@@ -74,8 +74,12 @@ func rapidSpoiled(t *rapid.T) string {
 func rapidOrcaReply(t *rapid.T) rapidReply {
 	r := rapidReply{pages: map[int]VisualizationRef{}}
 	prose := rapid.StringMatching(`[a-zA-Z0-9 ,.!?*#|>_é延🙂}{"-]{0,60}`)
-	for range rapid.IntRange(0, 14).Draw(t, "parts") {
-		switch rapid.IntRange(0, 7).Draw(t, "part") {
+	count, kind := rapid.IntRange(0, 14), rapid.IntRange(0, 7)
+	if rapid.IntRange(0, 4).Draw(t, "many pages") == 0 { // more than Orca shows
+		count, kind = rapid.IntRange(10, 16), rapid.IntRange(0, 3)
+	}
+	for range count.Draw(t, "parts") {
+		switch kind.Draw(t, "part") {
 		case 0, 1, 2:
 			line, ref := rapidDirective(t)
 			if !r.code {
