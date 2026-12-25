@@ -688,16 +688,16 @@ func waStopErrorText(err error) string {
 	if he := hubErrorOf(err); he != nil {
 		switch classifyHubError(he) {
 		case waErrTimeout:
-			return "停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
+			return "已停止回复这个请求，但停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
 		case waErrPermission:
-			return "当前权限不足，未能停下后台处理，请检查设置或在助手端手动停止。"
+			return "已停止回复这个请求，但当前权限不足，未能停下后台处理，请检查设置或在助手端手动停止。"
 		}
 	}
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
-		return "停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
+		return "已停止回复这个请求，但停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
 	}
-	return "暂时没能停下后台处理，请稍后重试 /stop 或在助手端手动停止。"
+	return "已停止回复这个请求，但暂时没能停下后台处理，请稍后重试 /stop 或在助手端手动停止。"
 }
 
 // safeHubMessage maps any hub API / transport error to a concise, implementation-neutral

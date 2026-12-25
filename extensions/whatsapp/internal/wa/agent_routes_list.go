@@ -72,9 +72,14 @@ func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepte
 	if m.At.Before(a.since) || now.Sub(m.At) > agentMaxMessageAge {
 		return false, nil
 	}
+	curAcc := a.currentAccountJID()
 	a.mu.Lock()
 	seen := a.recordRouteQueryLocked(a.msgKey(chatJID, m.ID), now)
 	gen := a.accountGen
+	accountJID := a.accountJID
+	if accountJID == "" {
+		accountJID = curAcc
+	}
 	a.mu.Unlock()
 	if seen {
 		return true, nil
@@ -86,7 +91,7 @@ func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepte
 			defer a.wg.Done()
 			ctx, cancel := context.WithTimeout(a.bgCtx(), 15*time.Second)
 			defer cancel()
-			a.answerStopForGen(ctx, gen, m, text)
+			a.answerStopForAccount(ctx, gen, accountJID, m, text)
 		}()
 	}
 }

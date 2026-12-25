@@ -49,8 +49,15 @@ func (a *agentRunner) stopTargetLocked(chatJID string, m Message) *AgentRun {
 				slices.Contains(r.ReplyIDs, q))
 		})
 	}
+	// Prefer an open run in the chat over a previously stopped run whose Hub stop is still pending retry.
+	if r := a.findLocked(func(r *AgentRun) bool {
+		return sameChat(r) && r.isOpen()
+	}); r != nil {
+		return r
+	}
+	now := a.now()
 	return a.findLocked(func(r *AgentRun) bool {
-		return sameChat(r) && (r.isOpen() || r.StopPending)
+		return sameChat(r) && r.StopPending && r.SessionID != "" && now.Sub(r.StartedAt) <= agentKeep
 	})
 }
 
@@ -98,6 +105,14 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 		return
 	}
 	gen := a.accountGen
+	accountJID := run.accountJID
+	if accountJID == "" {
+		accountJID = a.accountJID
+	}
+	now := a.now().UTC()
+	if run.StopPending && (run.SessionID == "" || now.Sub(run.StartedAt) > agentKeep) {
+		run.StopPending = false
+	}
 	state, machine, session, stopPending := run.State, run.MachineID, run.SessionID, run.StopPending
 	tookReplies := run.takesReplies()
 	canRetryStop := tookReplies || (stopPending && session != "")
@@ -111,27 +126,30 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 	case !canRetryStop:
 		text = "这个请求已经结束了。"
 	case session == "":
-		now := a.now().UTC()
 		run.State, run.EndedAt = "stopped", &now
-		run.StopPending = true
+		run.StopPending = false
 		run.PendingFallbackBody, run.PendingFallbackError = "", ""
 		stoppedBeforeStart = true
 		text = "已停止，还没开始处理。"
 	default:
+		// Mark stopped immediately so no answer may ever be posted once the owner sends /stop;
+		// StopPending stays true until stopAtHub confirms so /stop can retry after a failure.
+		run.State = "stopped"
+		if run.EndedAt == nil {
+			run.EndedAt = &now
+		}
+		run.StopPending = true
+		run.PendingFallbackBody, run.PendingFallbackError = "", ""
+		others = a.stopOthersLocked(run, now)
 		needHubStop = true
 	}
 	a.mu.Unlock()
 
 	if needHubStop {
+		a.save()
 		res, err := a.stopAtHub(ctx, machine, session)
 		if err != nil {
 			a.logf("whatsapp agent: stop %s: %s", run.MessageID, safeHubMessage(err))
-			a.mu.Lock()
-			if a.runActiveLocked(run) && run.State != "stopped" {
-				run.StopPending = true
-			}
-			a.mu.Unlock()
-			a.save()
 			text = waStopErrorText(err)
 		} else {
 			a.mu.Lock()
@@ -139,11 +157,8 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 				a.mu.Unlock()
 				return
 			}
-			now := a.now().UTC()
-			run.State, run.EndedAt = "stopped", &now
 			run.StopPending = false
-			run.PendingFallbackBody, run.PendingFallbackError = "", ""
-			others = a.stopOthersLocked(run, now)
+			a.clearStopPendingSameSessionLocked(machine, session)
 			a.mu.Unlock()
 			a.save()
 			if res.Already {
@@ -151,10 +166,10 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 			} else {
 				text = stoppedText("已停止", res)
 			}
-			a.retireLiveProgress(ctx, run)
-			for _, r := range others {
-				a.retireLiveProgress(ctx, r)
-			}
+		}
+		a.retireLiveProgress(ctx, run)
+		for _, r := range others {
+			a.retireLiveProgress(ctx, r)
 		}
 	} else if stoppedBeforeStart {
 		a.save()
@@ -165,7 +180,18 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 		m.EphemeralExpiration = run.EphemeralExpiration
 		a.mu.Unlock()
 	}
-	a.answerStopForGen(ctx, gen, m, text)
+	a.answerStopForAccount(ctx, gen, accountJID, m, text)
+}
+
+func (a *agentRunner) clearStopPendingSameSessionLocked(machine, session string) {
+	if session == "" {
+		return
+	}
+	for _, r := range a.runs {
+		if r != nil && r.MachineID == machine && r.SessionID == session && r.StopPending {
+			r.StopPending = false
+		}
+	}
 }
 
 func (a *agentRunner) stopOthersLocked(run *AgentRun, cut time.Time) []*AgentRun {
@@ -233,11 +259,12 @@ func stoppedText(head string, res stopResult) string {
 	return b.String()
 }
 
-func (a *agentRunner) answerStopForGen(ctx context.Context, gen uint64, m Message, text string) {
+func (a *agentRunner) answerStopForAccount(ctx context.Context, gen uint64, accountJID string, m Message, text string) {
 	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
 		a.logf("whatsapp agent: cannot answer /stop %s: disconnected", m.ID)
 		return
 	}
+	sendCtx := withExpectedAccount(ctx, accountJID)
 	chunks := splitWhatsAppReply(text, a.cfg().agentReplySuffix(), whatsappAgentChunkRunes)
 	quote := m
 	for _, chunk := range chunks {
@@ -247,9 +274,11 @@ func (a *agentRunner) answerStopForGen(ctx context.Context, gen uint64, m Messag
 		if !valid {
 			return
 		}
-		rec, err := a.conn.backend.SendText(ctx, m.ChatJID, chunk, &quote)
+		rec, err := a.conn.backend.SendText(sendCtx, m.ChatJID, chunk, &quote)
 		if err != nil {
-			a.logf("whatsapp agent: answer /stop %s: %v", m.ID, err)
+			if !errors.Is(err, errRunInvalidated) {
+				a.logf("whatsapp agent: answer /stop %s: %v", m.ID, err)
+			}
 			return
 		}
 		a.mu.Lock()

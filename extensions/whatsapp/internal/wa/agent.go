@@ -130,8 +130,9 @@ type AgentRun struct {
 	MainSession          bool             `json:"main_session,omitempty"`
 	StopPending          bool             `json:"stop_pending,omitempty"`
 
-	// Runtime-only account generation guard; never persisted across restarts.
+	// Runtime-only account generation & account JID guard; never persisted across restarts.
 	accountGen  uint64
+	accountJID  string
 	invalidated bool
 }
 
@@ -159,6 +160,7 @@ func (r AgentRun) quoteMessage() Message {
 }
 
 type persistedAgentState struct {
+	AccountJID string               `json:"account_jid,omitempty"`
 	Runs       []*AgentRun          `json:"runs,omitempty"`
 	SentIDs    map[string]time.Time `json:"sent_ids,omitempty"`
 	HandledIDs map[string]time.Time `json:"handled_ids,omitempty"`
@@ -183,6 +185,7 @@ type agentRunner struct {
 
 	mu             sync.Mutex
 	accountGen     uint64
+	accountJID     string
 	runs           []*AgentRun
 	sentIDs        map[string]time.Time
 	handledIDs     map[string]time.Time
@@ -241,7 +244,47 @@ func (a *agentRunner) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
+func (a *agentRunner) currentAccountJID() string {
+	if a == nil || a.conn == nil {
+		return ""
+	}
+	a.conn.mu.Lock()
+	jid := NormalizeJID(a.conn.selfJID)
+	a.conn.mu.Unlock()
+	if jid != "" {
+		return jid
+	}
+	if a.conn.backend != nil {
+		_, bjid, _ := a.conn.backend.AccountInfo()
+		return NormalizeJID(bjid)
+	}
+	return ""
+}
+
+func (a *agentRunner) reconcileAccount(jid string) {
+	norm := NormalizeJID(jid)
+	if norm == "" {
+		return
+	}
+	a.mu.Lock()
+	prev := a.accountJID
+	if prev != "" && prev != norm {
+		a.mu.Unlock()
+		a.resetForAccountChange()
+		a.mu.Lock()
+	}
+	a.accountJID = norm
+	for _, r := range a.runs {
+		if r != nil && r.accountJID == "" {
+			r.accountJID = norm
+		}
+	}
+	a.mu.Unlock()
+}
+
 func (a *agentRunner) load() {
+	curAcc := a.currentAccountJID()
+	a.accountJID = curAcc
 	if a.file == "" {
 		return
 	}
@@ -256,6 +299,16 @@ func (a *agentRunner) load() {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		a.logf("whatsapp agent: decode state %s: %v", a.file, err)
 		return
+	}
+	savedAcc := NormalizeJID(st.AccountJID)
+	if savedAcc != "" && curAcc != "" && savedAcc != curAcc {
+		// Persisted state belongs to a different WhatsApp account (e.g. crash after store wipe):
+		// drop all old runs and remove the orphan file.
+		_ = os.Remove(a.file)
+		return
+	}
+	if a.accountJID == "" {
+		a.accountJID = savedAcc
 	}
 	a.runs = st.Runs
 	if st.SentIDs != nil {
@@ -273,6 +326,10 @@ func (a *agentRunner) load() {
 			continue
 		}
 		r.accountGen = a.accountGen
+		r.accountJID = a.accountJID
+		if r.StopPending && (r.SessionID == "" || now.Sub(r.StartedAt) > agentKeep) {
+			r.StopPending = false
+		}
 		for _, id := range r.PendingChunkIDs {
 			if id != "" {
 				a.sentIDs[a.msgKey(r.ChatJID, id)] = now
@@ -299,14 +356,21 @@ func (a *agentRunner) saveChecked() error {
 	a.persist.Lock()
 	defer a.persist.Unlock()
 
+	curAcc := a.currentAccountJID()
 	a.mu.Lock()
+	if a.accountJID == "" && curAcc != "" {
+		a.accountJID = curAcc
+	}
 	cut := a.now().Add(-agentKeep)
 	kept := make([]*AgentRun, 0, len(a.runs))
 	for _, r := range a.runs {
 		if r == nil {
 			continue
 		}
-		if r.isOpen() || r.StopPending || r.PendingFallbackBody != "" || r.StartedAt.After(cut) {
+		if r.StopPending && (r.SessionID == "" || !r.StartedAt.After(cut)) {
+			r.StopPending = false
+		}
+		if r.isOpen() || r.PendingFallbackBody != "" || r.StartedAt.After(cut) {
 			kept = append(kept, r)
 		}
 	}
@@ -322,6 +386,7 @@ func (a *agentRunner) saveChecked() error {
 		}
 	}
 	st := persistedAgentState{
+		AccountJID: a.accountJID,
 		Runs:       a.runs,
 		SentIDs:    a.sentIDs,
 		HandledIDs: a.handledIDs,
@@ -361,6 +426,7 @@ func (a *agentRunner) isAccountGenLocked(gen uint64) bool {
 func (a *agentRunner) resetForAccountChange() {
 	a.mu.Lock()
 	a.accountGen++
+	a.accountJID = ""
 	for _, r := range a.runs {
 		if r == nil {
 			continue
@@ -696,8 +762,12 @@ func (a *agentRunner) prepareIncoming(m Message, chatHint Chat, isLive bool) (sk
 }
 
 func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time.Time) bool {
+	curAcc := a.currentAccountJID()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.accountJID == "" && curAcc != "" {
+		a.accountJID = curAcc
+	}
 	if a.isHandledLocked(chatJID, m.ID) {
 		return false
 	}
@@ -719,6 +789,7 @@ func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time
 		State:               "running",
 		StartedAt:           now.UTC(),
 		accountGen:          a.accountGen,
+		accountJID:          a.accountJID,
 	})
 	return true
 }
@@ -1039,38 +1110,39 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		run.BackgroundWaitSince = nil
 		run.PendingFallbackBody = ""
 		run.PendingFallbackError = ""
+		if stopped {
+			run.StopPending = true
+		}
+	}
+	var others []*AgentRun
+	if stopped && err == nil {
+		cut := a.now().UTC()
+		if run.EndedAt != nil {
+			cut = *run.EndedAt
+		}
+		others = a.stopOthersLocked(run, cut)
 	}
 	a.mu.Unlock()
 	a.save()
 
 	if stopped {
-		var others []*AgentRun
 		if err == nil {
 			if _, serr := a.stopAtHub(ctx, s.machineID, s.sessionID); serr != nil {
 				a.logf("whatsapp agent: stop %s once started: %s", run.MessageID, safeHubMessage(serr))
+				// Keep the run stopped (never revert back to running) with StopPending=true
+				// so no answer is ever posted and the owner can send /stop again.
+				if _, nerr := a.replyInChat(ctx, run, waStopErrorText(serr), a.cfg().agentReplySuffix()); nerr != nil && !errors.Is(nerr, errRunInvalidated) {
+					a.logf("whatsapp agent: notify late stop failure for %s: %v", run.MessageID, nerr)
+				}
+			} else {
 				a.mu.Lock()
 				if a.runActiveLocked(run) {
-					run.State = "running"
-					run.EndedAt = nil
-					run.StopPending = true
+					run.StopPending = false
+					a.clearStopPendingSameSessionLocked(run.MachineID, run.SessionID)
 				}
 				a.mu.Unlock()
 				a.save()
-				return
 			}
-			a.mu.Lock()
-			if !a.runActiveLocked(run) {
-				a.mu.Unlock()
-				return
-			}
-			run.StopPending = false
-			cut := a.now().UTC()
-			if run.EndedAt != nil {
-				cut = *run.EndedAt
-			}
-			others = a.stopOthersLocked(run, cut)
-			a.mu.Unlock()
-			a.save()
 		}
 		a.retireLiveProgress(ctx, run)
 		for _, r := range others {
@@ -1294,7 +1366,9 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	liveID := run.LiveMessageID
 	canEditLive := a.canEditLiveMessage(run, a.now())
 	chatJID := run.ChatJID
+	accountJID := run.accountJID
 	a.mu.Unlock()
+	sendCtx := withExpectedAccount(ctx, accountJID)
 
 	suffix := a.cfg().agentReplySuffix()
 	chunks := splitWhatsAppReply(text, suffix, whatsappAgentChunkRunes)
@@ -1312,13 +1386,7 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	var sentIDs []string
 	reusedLive := false
 	if len(chunks) == 1 && liveID != "" && canEditLive && a.conn != nil && a.conn.backend != nil && a.conn.backend.IsConnected() {
-		a.mu.Lock()
-		active := a.runActiveLocked(run)
-		a.mu.Unlock()
-		if !active {
-			return errRunInvalidated
-		}
-		editCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		editCtx, cancel := context.WithTimeout(sendCtx, 20*time.Second)
 		editErr := a.conn.backend.EditText(editCtx, chatJID, liveID, chunks[0])
 		cancel()
 		if editErr == nil {
@@ -1332,7 +1400,7 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 					_ = a.conn.store.ApplyEdit(chatJID, liveID, chunks[0])
 				}
 			}
-		} else if !liveEditCanFallback(editErr) {
+		} else if errors.Is(editErr, errRunInvalidated) || !liveEditCanFallback(editErr) {
 			return editErr
 		} else {
 			a.logf("whatsapp agent: live edit fallback for %s (%v); sending quoted reply instead", run.MessageID, editErr)
@@ -1394,15 +1462,8 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			if err := a.saveChecked(); err != nil {
 				return fmt.Errorf("persisting the reply identity before sending: %w", err)
 			}
-			// Re-verify account validity immediately before sending over the network.
-			a.mu.Lock()
-			active := a.runActiveLocked(run)
-			a.mu.Unlock()
-			if !active {
-				return errRunInvalidated
-			}
 
-			rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunks[i], &quote)
+			rec, err := a.conn.backend.SendTextWithID(sendCtx, chatJID, msgID, chunks[i], &quote)
 			if err != nil {
 				return err
 			}
@@ -1532,7 +1593,9 @@ func (a *agentRunner) sendRawQuotedChunksWithIDs(ctx context.Context, run *Agent
 	chatJID := run.ChatJID
 	msgIDRef := run.MessageID
 	ephemeral := run.EphemeralExpiration
+	accountJID := run.accountJID
 	a.mu.Unlock()
+	sendCtx := withExpectedAccount(ctx, accountJID)
 
 	if a.conn.store != nil {
 		if m, ok, err := a.conn.store.GetMessage(chatJID, msgIDRef); err == nil && ok {
@@ -1554,7 +1617,7 @@ func (a *agentRunner) sendRawQuotedChunksWithIDs(ctx context.Context, run *Agent
 		if i < len(ids) {
 			msgID = ids[i]
 		}
-		rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunk, &quote)
+		rec, err := a.conn.backend.SendTextWithID(sendCtx, chatJID, msgID, chunk, &quote)
 		if err != nil {
 			return out, err
 		}
