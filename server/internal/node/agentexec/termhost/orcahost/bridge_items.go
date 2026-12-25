@@ -55,6 +55,11 @@ type orcaItemsParams struct {
 	ItemID     string `json:"item_id"`
 }
 
+// newest: the page asked for is the chat's newest.
+func (p orcaItemsParams) newest() bool {
+	return p.ThroughSeq <= 0 && p.AfterSeq == nil && (p.BeforeSeq == nil || *p.BeforeSeq <= 0)
+}
+
 // itemsPage is the session.items answer: the items, the journal's epoch and its last event the page knows of. The
 // pointers are there only on the pages they are about, false and zero included: has_more on one that goes back,
 // from_seq (the place it goes on from) and more_after on a catch-up, from_seq and more on a stretch. committed_to_seq
@@ -91,6 +96,9 @@ type chatJournal struct {
 	orca  string
 	epoch string
 	live  int64 // the last event read about
+	// whole: a catch-up has every row of the exchanges it goes on from, as asked, or because Orca forgot which of them
+	// were written again.
+	whole bool
 }
 
 // read is one read of the journal: "tail" (at is not used), or "before" or "after" a place of it.
@@ -287,24 +295,27 @@ func lacksCallOf(rows, others []orcart.JournalItem) bool {
 
 // since is what happened after an event: the rows written after it, and those from before it that were written again.
 func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error) {
-	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-		return nil, err
+	if j.epoch == "" { // else its end was read already (bridge_follow.go)
+		if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+			return nil, err
+		}
 	}
 	items, to := []proto.Item{}, j.live
 	if after < j.live {
 		rows, through, err := j.touched(ctx, after)
-		forgot := lostPlace(err)
-		if forgot { // what was written again before the event cannot be told any more: withPast has it all
+		if lostPlace(err) { // what was written again before the event cannot be told any more: withPast has it all
+			j.whole = true
 			rows, through, err = j.forward(ctx, after, j.live, afterItems)
 		}
 		if err != nil {
 			return nil, err
 		}
-		rows, opts, err := j.withPast(ctx, after, rows, forgot)
+		rows, opts, err := j.withPast(ctx, after, rows, j.whole)
 		if err != nil {
 			return nil, err
 		}
 		var end int64
+		opts.again = true
 		if items, end = firstNew(chatItems(rows, opts), after, afterItems); end > 0 {
 			through = end
 		}

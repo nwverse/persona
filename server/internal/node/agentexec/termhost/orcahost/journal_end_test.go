@@ -368,7 +368,7 @@ func TestRapidHowAChatEnded(t *testing.T) {
 			if !reflect.DeepEqual(row, want) {
 				t.Fatalf("the row says %+v\n want %+v", row, want)
 			}
-			if rest := c.b.ends[chat.orca]; m.quiet && m.stands != "" && rest.answered != m.answered {
+			if rest := c.b.rests[chat.orca]; m.quiet && m.stands != "" && rest.answered != m.answered {
 				t.Fatalf("the owner wrote since: %t, want %t", rest.answered, m.answered)
 			}
 		}

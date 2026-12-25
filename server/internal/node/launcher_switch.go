@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -447,7 +448,7 @@ func (n *Node) checkSwitchConfigDir(id, launcher, dir string, known bool) error 
 // shell answered: what a launcher that sets no directory of its own runs claude with in a terminal. A variable so tests
 // stay shell-free.
 var loginShellConfigDir = func(ctx context.Context) (string, bool) {
-	ctx, cancel := context.WithTimeout(ctx, onboardingShellEnvTimeout)
+	ctx, cancel := context.WithTimeout(ctx, claude.OnboardingShellEnvTimeout)
 	defer cancel()
 	out, err := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_CONFIG_DIR__")).Output()
 	if err != nil {

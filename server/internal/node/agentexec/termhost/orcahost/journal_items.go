@@ -38,13 +38,15 @@ type itemOptions struct {
 	from int64
 	// whole: long texts are not cut as a page cuts them.
 	whole bool
+	// again: for a reader who may have the rows as they were before: an item a row does not have any more is taken back.
+	again bool
 }
 
 // chatItems are the items of a stretch of a chat's journal, oldest first.
 func chatItems(rows []orcart.JournalItem, opts itemOptions) []proto.Item {
 	rows = ownRows(rows)
 	of, taken := callChanges(rows)
-	w := itemWriter{items: []proto.Item{}, whole: opts.whole}
+	w := itemWriter{items: []proto.Item{}, whole: opts.whole, again: opts.again}
 	shown := func(i int) bool { return opts.shown == nil || opts.shown(rows[i]) }
 	for i, row := range rows {
 		w.row, w.n = row, 0
@@ -85,6 +87,7 @@ type itemWriter struct {
 	n     int  // the row's items so far
 	muted bool // the row is only there to pair others
 	whole bool
+	again bool
 	open  []string // calls in their block form not answered yet, oldest first
 }
 
@@ -163,19 +166,20 @@ func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	}
 }
 
-// reply is what the agent said, without Orca's quiet marker, and after its words the pages it shows in them
-// (visual.go). A page has the number after the one before it and the words the first, also while a reply that begins
-// with a page has none yet.
+// reply is what the agent said, without Orca's quiet marker, and after its words the pages it shows in them (visual.go). A
+// page has the number after the one before it and the words the first, also while a reply that begins with a page has none
+// yet. While it was written, the line that asks for its first page was words as far as it went, and so was the marker:
+// whoever has those has them taken back.
 func (w *itemWriter) reply(text string) {
 	words, pages := transcript.OrcaVisuals(text)
 	words, _ = transcript.ReadOrcaReply(words)
-	if words == "" && len(pages) == 0 {
-		return
-	}
-	if words == "" {
-		w.n++
-	} else {
+	switch {
+	case words != "":
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: words})
+	case w.again && w.row.Revision > 1:
+		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Withdrawn: true})
+	default:
+		w.n++
 	}
 	for _, page := range pages {
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: page.Path, Title: page.Title}})

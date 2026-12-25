@@ -149,14 +149,14 @@ func (b *Bridge) putEnd(ctx context.Context, c orcaChat, row *orcawire.SessionRo
 	if row.Transcript != "" || row.Status != proto.StatusDone && row.Status != proto.StatusIdle {
 		return
 	}
-	rest, ok := b.ends[c.orca]
+	rest, ok := b.rests[c.orca]
 	if !ok || rest.rev != c.rev || !rest.read && time.Since(rest.readAt) >= orcaHeadRetry {
 		end, err := (&chatJournal{c: b.c, orca: c.orca}).end(ctx)
 		if err != nil && ctx.Err() == nil {
 			b.logf("orca bridge: how %s ended: %v", c.orca, err)
 		}
 		rest = restEnd{chatEnd: end, rev: c.rev, read: err == nil, readAt: time.Now()}
-		b.ends[c.orca] = rest
+		b.rests[c.orca] = rest
 	}
 	if !rest.quiet {
 		return

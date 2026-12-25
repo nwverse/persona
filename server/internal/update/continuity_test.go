@@ -447,7 +447,7 @@ func TestCheckNextContinuity(t *testing.T) {
 		Build:     v0250Build,
 		Commit:    pinV0250Commit,
 		Channel:   ChannelStable,
-		Ancestors: pinTrainAncestors(t),
+		Ancestors: pinTrainAncestors(t, pinV0250Commit),
 	}
 	notAncestor := func(string, string) (bool, error) { return false, nil }
 	spec := "0.25.0=" + pinV0250Commit
@@ -483,6 +483,11 @@ func TestCheckNextContinuity(t *testing.T) {
 		{"unreadable served ancestors", func() *Manifest {
 			m := *served
 			m.Ancestors = "@@"
+			return &m
+		}(), v0260Build, "0.26.0", ChannelStable, []string{spec}},
+		{"served commit absent from readable ancestors", func() *Manifest {
+			m := *served
+			m.Ancestors = pinTrainAncestors(t) // valid list, but omits the served pin
 			return &m
 		}(), v0260Build, "0.26.0", ChannelStable, []string{spec}},
 		{"beta served channel", func() *Manifest {
@@ -551,6 +556,90 @@ func TestCheckNextContinuityRapid(t *testing.T) {
 			t.Fatalf("mutation %d was accepted", mutation)
 		}
 	})
+}
+
+func TestCheckNextContinuityVersionPrefix(t *testing.T) {
+	notAncestor := func(string, string) (bool, error) { return false, nil }
+	base := &Manifest{
+		Version: "0.25.0", Build: v0250Build, Commit: pinV0250Commit,
+		Channel: ChannelStable, Ancestors: pinTrainAncestors(t, pinV0250Commit),
+	}
+	for _, tc := range []struct{ pin, served string }{
+		{"v0.25.0", "0.25.0"},
+		{"0.25.0", "v0.25.0"},
+		{"v0.25.0", "v0.25.0"},
+	} {
+		served := *base
+		served.Version = tc.served
+		err := CheckNextContinuity(&served, v0260Build, v0260Commit, "0.26.0",
+			ChannelStable, notAncestor, []string{tc.pin + "=" + pinV0250Commit})
+		if err != nil {
+			t.Fatalf("pin %s vs served %s: %v", tc.pin, tc.served, err)
+		}
+	}
+	served := *base
+	if err := CheckNextContinuity(&served, v0260Build, v0260Commit, "0.26.0",
+		ChannelStable, notAncestor, []string{"v0.24.0=" + pinV0250Commit}); err == nil {
+		t.Fatal("a semantic version mismatch must stay rejected")
+	}
+}
+
+func TestCheckNextContinuityVersionPrefixRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		major := rapid.IntRange(0, 5).Draw(t, "major")
+		minor := rapid.IntRange(0, 8).Draw(t, "minor")
+		patch := rapid.IntRange(1, 20).Draw(t, "patch")
+		number := fmt.Sprintf("%d.%d.%d", major, minor, patch)
+		candidateNumber := fmt.Sprintf("%d.%d.%d", major, minor, patch+1)
+		commit := rapid.StringMatching(`^[0-9a-f]{40}$`).Draw(t, "commit")
+		enc, err := EncodeAncestors([]string{commit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefixServed := rapid.IntRange(0, 1).Draw(t, "servedPrefix") == 1
+		prefixPin := rapid.IntRange(0, 1).Draw(t, "pinPrefix") == 1
+		version := number
+		pinVersion := number
+		if prefixServed {
+			version = "v" + number
+		}
+		if prefixPin {
+			pinVersion = "v" + number
+		}
+		served := &Manifest{Version: version, Build: v0250Build, Commit: commit,
+			Channel: ChannelStable, Ancestors: enc}
+		notAncestor := func(string, string) (bool, error) { return false, nil }
+		err = CheckNextContinuity(served, v0260Build, v0260Commit, candidateNumber,
+			ChannelStable, notAncestor, []string{pinVersion + "=" + commit})
+		if err != nil {
+			t.Fatalf("prefix-equivalent versions rejected: served=%q pin=%q: %v", version, pinVersion, err)
+		}
+	})
+}
+
+func TestManifestSupersedesMatchesPlan(t *testing.T) {
+	commit := pinV0250Commit
+	manifest := &Manifest{Supersedes: []releasePin{
+		{Version: "v0.25.0", Commit: commit},
+		{Version: "0.24.0", Commit: strings.Repeat("a", 40)}, // explicit extra pin is allowed
+	}}
+	if err := manifest.SupersedesMatchesPlan([]string{"0.25.0=" + commit}); err != nil {
+		t.Fatalf("normalized plan pin should match: %v", err)
+	}
+	if err := manifest.SupersedesMatchesPlan(nil); err != nil {
+		t.Fatalf("empty plan must not constrain extras: %v", err)
+	}
+	if err := manifest.SupersedesMatchesPlan([]string{"v0.25.0=" + strings.ToUpper(commit)}); err != nil {
+		t.Fatalf("v prefix and hex case should normalize: %v", err)
+	}
+	for _, specs := range [][]string{
+		{"0.25.0=" + strings.Repeat("b", 40)}, // missing commit
+		{"v0.24.0=" + commit},                 // version mismatch
+	} {
+		if err := manifest.SupersedesMatchesPlan(specs); err == nil {
+			t.Fatalf("accepted non-matching plan pin %v", specs)
+		}
+	}
 }
 
 func TestParseReleasePins(t *testing.T) {
