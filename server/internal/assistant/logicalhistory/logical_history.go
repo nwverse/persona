@@ -12,8 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -260,7 +260,8 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 			if p.SkipBackground && background {
 				continue
 			}
-			text := strings.TrimSpace(transcript.StripInjected(it.Text))
+			text, cut := transcript.StripInjectedCut(it.Text)
+			partial = partial || cut && p.ForSwitch
 			if p.SkipBackground && it.Role == "user" {
 				text = strings.TrimSpace(strings.TrimSuffix(text, "@[/.persona-snapshot (editor contents)]"))
 				text = strings.TrimSpace(strings.TrimSuffix(text, "@[/.persona-snapshot]"))
@@ -268,8 +269,15 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 			if text == "" {
 				continue
 			}
-			recent = append(recent, prompts.HandoffTurn{Role: it.Role, Text: textfmt.Clip(text, 800)})
+			role := it.Role
+			if p.ForSwitch {
+				role = segmentrotate.HandoffRole(it)
+			}
+			recent = append(recent, prompts.HandoffTurn{Role: role, Text: textfmt.Clip(text, 800)})
 		}
+		// Only a switch tells the new engine what is missing. The other callers take a partial handoff as one to wait
+		// for, so there it says that too only when nothing said is left.
+		partial = partial || page.BorrowSkipped && (p.ForSwitch || len(recent) == 0)
 		return s.host.Handoff(summary, recent, partial)
 	}
 	if p.UserInputs {
@@ -363,10 +371,26 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 	return s.page(ctx, st, c, p, false)
 }
 
-// HandoffPage cleans user turns by source segment before recent excerpts or summaries are clipped.
+// HandoffPage is a page of the conversation as another engine may be given it: with agy's own wrapping of the owner's
+// messages removed, and without a turn that holds a private space's one-time borrow (BorrowSkipped then). The turns a
+// handoff carries are read through it.
 func (s *Component) HandoffPage(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
-	return s.page(ctx, st, c, p, true)
+	page, err := s.page(ctx, st, c, p, true)
+	if err != nil {
+		return page, err
+	}
+	kept, err := s.withoutBorrow(ctx, st, c, page)
+	if err != nil {
+		return durablehistory.Page{}, err // never the page with nothing left out
+	}
+	page.Items, page.BorrowSkipped = kept, len(kept) != len(page.Items)
+	return page, nil
 }
+
+const (
+	handoffBackPages = 4
+	handoffBackItems = 500
+)
 
 // backgroundPendingIDs resolves the O(1) active-card set for a background fold from the root-injected fleet
 // enumeration. A nil injection leaves the fold with transcript-intrinsic boundaries only.
@@ -489,7 +513,6 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 				params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
 			}
 		}
-		agyHandoff := handoff && (proto.AssistantEngineKind(seg.Engine) == "agy" || seg.Engine == "antigravity")
 		segCtx := logicalSegmentContext(ctx, seg, p.Strict)
 		stopSegments := false
 		var pager histguard.BackwardPager
@@ -562,8 +585,8 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 				if seg.State == "retired" {
 					projected.RetiredSegment = true
 				}
-				if agyHandoff && projected.Kind == proto.KindText && projected.Role == "user" {
-					projected.Text = compat.CleanAgyHandoffUserText(projected.Text)
+				if handoff {
+					projected = handoffItem(seg, projected)
 				}
 				page.Items = append(page.Items, projected)
 			}

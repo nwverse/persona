@@ -1384,8 +1384,8 @@ type MainHandoff struct {
 
 // HandoffTurn is one message of the old conversation: Role user or assistant.
 type HandoffTurn struct {
-	Role string
-	Text string
+	Role string `json:"role"`
+	Text string `json:"text"`
 }
 
 // RenderMainHandoff is assistant/main_handoff.
@@ -1502,6 +1502,8 @@ type SegmentHandoff struct {
 	WorkflowProtocols string
 	Text              string
 	Partial           bool
+	Transcript        bool // Summary is the conversation itself, one HandoffTurn.Record a line
+	Masked            bool // some of a tool's data was masked as a credential
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

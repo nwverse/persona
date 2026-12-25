@@ -239,6 +239,7 @@ type Params struct {
 	Limit              int    `json:"limit"`
 	Turns              int    `json:"turns"`
 	LazyImages         bool   `json:"lazy_images"`
+	ForSwitch          bool   `json:"for_switch"`      // assistant.handoff for an engine switch: messages the owner did not write have the role "relayed" (segmentrotate.HandoffRole), and anything left out marks it partial
 	SkipBackground     bool   `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
 	FoldWork           bool   `json:"fold_work"`
 	FoldBackground     bool   `json:"fold_background"`
@@ -278,6 +279,9 @@ type Page struct {
 	// Fallback marks durable history served when the machine is offline or the live source read failed.
 	// The page may lag behind live items.
 	Fallback bool `json:"fallback,omitempty"`
+	// BorrowSkipped marks a handoff page that left out a turn that holds, or may hold, a private space's borrow
+	// (logicalhistory.HandoffPage).
+	BorrowSkipped bool `json:"-"`
 	// TimelineEntries is present only for a negotiated timeline read and is computed before any display folding.
 	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
 }
