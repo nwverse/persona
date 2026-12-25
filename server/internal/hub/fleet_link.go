@@ -280,25 +280,18 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 			newlyDeleted = append(newlyDeleted, row.SessionID)
 		}
 	}
-	m.setSessionListState(list, raws, p.Incomplete)
+	kept := m.setSessionListState(list, raws, p.Incomplete)
 	h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, list)
-	f := &h.reported
-	f.mu.Lock()
-	if f.muted == nil {
-		f.muted = map[string][]string{}
-	}
-	f.muted[m.cfg.ID] = p.Muted
-	f.mu.Unlock()
-	reordered := h.keepSpaces(m.cfg.ID, p.Spaces) // sessions_space_order.go
+	reordered := h.keepFleetMetadata(m.cfg.ID, list, kept, p.Muted, p.Spaces, p.Incomplete)
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
 	}
 	before := h.listRevision()
-	h.broadcastSessions(m, m.keptSessions())
+	h.broadcastSessions(m, kept)
 	if reordered && h.listRevision() == before {
 		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
 	}
-	f.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
+	h.reported.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.
