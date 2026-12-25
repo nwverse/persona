@@ -131,10 +131,24 @@ func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []stri
 	return nil
 }
 
+type headerOnlyKey struct{}
+
+// WithHeaderOnly tells TodoHistory to skip cold detail loads from TodoDetailsByID
+// and let callers project older closed rows from their retained in-memory headers.
+func WithHeaderOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, headerOnlyKey{}, true)
+}
+
+// HeaderOnly reports whether ctx opts into header-only reads for cold closed rows.
+func HeaderOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(headerOnlyKey{}).(bool)
+	return on
+}
+
 // BatchLocked preselects only cold candidates. On return the caller holds
 // the same read lock, and must apply the result to current rows only.
 func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, selected map[string]bool, keep func(string) bool, tx ...TodoReader) (map[string]*todoDetail[T], error) {
-	if h == nil || len(h.cold) == 0 {
+	if h == nil || len(h.cold) == 0 || HeaderOnly(ctx) {
 		return nil, nil
 	}
 	scan := h.cold

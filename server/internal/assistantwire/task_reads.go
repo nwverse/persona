@@ -141,6 +141,8 @@ type TaskPage struct {
 	// cards is the cards=waiting opt-in (TaskCardsQuery). It adds to the answer and never changes the page's rows, so a
 	// cursor does not name it.
 	cards bool
+	// snapshot is an opaque server-side pagination snapshot token carried into the next cursor.
+	snapshot string
 }
 
 // Cards reports whether the reader asked for the cards of the tasks that wait on the owner.
@@ -149,18 +151,41 @@ func (p TaskPage) Cards() bool { return p.cards }
 // OwnerRows reports whether the page explicitly opts into owner-only interaction rows.
 func (p TaskPage) OwnerRows() bool { return p.ownerRows }
 
+// HasSearch reports whether the page carries a non-empty q search filter.
+func (p TaskPage) HasSearch() bool { return p.words != "" }
+
+// HasCursor reports whether the page continues from a caller-supplied cursor.
+func (p TaskPage) HasCursor() bool { return p.after != nil }
+
+// CursorSnapshot returns the opaque snapshot token carried by the caller's cursor, if any.
+func (p TaskPage) CursorSnapshot() string {
+	if p.after == nil {
+		return ""
+	}
+	return p.after.Snapshot
+}
+
+// WithSnapshot returns a copy of p that embeds token into any NextCursor emitted by Slice.
+func (p TaskPage) WithSnapshot(token string) TaskPage {
+	p.snapshot = token
+	return p
+}
+
 // RelatedConversationID reports the requested related-conversation scope.
 func (p TaskPage) RelatedConversationID() string { return p.conversation }
 
-// CacheKey separates cached snapshots of conversation scopes and projections. Whether the page asks for cards is not in
-// it: a snapshot has the cards, and a page that did not ask leaves them out.
+// CacheKey separates cached snapshots of conversation scopes, projections, and search reads. Whether the page asks for
+// cards is not in it: non-card reads reuse carded snapshots and leave cards out.
 func (p TaskPage) CacheKey() string {
-	keys := make([]string, 0, 2)
+	keys := make([]string, 0, 3)
 	if p.conversation != "" {
 		keys = append(keys, "conversation:"+taskSearchKey(p.conversation))
 	}
 	if p.ownerRows {
 		keys = append(keys, TaskIncludeOwnerRows)
+	}
+	if p.words != "" {
+		keys = append(keys, "search")
 	}
 	return strings.Join(keys, "/")
 }
@@ -204,6 +229,21 @@ type taskPageKey struct {
 	RelatedConversation string `json:"related_conversation,omitempty"`
 	// OwnerRows records the include=owner_rows projection the cursor was made from; pages never mix the two set.
 	OwnerRows string `json:"owner,omitempty"`
+	// Snapshot binds continuation pages to a short-lived server-side pagination snapshot; absent on legacy cursors.
+	Snapshot string `json:"snap,omitempty"`
+}
+
+// CursorSnapshotToken extracts the opaque snapshot token from an encoded cursor, or empty when absent or invalid.
+func CursorSnapshotToken(cursor TaskPageCursor) string {
+	raw, err := base64.RawURLEncoding.DecodeString(string(cursor))
+	if err != nil {
+		return ""
+	}
+	var key taskPageKey
+	if json.Unmarshal(raw, &key) != nil || len(key.Snapshot) > 64 {
+		return ""
+	}
+	return key.Snapshot
 }
 
 // taskSearchKey is the words' short digest for a cursor, which must stay small whatever was searched.
@@ -270,6 +310,7 @@ func ReadTaskPage(q url.Values) (TaskPage, error) {
 		raw, err := base64.RawURLEncoding.DecodeString(cursor)
 		var key taskPageKey
 		if err != nil || json.Unmarshal(raw, &key) != nil || key.ID == "" || key.Manager == "" || key.UpdatedAt.IsZero() ||
+			len(key.Snapshot) > 64 ||
 			key.Search != taskSearchKey(page.words) || key.RelatedConversation != taskSearchKey(page.conversation) ||
 			key.OwnerRows != page.ownerKey() {
 			return TaskPage{}, errTaskCursor
@@ -320,10 +361,32 @@ func (p TaskPage) Slice(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageC
 		last.Search = taskSearchKey(p.words)
 		last.RelatedConversation = taskSearchKey(p.conversation)
 		last.OwnerRows = p.ownerKey()
+		last.Snapshot = p.snapshot
 		key, _ := json.Marshal(last)
 		return rows, TaskPageCursor(base64.RawURLEncoding.EncodeToString(key))
 	}
 	return rows, ""
+}
+
+// AttachCursorSnapshot returns cursor with its opaque snapshot token set to token.
+func AttachCursorSnapshot(cursor TaskPageCursor, token string) TaskPageCursor {
+	if cursor == "" || token == "" || len(token) > 64 {
+		return cursor
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(string(cursor))
+	if err != nil {
+		return cursor
+	}
+	var key taskPageKey
+	if json.Unmarshal(raw, &key) != nil {
+		return cursor
+	}
+	key.Snapshot = token
+	updated, err := json.Marshal(key)
+	if err != nil {
+		return cursor
+	}
+	return TaskPageCursor(base64.RawURLEncoding.EncodeToString(updated))
 }
 
 // SliceFiltered advances the cursor over the merged page window before filtering it.

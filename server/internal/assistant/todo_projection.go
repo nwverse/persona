@@ -699,7 +699,10 @@ func (s *Service) todoRunsForRows(ctx context.Context, list []listedTodo) todoRu
 	}
 	runs := s.readTodoRunInputs(ctx, want)
 	if len(want) != 0 {
-		observeTodoListInput(ctx, runs, func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) })
+		digest := func(r todoRunInputs) todolist.RunDigest {
+			return todolist.RunInputsDigest(ctx, r.sessions, r.failed, r.cards)
+		}
+		observeTodoListInput(ctx, digest(runs), func(ctx context.Context) todolist.RunDigest { return digest(s.readTodoRunInputs(ctx, want)) })
 	}
 	return runs
 }

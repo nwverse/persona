@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -55,20 +56,77 @@ type listRow struct {
 
 // ListSnapshot holds an immutable projected Core task list shared across filter, search, and cursor reads.
 type ListSnapshot struct {
-	rows     []listRow
-	counts   assistantwire.TaskListCounts
-	revision string
+	rows        []listRow
+	counts      assistantwire.TaskListCounts
+	revision    string
+	hasCards    bool
+	snapToken   string
+	approxBytes int
 }
 
 // NewListSnapshot projects rows through count and returns an immutable snapshot for ServeListPage.
 func NewListSnapshot(capacity int, revision string) ListSnapshot {
-	return ListSnapshot{rows: make([]listRow, 0, capacity), revision: revision}
+	return ListSnapshot{
+		rows:        make([]listRow, 0, capacity),
+		revision:    revision,
+		approxBytes: int(unsafe.Sizeof(ListSnapshot{})) + len(revision),
+	}
+}
+
+// SetHasCards records whether waiting cards were built into this snapshot.
+func (s *ListSnapshot) SetHasCards(on bool) { s.hasCards = on }
+
+// HasCards reports whether waiting cards were built into this snapshot.
+func (s ListSnapshot) HasCards() bool { return s.hasCards }
+
+// Revision returns the snapshot's Core task list revision token.
+func (s ListSnapshot) Revision() string { return s.revision }
+
+// SetSnapshotToken attaches the opaque cursor snapshot token emitted into continuation cursors.
+func (s *ListSnapshot) SetSnapshotToken(token string) { s.snapToken = token }
+
+// SizeBytes returns the estimated retained memory footprint of the snapshot in bytes.
+func (s ListSnapshot) SizeBytes() int { return s.approxBytes }
+
+// DedupKey identifies the snapshot's content and card flavor for cursor snapshot deduplication.
+func (s ListSnapshot) DedupKey() string {
+	if s.revision == "" {
+		return ""
+	}
+	if s.hasCards {
+		return s.revision + "|cards"
+	}
+	return s.revision
 }
 
 // Add appends one projected task summary and updates the snapshot counts.
 func (s *ListSnapshot) Add(summary assistantwire.TaskSummary, title, notes string, count func(*assistantwire.TaskListCounts, assistantwire.CoreTaskPhase)) {
 	count(&s.counts, summary.Phase)
 	s.rows = append(s.rows, listRow{summary: summary, title: title, notes: notes})
+	s.approxBytes += rowApproxBytes(summary, title, notes)
+}
+
+func rowApproxBytes(summary assistantwire.TaskSummary, title, notes string) int {
+	n := int(unsafe.Sizeof(listRow{})) + len(summary.ID) + len(summary.Manager) + len(summary.Title) +
+		len(summary.Project) + len(summary.PartOf) + len(summary.EffectiveDirectionID) + len(summary.EffectiveDirectionName) +
+		len(title) + len(notes)
+	if summary.Wait != nil {
+		n += int(unsafe.Sizeof(*summary.Wait)) + len(summary.Wait.Reason)
+	}
+	if summary.Idle != nil {
+		n += int(unsafe.Sizeof(*summary.Idle))
+	}
+	if summary.Working != nil {
+		n += int(unsafe.Sizeof(*summary.Working))
+	}
+	if summary.Needs != nil {
+		n += int(unsafe.Sizeof(*summary.Needs))
+	}
+	if summary.RolePipeline != nil {
+		n += int(unsafe.Sizeof(*summary.RolePipeline)) + len(summary.RolePipeline.HumanReason) + len(summary.RolePipeline.LastFinding) +
+			len(summary.RolePipeline.Stages)*int(unsafe.Sizeof(assistantwire.RolePipelineSummaryStage{}))
+	}
+	return n
 }
 
 // AddCard gives the last task added its card: detail is its whole detail row, whose digest is the card's version, and
@@ -82,10 +140,20 @@ func (s *ListSnapshot) AddCard(detail, card any) {
 	row, sum := &s.rows[len(s.rows)-1], sha256.Sum256(whole)
 	row.card = &assistantwire.WaitingCard{ID: row.summary.ID, Manager: row.summary.Manager,
 		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])), Task: short}
+	s.approxBytes += int(unsafe.Sizeof(assistantwire.WaitingCard{})) + len(short) + len(row.card.Version)
 }
 
 // ServeListPage filters, paginates, and writes one HTTP page from a projected snapshot.
 func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot) {
+	ServeListPageWithPin(w, r, page, snapshot, "", nil)
+}
+
+// ServeListPageWithPin is ServeListPage that embeds pinnedToken when continuing from a pinned snapshot,
+// or invokes pin when emitting a NextCursor from an unpinned snapshot.
+func ServeListPageWithPin(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot, pinnedToken string, pin func(ListSnapshot) string) {
+	if pinnedToken != "" {
+		snapshot.snapToken = pinnedToken
+	}
 	if page.OwnerRows() {
 		// Prove the opt-in was honored even for a peer that ignores unknown query parameters.
 		w.Header().Set(assistantwire.TaskOwnerRowsHeader, "1")
@@ -101,7 +169,15 @@ func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.Ta
 			}
 		}
 	}
+	if snapshot.snapToken != "" {
+		page = page.WithSnapshot(snapshot.snapToken)
+	}
 	tasks, next := page.Slice(tasks, false)
+	if next != "" && snapshot.snapToken == "" && pin != nil {
+		if token := pin(snapshot); token != "" {
+			next = assistantwire.AttachCursorSnapshot(next, token)
+		}
+	}
 	List(w, r, assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
 		Cards: assistantwire.CardsOf(tasks, cards)}, snapshot.revision)
 }
