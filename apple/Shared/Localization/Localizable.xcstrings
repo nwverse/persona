@@ -43149,6 +43149,29 @@
       },
       "extractionState": "manual"
     },
+    "Bots": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bots"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "机器人"
+          }
+        }
+      }
+    },
     "Bot DM": {
       "extractionState": "manual",
       "localizations": {
@@ -152920,28 +152943,28 @@
       },
       "extractionState": "manual"
     },
-    "No personal agent sessions": {
+    "No bot chats yet": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No personal agent sessions"
+            "value": "No bot chats yet"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "個人エージェントのセッションはありません"
+            "value": "ボットのチャットはまだありません"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有个人 Agent 会话"
+            "value": "暂无机器人会话"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "No personal agent sessions.": {
       "localizations": {
@@ -222196,24 +222219,25 @@
         }
       }
     },
-    "Some personal agents can't be listed right now": {
+    "Some bots can't be listed right now": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Some personal agents can't be listed right now"
+            "value": "Some bots can't be listed right now"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "一部の個人エージェントを現在表示できません"
+            "value": "一部のボットを現在表示できません"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "部分个人 Agent 暂时列不出来"
+            "value": "部分机器人暂时无法加载"
           }
         }
       }
@@ -252700,6 +252724,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "This chat can't be messaged from Persona": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat can't be messaged from Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このチャットにはPersonaからメッセージを送れません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法在 Persona 中向此会话发送消息"
+          }
+        }
+      }
     },
     "This chat can't be deleted while it's working or waiting for a response.": {
       "localizations": {

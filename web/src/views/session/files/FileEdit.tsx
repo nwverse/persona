@@ -4,6 +4,7 @@
 // again), or Keep editing. Line endings and a byte order mark go back as the file had them.
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { ApiError } from "../../../lib/api";
 import { opErrorText, writeTextFile } from "../../../lib/file-ops";
 import { dirName, fileName, joinPath, type FileContent } from "../../../lib/files";
@@ -120,7 +121,7 @@ export function FileEdit({ mid, cwd, file, text, onDone }: {
       data-unsaved-edit={dirty || saving ? "" : undefined}
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || asking) return;
-        if ([...document.querySelectorAll("[role=menu],[role=dialog],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+        if (overlayAbove(rootRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         if (saving) return;

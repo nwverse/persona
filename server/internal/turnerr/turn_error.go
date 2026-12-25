@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -195,7 +196,7 @@ func turnErrorCode(text string) string {
 	case string(assistantwire.LauncherErrorModelRoute):
 		return proto.TurnErrorModelRoute
 	}
-	if rateLimited.MatchString(t) {
+	if RateLimitTurnText(t) {
 		return proto.TurnErrorRateLimited
 	}
 	return ""
@@ -207,7 +208,7 @@ func classifyLauncherError(text string) string {
 	return startfailure.KindString(startfailure.Classify(startfailure.ObserveLauncher(text)))
 }
 
-var fallbackModelMissing = lazyre.New(`(?i)\b404\b|\bmodel_not_found\b`)
+var fallbackModelMissing = lazyre.New(`(?i)\bmodel_not_found\b`)
 
 // AccountPoolRetryAllowed applies the opt-in account-pool retry budget across all conversations.
 func AccountPoolRetryAllowed(c proto.Session, retries, limit int) bool {
@@ -229,7 +230,7 @@ func SessionTurnErrorCode(c proto.Session) string {
 	}
 	if f := c.ModelFallback; f != nil && f.Subtype == "model_refusal_fallback" && f.FallbackModel != "" {
 		if c.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable ||
-			c.TurnErrorKind != proto.TurnErrorTransient && fallbackModelMissing.MatchString(c.TurnError) &&
+			c.TurnErrorKind != proto.TurnErrorTransient && (httpstatus.Has(c.TurnError, "404") || fallbackModelMissing.MatchString(c.TurnError)) &&
 				(code == proto.TurnErrorModelRoute || strings.Contains(strings.ToLower(c.TurnError), "model_not_found")) {
 			return proto.TurnErrorModelFallbackUnavailable
 		}
@@ -365,9 +366,6 @@ func TransientRateLimited(c proto.Session) bool {
 }
 
 var (
-	// userErrorStatus: HTTP statuses a "Continue" cannot fix: a bad request (400), sign-in or permission (401, 403),
-	// a request too large (413).
-	userErrorStatus = lazyre.New(`\b(400|401|403|413)\b`)
 	// userErrorWords: the auth and image-limit words shared with the node's failed-turn check
 	// (assistantwire.AuthErrorWords, #4669; assistantwire.ImageLimitErrorWords, #13045), then a request the service
 	// refuses as it is, a context too long, an interrupt.
@@ -375,9 +373,8 @@ var (
 		"invalid_request_error", "invalid request", "prompt is too long", "context length", "context window", "context_length_exceeded",
 		"maximum context", "too many tokens",
 		"interrupted by user", "request was aborted", "aborted by user", "user aborted")
-	// rateLimited recognizes a runtime's rate-limit error (the models package keeps the same pattern for its other
-	// pace checks).
-	rateLimited = lazyre.New(`(?i)\b429\b|rate[ _-]?limit|too many requests|usage limit`)
+	// rateLimited matches wording independent of a numeric HTTP status.
+	rateLimited = lazyre.New(`(?i)rate[ _-]?limit|too many requests|usage limit`)
 )
 
 // PermanentUserError reports whether retrying the same input cannot fix the error.
@@ -386,10 +383,12 @@ func PermanentUserError(text string) bool {
 		return true
 	}
 	text = strings.ToLower(text)
-	return userErrorStatus.MatchString(text) || slices.ContainsFunc(userErrorWords, func(word string) bool {
+	return httpstatus.Has(text, "400", "401", "403", "413") || slices.ContainsFunc(userErrorWords, func(word string) bool {
 		return strings.Contains(text, word)
 	})
 }
 
 // RateLimitTurnText recognizes a runtime's rate-limit error.
-func RateLimitTurnText(text string) bool { return rateLimited.MatchString(text) }
+func RateLimitTurnText(text string) bool {
+	return httpstatus.Has(text, "429") || rateLimited.MatchString(text)
+}

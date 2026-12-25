@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
 )
 
 const (
@@ -239,37 +240,7 @@ func (h *Hub) deletePlanStartProof(token string) {
 	h.shareTurnProofs.delete(token)
 }
 
-func isShareCatalogRoute(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
-	if !ok {
-		return false
-	}
-	rest, ok = strings.CutSuffix(rest, "/share-catalog")
-	if !ok || rest == "" {
-		return false
-	}
-	parts := strings.Split(rest, "/")
-	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
-}
-
-func isShareClaimRoute(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
-	if !ok {
-		return false
-	}
-	rest, ok = strings.CutSuffix(rest, "/ownership-claim")
-	if !ok || rest == "" {
-		return false
-	}
-	parts := strings.Split(rest, "/")
-	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
-}
+func isShareClaimRoute(r *http.Request) bool { return publicshare.IsClaimRoute(r) }
 
 func (h *Hub) admitOwnerDevice(r *http.Request) (devicewire.Caller, string, bool) {
 	p, ok := r.Context().Value(principalKey{}).(principal)

@@ -1141,6 +1141,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		OlderStarts   []string                  `json:"older_persona_starts"`
 		AgyIdleQuotas *devicewire.AgyIdleQuotas `json:"agy_idle_quotas"`
 		StopLoss      *proto.StopLossSnapshot   `json:"stop_loss"`
+		KeepsRewinds  bool                      `json:"keeps_rewinds"`
 	}
 	if err := n.peer.Call(loadCtx, "state.load", map[string]any{"agy_idle_quotas": true}, &res); err != nil {
 		n.logger.Printf("load state from hub: %v", err)
@@ -1177,6 +1178,9 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
+	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
+		n.notifySessionsSoon()
+	}
 	return true
 }
 

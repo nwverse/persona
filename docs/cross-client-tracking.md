@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -109,7 +109,7 @@
 4. **Client status**:
    - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
    - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
-   - **iOS** (`gap`): In work: #41199.
+   - **iOS** (`shipped`): The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
    - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
    - **Harmony** (`gap`): No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
 5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.

@@ -60,22 +60,22 @@ func PresenceFile(path string) (os.FileInfo, LockState) {
 	return info, LockUnprobed
 }
 
-// BrainTTL is how long a read of the agy processes' open files is reused.
-const BrainTTL = 3 * time.Second
+// brainTTL is how long a read of the agy processes' open files is reused.
+const brainTTL = 3 * time.Second
 
-// BrainCache caches the last open-brain-directory scan for BrainTTL. The zero value is ready to use.
-type BrainCache struct {
+// brainCache caches the last open-brain-directory scan for brainTTL. The zero value is ready to use.
+type brainCache struct {
 	mu   sync.Mutex
 	at   time.Time
 	open map[string][]int
 	ok   bool
 }
 
-// Get returns the cached open-brain map or refreshes it through probe once BrainTTL expires.
-func (c *BrainCache) Get(probe func(context.Context) (map[string][]int, bool)) (map[string][]int, bool) {
+// get returns the cached open-brain map or refreshes it through probe once brainTTL expires.
+func (c *brainCache) get(probe func(context.Context) (map[string][]int, bool)) (map[string][]int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if now := time.Now(); c.at.IsZero() || now.Sub(c.at) > BrainTTL {
+	if now := time.Now(); c.at.IsZero() || now.Sub(c.at) > brainTTL {
 		ctx, cancel := context.WithTimeout(context.Background(), ProbeTimeout)
 		c.open, c.ok = probe(ctx)
 		cancel()
@@ -84,11 +84,24 @@ func (c *BrainCache) Get(probe func(context.Context) (map[string][]int, bool)) (
 	return c.open, c.ok
 }
 
-// Invalidate makes the next Get read the processes again.
-func (c *BrainCache) Invalidate() {
+// invalidate makes the next get read the processes again.
+func (c *brainCache) invalidate() {
 	c.mu.Lock()
 	c.at = time.Time{}
 	c.mu.Unlock()
+}
+
+var defaultBrainCache brainCache
+
+// CachedBrainOpen returns the cached open-brain-directory map via the process-wide cache, refreshing through probe once
+// brainTTL expires.
+func CachedBrainOpen(probe func(context.Context) (map[string][]int, bool)) (map[string][]int, bool) {
+	return defaultBrainCache.get(probe)
+}
+
+// InvalidateBrainCache forces the next CachedBrainOpen call to probe agy processes afresh.
+func InvalidateBrainCache() {
+	defaultBrainCache.invalidate()
 }
 
 // ResolveLockState inspects path's lock state without flock, falling back to open brain directories when not held.

@@ -78,7 +78,7 @@ func (p revokePort) MachinesWithUID(u devicewire.NodeUID) []wireids.MachineID {
 	return p.machinesWithUID(u)
 }
 func (p revokePort) RetireShare(ctx context.Context, id wireids.MachineID) error {
-	return p.sharing().RetireShareMachine(ctx, string(id))
+	return p.retireShareMachine(ctx, string(id))
 }
 func (p revokePort) RevokeCredential(id wireids.DeviceID)       { p.revoked(string(id)) }
 func (p revokePort) CloseMachineLinks(id wireids.MachineID) int { return p.closeMachineLinks(id) }

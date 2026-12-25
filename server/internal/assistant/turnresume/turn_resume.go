@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -693,7 +694,7 @@ func refusalFallbackUnserved(text, model string) bool {
 	}
 	low := strings.ToLower(text)
 	return strings.Contains(low, "model_not_found") ||
-		model != "" && strings.Contains(low, strings.ToLower(model)) && strings.Contains(low, "404")
+		model != "" && strings.Contains(low, strings.ToLower(model)) && httpstatus.Has(low, "404")
 }
 
 func randomTurnToken() string {
