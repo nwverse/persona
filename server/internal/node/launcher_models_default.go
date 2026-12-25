@@ -20,6 +20,7 @@ import (
 // native alias and its resolution, but identify the model a launch with no
 // override uses. An uncertain match leaves the catalog alone and supplies no profile metadata.
 func (n *Node) launcherSettingsModelDefault(ctx context.Context, launcher, cwd string, models []proto.AgentModel) ([]proto.AgentModel, *proto.LocalCLIDefault) {
+	models = n.filterDiscoveredGatewayTiers(ctx, launcher, cwd, models)
 	own := n.launcherOwnSettings(ctx, launcher)
 	if own == "" || n.localLauncher(launcher) { // a local launcher is never probed
 		return models, nil
@@ -62,6 +63,44 @@ func (n *Node) launcherSettingsModelDefault(ctx context.Context, launcher, cwd s
 		local.OriginFile = path
 	}
 	return models, local
+}
+
+// filterDiscoveredGatewayTiers prunes unconfigured built-in Claude Code tier
+// fallback rows (for example `fable` falling back to `claude-fable-5-2` when
+// `ANTHROPIC_DEFAULT_FABLE_MODEL` is unset) from a discovered shell/PATH
+// launcher targeting a custom non-Anthropic gateway. Managed launchers already
+// populate every tier variable in providerEnv; official Anthropic API launchers
+// and passthrough relays without explicit model vars are untouched.
+func (n *Node) filterDiscoveredGatewayTiers(ctx context.Context, launcher, cwd string, models []proto.AgentModel) []proto.AgentModel {
+	if len(models) == 0 || launcher == "" || launcher == "claude" || nativeHerdrCoreHost(n.startKind(ctx)) {
+		return models
+	}
+	if _, managed := n.managedLauncher(launcher); managed || n.localLauncher(launcher) {
+		return models
+	}
+	p, err := n.keptProbe(ctx, launcher)
+	if err != nil || p.Agent != "claude" || p.envUnknown {
+		return models
+	}
+	if p.File != "" && p.Shell == nil {
+		shell, err := shellEnvProbe(ctx)
+		if err != nil {
+			return models
+		}
+		p.Shell = shell.Shell
+	}
+	env, known := n.launcherModelEnvironment(p, cwd)
+	if !known {
+		return models
+	}
+	if own := cmp.Or(settingsArg(p.Args), n.launcherOwnSettings(ctx, launcher)); own != "" {
+		ownSettings, err := readLauncherSettings(own, cwd, n.home)
+		if err != nil {
+			return models
+		}
+		maps.Copy(env, settingsEnv(ownSettings))
+	}
+	return modelswitch.FilterDiscoveredGatewayTiers(env, models)
 }
 
 // launcherModelEnvironment includes the shell's inherited variables, the launcher's changes and its profile's

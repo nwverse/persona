@@ -190,3 +190,139 @@ printf '{"id":2,"result":{"data":%s}}\n' "$(cat "$HOME/catalog.json")"
 	check("codex", "vendor/native", "medium")
 	check(codexAppLauncher, "vendor/native", "medium")
 }
+
+func TestDiscoveredClaudeGatewayFiltersUnconfiguredBuiltinTiers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell launcher fixtures")
+	}
+	home := fakeCLIHome(t)
+	n, _ := testNode(t)
+	n.home = home
+	n.dir = t.TempDir()
+
+	// Fake claude answers initialize by resolving each tier alias from its ANTHROPIC_DEFAULT_*_MODEL
+	// env var or falling back to Claude Code's built-in claude-* default ID, plus optional gateway rows.
+	cli := `#!/bin/sh
+read -r line
+def="${ANTHROPIC_MODEL:-claude-opus-5-5}"
+opus="${ANTHROPIC_DEFAULT_OPUS_MODEL:-claude-opus-5-5}"
+sonnet="${ANTHROPIC_DEFAULT_SONNET_MODEL:-claude-sonnet-5-5}"
+haiku="${ANTHROPIC_DEFAULT_HAIKU_MODEL:-claude-haiku-5-5}"
+fable="${ANTHROPIC_DEFAULT_FABLE_MODEL:-claude-fable-5-2}"
+extra=""
+if [ -n "$FAKE_GATEWAY_MODELS" ]; then
+  extra=",$FAKE_GATEWAY_MODELS"
+fi
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"default","resolvedModel":"%s","displayName":"Default (recommended)"},{"value":"opus","resolvedModel":"%s","displayName":"%s"},{"value":"sonnet","resolvedModel":"%s","displayName":"%s"},{"value":"haiku","resolvedModel":"%s","displayName":"%s"},{"value":"fable","resolvedModel":"%s","displayName":"%s"}%s]}}}\n' \
+  "$def" "$opus" "$opus" "$sonnet" "$sonnet" "$haiku" "$haiku" "$fable" "$fable" "$extra"
+`
+	writeExecutable(t, filepath.Join(home, "bin", "claude"), cli)
+
+	zshrc := strings.Join([]string{
+		`gw_single() { ANTHROPIC_BASE_URL=http://127.0.0.1:18080 ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro ANTHROPIC_DEFAULT_SONNET_MODEL=example-pro ANTHROPIC_DEFAULT_HAIKU_MODEL=example-pro command claude "$@"; }`,
+		`gw_partial() { ANTHROPIC_BASE_URL=https://gateway.example.com ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro command claude "$@"; }`,
+		`gw_multi() { ANTHROPIC_BASE_URL=https://gateway.example.com ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro ANTHROPIC_DEFAULT_SONNET_MODEL=example-mid ANTHROPIC_DEFAULT_HAIKU_MODEL=example-fast command claude "$@"; }`,
+		`gw_fable_set() { ANTHROPIC_BASE_URL=https://gateway.example.com ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro ANTHROPIC_DEFAULT_SONNET_MODEL=example-pro ANTHROPIC_DEFAULT_HAIKU_MODEL=example-pro ANTHROPIC_DEFAULT_FABLE_MODEL=example-fable command claude "$@"; }`,
+		`gw_relay() { ANTHROPIC_BASE_URL=https://relay.example.com ANTHROPIC_AUTH_TOKEN=tok command claude "$@"; }`,
+		`gw_offers_fable() { ANTHROPIC_BASE_URL=https://relay.example.com ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro ANTHROPIC_DEFAULT_SONNET_MODEL=example-pro ANTHROPIC_DEFAULT_HAIKU_MODEL=example-pro FAKE_GATEWAY_MODELS='{"value":"claude-fable-5-2","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2","description":"From gateway"}' command claude "$@"; }`,
+		`official_api() { ANTHROPIC_BASE_URL=https://api.anthropic.com ANTHROPIC_MODEL=claude-opus-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 command claude "$@"; }`,
+		`official_default() { ANTHROPIC_MODEL=claude-opus-5-5 command claude "$@"; }`,
+		`managed_gw() { ANTHROPIC_BASE_URL=https://gateway.example.com ANTHROPIC_MODEL=example-pro ANTHROPIC_DEFAULT_OPUS_MODEL=example-pro command claude "$@"; }`,
+		"",
+	}, "\n")
+	writeFile(t, filepath.Join(home, ".zshrc"), zshrc)
+	shellLaunchersOf(t,
+		proto.Launcher{Name: "gw_single"},
+		proto.Launcher{Name: "gw_partial"},
+		proto.Launcher{Name: "gw_multi"},
+		proto.Launcher{Name: "gw_fable_set"},
+		proto.Launcher{Name: "gw_relay"},
+		proto.Launcher{Name: "gw_offers_fable"},
+		proto.Launcher{Name: "official_api"},
+		proto.Launcher{Name: "official_default"},
+	)
+	n.setManaged([]proto.ManagedLauncher{{
+		Name:    "managed_gw",
+		Agent:   "claude",
+		BaseURL: "https://gateway.example.com",
+		Model:   "example-pro",
+	}})
+
+	for _, tc := range []struct {
+		name     string
+		launcher string
+		wantIDs  []string
+	}{
+		{
+			name:     "single-model custom gateway drops unset fable tier",
+			launcher: "gw_single",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku"},
+		},
+		{
+			name:     "partial tier overrides drop all unset built-in tiers",
+			launcher: "gw_partial",
+			wantIDs:  []string{"default", "opus"},
+		},
+		{
+			name:     "multi-tier custom gateway keeps distinct configured tiers and drops unset fable",
+			launcher: "gw_multi",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku"},
+		},
+		{
+			name:     "explicitly configured fable tier is preserved",
+			launcher: "gw_fable_set",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable"},
+		},
+		{
+			name:     "passthrough custom relay without model env keeps all tiers",
+			launcher: "gw_relay",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable"},
+		},
+		{
+			name:     "custom gateway returning claude-fable-5-2 preserves both tier and concrete row",
+			launcher: "gw_offers_fable",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable", "claude-fable-5-2"},
+		},
+		{
+			name:     "official api.anthropic.com launcher preserves all tiers",
+			launcher: "official_api",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable"},
+		},
+		{
+			name:     "official empty ANTHROPIC_BASE_URL launcher preserves all tiers",
+			launcher: "official_default",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable"},
+		},
+		{
+			name:     "plain claude launcher preserves all tiers",
+			launcher: "claude",
+			wantIDs:  []string{"default", "opus", "sonnet", "haiku", "fable"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			models, _, err := n.listAgentModels(context.Background(), tc.launcher, "claude")
+			if err != nil {
+				t.Fatalf("listAgentModels(%s): %v", tc.launcher, err)
+			}
+			gotIDs := make([]string, 0, len(models))
+			for _, m := range models {
+				gotIDs = append(gotIDs, m.ID)
+			}
+			if strings.Join(gotIDs, ",") != strings.Join(tc.wantIDs, ",") {
+				t.Fatalf("launcher %s: got IDs %v, want %v (full: %+v)", tc.launcher, gotIDs, tc.wantIDs, models)
+			}
+		})
+	}
+
+	t.Run("managed gateway launcher bypasses discovered filter", func(t *testing.T) {
+		raw := []proto.AgentModel{
+			{ID: "default", Name: "Default", Resolved: "example-pro", Default: true},
+			{ID: "opus", Name: "example-pro", Resolved: "example-pro"},
+			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
+		}
+		got := n.filterDiscoveredGatewayTiers(context.Background(), "managed_gw", home, raw)
+		if len(got) != len(raw) {
+			t.Fatalf("managed launcher should not be filtered by discovered rule: got %+v", got)
+		}
+	})
+}
