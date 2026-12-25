@@ -230,6 +230,9 @@ describe("ChatView edge auth interception and delivery feedback", () => {
       expect(posted).toHaveLength(1);
       expect(host.querySelector("[data-user-bubble]")?.textContent).toContain("Must not vanish past 60s");
 
+      // the last exchange of its turn, after the message went
+      captured.session = { ...captured.session, updated_at: new Date(Date.now() + 1_000).toISOString() } as Session;
+      act(() => applyCompleteSessions([captured.session!], [], { conn: "online" }));
       // Advance past SENT_GRACE_MS (60s) with no items echo: bubble must NOT vanish in either idle or working state.
       await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
       await flush();
@@ -304,7 +307,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
     await flush();
 
-    const ended = { ...captured.session, state: "idle", status: "idle" } as Session;
+    const ended = { ...captured.session, state: "idle", status: "idle", updated_at: new Date().toISOString() } as Session;
     captured.session = ended;
     act(() => applyCompleteSessions([ended], [], { conn: "online" }));
     await flush();

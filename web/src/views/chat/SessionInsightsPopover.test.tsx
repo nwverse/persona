@@ -9,6 +9,9 @@ import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } f
 import { SESSION_INSIGHTS_LAB_KEY } from "../../lib/session-insights-lab";
 import { formatTokens } from "../../lib/tokens";
 import type { Item, Session } from "../../lib/types";
+import enLocale from "../../i18n/locales/en/chat-sessioninsights.json";
+import jaLocale from "../../i18n/locales/ja/chat-sessioninsights.json";
+import zhHansLocale from "../../i18n/locales/zh-Hans/chat-sessioninsights.json";
 import { ContextMeter } from "./ContextMeter";
 import { SessionInsightsPopover } from "./SessionInsightsPopover";
 
@@ -358,6 +361,18 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_blocked"));
     await act(async () => { blockedBtn.click(); });
     expect(onCompact).not.toHaveBeenCalled();
+
+    // Caller-side busy window (session still idle on hub, compactBusy=true) disables with busy reason
+    await mount(
+      <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} compactBusy onClose={() => {}} />,
+    );
+    const localBusyBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(localBusyBtn).not.toBeNull();
+    expect(localBusyBtn.disabled).toBe(true);
+    expect(localBusyBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_busy"));
+    await act(async () => { localBusyBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
   });
 
   it("toasts and keeps popover open when onCompact resolves false or assistant compaction fails", async () => {
@@ -379,7 +394,10 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
 
     mocks.toast.mockReset();
     mocks.features = [COMPACT_FEATURE];
-    mocks.api.mockRejectedValueOnce(new Error("busy"));
+    mocks.api.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/compact")) throw new Error("busy");
+      return {};
+    });
     await mount(
       <SessionInsightsPopover anchor={anchor} session={{ ...baseSession, assistant: true }} assistant onClose={onClose} />,
     );
@@ -923,6 +941,11 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
         const tokensFold = dialog.querySelector("[data-insights-tokens]")!;
         expect(tokensFold.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
         expect(tokensFold.querySelector("[data-insights-tokens-scope]")?.textContent).toBe(t("chat-sessioninsights.tokens_scope_hint"));
+
+        // When earlier pages or earlier engine stretches are unloaded, show the explicit partial-history scope hint
+        await mount(<SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} hasUnloadedHistory onClose={() => {}} />);
+        const partialScope = document.querySelector("[data-insights-tokens-scope]")?.textContent;
+        expect(partialScope).toBe(t("chat-sessioninsights.tokens_scope_hint_partial"));
       } finally {
         localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
       }
@@ -1132,13 +1155,105 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
     expect(document.querySelector('[data-inspector-group="tools_and_mcp"] > button')?.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("provides plain-language copy and all new insight keys across en, zh-Hans, and ja", async () => {
+  it("does not give history-specific compact or new-chat advice when unattributed context exceeds every attributed category", async () => {
+    const anchor = { current: host };
+    const unattributedDominatedSession: Session = {
+      ...baseSession,
+      source_kind: "antigravity",
+      context_tokens: 120_000,
+      context_window: 200_000,
+      context_breakdown: {
+        source: "exact",
+        system_and_rules: 5_000,
+        tools_and_mcp: 5_000,
+        conversation: 15_000,
+        tool_outputs: 10_000,
+      },
+    };
+    for (const labMode of [false, true]) {
+      if (labMode) localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
+      else localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      try {
+        await mount(
+          <SessionInsightsPopover
+            anchor={anchor}
+            session={unattributedDominatedSession}
+            items={sampleItems}
+            onCompact={vi.fn()}
+            onClose={() => {}}
+          />,
+        );
+        const topRow = document.querySelector('[data-breakdown-top-consumer="unattributed"]')!;
+        expect(topRow).not.toBeNull();
+        expect(topRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+        expect(topRow.textContent).toContain("71%");
+        expect(document.querySelector('[data-breakdown-top-consumer="conversation"]')).toBeNull();
+        const hint = document.querySelector('[data-breakdown-optimization-hint="unattributed"]')!;
+        expect(hint).not.toBeNull();
+        expect(hint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_unattributed"));
+        expect(hint.textContent).not.toBe(t("chat-sessioninsights.breakdown_hint_compact_unavailable"));
+        expect(hint.textContent).not.toBe(t("chat-sessioninsights.breakdown_hint_compact_ready"));
+      } finally {
+        localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      }
+    }
+  });
+
+  it("uses plain Assistant-safe tools hint without MCP jargon while keeping Agent hint for Agent sessions", async () => {
+    const anchor = { current: host };
+    const toolsHeavyBreakdown = {
+      source: "exact" as const,
+      system_and_rules: 10_000,
+      tools_and_mcp: 50_000,
+      conversation: 10_000,
+      tool_outputs: 10_000,
+    };
+    // Assistant session via session.assistant flag (even without explicit assistant prop)
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          assistant: true,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: toolsHeavyBreakdown,
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const assistantHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(assistantHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools_assistant"));
+    expect(assistantHint.textContent).not.toMatch(/\bMCP\b/i);
+
+    // Agent session retains the Agent tools & MCP guidance
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          assistant: false,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: toolsHeavyBreakdown,
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const agentHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(agentHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools"));
+  });
+
+  it("provides plain-language copy, loaded-turn usage scope, and consistent keys across en, zh-Hans, and ja", async () => {
     const prev = currentLanguage();
     const requiredKeys = [
       "context_section",
       "context_scope_hint",
       "tokens_section",
       "tokens_scope_hint",
+      "tokens_scope_hint_partial",
       "breakdown_unattributed",
       "breakdown_unattributed_hint",
       "compact_disabled_compacting",
@@ -1149,12 +1264,20 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
       "breakdown_hint_compact_wait",
       "breakdown_hint_compact_unavailable",
       "breakdown_hint_inspect_tools",
+      "breakdown_hint_inspect_tools_assistant",
       "breakdown_hint_inspect_system",
       "breakdown_hint_inspect_injections",
+      "breakdown_hint_unattributed",
       "inspector_kind_runtime",
       "inspector_prompt",
       "inspector_runtime_missing",
     ] as const;
+
+    // Verify locale key parity across en, zh-Hans, and ja (allowing CLDR plural *_one only in en)
+    const nonPluralOne = (keys: string[]) => keys.filter((k) => !k.endsWith("_one")).sort();
+    expect(nonPluralOne(Object.keys(zhHansLocale))).toEqual(nonPluralOne(Object.keys(enLocale)));
+    expect(nonPluralOne(Object.keys(jaLocale))).toEqual(nonPluralOne(Object.keys(enLocale)));
+
     try {
       for (const lang of ["en", "zh-Hans", "ja"] as const) {
         await initI18n(lang);
@@ -1163,6 +1286,12 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
           expect(val, `${lang}:${key}`).toBeTruthy();
           expect(val, `${lang}:${key}`).not.toContain("chat-sessioninsights.");
         }
+        // Cumulative usage labels must qualify loaded turns and not claim all turns in the segment
+        expect(t("chat-sessioninsights.tokens_scope_hint")).not.toMatch(/All turns|全部轮次|全ターン/i);
+        expect(t("chat-sessioninsights.tokens_section")).not.toMatch(/Cumulative session usage|累计会话用量|累計セッション使用量/);
+        // Assistant optimization hints must stay free of MCP jargon across all locales
+        expect(t("chat-sessioninsights.breakdown_hint_inspect_tools_assistant")).not.toMatch(/MCP/i);
+        expect(t("chat-sessioninsights.breakdown_hint_unattributed")).not.toMatch(/MCP/i);
         expect(t("chat-sessioninsights.inspector_kind_runtime")).not.toMatch(/Runtime base|运行时基线|ランタイムの基準値/);
         expect(t("chat-sessioninsights.inspector_prompt")).not.toMatch(/Built-in runtime prompt|运行时内置私有提示词|ランタイム内蔵プロンプト/);
       }

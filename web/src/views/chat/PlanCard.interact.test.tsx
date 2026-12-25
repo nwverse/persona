@@ -20,6 +20,28 @@ import { useEscapeClose } from "../../ui/overlay";
 import { hasPlanCallInSegments, latestPlan, usePlanClosed, withSessionPlan } from "./latest-plan";
 import { PlanChip, PlanPill } from "./PlanCard";
 import { planStepAnchors } from "./plan-step-anchors";
+
+const anchorResolveCalls = vi.hoisted(() => ({ count: 0 }));
+const placementState = vi.hoisted(() => ({ value: undefined as unknown }));
+
+vi.mock("./plan-step-anchors", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./plan-step-anchors")>();
+  return {
+    ...actual,
+    planStepAnchors: (...args: Parameters<typeof actual.planStepAnchors>) => {
+      anchorResolveCalls.count += 1;
+      return actual.planStepAnchors(...args);
+    },
+  };
+});
+
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/ui-placements-client")>();
+  return {
+    ...actual,
+    usePublicUIPlacements: () => placementState.value,
+  };
+});
 import { SegmentView } from "./SegmentView";
 import { initI18n, t } from "../../i18n";
 import startupNamespaces from "../../i18n/startup-namespaces.json";
@@ -44,6 +66,7 @@ let root: Root;
 const render = (ui: React.ReactNode) => act(() => root.render(ui));
 
 beforeEach(() => {
+  placementState.value = undefined;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -757,6 +780,73 @@ describe("planStepAnchors", () => {
     const plan = latestPlan(segs)!;
     expect(planStepAnchors(segs, plan)).toEqual([{ planId: "f-only#0" }, undefined]);
   });
+
+  it("does not scan loaded history for the synthetic session-plan fallback", () => {
+    const base = Array.from({ length: 20 }, (_, i) => seg(`s${i}`, [
+      tw(`t${i}#0`, `c-${i}`, [{ content: "别的计划", status: "completed" }]),
+    ]));
+    const accessed = new Set<PropertyKey>();
+    const history = new Proxy(base, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) accessed.add(property);
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const sessionPlan = {
+      id: "session-plan",
+      done: 1,
+      total: 3,
+      todos: [
+        { content: "已完成", status: "completed" as const },
+        { content: "进行中", status: "in_progress" as const },
+        { content: "未开始", status: "pending" as const },
+      ],
+    };
+
+    expect(planStepAnchors(history, sessionPlan)).toEqual([
+      { planId: "session-plan" },
+      { planId: "session-plan" },
+      undefined,
+    ]);
+    expect(accessed.size).toBe(0);
+  });
+});
+
+describe("lazy plan anchor resolution", () => {
+  const emptySeg: Segment = { id: "seg", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
+  const plan = { id: "p-lazy", todos, done: 2, total: todos.length };
+
+  beforeEach(() => {
+    anchorResolveCalls.count = 0;
+  });
+
+  it("resolves PlanChip anchors only after the flyout opens and does not rerun while closed", async () => {
+    await render(<PlanChip id="p-lazy" plan={plan} live segs={[emptySeg]} />);
+    expect(anchorResolveCalls.count).toBe(0);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await render(<PlanChip id="p-lazy" plan={plan} live segs={[{ ...emptySeg, id: "seg-2" }]} />);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(chip()!);
+    expect(anchorResolveCalls.count).toBe(2);
+  });
+
+  it("resolves PlanPill anchors only after the flyout opens and keeps the last open result on close", async () => {
+    await render(<PlanPill planId="p-lazy" todos={todos} total={todos.length} segs={[emptySeg]} />);
+    expect(anchorResolveCalls.count).toBe(0);
+
+    await click(pill()!);
+    expect(anchorResolveCalls.count).toBe(1);
+
+    await click(pill()!);
+    expect(anchorResolveCalls.count).toBe(1);
+  });
 });
 
 describe("PlanReveal step jumping", () => {
@@ -806,14 +896,15 @@ describe("PlanReveal step jumping", () => {
     await key("Tab", stepButtons[1]);
     expect(document.activeElement).toBe(pill());
 
-    // Enter on an anchored step button triggers jump and closes flyout
+    // Enter on an anchored step button triggers jump and closes flyout; focus returns to the still-mounted trigger.
     stepButtons[0].focus();
     await key("Enter", stepButtons[0]);
     expect(onJumpCall).toHaveBeenCalledTimes(1);
     expect(onJumpCall).toHaveBeenLastCalledWith("c-1");
     expect(flyout()).toBeNull();
+    expect(document.activeElement).toBe(pill());
 
-    // Space on an anchored step button also triggers jump and closes flyout
+    // Space on an anchored step button also triggers jump and closes flyout without dropping focus to body.
     await click(pill()!);
     const afterEnter = [...flyout()!.querySelectorAll<HTMLButtonElement>("button[data-todo]")];
     afterEnter[1].focus();
@@ -821,6 +912,7 @@ describe("PlanReveal step jumping", () => {
     expect(onJumpCall).toHaveBeenCalledTimes(2);
     expect(onJumpCall).toHaveBeenLastCalledWith("c-3");
     expect(flyout()).toBeNull();
+    expect(document.activeElement).toBe(pill());
 
     // Reopen and verify Escape still closes cleanly even when focus is on a step button
     await click(pill()!);
@@ -828,6 +920,22 @@ describe("PlanReveal step jumping", () => {
     reopened[0].focus();
     await key("Escape", reopened[0]);
     expect(flyout()).toBeNull();
+  });
+
+  it("moves focus to a focusable landed target after a keyboard jump", async () => {
+    const onJumpCall = vi.fn(async () => {});
+    await render(
+      <div data-chat-scroll>
+        <div data-tool-use="c-1" tabIndex={0} />
+        <PlanPill todos={anchoredTodos} onJumpCall={onJumpCall} />
+      </div>,
+    );
+    await click(pill()!);
+    const firstStep = flyout()!.querySelector<HTMLButtonElement>("button[data-todo]")!;
+    firstStep.focus();
+    await key("Enter", firstStep);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    expect(document.activeElement).toBe(host.querySelector('[data-tool-use="c-1"]'));
   });
 
   it("respects prefers-reduced-motion when scrolling inside [data-chat-scroll]", async () => {
@@ -1003,6 +1111,61 @@ describe("PlanReveal step jumping", () => {
     expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV"]);
   });
 
+  it("renders neither call nor planId steps as jump buttons while work steps are hidden", async () => {
+    const region = "core/message.process-blocks";
+    const work = "core/message.work-steps";
+    const blockIds = [
+      "core/message.thinking-block",
+      work,
+      "core/message.answer-body",
+      "core/message.turn-sources",
+      "core/message.turn-changes",
+    ];
+    const baselineEntries = blockIds.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } }));
+    placementState.value = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: "assistant" },
+        revision: "rev-test",
+        baseline: [{ scope: "global", region_id: region, entries: baselineEntries }],
+        overrides: [{
+          scope: "web:regular",
+          region_id: region,
+          entries: [{ id: work, visibility: "hidden", binding: { hosts: ["web"] } }],
+          order: blockIds,
+        }],
+      },
+      recommendation: {
+        digest: "digest-test",
+        baseline: [{ scope: "global", region_id: region, entries: baselineEntries }],
+      },
+    };
+    const onJumpCall = vi.fn();
+    const onJumpPlan = vi.fn();
+    const hiddenTodos: Todo[] = [
+      { content: "打开工具调用", status: "completed", anchor: { call: "c-hidden" } },
+      { content: "回到计划", status: "in_progress", anchor: { planId: "p-hidden" } },
+      { content: "还没开始", status: "pending" },
+    ];
+    await render(
+      <PlanPill
+        todos={hiddenTodos}
+        planId="p-hidden"
+        hasPlanChip
+        onJumpCall={onJumpCall}
+        onJumpPlan={onJumpPlan}
+      />,
+    );
+    await click(pill()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV", "DIV"]);
+    expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(0);
+
+    await click(rows[0]);
+    await click(rows[1]);
+    expect(onJumpCall).not.toHaveBeenCalled();
+    expect(onJumpPlan).not.toHaveBeenCalled();
+  });
+
   it("provides concise jump_step copy in en, zh-Hans, and ja without touching startup-namespaces.json", async () => {
     expect(startupNamespaces.some((k) => k === "chat-plancard" || k.startsWith("chat-plancard."))).toBe(false);
     try {
@@ -1015,5 +1178,15 @@ describe("PlanReveal step jumping", () => {
     } finally {
       await initI18n("zh-Hans");
     }
+  });
+
+  it("uses the control radius token instead of hardcoded 8px radii", () => {
+    const cardSource = readFileSync(resolve(import.meta.dirname, "PlanCard.tsx"), "utf8");
+    const anchorsSource = readFileSync(resolve(import.meta.dirname, "plan-step-anchors.ts"), "utf8");
+
+    expect(cardSource).toContain("rounded-control");
+    expect(cardSource).not.toContain("rounded-[8px]");
+    expect(anchorsSource).toContain('"var(--radius-control)"');
+    expect(anchorsSource).not.toContain('borderRadius: "8px"');
   });
 });

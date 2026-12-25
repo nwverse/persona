@@ -192,7 +192,7 @@ func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachi
 	emptyPerm := ""
 	task := PlanTask{
 		Title: firstNonEmpty(req.Title, todo.Title), Prompt: firstNonEmpty(req.Prompt, todo.Notes, todo.Title), Context: req.Context, Goal: clip(oneLine(req.Goal), 300),
-		DoneWhen: cleanDoneWhen(req.DoneWhen), OutOfBounds: cleanDoneWhen(req.OutOfBounds), ExpectMinutes: req.ExpectMinutes, Cwd: req.Cwd, Machine: req.Machine, MachinePolicy: req.MachinePolicy,
+		DoneWhen: cleanDoneWhen(req.DoneWhen), OutOfBounds: cleanDoneWhen(req.OutOfBounds), BoundaryConstraints: req.BoundaryConstraints.Clone(), ExpectMinutes: req.ExpectMinutes, Cwd: req.Cwd, Machine: req.Machine, MachinePolicy: req.MachinePolicy,
 		PlacementConstraints: req.PlacementConstraints, Pool: req.Pool, Tier: req.Tier, Launcher: req.Launcher, Runtime: req.Runtime, Channel: req.Channel, Model: req.Model, Effort: req.Effort,
 		Speed: req.Speed, Host: req.Host, Readonly: req.Readonly, OwnerStep: req.OwnerStep, Role: "worker", ReuseTodo: string(req.TodoID), ReservedTodoID: string(req.TodoID), Origin: req.Origin,
 		ProposalDigest: req.Digest, CallerPermission: &emptyPerm,

@@ -1879,6 +1879,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Claude Code's permission mode and effort level right now (`SessionModes`); nil while unknown and for Codex
     /// (a Codex thread the hub drives through its app-server has an effort, never a mode).
     var permissionMode: String? = nil
+    /// Queued permission mode waiting to take effect on the next restart or resume (`pending_permission_mode`).
+    var pendingPermissionMode: String? = nil
     /// This Claude Code can be switched to bypassPermissions (Allow Everything) while it runs: its claude was started with
     /// a flag that puts that mode in its shift+tab cycle (`bypass_available`, #1379, read off the process by the node).
     /// False while unknown and from older hubs; then Allow Everything is only a start's choice.
@@ -1910,9 +1912,6 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
     var contextWindow: Int? = nil
-    /// When this Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes
-    /// to it again (#18249, `prompt_cache`, `PromptCacheText`); nil for a smaller context, other agents, an older node.
-    var promptCache: PromptCache? = nil
     /// Claude Code's session-only ultracode switch (#3427, docs/protocol/protocol.md "Claude Code ultracode"): what the
     /// node last saw, nil while unknown (no evidence yet, an older node, not Claude); never what was asked for.
     var ultracode: Bool? = nil
@@ -2514,6 +2513,18 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if agentRow && agentSurface != "desktop" && machine?.engineHosts?.isEmpty == true { return .noEngine }
         return isStopped ? .available : .hidden
     }
+    /// Whether sending from the chat composer should transparently resume this stopped Agent before delivering the
+    /// message (#40706). Requires an online, trusted computer with a terminal engine (`terminalResume == .available`),
+    /// a writable non-archived/non-deleted/non-guest/non-subagent row, and no executable takeover control taking
+    /// precedence (`CodexTakeoverControl`).
+    func canAutoResumeOnSend(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard !canSend, !assistant, !managerOffline, !readOnly else { return false }
+        guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
+        guard agentSurface != "desktop" else { return false }
+        guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
     /// How to pick the conversation up again on the computer (offered only with a terminal, canTerminal: a runtime's
     /// sessions are picked up in the runtime's own UI).
     var resumeCommand: String {
@@ -2557,8 +2568,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case codexRoute = "codex_route", codexRouteNote = "codex_route_note"
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
-        case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
-        case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
+        case permissionMode = "permission_mode", pendingPermissionMode = "pending_permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
+        case contextTokens = "context_tokens", contextWindow = "context_window"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case backgroundStalledSince = "background_stalled_since"
@@ -2630,6 +2641,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         // Another type reads as absent and never drops the session; "" stays: it names the launcher's default.
         requestedModel = (try? c.decodeIfPresent(String.self, forKey: .requestedModel)).flatMap { $0 }
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
+        pendingPermissionMode = Self.lenientText(c, .pendingPermissionMode)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         bypassAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .bypassAvailable)).flatMap { $0 } ?? false
         bypassPending = (try? c.decodeIfPresent(Bool.self, forKey: .bypassPending)).flatMap { $0 } ?? false
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
@@ -2645,7 +2659,6 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         engineHistory = (try? c.decodeIfPresent([AgentEngineLegFields].self, forKey: .engineHistory)).flatMap { $0.isEmpty ? nil : $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
-        promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
         // An odd ultracode field never drops the session; omitted is unknown (an older hub or node), not off.
         ultracode = (try? c.decodeIfPresent(Bool.self, forKey: .ultracode)).flatMap { $0 }
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
@@ -3542,7 +3555,7 @@ nonisolated extension Session {
             row.loop = loop
         }
         row.ports = old.ports
-        row.permissionMode = old.permissionMode
+        if row.permissionMode == nil { row.permissionMode = old.permissionMode }
         row.bypassAvailable = old.bypassAvailable
         // The pending choice and the confirmed effort come from the same session snapshot.
         if row.pendingEffort == nil && old.pendingEffort == nil, row.effort == nil { row.effort = old.effort }

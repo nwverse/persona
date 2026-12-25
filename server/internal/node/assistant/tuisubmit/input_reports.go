@@ -115,11 +115,11 @@ func reportedInputs(path string) func(tuiPendingInput) bool {
 	return func(in tuiPendingInput) bool { return in.Status != "" && reported[in.report()] }
 }
 
-// unacknowledgedInputs drops what the hub has, except a recent unconfirmed input: it can still turn out read.
+// unacknowledgedInputs drops what the hub has, except a recent input that can still turn out read.
 func unacknowledgedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
 	reported := reportedInputs(path)
 	return slices.DeleteFunc(inputs, func(in tuiPendingInput) bool {
-		return reported(in) && (in.Status != tuiInputUnconfirmed || time.Since(in.Sent) > unconfirmedKeep)
+		return reported(in) && (!in.lateRead() || time.Since(in.Sent) > lateReadKeep)
 	})
 }
 

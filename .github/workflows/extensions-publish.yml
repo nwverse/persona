@@ -147,14 +147,24 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
-      - name: Fetch last published source commit for change detection
+      - name: Fetch last published source commit and deferred baselines for change detection
         run: |
           set -euo pipefail
-          prev_sha=$(python3 -I -c 'import json; w=json.load(open("persona-extensions.json")); print(json.loads(w["payload"]).get("generation", {}).get("source_commit", ""))')
-          if [ -n "$prev_sha" ]; then
-            # Blobless fetch provides the prior tree; diff only needs names and fetches blobs on demand.
-            git fetch --no-tags --filter=blob:none origin "$prev_sha"
-          fi
+          # Partial publishes carry per-extension baseline commits older than generation.source_commit;
+          # diff detection must reach each one so a failed extension keeps its retry window.
+          shas=$(python3 -I -c '
+          import json
+          w = json.load(open("persona-extensions.json"))
+          generation = json.loads(w["payload"]).get("generation", {})
+          values = [generation.get("source_commit", "")]
+          values += [baseline for baseline in generation.get("deferred_extensions", {}).values() if baseline]
+          print("\n".join(sorted(set(values))))')
+          for sha in $shas; do
+            if [ -n "$sha" ]; then
+              # Blobless fetch provides the prior tree; diff only needs names and fetches blobs on demand.
+              git fetch --no-tags --filter=blob:none origin "$sha"
+            fi
+          done
       - name: Verify extension manifests and layout
         run: |
           python3 -I scripts/extensions/check-layout.py
@@ -215,13 +225,23 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
-      - name: Fetch last published source commit for plan recomputation
+      - name: Fetch last published source commit and deferred baselines for plan recomputation
         run: |
           set -euo pipefail
-          prev_sha=$(python3 -I -c 'import json; w=json.load(open("persona-extensions.json")); print(json.loads(w["payload"]).get("generation", {}).get("source_commit", ""))')
-          if [ -n "$prev_sha" ]; then
-            git fetch --no-tags --filter=blob:none origin "$prev_sha"
-          fi
+          # Partial publishes carry per-extension baseline commits older than generation.source_commit;
+          # plan recomputation must reach each one so a failed extension keeps its retry window.
+          shas=$(python3 -I -c '
+          import json
+          w = json.load(open("persona-extensions.json"))
+          generation = json.loads(w["payload"]).get("generation", {})
+          values = [generation.get("source_commit", "")]
+          values += [baseline for baseline in generation.get("deferred_extensions", {}).values() if baseline]
+          print("\n".join(sorted(set(values))))')
+          for sha in $shas; do
+            if [ -n "$sha" ]; then
+              git fetch --no-tags --filter=blob:none origin "$sha"
+            fi
+          done
       - name: Resolve package plan run id
         id: package-run
         env:

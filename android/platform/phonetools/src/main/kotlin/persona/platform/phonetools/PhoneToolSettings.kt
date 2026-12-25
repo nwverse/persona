@@ -16,7 +16,16 @@ import kotlinx.coroutines.flow.*
 import java.io.File
 
 /** One instance per active HubScope; cancel the supplied scope when unpairing. */
-class PhoneToolSettings(context: Context, val scope: HubScope, coroutineScope: CoroutineScope) {
+class PhoneToolSettings(
+    context: Context,
+    val scope: HubScope,
+    coroutineScope: CoroutineScope,
+    /**
+     * Identity of the live [PhoneToolsRuntime] instance for this storage scope. Closing and reopening the same scope
+     * (home hub replacement) gives the new instance a fresh token; late writes from the closed instance are rejected.
+     */
+    val recoveryRuntimeToken: Any? = null,
+) {
     private val appContext = context.applicationContext
     private val store = PreferenceDataStoreFactory.create(scope = coroutineScope) {
         File(context.filesDir, "hub-data/${scope.path}/phone-tools.preferences_pb")
@@ -48,7 +57,12 @@ class PhoneToolSettings(context: Context, val scope: HubScope, coroutineScope: C
         store.edit { it[KEY_REMOTE_CONTROL] = enabled }
         // Mirror the switch for the accessibility recovery path, which can run from the update receiver before this
         // DataStore's first emission. Turning it off must also stop recovery/reminders immediately.
-        PhoneControlAccessibilityRecovery.setMasterSwitch(appContext, enabled, owner = scope)
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            appContext,
+            enabled,
+            owner = scope,
+            runtimeToken = recoveryRuntimeToken,
+        )
     }
 
     /**

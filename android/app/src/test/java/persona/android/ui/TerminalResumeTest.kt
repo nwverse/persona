@@ -52,17 +52,21 @@ class TerminalResumeTest {
             status = "offline",
             agent = "claude",
             launcher = "claude",
+            permissionMode = "bypassPermissions",
+            pendingPermissionMode = "default",
             capabilities = SessionCapabilities(read = true, terminal = true),
         )
-        val live = stopped.copy(status = "idle", capabilities = SessionCapabilities(read = true, send = true, terminal = true))
+        val live = stopped.copy(status = "idle", permissionMode = "default", pendingPermissionMode = null, capabilities = SessionCapabilities(read = true, send = true, terminal = true))
         val gate = CompletableDeferred<AgentStartResult>()
         val starts = AtomicInteger(0)
+        var capturedRequest: AgentStartRequest? = null
         val creation = object : AgentCreationService {
             override val scope = "test"
             override suspend fun launchers(machineId: String) = emptyList<AgentLauncher>()
             override suspend fun directories(machineId: String, path: String) = AgentDirectories(path = path)
             override suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult {
                 starts.incrementAndGet()
+                capturedRequest = request
                 return gate.await()
             }
             override suspend fun operation(operationId: String) = AgentStartResult.Unknown
@@ -79,6 +83,7 @@ class TerminalResumeTest {
         val terminalResume = async { resumer.resume(stopped.key) }
         testScheduler.advanceUntilIdle()
         assertEquals(1, starts.get())
+        assertEquals("default", capturedRequest?.permissionMode)
         gate.complete(AgentStartResult.Created(live))
         awaitAll(chatResume, terminalResume)
         assertEquals(1, starts.get())

@@ -7,7 +7,6 @@ import SwiftUI
 enum LayoutRecommendationText {
     static func regionTitle(_ id: UIPlacementRegionID) -> String {
         if id == ConversationHeaderPlacement.region.id { return String(localized: "Conversation Header") }
-        if id == ConversationChromePlacement.region.id { return String(localized: "Conversation Banners") }
         if id == MessageFooterPlacement.region.id { return String(localized: "Message Actions") }
         if id == MessageProcessBlock.regionID { return String(localized: "Message Blocks & Order") }
         if id == ComposerActionPlacement.region.id { return String(localized: "Composer Tools") }
@@ -23,10 +22,6 @@ enum LayoutRecommendationText {
         if regionId == ConversationHeaderPlacement.region.id,
            let action = ConversationHeaderPlacement(rawValue: id.rawValue) {
             return String(localized: action.title)
-        }
-        if regionId == ConversationChromePlacement.region.id,
-           let item = ConversationChromePlacement(rawValue: id.rawValue) {
-            return String(localized: item.title)
         }
         if regionId == MessageFooterPlacement.region.id,
            let action = MessageFooterPlacement(rawValue: id.rawValue) {

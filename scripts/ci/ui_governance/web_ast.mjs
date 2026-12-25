@@ -1548,6 +1548,15 @@ function discover(source, imports, line, offers, config, facts = {}) {
       : guards;
     filters.push(name + ":essential " + visible + " " + keptGuards.join(","));
   }
+  function isObjectEntry(fields, list) {
+    return Boolean(
+      fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+      fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
+      (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
+      lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
+      fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)
+    );
+  }
   function visit(node) {
     if (checkRoots) rootEntry(node);
     if (config.moduleHosts && (moduleHost || feature || ts.isCallExpression(node))) moduleEntry(node);
@@ -1620,11 +1629,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
           else add(node, "entry preference", { visible: fields[key] }, key);
         }
       }
-      if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
-          fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
-          (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
-          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
-          fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
+      if (isObjectEntry(fields, list)) {
         const wbRegion = workbenchRegionDescriptor(fields, list);
         add(node, "item " + list, fields);
         if (wbRegion) entries.at(-1).workbenchRegion = wbRegion;
@@ -1643,17 +1648,19 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
           // Row collections such as the sidebar hover-card progress list are built by
-          // pushing stable row descriptors (`{key,title}`); credit the descriptor too so a
-          // catalog-declared `items` builder keeps its live coverage after push refactors.
-          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item);
+          // pushing stable row descriptors (`{key,title}`); credit descriptors that the
+          // object-literal branch will not already record so a catalog-declared `items`
+          // builder keeps its live coverage without double-counting action items.
+          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item) && !offers.has(item);
           const rowFields = rowDescriptor ? props(item) : {};
           const isRow = rowDescriptor &&
+            !isObjectEntry(rowFields, collection(item)) &&
             (rowFields.key || rowFields.id) &&
             (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
               ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
-            add(item, "item " + list, rowDescriptor ? rowFields : {},
-                target(ts.isSpreadElement(item) ? item.expression : item), "", rowDescriptor ? list : "");
+            add(item, "item " + list, isRow ? rowFields : {},
+                target(ts.isSpreadElement(item) ? item.expression : item), "", isRow ? list : "");
         }
       }
     }

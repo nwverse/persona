@@ -73,6 +73,9 @@ export interface OutboxEntry {
   cancelled?: true;
   /** When the hub took it, by the hub's own clock (the receipt's created_at). */
   takenAt?: string;
+  /** The session's updated_at when it went: the computer's clock, as the end of a turn is. The hub's takenAt is another
+   *  clock, so a turn that ended before the message can look later; it cannot be later than this and the same turn. */
+  rowAt?: string;
   /** The client_msg_ids of the messages near it that the hub took after it (outbox-receipts.ts). */
   before?: string[];
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
@@ -510,6 +513,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
   const hasText = Boolean(e.text.trim());
   const hasImages = e.images.length > 0;
   if (!hasText && !hasImages) return;
+  if (!e.state || e.state === "sending") noteRow(key, e.id);
   const storageKey = keptKey(key, e.id);
   if (hasImages) {
     keptImages.set(storageKey, cloneImages(e.images));
@@ -535,7 +539,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
-      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
+      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
     }));
     if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
@@ -543,6 +547,18 @@ export function keepOutgoing(key: string, e: Outgoing) {
     // Storage can be full or refused; the current page's copy and its in-memory pictures stay usable.
   }
 }
+
+const rowTimes = new Map<string, string>();
+function noteRow(key: string, id: string) {
+  const { sessions, assistant } = getState(), split = key.indexOf("/"), mid = key.slice(0, split), sid = key.slice(split + 1);
+  const at = (sessions?.[mid]?.find((s) => s.session_id === sid) ?? assistant?.conversations.find((s) => s.machine_id === mid && s.session_id === sid))?.updated_at;
+  if (!at) return;
+  if (rowTimes.size >= 500) rowTimes.delete(rowTimes.keys().next().value!);
+  rowTimes.set(id, at);
+}
+const rowAt = (e: Pick<OutboxEntry, "id" | "rowAt">) => rowTimes.get(e.id) ?? e.rowAt;
+/** The last exchange the session's row named when the message went (ms), 0 when not known. */
+export const rowTimeAtSend = (e: OutboxEntry): number => Date.parse(rowAt(e) ?? "") || 0;
 
 /** HTTP acceptance keeps the bubble pending across reloads, but never revives a copy already settled by an echo
  *  (possibly in another tab) before the HTTP response arrived. */
@@ -558,12 +574,15 @@ export function acceptOutgoing(key: string, id: string, acceptedAt = Date.now())
   const storageKey = keptKey(key, id);
   const mem = keptImageOnly.get(storageKey);
   if (mem) {
+    if (mem.state !== "sent") noteRow(key, id);
     keptImageOnly.set(storageKey, { ...mem, ...clearFailure, state: "sent", acceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined });
   }
   try {
     const saved = storedValue(storageKey);
     if (saved === null) return;
-    storeValue(storageKey, JSON.stringify({ ...JSON.parse(saved), ...clearFailure, state: "sent", acceptedAt, newId: undefined, inDoubt: undefined }));
+    const kept = JSON.parse(saved) as OutboxEntry;
+    if (kept.state !== "sent") noteRow(key, id); // the answer is in: the row may have moved while it was on its way
+    storeValue(storageKey, JSON.stringify({ ...kept, ...clearFailure, state: "sent", acceptedAt, rowAt: rowAt(kept), newId: undefined, inDoubt: undefined }));
   } catch {
     // storage unavailable: keep only the current page's bubble
   }
@@ -733,6 +752,7 @@ export function resetRestoredForTests() {
   keptImages.clear();
   keptImageOnly.clear();
   hydratingImages.clear();
+  rowTimes.clear();
 }
 
 // Before an edge-auth reload, make every live outbox entry's metadata durable and wait for its picture writes. Any
@@ -1044,7 +1064,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   if (e.inDoubt && !resend) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied" || result === "unread") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
-  const next: OutboxEntry = { ...e, ...clearFailure, id: resend || e.newId ? uuid() : e.id, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, id: resend || e.newId ? uuid() : e.id, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));

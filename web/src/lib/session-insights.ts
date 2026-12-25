@@ -569,6 +569,10 @@ export function summarizeStepTelemetry(
   return { tokens, durationMs: validDuration, ttftMs };
 }
 
+export type DominantContextConsumer<K extends string = ContextBreakdownKey> =
+  | { kind: "category"; key: K; tokens: number; usedShare: number }
+  | { kind: "unattributed"; tokens: number; usedShare: number };
+
 /**
  * Computes the positive unaccounted context gap (`min(currentTokens, totalTokens) - occupiedTokens`)
  * shown as a neutral gray segment in the stacked breakdown bar.
@@ -584,6 +588,39 @@ export function unattributedContextTokens(
   return Math.max(0, reportedUsed - breakdown.occupiedTokens);
 }
 
+/**
+ * Picks the largest context consumer across attributed categories and any positive unattributed gap.
+ * Returns null for partial breakdowns or when no positive usage exists. When the unattributed gap is
+ * at least as large as the largest attributed category, returns `"unattributed"` so callers do not
+ * present conversation-history-specific advice over a larger unattributed portion.
+ */
+export function dominantContextConsumer<K extends string>(
+  breakdown: {
+    partial?: boolean;
+    occupiedTokens: number;
+    topConsumer: { key: K; tokens: number; usedShare: number } | null;
+  } | null | undefined,
+  unattributedTokens: number,
+): DominantContextConsumer<K> | null {
+  if (!breakdown || breakdown.partial) return null;
+  const gap = typeof unattributedTokens === "number" && Number.isFinite(unattributedTokens) && unattributedTokens > 0
+    ? Math.round(unattributedTokens)
+    : 0;
+  const attributedTop = breakdown.topConsumer && breakdown.topConsumer.tokens > 0 ? breakdown.topConsumer : null;
+  const totalUsed = Math.max(0, breakdown.occupiedTokens) + gap;
+  if (totalUsed <= 0) return null;
+  if (gap > 0 && (!attributedTop || gap >= attributedTop.tokens)) {
+    return { kind: "unattributed", tokens: gap, usedShare: (gap / totalUsed) * 100 };
+  }
+  if (!attributedTop) return null;
+  return {
+    kind: "category",
+    key: attributedTop.key,
+    tokens: attributedTop.tokens,
+    usedShare: gap > 0 ? (attributedTop.tokens / totalUsed) * 100 : attributedTop.usedShare,
+  };
+}
+
 const isSessionTurnRunning = (session: Session): boolean =>
   session.state === "working" || session.status === "working" || Boolean(session.starting);
 
@@ -591,12 +628,19 @@ const isSessionTurnRunning = (session: Session): boolean =>
  * Determines whether context compaction is supported for the session and whether it is temporarily disabled.
  * - Assistant chats: requires hub `assistant_compact` feature (uses POST …/compact).
  * - Agent chats: requires a terminal-command agent (`!source_kind`), send capability, and a send callback.
- * - When supported, active compaction, task routing, running turns, or composer/setup blocks keep the entry
- *   present in a disabled state with an explicit reason instead of hiding it.
+ * - When supported, active compaction, task routing, running/in-flight turns (from hub state or caller busy state),
+ *   or composer/setup blocks keep the entry present in a disabled state with an explicit reason instead of hiding it.
  */
 export function compactActionSupport(
   session: Session | undefined,
-  opts: { assistant?: boolean; hubSupportsAssistantCompact?: boolean; hasSendCompact?: boolean; blocked?: boolean; routed?: boolean },
+  opts: {
+    assistant?: boolean;
+    hubSupportsAssistantCompact?: boolean;
+    hasSendCompact?: boolean;
+    busy?: boolean;
+    blocked?: boolean;
+    routed?: boolean;
+  },
 ): CompactSupport {
   if (!session || session.unlisted || session.deleted || session.archived) {
     return { supported: false, mode: null, running: false, disabled: false, disabledReason: null };
@@ -613,7 +657,7 @@ export function compactActionSupport(
     ? "compacting"
     : opts.routed
       ? "routed"
-      : isSessionTurnRunning(session)
+      : opts.busy || isSessionTurnRunning(session)
         ? "busy"
         : opts.blocked
           ? "blocked"

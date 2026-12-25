@@ -1148,12 +1148,25 @@ export function startFailure(todo: Todo, plans: Record<string, TaskPlan>): strin
  */
 export function startInFlight(todo: Todo, plans: Record<string, TaskPlan>): boolean {
   if (todo.done_at || todo.start_error || startFailure(todo, plans)) return false;
-  if (!todo.view && todo.phase !== undefined) {
+  if (todo.view) return todo.view.reason === "starting";
+  if (todo.phase !== undefined) {
     if (todo.phase !== "working") return false;
     if (todo.working) return todo.working.reason === "starting";
   }
-  if (todo.plan_id) return true;
-  return Object.values(plans).some((p) => p.state !== "dismissed" && p.tasks.some((t) => t.todo_id === todo.id && !t.error));
+  const agents = todo.agents ?? [];
+  if (agents.some((a) => !a.released_at)) return false;
+  if (!agents.length && todo.plan_id) return true;
+  return Object.values(plans).some((p) => {
+    if (p.state === "dismissed" || !p.tasks.some((t) => t.todo_id === todo.id && !t.error)) return false;
+    if (!agents.length) return true;
+    // A legacy takeover keeps released links. Only a later dispatch can be starting again.
+    if (p.state !== "started" || p.id === todo.plan_id) return false;
+    const createdAt = timeNs(p.created_at);
+    return createdAt !== null && agents.every((a) => {
+      const linkedAt = timeNs(a.linked_at);
+      return linkedAt !== null && linkedAt < createdAt;
+    });
+  });
 }
 
 export function routeTodoId(route: FeedState["routes"][string] | undefined): string | undefined {

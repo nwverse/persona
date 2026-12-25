@@ -571,4 +571,119 @@ class PhoneControlAccessibilityRecoveryTest {
             PhoneControlAccessibilityRecovery.recover(context, masterEnabled = false),
         )
     }
+
+    // ---- same storage scope reopened with a new runtime token (#40731 review P2) ----
+
+    @Test
+    fun reopeningSameStorageScopeWithNewRuntimeAllowsRecoveryAndSwitchWrites() {
+        val scope = HubScope("hub-a", "gen-1")
+        val oldRuntime = Any()
+        val newRuntime = Any()
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope, oldRuntime)
+        setMaster(true)
+        markWanted()
+
+        // Replacing the group's home hub closes the runtime but keeps the group's storage scope; the new runtime
+        // reopens the same scope and binds again.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, scope, storageRetained = true)
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope, newRuntime)
+
+        // The accessibility grant stayed enabled across the home-hub replacement (the system list is device-wide).
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            own,
+        )
+
+        // The reopened runtime's own startup recovery must be accepted instead of permanently rejected.
+        val outcome = PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = true,
+            legacyMasterEnabled = true,
+            owner = scope,
+            runtimeToken = newRuntime,
+        )
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.AlreadyEnabled, outcome)
+
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = false,
+            owner = scope,
+            runtimeToken = newRuntime,
+        )
+        assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(context))
+    }
+
+    @Test
+    fun lateWriteFromClosedRuntimeOfReopenedScopeIsStillRejected() {
+        val scope = HubScope("hub-a", "gen-1")
+        val oldRuntime = Any()
+        val newRuntime = Any()
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope, oldRuntime)
+        setMaster(true)
+
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, scope, storageRetained = true)
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope, newRuntime)
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = false,
+            owner = scope,
+            runtimeToken = newRuntime,
+        )
+        assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(context))
+
+        // The closing runtime's DataStore callback arrives after the reopen: its token is retired.
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = true,
+            owner = scope,
+            runtimeToken = oldRuntime,
+        )
+        assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(context))
+    }
+
+    @Test
+    fun masterWriteRacingUnpairBetweenCheckAndWriteCannotUndoTeardown() {
+        val scope = HubScope("hub-a", "gen-1")
+        val runtime = Any()
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope, runtime)
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = true,
+            owner = scope,
+            runtimeToken = runtime,
+        )
+        markWanted()
+
+        // Controlled interleaving point after the owner check. The check and mirror write must share the object
+        // monitor, so a teardown running on another thread cannot enter between them.
+        var checkHeldMonitor = false
+        PhoneControlAccessibilityRecovery.ownerCheckPassedForTest = {
+            checkHeldMonitor = Thread.holdsLock(PhoneControlAccessibilityRecovery)
+        }
+
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = true,
+            owner = scope,
+            runtimeToken = runtime,
+        )
+        assertTrue(checkHeldMonitor)
+
+        // Teardown after the completed write still wins: it clears the mirror and the unpaired gate stays set.
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(context))
+
+        // The closing runtime's late write after the teardown is rejected as well.
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            context,
+            enabled = true,
+            owner = scope,
+            runtimeToken = runtime,
+        )
+        assertNull(PhoneControlAccessibilityRecovery.masterSwitch(context))
+    }
 }

@@ -121,7 +121,7 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
@@ -2330,7 +2330,7 @@ describe("a queued message restored after reload", () => {
     await show();
     await checkReceipt();
     expectWaiting();
-    await show({ ...row, status, state: status === "interrupted" ? "offline" : status, state_since: iso(sentAt + 250) });
+    await show({ ...row, status, state: status === "interrupted" ? "offline" : status, state_since: iso(sentAt + 250), updated_at: iso(sentAt + 250) });
     expect(bubble()?.textContent).toContain(t("lib-outbox.delivered_unread"));
     expect(resend()).not.toBeNull();
     expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/messages"))).toBe(false);
@@ -2354,15 +2354,98 @@ describe("a queued message restored after reload", () => {
     expectWaiting();
     await show({ ...row, state: "idle", status: "idle" });
     expectWaiting();
-    await show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250) });
+    await show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250), updated_at: iso(sentAt + 250) });
     expect(resend()).not.toBeNull();
+  });
+
+  it("does not take a reply read or a hub restart for the end of the turn", async () => {
+    const resting = { ...row, state: "idle" as const, status: "idle" as const };
+    const work = { phase: "done" as const, turn_at: iso(sentAt - 5_000) };
+    await show({ ...resting, state_since: iso(sentAt - 5_000), work });
+    await checkReceipt();
+    expectWaiting();
+    // the old reply is read: state_since moves past the message, the last turn's end does not
+    await show({ ...resting, state_since: iso(sentAt + 5_000), work });
+    await checkReceipt();
+    expectWaiting();
+    // the message's own turn ends
+    await show({ ...resting, state_since: iso(sentAt + 5_000), work: { ...work, turn_at: iso(sentAt + 9_000) } });
+    await flush();
+    expect(resend()).not.toBeNull();
+  });
+
+  // The hub names a turn's end (work.turn_at) only for a triaged Agent, never for an Assistant chat.
+  describe.each([["an Assistant chat", true], ["an Agent without a work state", false]] as const)("in %s", (_name, assistant) => {
+    const render = (session: Session) => act(async () => { captured.session = session; root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />); });
+    const resting = (state_since: number, updated_at?: number): Session => ({ ...row, assistant, state: "idle", status: "idle",
+      state_since: iso(state_since), updated_at: updated_at === undefined ? undefined : iso(updated_at) });
+    const show = async (session: Session) => { await render(session); await flush(); };
+    const connect = (session: Session) => act(() => applyCompleteSessions([session], [], { conn: "online", link: { ...priorConnection.link, networkUp: true, nextTry: 0 } }));
+
+    it("keeps waiting once the reply before it is read, and offers Resend when its own turn is over", async () => {
+      await show(resting(sentAt - 5_000, sentAt - 6_000));
+      await checkReceipt();
+      expectWaiting();
+      await show(resting(sentAt + 5_000, sentAt - 6_000)); // read, or the hub restarted
+      await checkReceipt();
+      expectWaiting();
+      await show(resting(sentAt + 9_000, sentAt + 8_000));
+      expect(resend()).not.toBeNull();
+      expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/messages"))).toBe(false);
+    });
+
+    // The end of a turn is the computer's clock; the receipt's time is the hub's.
+    it.each([["fast", 60_000], ["slow", -60_000]] as const)("does not take the turn before for its own when the computer's clock is %s", async (_clock, skew) => {
+      connect(resting(sentAt - 5_000, sentAt - 6_000 + skew)); // the row as the message goes
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      acceptOutgoing(key, id, sentAt);
+      await show(resting(sentAt + 5_000, sentAt - 6_000 + skew)); // the reply before it was read
+      await checkReceipt();
+      expectWaiting();
+      await show(resting(sentAt + 90_000, sentAt + 80_000 + skew)); // its own turn is over
+      expect(resend()).not.toBeNull();
+    });
+
+    it("keeps the time of the turn before across a reload", async () => {
+      connect(resting(sentAt - 5_000, sentAt + 54_000));
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      acceptOutgoing(key, id, sentAt);
+      resetRestoredForTests();
+      expect(JSON.parse(localStorage.getItem(`outbox-msg:${key}/${id}`)!)).toMatchObject({ rowAt: iso(sentAt + 54_000) });
+      await show(resting(sentAt + 5_000, sentAt + 54_000));
+      await checkReceipt();
+      expectWaiting();
+    });
+
+    it("offers no Resend when nothing says when the last turn ended", async () => {
+      await show(resting(sentAt + 5_000));
+      await checkReceipt();
+      expectWaiting();
+    });
+
+    it.each(["failed", "missing"] as const)("still sends again a message the hub says did not go in (%s)", async (answer) => {
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      vi.mocked(fetch).mockImplementation(async (input) => !String(input).endsWith(`/ops/${id}`) ? json({ ok: true })
+        : answer === "missing" ? new Response(JSON.stringify({ code: "not_found", error: "no such operation" }), { status: 404, headers: { "Content-Type": "application/json" } })
+          : json({ id, kind: "message", state: "failed", created_at: iso(sentAt), target: { path: "/api/v1/sessions/hub/c1/messages" } }));
+      await show(resting(sentAt + 5_000, sentAt - 6_000)); // the reply before it was read
+      await checkReceipt();
+      await flush();
+      const retry = [...bubble()!.querySelectorAll("button")].find((b) => b.textContent === t("chat-outboxbubbles.retry"));
+      expect(retry).toBeDefined();
+      await act(async () => { retry!.click(); });
+      expect(vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith("/messages"))).toHaveLength(1);
+    });
   });
 
   it("waits through a disconnect and the socket reconnect grace", async () => {
     await show();
     await checkReceipt();
     connection("offline");
-    await show({ ...row, status: "idle", state: "idle", state_since: iso(sentAt + 250) });
+    await show({ ...row, status: "idle", state: "idle", state_since: iso(sentAt + 250), updated_at: iso(sentAt + 250) });
     expectWaiting();
     connection("connecting");
     expectWaiting();
@@ -2401,7 +2484,7 @@ describe("a queued message restored after reload", () => {
         ? new Promise<Response>((resolve) => answers.push(resolve)) : Promise.resolve(json({})));
     };
     const answer = (n: number, r: Response | Promise<never>) => act(async () => { answers[n](r); await new Promise((done) => setTimeout(done, 20)); });
-    const end = () => show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250) });
+    const end = () => show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250), updated_at: iso(sentAt + 250) });
     const expectConfirming = () => {
       expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.confirming"));
       expect(resend()).toBeNull();
@@ -2496,6 +2579,15 @@ describe("a queued message restored after reload", () => {
       await show();
       expect(bubble()).not.toBeNull();
       expect(failure()).toBeNull();
+    });
+
+    it("goes with an untagged copy already on screen once the receipt says it was delivered", async () => {
+      ops = op("done");
+      transcript.items = [...transcript.items, { id: "other", seq: 2, role: "user", kind: "text", text, ts: iso(sentAt + 500) }];
+      await show();
+      expect(bubble()).not.toBeNull();
+      await checkReceipt();
+      expect(bubble()).toBeNull();
     });
 
     it("says it is checking, then fails with a Retry under the same id when the hub never got it", async () => {

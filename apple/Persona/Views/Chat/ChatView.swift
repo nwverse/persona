@@ -4264,18 +4264,22 @@ struct ChatView: View {
                 #endif
                 let modes = viewing == nil && !usesShellComposer && session?.canSend == true && (session.map({ $0.canChangeModes || $0.setsEffortOnly || canSwitchBar }) ?? true)
                 if modes { footerModeBar() }
-                if let s = session, s.isStopped {
+                let autoResumeStopped = session?.isStopped == true && canAutoResumeStopped()
+                if let s = session, s.isStopped, !autoResumeStopped {
                     footerStoppedBar(s)
                 } else if session?.isTerminalOnly == true {
                     // No reader for its conversation here: the terminal is the view, one tap instead of title › ⋯ › Terminal (#6170).
                     footerTerminalOnlyBar()
-                } else if let s = session, !s.canSend, let reason = s.sourceSubtitle {
+                } else if let s = session, !s.canSend, !autoResumeStopped, let reason = s.sourceSubtitle {
                     footerSourceReason(s, reason)
                 } else if session == nil, let reason = model.missingSessionReason(key) {
                     // Opened outside the current manager's filtered list and the hub could not supply the row (#8748).
                     footerMissingReason(reason)
                 }
-                if session?.isStopped != true { // a stopped Agent takes no messages: its line above says so (#4754)
+                if session?.isStopped != true || autoResumeStopped { // a stopped Agent that cannot auto-resume takes no messages (#4754)
+                    if autoResumeStopped {
+                        footerStoppedResumeStatus()
+                    }
                     if viewing == nil, let stalledSince = session?.backgroundCommandStallSince {
                         footerStallLine(stalledSince)
                     }
@@ -4363,6 +4367,18 @@ struct ChatView: View {
         SessionModeBar(key: key, session: session, pick: requestMode)
             .padding(.leading, Theme.Space.xs)
             .stackSegment()
+    }
+
+    @inline(never) private func canAutoResumeStopped() -> Bool {
+        #if os(iOS)
+        return model.canAutoResumeStoppedAgent(key, readOnly: viewing != nil || backgroundActivity || editBranches.viewingHistory)
+        #else
+        return false
+        #endif
+    }
+
+    @inline(never) private func footerStoppedResumeStatus() -> AnyView {
+        StoppedAgentResumeStatusNote(key: key).stackSegment()
     }
 
     @inline(never) private func footerStoppedBar(_ s: Session) -> AnyView {
@@ -4571,7 +4587,7 @@ struct ChatView: View {
                     EmptyStateView(symbol: Theme.Icon.recent, title: String(localized: "No background activity"),
                                    message: String(localized: "Completed quiet rounds stay here for you to inspect."))
                         .flippedBack().accessibilityIdentifier("background-activity-empty")
-                } else if model.session(key)?.isStopped == true { // read-only (#4754): nothing to start from here
+                } else if model.session(key)?.isStopped == true, !canAutoResumeStopped() { // read-only (#4754): nothing to start from here
                     EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages"),
                                    message: String(localized: "This Agent stopped before it left any messages."))
                         .flippedBack().accessibilityIdentifier("chat-empty-placeholder")
@@ -7976,7 +7992,7 @@ struct Composer: View, Equatable {
     private var glowsWhileReplying: Bool { glowEnabled && shellChat && status == .working }
     /// After /clear the pane runs a new session: the page follows it.
     var onCleared: ((SessionKey) -> Void)? = nil
-    /// Continue in a New Chat opened another Agent (`PromptCacheNote`, #18249): the page follows it.
+    /// Auto-resume or another composer action sent into a different target session: the page follows it.
     var onOpenSession: ((SessionKey) -> Void)? = nil
     /// The box got or lost the keyboard.
     var onFocus: ((Bool) -> Void)? = nil
@@ -8121,10 +8137,30 @@ struct Composer: View, Equatable {
         return SessionModes.paneClaude(s)
     }
 
+    private var canAutoResumeStopped: Bool {
+        #if os(iOS)
+        guard let session = model.session(key), !session.canSend else { return false }
+        return model.canAutoResumeStoppedAgent(session)
+        #else
+        return false
+        #endif
+    }
+
+    private var isResumingStopped: Bool {
+        #if os(iOS)
+        return model.isResumingStoppedAgent(key)
+        #else
+        return false
+        #endif
+    }
+
     private var allowsSend: Bool {
-        guard let session = model.session(key), session.canSend, offlineManager == nil,
+        guard let session = model.session(key), offlineManager == nil,
               !session.isHealth || model.link(key.group)?.loadsHealth == true else { return false }
-        return model.offlineAgent(session)?.canHold != false
+        if session.canSend {
+            return model.offlineAgent(session)?.canHold != false
+        }
+        return canAutoResumeStopped
     }
     /// The manager whose conversation this is, while a hub with several has it offline: nothing goes to it until it is
     /// back; its history reads.
@@ -8154,7 +8190,7 @@ struct Composer: View, Equatable {
 
     private var canSend: Bool {
         if directionClear != nil, draftState.isMainClearDraft && ridingAlong == 0 { return true }
-        return allowsSend && !held.busy && (draftState.hasText || !images.isEmpty || !held.ready.isEmpty
+        return allowsSend && !isResumingStopped && !held.busy && (draftState.hasText || !images.isEmpty || !held.ready.isEmpty
             || !(model.composerContexts[key] ?? []).isEmpty || !(model.composerComments[key] ?? []).isEmpty)
     }
 
@@ -8639,11 +8675,12 @@ struct Composer: View, Equatable {
         let activeSuggestion = inCall ? nil : suggestion
         let assistantConversation = AssistantModelChoice.isAssistantConversation(
             pageIsAssistant: assistantChrome, isMain: isMainAssistantChat, sessionAssistant: session?.assistant == true)
+        let autoResumeStopped = canAutoResumeStopped
         let advisory: ComposerAdvisoryBanner? = assistantChrome ? ComposerBannerCoordinator.advisory(for: .init(
             critical: .init(
-                stoppedAgent: session?.isStopped == true,
+                stoppedAgent: session?.isStopped == true && !autoResumeStopped,
                 terminalOnly: session?.isTerminalOnly == true,
-                readOnlySource: session.map { !$0.canSend && $0.sourceSubtitle != nil } == true,
+                readOnlySource: session?.canSend == false && !autoResumeStopped && session?.sourceSubtitle != nil,
                 missingSession: session == nil && model.missingSessionReason(key) != nil,
                 liveRetry: model.liveRetry(key) != nil,
                 offlineAgent: offlineManager == nil && session.flatMap { model.offlineAgent($0) } != nil,
@@ -8725,22 +8762,6 @@ struct Composer: View, Equatable {
             if allowAdvisory(.ultracodeLost), let s = session, showsUltracodeLost {
                 UltracodeLostNote(key: key, session: s)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
-            // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
-            // Governed by `core/conversation.chrome` -> `core/conversation.prompt-cache-notice` (default hidden;
-            // shown only when explicitly pinned).
-            if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
-               s.archived != true, s.isSubagent != true,
-               PromptCacheNote.isAllowed(by: model.link(key.group)?.chromeShellPlacements.chrome) {
-                PromptCacheNote(key: key, cache: cache, modelID: s.model,
-                                compact: { model.sendNow(key, text: "/compact") },
-                                opened: { next in onOpenSession?(next) },
-                                catalog: { ids in
-                                    guard let api = model.api(key.group) else { throw CancellationError() }
-                                    return try await api.catalogPrices(ids)
-                                })
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if showsAgyQuota, let s = session {
@@ -8897,6 +8918,7 @@ struct Composer: View, Equatable {
                 PromptComposer(placeholder: showQueueHint ? String(localized: "Add a note (queued)") : (suggestion ?? placeholder ?? String(localized: "Message Claude")),
                                text: textBinding, selection: selectionBinding, focused: $fieldFocused,
                                hasAttachments: hasAttachments,
+                               disabled: isResumingStopped,
                                stop: status.isActive && model.session(key)?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
                                attach: PromptItems.attachments(camera: CameraPicker.isAvailable, modules: Modules.registry.composerActions)
                                    + (model.voice?.listsVoiceChat == true ? [PromptItems.voice] : []),
@@ -8982,8 +9004,8 @@ struct Composer: View, Equatable {
                                    if let gate { gate.action(); Task { @MainActor in text = t }; return } // the draft stays
                                    if held.busy { return holdForUploads(restoring: t) }
                                    Task {
-                                       let accepted = await sendText(t)
-                                       if !accepted { text = t }
+                                       let accepted = await sendText(t, draftClearedByBar: true)
+                                       if !accepted, model.restoreUnsentDraft(t, for: key) { selection = nil }
                                    }
                                })
             } else {
@@ -9304,7 +9326,10 @@ struct Composer: View, Equatable {
             Task { await runMainClear() }
             return
         }
-        if let gate { gate.action() } else { Task { await sendText(text) } }
+        if let gate { gate.action() } else {
+            let raw = text
+            Task { await sendText(raw) }
+        }
     }
 
     private func clearSentDraft(ifMatching raw: String) {
@@ -9314,12 +9339,12 @@ struct Composer: View, Equatable {
     }
 
     @discardableResult
-    private func sendText(_ raw: String) async -> Bool {
+    private func sendText(_ raw: String, draftClearedByBar: Bool = false) async -> Bool {
         if startDirectionClear(raw) { return true }
         // `/permissions` typed and sent opens the mode list, as picking it does; nothing goes to the agent (#6513). With
         // anything attached it is a message (#7996 review).
         if SessionModes.opensPermissions(raw, offered: canPickPermissions, attached: hasAttachments) {
-            clearSentDraft(ifMatching: raw)
+            if !draftClearedByBar { clearSentDraft(ifMatching: raw) }
             showPermissions = true
             return true
         }
@@ -9332,15 +9357,21 @@ struct Composer: View, Equatable {
             selection = nil
             text = ""
             let ok = await model.clearMainContext()
-            if !ok { text = restoring }
+            if !ok, model.restoreUnsentDraft(restoring, for: key) { selection = nil }
             return ok
         }
+        #if os(iOS)
+        guard model.allowSendOrAutoResume(key) else { return false }
+        #else
         guard model.allowSend(key) else { return false }
+        #endif
         if held.busy { holdForUploads(); return false }
+        let snapshot = model.captureComposerSendSnapshot(for: key, rawText: raw, draftClearedBeforeSend: draftClearedByBar)
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ctx = model.composerContexts[key] ?? []
-        let comments = model.composerComments[key] ?? []
-        let files = held.ready
+        let ctx = snapshot.contexts
+        let comments = snapshot.comments
+        let files = snapshot.attachedFiles
+        let images = snapshot.images
         guard !t.isEmpty || !images.isEmpty || !files.isEmpty || !ctx.isEmpty || !comments.isEmpty else { return false }
         // Picked page excerpts ride along as <persona-context> tags before what was typed, comments as `> ` blocks
         // after them (the web's order), videos and files as <persona-file> after the text, which stays as typed (#8361).
@@ -9372,22 +9403,29 @@ struct Composer: View, Equatable {
         }
         // Routed to a task ("Tell “xx”"): straight to its agent, not to Persona (docs/assistant/unified-entry.md「Routing」).
         // Not with videos: they are on this conversation's machine, the task's agent may be on another.
-        if images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {
-            clearSentDraft(ifMatching: raw)
-            model.composerContexts[key] = nil
-            model.composerComments[key] = nil
+        if model.session(key)?.canSend == true, images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {
+            if model.consumeSentComposerSnapshot(snapshot, for: key) { selection = nil }
             return true
         }
         // On screen at once; the request runs in the background (a failure turns the bubble into "Resend").
-        guard model.sendNow(key, text: message, images: images.map(\.1), isOwnerComposer: true) else { return false }
-        clearSentDraft(ifMatching: raw)
+        // For an eligible stopped Agent on iOS, transparently resume it first and preserve the draft on failure (#40706).
+        #if os(iOS)
+        let targetKey: SessionKey
+        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) {
+        case .sent(let destination):
+            targetKey = destination
+        case .resumeInFlight, .failed:
+            return false
+        }
+        #else
+        guard model.sendNow(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) else { return false }
+        let targetKey = key
+        #endif
+        if model.consumeSentComposerSnapshot(snapshot, for: key) { selection = nil }
         #if os(iOS)
         if text.isEmpty, key == model.assistantMain { replySpeechContext?.sentDraft() }
         #endif
-        images = []
-        held.sentFiles()
-        model.composerContexts[key] = nil
-        model.composerComments[key] = nil
+        if targetKey != key { onOpenSession?(targetKey) }
         return true
     }
 
@@ -9395,7 +9433,7 @@ struct Composer: View, Equatable {
     /// prompt bar clears it right after asking to send).
     private func holdForUploads(restoring raw: String? = nil) {
         model.toast = Toast(held.waitNote)
-        if let raw, text.isEmpty { Task { text = raw } }
+        if let raw { Task { if model.restoreUnsentDraft(raw, for: key) { selection = nil } } }
     }
 
 
@@ -9857,6 +9895,34 @@ struct TerminalCover: View {
     }
 
     private func close() { dismiss() }
+}
+
+private struct StoppedAgentResumeStatusNote: View {
+    @Environment(AppModel.self) private var model
+    let key: SessionKey
+
+    var body: some View {
+        #if os(iOS)
+        if model.isResumingStoppedAgent(key) {
+            HStack(spacing: Theme.Space.s) {
+                ProgressView().controlSize(.small)
+                Text("Resuming…")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("chat.stopped.resuming")
+        } else if let error = model.stoppedAgentResumeError(key) {
+            Text(error)
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.danger)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("chat.stopped.resumeError")
+        }
+        #endif
+    }
 }
 
 /// Above a stopped Agent's composer (#4754, docs/integrations/engines.md「Agents run in a terminal」): it takes no messages;

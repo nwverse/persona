@@ -167,25 +167,6 @@ test "the direction badge disables controls and explains the prerequisite when o
     expect(element("direction-badge-preview").exists)
 }
 
-test "the prompt-cache expiry notice has only Show and Hide in Conversation Banners" {
-    set(secondaryLayout: [["id": "core/conversation.chrome", "title": "Layout.ConversationBanners",
-         "status": "ready", "feedback": "", "hasOverride": false, "available": true,
-         "actions": [["id": "core/conversation.prompt-cache-notice", "visibility": "hidden",
-                      "allowsMore": false, "available": true, "unavailableReason": "", "status": "ready"]]]])
-    tap("layout-region-core/conversation.chrome")
-    scroll(300)
-    select("placement-core/conversation.prompt-cache-notice", 0)
-    advance(20)
-    expectCall("app.editSecondaryPlacement", args: ["core/conversation.chrome", "core/conversation.prompt-cache-notice", "pinned"], count: 1)
-    set(secondaryLayout: [["id": "core/conversation.chrome", "title": "Layout.ConversationBanners",
-         "status": "ready", "feedback": "", "hasOverride": true, "available": true,
-         "actions": [["id": "core/conversation.prompt-cache-notice", "visibility": "pinned",
-                      "allowsMore": false, "available": true, "unavailableReason": "", "status": "ready"]]]])
-    select("placement-core/conversation.prompt-cache-notice", 1)
-    advance(20)
-    expectCall("app.editSecondaryPlacement", args: ["core/conversation.chrome", "core/conversation.prompt-cache-notice", "hidden"], count: 1)
-}
-
 test "recommendation updates open the grouped preview, ignore, and undo" {
     set(recommendation: ["available": true, "summary": "2 changes", "reviewing": false,
                          "regions": [["id": "core/conversation.header", "title": "Conversation Header",

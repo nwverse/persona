@@ -49,7 +49,6 @@ struct ConversationLayoutSettingsPage: View {
             }
             Section("Conversation [Interface Layout]") {
                 group(.header)
-                group(.chrome)
                 group(.messages)
                 NavigationLink {
                     MessageProcessLayoutSettings()
@@ -243,12 +242,11 @@ struct ConversationLayoutSettingsPage: View {
 }
 
 private enum PublicLayoutGroup: String {
-    case header, chrome, messages, composer, phoneTabs
+    case header, messages, composer, phoneTabs
 
     var title: LocalizedStringResource {
         switch self {
         case .header: "Conversation Header"
-        case .chrome: "Conversation Banners"
         case .messages: "Message Actions"
         case .composer: "Composer Tools"
         case .phoneTabs: "iPhone Tab Bar"
@@ -258,7 +256,6 @@ private enum PublicLayoutGroup: String {
     var region: UIPlacementRegionID {
         switch self {
         case .header: ConversationHeaderPlacement.region.id
-        case .chrome: ConversationChromePlacement.region.id
         case .messages: MessageFooterPlacement.region.id
         case .composer: ComposerActionPlacement.region.id
         case .phoneTabs: PhoneTabPlacement.region.id
@@ -277,10 +274,6 @@ private enum PublicLayoutGroup: String {
         case .header:
             ConversationHeaderPlacement.actions(on: scope).map {
                 Action(id: $0.id, title: $0.title, defaultVisibility: $0.defaultVisibility(on: scope))
-            }
-        case .chrome:
-            ConversationChromePlacement.allCases.map {
-                Action(id: $0.id, title: $0.title, defaultVisibility: $0.defaultVisibility, fixedPosition: true)
             }
         case .messages:
             MessageFooterPlacement.allCases.map {
@@ -313,7 +306,7 @@ private struct PublicLayoutSettings: View {
                 ForEach(group.actions(on: HubLink.placementScope)) { action in
                     LayoutPlacementRow(title: String(localized: action.title), id: action.id, reader: reader,
                                        defaultVisibility: action.defaultVisibility, region: group.region,
-                                       showsDeviceChoice: group != .header && group != .chrome, fixedPosition: action.fixedPosition,
+                                       showsDeviceChoice: group != .header, fixedPosition: action.fixedPosition,
                                        isCurrent: { model.hub?.uiPlacementEditor === reader })
                 }
             }
@@ -628,14 +621,6 @@ extension ConversationHeaderPlacement {
         case .knowledge: "Knowledge"
         case .rename: "Rename Agent"
         case .terminal: "Terminal Shortcut"
-        }
-    }
-}
-
-extension ConversationChromePlacement {
-    var title: LocalizedStringResource {
-        switch self {
-        case .promptCacheNotice: "Prompt Cache Expiry Notice"
         }
     }
 }

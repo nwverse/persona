@@ -1130,6 +1130,9 @@ function savedChannelKey(rawId) {
 // so the refusal says both (delivered "none", retryable false): the node forgets the attempt and the hub stops retrying
 // it as possibly delivered (#36759). sign_in_changed is native Antigravity on this computer having switched between
 // OAuth and an API key since the conversation was made.
+function channelMismatch(msg = "Antigravity session belongs to a different channel") {
+  return new RpcError(msg, "channel_mismatch", { delivered: "none", retryable: false });
+}
 function channelRequired(saved) {
   const signInChanged = !!saved && saved.id === defaultChannel.id && typeof saved.auth_mode === "string" &&
     saved.auth_mode !== defaultChannel.authMode;
@@ -1140,9 +1143,9 @@ function channelRequired(saved) {
   const signIn = mode => mode === "oauth" ? "a Google account sign-in" : mode === API_KEY_METHOD ? "an API key" : "another sign-in";
   return new RpcError(
     `This conversation was started while Antigravity on this computer used ${signIn(saved.auth_mode)}. ` +
-    `It now uses ${signIn(defaultChannel.authMode)}, so the conversation cannot continue. Continue in a new conversation.`,
+    `It now uses ${signIn(defaultChannel.authMode)}. Switch it to the current sign-in or continue in a new conversation.`,
     "channel_required",
-    { ...data, saved_auth_mode: saved.auth_mode, current_auth_mode: defaultChannel.authMode },
+    { ...data, saved_auth_mode: saved.auth_mode, current_auth_mode: defaultChannel.authMode, migratable: true },
   );
 }
 // A model (and so reasoning effort: each effort is a model variant) cannot change while a turn runs, nor during a fork
@@ -1255,15 +1258,31 @@ function sessionChannel(rawId, channel, { markLatest = true } = {}) {
   const saved = (personaSessions.get(rawId) ?? personaSessionStore.read(rawId))?.channel;
   const owner = profileIdOf(saved?.id) ? saved.id : profileChannelOf(rawId);
   const spec = channel ? resolveChannel(channel, { markLatest: false }) : undefined;
+  const migrate = spec?.migrate === true;
   if (owner && spec && owner !== spec.id || saved && saved.id !== spec?.id && profileIdOf(spec?.id)) {
-    throw new RpcError("Antigravity session belongs to a different channel", "channel_mismatch");
+    throw channelMismatch();
   }
   if (owner || profileIdOf(spec?.id)) {
+    if (migrate) throw channelMismatch();
     const current = spec ?? profileSpecs.get(owner) ?? acpOf(rawId)?.channelSpec;
     if (!saved || !profileIdOf(current?.id)) throw channelRequired(saved);
     assertProfileOwner(saved, current);
   }
   if (spec) {
+    if (migrate) {
+      if (spec.id !== defaultChannel.id || spec.rev !== defaultChannel.rev || spec.env ||
+          (saved && saved.id !== defaultChannel.id)) {
+        throw channelMismatch();
+      }
+      if (spec.authMode !== defaultChannel.authMode) {
+        throw saved && saved.auth_mode !== defaultChannel.authMode ? channelRequired(saved) : channelMismatch();
+      }
+      return defaultChannel;
+    }
+    if (saved && saved.id === defaultChannel.id && spec.id === defaultChannel.id &&
+        (saved.auth_mode !== spec.authMode || saved.rev !== spec.rev)) {
+      throw channelRequired(saved);
+    }
     if (profileIdOf(spec.id) && markLatest) profileSpecs.set(spec.id, spec);
     return spec;
   }
@@ -5469,7 +5488,7 @@ function finishSteerInputs(rawId,pid,turn){if(!turn.deferredSteers?.length)retur
   }
 function withPromptNotices(rawId,steps){const receipts=promptNoticesFor(rawId);if(!receipts)return steps;let inputs=0,out=null;for(let i=0;i<steps.length;i++){const step=steps[i];if(!explicitInput(step))continue;const receipt=receipts.get(++inputs);if(!receipt||!atOrAfter(Date.parse(step.created_at),receipt.startedAt)||Date.parse(step.created_at)>Date.parse(receipt.notice.ts)||promptTextDigest(comparableInput(cleanUserText(step.content)))!==receipt.textHash)continue;let cached=promptNoticeStepCache.get(step);(!cached||cached.notice!==receipt.notice)&&(cached={notice:receipt.notice,step:copyStepSymbols(step,{...step,prompt_notice:receipt.notice})},promptNoticeStepCache.set(step,cached)),(out||(out=steps.slice()))[i]=cached.step}return out||steps}function send(params){return sendTurn(params.native_channel ? {...params, channel: defaultChannel} : params,!1)}function prepareEntry(rawId, pid, params, preserveLatest = false, policyFollowUpCount = 0) {
   brainCandidateCache.delete(rawId);if(rewinding.has(pid))throw new RpcError("The conversation is being rewound","rewind_busy");if(forking.has(pid))throw new RpcError("The conversation is being forked","fork_turn_running");if(archived.has(rawId))throw new Error("Antigravity session is closed");if(unreadableSessions.has(rawId)){const states=readConversationStatesChecked(),statesFailed=summaryReadFailure.count>0,unreadable=checkUnreadable(rawId,states,statesFailed);if(unreadable&&!statesFailed&&statPresence(join(conversationDir(rawId),"conversations",`${rawId}.db`))>=0)throw new RpcError(unreadable.msg,"not_found",{delivered:"none",reason:"session_unreadable",retryable:!1})}const cwd=sessionCwds.get(rawId)||home,isAsst=isAssistant(rawId,params.assistant,cwd),runner=activeTurns.get(pid),release=released(runner?.turn)||runner?.waiting&&!runner.finishPending;if(params.origin===INBOX_ORIGIN&&!isAsst)throw new RpcError("Inbox session requires assistant mode",INBOX_POLICY_ERROR_CODE);const wantGuest=wantGuestOf(rawId,params.guest_policy,params.origin);if(wantGuest&&!isAsst)throw new RpcError("Guest session requires assistant mode",GUEST_POLICY_ERROR_CODE);if(wantGuest&&params.mode&&params.mode!=="default")throw modeErr(1);if((isAsst&&!isAssistant(rawId)||params.origin!==void 0&&(params.origin===INBOX_ORIGIN)!==isInboxSession(rawId)||params.guest_policy!==void 0&&!isGuestSession(rawId)||params.restart_worker===!0)&&!release&&(hasLiveWork(pid)||isNativeBusy(rawId)))throw new RpcError("Antigravity session is busy","busy");const{hasPolicy,policy:requestedPolicy}=validatePolicyParam(params);let prevPolicy="";try{prevPolicy=readPolicy(policyRoot,rawId)}catch(err){if(hasPolicy||personaSessions.has(rawId))throw new RpcError(`Failed to read supervision policy: ${err.message}`,SUPERVISION_ERROR_CODE)}const expectedPolicy=personaSessions.get(rawId)?.supervision_policy;if(!hasPolicy&&expectedPolicy&&policyHash(prevPolicy)!==expectedPolicy)throw new RpcError("The persisted supervision policy changed; the node must supply the current policy",SUPERVISION_ERROR_CODE);const nextPolicy=hasPolicy?requestedPolicy:resolveResumePolicy(rawId,prevPolicy,params?.supervision_role);hasPolicy&&requestedPolicy&&rememberPolicyTemplate(requestedPolicy,params?.supervision_role);if(hasPolicy&&nextPolicy!==prevPolicy&&!release&&(hasLiveWork(pid)||isNativeBusy(rawId)))throw new RpcError("Wait for the current turn to finish before changing supervision policy","busy");const wantInbox=params.origin===INBOX_ORIGIN||isInboxSession(rawId),roProfile=wantGuest||wantInbox?(params.enforce_readonly===!0?(()=>{throw readonlyUnsupportedError("Enforced read-only cannot combine with inbox or guest isolation")})():null):resolveEnforceReadonly(params,rawId,{requireExplicitSandbox:!1});if(roProfile&&params.mode&&params.mode!=="default")throw new RpcError("Enforced read-only sessions only support default permission mode","modes_unsupported");roProfile?rememberReadonlySession(rawId,roProfile):rememberAssistantWriteProfile(rawId,assistantWriteProfile(params,isAsst&&!wantGuest&&!wantInbox));isAsst||markPersonaDriven(rawId),retireAutonomousTurn(rawId,void 0,!1,!0);const entry={params,cwd,isAsst,temporaryModel:params.temporary_model===!0,readonlyProfile:roProfile,envSeq:isAsst&&envKey(params.env)?++envSeq:0,hasPolicy,prevPolicy,nextPolicy,preserveLatest,policyFollowUpCount,queueText:params.text||"",images:Array.isArray(params.images)?params.images.filter(img=>typeof img?.data=="string"&&img.data).map(img=>({mime:img.media_type||img.mime||"image/png",data:img.data})):[]};
-  if (profileChannelOf(rawId) || profileIdOf(params.channel?.id)) sessionChannel(rawId, params.channel, { markLatest: false });
+  if (profileChannelOf(rawId) || profileIdOf(params.channel?.id) || params.channel?.migrate === true) sessionChannel(rawId, params.channel, { markLatest: false });
   return entry;
 }
 function idleSendFailure() {
@@ -5742,7 +5761,8 @@ const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMs
 if (!continuation) {
 const cur=isAsst?assistantAcps.get(rawId):void 0;runner.acp=void 0,runner.nativePrompt=void 0,runner.activeIsAsst=isAsst,runner.activePolicy=nextPolicy,runner.activeEnvKey=isAsst?envKey(desiredEnv(cur,cleanEnv(params.env),entry.envSeq)??cur?.assistantEnv):"",runner.activeChannelKey=params.channel?normalizeChannel(params.channel,providerEnv,agyDir).key:(isAsst?cur?.channelSpec?.key:acpPool.sessionPools.has(rawId)?acpOf(rawId)?.channelSpec?.key:void 0)||(personaSessions.get(rawId)?.channel?savedChannelKey(rawId):defaultChannel.key),runner.activeGuest=!1,runner.activeInbox=!1,runner.activeGuestPolicyKey="",runner.activeInboxPolicyKey="",runner.heldSince=void 0,runner.activeTemporaryModel=!!entry.temporaryModel,runner.activeModel=params.model||sessionModels.get(rawId)||readStoredModel(rawId)||configuredModel()||"",runner.activeMode=params.mode||effectiveModeOf(rawId),runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";try{const g=wantGuestOf(rawId,params.guest_policy,params.origin),i=!g&&(params.origin!==void 0?params.origin===INBOX_ORIGIN:isInboxSession(rawId));runner.activeGuest=g,runner.activeInbox=i,g&&(runner.activeGuestPolicyKey=JSON.stringify(normalizeGuestPolicy(params.guest_policy??guestSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.guest_policy))),i&&(runner.activeInboxPolicyKey=JSON.stringify(normalizeInboxPolicy(params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.inbox_policy,agyDir,home)))}catch{}try{runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator)}catch{runner.activeOrchestrator={planner:"",executor:""}}
 }
-let wasCancelled=!1,tempModelState;try{const isCompact=!!turn.compaction;let prepared=!1,earlyPrepared=!1,compactPrompted=!1,compactErr="";const startLive=()=>{cancelling.delete(rawId),clearStaleWorking(rawId),completedTurns.delete(pid),settledTurns.delete(rawId),noCutChecks.delete(rawId),deleteListedTranscript(rawId),workerBgCache.delete(rawId);if(!turn._carriedTail){const prevTail=rollingTails.get(rawId);prevTail&&!prevTail.live&&prevTail.cursor&&prevTail.endState&&(turn._preStartTail=prevTail)}deleteRollingTail(rawId),deleteListedIncState(rawId),deleteNavHighlightIndex(rawId),writePrivate(brainDirOf(rawId),TURN_COMPLETION,""),beginLiveTurn(rawId,pid,turn,blocks.filter(block=>block.type==="image"))};let acp = continuation?.acp;
+let wasCancelled=!1,tempModelState;const prevAcp=isAsst?assistantAcps.get(rawId):void 0,prevPoolKey=isAsst?void 0:acpPool.sessionPools.get(rawId),savedCh=(personaSessions.get(rawId)??personaSessionStore.read(rawId))?.channel,migratingNative=!continuation&&params.channel?.migrate===!0&&savedCh?.id===defaultChannel.id&&savedCh.auth_mode!==defaultChannel.authMode;try{const isCompact=!!turn.compaction;let prepared=!1,earlyPrepared=!1,compactPrompted=!1,compactErr="";const startLive=()=>{cancelling.delete(rawId),clearStaleWorking(rawId),completedTurns.delete(pid),settledTurns.delete(rawId),noCutChecks.delete(rawId),deleteListedTranscript(rawId),workerBgCache.delete(rawId);if(!turn._carriedTail){const prevTail=rollingTails.get(rawId);prevTail&&!prevTail.live&&prevTail.cursor&&prevTail.endState&&(turn._preStartTail=prevTail)}deleteRollingTail(rawId),deleteListedIncState(rawId),deleteNavHighlightIndex(rawId),writePrivate(brainDirOf(rawId),TURN_COMPLETION,""),beginLiveTurn(rawId,pid,turn,blocks.filter(block=>block.type==="image"))};let acp = continuation?.acp;
+const rollbackMigrate=()=>{if(!migratingNative||prepared||!acp)return;if(acp.isAsst){if(acp!==prevAcp&&assistantAcps.get(rawId)===acp)return retireAssistantAcp(acp,void 0,"migrate_failed")}else if(acp.poolKey!==prevPoolKey&&acpPool.sessionPools.get(rawId)===acp.poolKey)prevPoolKey?acpPool.sessionPools.set(rawId,prevPoolKey):acpPool.sessionPools.delete(rawId)};
 try {
 if (!acp) {
 const credentialChannel = params.channel ? resolveChannel(params.channel, { markLatest: false }) : acpOf(rawId)?.channelSpec;
@@ -5947,7 +5967,7 @@ const runPromptPollTick = (snapshotOverride) => {
     }
   };
 const prepare = () => {
-prepared||(earlyPrepared||startLive(),turn.pollTimer=setInterval(() => runPromptPollTick(), exportPollMs),turn.pollTimer.unref?.(),prepared=!0),acp.proc?.pid&&reportAssistantWorker(acp,rawId,acp.proc.pid),deferredStarts.delete(rawId),persistPersonaSession(rawId,{awaiting_first_message:!1,supervision_policy:policyHash(nextPolicy),origin:acp.inbox?INBOX_ORIGIN:"",inbox_policy:acp.inbox?params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy:void 0,guest_policy:acp.guest?params.guest_policy??guestSessions.get(rawId)?.rawPolicy:void 0});
+prepared||(earlyPrepared||startLive(),turn.pollTimer=setInterval(() => runPromptPollTick(), exportPollMs),turn.pollTimer.unref?.(),prepared=!0),acp.proc?.pid&&reportAssistantWorker(acp,rawId,acp.proc.pid),deferredStarts.delete(rawId),persistPersonaSession(rawId,{awaiting_first_message:!1,supervision_policy:policyHash(nextPolicy),...migratingNative?{channel:{id:defaultChannel.id,auth_mode:defaultChannel.authMode,rev:defaultChannel.rev}}:{},origin:acp.inbox?INBOX_ORIGIN:"",inbox_policy:acp.inbox?params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy:void 0,guest_policy:acp.guest?params.guest_policy??guestSessions.get(rawId)?.rawPolicy:void 0});
 if(isCompact)compactPrompted=true;
 };
 if (pin) {
@@ -6124,7 +6144,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     }
   }
 }
-})}catch(err){if(retireUnreadable&&acp?.isAsst)try{await retireAssistantAcp(acp,void 0,"session_unreadable")}catch{}if(markedUnreadable&&!stopped)rt.sessionsChanged();if(isCompact&&(compactErr=err?.message||"Compaction failed"),readyReject?.(continuation && turn.written
+})}catch(err){try{await rollbackMigrate()}catch{}if(retireUnreadable&&acp?.isAsst)try{await retireAssistantAcp(acp,void 0,"session_unreadable")}catch{}if(markedUnreadable&&!stopped)rt.sessionsChanged();if(isCompact&&(compactErr=err?.message||"Compaction failed"),readyReject?.(continuation && turn.written
   ? queueRejected(pid, "send", "continuation_written", new RpcError(err.message, "echo_unconfirmed", { delivered: "unknown" }))
   : !prepared && !turn.written ? preExecAuthError(err) : err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),err.code!=="echo_unconfirmed"&&(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),clientMsgId:turn.clientMsgId,inputCount:turn.inputCount,userText:comparableInput(turn.userText),startedAt:Date.parse(turn.startedIso)||turn.startedAt,fields:{
   ...turn.signInReplaced || /^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message || "")
@@ -6136,6 +6156,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   turn_error: err.message,turn_error_after_work:promptWork(turn,[])}}),!err.acpFailureLogged&&log(`agy prompt failed (${pid})`)}finally{
   if (released(turn) && runner.nativePrompt?.open && !turn.cancelled) runner.finishPending = finish;
   else finish();
+  rollbackMigrate();
 }
 }finally{
   if (tempModelState && temporaryModelTurns.get(rawId) === tempModelState) temporaryModelTurns.delete(rawId);
