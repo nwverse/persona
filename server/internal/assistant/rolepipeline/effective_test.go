@@ -84,7 +84,10 @@ func TestEffectiveStateFusesTasksAndBoundSessions(t *testing.T) {
 		{"cancelled", TaskFacts{Cancelled: true}, assistantwire.RolePipelineEffectiveStateClosed},
 		{"taken over", TaskFacts{TakenOver: true}, assistantwire.RolePipelineEffectiveStateClosed},
 		{"waiting", TaskFacts{Waiting: true}, assistantwire.RolePipelineEffectiveStateTaskWaiting},
-		{"failed start", TaskFacts{StartFailed: true, Done: true}, assistantwire.RolePipelineEffectiveStateFailed},
+		{"failed start", TaskFacts{StartFailed: true}, assistantwire.RolePipelineEffectiveStateFailed},
+		{"done over failed start", TaskFacts{StartFailed: true, Done: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"superseded failed start", TaskFacts{StartFailed: true, Superseded: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"closed over failed start", TaskFacts{StartFailed: true, Closed: true}, assistantwire.RolePipelineEffectiveStateClosed},
 	}
 	for _, tc := range cases {
 		if got := EffectiveState(p, tc.f, ""); got != tc.want {
@@ -382,7 +385,8 @@ func TestEffectiveStateNeedsUserRequiresOpenDecision(t *testing.T) {
 		{"done closed", TaskFacts{Done: true}, assistantwire.RolePipelineEffectiveStateClosed},
 		{"cancelled closed", TaskFacts{Cancelled: true}, assistantwire.RolePipelineEffectiveStateClosed},
 		{"taken over closed", TaskFacts{TakenOver: true}, assistantwire.RolePipelineEffectiveStateClosed},
-		{"start failed", TaskFacts{StartFailed: true, Done: true}, assistantwire.RolePipelineEffectiveStateFailed},
+		{"start failed", TaskFacts{StartFailed: true}, assistantwire.RolePipelineEffectiveStateFailed},
+		{"superseded start failed", TaskFacts{StartFailed: true, Superseded: true}, assistantwire.RolePipelineEffectiveStateClosed},
 		{"active rework", TaskFacts{SessionActive: true, Reworking: true}, assistantwire.RolePipelineEffectiveStateRework},
 		{"active running", TaskFacts{SessionActive: true}, assistantwire.RolePipelineEffectiveStateRunning},
 		{"reworking idle blocked", TaskFacts{Reworking: true}, assistantwire.RolePipelineEffectiveStateBlocked},

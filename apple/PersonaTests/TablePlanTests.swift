@@ -152,6 +152,9 @@ struct TablePlanTests {
             let chat = MarkdownTableText.measure(MarkdownContent(CodeCopyMarkdown.linked(table(cell))).renderMarkdown(), fontSize: 17)
             #expect(chat.natural == plain.natural && chat.minimum == plain.minimum, "\(cell)")
         }
+        // A link the reply wrote around code, brackets in its address too.
+        func written(_ cell: String) -> CGFloat { MarkdownTableText.measure(MarkdownContent("| t |\n| --- |\n| \(cell) |").renderMarkdown(), fontSize: 17).natural[0] }
+        #expect(written("[`src/illi.md`](https://e.com/a_(b)_c)") == written("`src/illi.md`"))
         let path = PathMarkdown("| 文件 |\n| --- |\n| `/work/iiii.md` |")
         #expect(MarkdownTableText.measure(path.linked { _ in true }.markdown, fontSize: 17).natural == MarkdownTableText.measure(path.source, fontSize: 17).natural)
     }

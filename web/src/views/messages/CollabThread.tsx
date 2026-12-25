@@ -9,6 +9,7 @@ import { requestRoute } from "../../lib/card-focus";
 import {
   annotateCollabMessage,
   collabGroup,
+  linkCollabResolution,
   mentionableMembers,
   pauseCollabRun,
   relayCollabDraft,
@@ -38,13 +39,14 @@ import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
+import { collabLinks } from "./collab-links";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
   MESSAGES_COLLABORATION_QUARANTINE,
   projectMessagesWorkspaceToolbar,
 } from "./messages-workspace-placements";
-import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, projectRoundtable } from "./roundtable-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_RESULT_LINKS, projectRoundtable } from "./roundtable-placements";
 import {
   COLLAB_QUARANTINE_BTN_CLASS,
   COLLAB_QUARANTINE_TRAY_CLASS,
@@ -206,6 +208,8 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const run = detail?.active_run;
   const lastRun = run ?? detail?.runs?.at(-1);
   const failure = dispatchFailure(lastRun?.stop_reason);
+  const todos = useStore((s) => s.todos);
+  const interactions = useStore((s) => s.interactions);
   const approval = useStore((s) => readOnly ? undefined : turnApproval(run, s.interactions));
 
   useEffect(() => {
@@ -269,6 +273,13 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   // The server says whether another round is possible. It is mentioned only where the owner turned these actions on.
   const nextRound = table.nextRound || table.advice ? detail.next_round : undefined;
   const canGoOn = Boolean(nextRound?.available);
+  const finished = run ? undefined : lastRun;
+  const resultLinks = table.links && finished?.resolution ? collabLinks(finished.resolution, todos, interactions) : undefined;
+  const canLink = !readOnly && Boolean(resultLinks?.choices.length);
+  const changeLinks = (key: string) => {
+    const choice = resultLinks?.choices.find((c) => c.key === key);
+    if (finished && choice) void control("links", () => linkCollabResolution(conversationId, finished.id, choice.links));
+  };
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -361,6 +372,26 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             </Button>
           )}
         </div>}
+        {resultLinks && (
+          <div data-testid="collab-links" className="flex w-full min-w-0 flex-wrap items-center gap-2 text-submeta text-ink-2">
+            <span className="min-w-0 break-words">{t("messages.collab_links", { names: resultLinks.names.join(" · ") || t("messages.collab_links_none") })}</span>
+            {canLink && table.links && (
+              /* projected collaboration-result-links selector: the owner links, unlinks or accepts the chair's suggestion */
+              <select
+                data-ui-placement={MESSAGES_COLLABORATION_RESULT_LINKS}
+                value=""
+                disabled={!!busy}
+                aria-label={t("messages.collab_link_add")}
+                className="h-8 min-w-0 max-w-full rounded-control bg-field px-2 text-submeta text-ink outline-none"
+                onChange={(e) => changeLinks(e.target.value)}
+              >
+                {[{ key: "", label: t("messages.collab_link_add") }, ...resultLinks.choices].map((c) => (
+                  <option key={c.key} value={c.key}>{c.label}</option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
         {roundtable !== null && !run && (
           <form
             className="flex w-full items-center gap-2"

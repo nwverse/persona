@@ -227,6 +227,11 @@ describe("negotiated bounded runtime lists", () => {
     expect(getSession("demo", "s0")?.queued).toBeUndefined();
     expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
     expect(getSession("demo", "s0")?.withdrawn_queued_ids).toBeUndefined();
+    // Even if a complete row carries orphan queued_unconfirmed or queued_relayed without queued, drop them.
+    upsertSession(session("s0", { waiting: undefined, title: "Orphan unconfirmed without queued", queued_unconfirmed: [0], queued_relayed: 1 }));
+    expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
   });
   it("retains a clicked filtered-row hint without treating it as complete detail", async () => {
     hello(["sessions_list", "sessions_lookup"]);

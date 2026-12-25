@@ -66,10 +66,27 @@ const (
 // every attempt and accepted receipt as they were; closing never invents a stage receipt. Temporary waits (parking)
 // are task facts and never close the pipeline.
 const (
-	RolePipelineClosedTaskAccepted  = "task_accepted"
-	RolePipelineClosedTaskCancelled = "task_cancelled"
-	RolePipelineClosedTaskClosed    = "task_closed"
-	RolePipelineClosedTaskTakenOver = "task_taken_over"
+	RolePipelineClosedTaskAccepted   = "task_accepted"
+	RolePipelineClosedTaskCancelled  = "task_cancelled"
+	RolePipelineClosedTaskClosed     = "task_closed"
+	RolePipelineClosedTaskTakenOver  = "task_taken_over"
+	RolePipelineClosedTaskCompleted  = "task_completed"
+	RolePipelineClosedTaskSuperseded = "task_superseded"
+	RolePipelineClosedArchived       = "archived"
+)
+
+// RolePipelineRecoveryAction is the wire name for the recovery action values; the schema definition is
+// RolePipelineRecoveryKind so the generated Web array is not mistaken for an unregistered action list.
+type RolePipelineRecoveryAction = RolePipelineRecoveryKind
+
+const (
+	RolePipelineRecoveryActionRetryStage        = RolePipelineRecoveryKindRetryStage
+	RolePipelineRecoveryActionRetryStart        = RolePipelineRecoveryKindRetryStart
+	RolePipelineRecoveryActionNudgeReceipt      = RolePipelineRecoveryKindNudgeReceipt
+	RolePipelineRecoveryActionUnblock           = RolePipelineRecoveryKindUnblock
+	RolePipelineRecoveryActionSkipReview        = RolePipelineRecoveryKindSkipReview
+	RolePipelineRecoveryActionHandoffSupervisor = RolePipelineRecoveryKindHandoffSupervisor
+	RolePipelineRecoveryActionArchive           = RolePipelineRecoveryKindArchive
 )
 
 // RoleReceiptKind is the closed set of a stage receipt's outcome (distinct from RolePipelineStageKind).
@@ -249,7 +266,38 @@ type RoleStageDelivery struct {
 	Previous   RolePipelineSessionID     `json:"previous,omitempty"`
 }
 
+// RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a
+// receipt, and the escalation to needs_user when the reminder budget is spent.
+type RolePipelineReceiptNudge struct {
+	StageIndex int                   `json:"stage_index"`
+	Round      int                   `json:"round"`
+	MachineID  RolePipelineMachineID `json:"machine_id,omitempty"`
+	SessionID  RolePipelineSessionID `json:"session_id,omitempty"`
+	Count      int                   `json:"count"`
+	Max        int                   `json:"max"`
+	// A queued reminder owns LastKey until the device confirms delivery.
+	// RetryUnseen keeps the node-side echo guard across interrupted retries.
+	Delivery    proto.SessionDeliveryState `json:"delivery,omitempty"`
+	RetryUnseen bool                       `json:"retry_unseen,omitempty"`
+	// Dispatching reserves the key without assuming the RPC left the manager.
+	// Reconcile a lost result through the hub's durable send-once ledger.
+	Dispatching bool `json:"dispatching,omitempty"`
+	// DeferredChecks backs off late task or session gates independently of RPC attempts.
+	DeferredChecks int `json:"deferred_checks,omitempty"`
+	// Attempts counts the send attempts spent on the current reminder, including retries of an unconfirmed one.
+	Attempts    int               `json:"attempts,omitempty"`
+	LastKey     string            `json:"last_key,omitempty"`
+	LastAt      time.Time         `json:"last_at,omitzero"`
+	SentAt      time.Time         `json:"sent_at,omitzero"`
+	NextAt      time.Time         `json:"next_at,omitzero"`
+	Escalated   bool              `json:"escalated,omitempty"`
+	EscalatedAt time.Time         `json:"escalated_at,omitzero"`
+	PriorState  RolePipelineState `json:"prior_state,omitempty"`
+}
+
 type RolePipeline struct {
+	// BlockedAt identifies the current blocked occurrence independently of later writes.
+	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
 	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`
@@ -271,6 +319,21 @@ type RolePipeline struct {
 	CreatedAt     time.Time                  `json:"created_at"`
 	UpdatedAt     time.Time                  `json:"updated_at"`
 	Revision      int64                      `json:"revision,omitempty"`
+	// ReceiptNudge is the bounded automatic reminder progress for the current stage's missing receipt.
+	ReceiptNudge *RolePipelineReceiptNudge `json:"receipt_nudge,omitempty"`
+	// HandedOffToSupervisor stops automatic stage dispatch until the supervisor or the owner resumes the pipeline.
+	HandedOffToSupervisor bool              `json:"handed_off_to_supervisor,omitempty"`
+	HandoffPriorState     RolePipelineState `json:"handoff_prior_state,omitempty"`
+	Supervisor            string            `json:"supervisor,omitempty"`
+	HandoffNote           string            `json:"handoff_note,omitempty"`
+	// HandoffNotifiedAt records when the supervisor was actually notified; until then a handoff is not active.
+	HandoffNotifiedAt time.Time `json:"handoff_notified_at,omitzero"`
+	// ArchivedAt hides the pipeline from the task dock while keeping its evidence.
+	ArchivedAt time.Time `json:"archived_at,omitzero"`
+	// CancelKey records the idempotency key of the cancel request that closed this pipeline.
+	CancelKey string `json:"cancel_key,omitempty"`
+	// CancelReceipts keeps older cancellations from closing a reopened document.
+	CancelReceipts map[string]bool `json:"cancel_receipts,omitempty"`
 }
 
 // RolePipelineStageSession records the Agent a stage actually ran or started on. It lets a newly launched Stage 0

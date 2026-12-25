@@ -726,20 +726,43 @@ func TestTellLoopWaitsForClaimAndEnable(t *testing.T) {
 	}
 }
 
-// The hub reserves the health_ tool family for its own built-in tools and refuses an extension manifest that
-// declares them. The five names stay the host-owned contract served through the manager's offer/approval pipeline;
-// the plugin ToolCatalog is their implementation registry, so the manifest must never shadow them.
-func TestManifestDoesNotDeclareReservedHealthTools(t *testing.T) {
+// The five health_ device tools are the host-owned contract served through the manager's HostTools offer and
+// approval pipeline, and the plugin ToolCatalog is their implementation registry. Managers older than the
+// HostTools seam discover them from the manifest, so the manifest declares exactly those five names; new managers
+// deduplicate the declaration against the host offer and the registry's owner seam admits the same names. No other
+// hub-reserved health family name (the legacy intake/strength tools) may be declared here.
+func TestManifestDeclaresExactlyTheHostManagedDeviceTools(t *testing.T) {
 	var source map[string]any
 	if err := json.Unmarshal(authorManifest, &source); err != nil {
 		t.Fatal(err)
 	}
 	contributes, _ := source["contributes"].(map[string]any)
-	if _, declared := contributes["mcp_tools"]; declared {
-		t.Fatal("health_ tools are hub-reserved: the manifest must not declare mcp_tools")
+	declared, ok := contributes["mcp_tools"].([]any)
+	if !ok {
+		t.Fatal("mcp_tools must declare the five host-managed device tools for older managers")
 	}
-	if len(devices.ToolCatalog()) != 5 {
-		t.Fatalf("ToolCatalog = %d entries, want 5", len(devices.ToolCatalog()))
+	catalog := devices.ToolCatalog()
+	if len(declared) != len(catalog) {
+		t.Fatalf("manifest mcp_tools = %d entries, want %d host-managed tools", len(declared), len(catalog))
+	}
+	for i, descriptor := range catalog {
+		item, ok := declared[i].(map[string]any)
+		if !ok {
+			t.Fatalf("mcp_tools[%d] = %#v, want an object", i, declared[i])
+		}
+		if item["id"] != descriptor.Name {
+			t.Fatalf("mcp_tools[%d].id = %v, want %s", i, item["id"], descriptor.Name)
+		}
+		wantAccess := "read"
+		if !descriptor.ReadOnly {
+			wantAccess = "write"
+		}
+		if item["access"] != wantAccess {
+			t.Fatalf("%s access = %v, want %s", descriptor.Name, item["access"], wantAccess)
+		}
+		if item["agents"] != false {
+			t.Fatalf("%s agents = %v, want false: the host offer owns Agents access", descriptor.Name, item["agents"])
+		}
 	}
 }
 

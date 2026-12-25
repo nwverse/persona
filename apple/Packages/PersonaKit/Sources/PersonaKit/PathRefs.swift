@@ -403,6 +403,7 @@ public nonisolated struct PathMarkdown: Sendable {
             guard u[0] == 0x5B, let close = u.firstIndex(of: 0x5D), close > 1, close + 1 < u.count, u[close + 1] == 0x3A,
                   let to = destination(u, from: close + 2, inLink: false) else { may = t.hasPrefix("#") && [" ", nil].contains(t.drop { $0 == "#" }.first); continue }
             let name = reference(String(decoding: u[1..<close], as: UTF16.self))
+            guard !name.isEmpty else { may = false; continue }
             if seen.insert(name).inserted { out[name] = file(to) }
         }
         return out
@@ -533,19 +534,19 @@ public nonisolated struct PathMarkdown: Sendable {
             links.contains { NSIntersectionRange($0, r).length > 0 } || code.contains { NSIntersectionRange($0.whole, r).length > 0 }
         }
         var out: [Spot] = []
-        for c in code where !links.contains(where: { NSIntersectionRange($0, c.whole).length > 0 }) {
+        for c in code where !links.contains(where: { NSIntersectionRange($0, c.whole).length > 0 }) && !afterBang(c.whole.location, in: ns) {
             guard var r = PathRefs.codePathRef(ns.substring(with: c.inner), until: deadline) else { continue }
             r.range.location += c.inner.location
             out.append(Spot(range: c.whole, ref: r, code: true))
         }
-        for r in PathRefs.textRefs(in: line, until: deadline) where !covered(r.range) {
+        for r in PathRefs.textRefs(in: line, until: deadline) where !covered(r.range) && !afterBang(r.range.location, in: ns) {
             out.append(Spot(range: r.range, ref: r, code: false))
         }
         return out.sorted { $0.range.location < $1.range.location }
     }
 
     /// The spots whose links leave the text's bold, italics and strikethrough as they are. Markdown opens and closes emphasis by the
-    /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**里` would
+    /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**x` would
     /// show its asterisks. No rule of ours says which marks pair up: the parser reads the paragraph with the links and without,
     /// and a path whose link changes anything stays words.
     ///
@@ -712,6 +713,9 @@ public nonisolated struct PathMarkdown: Sendable {
         }
         return sum <= limit ? out : own
     }
+
+    /// Whether an exclamation mark stands right before `at`: with a link there Markdown would read a picture (`![a.ts](…)`).
+    static func afterBang(_ at: Int, in line: NSString) -> Bool { at > 0 && line.character(at: at - 1) == 0x21 }
 
     /// A line's code spans: a run of backticks to the next run of the same length (the span, and what is in it).
     static func codeSpans(_ u: [UInt16]) -> [(whole: NSRange, inner: NSRange)] {

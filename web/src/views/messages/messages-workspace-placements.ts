@@ -21,6 +21,8 @@ export const MESSAGES_COLLABORATION_NEXT_ROUND =
   "core/messages.collaboration-next-round" satisfies WebUIPlacementEntryID;
 export const MESSAGES_COLLABORATION_CHAIR_ADVICE =
   "core/messages.collaboration-chair-advice" satisfies WebUIPlacementEntryID;
+export const MESSAGES_COLLABORATION_RESULT_LINKS =
+  "core/messages.collaboration-result-links" satisfies WebUIPlacementEntryID;
 
 export const messagesWorkspaceToolbarPlacementBinding = {
   region: MESSAGES_WORKSPACE_TOOLBAR_REGION,
@@ -33,6 +35,7 @@ export const messagesWorkspaceToolbarPlacementBinding = {
     [MESSAGES_COLLABORATION_QUARANTINE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [MESSAGES_COLLABORATION_NEXT_ROUND]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [MESSAGES_COLLABORATION_CHAIR_ADVICE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [MESSAGES_COLLABORATION_RESULT_LINKS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -72,6 +75,7 @@ const BUNDLED_VISIBILITY: Readonly<Record<MessagesWorkspaceToolbarEntryID, UIPla
   [MESSAGES_COLLABORATION_QUARANTINE]: "pinned",
   [MESSAGES_COLLABORATION_NEXT_ROUND]: "hidden",
   [MESSAGES_COLLABORATION_CHAIR_ADVICE]: "hidden",
+  [MESSAGES_COLLABORATION_RESULT_LINKS]: "hidden",
 };
 
 const BUNDLED_HIDDEN: ReadonlySet<MessagesWorkspaceToolbarEntryID> = new Set(

@@ -2046,13 +2046,7 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.background_ended = s.background_ended;
       merged.subagents = s.subagents;
       merged.workflows = s.workflows;
-      if (s.queued === undefined) delete merged.queued;
-      else merged.queued = s.queued;
-      if (s.queued_unconfirmed === undefined) delete merged.queued_unconfirmed;
-      if (s.withdrawn_queued_ids === undefined) delete merged.withdrawn_queued_ids;
-      else merged.withdrawn_queued_ids = s.withdrawn_queued_ids;
-      if (s.queued_relayed === undefined) delete merged.queued_relayed;
-      else merged.queued_relayed = s.queued_relayed;
+      syncQueuedFields(merged, s);
     } else {
       // A summary is a complete projection: omitted zero counts and a disappeared run clear the previous one.
       merged.background_count = s.background_count ?? 0;
@@ -2190,18 +2184,26 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     else next.subagents = s.subagents;
     if (s.workflows === undefined) delete next.workflows;
     else next.workflows = s.workflows;
-    if (s.queued === undefined) delete next.queued;
-    else next.queued = s.queued;
-    if (s.queued_unconfirmed === undefined) delete next.queued_unconfirmed;
-    if (s.withdrawn_queued_ids === undefined) delete next.withdrawn_queued_ids;
-    else next.withdrawn_queued_ids = s.withdrawn_queued_ids;
-    if (s.queued_relayed === undefined) delete next.queued_relayed;
-    else next.queued_relayed = s.queued_relayed;
+    syncQueuedFields(next, s);
     if (sameValue(next, c)) return c;
     changed = true;
     return next;
   });
   return changed ? { assistant: withRuntimeConversations(a, convs) } : {};
+}
+
+/** Synchronizes queue metadata on a fresh shallow copy of a complete session row, never keeping orphan
+ *  queued_unconfirmed or queued_relayed markers when queued itself is empty or omitted. */
+function syncQueuedFields(dst: Session, src: Session) {
+  const hasQueued = Boolean(src.queued?.length);
+  if (src.queued === undefined) delete dst.queued;
+  else dst.queued = src.queued;
+  if (!hasQueued || src.queued_unconfirmed === undefined) delete dst.queued_unconfirmed;
+  else dst.queued_unconfirmed = src.queued_unconfirmed;
+  if (src.withdrawn_queued_ids === undefined) delete dst.withdrawn_queued_ids;
+  else dst.withdrawn_queued_ids = src.withdrawn_queued_ids;
+  if (!hasQueued || src.queued_relayed === undefined) delete dst.queued_relayed;
+  else dst.queued_relayed = src.queued_relayed;
 }
 
 // ── pending interactions ───────────────

@@ -96,6 +96,31 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		return assistantNames[name]
 	}
 	taken := map[string]bool{}
+	// Host-managed declarations win over a same-named manifest contribution: the
+	// composition owns the definition and the shared claim/space authorization,
+	// while the manifest copy exists only so older managers without HostTools can
+	// still discover the tool. Compute the host names once so the manifest walk
+	// suppresses them and a listing never exposes a duplicate or a manifest-only
+	// entry that could bypass the host gate.
+	hostEligible := func(p *extension.Extension) bool {
+		return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.Remote == nil &&
+			p.Record.UsesPublicRuntime() && h.claimedModuleContributes(p.Record.ID)
+	}
+	hostNames := map[string]bool{}
+	if h.opts.HostTools != nil {
+		for _, p := range ps.reg.List() {
+			if !hostEligible(p) {
+				continue
+			}
+			for _, decl := range h.opts.HostTools(p.Record.ID) {
+				name := string(decl.ID)
+				if name == "" || (h.connectors != nil && h.connectors.Offers(name)) {
+					continue
+				}
+				hostNames[name] = true
+			}
+		}
+	}
 	// MCPToolOffers (not List) yields enabled, problem-free, memory-free entries as Records snapshotted under the
 	// registry lock that share the immutable effective Manifest, so a concurrent contribution switch (SetContribution
 	// writes the record and replaces Manifest under that lock) cannot race this walk's reads. The snapshots and items are
@@ -115,6 +140,9 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 				continue
 			case assistantOffers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: an assistant tool with that name wins", p.Record.ID, name))
+				continue
+			case hostNames[name]:
+				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: the host-managed offer wins", p.Record.ID, name))
 				continue
 			}
 			taken[name] = true
@@ -137,8 +165,7 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	}
 	if h.opts.HostTools != nil {
 		for _, p := range ps.reg.List() {
-			if p == nil || !p.Record.Enabled || p.Problem != "" || p.Record.Remote != nil ||
-				!p.Record.UsesPublicRuntime() || !h.claimedModuleContributes(p.Record.ID) {
+			if !hostEligible(p) {
 				continue
 			}
 			for _, decl := range h.opts.HostTools(p.Record.ID) {
@@ -162,8 +189,31 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	return out
 }
 
+// hostManagedToolName reports whether extensionID's HostTools declaration owns name. It is the same domain-neutral
+// predicate the registry uses to admit the implementation's legacy manifest declaration and the direct manifest
+// read path uses to avoid serving a host-owned name without its authorization gate.
+func (h *Manager) hostManagedToolName(extensionID, name string) bool {
+	if h.opts.HostTools == nil {
+		return false
+	}
+	for _, decl := range h.opts.HostTools(extensionID) {
+		if string(decl.ID) == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (slot Installation) readTool(name string) (offeredTool, *hubExtension) {
 	if slot.provider == nil || slot.provider.Manifest == nil || extension.DeclaresMemorySources(slot.provider) || !slot.provider.Record.UsesPublicRuntime() || slot.provider.Record.Remote != nil {
+		return offeredTool{}, nil
+	}
+	// A host-managed name executes behind the shared claim/space gate through
+	// CallTool; never serve its legacy manifest copy through the direct read
+	// path (extension review, adapters), where that gate is not applied. Check
+	// ownership before runtime readiness so the name is withheld even while the
+	// slot is not fully reconciled.
+	if slot.host != nil && slot.host.hostManagedToolName(slot.provider.Record.ID, name) {
 		return offeredTool{}, nil
 	}
 	runtime := slot.activeRuntime()
