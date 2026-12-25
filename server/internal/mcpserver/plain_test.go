@@ -3,6 +3,10 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -13,9 +17,18 @@ import (
 // A program that asks for the plain list gets the tools as the node lists them, and results whole.
 func TestPlainListsEveryToolAsItIs(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
-	t.Setenv("PERSONA_MCP_PLAIN", "1")
+	listed := filepath.Join(t.TempDir(), "listed")
+	t.Setenv("PERSONA_MCP_PLAIN", listed)
 	dial := dialNode
 	t.Cleanup(func() { dialNode = dial })
+	says := func() string { b, _ := os.ReadFile(listed); return string(b) }
+	if err := os.WriteFile(listed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dialNode = func(context.Context, any) ([]byte, error) { return nil, errors.New("not yet") }
+	if _, rerr := handle(t.Context(), "test", request{Method: "tools/list"}); rerr == nil || says() != "" {
+		t.Fatalf("no list, and it says %q", says())
+	}
 	schema := json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`)
 	long := proto.TextResult(strings.Repeat("a line\n", 30_000), false)
 	var asked map[string]any
@@ -28,6 +41,15 @@ func TestPlainListsEveryToolAsItIs(t *testing.T) {
 	got, rerr := handle(t.Context(), "test", request{Method: "tools/list"})
 	if rerr != nil {
 		t.Fatal(rerr)
+	}
+	if says() != strconv.Itoa(os.Getpid()) {
+		t.Errorf("the tools are listed, and it says %q", says())
+	}
+	if err := os.Remove(listed); err != nil {
+		t.Fatal(err)
+	}
+	if _, rerr := handle(t.Context(), "test", request{Method: "tools/list"}); rerr != nil || says() != "" {
+		t.Errorf("listed again: %v, and it says %q where nobody reads", rerr, says())
 	}
 	raw, _ := json.Marshal(got)
 	var list struct {
