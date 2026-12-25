@@ -11,9 +11,6 @@ import (
 // DataDirs reports the Claude Desktop data directories for goos/home.
 func DataDirs(goos, home string) []string { return desktopDataDirs(goos, home) }
 
-// ReadEntry reads one desktop entry JSON.
-func ReadEntry(path string) ClaudeDesktopEntry { return readClaudeDesktopEntry(path) }
-
 // WentOn reports whether any prior session is listed.
 func WentOn(sessions []ClaudeDesktopNow, listed map[string]bool) bool {
 	return wentOn(sessions, listed)
@@ -27,11 +24,6 @@ func FoldEarlier(list []proto.Session, earlier map[string][]ClaudeDesktopNow, be
 // LinkSideSessions links side sessions under their parents.
 func LinkSideSessions(list []proto.Session, parents map[string]string) {
 	linkSideSessions(list, parents)
-}
-
-// PlaceClaudeDesktop assigns desktop sessions to their project spaces.
-func PlaceClaudeDesktop(list []proto.Session, origins map[string]string, home string) {
-	placeClaudeDesktop(list, origins, home, nil)
 }
 
 // PlaceClaudeDesktopWithResolver assigns desktop sessions to their project

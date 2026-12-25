@@ -440,7 +440,7 @@ func TestViewsGuideRuntimeReplacementRestoresFullInstructions(t *testing.T) {
 	assertInstructions("short instructions")
 
 	ordinary := t.TempDir()
-	for name, text := range map[string]string{assistantInstructionMode: assistantInstructionModeViews, assistantInstructionFallback: "user text"} {
+	for name, text := range map[string]string{nodeassistant.AssistantInstructionMode: nodeassistant.AssistantInstructionModeViews, nodeassistant.AssistantInstructionFallback: "user text"} {
 		if err := os.WriteFile(filepath.Join(ordinary, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}

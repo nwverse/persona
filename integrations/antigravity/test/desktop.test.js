@@ -8868,3 +8868,104 @@ test('desktop live-LS compatibility: prompt-less 404 not_found and cold-trajecto
     )
   }
 })
+
+test('side-question (/btw) sessions recover DEBUG_UI userConfig and bypass GetConversation 404 for active and cold sends', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'persona-agy-sideq-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const activeId = 'aaaa1111-2222-3333-4444-555566667777'
+  const coldId = 'bbbb1111-2222-3333-4444-555566667777'
+  const goneId = 'cccc1111-2222-3333-4444-555566667777'
+
+  const coldLogDir = join(dir, 'brain', coldId, '.system_generated', 'logs')
+  mkdirSync(coldLogDir, { recursive: true })
+  writeFileSync(
+    join(coldLogDir, 'transcript.jsonl'),
+    JSON.stringify({ step_index: 8918, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'previous side question' }) + '\n',
+  )
+
+  const activeCfg = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M18', useAiCredits: true } }
+  const coldCfg = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M18', toolConfig: { mode: 'side' } } }
+  const sent = []
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 60000,
+    discover: async () => ({}),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListConversations') return { conversations: [] }
+      if (method === 'GetConversation') {
+        const cid = params?.conversationId
+        if (cid === activeId || cid === coldId) {
+          const e = new Error(`Antigravity GetConversation returned HTTP 404: not_found: conversation ${cid} not found: trajectory ${cid} has type CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION: trajectory is not a conversation`)
+          e.connectCode = 'not_found'
+          throw e
+        }
+        const e = new Error(`Antigravity GetConversation returned HTTP 404: not_found: conversation ${cid} not found`)
+        e.connectCode = 'not_found'
+        throw e
+      }
+      return {}
+    },
+    call: async (_hub, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [activeId]: {
+              summary: 'Active side question',
+              trajectoryType: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+              lastModifiedTime: new Date().toISOString(),
+              stepCount: 4282,
+              lastUserInputStepIndex: 4280,
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (params.cascadeId === activeId && params.stepOffset === 4280) {
+          if (params.trajectoryVerbosity === 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI') {
+            return { steps: [{ userInput: { items: [{ text: 'hi' }], userAgentSpec: { name: 'side' } } }] }
+          }
+          if (params.trajectoryVerbosity === 'CLIENT_TRAJECTORY_VERBOSITY_DEBUG_UI') {
+            return { steps: [{ userInput: { items: [{ text: 'hi' }], userConfig: activeCfg, userAgentSpec: { name: 'side' } } }] }
+          }
+        }
+        if (params.cascadeId === coldId && params.stepOffset === 8918 && params.trajectoryVerbosity === 'CLIENT_TRAJECTORY_VERBOSITY_DEBUG_UI') {
+          return { steps: [{ userInput: { items: [{ text: 'cold' }], userConfig: coldCfg } }] }
+        }
+        return { steps: [] }
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sent.push(params)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await waitUntil('side-question runtime connected', () => node.peer, 2000)
+
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + activeId, text: 'follow up active' })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].cascadeId, activeId)
+  assert.deepEqual(sent[0].cascadeConfig, activeCfg)
+  assert.deepEqual(sent[0].customAgentSpec, { name: 'side' })
+
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + coldId, text: 'follow up cold' })
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].cascadeId, coldId)
+  assert.deepEqual(sent[1].cascadeConfig, coldCfg)
+
+  await assert.rejects(
+    () => node.peer.call('session.send', { session_id: 'desktop-agy-' + goneId, text: 'should fail' }),
+    err => err?.code === 'not_found',
+  )
+
+  const vSide = await node.peer.call('session.verify', { session_id: 'desktop-agy-' + activeId })
+  assert.deepEqual(vSide, { active: true, session_id: 'desktop-agy-' + activeId })
+  const vGone = await node.peer.call('session.verify', { session_id: 'desktop-agy-' + goneId })
+  assert.deepEqual(vGone, { active: false })
+})

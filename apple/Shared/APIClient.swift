@@ -3826,6 +3826,9 @@ nonisolated struct APIClient: Sendable {
                               body: ["answers": answers])
     }
 
+    /// `opState`, with a word for "no such op": a check that got no answer throws, and only that.
+    func opRecord(_ id: UUID) async throws -> String { try await opState(id) ?? "none" }
+
     /// What the hub recorded for an op (`GET /api/v1/ops/{id}`): pending / done / failed / unknown; nil when it has no
     /// such op (an older hub, or one past its 30 days).
     func opState(_ id: UUID) async throws -> String? {

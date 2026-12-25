@@ -26,7 +26,7 @@ func TestDesktopSessionsTakeTheNewestCopyWithoutOtherWord(t *testing.T) {
 	)
 	at := time.Now()
 	entry := func(transcript string, age time.Duration, prior ...string) desktopEntryFile {
-		return desktopEntryFile{Entry: ClaudeDesktopEntry{Transcript: transcript, Local: "local_s", Prior: prior}, Mtime: at.Add(-age)}
+		return desktopEntryFile{Entry: claudeDesktopEntry{Transcript: transcript, Local: "local_s", Prior: prior}, Mtime: at.Add(-age)}
 	}
 	for _, tc := range []struct {
 		name string
@@ -51,7 +51,7 @@ func TestDesktopSessionsTakeTheNewestCopyWithoutOtherWord(t *testing.T) {
 		}
 	}
 	// Entries with no id of the app's are sessions of their own.
-	s := desktopSessions([]desktopEntryFile{{Entry: ClaudeDesktopEntry{Transcript: a}, Path: "x"}, {Entry: ClaudeDesktopEntry{Transcript: b}, Path: "y"}})
+	s := desktopSessions([]desktopEntryFile{{Entry: claudeDesktopEntry{Transcript: a}, Path: "x"}, {Entry: claudeDesktopEntry{Transcript: b}, Path: "y"}})
 	if len(s) != 2 {
 		t.Fatalf("entries without an id: %d sessions", len(s))
 	}

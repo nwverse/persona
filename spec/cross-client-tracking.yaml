@@ -1,5 +1,39 @@
 schema_version: 1
 items:
+  - id: orca-bot-rows
+    title: Say on a bot's row what it is doing and needs, and open its own chat
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `bot` of a personal Agent's row as the server sends it (docs/protocol/protocol.md, "An Orca bot's row"). Never work out a status or a count.
+      - Say on the row what matters now, the newest question first.
+      - Open `machineId` and `sessionId` as that computer's ordinary Agent chat. Without a `sessionId`, open the row's own messages as before.
+    impact: People see which of their bots works, waits for them or cannot be reached, and answer it in its own chat, with its approvals, questions, stop, model and images.
+    rollout: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
+    clients:
+      server:
+        status: shipped
+        note: Rows are made from the roster the manager read last, so a list asks no computer.
+      web:
+        status: shipped
+        note: The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
+      ios:
+        status: gap
+        note: "In work: #41199."
+      android:
+        status: shipped
+        note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+      harmony:
+        status: gap
+        note: Lists the rows and opens their own messages; reads none of `bot`.
+    exit_bar: Every client says the status, shows the newest question and opens the bot's own chat.
+    evidence:
+      issues: [41188]
+      paths:
+        - server/internal/agents/bot_row.go
+        - server/internal/extmgr/orcabots_rows.go
+        - server/internal/node/agentexec/termhost/orcahost/roster.go
+        - spec/fixtures/agent-bots/rows.json
   - id: rewind-any-point
     title: Rewind a Persona conversation to any turn or reply
     priority: P2

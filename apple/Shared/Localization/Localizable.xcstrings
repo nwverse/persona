@@ -36972,19 +36972,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },
@@ -37429,19 +37429,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },
@@ -62446,19 +62446,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },

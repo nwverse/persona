@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 )
 
 // refreshCodexAppHistoryCtx is refreshCodexAppHistory (codex_apphistory.go) with the history database read
@@ -41,7 +42,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if db != "" {
 		history = fileStamp(db) + fileStamp(db+"-wal")
 		if t.includeRunning {
-			history = traexHistoryStamp(db, t.ID, history)
+			history = traex.HistoryStamp(db, t.ID, history, querySQLite)
 		}
 	}
 	if mark.Version == codexhistory.Version && mark.Updated == t.UpdatedAtMs && mark.History == history && mark.Size == size && (!t.Paginated || mark.Lineage == t.RolloutPath) {

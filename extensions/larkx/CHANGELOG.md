@@ -1,5 +1,19 @@
 # larkx changelog
 
+## 0.10.2 - 2026-12-25
+
+- Catch up on what came in while disconnected instead of only the newest message of each chat (#41600). The feed sync kept the newest message of every chat before it looked for gaps, and the newest kept position is what tells a gap, so only that one message came in and the ones before it were lost for good, also in chats heard from before. Gaps are now closed first, and a chat whose gap could not be fetched keeps it for the next connection.
+- Close the gap of every chat the feed shows behind, up to 100 per connection with direct chats first, instead of the 30 newest unread ones. Muted groups heard from before are included, so a mention there is not missed.
+
+## 0.10.1 - 2026-12-25
+
+- Include the indexed topic lookup and guarded inbox settlement from 0.9.8 in the visitor release.
+
+## 0.10.0 - 2026-12-25
+
+- Add optional plain direct messages, scoped group mentions and silent topic filtering for allowlisted guests. Update the hub before enabling the new triggers.
+- Require an explicit prefix or a real mention and a verified same-chat chain for direct-message quotes, even when ordinary direct messages are enabled. Keep replies under the visitor's message and suppress them if the owner has already replied in the same chain.
+
 ## 0.9.8 - 2026-12-25
 
 - Optimize `Store.topic_messages` to use the existing `messages_topic (chat, root)` and `messages(id)` indexes instead of scanning every message in a chat via `messages_chat`, eliminating multi-minute `connector.inbox.settle` timeouts and sustained worker-thread CPU/read-syscall storms on large chats with many topics.

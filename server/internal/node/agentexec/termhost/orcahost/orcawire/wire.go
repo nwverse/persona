@@ -5,7 +5,11 @@
 //persona:layer contract
 package orcawire
 
-import "time"
+import (
+	"bytes"
+	"fmt"
+	"time"
+)
 
 // SessionID is a Persona session id on the wire.
 type SessionID string
@@ -13,14 +17,71 @@ type SessionID string
 // SpaceID is a worktree/space id on the wire.
 type SpaceID string
 
+// CapOffer says whether a session row withdraws one of the capabilities the Orca bridge declared in runtime.hello.
+// It is a closed two-state wire enum: the zero value (CapOfferInherit) omits the JSON field so the runtime's declared
+// capability stands, and CapNotOffered writes an explicit JSON false so the node takes that action away from this row.
+type CapOffer uint8
+
+const (
+	CapOfferInherit CapOffer = iota
+	CapNotOffered
+)
+
+// Valid reports whether c is a defined CapOffer state.
+func (c CapOffer) Valid() bool {
+	return c == CapOfferInherit || c == CapNotOffered
+}
+
+// String returns the human-readable name of c.
+func (c CapOffer) String() string {
+	switch c {
+	case CapOfferInherit:
+		return "inherit"
+	case CapNotOffered:
+		return "not_offered"
+	default:
+		return fmt.Sprintf("CapOffer(%d)", c)
+	}
+}
+
+// MarshalJSON writes false for CapNotOffered and null for CapOfferInherit (struct fields with omitzero omit the zero
+// value on the wire). Undefined values fail closed instead of emitting an unexpected boolean.
+func (c CapOffer) MarshalJSON() ([]byte, error) {
+	switch c {
+	case CapOfferInherit:
+		return []byte("null"), nil
+	case CapNotOffered:
+		return []byte("false"), nil
+	default:
+		return nil, fmt.Errorf("orcawire: invalid CapOffer %d", c)
+	}
+}
+
+// UnmarshalJSON decodes JSON null as CapOfferInherit and JSON false as CapNotOffered.
+func (c *CapOffer) UnmarshalJSON(data []byte) error {
+	switch string(bytes.TrimSpace(data)) {
+	case "null":
+		*c = CapOfferInherit
+		return nil
+	case "false":
+		*c = CapNotOffered
+		return nil
+	default:
+		return fmt.Errorf("orcawire: invalid CapOffer JSON %s", string(data))
+	}
+}
+
 // SessionCaps are a session row's capabilities object. Open chats carry only rewind (and, for another provider,
-// permission_modes); a chat closed in Orca carries the three explicit false flags the book row lists. Modes/Model are
-// pointers so a nil field is absent while an explicit false is still written.
+// permission_modes); a chat closed in Orca or on an Orca without queue actions withdraws them with CapNotOffered,
+// which writes an explicit JSON false while CapOfferInherit leaves the field absent on the wire.
 type SessionCaps struct {
-	Model           *bool    `json:"model,omitempty"`
-	Modes           *bool    `json:"modes,omitempty"`
+	Model           CapOffer `json:"model,omitzero"`
+	Modes           CapOffer `json:"modes,omitzero"`
 	PermissionModes []string `json:"permission_modes,omitempty"`
+	QueueEdit       CapOffer `json:"queue_edit,omitzero"`
+	QueueSendNow    CapOffer `json:"queue_send_now,omitzero"`
 	Rewind          bool     `json:"rewind"`
+	RewindCode      bool     `json:"rewind_code,omitempty"` // a rewind can put the files back too
 }
 
 // SessionRow is one runtime.sessions row the bridge pushes. Its JSON tags and presence match the historical untyped
@@ -41,9 +102,11 @@ type SessionRow struct {
 	Model               string       `json:"model,omitempty"`
 	ParentSpaceID       SpaceID      `json:"parent_space_id,omitempty"`
 	PermissionMode      string       `json:"permission_mode,omitempty"`
+	Queued              []string     `json:"queued,omitempty"`
 	Rev                 int64        `json:"rev"`
 	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
 	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
+	RuntimeReadAt       time.Time    `json:"runtime_read_at,omitzero"`
 	SessionID           SessionID    `json:"session_id"`
 	SpaceID             SpaceID      `json:"space_id"`
 	SpaceName           string       `json:"space_name"`
@@ -93,6 +156,7 @@ type BotQuestion struct {
 	Bot     string     `json:"bot"`
 	Attempt int        `json:"attempt,omitempty"`
 	Done    bool       `json:"done,omitempty"`
+	Reached bool       `json:"reached,omitempty"` // settled as the bot has the owner's answer, not handed back or expired
 	Failed  string     `json:"failed,omitempty"`
 	Answer  *BotAnswer `json:"answer,omitempty"`
 }

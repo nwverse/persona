@@ -1098,7 +1098,8 @@ var notFoundKeys = map[string]string{
 // running, turned the request down, may or may not have done it, or no longer has the chat; a chat it closed takes no
 // mode change; a permission mode the chat's provider does not take; an Orca that cannot rename chats; a chat Orca can't
 // open for that provider on the computer, its chat runtime not installed there or for a reason in Orca's words, naming
-// the provider (data program, node/orcabridge_start.go orcaStartErr, #17684).
+// the provider (data program, node/orcabridge_start.go orcaStartErr, #17684); a waiting message that cannot be changed
+// any more, the queue being another than the app showed or the message with the agent already (#41192).
 var bridgeReasonKeys = map[string]string{
 	"orca_away":                 "rpc-errors.orca_away",
 	"orca_away_page":            "rpc-errors.orca_away_page", // an inline visual asked for meanwhile (#41194)
@@ -1114,6 +1115,14 @@ var bridgeReasonKeys = map[string]string{
 	"orca_chat_runtime_missing": "rpc-errors.orca_chat_runtime_missing",
 	"orca_chat_unavailable":     "rpc-errors.orca_chat_unavailable",
 	"orca_unsupported":          "rpc-errors.orca_unsupported", // a call the bridge does not take (#17057)
+	"orca_queue_changed":        "rpc-errors.orca_queue_changed",
+	"orca_queue_taken":          "rpc-errors.orca_queue_taken",
+	// a rewind with the files (#41193): refused with nothing changed, or done without them
+	"orca_rewind_no_checkpoint": "rpc-errors.orca_rewind_no_checkpoint",
+	"orca_rewind_not_git":       "rpc-errors.orca_rewind_not_git",
+	"orca_rewind_folder_busy":   "rpc-errors.orca_rewind_folder_busy",
+	"orca_rewind_files_failed":  "rpc-errors.orca_rewind_files_failed",
+	"orca_rewind_files_partly":  "rpc-errors.orca_rewind_files_partly",
 }
 
 // openElsewhereKeys word the node's open_elsewhere refusal by where the session is open (node/openelsewhere.go
