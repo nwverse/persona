@@ -146,6 +146,24 @@ struct FewerRepeatReadsTests {
         #expect(reads() == 5, "another hub")
     }
 
+    /// Voice told to ask again (after the calls setup, a setting) does not get the shared list's old copy.
+    @Test func voiceToldToAskAgainReadsTheListAgain() async {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions", json: #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#)
+        hub.on("GET", "/api/v1/extensions/voice/info", json: #"{"protocol":2,"features":["target"]}"#)
+        var api = hub.client
+        api.extensionsAPI = true
+        let cache = ExtensionListCache(revision: { 0 })
+        let support = VoiceSupport(list: { try await cache.plugins($0) }, forgetList: { cache.forget(group: $0) })
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        await support.refresh(group: "", api: api, now: now, platform: .phone)
+        await support.refresh(group: "", api: api, now: now.addingTimeInterval(61), platform: .phone)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 1, "voice's own minute is up, the shared copy is not")
+        support.forget(group: "")
+        await support.refresh(group: "", api: api, now: now.addingTimeInterval(62), platform: .phone)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 2)
+    }
+
     @Test func theTopBarReadsALaunchersModelsOnceInTwoMinutesAndAfterSettingsChange() async throws {
         let box = MachineRef(id: "box")
         let path = "/api/v1/machines/box/launchers/team/models"

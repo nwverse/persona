@@ -499,6 +499,9 @@ extension APIClient {
                          body: (any Encodable)? = nil, timeout: TimeInterval = 30) async throws -> HubExtensionDetail {
         let data = try await request(method, path, query: query, body: body, timeout: timeout,
                                      extraHeaders: extensionUIHeaders)
+        // A change this phone made to an extension (a switch, its settings, a secret): the copies of what the extensions
+        // declare and list are read again (#41159). The hub pushes none of these.
+        if method != "GET" { ExtensionDeclarations.changed() }
         return try JSON.decoder.decode(HubExtensionDetail.self, from: data)
     }
 
@@ -519,9 +522,7 @@ extension APIClient {
     func setExtension(_ id: String, enabled: Bool, cascade: Bool = false) async throws -> HubExtensionDetail {
         var body = ["enabled": enabled]
         if cascade { body["cascade"] = true }
-        let detail = try await extensionDetail("PUT", extensionPath("/\(id)/-/enabled"), body: body)
-        ExtensionDeclarations.changed() // the hub pushes no switch (#41159)
-        return detail
+        return try await extensionDetail("PUT", extensionPath("/\(id)/-/enabled"), body: body)
     }
 
     func setExtension(_ id: String, config: [String: JSONValue], preserveEntries: Bool = false) async throws -> HubExtensionDetail {

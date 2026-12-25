@@ -68,4 +68,10 @@ import Foundation
         copies[key] = (stamp, list)
         return list
     }
+
+    /// Drops the copies of `group` (nil: all), for a reader that was told to ask again (`VoiceSupport.forget`).
+    func forget(group: String?) {
+        guard let group else { copies = [:]; return }
+        copies = copies.filter { !$0.key.hasPrefix(group + "|") }
+    }
 }
