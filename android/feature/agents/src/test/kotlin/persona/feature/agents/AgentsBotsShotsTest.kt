@@ -11,9 +11,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -100,9 +105,10 @@ class AgentsBotsShotsTest {
         File(out, "$name-${style.name.lowercase()}-${if (dark) "dark" else "light"}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun everyLook(name: String) {
+    private fun everyLook(name: String, ready: () -> Boolean = { true }) {
         for (next in AppStyle.entries) for (night in listOf(false, true)) {
             rule.runOnIdle { style = next; dark = night }
+            rule.waitUntil(5_000, ready)
             save(name)
         }
     }
@@ -161,9 +167,11 @@ class AgentsBotsShotsTest {
         }
         rule.waitUntil(5_000) { model.page.value.loaded }
         rule.runOnIdle { model.openBot(bots.first(), null) }
-        everyLook("bots-wide-merged")
+        // Each style draws the chat anew; without this the first picture had its placeholder.
+        val chatShown = { rule.onAllNodesWithText("Compare the two papers", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        everyLook("bots-wide-merged", chatShown)
         rule.runOnIdle { merged = false }
-        everyLook("bots-wide-list")
+        everyLook("bots-wide-list", chatShown)
     }
 
     @Test @Config(qualifiers = "en-w400dp-h1300dp-xhdpi") fun twelveBots() {
@@ -171,6 +179,16 @@ class AgentsBotsShotsTest {
         mount(names.mapIndexed { index, name -> bot(name, agent = listOf("claude", "codex", "grok", "gemini")[index % 4],
             preview = "Finished run ${index + 1}", activeAt = now.minus(Duration.ofMinutes(7L * index + 1))) })
         everyLook("bots-twelve")
+    }
+
+    /** What a tap says of a bot whose chat no list has. The words go by themselves, so in one look alone. */
+    @Test fun noChatToOpen() {
+        mount(listOf(bot("mybot", preview = "All green", activeAt = now.minus(Duration.ofMinutes(5))),
+            bot("Garden", purpose = "Waters the plants", session = null, activeAt = now.minus(Duration.ofHours(3)))))
+        rule.onNodeWithContentDescription("Garden, ", substring = true).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("The chat with Garden isn't open on Laptop").assertIsDisplayed()
+        save("bots-no-chat")
     }
 
     @Test @Config(qualifiers = "zh-rCN-w400dp-h1000dp-xhdpi") fun chinese() { mount(botsInEveryState(now)); save("bots-zh") }
