@@ -259,7 +259,9 @@ extension AppModel {
 
         if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) {
             chat(key).pending[i].switchDispatched = true
-            saveOutbox()
+            chat(key).pending[i].dispatched = true
+            writeOutbox() // before the request leaves, as `pendingDelivery` does
+            await CacheWrites.drain()
         }
 
         let socket = socket(key.group)
