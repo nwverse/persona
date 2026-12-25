@@ -238,8 +238,6 @@ func (s *Service) preflightUserCheckFeedbackPipelineRequest(ctx context.Context,
 	return rolepipeline.PreflightUserCheckFeedbackRequest(ctx, s.rolePipelineManagerHost(), t.ID, note, requestKey, now)
 }
 
-type rolePipelineReportOutcome = rolepipeline.ReportOutcome
-
 type rolePipelineReviewCommit = rolepipeline.ReviewCommit
 
 func (s *Service) applyRolePipelineReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {

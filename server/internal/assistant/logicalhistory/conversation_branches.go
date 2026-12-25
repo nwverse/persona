@@ -269,13 +269,20 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	}
 
 	// Snapshot the active branch tail BEFORE mutating on the node.
-	shown, history, whole := s.readBack(ctx, machine, sid, logicalConv, func(items []proto.Item) bool {
+	shown, history, whole := s.readBack(ctx, machine, sid, logicalConv, func(items []proto.Item, _ bool) bool {
 		at := locateRewindTargetIndex(items, req)
 		return at >= 0 && lineStart(items, at) > 0 // and what it goes on after
 	})
 	kept := rewoundBranch{machine: machine, sid: sid, req: req, history: history, assistant: isAssistant, whole: whole, before: s.lastBeforeSegment(ctx, logicalConv)}
 	if at := locateRewindTargetIndex(shown, req); at >= 0 && kept.cutAt(shown, at) {
 		if err := s.keepPending(ctx, &kept); err != nil {
+			return nil, err
+		}
+	}
+
+	if isAssistant {
+		if err := s.noteRewind(ctx, machine, sid, shown); err != nil {
+			_ = s.deletePendingBranch(ctx, kept.id)
 			return nil, err
 		}
 	}
@@ -296,6 +303,11 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	}
 	report, out := readCutReport(out, logicalConv)
 	s.settleBranch(ctx, &kept, shown, report)
+	if isAssistant && report.Cut != nil { // one that came in between is in neither
+		if err := s.noteRewind(ctx, machine, sid, report.Cut.Items); err != nil {
+			s.host.Logf("what a rewind of %s took out: %v", textfmt.Short(sid), err)
+		}
+	}
 	s.host.HistoryRewound(machine, sid)
 	if logicalConv != nil {
 		if active, ok := logicalConv.Active(); ok {
@@ -637,9 +649,10 @@ func attachBranchReplyFields(raw json.RawMessage, branchID proto.BranchID, group
 	return merged
 }
 
-// readBack reads the conversation's items from the end back until there are enough, or as many as a snapshot may take. whole says
+// readBack reads the conversation's items from the end back until there are enough (told whether the page it just read lacks some), or
+// as many as a snapshot may take. whole says
 // that the first of them is the conversation's first; it is not after an error, which leaves none.
-func (c *Component) readBack(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, enough func([]proto.Item) bool) (items []proto.Item, history string, whole bool) {
+func (c *Component) readBack(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, enough func(items []proto.Item, partial bool) bool) (items []proto.Item, history string, whole bool) {
 	snapCtx := histguard.WithLiveRead(context.WithValue(ctx, branchSnapshotReadKey{}, true))
 	var combined []proto.Item
 	var beforeSeq *int
@@ -687,7 +700,7 @@ func (c *Component) readBack(ctx context.Context, machine, sid string, logicalCo
 			combined = append(slices.Clone(page.Items), combined...)
 		}
 		hasMore := page.HasMore != nil && *page.HasMore
-		if enough(combined) || !hasMore {
+		if enough(combined, page.Partial) || !hasMore {
 			return combined, history, !hasMore
 		}
 		if len(page.Items) == 0 {

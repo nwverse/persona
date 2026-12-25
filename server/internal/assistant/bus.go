@@ -147,7 +147,6 @@ func (s *Service) viewsComp() *views.Component {
 var (
 	decodeBody      = reqbody.Decode
 	decodeLargeBody = reqbody.DecodeLarge
-	newRelayedBody  = reqbody.NewRelayed
 	writeBodyErr    = reqbody.WriteErr
 )
 

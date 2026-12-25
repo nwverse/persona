@@ -1,8 +1,11 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"maps"
 	"slices"
@@ -394,12 +397,8 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 		var e prompts.SuperviseEntry
 		var ok, retry bool
-		if g.Kind == sigAdmissionWait {
-			e, ok, retry = s.admissionWaitDigestEntry(ctx, g, web)
-		} else if g.matterWake() || g.BgJob != nil {
+		if g.Kind == sigAdmissionWait || g.matterWake() || g.BgJob != nil || g.todoV2Wake() {
 			e, ok, retry = s.digestEntryForCurrentSignal(ctx, g, web)
-		} else if g.todoV2Wake() {
-			e, ok, retry = s.todoV2WakeDigestEntry(ctx, g, web)
 		} else {
 			if g.Kind == sigCardlessWait && s.cardlessDigestShouldRetry(g) {
 				return msg, false, true, false
@@ -731,4 +730,61 @@ func (s *Service) queuedDigestSignals(to string) []superviseSignal {
 		return legacy
 	}
 	return nil
+}
+
+// noteToldSignals keeps what supervision message msg told conversation to, for a rewind that takes it out (raiseRewound). Nobody's words
+// are kept: they may be what the model refused.
+func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, signals []superviseSignal) {
+	told := map[string]json.RawMessage{}
+	for _, g := range signals {
+		g.Detail, g.Ask, g.DriftCheck, g.ExternalSource, g.BreakerNote, g.TaskResultID = "", "", "", "", "", ""
+		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound = nil, nil, nil, nil, nil, time.Time{}
+		if in := g.Inbox; in != nil {
+			g.Inbox = &prompts.SuperviseInbox{Item: in.Item, URL: in.URL, ToAgent: in.ToAgent, AfterAcceptance: in.AfterAcceptance, PRs: in.PRs}
+		}
+		g.PendingPredecessors = []string{""} // one that takes its place when it is raised again may have the same words
+		told[g.id()], _ = json.Marshal(g)
+	}
+	s.logicalHistory().NoteTold(ctx, to, relayMsgID(to, msg), cmp.Or(msg.TriedAt, msg.At), told)
+}
+
+// raiseRewound raises signal raw again: a rewind took out the message that told it to conversation to. While one of its task and kind
+// waits, it says false and is asked again: by then that one was told, or was held back as told before. digestMu is held.
+func (s *Service) raiseRewound(ctx context.Context, to string, raw json.RawMessage, told time.Time) bool {
+	var g superviseSignal
+	if err := json.Unmarshal(raw, &g); err != nil || !s.supervisionAllowed(ctx, g) {
+		return true
+	}
+	s.restoreSupervisePending(ctx)
+	waits := slices.ContainsFunc(s.queuedDigestSignals(to), func(q superviseSignal) bool { return q.id() == g.id() })
+	b := &s.supervise
+	b.mu.Lock()
+	_, pending := b.pending[g.id()]
+	if waits = waits || pending; !waits {
+		b.forgetToldLocked(g)
+	}
+	b.mu.Unlock()
+	g.Rewound = told
+	return !waits && s.signalReplacing(nil, g)
+}
+
+// rewoundEntry is a signal whose message was rewound away, while it stands: the task's title, the signal and the link.
+func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	switch t, _ := s.todoNow(g.Todo); g.Kind {
+	case sigReport, sigIdle, sigUnjudged, sigInterrupted, sigStalled, sigStarted, sigRecovered, sigCheck, sigInbox, sigOwnerWords, sigParkDecided, sigPRMerged:
+		// The task's state does not say whether these were seen to; a review or a message to its Agent since does.
+		if v := t.Supervision; v != nil && v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+	}
+	g.Rewound, g.queuedCopy = time.Time{}, true
+	e, ok, retry := s.digestEntryRecheck(ctx, g, web, true)
+	return prompts.SuperviseEntry{ID: e.ID, Title: e.Title, Kind: e.Kind, Report: e.Report, Link: e.Link, Rewound: true}, ok, retry
+}
+
+// tellRewound leaves sender a quiet notice that its message was rewound away in conversation to.
+func (s *Service) tellRewound(ctx context.Context, sender, to, id string, sent time.Time) bool {
+	_, kept := s.keepRelayLater(sender, relayMsg{From: to, FromTitle: s.originDisplayName(ctx, s.settings(ctx), to), Tool: cardRelayRefusal, OnceID: "rewound:" + id, At: time.Now().UTC(),
+		Text: i18n.T(s.lang(ctx), "assistant-conversations.relay_rewound", i18n.Args{"time": sent.In(s.location(ctx)).Format("01-02 15:04")})})
+	return kept || s.conversationAvailable(ctx, "", sender) != nil
 }

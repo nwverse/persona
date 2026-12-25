@@ -510,7 +510,6 @@ var (
 	limitLookAgain                 = limitwait.LimitLookAgain
 	limitContinueAt                = limitwait.LimitContinueAt
 	providerRecoveryEligible       = limitwait.ProviderRecoveryEligible
-	providerRecoveryAt             = limitwait.ProviderRecoveryAt
 )
 
 const (

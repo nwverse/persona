@@ -237,6 +237,7 @@ type superviseSignal struct {
 	batchTo      string
 	batchUntil   time.Time
 	stalledShell string              // current stall identity, recomputed at final screening only
+	Rewound      time.Time           `json:"rewound,omitzero"` // when it was told in a message a rewind took out: it is told once more, without the words (rewoundEntry)
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
 	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
@@ -1254,7 +1255,7 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 		return false
 	}
 	b := &s.supervise
-	if turnSignalKind(g) && !g.Handoff && s.turnSignalled(g) {
+	if turnSignalKind(g) && !g.Handoff && g.Rewound.IsZero() && s.turnSignalled(g) {
 		// How its turn ended was told already, by this manager or by the one before a restart (task_turns.go).
 		b.mu.Lock()
 		b.init()
@@ -1784,6 +1785,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 // conversation left waiting to the main conversation's follow-up (handOverUnreviewed), and lets go of a hold on the
 // main conversation's pushes that outlived superviseHoldMax.
 func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
+	s.logicalHistory().SettleRewinds(ctx)
 	s.syncAutoSupervision(ctx) // a switch left off, also across a restart, empties what automatic supervision holds
 	s.sweepAcceptanceRechecks(ctx)
 	s.watchOutboundCommitments(ctx, now)

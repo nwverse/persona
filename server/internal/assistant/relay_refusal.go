@@ -30,9 +30,8 @@ const (
 )
 
 var (
-	relayBusyCodes         = supervisequeue.RelayBusyCodes
-	relayAdapterSetupCodes = supervisequeue.RelayAdapterSetupCodes
-	relaySetupCodes        = supervisequeue.RelaySetupCodes
+	relayBusyCodes  = supervisequeue.RelayBusyCodes
+	relaySetupCodes = supervisequeue.RelaySetupCodes
 )
 
 func relayFailureOf(err error) relayFailure {

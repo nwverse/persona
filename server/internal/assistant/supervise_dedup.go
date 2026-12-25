@@ -257,6 +257,10 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		} else if owned {
 			continue
 		}
+		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone
+			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
+			continue
+		}
 		key, hash := digestFingerprint(entry, signals[i])
 		current, undelivered := pending[signals[i].id()]
 		seen, ok := next[key]
