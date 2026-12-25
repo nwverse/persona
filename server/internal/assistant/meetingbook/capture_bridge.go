@@ -17,7 +17,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -104,9 +103,8 @@ func (e *CaptureBridgeError) Unwrap() error {
 	return nil
 }
 
-// CapturePort is the capture contract the bridge implements. Naming the alias
-// here lets extension wiring stay independent of the recording package path.
-type CapturePort = recordinghost.Capture
+// CapturePort is the capture contract the bridge implements.
+type CapturePort = recordingwire.Capture
 
 // CaptureBridgePort is the capture contract plus the reverse-dispatch entry
 // points the extension calls back into. The concrete optional-capability

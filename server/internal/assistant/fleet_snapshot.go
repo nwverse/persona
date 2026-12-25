@@ -51,6 +51,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 				r.mu.Lock()
 				if !r.got {
 					r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
+					r.rev.Add(1)
 				}
 				r.mu.Unlock()
 			}
@@ -70,6 +71,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 		next, tagChanged := fleetinventory.SeedSessionViews(views, r.sessions, partial)
 		r.sessions, r.seedComplete = next, !partial // #29441
 		r.unknownTags.MarkAll(tagChanged)
+		r.rev.Add(1)
 	}
 	if !fleetinventory.SeedTagRefreshDeferred(ctx) {
 		refresh = r.unknownTags.Pending(r.got || r.seedComplete)
@@ -97,6 +99,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	oldWork, oldOn, oldLinks, oldQuiet, oldMarks, oldCompleted, oldOrigins := r.work, r.workOn, r.links, r.quiet, r.marks, r.completed, r.originWork
 	oldProfile, oldInbox, oldReady := r.profile, r.inbox, r.got && !r.stalePartial
 	r.stalePartial = snap.Partial
+	r.rev.Add(1)
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
 	if !snap.Partial || !r.got && len(r.sessions) == 0 {

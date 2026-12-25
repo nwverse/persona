@@ -79,46 +79,18 @@ func (s *Service) viewsComp() *views.Component {
 		LastTurnAPIError: func(ctx context.Context, machine string, sid string) string {
 			return s.schedule().LastTurnAPIError(ctx, machine, sid)
 		},
-		LoadHighlightItemMeta:    s.loadHighlightItemMeta,
-		MainChat:                 s.mainChat,
-		ModelPaused:              modelPaused,
-		OpenTaskPlansForSession:  s.openTaskPlansForSession,
-		OutwardReader:            s.outwardReader,
-		OwnerInterjects:          s.ownerInterjects,
-		OwnerWordsProgress:       s.ownerWordsProgress,
-		PageRoutineAccessChanged: s.pageRoutineAccessChanged,
-		ArmPageRoutine: func(ctx context.Context, id string, routineID string, now time.Time) {
-			s.pageRoutine().Arm(ctx, id, routineID, now)
-		},
-		BusyTaskRun: func(ctx context.Context, id string, err error) (proto.Session, bool) {
-			return s.pageRoutine().BusyRun(ctx, id, err)
-		},
-		PageRoutineDeleted: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Deleted(ctx, id, routineID)
-		},
-		PageRoutineGrant: s.pageRoutineGrant,
-		PageRoutineOf: func(ctx context.Context, machine string, session string) (string, string, bool, error) {
-			return s.pageRoutine().Of(ctx, machine, session)
-		},
-		PageRoutineRemoved: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Removed(ctx, id, routineID)
-		},
-		PageRoutineRestored: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Restored(ctx, id, routineID)
-		},
-		PageRoutineRule: func(ctx context.Context, id string, l i18n.Lang) string {
-			return s.pageRoutine().Rule(ctx, id, l)
-		},
-		PageRoutineTimes: func(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
-			return s.pageRoutine().Times(ctx, id)
-		},
+		LoadHighlightItemMeta:         s.loadHighlightItemMeta,
+		MainChat:                      s.mainChat,
+		ModelPaused:                   modelPaused,
+		OpenTaskPlansForSession:       s.openTaskPlansForSession,
+		OutwardReader:                 s.outwardReader,
+		OwnerInterjects:               s.ownerInterjects,
+		OwnerWordsProgress:            s.ownerWordsProgress,
+		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
 		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PushPageAlert:                 s.pushPageAlert,
 		ReadTimelineImportanceItems:   s.readTimelineImportanceItems,
 		RedactedNotice:                s.redactedNotice,
-		RoutineConversation: func(ctx context.Context, machine string, session string) (bool, error) {
-			return s.pageRoutine().RoutineConversation(ctx, machine, session)
-		},
 		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
 			return s.schedule().RunTaskNow(ctx, id, now)
 		},

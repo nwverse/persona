@@ -73,6 +73,7 @@ func (h *Hub) forgetManagerState(id string) {
 	s.mu.Lock()
 	delete(s.by, id)
 	s.mu.Unlock()
+	h.clearModuleHold(id, false)
 	h.takeTodoReport(id, &assistantwire.TodoReport{})
 	h.ext.reportsMu.Lock()
 	delete(h.ext.reports, id)

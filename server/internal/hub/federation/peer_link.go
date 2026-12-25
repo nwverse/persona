@@ -71,15 +71,15 @@ type peerStreamOpen struct {
 	ID string `json:"id"` // the stream on the link's multiplexer: the opening side's letter, a counter, a random suffix
 }
 
-// linkMeshHolder is the minimal back-reference a link needs for the
-// duplicate-close check. Both *Peer and the root *Hub adapter satisfy it.
-type linkMeshHolder interface {
-	PeerMesh() *Mesh
+// linkOwner is the minimal back-reference a link needs for stream naming and
+// duplicate-close checks. Both *Peer and the root *Hub adapter satisfy it.
+type linkOwner interface {
+	IsInstalledLink(hubID string, l *Link) bool
 	HubID() string
 }
 
 type peerLink struct {
-	H          linkMeshHolder
+	H          linkOwner
 	HubID      string // the other hub
 	Dialer     string // the hub that dialed this link
 	Address    string // where it was dialed to, or (accepted) the masked source
@@ -108,11 +108,10 @@ type peerLink struct {
 type peerOut = *Record
 
 func (h *peer) peerHello() peerHello {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	epoch := (*ms.Epoch)
-	ms.Mu.Unlock()
-	g := h.Host.Group()
+	h.mu.Lock()
+	epoch := h.epoch
+	h.mu.Unlock()
+	g := h.groupState()
 	return peerHello{
 		HubID:    wireids.HubID(h.hubID()),
 		Name:     h.hubName(),
@@ -159,14 +158,9 @@ func (l *peerLink) writeLoop() {
 
 // close ends the link with a close frame saying why.
 func (l *peerLink) close(code websocket.StatusCode, reason string) {
-	if code == peerCloseDuplicate && l.H != nil {
-		ms := l.H.PeerMesh()
-		ms.Mu.Lock()
-		installed := (*ms.Links)[l.HubID] == l
-		ms.Mu.Unlock()
-		if installed { // startDialer compares the committed pairing before retiring this link.
-			return
-		}
+	if code == peerCloseDuplicate && l.H != nil && l.H.IsInstalledLink(l.HubID, l) {
+		// startDialer compares the committed pairing before retiring this link.
+		return
 	}
 	l.closeOnce.Do(func() {
 		l.Cancel(errors.New(reason))
@@ -208,14 +202,13 @@ func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, 
 	if dialer != h.hubID() {
 		l.TokenID = tokenID
 	}
-	ms := h.Mesh
-	ms.Mu.Lock()
-	(*ms.LinkSerial)++
-	l.Serial = (*ms.LinkSerial)
-	if (*ms.Ping)[0] > 0 {
-		l.Every, l.Timeout = (*ms.Ping)[0], (*ms.Ping)[1]
+	h.mu.Lock()
+	h.linkSerial++
+	l.Serial = h.linkSerial
+	if h.ping[0] > 0 {
+		l.Every, l.Timeout = h.ping[0], h.ping[1]
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	nc := websocket.NetConn(nctx, conn, websocket.MessageBinary)
 	l.RPC = rpc.New("p", nc)
 	l.RPC.TrackReplies = true
@@ -340,29 +333,28 @@ func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, 
 // registerLink checks the pairing again after hello, then keeps the preferred dialer and newest handshake.
 func (h *peer) registerLink(l *peerLink) error {
 	preferred := min(h.hubID(), l.HubID)
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if !(*ms.Running) {
-		ms.Mu.Unlock()
+	h.mu.Lock()
+	if !h.running {
+		h.mu.Unlock()
 		return errLinkStopping
 	}
 	if h.Host.DRSelfFenced() {
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		return ErrDRSelfFenced
 	}
-	l.Credential = cmp.Or(l.Credential, l.TokenID, (*ms.Peers)[l.HubID].CredentialID)
+	l.Credential = cmp.Or(l.Credential, l.TokenID, h.peers[l.HubID].CredentialID)
 	if !h.peerCredentialLocked(l.HubID, l.Credential) {
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		return errLinkUnpaired
 	}
-	old := (*ms.Links)[l.HubID]
+	old := h.links[l.HubID]
 	if old != nil && old.Ctx.Err() == nil && old.Credential == l.Credential &&
 		(old.Dialer == l.Dialer && old.Serial > l.Serial || old.Dialer != l.Dialer && l.Dialer != preferred) {
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		return errDuplicateLink
 	}
-	meshPut(&(*ms.Links), l.HubID, l)
-	ms.Mu.Unlock()
+	meshPut(&h.links, l.HubID, l)
+	h.mu.Unlock()
 	if old != nil {
 		old.close(peerCloseDuplicate, "replaced by another link between the two hubs")
 	}
@@ -370,40 +362,38 @@ func (h *peer) registerLink(l *peerLink) error {
 }
 
 func (h *peer) unregisterLink(l *peerLink) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	gone := (*ms.Links)[l.HubID] == l
+	h.mu.Lock()
+	gone := h.links[l.HubID] == l
 	if gone {
-		delete((*ms.Links), l.HubID)
+		delete(h.links, l.HubID)
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	l.Cancel(errors.New("link closed"))
 	if gone {
-		h.MeshTouch()
-		h.MeshRebuild()
+		h.meshTouch()
+		h.meshRebuild()
 	}
 }
 
 // linkUp sends a new link every record this hub holds, and has the picture worked out again.
 func (h *peer) linkUp(l *peerLink) {
 	self := h.hubID()
-	ms := h.Mesh
-	ms.Mu.Lock()
-	recs := make([]*Record, 0, len((*ms.Records)))
-	for id, r := range *ms.Records {
-		if r.HubID != self && time.Since((*ms.SeenAt)[id]) < meshRecordKeep {
+	h.mu.Lock()
+	recs := make([]*Record, 0, len(h.records))
+	for id, r := range h.records {
+		if r.HubID != self && time.Since(h.seenAt[id]) < meshRecordKeep {
 			recs = append(recs, r)
 		}
 	}
-	if p, ok := (*ms.Peers)[l.HubID]; ok && (*ms.Links)[l.HubID] == l {
-		if (*ms.Records)[l.HubID] != nil {
-			ms.reconcilePeerRecord(p)
+	if p, ok := h.peers[l.HubID]; ok && h.links[l.HubID] == l {
+		if h.records[l.HubID] != nil {
+			h.reconcilePeerRecordLocked(p)
 		} else if l.Info.Name != p.Name {
-			ms.queuePeerSeen(p, l.Info.Name, p.Endpoints)
+			h.queuePeerSeenLocked(p, l.Info.Name, p.Endpoints)
 		}
 	}
-	ms.Mu.Unlock()
-	h.MeshPublish(true) // the new neighbor, at once
+	h.mu.Unlock()
+	h.meshPublish(true) // the new neighbor, at once
 	for _, r := range recs {
 		l.sendRecord(r)
 	}
@@ -411,11 +401,10 @@ func (h *peer) linkUp(l *peerLink) {
 
 // peerLinkTo is the live link to a direct peer.
 func (h *peer) peerLinkTo(hubID string) *peerLink {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	if l := (*ms.Links)[hubID]; l != nil && l.Ctx.Err() == nil &&
-		((*ms.CommittedPeers) == nil || h.peerCredentialLocked(hubID, l.Credential)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if l := h.links[hubID]; l != nil && l.Ctx.Err() == nil &&
+		(h.committedPeers == nil || h.peerCredentialLocked(hubID, l.Credential)) {
 		return l
 	}
 	return nil
@@ -432,28 +421,25 @@ func (h *peer) nextLink(hubID string) *peerLink {
 
 // peerCredentialLocked requires the committed pairing even during a stale peerSaved callback.
 func (h *peer) peerCredentialLocked(id, credential string) bool {
-	ms := h.Mesh
-	p, paired := (*ms.Peers)[id]
-	return paired && ms.confirmedPairing(id, p.CredentialID) &&
+	p, paired := h.peers[id]
+	return paired && h.confirmedPairingLocked(id, p.CredentialID) &&
 		(p.CredentialID == "" || p.CredentialID == credential) && !h.isDeviceRevoked(credential)
 }
 
-func (ms *Mesh) confirmedPairing(id, credential string) bool {
-	current, found := (*ms.CommittedPeers)[id]
-	return (*ms.CommittedPeers) == nil || found && current == credential
+func (h *peer) confirmedPairingLocked(id, credential string) bool {
+	current, found := h.committedPeers[id]
+	return h.committedPeers == nil || found && current == credential
 }
 
 // activePeer checks both the socket instance and the credential generation.
 func (h *peer) activePeer(l *peerLink) bool {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return h.activePeerLocked(l)
 }
 
 func (h *peer) activePeerLocked(l *peerLink) bool {
-	ms := h.Mesh
-	return (*ms.Running) && (*ms.Links)[l.HubID] == l && l.Ctx.Err() == nil && h.peerCredentialLocked(l.HubID, l.Credential)
+	return h.running && h.links[l.HubID] == l && l.Ctx.Err() == nil && h.peerCredentialLocked(l.HubID, l.Credential)
 }
 
 func (h *peer) peerRequest(ctx context.Context, l *peerLink, method string, params json.RawMessage) (any, error) {
@@ -498,14 +484,13 @@ func (h *peer) peerRequest(ctx context.Context, l *peerLink, method string, para
 // Admit an unpair on the live socket, then finish by pairing generation. A
 // reconnect may replace the socket during the write without replacing the pairing.
 func (h *peer) unpairFromLink(l *peerLink) (func(), error) {
-	ms := h.Mesh
-	ms.Mu.Lock()
+	h.mu.Lock()
 	if !h.activePeerLocked(l) {
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		return nil, errLinkUnpaired
 	}
-	expected := (*ms.Peers)[l.HubID]
-	ms.Mu.Unlock()
+	expected := h.peers[l.HubID]
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	removed, err := h.dropPeerGeneration(ctx, expected)
@@ -525,34 +510,34 @@ func (h *peer) unpairFromLink(l *peerLink) (func(), error) {
 			return nil, nil
 		}
 	}
-	ms.Mu.Lock()
-	p, paired := (*ms.Peers)[l.HubID]
-	current := (*ms.Links)[l.HubID]
-	dialer := (*ms.Dialers)[l.HubID]
+	h.mu.Lock()
+	p, paired := h.peers[l.HubID]
+	current := h.links[l.HubID]
+	dialer := h.dialers[l.HubID]
 	if !paired || !samePairing(p, expected) || current != nil && current.Credential != expected.CredentialID ||
 		dialer != nil && dialer.credential != expected.CredentialID {
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		return nil, nil // a new pairing was published during the database write
 	}
-	delete((*ms.Peers), l.HubID)
-	delete((*ms.CommittedPeers), l.HubID)
-	delete((*ms.DialErr), l.HubID)
-	delete((*ms.SeenPending), l.HubID)
-	delete((*ms.PeerReadRetry), l.HubID)
-	delete((*ms.Dialers), l.HubID)
-	delete((*ms.Links), l.HubID)
-	ms.Mu.Unlock()
-	h.MeshTouch()
-	h.MeshRebuild()
-	ms.Mu.Lock()
-	_, paired = (*ms.Peers)[l.HubID]
+	delete(h.peers, l.HubID)
+	delete(h.committedPeers, l.HubID)
+	delete(h.dialErr, l.HubID)
+	delete(h.seenPending, l.HubID)
+	delete(h.peerReadRetry, l.HubID)
+	delete(h.dialers, l.HubID)
+	delete(h.links, l.HubID)
+	h.mu.Unlock()
+	h.meshTouch()
+	h.meshRebuild()
+	h.mu.Lock()
+	_, paired = h.peers[l.HubID]
 	if !paired {
 		if v := h.Host.View(); v != nil && !v.Reachable(l.HubID) {
-			ms.forgetRecord(l.HubID)
+			h.forgetRecordLocked(l.HubID)
 		}
 	}
-	ms.Mu.Unlock()
-	h.MeshRebuild()
+	h.mu.Unlock()
+	h.meshRebuild()
 	h.leftGroup()
 	h.fleetRegroup()
 	h.logf("mesh: unpaired %q (%s)", expected.Name, l.HubID)
@@ -571,20 +556,19 @@ func (h *peer) receivePeerRecord(l *peerLink, raw json.RawMessage) {
 	if err != nil {
 		return
 	}
-	h.MeshRecord(l, rec)
+	h.meshRecord(l, rec)
 }
 
 // stopPeerLinks is part of the shutdown: every link gets a 1001, the dialers stop.
 func (h *peer) stopPeerLinks() {
-	h.MeshPersist(true) // the records keep the members' computers known across the restart
-	ms := h.Mesh
-	ms.Mu.Lock()
-	links := ms.linkList()
-	dialers := (*ms.Dialers)
-	(*ms.Dialers) = map[string]*peerDialer{}
-	(*ms.Running) = false
+	h.meshPersist(true) // the records keep the members' computers known across the restart
+	h.mu.Lock()
+	links := h.linkListLocked()
+	dialers := h.dialers
+	h.dialers = map[string]*peerDialer{}
+	h.running = false
+	h.mu.Unlock()
 	h.Host.StopHandoverRetry()
-	ms.Mu.Unlock()
 	for _, d := range dialers {
 		d.cancel()
 	}
@@ -595,15 +579,14 @@ func (h *peer) stopPeerLinks() {
 
 // closePeerLinksOf closes the links that came with a revoked credential (an unpaired hub's).
 func (h *peer) closePeerLinksOf(tokenID string) int {
-	ms := h.Mesh
-	ms.Mu.Lock()
+	h.mu.Lock()
 	var gone []*peerLink
-	for _, l := range *ms.Links {
+	for _, l := range h.links {
 		if tokenID != "" && (l.TokenID == tokenID || l.Credential == tokenID) {
 			gone = append(gone, l)
 		}
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	for _, l := range gone {
 		l.close(peerCloseUnpaired, "credential revoked")
 	}

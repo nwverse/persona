@@ -27,7 +27,6 @@ import (
 )
 
 // Test helpers of the supervise tests that tests in other files also use. A testkit_*_test.go file holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard build tag, so every shard build of this package compiles it.
-
 // updatedCards keeps the cards the bot redraws.
 func updatedCards(f *fakeHub) func() []string {
 	var mu sync.Mutex
@@ -274,7 +273,6 @@ func waitsForReview(t *testing.T, s *Service, f *fakeHub, todo, reply string) {
 	agentTurn(s, f, proto.StatusDone, reply, 0)
 	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == reviewPending })
 }
-
 func cardsWith(posts []string, want string) (out []string) {
 	for _, p := range posts {
 		if strings.Contains(p, want) {
@@ -305,7 +303,6 @@ func judgeConcluded(t *testing.T, s *Service, todo string) {
 	s.askConclusion(ctx, cur, conclusionInput{Outcome: outcomeCannot, Reason: "对方接口不对外开放", Link: "https://docs.example.com/api",
 		Verified: supervisorVerified(cur)})
 }
-
 func completeReviewChecks(todo Todo) []ReviewCheck {
 	if todo.Supervision == nil {
 		return nil
@@ -2212,9 +2209,12 @@ func toldResolved(f *fakeHub, id string) bool {
 	return false
 }
 
-// mustSupervisionRole is the compact policy a conversation of role runs on.
+// mustSupervisionRole is the policy a conversation of role runs on; side carries the fixed safety fragment (#41245).
 func mustSupervisionRole(t *testing.T, role supervisionrole.Role) string {
 	t.Helper()
+	if role == supervisionrole.RoleSide() {
+		return prompts.RenderSupervisionSafety()
+	}
 	text := supervisionPolicy(role)
 	if text == "" {
 		t.Fatal("empty supervision policy")

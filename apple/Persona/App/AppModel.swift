@@ -2313,9 +2313,13 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || (ExtensionSlots.shared.scope?.group == hubGroup
+                && ExtensionSlots.shared.scope?.manager == nil
+                && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages))
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
@@ -3141,6 +3145,7 @@ final class AppModel {
 
     /// Keep an unqualified external open provisional until a hub supplies its row (#9167).
     func openExternal(machineID: String, sessionID: String, group: String?, latestAnswer: Bool = false) {
+        TodoStore.shared.openedFromOutside() // a notification (the system's or the in-app banner) or a link (#41256)
         let key = resolve(machineID: machineID, sessionID: sessionID, group: group)
         open(key, latestAnswer: latestAnswer)
         if group.flatMap(link) == nil, latest(key) == nil, openChat == key {

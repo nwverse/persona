@@ -137,7 +137,7 @@ private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, n
 
 /** Only policy-valid one-shot approvals are eligible; drafts, field-bearing, and sender-choice permissions never are. */
 internal fun trayApproval(request: Interaction, session: Session?): Resolution? {
-    if (session?.canApprove != true || request.blocksQuickAllow) return null
+    if (session?.canApprove != true || request.blocksQuickAllow || request.isTerminalOnly) return null
     val action = when (request.kind) {
         "permission" -> AnswerAction.Allow
         "plan" -> AnswerAction.ApproveEdits

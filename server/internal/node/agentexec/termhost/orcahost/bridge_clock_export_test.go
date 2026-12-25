@@ -16,6 +16,6 @@ func QueueSettleWindowForTest() time.Duration { return orcaQueueSettle }
 // ApplyRowCapsForTest runs the production open-row capability builders (orcaControls then queueRow).
 func ApplyRowCapsForTest(row *orcawire.SessionRow, agent string, opts *orcart.Options, st *orcart.Status) {
 	b := NewBridge(nil, nil, nil, nil)
-	orcaControls(row, agent, opts, st)
+	orcaControls(row, agent, opts, st, true)
 	b.queueRow(row, "chat", st)
 }

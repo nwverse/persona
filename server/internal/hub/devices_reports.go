@@ -355,6 +355,7 @@ func (h *Hub) applyDeviceReport(owner string, generation int64, st devicewire.St
 		}
 		if was && !m.online && !m.warmLocked(now) {
 			m.markUnknownLocked()
+			m.watchRetry.CancelAll()
 			c.offline = true
 		}
 		m.mu.Unlock()
@@ -493,6 +494,9 @@ func (h *Hub) applyDeviceReport(owner string, generation int64, st devicewire.St
 		}
 		if c.began {
 			h.fsWatchReconnected(c.m) // queues the web panels' open folders; never calls the node here (#2439)
+			if !fresh {
+				c.m.recoverUnknownWatches()
+			}
 		}
 	}
 }
@@ -620,6 +624,7 @@ func (h *Hub) connectionEndedIf(m *Machine, why string, current func() bool) {
 	if current() {
 		m.clearLiveToolsLocked()
 		h.forgetLiveTextLocked(m.cfg.ID)
+		m.watchRetry.CancelAll()
 	}
 	h.mu.Unlock()
 	h.terminalsEndedIf(m.cfg.ID, why, current)
@@ -703,6 +708,7 @@ func (m *Machine) offlineLocked(why string) *streams.Mux {
 		m.snap = &s
 	}
 	m.markUnknownLocked()
+	m.watchRetry.CancelAll()
 	return mux
 }
 

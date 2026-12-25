@@ -1197,12 +1197,28 @@ type fi2ResolvePort struct {
 	card    *fi2ResolveCard
 }
 
-func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello { return p.base.Hello(ctx) }
-func (p *fi2ResolvePort) FleetLock()                                    { p.mu.Lock() }
-func (p *fi2ResolvePort) FleetUnlock()                                  { p.mu.Unlock() }
-func (p *fi2ResolvePort) CardCurrent(card approvaldurable.ClarifyCard) bool {
+type fi2FleetTx struct {
+	approvaldurable.FleetTx
+	card *fi2ResolveCard
+}
+
+func (tx fi2FleetTx) CardByID(id string) approvaldurable.ClarifyCard {
+	if tx.card == nil || tx.card.ix.ID != id {
+		return nil
+	}
+	return tx.card
+}
+
+func (tx fi2FleetTx) CardCurrent(card approvaldurable.ClarifyCard) bool {
 	c, ok := card.(*fi2ResolveCard)
-	return ok && c == p.card
+	return ok && c == tx.card
+}
+
+func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello { return p.base.Hello(ctx) }
+func (p *fi2ResolvePort) WithFleet(fn func(approvaldurable.FleetTx)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fn(fi2FleetTx{card: p.card})
 }
 func (p *fi2ResolvePort) PersistentOwnerProposal(proto.Interaction) bool        { return false }
 func (p *fi2ResolvePort) ClearCardNotice(string, time.Time)                     {}

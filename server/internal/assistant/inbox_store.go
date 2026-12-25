@@ -388,7 +388,7 @@ func (s *Service) tellInboxNeedsYou() {
 			cutoff := time.Now().Add(-inboxKeepDone)
 			duplicates := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true)
 			for _, it := range b.items {
-				if duplicates.hidden[it.ID] {
+				if duplicates.Hidden(it.ID) {
 					continue
 				}
 				handoffs = handoffs || (len(it.Handoffs) > 0 && it.open())

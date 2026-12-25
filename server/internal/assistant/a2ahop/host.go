@@ -217,8 +217,10 @@ type Deps interface {
 	CallerCwd(ctx context.Context, machine, session string) string
 	CallerCapabilityCeiling(ctx context.Context, machine, sessionID string, assistantEntry ...bool) (string, string)
 	CheckDispatchCapacity(ctx context.Context, from Ref, now time.Time, surface string) error
-	DispatchAdmitLock()
-	DispatchAdmitUnlock()
+	AdmitA2ALaunchBudget(ctx context.Context, from Ref, taskID string) error
+	AdmitA2AStopLoss(ctx context.Context, from, to Ref, launcher, model string) error
+	PropagateA2ATaint(ctx context.Context, from Ref, extra *proto.ContentTaint, text string, sessionScoped bool) *proto.ContentTaint
+	RecordSessionContentTaint(machine, session string, ct *proto.ContentTaint)
 	AgentStartListTimeout() time.Duration
 	StartResultUnknown(err error) bool
 	SendUnknown(err error) bool

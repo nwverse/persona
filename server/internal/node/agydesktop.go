@@ -3,6 +3,7 @@ package node
 import (
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,7 +31,7 @@ func (n *Node) enrichAgyDesktopSession(s *proto.Session, runtimeRows []proto.Ses
 	}
 	conversation, hasConv := agyDesktopConversation(s.SessionID)
 	needCwd := s.Cwd == ""
-	needTitle := !s.TitleManual && runtimeextras.AgyDesktopStandInTitle(*s, agyStandIn)
+	needTitle := !s.TitleManual && runtimeextras.AgyDesktopStandInTitle(*s, panebind.StandInTitle)
 	needMeta := needCwd || needTitle || agysubagent.DesktopNeedsParent(*s) ||
 		s.UpdatedAt.IsZero() || (s.ContextTokens > 0 && s.ContextBreakdown() == nil)
 

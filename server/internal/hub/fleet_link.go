@@ -1080,10 +1080,10 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 			h.refuseExtensionMode(w, r, principalOf(r.Context()), mid, sid, mode, why)
 		},
 		CaptureOwnerAnswer: func(r *http.Request) *http.Request {
-			return h.sharing().CaptureOwnerAnswer(r)
+			return h.captureOwnerAnswer(r)
 		},
 		CaptureClarificationProof: func(r *http.Request, text string, question assistantwire.ClarificationProof, manager string, body []byte) (*http.Request, []byte) {
-			admitted := h.sharing().CaptureHumanSubmission(r, text)
+			admitted := h.captureHumanSubmission(r, text)
 			if _, verified := admitted.Context().Value(trustedSubmissionKey{}).(devicewire.Submission); !verified {
 				return r, body
 			}

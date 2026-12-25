@@ -19,13 +19,13 @@ type writablePage struct {
 }
 
 func (c *Component) WritablePage(ctx context.Context, machine, session, id string, create bool) (schedule.RoutinePage, error) {
-	view := c.host.Views()
-	caller, err := view.PageCallerOf(ctx, machine, session, false)
+	pages := c.host.Pages()
+	caller, err := pages.PageCallerOf(ctx, machine, session, false)
 	if err != nil {
 		return nil, err
 	}
-	store, _ := view.PageStore()
-	page, err := view.WritablePage(ctx, store, caller, id)
+	store, _ := pages.PageStore()
+	page, err := pages.WritablePage(ctx, store, caller, id)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func (target *writablePage) Bind(ctx context.Context, routineID string, at time.
 	}
 	if page.Status == db.AssistantPageDraft {
 		if full, err := target.store.AssistantPage(ctx, page.ID); err == nil {
-			target.routines.host.Views().RedrawPageOffer(ctx, full, nil)
+			target.routines.host.Pages().RedrawPageOffer(ctx, full, nil)
 		}
 		return true, false, nil
 	}
@@ -68,7 +68,7 @@ func (target *writablePage) Bind(ctx context.Context, routineID string, at time.
 			armed = true
 		}
 	}
-	target.routines.host.Views().PageChanged(page.ID, views.PageContent)
+	target.routines.host.Pages().PageChanged(page.ID, views.PageContent)
 	return false, armed, nil
 }
 
@@ -77,7 +77,7 @@ func (target *writablePage) Edited(ctx context.Context) {
 }
 
 func (c *Component) Refresh(ctx context.Context, id string) {
-	if store, ok := c.host.Views().PageStore(); ok {
+	if store, ok := c.host.Pages().PageStore(); ok {
 		if page, err := store.AssistantPage(ctx, id); err == nil {
 			c.edited(ctx, page)
 		}
@@ -86,10 +86,10 @@ func (c *Component) Refresh(ctx context.Context, id string) {
 
 func (c *Component) edited(ctx context.Context, page *db.AssistantPageRow) {
 	if page.Status == db.AssistantPageDraft {
-		c.host.Views().RedrawPageOffer(ctx, page, nil)
+		c.host.Pages().RedrawPageOffer(ctx, page, nil)
 	} else {
-		c.host.Views().PageChanged(page.ID, views.PageContent)
+		c.host.Pages().PageChanged(page.ID, views.PageContent)
 	}
 }
 
-func (c *Component) StatusChanged(id string) { c.host.Views().PageChanged(id, views.PageStatus) }
+func (c *Component) StatusChanged(id string) { c.host.Pages().PageChanged(id, views.PageStatus) }

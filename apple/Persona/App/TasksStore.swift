@@ -195,7 +195,8 @@ final class TasksStore {
         // Pin the owner while this conversation is shown; Undo must not follow a later manager selection.
         feedAPIs[conversation] = api.manager(api.managerID ?? api.shownManager)
         if let task = loading[conversation] { return task }
-        if refreshTodos { reloadTodos(api: injected) }
+        // The list is the hub's, not the conversation's: read again only when it may be stale (#41256).
+        if refreshTodos { todoStore.conversationOpened(api: injected) }
         let first = feeds[conversation]?.last?.at
         let window = feedWindows[conversation]
         let ticket = generation
