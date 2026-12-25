@@ -1041,7 +1041,7 @@ func isMeetingEndedError(err error) bool {
 	var apiErr *feishu.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
-		case 20001, 121001, 121002, 121004, 121005, 121006, 121008, 131006:
+		case 20001, 121001, 121002, 121004, 121005, 121006, 121008, 122001, 131006:
 			return true
 		}
 	}
@@ -1058,6 +1058,7 @@ func isMeetingEndedError(err error) bool {
 		"meeting already ended",
 		"meeting is ended",
 		"meeting ended",
+		"meeting status unexpected",
 		"meeting not found",
 		"meeting does not exist",
 		"meeting not exist",
