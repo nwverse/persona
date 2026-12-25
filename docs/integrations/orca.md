@@ -313,8 +313,8 @@ the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 
   stays in the text as it was written.
 - **In which chats.** In a Claude transcript only on lines written in an Orca chat (Claude Code records `"entrypoint":"orca"` on each); elsewhere the text is about the
   feature and stays. A Codex rollout names its client once, at its start, which a read of its end does not see, so Codex replies are read the same whoever ran them.
-  Transcripts of other agents keep the line. So does a chat whose content is Orca's journal (`orcaItems`): its pages come with the rest of what the journal
-  has (#41189).
+  Transcripts of other agents keep the line. So does what is read from Orca's journal, the chats of other agents (`orcaItems`) and the bots' log: their pages come with
+  the rest of what the journal has (#41189).
 - **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
   Persona opens no path itself. The chat is the one Orca lists for the session or, once it is closed, the one the bridge's book has, so a closed chat's pages can be read
   for as long as Orca keeps them.
@@ -328,7 +328,7 @@ the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 
 - **No page.** A page or chat Orca no longer has is `not_found` and an Orca without the method `unsupported`; the card keeps the title and offers Retry. While Orca is not
   running the refusal is `runtime_away` with the reason `orca_away_page`, and the card says to open Orca there.
 - **Where only words are shown** the page is named instead: at the end of the reply for an app that does not draw the item (`visualizations`, [protocol.md](../protocol/protocol.md)
-  "Pages in a reply (`visualizations`)") and for the assistant's reads of a chat, by its title in the bots' log, and in a preview or notification of a reply that is a page alone.
+  "Pages in a reply (`visualizations`)") and for the assistant's reads of a chat, and in a preview or notification of a reply that is a page alone.
 
 ## Registered bot endpoints (#12610)
 
@@ -336,7 +336,7 @@ The bot list shows only explicit manager-owned registrations in **Agents → Bot
 
 Each registration is an independent `agents.Source`. The manager resolves the bound computer and uses `Machine.call`; the node alone calls Orca through `orcart.Client`. The internal `agentbot.describe`, `agentbot.history` and `agentbot.send` RPCs require an exact, unambiguous local structured-session binding. Missing, stale or duplicate bindings fail closed rather than falling back to a default bot or another session. Existing `/api/v1/agents...` routes, `agents.read` / `agents.control`, full / answer device rules, outbox, invalidation and polling are unchanged.
 
-History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. Text and known tool blocks are projected without forwarding unknown raw block payloads; a page a reply shows ("Inline visuals" above) is its title there.
+History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. Text and known tool blocks are projected without forwarding unknown raw block payloads.
 
 For writes, the manager persists only idempotency metadata (endpoint binding, SHA-256 of the exact text, operation ID and creation time), not message text or a transcript. It does so before calling the node, and passes that operation ID as Orca's `clientOperationId`; `agentSession.send` computes the exact payload fingerprint. The same client ID and payload therefore replay after a manager/node restart, while a changed payload or binding conflicts before another write. `retryUnknown` is never set and unknown outcomes never auto-repost. A retry is always the user's explicit retry with the same client ID. The book keeps the newest 2,000 operations (four times the outbox's 500), so a client ID outlives its outbox row; only a retry after that many newer sends would get a fresh operation ID.
 

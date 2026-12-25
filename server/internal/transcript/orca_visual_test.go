@@ -166,15 +166,3 @@ func TestOrcaVisualFile(t *testing.T) {
 		}
 	}
 }
-
-// Where a reply can only be words (a bot's plain log), a page is named by its title, else its file.
-func TestOrcaVisualsInWords(t *testing.T) {
-	in := "Look:\n\n" + orcaVisualLine + "\n::orca-visual{file=\"a.html\"}\n\n```\n" + orcaVisualLine + "\n```"
-	want := "Look:\n\nLatency by region\na.html\n\n```\n" + orcaVisualLine + "\n```"
-	if got := OrcaVisualsInWords(in); got != want {
-		t.Fatalf("got %q", got)
-	}
-	if got := OrcaVisualsInWords("just prose"); got != "just prose" {
-		t.Fatalf("got %q", got)
-	}
-}

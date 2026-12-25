@@ -47,15 +47,6 @@ func OrcaVisualFile(path string) (file string, ok bool) {
 	return path, true
 }
 
-// OrcaVisualsInWords is a reply of an Orca chat for a reader of plain words: each page named by its title, else its file.
-func OrcaVisualsInWords(text string) string {
-	if !strings.Contains(text, orcaVisualPrefix) {
-		return text
-	}
-	words, _ := splitVisualDirectives(text, true, VisualizationRef.name)
-	return words
-}
-
 // orcaVisualOf is the page a line of a reply names, by Orca's rules: at most three spaces before it (more is a code
 // block), quoted attributes without escapes, none twice; one not known here is passed over.
 func orcaVisualOf(line string) (VisualizationRef, bool) {

@@ -54,7 +54,7 @@ func splitVisualizations(text string, orca bool) (string, []VisualizationRef) {
 		}
 	}
 	if strings.Contains(clean, personaVisualPrefix) || orca && strings.Contains(clean, orcaVisualPrefix) {
-		if cur, found := splitVisualDirectives(clean, orca, nil); len(found) > 0 {
+		if cur, found := splitVisualDirectives(clean, orca); len(found) > 0 {
 			clean, refs = cur, append(refs, found...)
 		}
 	}
@@ -129,9 +129,8 @@ func splitCodexVisualizations(text string) (string, []VisualizationRef) {
 
 // splitVisualDirectives takes the standalone directive lines out of text, outside Markdown fenced code blocks:
 // `::persona-visual{file="..." title="..." mode="wide"}` and, with orca, Orca's (orcaVisualOf). A line goes with the blank
-// line it leaves behind; with words, it is written as them instead. Malformed directives and fenced code examples stay
-// verbatim.
-func splitVisualDirectives(text string, orca bool, words func(VisualizationRef) string) (string, []VisualizationRef) {
+// line it leaves behind. Malformed directives and fenced code examples stay verbatim.
+func splitVisualDirectives(text string, orca bool) (string, []VisualizationRef) {
 	lines := strings.Split(text, "\n")
 	var (
 		out        []string
@@ -166,12 +165,7 @@ func splitVisualDirectives(text string, orca bool, words func(VisualizationRef) 
 				}
 			}
 			if ok {
-				refs = append(refs, ref)
-				if words != nil {
-					out = append(out, words(ref))
-				} else {
-					gap = len(out) == 0 || blank(out[len(out)-1])
-				}
+				refs, gap = append(refs, ref), len(out) == 0 || blank(out[len(out)-1])
 				continue
 			}
 		}
