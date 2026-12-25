@@ -1214,8 +1214,8 @@ final class AppModel {
             // All-day recording: the erases and deletes the watch hasn't confirmed go now that a send reaches it
             // (docs/assistant/day-recap.md「Erasing」「Deleting」), paired with a hub or not.
             RecordingDayReceiver.shared.sessionActivated()
-            RecordingModule.tellWatch() // what the hub says of recording, as last remembered (#15214)
             guard let self, self.isPaired, !self.isDemo else { return }
+            RecordingModule.tellWatch(awaitingHello: self.hub?.isAwaitingHello ?? true) // never push "off" before live hello (#41329)
             WatchSync.shared.push(persona: self.personas.chosenID)
             self.pushWatchConfigs()
             summariesChanged()
@@ -6604,6 +6604,7 @@ final class AppModel {
             return false
         }
         var msg = PendingMessage(text: text, images: images)
+        msg.dispatched = false
         msg.via = via
         if via == nil { msg.steer = followUpSteer(key, text: text) }
         // A steer stays in the transcript. Preserve the old queue prediction when the hub omits the setting.
@@ -6657,8 +6658,7 @@ final class AppModel {
                 // Refused with nothing typed: under its old id the hub would answer that refusal again without asking
                 // the computer, and Clear and Send's clear_draft would be another op on a used id (op_id_reused).
                 // Saved before it goes: an app killed meanwhile sends it again under the id it went with.
-                store.pending[i].id = UUID()
-                store.pending[i].refused = nil
+                store.pending[i].renewAfterRefusal()
                 #if canImport(PersonaAgentSwitch)
                 rebindSwitchIntentForRotatedID(&store.pending[i])
                 #endif
@@ -7411,6 +7411,7 @@ final class AppModel {
     func sendInPlaceEditReplacement(_ key: SessionKey, text: String, editGroupID: String?,
                                     reuseImagesFromItemID: String?, clearDraft: String?) async -> (messageID: UUID, outcome: SendOutcome) {
         var msg = PendingMessage(text: text, images: [])
+        msg.dispatched = false
         msg.editGroupID = editGroupID
         msg.reuseImagesFromItemID = reuseImagesFromItemID
         msg.editClearDraft = clearDraft
@@ -8031,7 +8032,7 @@ final class AppModel {
         directionsReadFor = []
         directionNames = [:]
         ModuleState.shared.follow(hub?.group ?? "", features: hub?.currentFeatures ?? []) // the modules this hub allows (#13849)
-        RecordingModule.tellSurfaces()
+        RecordingModule.tellSurfaces(awaitingHello: hub?.isAwaitingHello ?? true)
         if let g = hub?.group {
             assistantConfig = heldAssistant(g)
         }

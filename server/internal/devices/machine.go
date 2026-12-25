@@ -1237,8 +1237,8 @@ func (m *Machine) takeRows(list []proto.Session) {
 	}
 }
 
-func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
-	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
+func (m *Machine) currentConnectionListedLocked(now time.Time) bool {
+	if m.peer == nil || !m.online || !m.sessionsListed ||
 		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
 		return false
 	}
@@ -1248,6 +1248,10 @@ func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
 	default:
 		return true
 	}
+}
+
+func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
+	return m.currentConnectionListedLocked(now) && m.initialListDone && m.sessionsComplete
 }
 
 func (m *Machine) sessionList() []proto.Session {
@@ -1273,6 +1277,13 @@ func (m *Machine) appendSessionListSnapshot(dst []proto.Session, now time.Time) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append(dst, m.sessions...), m.currentConnectionListCompleteLocked(now)
+}
+
+func (m *Machine) appendSessionListState(dst []proto.Session, now time.Time) ([]proto.Session, bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	listed := m.currentConnectionListedLocked(now)
+	return append(dst, m.sessions...), listed, listed && m.initialListDone && m.sessionsComplete
 }
 
 // sessionsWhere copies out the sessions keep accepts (Devices.SessionsWhere).

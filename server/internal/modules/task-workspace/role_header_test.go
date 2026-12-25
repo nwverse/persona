@@ -124,6 +124,7 @@ type customHost struct {
 	tools     []modapi.MCPTool
 	records   modapi.RecordsPort
 	schedules modapi.SchedulePort
+	events    modapi.EventPort
 }
 
 func (h *customHost) AddSetting(s modapi.Setting) error {
@@ -152,6 +153,7 @@ func (h *customHost) AddHubRoute(pattern string, handler http.HandlerFunc) error
 }
 func (h *customHost) Records() modapi.RecordsPort    { return h.records }
 func (h *customHost) Schedules() modapi.SchedulePort { return h.schedules }
+func (h *customHost) Events() modapi.EventPort       { return h.events }
 
 func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	var calls atomic.Int64
