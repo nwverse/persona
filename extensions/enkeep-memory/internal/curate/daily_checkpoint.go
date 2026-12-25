@@ -59,9 +59,11 @@ const (
 	DailyCheckpointVersion = 1
 	// dailyCheckpointKeepDays bounds how long a completed day's checkpoint is kept.
 	dailyCheckpointKeepDays = 7
-	// dailyUnfinishedMaxAgeDays bounds which unfinished checkpoints the scheduler
-	// automatically resumes. Retention warnings still account for every one.
-	dailyUnfinishedMaxAgeDays = 14
+	// DefaultUnfinishedDailyMaxAgeDays bounds which unfinished checkpoints the
+	// scheduler automatically resumes. Retention warnings still account for all.
+	DefaultUnfinishedDailyMaxAgeDays = 14
+	// dailyUnfinishedMaxAgeDays keeps the internal default concise.
+	dailyUnfinishedMaxAgeDays = DefaultUnfinishedDailyMaxAgeDays
 	// Default limits for unfinished checkpoint directories. They never trigger
 	// deletion on their own: crossing either bound only raises an explicit alert.
 	DefaultUnfinishedCheckpointCountLimit = 7
@@ -901,7 +903,8 @@ func (cp *dailyCheckpoint) finish() {
 	cp.removeStage1Snapshot()
 	cp.closed = true
 	if err := os.RemoveAll(cp.dir); err != nil {
-		cp.logf("daily %s checkpoint not removed: %v", cp.day, err)
+		// Do not log the directory path or filesystem error here.
+		cp.logf("daily %s checkpoint not removed", cp.day)
 	}
 	root := filepath.Dir(cp.dir)
 	pruneDailyCheckpoints(root, cp.now(), cp.logf)
@@ -1152,10 +1155,15 @@ func (r UnfinishedCheckpointReport) Summary() string {
 // taking the store or checkpoint locks. countLimit/bytesLimit values <= 0 use
 // the defaults.
 func AssessUnfinishedDailyCheckpoints(dataDir string, countLimit int, bytesLimit int64) UnfinishedCheckpointReport {
+	return AssessUnfinishedDailyCheckpointsAt(dataDir, time.Now(), countLimit, bytesLimit)
+}
+
+// AssessUnfinishedDailyCheckpointsAt is the clock-injectable form used by the app.
+func AssessUnfinishedDailyCheckpointsAt(dataDir string, now time.Time, countLimit int, bytesLimit int64) UnfinishedCheckpointReport {
 	if dataDir == "" {
 		return UnfinishedCheckpointReport{Level: UnfinishedCheckpointLevelOK}
 	}
-	return assessUnfinishedCheckpointRoot(filepath.Join(dataDir, DailyCheckpointRoot), time.Now(), countLimit, bytesLimit)
+	return assessUnfinishedCheckpointRoot(filepath.Join(dataDir, DailyCheckpointRoot), now, countLimit, bytesLimit)
 }
 
 func assessUnfinishedCheckpointRoot(root string, now time.Time, countLimit int, bytesLimit int64) UnfinishedCheckpointReport {
@@ -1501,7 +1509,7 @@ func forgetInDailyCheckpoints(dataDir string, needles [][]byte, from func(ref st
 func forgetInCommittedCheckpoint(dir string, from func(ref string) bool) error {
 	// A committed day no longer needs its frozen read material, whatever it held.
 	if err := os.Remove(filepath.Join(dir, dailyStage1SnapshotFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return errors.New("frozen stage-1 snapshot removal failed")
 	}
 	path := filepath.Join(dir, dailyStage1File)
 	b, err := os.ReadFile(path)
@@ -1543,18 +1551,18 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if d.Name() == dailyStage1SnapshotFile {
 			f, oerr := os.Open(path)
 			if oerr != nil {
-				return oerr
+				return errors.New("frozen stage-1 snapshot could not be opened")
 			}
 			gz, gerr := gzip.NewReader(f)
 			if gerr != nil {
 				_ = f.Close()
-				return gerr
+				return errors.New("frozen stage-1 snapshot could not be decompressed")
 			}
 			found, rerr := readerContainsAny(gz, needles)
 			_ = gz.Close()
 			_ = f.Close()
 			if rerr != nil {
-				return rerr
+				return errors.New("frozen stage-1 snapshot could not be scanned")
 			}
 			if found {
 				hit = true

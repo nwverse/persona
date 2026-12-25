@@ -110,6 +110,8 @@ type app struct {
 	fastCancel             context.CancelFunc // cancels the scheduled or running fast path
 	fastWG                 sync.WaitGroup     // tracks delayed and running async fast-path goroutines
 	firstTickDone          bool               // startup daily-priority yield applies to the first active tick only
+	checkpointWarnMu    sync.Mutex         // throttles recursive unfinished-checkpoint size scans
+	checkpointWarnAt    time.Time
 	fastStartupDelay       time.Duration      // test override; zero uses the production startup yield
 	fastRunTimeout         time.Duration      // test override; zero uses five minutes
 	fastRun                func(context.Context) error
@@ -1463,7 +1465,7 @@ func (a *app) pendingUnfinishedDailyDays(now time.Time) []string {
 	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
 		return nil
 	}
-	return curate.PendingUnfinishedDailyCheckpointDaysAt(a.c.St.Dir, 14, now)
+	return curate.PendingUnfinishedDailyCheckpointDaysAt(a.c.St.Dir, curate.DefaultUnfinishedDailyMaxAgeDays, now)
 }
 
 // unfinishedCheckpointReport is computed on demand for the status page and the
@@ -1472,8 +1474,31 @@ func (a *app) unfinishedCheckpointReport() curate.UnfinishedCheckpointReport {
 	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
 		return curate.UnfinishedCheckpointReport{Level: curate.UnfinishedCheckpointLevelOK}
 	}
-	return curate.AssessUnfinishedDailyCheckpoints(a.c.St.Dir,
+	now := time.Now()
+	if a.c.Now != nil {
+		now = a.c.Now()
+	}
+	return curate.AssessUnfinishedDailyCheckpointsAt(a.c.St.Dir, now,
 		curate.DefaultUnfinishedCheckpointCountLimit, curate.DefaultUnfinishedCheckpointBytesLimit)
+}
+
+// maybeLogUnfinishedCheckpointWarning emits the threshold report at most once
+// an hour; UI and tool reads still compute a fresh report on demand.
+func (a *app) maybeLogUnfinishedCheckpointWarning(now time.Time) {
+	a.checkpointWarnMu.Lock()
+	if !a.checkpointWarnAt.IsZero() && now.Sub(a.checkpointWarnAt) < time.Hour {
+		a.checkpointWarnMu.Unlock()
+		return
+	}
+	a.checkpointWarnAt = now
+	a.checkpointWarnMu.Unlock()
+	report := a.unfinishedCheckpointReport()
+	if report.Level == curate.UnfinishedCheckpointLevelOK {
+		return
+	}
+	log.Printf("enkeep-memory: unfinished daily checkpoint alert level=%s count=%d/%d bytes=%d/%d days=%s reasons=%s",
+		report.Level, report.Count, report.CountLimit, report.Bytes, report.BytesLimit,
+		strings.Join(report.Days, ","), strings.Join(report.Reasons, ","))
 }
 
 // historyYieldsForDailyResume reports whether a runnable unfinished daily pass
@@ -1593,6 +1618,7 @@ func (a *app) tick(ctx context.Context) {
 	}
 	now := nowFn().In(c.Loc)
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	a.maybeLogUnfinishedCheckpointWarning(now)
 	// The model was unavailable to the last pass: nothing that needs it starts before the next try (State.ModelPause).
 	// Read non-blockingly (TryLock else published snapshot) so schedule() never stalls RunFast during Daily/Weekly.
 	if _, wait := a.modelWaitNonBlocking(nowFn()); wait {
