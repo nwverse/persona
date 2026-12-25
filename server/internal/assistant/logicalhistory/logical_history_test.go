@@ -408,7 +408,10 @@ func (h handoffPageHost) Logf(format string, args ...any) {
 	}
 }
 
-func (h handoffPageHost) IsMain(context.Context, string, string) bool { return !h.aside }
+// IsMain knows the main conversation under its computer's present name; the conversations here have a former one.
+func (h handoffPageHost) IsMain(_ context.Context, machine, _ string) bool {
+	return !h.aside && (machine == "" || machine == "renamed")
+}
 
 func (handoffPageHost) Handoff(_ string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
 	return json.Marshal(map[string]any{"recent": recent, "partial": partial})

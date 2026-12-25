@@ -168,7 +168,7 @@ func (s *Component) borrowUnderWay(ctx context.Context, c *db.LogicalConversatio
 func (s *Component) withoutBorrow(ctx context.Context, st LogicalConversationStore, c *db.LogicalConversation, page durablehistory.Page) ([]proto.Item, error) {
 	more := func(p durablehistory.Page) bool { return p.HasMore != nil && *p.HasMore }
 	head := slices.IndexFunc(page.Items, spaceborrow.OwnerInput)
-	if head == 0 || len(page.Items) == 0 || !more(page) || !s.host.IsMain(ctx, c.MachineID, c.SessionID) {
+	if head == 0 || len(page.Items) == 0 || !more(page) || !s.host.IsMain(ctx, "", c.SessionID) { // on any computer: it may have another name by now
 		return spaceborrow.Without(c.SessionID, page.Items), nil
 	}
 	budget, _ := ctx.Value(borrowBudgetKey{}).(*borrowBudget)
