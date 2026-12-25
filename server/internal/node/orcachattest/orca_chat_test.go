@@ -1,4 +1,4 @@
-package integration_test
+package orcachattest_test
 
 import (
 	"context"
