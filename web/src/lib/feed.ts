@@ -688,12 +688,26 @@ export function getFeedState() {
   return st;
 }
 
+function feedIndex(list: FeedItem[]) {
+  const byId = new Map<string, FeedItem>();
+  for (const item of list) byId.set(item.id, item);
+  return byId;
+}
+
 /** Puts items into a conversation's feed, oldest first, without repeats; one it has whose body changed (a message
  *  card sent) takes the new body. */
 export function mergeInto(list: FeedItem[], items: FeedItem[]): FeedItem[] {
-  const have = new Map(list.map((i) => [i.id, i]));
-  const changed = new Map(items.filter((i) => have.has(i.id) && !sameValue(i.body, have.get(i.id)!.body)).map((i) => [i.id, i]));
-  const fresh = items.filter((i) => !have.has(i.id));
+  return mergeIndexed(list, items, feedIndex(list));
+}
+
+function mergeIndexed(list: FeedItem[], items: Iterable<FeedItem>, have: ReadonlyMap<string, FeedItem>): FeedItem[] {
+  const changed = new Map<string, FeedItem>();
+  const fresh: FeedItem[] = [];
+  for (const item of items) {
+    const old = have.get(item.id);
+    if (!old) fresh.push(item);
+    else if (!sameValue(item.body, old.body)) changed.set(item.id, item);
+  }
   if (!fresh.length && !changed.size) return list;
   const kept = changed.size ? list.map((i) => changed.get(i.id) ?? i) : list;
   if (!fresh.length) return kept;
@@ -734,7 +748,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   const feeds = { ...(beforeClear ? st.beforeClearFeeds : st.feeds) };
   let currentPlans = st.plans;
   // one merge per conversation: merging item by item re-sorted the whole feed once per item of a 500-item page
-  const byConversation = new Map<string, Map<string, FeedItem>>();
+  const byConversation = new Map<string, { previous: FeedItem[]; byId: Map<string, FeedItem>; incoming: Map<string, FeedItem> }>();
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
     if (floor !== undefined && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
@@ -748,24 +762,28 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
         });
       }
     }
+    let group = byConversation.get(it.conversation);
+    if (!group) {
+      const previous = feeds[it.conversation] ?? [];
+      group = { previous, byId: feedIndex(previous), incoming: new Map() };
+      byConversation.set(it.conversation, group);
+    }
     if (it.kind === "message") {
-      const before = feeds[it.conversation]?.find((old) => old.id === it.id);
+      // Check every arrival before deduplication. With duplicate old IDs, revisions and owners used the first
+      // match, while the merge and character budget used the last.
+      const before = group.byId.size === group.previous.length ? group.byId.get(it.id) : group.previous.find((old) => old.id === it.id);
       const owner = draftOwners.get(it);
       if (before && owner) draftOwners.set(before, owner);
       if (!before || !sameValue(before.body, it.body)) rememberRevision(itemRevisions, feedKey(it), ++feedRevision);
     }
-    const group = byConversation.get(it.conversation) ?? new Map<string, FeedItem>();
-    group.set(it.id, it); // a later copy of an id wins, as merging one by one did
-    byConversation.set(it.conversation, group);
+    group.incoming.set(it.id, it); // a later copy of an id wins, as merging one by one did
   }
-  for (const [c, group] of byConversation) {
-    const previous = feeds[c] ?? [];
-    const merged = mergeInto(previous, [...group.values()]);
+  for (const [c, { previous, byId, incoming }] of byConversation) {
+    const merged = mergeIndexed(previous, incoming.values(), byId);
     const charKey = `${beforeClear ? "before" : "after"}:${c}`;
-    const previousById = new Map(previous.map((item) => [item.id, item]));
     let chars = feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0);
-    for (const item of group.values()) {
-      const old = previousById.get(item.id);
+    for (const item of incoming.values()) {
+      const old = byId.get(item.id);
       if (old) chars -= feedItemChars(old);
       chars += feedItemChars(item);
     }
