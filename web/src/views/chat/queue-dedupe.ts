@@ -1,5 +1,6 @@
+import { engineSwitchOf } from "../../lib/engine-switch";
 import { parseQueued } from "../../lib/queue-parse";
-import type { AttachedFile, UserMessage } from "../../lib/turns";
+import { isOwnMessage, parseUserText, type AttachedFile, type ChatLine, type UserMessage } from "../../lib/turns";
 
 const CUT_NOTE = /\n…（已截断[\s\S]*$/;
 const ELLIPSIS = /(?:\.{3}|…)$/;
@@ -25,6 +26,13 @@ function fileKeys(files: readonly AttachedFile[]): string[] {
   return files.map((f) => `${f.kind}:${f.path}`).sort();
 }
 
+// The row's contexts, less the ones segments() keeps out of a message's.
+function sameContexts(raw: string, contexts: UserMessage["contexts"]): boolean {
+  const queued = parseUserText(raw).contexts.filter((c) => c.kind !== "message-source" && !engineSwitchOf(c));
+  const key = ({ kind, title, url, attrs }: UserMessage["contexts"][number]) => JSON.stringify([kind, title ?? "", url ?? "", attrs ?? {}]);
+  return queued.length === contexts.length && queued.every((c, i) => key(c) === key(contexts[i]) && sameWords(c.text, contexts[i].text));
+}
+
 export function queuedRowMatchesMessage(raw: string, msg: UserMessage): boolean {
   const row = parseQueued(raw);
   const photos = msg.photos ?? [];
@@ -32,6 +40,27 @@ export function queuedRowMatchesMessage(raw: string, msg: UserMessage): boolean 
   const files = fileKeys(msg.files ?? []);
   const queuedFiles = fileKeys(row.files);
   if (files.length !== queuedFiles.length || files.some((key, i) => key !== queuedFiles[i])) return false;
-  const text = parseQueued(msg.text, row.photos.length).text;
-  return Boolean(text || row.photos.length || files.length) && sameWords(row.text, text);
+  if (!sameContexts(raw, msg.contexts)) return false;
+  // Blank the stand-in words on both sides for the same attachments.
+  const carried = row.photos.length + files.length + row.contexts.length;
+  const text = parseQueued(msg.text, carried).text;
+  return Boolean(text || carried) && sameWords(row.text, text);
+}
+
+/** The waiting messages the queue strip still shows: each row stands for one message, the newest first, as the queue
+ *  sends its oldest row first. Only their delivery note depends on this, never a row. */
+export function messagesInQueue(rows: readonly string[], lines: readonly ChatLine[]): string[] {
+  const left = rows.slice();
+  const ids: string[] = [];
+  for (let i = lines.length - 1; i >= 0 && left.length; i--) {
+    const line = lines[i];
+    if (line.kind !== "segment") continue;
+    const { user, turnWaiting, steps, answer } = line.seg;
+    if (!user?.queued || !isOwnMessage(user) || !(line.live || turnWaiting) || steps.length || answer) continue;
+    const at = left.findLastIndex((raw) => queuedRowMatchesMessage(raw, user));
+    if (at < 0) continue;
+    left.splice(at, 1);
+    ids.push(user.id);
+  }
+  return ids;
 }
