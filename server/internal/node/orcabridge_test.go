@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
-	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -126,129 +125,48 @@ func TestOrcaBridgeItemsBeforeTranscriptDecodeAsSpan(t *testing.T) {
 	}
 }
 
-// A Codex chat is listed once, as its Codex thread (the node lists no second row from Codex's history), named and
-// placed like a Claude chat; its content is Orca's journal, as Persona's items (words, thinking, a tool call and its
-// result, a warning; Orca's bookkeeping left out); a message goes to its Orca session.
+// A Codex chat is listed once, as its Codex thread (the node lists no second row from Codex's history), named and placed
+// like a Claude chat, with how full its context is, which a Claude chat's transcript says instead. Its content is Orca's
+// journal: the work folds into one line that says what it did and opens into it, a long output is there whole. A message
+// goes to its Orca session.
 func TestOrcaBridgeCodexChat(t *testing.T) {
-	n, _, o := orcaBridgeNode(t)
-	o.With(func(o *orcaisotest.Chats) {
-		o.Journal = []any{
-			map[string]any{"itemId": "u-1", "revision": 1, "sequence": 2, "observedAt": 1793850000100,
-				"body": map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": "Fix the build"}}}},
-			map[string]any{"itemId": "r-1", "revision": 1, "sequence": 3, "observedAt": 1793850000200,
-				"body": map[string]any{"kind": "message", "role": "reasoning", "blocks": []any{map[string]any{"type": "text", "text": "Look at make"}}}},
-			map[string]any{"itemId": "a-1", "revision": 1, "sequence": 4, "observedAt": 1793850000300,
-				"body": map[string]any{"kind": "message", "role": "assistant", "blocks": []any{
-					map[string]any{"type": "text", "text": "Running it."},
-					map[string]any{"type": "tool-call", "name": "Bash", "input": map[string]any{"command": "make"}, "callId": "c-1"}}}},
-			map[string]any{"itemId": "t-1", "revision": 1, "sequence": 5, "observedAt": 1793850000400,
-				"body": map[string]any{"kind": "message", "role": "tool", "blocks": []any{map[string]any{"type": "tool-result", "output": "ok", "isError": false}}}},
-			map[string]any{"itemId": "s-1", "revision": 1, "sequence": 6, "observedAt": 1793850000500,
-				"body": map[string]any{"kind": "status", "text": "Codex isn't signed in.", "tone": "error"}},
-			map[string]any{"itemId": "s-2", "revision": 1, "sequence": 7, "observedAt": 1793850000600,
-				"body": map[string]any{"kind": "status", "text": "Retrying", "tone": "info"}},
-			map[string]any{"itemId": "turn-1", "revision": 1, "sequence": 8, "observedAt": 1793850000700, "body": map[string]any{"kind": "turn"}},
-		}
-	})
+	o, long := orcaisotest.NewChats(t), strings.Repeat("ok  package\n", 4000)
+	o.CodexWorks(long)
+	n, _ := orcaBridgeNodeOn(t, o)
+	waitFor(t, "the chat's context", func() bool { return listed(t, n)[orcaisotest.CodexID].ContextTokens == 52000 })
 	rows := listed(t, n)
-	s, ok := rows[orcaisotest.CodexID]
-	if !ok {
-		t.Fatalf("no Codex chat among %v", orcaListedIDs(rows))
-	}
-	if s.Agent != "codex" || s.Title != "Fix the build" || s.SpaceID != "repo::/w/app" || s.Host != proto.EngineOrca ||
-		s.SourceKind != proto.SourceRuntime || s.Capabilities == nil || !s.Capabilities.Send {
-		t.Fatalf("row %+v", s)
+	s := rows[orcaisotest.CodexID]
+	if s.Agent != "codex" || s.Title != "Fix the build" || s.SpaceID != "repo::/w/app" || s.Host != proto.EngineOrca || s.SourceKind != proto.SourceRuntime ||
+		s.Capabilities == nil || !s.Capabilities.Send || s.ContextWindow != 258400 || rows[orcaisotest.ChatUUID].ContextTokens != 0 {
+		t.Fatalf("row %+v among %v", s, orcaListedIDs(rows))
 	}
 	for id, r := range rows {
 		if r.SourceThreadID == orcaisotest.CodexThread || id == orcaisotest.CodexThread {
 			t.Errorf("the Codex thread listed again as %s (%s)", id, r.SourceKind)
 		}
 	}
-	raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": orcaisotest.CodexID})
-	if err != nil {
-		t.Fatal(err)
+	call := func(method, params string, out any) {
+		t.Helper()
+		p := map[string]any{}
+		_ = json.Unmarshal([]byte(params), &p)
+		p["session_id"] = orcaisotest.CodexID
+		raw, err := nodeCall(t, n, method, p)
+		if err == nil {
+			err = json.Unmarshal(raw, out)
+		}
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, params, err)
+		}
 	}
 	var page struct {
 		Items   []proto.Item `json:"items"`
 		History string       `json:"history"`
 		ToSeq   int          `json:"to_seq"`
-	}
-	if err := json.Unmarshal(raw, &page); err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, it := range page.Items {
-		got = append(got, it.ID+" "+it.Role+" "+it.Kind+" "+firstOf(it.Text, it.ToolName)+" "+it.ToolUseID)
-	}
-	want := []string{"2#0 user text Fix the build ", "3#0 assistant thinking Look at make ", "4#0 assistant text Running it. ",
-		"4#1 assistant tool_use Bash c-1", "5#0 user tool_result ok c-1", "6#0 system notice Codex isn't signed in. "}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") || page.History != "orca:ep-1" || page.ToSeq != 14 {
-		t.Fatalf("items\n%s\nhistory %q to_seq %d", strings.Join(got, "\n"), page.History, page.ToSeq)
-	}
-	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": orcaisotest.CodexID, "text": "and the tests",
-		"client_msg_id": "m-codex"}); err != nil {
-		t.Fatal(err)
-	}
-	sends := o.Fake.Params("agentSession.send")
-	if len(sends) != 1 || sends[0]["envelope"].(map[string]any)["sessionId"] != orcaisotest.CodexID {
-		t.Fatalf("sends %v", sends)
-	}
-	if bad := o.Fake.Invalid(); len(bad) > 0 {
-		t.Fatalf("Orca's schema refused %v", bad)
-	}
-}
-
-// A Codex chat as Orca writes its journal (tool calls and file changes are rows of their own): its work folds into one
-// line that says what it did and opens into it, a long output is there whole, and the row says how full the context is.
-// The Claude chat's row leaves that to its transcript.
-func TestOrcaBridgeCodexChatShowsItsWork(t *testing.T) {
-	o, j := orcaisotest.NewChats(t), orcarttest.NewJournal("ep-1")
-	words := func(role, text string) orcarttest.Params {
-		return orcarttest.Params{"kind": "message", "role": role, "blocks": []any{orcarttest.Params{"type": "text", "text": text}}}
-	}
-	command := func(id, line, output string, code int) {
-		j.Write("item-"+id, orcarttest.Params{"kind": "tool-call", "callId": id, "name": "shell", "input": orcarttest.Params{"command": "/bin/bash -lc '" + line + "'", "cwd": "/w/app"},
-			"state": "completed", "exitCode": code, "durationMs": 1200, "output": output})
-	}
-	long := strings.Repeat("ok  package\n", 4000)
-	j.Write("u-1", words("user", "Move the port to 8080"))
-	command("c-1", "grep -rn 80 .", "main.go:3:const Port = 80", 0)
-	j.Write("item-d-1", orcarttest.Params{"kind": "diff", "path": "/w/app/main.go", "patch": "@@ -3 +3 @@\n-const Port = 80\n+const Port = 8080\n"})
-	command("c-2", "go vet ./...", "no such flag", 1)
-	command("c-3", "go test ./...", long, 0)
-	j.Write("a-1", words("assistant", "The port is 8080 now."))
-	o.With(func(o *orcaisotest.Chats) { o.Rows = j })
-	o.Fake.SetJournal(orcaisotest.CodexID, j)
-	o.Fake.Handle("agentSession.options", func(orcarttest.Params) any {
-		return orcarttest.Params{"current": orcarttest.Params{"model": "gpt-6.2-sol"}, "contextUsage": orcarttest.Params{"current": orcarttest.Params{
-			"used": orcarttest.Params{"kind": "report", "usedTokens": 52000, "windowTokens": 258400}}}}
-	})
-	n, _ := orcaBridgeNodeOn(t, o)
-	waitFor(t, "the chat's row with its context", func() bool { return listed(t, n)[orcaisotest.CodexID].ContextTokens == 52000 })
-	rows := listed(t, n)
-	if rows[orcaisotest.CodexID].ContextWindow != 258400 || rows[orcaisotest.ChatUUID].ContextTokens != 0 || rows[orcaisotest.ChatUUID].ContextWindow != 0 {
-		t.Errorf("context of the Codex chat %d, of the Claude chat %d of %d", rows[orcaisotest.CodexID].ContextWindow, rows[orcaisotest.ChatUUID].ContextTokens, rows[orcaisotest.ChatUUID].ContextWindow)
-	}
-	call := func(method, params string, out any) {
-		t.Helper()
-		var p map[string]any
-		_ = json.Unmarshal([]byte(params), &p)
-		p["session_id"] = orcaisotest.CodexID
-		raw, err := nodeCall(t, n, method, p)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, params, err)
-		}
-		if err := json.Unmarshal(raw, out); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-		More  *bool        `json:"more"`
+		More    *bool        `json:"more"`
 	}
 	call("session.items", `{"turns":2,"fold_work":true}`, &page)
-	if len(page.Items) != 3 || page.Items[0].Text != "Move the port to 8080" || page.Items[1].Fold == nil || page.Items[2].Text != "The port is 8080 now." {
-		t.Fatalf("the chat %+v", page.Items)
+	if len(page.Items) != 3 || page.Items[1].Fold == nil || page.Items[2].Text != "The port is 8080 now." || page.History != "orca:ep-1" || page.ToSeq != 6 {
+		t.Fatalf("the chat %+v", page)
 	}
 	fold := page.Items[1].Fold
 	if fold.Tools != 4 || fold.Errors != 1 || !slices.Equal(fold.ToolNames, []string{"Bash", "Edit"}) || len(fold.Changes) != 1 ||
@@ -256,13 +174,19 @@ func TestOrcaBridgeCodexChatShowsItsWork(t *testing.T) {
 		t.Fatalf("its work %+v", fold)
 	}
 	call("session.items", fmt.Sprintf(`{"from_seq":%d,"through_seq":%d}`, page.Items[1].Seq, fold.ThroughSeq), &page)
-	if page.More == nil || *page.More || len(page.Items) != 8 || !strings.Contains(string(page.Items[0].ToolInput), `"grep -rn 80 ."`) || page.Items[7].FullSize != len(long) {
-		t.Fatalf("the work opened: more %v, %+v", page.More, page.Items)
+	last := page.Items[len(page.Items)-1]
+	if page.More == nil || *page.More || len(page.Items) != 8 || !strings.Contains(string(page.Items[0].ToolInput), `"grep -rn 80 ."`) || last.FullSize != len(long) {
+		t.Fatalf("the work opened %+v", page)
 	}
 	var whole proto.Item
-	call("session.item", fmt.Sprintf(`{"item_id":%q}`, page.Items[7].ID), &whole)
-	if whole.Text != long || whole.ID != page.Items[7].ID {
+	if call("session.item", fmt.Sprintf(`{"item_id":%q}`, last.ID), &whole); whole.Text != long || whole.ID != last.ID {
 		t.Fatalf("the long output has %d bytes as %s", len(whole.Text), whole.ID)
+	}
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": orcaisotest.CodexID, "text": "and the tests", "client_msg_id": "m-codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if sends := o.Fake.Params("agentSession.send"); len(sends) != 1 || sends[0]["envelope"].(map[string]any)["sessionId"] != orcaisotest.CodexID {
+		t.Fatalf("sends %v", sends)
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)

@@ -21,20 +21,18 @@ func TestCatalogMatcherReadsWholeStrings(t *testing.T) {
 	}
 }
 
-// A text one of the strings words is put in another language with its values as they were, their punctuation included;
-// any other text stays.
+// A text a node worded as one of the strings is put in the reader's language with its values as they were, their
+// punctuation included; any other text stays, an English one that fits an English string too.
 func TestCatalogMatcherWordsATextInALanguage(t *testing.T) {
 	m := NewCatalogMatcher(func(key string) bool { return strings.HasPrefix(key, "node-orca.") })
 	args := Args{"name": Verbatim("Digest: v2."), "why": Verbatim("It said “no {name}”.\nTwice.")}
-	for _, from := range Langs {
-		for _, to := range Langs {
-			if got, want := m.Text(to, T(from, "node-orca.run_not_started_why", args)), T(to, "node-orca.run_not_started_why", args); got != want {
-				t.Errorf("%s to %s: %q, want %q", from, to, got, want)
-			}
+	for _, l := range Langs {
+		if got, want := m.Text(l, T(Default, "node-orca.run_not_started_why", args)), T(l, "node-orca.run_not_started_why", args); got != want {
+			t.Errorf("%s: %q, want %q", l, got, want)
 		}
 	}
-	for _, other := range []string{"", "Digest", T(Default, "node-orca.memory_updated") + "!"} {
-		if got := m.Text(En, other); got != other {
+	for _, other := range []string{"", "Digest", T(Default, "node-orca.memory_updated") + "!", "Asked for approval", T(En, "node-orca.memory_updated")} {
+		if got := m.Text(Ja, other); got != other {
 			t.Errorf("%q became %q", other, got)
 		}
 	}

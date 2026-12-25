@@ -28,7 +28,8 @@ func (w *itemWriter) userWords(body orcart.JournalBody, text string) {
 // agent, someone in a chat app, or Orca itself (a bot's first prompt, and any origin it adds later). Both are empty for
 // the owner's own words, which a chat app can carry too. A marked row is never the owner's, however its words read: a
 // line that passes for the owner's can answer an Agent's question and settle a decision
-// (docs/assistant/owner-utterances.md).
+// (docs/assistant/owner-utterances.md). Orca's typedBy says nothing here: it has what Persona sends down as an agent's, and
+// a computer of the owner's that is signed in to another Orca account as not their own.
 func rowWriter(body orcart.JournalBody) (from string, source *proto.MessageSource) {
 	switch {
 	case body.AutomationRun != nil || body.Origin == journalwire.OriginAutomation:

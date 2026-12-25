@@ -189,8 +189,10 @@ func TestChatRowsOthersWrote(t *testing.T) {
 		from   string
 		source *proto.MessageSource
 	}{
-		{"typed in Orca", body{"typedBy": body{"kind": "device"}}, "", nil},
-		{"sent by Persona", nil, "", nil},
+		{"typed in Orca", body{"typedBy": body{"by": "host"}}, "", nil},
+		{"typed on a computer with another Orca account", body{"typedBy": body{"by": "device", "deviceId": "d1", "account": "Sam", "own": false}}, "", nil},
+		{"sent by Persona, over the local socket", body{"typedBy": body{"by": "agent"}}, "", nil},
+		{"with no mark at all", nil, "", nil},
 		{"the owner's from a chat app", body{"origin": "connector", "asker": body{"source": "chatapp", "role": "owner", "name": "Sam"}}, "", nil},
 		{"a schedule", body{"origin": "automation-run", "automationRun": body{"runId": "r", "automation": body{"id": "a", "name": "Morning digest"}}}, "", scheduled("Morning digest")},
 		{"a schedule without its run", body{"origin": "automation-run"}, "", scheduled("")},
