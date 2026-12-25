@@ -69,5 +69,5 @@ internal/generic         Custom hosts: webhooks, probes, renewal dates
 ```sh
 go -C extensions/cloud-hosts vet ./...
 go -C extensions/cloud-hosts test -race -count=1 ./...
-scripts/package.sh cloud-hosts
+scripts/extensions/package.sh cloud-hosts
 ```
