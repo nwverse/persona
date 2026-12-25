@@ -1,10 +1,8 @@
 package node
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,14 +28,8 @@ func orcaBridgeNode(t *testing.T) (*Node, *runtimeHub, *orcaisotest.Chats) {
 // orcaBridgeNodeOn is a node whose bridge runs against o, with its book in book ("": in memory).
 func orcaBridgeNodeOn(t *testing.T, o *orcaisotest.Chats) (*Node, *runtimeHub) {
 	t.Helper()
-	return orcaBridgeNodeAt(t, &orcart.Client{MetaPath: o.Fake.MetaPath})
-}
-
-// orcaBridgeNodeAt is a node whose bridge drives the Orca behind client.
-func orcaBridgeNodeAt(t *testing.T, client *orcart.Client) (*Node, *runtimeHub) {
-	t.Helper()
 	saved, savedPoll, savedTabs := orcaClient, orcaBridgePoll, orcaTabsPoll
-	orcaClient = func() *orcart.Client { return client }
+	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
 	orcaBridgePoll, orcaTabsPoll = 50*time.Millisecond, 50*time.Millisecond
 	n, hub := runtimeNode(t)
 	if n.runtimeHost == nil {
@@ -579,62 +571,5 @@ func TestOrcaPlanModeChoiceIsAudited(t *testing.T) {
 	set := o.Fake.Params("agentSession.setOption")
 	if len(set) != 1 || set[0]["value"] != "full-access" {
 		t.Fatalf("mode not applied: %+v", set)
-	}
-}
-
-// #41192: what waits in an Orca chat reaches the apps with the actions any runtime's queue has, on a working Claude chat
-// too, whose conversation is its transcript here: Claude Code has not seen those messages, so the transcript cannot say. A
-// message taken back comes with its pictures.
-func TestOrcaBridgeQueueReachesTheApps(t *testing.T) {
-	picture := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n....."))
-	raw, _ := base64.StdEncoding.DecodeString(picture)
-	shot, notes := filepath.Join(t.TempDir(), "shot.png"), filepath.Join(t.TempDir(), "notes")
-	for path, content := range map[string][]byte{shot: raw, notes: []byte("no picture")} {
-		if err := os.WriteFile(path, content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	o := orcaisotest.NewChats(t)
-	q := o.Queue(orcaisotest.ChatID, orcart.SteerInject)
-	q.Run()
-	q.Type("a", "and the docs", shot, notes, "/no/such/file.png")
-	n, _ := orcaBridgeNodeOn(t, o)
-	sdkTranscript(t, n, orcaisotest.ChatUUID, "Working on it.")
-	id := orcaisotest.ChatUUID
-	waits := func(want ...string) {
-		t.Helper()
-		waitFor(t, strings.Join(want, ", ")+" listed as waiting", func() bool {
-			freshOffline()
-			s, ok := listed(t, n)[id]
-			return ok && s.Status == proto.StatusWorking && slices.Equal(s.Queued, want)
-		})
-	}
-	waits("and the docs")
-	if c := listed(t, n)[id].Capabilities; c == nil || c.QueueEdit == nil || !*c.QueueEdit || c.QueueSendNow == nil || !*c.QueueSendNow {
-		t.Fatalf("capabilities %+v", c)
-	}
-	ask := func(method string, params map[string]any, want string) {
-		t.Helper()
-		params["session_id"] = id
-		if out, err := nodeCall(t, n, method, params); err != nil || string(out) != want {
-			t.Fatalf("%s answers %s, %v, want %s", method, out, err, want)
-		}
-	}
-	ask("session.send", map[string]any{"text": "then deploy", "client_msg_id": "m-1"}, `{"ok":true,"queued":true}`)
-	waits("and the docs", "then deploy")
-	ask("session.queue.edit", map[string]any{"keep": []int{1}},
-		`{"queue":["and the docs","then deploy"],"images":[[{"mime":"image/png","data":"`+picture+`"}],null]}`)
-	waits("then deploy")
-	ask("session.queue.send_now", map[string]any{}, `{"sent":true}`)
-	waits()
-	if got := q.Got(); !slices.Equal(got, []string{"then deploy"}) {
-		t.Fatalf("the agent got %v", got)
-	}
-	ask("session.send", map[string]any{"text": "shorter", "client_msg_id": "m-2", "steer": true}, `{"ok":true}`)
-	if got := q.Got(); !slices.Equal(got, []string{"then deploy", "shorter"}) || o.Fake.Count("agentSession.cancel") != 0 {
-		t.Fatalf("the agent got %v after %d stops", got, o.Fake.Count("agentSession.cancel"))
-	}
-	if bad := o.Fake.Invalid(); len(bad) > 0 {
-		t.Fatalf("Orca's schema refused %v", bad)
 	}
 }

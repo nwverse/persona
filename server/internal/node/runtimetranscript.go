@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -368,16 +369,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	// What waits in the runtime itself is on its row (Orca, T3 Code): Claude Code has not seen those messages. When nothing
-	// does, a session at work lists its transcript's queue, what the runtime handed over and Claude has not read. Claude has
-	// those already, so the runtime can neither change them nor send them sooner.
-	if len(s.Queued) == 0 && (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) {
-		if s.Queued = m.queue; len(s.Queued) > 0 && s.Capabilities != nil {
-			caps := *s.Capabilities // shared between rows
-			caps.QueueEdit, caps.QueueSendNow = proto.Bool(false), proto.Bool(false)
-			s.Capabilities = &caps
-		}
-	}
+	runtimeextras.TranscriptQueue(s, m.queue)
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
 	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)

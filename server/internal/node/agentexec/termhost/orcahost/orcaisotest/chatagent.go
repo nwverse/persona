@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
 // ChatAgent is a stand-in for an agent Orca runs as a chat over the Agent Client Protocol: no model, no account, no
@@ -94,13 +96,13 @@ func playChatAgent(dir string) {
 	}
 	var mu sync.Mutex
 	say := func(id json.RawMessage, key string, value any) {
-		line, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
+		line, _ := json.Marshal(orcarttest.Params{"jsonrpc": "2.0", "id": id, key: value})
 		mu.Lock()
 		defer mu.Unlock()
 		_, _ = os.Stdout.Write(append(line, '\n'))
 	}
 	_, err := os.Stat(filepath.Join(dir, "steers"))
-	steering := map[string]any{"steering": map[string]any{"supported": err == nil}}
+	steering := orcarttest.Params{"steering": orcarttest.Params{"supported": err == nil}}
 	stop := func() {}
 	for in := bufio.NewReader(os.Stdin); ; {
 		line, err := in.ReadBytes('\n')
@@ -134,12 +136,12 @@ func playChatAgent(dir string) {
 		}
 		switch m.Method {
 		case "initialize":
-			say(m.ID, "result", map[string]any{"protocolVersion": 1, "authMethods": []any{}, "agentInfo": map[string]any{"name": "stand-in", "version": "99.0.0"},
-				"agentCapabilities": map[string]any{"loadSession": true, "promptCapabilities": map[string]any{"image": true}, "_meta": steering}, "_meta": steering})
+			say(m.ID, "result", orcarttest.Params{"protocolVersion": 1, "authMethods": []any{}, "agentInfo": orcarttest.Params{"name": "stand-in", "version": "99.0.0"},
+				"agentCapabilities": orcarttest.Params{"loadSession": true, "promptCapabilities": orcarttest.Params{"image": true}, "_meta": steering}, "_meta": steering})
 		case "session/new":
-			say(m.ID, "result", map[string]any{"sessionId": "stand-in-" + strconv.Itoa(os.Getpid())})
+			say(m.ID, "result", orcarttest.Params{"sessionId": "stand-in-" + strconv.Itoa(os.Getpid())})
 		case "session/load", "session/resume":
-			say(m.ID, "result", map[string]any{})
+			say(m.ID, "result", orcarttest.Params{})
 		case "session/prompt":
 			n := chatPrompts(dir) + 1
 			_ = os.WriteFile(filepath.Join(dir, "prompt-"+strconv.Itoa(n)), nil, 0o600)
@@ -157,16 +159,16 @@ func playChatAgent(dir string) {
 						ended = err == nil
 					}
 				}
-				say(m.ID, "result", map[string]any{"stopReason": reason})
+				say(m.ID, "result", orcarttest.Params{"stopReason": reason})
 			}()
 		case "session/cancel":
 			stop()
 		case "_session/steering":
 			got()
-			say(m.ID, "result", map[string]any{"outcome": "injected"})
+			say(m.ID, "result", orcarttest.Params{"outcome": "injected"})
 		default:
 			if m.ID != nil {
-				say(m.ID, "error", map[string]any{"code": -32601, "message": "Method not found"})
+				say(m.ID, "error", orcarttest.Params{"code": -32601, "message": "Method not found"})
 			}
 		}
 	}

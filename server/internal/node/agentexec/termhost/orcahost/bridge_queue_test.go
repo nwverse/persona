@@ -30,8 +30,20 @@ type ranBridge struct {
 	told map[string][]orcawire.SessionRow
 }
 
-// runBridge runs a bridge that refreshes every poll.
+// runBridge runs a bridge on the fake Orca that refreshes every poll.
 func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridge {
+	t.Helper()
+	r := runBridgeOn(t, &orcart.Client{MetaPath: o.Fake.MetaPath}, &bookBridgeLocal{book: orca.OpenBook("")}, poll)
+	t.Cleanup(func() {
+		if bad := o.Fake.Invalid(); len(bad) > 0 {
+			t.Errorf("Orca's schema refused %v", bad)
+		}
+	})
+	return r
+}
+
+// runBridgeOn runs one on the Orca behind client.
+func runBridgeOn(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal, poll time.Duration) *ranBridge {
 	t.Helper()
 	bridgeEnd, nodeEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -54,7 +66,7 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- r.peer.Serve(ctx, nodeEnd) }()
-	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, &bookBridgeLocal{book: orca.OpenBook("")}, t.Logf)
+	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, poll, time.Hour) }()
 	t.Cleanup(func() {
 		cancel()
@@ -62,9 +74,6 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 		_ = nodeEnd.Close()
 		<-bridgeDone
 		<-nodeDone
-		if bad := o.Fake.Invalid(); len(bad) > 0 {
-			t.Errorf("Orca's schema refused %v", bad)
-		}
 	})
 	return r
 }
