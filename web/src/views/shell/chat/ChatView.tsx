@@ -5292,7 +5292,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const foldModel = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.model");
   const statusProps = !readOnlyTakeover && session ? {
     session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
-    onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
+    onCompact: isAssistant || readOnlySession || archivedHere || session.archived || session.deleted ? undefined : compactSession,
+    showSource: !readOnlyContinue,
     noContext: plain,
   } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));

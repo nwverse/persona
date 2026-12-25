@@ -11,6 +11,7 @@ import {
   normalizeContextBreakdown,
   summarizeSessionPerformance,
   summarizeStepTelemetry,
+  unattributedContextTokens,
 } from "./session-insights";
 import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } from "./token-rate";
 import type { ContextBreakdown, Item, Session } from "./types";
@@ -479,41 +480,119 @@ describe("formatHitRate", () => {
   });
 });
 
+describe("unattributedContextTokens", () => {
+  it("computes positive gap and safely clamps zero, negative, overflow, and missing inputs", () => {
+    const partial = normalizeContextBreakdown({ source: "estimated", conversation: 30_000, tool_outputs: 10_000 }, 200_000, 120_000)!;
+    // Positive gap: 120K reported - 40K occupied = 80K unattributed
+    expect(unattributedContextTokens(partial, 120_000)).toBe(80_000);
+    // Zero gap: 40K reported - 40K occupied = 0
+    expect(unattributedContextTokens(partial, 40_000)).toBe(0);
+    // Negative gap safe clamp: 25K reported < 40K occupied -> 0
+    expect(unattributedContextTokens(partial, 25_000)).toBe(0);
+    // Overflow clamp: 260K reported capped at 200K window -> 160K unattributed
+    expect(unattributedContextTokens(partial, 260_000)).toBe(160_000);
+    // Missing or non-positive inputs -> 0
+    expect(unattributedContextTokens(partial, 0)).toBe(0);
+    expect(unattributedContextTokens(partial, -100)).toBe(0);
+    expect(unattributedContextTokens(partial, Number.NaN)).toBe(0);
+    expect(unattributedContextTokens(null, 120_000)).toBe(0);
+    expect(unattributedContextTokens({ totalTokens: 0, occupiedTokens: 10_000 }, 50_000)).toBe(0);
+  });
+});
+
 describe("compactActionSupport", () => {
-  it("supports assistant chats only when hub exposes assistant_compact", () => {
+  it("supports assistant chats only when hub exposes assistant_compact and reports disabled reasons cleanly", () => {
     const asst: Session = { ...baseSession, assistant: true };
     expect(compactActionSupport(asst, { assistant: true, hubSupportsAssistantCompact: true })).toEqual({
       supported: true,
       mode: "assistant",
       running: false,
+      disabled: false,
+      disabledReason: null,
     });
     expect(compactActionSupport(
-      { ...asst, compaction: { state: "running", started_at: "2026-11-20T10:00:00Z" } },
-      { assistant: true, hubSupportsAssistantCompact: true },
+      { ...asst, status: "working", compaction: { state: "running", started_at: "2026-11-20T10:00:00Z" } },
+      { assistant: true, hubSupportsAssistantCompact: true, blocked: true, routed: true },
     )).toEqual({
       supported: true,
       mode: "assistant",
       running: true,
+      disabled: true,
+      disabledReason: "compacting",
+    });
+    expect(compactActionSupport(
+      { ...asst, state: "working" },
+      { assistant: true, hubSupportsAssistantCompact: true },
+    )).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
+    });
+    expect(compactActionSupport(asst, { assistant: true, hubSupportsAssistantCompact: true, routed: true, blocked: true })).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: true,
+      disabledReason: "routed",
+    });
+    expect(compactActionSupport(asst, { assistant: true, hubSupportsAssistantCompact: true, blocked: true })).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: true,
+      disabledReason: "blocked",
     });
     expect(compactActionSupport(asst, { assistant: true, hubSupportsAssistantCompact: false })).toEqual({
       supported: false,
       mode: null,
       running: false,
+      disabled: false,
+      disabledReason: null,
     });
+    expect(compactActionSupport({ ...asst, archived: true }, { assistant: true, hubSupportsAssistantCompact: true }).supported).toBe(false);
   });
 
-  it("supports agent chats only for terminal-command agents with send capability and callback", () => {
+  it("supports agent chats for terminal-command agents and preserves disabled state with reasons when busy, routed, or blocked", () => {
     expect(compactActionSupport(baseSession, { hasSendCompact: true })).toEqual({
       supported: true,
       mode: "agent",
       running: false,
+      disabled: false,
+      disabledReason: null,
     });
     expect(compactActionSupport({ ...baseSession, source_kind: "antigravity" }, { hasSendCompact: true }).supported).toBe(false);
     expect(compactActionSupport({ ...baseSession, capabilities: { send: false } }, { hasSendCompact: true }).supported).toBe(false);
     expect(compactActionSupport(baseSession, { hasSendCompact: false }).supported).toBe(false);
-    expect(compactActionSupport(baseSession, { hasSendCompact: true, blocked: true }).supported).toBe(false);
-    expect(compactActionSupport(baseSession, { hasSendCompact: true, routed: true }).supported).toBe(false);
-    expect(compactActionSupport({ ...baseSession, assistant: true }, { assistant: true, hubSupportsAssistantCompact: true, blocked: true }).supported).toBe(false);
-    expect(compactActionSupport({ ...baseSession, assistant: true }, { assistant: true, hubSupportsAssistantCompact: true, routed: true }).supported).toBe(false);
+    expect(compactActionSupport({ ...baseSession, deleted: true }, { hasSendCompact: true }).supported).toBe(false);
+    expect(compactActionSupport({ ...baseSession, status: "working" }, { hasSendCompact: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
+    });
+    expect(compactActionSupport({ ...baseSession, starting: true }, { hasSendCompact: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
+    });
+    expect(compactActionSupport(baseSession, { hasSendCompact: true, blocked: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "blocked",
+    });
+    expect(compactActionSupport(baseSession, { hasSendCompact: true, routed: true, blocked: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "routed",
+    });
   });
 });

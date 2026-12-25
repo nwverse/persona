@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
 import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } from "../../lib/token-rate";
@@ -318,7 +318,7 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     expect(document.querySelector("[data-session-insights]")).toBeNull();
   });
 
-  it("hides /compact when a task route is active or compactBlocked is set", async () => {
+  it("keeps /compact visible and disabled with clear reasons when routed, busy, or compactBlocked", async () => {
     const anchor = { current: host };
     const onCompact = vi.fn();
 
@@ -326,13 +326,38 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     await mount(
       <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} onClose={() => {}} />,
     );
-    expect(document.querySelector("[data-insights-compact]")).toBeNull();
+    const routedBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(routedBtn).not.toBeNull();
+    expect(routedBtn.disabled).toBe(true);
+    expect(routedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("routed");
+    const routedReason = document.querySelector("[data-insights-compact-reason]");
+    expect(routedReason?.textContent).toBe(t("chat-sessioninsights.compact_disabled_routed"));
+    expect(routedBtn.getAttribute("aria-describedby")).toBe(routedReason?.id);
+    await act(async () => { routedBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
 
     await act(async () => setRoute("s1", null));
     await mount(
+      <SessionInsightsPopover anchor={anchor} session={{ ...baseSession, status: "working" }} items={sampleItems} onCompact={onCompact} onClose={() => {}} />,
+    );
+    const busyBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(busyBtn).not.toBeNull();
+    expect(busyBtn.disabled).toBe(true);
+    expect(busyBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_busy"));
+    await act(async () => { busyBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
+
+    await mount(
       <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} compactBlocked onClose={() => {}} />,
     );
-    expect(document.querySelector("[data-insights-compact]")).toBeNull();
+    const blockedBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(blockedBtn).not.toBeNull();
+    expect(blockedBtn.disabled).toBe(true);
+    expect(blockedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("blocked");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_blocked"));
+    await act(async () => { blockedBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
   });
 
   it("toasts and keeps popover open when onCompact resolves false or assistant compaction fails", async () => {
@@ -880,5 +905,269 @@ describe("context inspector review regressions", () => {
     const handoffOrderBtn = [...orderList.querySelectorAll<HTMLButtonElement>("[data-inspector-segment]")][handoffIdx];
     await act(async () => handoffOrderBtn.click());
     expect(inspector.querySelector("[data-inspector-payload]")?.textContent).toContain("Continuing on Codex.");
+  });
+});
+
+describe("Issue #37790 context clarity, unattributed gray segment, hints, and i18n", () => {
+  it("shows explicit scope headers and subtitles for current context window vs cumulative usage in both classic and lab layouts", async () => {
+    const anchor = { current: host };
+    for (const labMode of [false, true]) {
+      if (labMode) localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
+      else localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      try {
+        await mount(<SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onClose={() => {}} />);
+        const dialog = document.querySelector("[data-session-insights]")!;
+        expect(dialog.querySelector("[data-insights-context-title]")?.textContent).toBe(t("chat-sessioninsights.context_section"));
+        expect(dialog.querySelector("[data-insights-context-scope]")?.textContent).toBe(t("chat-sessioninsights.context_scope_hint"));
+        // Cumulative scope hint is visible in the DisclosureSection header even while collapsed
+        const tokensFold = dialog.querySelector("[data-insights-tokens]")!;
+        expect(tokensFold.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+        expect(tokensFold.querySelector("[data-insights-tokens-scope]")?.textContent).toBe(t("chat-sessioninsights.tokens_scope_hint"));
+      } finally {
+        localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      }
+    }
+  });
+
+  it("renders a neutral gray unattributed segment and matching legend row instead of collapsing to a solid blue bar, and handles zero, negative, and missing breakdown boundaries", async () => {
+    const anchor = { current: host };
+
+    // 1. Positive gap on partial breakdown: 100K reported context vs 40K attributed -> 20% colored + 30% gray = 50%
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 100_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 10_000,
+            conversation: 30_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const bar = document.querySelector("[data-insights-stacked-bar]")!;
+    expect(bar).not.toBeNull();
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    const graySeg = bar.querySelector<HTMLElement>("[data-inspector-unattributed]")!;
+    expect(graySeg).not.toBeNull();
+    expect(parseFloat(graySeg.style.width)).toBeCloseTo(30);
+    const allSegs = [...bar.querySelectorAll<HTMLElement>("[data-breakdown-segment], [data-inspector-unattributed]")];
+    expect(allSegs.reduce((sum, el) => sum + parseFloat(el.style.width), 0)).toBeCloseTo(50);
+    const unattributedRow = document.querySelector('[data-breakdown-row="unattributed"]')!;
+    expect(unattributedRow).not.toBeNull();
+    expect(unattributedRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+    expect(unattributedRow.textContent).toContain("60K");
+    expect(unattributedRow.textContent).toContain("30%");
+
+    // 2. Zero gap: exact match -> no gray unattributed segment or row
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 40_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 10_000,
+            tools_and_mcp: 5_000,
+            conversation: 15_000,
+            tool_outputs: 10_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).not.toBeNull();
+    expect(document.querySelector("[data-inspector-unattributed]")).toBeNull();
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+
+    // 3. Negative gap safe clamp (context_tokens < occupiedTokens): no negative width, no gray segment
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 20_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 10_000,
+            tools_and_mcp: 10_000,
+            conversation: 20_000,
+            tool_outputs: 20_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).not.toBeNull();
+    expect(document.querySelector("[data-inspector-unattributed]")).toBeNull();
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+
+    // 4. No protocol breakdown -> falls back cleanly to ContextUsageBar
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{ ...baseSession, context_tokens: 100_000, context_window: 200_000, context_breakdown: undefined }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).toBeNull();
+    expect(document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("50");
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+  });
+
+  it("shows actionable optimization hints for history vs tools/system top consumers without adding unregistered controls", async () => {
+    const anchor = { current: host };
+    const onCompact = vi.fn().mockResolvedValue(true);
+
+    // History dominates + compact enabled -> shows ready compact hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onCompact={onCompact}
+        onClose={() => {}}
+      />,
+    );
+    const compactHint = document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')!;
+    expect(compactHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_compact_ready"));
+
+    // History dominates + session running -> shows wait hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          status: "working",
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onCompact={onCompact}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')?.textContent)
+      .toBe(t("chat-sessioninsights.breakdown_hint_compact_wait"));
+
+    // History dominates + compact unsupported -> shows new-chat hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          source_kind: "antigravity",
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')?.textContent)
+      .toBe(t("chat-sessioninsights.breakdown_hint_compact_unavailable"));
+
+    // Tools & MCP dominates -> guides user to inspect Tools & MCP row
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 10_000,
+            tools_and_mcp: 50_000,
+            conversation: 10_000,
+            tool_outputs: 10_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const toolsHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(toolsHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools"));
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-breakdown-row="tools_and_mcp"] button')!.click();
+    });
+    expect(document.querySelector("[data-context-inspector]")).not.toBeNull();
+    expect(document.querySelector('[data-inspector-group="tools_and_mcp"] > button')?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("provides plain-language copy and all new insight keys across en, zh-Hans, and ja", async () => {
+    const prev = currentLanguage();
+    const requiredKeys = [
+      "context_section",
+      "context_scope_hint",
+      "tokens_section",
+      "tokens_scope_hint",
+      "breakdown_unattributed",
+      "breakdown_unattributed_hint",
+      "compact_disabled_compacting",
+      "compact_disabled_busy",
+      "compact_disabled_routed",
+      "compact_disabled_blocked",
+      "breakdown_hint_compact_ready",
+      "breakdown_hint_compact_wait",
+      "breakdown_hint_compact_unavailable",
+      "breakdown_hint_inspect_tools",
+      "breakdown_hint_inspect_system",
+      "breakdown_hint_inspect_injections",
+      "inspector_kind_runtime",
+      "inspector_prompt",
+      "inspector_runtime_missing",
+    ] as const;
+    try {
+      for (const lang of ["en", "zh-Hans", "ja"] as const) {
+        await initI18n(lang);
+        for (const key of requiredKeys) {
+          const val = t(`chat-sessioninsights.${key}`);
+          expect(val, `${lang}:${key}`).toBeTruthy();
+          expect(val, `${lang}:${key}`).not.toContain("chat-sessioninsights.");
+        }
+        expect(t("chat-sessioninsights.inspector_kind_runtime")).not.toMatch(/Runtime base|运行时基线|ランタイムの基準値/);
+        expect(t("chat-sessioninsights.inspector_prompt")).not.toMatch(/Built-in runtime prompt|运行时内置私有提示词|ランタイム内蔵プロンプト/);
+      }
+    } finally {
+      await initI18n(prev);
+    }
   });
 });
