@@ -39,7 +39,7 @@ func PrepareTaskWorkspacePreference[S any](
 		return PreparedChange[S]{}, errors.New("value must be prefer-existing or prefer-new")
 	}
 	if current == value {
-		return PreparedChange[S]{Summary: TaskWorkspacePreferenceKey + " is unchanged"}, nil
+		return PreparedChange[S]{summary: TaskWorkspacePreferenceKey + " is unchanged"}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this manager")
@@ -47,23 +47,23 @@ func PrepareTaskWorkspacePreference[S any](
 	summary := TaskWorkspacePreferenceKey + " is " + value + " for new task plans"
 	assign := func(v *S) error { return write(v, value) }
 	return PreparedChange[S]{
-		Summary: summary,
-		CardText: func(l i18n.Lang) string {
+		summary: summary,
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_task_workspace_preference", i18n.Args{"before": current, "after": value})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return summary, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:  current,
-			After:   value,
-			Current: currentValue,
-			Assign:  assign,
-			Applied: summary,
+		reversible: &PreparedReversible[S]{
+			before:  current,
+			after:   value,
+			current: currentValue,
+			assign:  assign,
+			applied: summary,
 		},
 	}, nil
 }

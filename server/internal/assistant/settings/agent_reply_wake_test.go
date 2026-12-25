@@ -47,16 +47,16 @@ func TestSetAgentReplyWakeDefault(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.saves == 0 {
-				if prepared.Summary != "assistant.agent_reply_wake_default is unchanged" || prepared.Apply != nil || prepared.Reversible != nil {
+				if prepared.summary != "assistant.agent_reply_wake_default is unchanged" || prepared.apply != nil || prepared.reversible != nil {
 					t.Fatalf("unchanged returned %+v", prepared)
 				}
 				return
 			}
-			if prepared.CardText == nil || prepared.Reversible == nil {
+			if prepared.cardText == nil || prepared.reversible == nil {
 				t.Fatal("missing card or reversible image")
 			}
-			if got, err := prepared.Apply(ctx); err != nil || got != prepared.Summary {
-				t.Fatalf("apply = %q, %v; summary %q", got, err, prepared.Summary)
+			if got, err := prepared.apply(ctx); err != nil || got != prepared.summary {
+				t.Fatalf("apply = %q, %v; summary %q", got, err, prepared.summary)
 			}
 			if saves != tc.saves {
 				t.Fatalf("save calls=%d, want %d", saves, tc.saves)
@@ -74,7 +74,7 @@ func TestSetAgentReplyWakeDefault(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := prepared.Apply(ctx); err == nil || err.Error() != "db down" {
+		if _, err := prepared.apply(ctx); err == nil || err.Error() != "db down" {
 			t.Fatalf("apply err = %v", err)
 		}
 	})

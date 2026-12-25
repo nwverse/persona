@@ -36,7 +36,7 @@ func SetAgentReplyWakeDefault[S any](
 	}
 	after := mode.String()
 	if current == after {
-		return PreparedChange[S]{Summary: AgentReplyWakeKey + " is unchanged"}, nil
+		return PreparedChange[S]{summary: AgentReplyWakeKey + " is unchanged"}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -44,23 +44,23 @@ func SetAgentReplyWakeDefault[S any](
 	summary := AgentReplyWakeKey + " is " + after + " for agent_send without reply_wake on supervised tasks"
 	assign := func(v *S) error { return write(v, after) }
 	return PreparedChange[S]{
-		Summary: summary,
-		CardText: func(l i18n.Lang) string {
+		summary: summary,
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_agent_reply_wake_default", i18n.Args{"before": current, "after": after})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return summary, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:  current,
-			After:   after,
-			Current: currentValue,
-			Assign:  assign,
-			Applied: summary,
+		reversible: &PreparedReversible[S]{
+			before:  current,
+			after:   after,
+			current: currentValue,
+			assign:  assign,
+			applied: summary,
 		},
 	}, nil
 }

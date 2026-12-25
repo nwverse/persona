@@ -57,28 +57,76 @@ func SupervisionBatchMinutesOf(value *int) int {
 // root package supplies typed profile accessors because this package must not
 // import the root package.
 type PreparedReversible[S any] struct {
-	Before      any
-	After       any
-	CheckRaw    any
-	RawBefore   json.RawMessage
-	RawAfter    json.RawMessage
-	RawCheck    json.RawMessage
-	RawCurrent  func(S) json.RawMessage
-	Current     func(S) any
-	Assign      func(*S) error
-	Applied     string
-	AfterSave   func(context.Context)
-	RestoreArgs json.RawMessage
+	before      any
+	after       any
+	checkRaw    any
+	rawBefore   json.RawMessage
+	rawAfter    json.RawMessage
+	rawCheck    json.RawMessage
+	rawCurrent  func(S) json.RawMessage
+	current     func(S) any
+	assign      func(*S) error
+	applied     string
+	afterSave   func(context.Context)
+	restoreArgs json.RawMessage
 }
 
 // PreparedChange is the package-independent result of validating a setting.
 // A nil Apply means the setting was unchanged.
 type PreparedChange[S any] struct {
-	Summary    string
-	CardText   func(i18n.Lang) string
-	Apply      func(context.Context) (string, error)
-	Reversible *PreparedReversible[S]
+	summary    string
+	cardText   func(i18n.Lang) string
+	apply      func(context.Context) (string, error)
+	reversible *PreparedReversible[S]
 }
+
+// Summary returns the unchanged or applied summary.
+func (c PreparedChange[S]) Summary() string { return c.summary }
+
+// CardText returns the approval-card renderer.
+func (c PreparedChange[S]) CardText() func(i18n.Lang) string { return c.cardText }
+
+// ApplyFunc returns the apply closure, or nil when the setting is unchanged.
+func (c PreparedChange[S]) ApplyFunc() func(context.Context) (string, error) { return c.apply }
+
+// ReversibleImage returns the restore image.
+func (c PreparedChange[S]) ReversibleImage() *PreparedReversible[S] { return c.reversible }
+
+// Before returns the previous value.
+func (r *PreparedReversible[S]) Before() any { return r.before }
+
+// After returns the new value.
+func (r *PreparedReversible[S]) After() any { return r.after }
+
+// RawBefore returns the previous raw value.
+func (r *PreparedReversible[S]) RawBefore() json.RawMessage { return r.rawBefore }
+
+// RawAfter returns the new raw value.
+func (r *PreparedReversible[S]) RawAfter() json.RawMessage { return r.rawAfter }
+
+// RawCheck returns the raw current value used by the approval check.
+func (r *PreparedReversible[S]) RawCheck() json.RawMessage { return r.rawCheck }
+
+// RawCurrent returns the raw current-value reader.
+func (r *PreparedReversible[S]) RawCurrent() func(S) json.RawMessage { return r.rawCurrent }
+
+// Current returns the current-value reader.
+func (r *PreparedReversible[S]) Current() func(S) any { return r.current }
+
+// Assign returns the profile assignment closure.
+func (r *PreparedReversible[S]) Assign() func(*S) error { return r.assign }
+
+// Applied returns the applied confirmation text.
+func (r *PreparedReversible[S]) Applied() string { return r.applied }
+
+// AfterSave returns the post-save side effect.
+func (r *PreparedReversible[S]) AfterSave() func(context.Context) { return r.afterSave }
+
+// RestoreArgs returns extra restore tool arguments.
+func (r *PreparedReversible[S]) RestoreArgs() json.RawMessage { return r.restoreArgs }
+
+// HasRaw reports whether the image uses raw JSON values.
+func (r *PreparedReversible[S]) HasRaw() bool { return len(r.rawBefore) > 0 }
 
 // PrepareAutoSupervisionMode validates assistant.auto_supervision_mode and
 // builds its card, apply and restore image.
@@ -96,7 +144,7 @@ func PrepareAutoSupervisionMode[S any](
 		return PreparedChange[S]{}, errors.New("value must be all, outcomes or off")
 	}
 	if mode == currentMode {
-		return PreparedChange[S]{Summary: "assistant.auto_supervision_mode is unchanged"}, nil
+		return PreparedChange[S]{summary: "assistant.auto_supervision_mode is unchanged"}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -108,22 +156,22 @@ func PrepareAutoSupervisionMode[S any](
 	applied := fmt.Sprintf("assistant.auto_supervision_mode is %s now (applied at once; what the new mode drops is withdrawn, nothing withdrawn is replayed).", mode)
 	assign := func(v *S) error { return write(v, mode, on) }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string {
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_auto_supervision_mode", i18n.Args{"before": name(l, currentMode), "after": name(l, mode)})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return applied, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:  currentMode,
-			After:   mode,
-			Current: current,
-			Assign:  assign,
-			Applied: applied,
+		reversible: &PreparedReversible[S]{
+			before:  currentMode,
+			after:   mode,
+			current: current,
+			assign:  assign,
+			applied: applied,
 		},
 	}, nil
 }
@@ -147,7 +195,7 @@ func PrepareSupervisionBatchMinutes[S any](
 	}
 	value := *input
 	if value == before {
-		return PreparedChange[S]{Summary: i18n.T(lang, "assistant-settings_tool.supervision_batch_minutes_unchanged")}, nil
+		return PreparedChange[S]{summary: i18n.T(lang, "assistant-settings_tool.supervision_batch_minutes_unchanged")}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -155,10 +203,10 @@ func PrepareSupervisionBatchMinutes[S any](
 	savedMsg := i18n.T(lang, "assistant-settings_tool.supervision_batch_minutes_saved", i18n.Args{"value": value})
 	assign := func(v *S) error { return write(v, value) }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string {
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_supervision_batch_minutes", i18n.Args{"before": before, "after": value})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
@@ -168,13 +216,13 @@ func PrepareSupervisionBatchMinutes[S any](
 			}
 			return savedMsg, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:    before,
-			After:     value,
-			Current:   current,
-			Assign:    assign,
-			Applied:   savedMsg,
-			AfterSave: afterSave,
+		reversible: &PreparedReversible[S]{
+			before:    before,
+			after:     value,
+			current:   current,
+			assign:    assign,
+			applied:   savedMsg,
+			afterSave: afterSave,
 		},
 	}, nil
 }
@@ -197,7 +245,7 @@ func PrepareAutoSupervisionMessages[S any](
 		return PreparedChange[S]{}, errors.New("value must be true or false")
 	}
 	if on == currentOn {
-		return PreparedChange[S]{Summary: "assistant.auto_supervision_messages is unchanged"}, nil
+		return PreparedChange[S]{summary: "assistant.auto_supervision_messages is unchanged"}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -206,25 +254,25 @@ func PrepareAutoSupervisionMessages[S any](
 	applied := fmt.Sprintf("assistant.auto_supervision_messages is %v now (settingsChanged applies the switch at once; turning it off withdraws what waited, turning it on replays nothing).", on)
 	assign := func(v *S) error { return write(v, on) }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string {
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_auto_supervision_messages", i18n.Args{
 				"before": i18n.T(l, word[currentOn]), "after": i18n.T(l, word[on]),
 			})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return applied, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:      currentOn,
-			After:       on,
-			Current:     currentPair,
-			Assign:      assign,
-			Applied:     applied,
-			RestoreArgs: autoSupervisionRestoreArgs(currentMode),
+		reversible: &PreparedReversible[S]{
+			before:      currentOn,
+			after:       on,
+			current:     currentPair,
+			assign:      assign,
+			applied:     applied,
+			restoreArgs: autoSupervisionRestoreArgs(currentMode),
 		},
 	}, nil
 }
@@ -271,10 +319,10 @@ func PrepareReversibleBoolSetting[S any](
 	}
 	if auto {
 		if bytes.Equal(beforeRaw, SettingJSON(next)) {
-			return PreparedChange[S]{Summary: unchanged}, nil
+			return PreparedChange[S]{summary: unchanged}, nil
 		}
 	} else if after == current {
-		return PreparedChange[S]{Summary: unchanged}, nil
+		return PreparedChange[S]{summary: unchanged}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -283,24 +331,24 @@ func PrepareReversibleBoolSetting[S any](
 	message := fmt.Sprintf(applied, after)
 	assign := func(v *S) error { return write(v, next) }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string {
+		cardText: func(l i18n.Lang) string {
 			return card(l, i18n.T(l, word[current]), i18n.T(l, word[after]))
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return message, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			RawBefore: beforeRaw,
-			RawAfter:  SettingJSON(next),
-			RawCurrent: func(v S) json.RawMessage {
+		reversible: &PreparedReversible[S]{
+			rawBefore: beforeRaw,
+			rawAfter:  SettingJSON(next),
+			rawCurrent: func(v S) json.RawMessage {
 				return readRaw(v)
 			},
-			Assign:  assign,
-			Applied: message,
+			assign:  assign,
+			applied: message,
 		},
 	}, nil
 }

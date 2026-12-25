@@ -31,7 +31,7 @@ func PrepareBoolSetting[S any](
 	}
 	before := current(ctx)
 	if on == before {
-		return PreparedChange[S]{Summary: unchanged}, nil
+		return PreparedChange[S]{summary: unchanged}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -40,22 +40,22 @@ func PrepareBoolSetting[S any](
 	message := fmt.Sprintf(applied, on)
 	assign := func(v *S) error { write(v, on); return nil }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string {
+		cardText: func(l i18n.Lang) string {
 			return card(l, i18n.T(l, word[before]), i18n.T(l, word[on]))
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
 			changed(ctx)
 			return message, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:  before,
-			After:   on,
-			Current: read,
-			Assign:  assign,
-			Applied: message,
+		reversible: &PreparedReversible[S]{
+			before:  before,
+			after:   on,
+			current: read,
+			assign:  assign,
+			applied: message,
 		},
 	}, nil
 }

@@ -14,67 +14,67 @@ func TestResolveDefaultReplyWake(t *testing.T) {
 	}{
 		{
 			name:     "explicit reply_wake never uses the default",
-			facts:    DefaultReplyWakeFacts{Omitted: false, Supervised: true, Setting: "none", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: false, supervised: true, setting: "none", mode: "all"},
 			wantMode: "immediate", applied: false,
 		},
 		{
 			name:     "handoff never uses the default",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Handoff: true, Supervised: true, Setting: "none", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, handoff: true, supervised: true, setting: "none", mode: "all"},
 			wantMode: "immediate", applied: false,
 		},
 		{
 			name:     "unsupervised task stays immediate",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: false, Setting: "none", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: false, setting: "none", mode: "all"},
 			wantMode: "immediate", applied: false,
 		},
 		{
 			name:     "empty setting is immediate",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, mode: "all"},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "explicit immediate setting",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "immediate", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "immediate", mode: "all"},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "deferred setting",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "deferred", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "deferred", mode: "all"},
 			wantMode: "deferred", applied: true,
 		},
 		{
 			name:     "none setting with all supervision has review/idle fallback",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "none", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "none", mode: "all"},
 			wantMode: "none", applied: true,
 		},
 		{
 			name:     "outcomes keeps none because terminal review/report still signal",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "none", Mode: "outcomes"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "none", mode: "outcomes"},
 			wantMode: "none", applied: true,
 		},
 		{
 			name:     "unknown setting falls back to immediate",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "bogus", Mode: "all"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "bogus", mode: "all"},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "off supervision has no terminal fallback so default is immediate",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "none", Mode: "off"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "none", mode: "off"},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "off wins over deferred too",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "deferred", Mode: "off"},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "deferred", mode: "off"},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "parked native loop may keep the park so default is immediate",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "none", Mode: "all", Parked: true, NativeLoop: true},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "none", mode: "all", parked: true, nativeLoop: true},
 			wantMode: "immediate", applied: true,
 		},
 		{
 			name:     "parked agent without native loop is reopened by the send, so none stands",
-			facts:    DefaultReplyWakeFacts{Omitted: true, Supervised: true, Setting: "none", Mode: "all", Parked: true, NativeLoop: false},
+			facts:    DefaultReplyWakeFacts{omitted: true, supervised: true, setting: "none", mode: "all", parked: true, nativeLoop: false},
 			wantMode: "none", applied: true,
 		},
 	} {

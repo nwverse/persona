@@ -67,17 +67,11 @@ func (s *Service) waitAgentReply(ctx context.Context, receipt, inputID string, w
 // the decision itself lives in agentwait.ResolveDefaultReplyWake.
 func (s *Service) resolveSendReplyWake(ctx context.Context, self, machine, session string, omitted, handoff bool, target proto.Session) (agentwait.ReplyWakePolicy, bool) {
 	cfg := s.settings(ctx)
-	facts := agentwait.DefaultReplyWakeFacts{
-		Omitted: omitted,
-		Handoff: handoff,
-		Setting: cfg.AgentReplyWakeDefault,
-		Mode:    s.supervisionMode(ctx),
-	}
+	facts := agentwait.NewDefaultReplyWakeFacts(
+		omitted, handoff, false, cfg.AgentReplyWakeDefault, s.supervisionMode(ctx), false, target.Loop != nil)
 	if t, ok := s.taskOf(ctx, machine, session); ok {
-		facts.Supervised = s.effectiveSupervisor(ctx, cfg, t) == self
-		facts.Parked = t.Supervision.parking() != nil
+		facts = facts.WithSupervisedTask(s.effectiveSupervisor(ctx, cfg, t) == self, t.Supervision.parking() != nil)
 	}
-	facts.NativeLoop = target.Loop != nil
 	policy, applied := agentwait.ResolveDefaultReplyWake(facts)
 	return policy, applied
 }

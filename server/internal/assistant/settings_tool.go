@@ -214,27 +214,29 @@ func (s *Service) updatePreparedSetting(ctx context.Context, assign func(*Settin
 }
 
 func (s *Service) preparedOwnChange(ctx context.Context, prepared settings.PreparedChange[Settings]) *ownChange {
-	if prepared.Apply == nil {
-		return &ownChange{summary: prepared.Summary}
+	apply := prepared.ApplyFunc()
+	if apply == nil {
+		return &ownChange{summary: prepared.Summary()}
 	}
-	r := prepared.Reversible
+	r := prepared.ReversibleImage()
 	var reversible *reversibleSetting
-	if len(r.RawBefore) > 0 {
+	if r.HasRaw() {
+		rawCurrent := r.RawCurrent()
 		reversible = &reversibleSetting{
-			before: r.RawBefore, after: r.RawAfter, checkRaw: r.RawCheck,
-			current: func(v Settings) json.RawMessage { return r.RawCurrent(v) },
-			assign:  r.Assign, applied: r.Applied, afterSave: r.AfterSave,
+			before: r.RawBefore(), after: r.RawAfter(), checkRaw: r.RawCheck(),
+			current: func(v Settings) json.RawMessage { return rawCurrent(v) },
+			assign:  r.Assign(), applied: r.Applied(), afterSave: r.AfterSave(),
 		}
 	} else {
-		reversible = s.settingsReversible(ctx, r.Before, r.After,
-			r.Current, r.Assign, r.Applied, r.AfterSave)
+		reversible = s.settingsReversible(ctx, r.Before(), r.After(),
+			r.Current(), r.Assign(), r.Applied(), r.AfterSave())
 	}
-	if len(r.RestoreArgs) > 0 {
-		reversible.restoreArgs = r.RestoreArgs
+	if restoreArgs := r.RestoreArgs(); len(restoreArgs) > 0 {
+		reversible.restoreArgs = restoreArgs
 	}
 	return &ownChange{
-		cardText:   prepared.CardText,
-		apply:      prepared.Apply,
+		cardText:   prepared.CardText(),
+		apply:      apply,
 		reversible: reversible,
 	}
 }

@@ -36,7 +36,7 @@ func PrepareEnumSetting[S any](
 		return PreparedChange[S]{}, errors.New(invalid)
 	}
 	if value == before {
-		return PreparedChange[S]{Summary: key + " is unchanged"}, nil
+		return PreparedChange[S]{summary: key + " is unchanged"}, nil
 	}
 	if !hasStore() {
 		return PreparedChange[S]{}, errors.New("no database on this hub")
@@ -44,8 +44,8 @@ func PrepareEnumSetting[S any](
 	message := applied(value)
 	assign := func(v *S) error { return write(v, value) }
 	return PreparedChange[S]{
-		CardText: func(l i18n.Lang) string { return card(l, before, value) },
-		Apply: func(ctx context.Context) (string, error) {
+		cardText: func(l i18n.Lang) string { return card(l, before, value) },
+		apply: func(ctx context.Context) (string, error) {
 			if err := save(ctx, assign); err != nil {
 				return "", err
 			}
@@ -56,13 +56,13 @@ func PrepareEnumSetting[S any](
 			}
 			return message, nil
 		},
-		Reversible: &PreparedReversible[S]{
-			Before:    before,
-			After:     value,
-			Current:   current,
-			Assign:    assign,
-			Applied:   message,
-			AfterSave: afterSave,
+		reversible: &PreparedReversible[S]{
+			before:    before,
+			after:     value,
+			current:   current,
+			assign:    assign,
+			applied:   message,
+			afterSave: afterSave,
 		},
 	}, nil
 }

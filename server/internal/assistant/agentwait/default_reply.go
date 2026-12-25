@@ -6,20 +6,33 @@ import "bytes"
 // choosing the omitted reply_wake default. The facts stay primitive so the
 // decision is table-testable without the Service, the task ledger or the hub.
 type DefaultReplyWakeFacts struct {
-	// Omitted reports that the send did not carry reply_wake (null counts as omitted).
-	Omitted bool
-	// Handoff reports that the send carries a task handoff; handoffs never use the default.
-	Handoff bool
-	// Supervised reports that the target session runs an open task whose supervisor is the sender.
-	Supervised bool
-	// Setting is the stored assistant.agent_reply_wake_default raw value.
-	Setting string
-	// Mode is the automatic supervision mode ("all", "outcomes", "off"). Empty means all.
-	Mode string
-	// Parked reports that the task is parked at send time.
-	Parked bool
-	// NativeLoop reports that the agent is driven by a native schedule, whose turn keeps the park.
-	NativeLoop bool
+	omitted    bool
+	handoff    bool
+	supervised bool
+	setting    string
+	mode       string
+	parked     bool
+	nativeLoop bool
+}
+
+// NewDefaultReplyWakeFacts builds the primitive facts gathered by the root package.
+func NewDefaultReplyWakeFacts(omitted, handoff, supervised bool, setting, mode string, parked, nativeLoop bool) DefaultReplyWakeFacts {
+	return DefaultReplyWakeFacts{
+		omitted:    omitted,
+		handoff:    handoff,
+		supervised: supervised,
+		setting:    setting,
+		mode:       mode,
+		parked:     parked,
+		nativeLoop: nativeLoop,
+	}
+}
+
+// WithSupervisedTask records whether the task is supervised by the sender and whether it is parked.
+func (f DefaultReplyWakeFacts) WithSupervisedTask(supervised, parked bool) DefaultReplyWakeFacts {
+	f.supervised = supervised
+	f.parked = parked
+	return f
 }
 
 // ResolveDefaultReplyWake chooses the policy for a send that omitted reply_wake.
@@ -31,16 +44,16 @@ type DefaultReplyWakeFacts struct {
 // wait ends. Explicit reply_wake values are resolved by ParseReplyWake and never
 // reach this function, so their semantics are unchanged.
 func ResolveDefaultReplyWake(facts DefaultReplyWakeFacts) (ReplyWakePolicy, bool) {
-	if !facts.Omitted || facts.Handoff || !facts.Supervised {
+	if !facts.omitted || facts.handoff || !facts.supervised {
 		return NewReplyWakePolicy(ReplyWakeImmediate), false
 	}
-	if facts.Mode == SupervisionModeOff {
+	if facts.mode == SupervisionModeOff {
 		return NewReplyWakePolicy(ReplyWakeImmediate), true
 	}
-	if facts.Parked && facts.NativeLoop {
+	if facts.parked && facts.nativeLoop {
 		return NewReplyWakePolicy(ReplyWakeImmediate), true
 	}
-	return DefaultPolicy(facts.Setting), true
+	return DefaultPolicy(facts.setting), true
 }
 
 // SupervisionModeOff is the settings value that suppresses every automatic
