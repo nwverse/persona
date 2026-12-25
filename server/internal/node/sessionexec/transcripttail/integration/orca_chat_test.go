@@ -48,13 +48,20 @@ func (l *chatLog) say(role, text string) time.Time {
 	content := []map[string]any{{"type": "text", "text": text}}
 	id := fmt.Sprintf("l%d", len(l.lines))
 	if l.codex {
-		kind := map[string]string{"user": "UserMessage", "assistant": "AgentMessage"}[role]
-		l.add(map[string]any{"type": "event_msg", "payload": map[string]any{"type": "item_completed",
-			"item": map[string]any{"type": kind, "id": id, "phase": "final_answer", "content": content}}})
-	} else {
-		l.add(map[string]any{"type": role, "uuid": id, "entrypoint": l.by, "cwd": "/w/app",
-			"message": map[string]any{"id": id, "role": role, "model": "claude-test", "stop_reason": "end_turn", "content": content}})
+		event := func(payload map[string]any) time.Time {
+			l.add(map[string]any{"type": "event_msg", "payload": payload})
+			return l.at
+		}
+		if role == "user" {
+			event(map[string]any{"type": "task_started", "turn_id": id})
+			return event(map[string]any{"type": "item_completed", "item": map[string]any{"type": "UserMessage", "id": id, "content": content}})
+		}
+		at := event(map[string]any{"type": "item_completed", "item": map[string]any{"type": "AgentMessage", "id": id, "phase": "final_answer", "content": content}})
+		event(map[string]any{"type": "task_complete", "turn_id": id})
+		return at
 	}
+	l.add(map[string]any{"type": role, "uuid": id, "entrypoint": l.by, "cwd": "/w/app",
+		"message": map[string]any{"id": id, "role": role, "model": "claude-test", "stop_reason": "end_turn", "content": content}})
 	return l.at
 }
 
@@ -219,6 +226,7 @@ func (o *oneNode) row(id string, want func(proto.Session) bool) (s proto.Session
 }
 
 const (
+	chatID   = "aaaaaaaa-0000-4000-8000-0000000000c1" // the runtime's own id of the chat
 	claudeID = "dddddddd-0000-4000-8000-0000000000c1"
 	threadID = "0e000000-0000-4000-8000-0000000000c1"
 )
@@ -259,12 +267,12 @@ func TestRowAfterAQuietEnd(t *testing.T) {
 			l := newLog(c.codex, c.by)
 			l.say("user", "How far is it?")
 			said := l.say("assistant", ask)
-			l.say("user", "Look at the inbox.")
+			l.say("user", run)
 			end := l.say("assistant", "NO_REPLY")
 			if c.blob {
 				l.lines = append(l.lines, `{"type":"api-request-blob","sessionId":"s","blob":"`+strings.Repeat("x", 400<<10)+`"}`)
 			}
-			row := map[string]any{"session_id": "chat-1", "agent": "claude", "status": "done", "transcript": claudeID, "cwd": "/w/app", "updated_at": end}
+			row := map[string]any{"session_id": chatID, "agent": "claude", "status": "done", "transcript": claudeID, "cwd": "/w/app", "updated_at": end}
 			path := claudePath(home)
 			if c.codex {
 				path = rolloutPath(home, l.at)
@@ -278,12 +286,12 @@ func TestRowAfterAQuietEnd(t *testing.T) {
 				if c.codex {
 					want = ask // what the runtime says of its row
 				}
-				if s := o.row("chat-1", func(s proto.Session) bool { return s.LastText == want }); s.QuietEnd() {
+				if s := o.row(chatID, func(s proto.Session) bool { return s.LastText == want }); s.QuietEnd() {
 					t.Fatalf("an agent's own words read as a quiet end: %+v", s)
 				}
 				return
 			}
-			s := o.row("chat-1", func(s proto.Session) bool { return s.QuietEnd() })
+			s := o.row(chatID, func(s proto.Session) bool { return s.QuietEnd() })
 			if s.LastText != ask || s.Asks != "Ship it on Friday?" || !s.SaidAt().Equal(said) || !s.UpdatedAt.Equal(end) || s.Status != proto.StatusDone {
 				t.Fatalf("last text %q, asks %q, said at %v (want %v), updated %v (want %v), %s", s.LastText, s.Asks, s.SaidAt(), said, s.UpdatedAt, end, s.Status)
 			}
@@ -305,12 +313,10 @@ func TestOwnerLinesOfAnOrcaChat(t *testing.T) {
 			l.say("user", mail)
 			l.say("assistant", "NO_REPLY")
 			end := l.say("user", hers)
-			row := map[string]any{"session_id": "chat-1", "agent": "claude", "status": "done", "transcript": claudeID, "cwd": "/w/app", "updated_at": end}
+			rows := []map[string]any{{"session_id": chatID, "agent": "claude", "status": "done", "transcript": claudeID, "cwd": "/w/app", "updated_at": end}}
 			path := claudePath(home)
-			if codex {
-				path = rolloutPath(home, l.at)
-				row["agent"], row["codex_thread"] = "codex", threadID
-				delete(row, "transcript")
+			if codex { // listed from Codex's own history, as when Orca is not running
+				path, rows = rolloutPath(home, l.at), nil
 			}
 			l.write(t, path)
 			// The report has run for an hour, and read the first two lines before the node stopped.
@@ -326,7 +332,7 @@ func TestOwnerLinesOfAnOrcaChat(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, ".persona", "owner-lines.json"), state, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			o := start(t, home, []map[string]any{row})
+			o := start(t, home, rows)
 			var got []assistantwire.OwnerLine
 			o.until("owner's lines", func() bool {
 				o.mu.Lock()

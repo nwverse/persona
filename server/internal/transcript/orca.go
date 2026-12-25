@@ -418,6 +418,10 @@ func orcaUnmarked(text string) string {
 			s = rest
 			continue
 		}
+		if strings.HasPrefix(s, "<<<") { // no end: the rest as written
+			b.WriteString(s)
+			break
+		}
 		line, rest, _ := strings.Cut(s, "\n")
 		b.WriteString(line + "\n")
 		s = rest
@@ -455,9 +459,15 @@ func orcaPiece(s string) (rest string, kind orcaKind) {
 			return s, orcaNone // the message itself
 		}
 		if strings.HasPrefix(head, orcaFirstRun) { // a list of rules, before Orca 1.4.322 wrapped them in a tag
-			_, rest, ok := strings.Cut(after, orcaFirstRunEnd)
-			if ok && (rest == "" || rest[0] == '\n') {
-				return rest, orcaContext
+			start := len(s) - len(after)
+			end := orcaOpenEnd(s, start)
+			if end < 0 {
+				end = len(s)
+			}
+			if i := strings.Index(s[start:end], orcaFirstRunEnd); i >= 0 {
+				if rest := s[start+i+len(orcaFirstRunEnd):]; rest == "" || rest[0] == '\n' {
+					return rest, orcaContext
+				}
 			}
 			return after, orcaOpen
 		}
@@ -559,7 +569,9 @@ func orcaHistory(s string) (rest string, ok bool) {
 			return s, true
 		}
 		if fence, text := strings.CutSuffix(line, "text"); text && len(fence) >= 3 && strings.Trim(fence, "`") == "" {
-			if _, s, ok = strings.Cut("\n"+s, "\n"+fence+"\n"); !ok {
+			if after, empty := strings.CutPrefix(s, fence+"\n"); empty {
+				s = after
+			} else if _, s, ok = strings.Cut(s, "\n"+fence+"\n"); !ok {
 				return "", false
 			}
 		}
@@ -746,15 +758,21 @@ func orcaRunWords(s string) (words string, run bool) {
 		return s, false
 	}
 	if i := strings.LastIndexByte(s, '\n'); orcaTimeRe.MatchString(s[i+1:]) {
-		s, run = strings.TrimSpace(s[:i+1]), true
+		if s, run = strings.TrimSpace(s[:i+1]), true; s == "" {
+			return s, run
+		}
 	}
+	// The event's data ends the text, so the lines around it have as many marks as the text ends with, and it is whole
+	// when none in it starts with that many: the last one that does is looked for once.
+	marks := len(s) - len(strings.TrimRight(s, ">"))
+	broken := strings.LastIndex(s[:len(s)-1], "\n"+s[len(s)-marks:])
 	for at := 0; at < len(s); {
 		i := strings.Index(s[at:], orcaEventHead)
 		if i < 0 {
 			break
 		}
 		if i += at; i == 0 || strings.HasSuffix(s[:i], "\n\n") {
-			if event, ok := orcaEvent(s[i:]); ok {
+			if event, ok := orcaEvent(s[i:], marks, broken-i); ok {
 				return strings.TrimSpace(strings.TrimSpace(s[:i]) + "\n\n" + event), true
 			}
 		}
@@ -764,8 +782,9 @@ func orcaRunWords(s string) (words string, run bool) {
 }
 
 // orcaEvent reads what started a run, to the end of s: what happened, then what it was about, someone else's words
-// between markers. Orca's lines to the agent are left out.
-func orcaEvent(s string) (string, bool) {
+// between lines of marks "<" and ">", of which none starts after broken but the last. Orca's lines to the agent are left
+// out.
+func orcaEvent(s string, marks, broken int) (string, bool) {
 	head, rest, _ := strings.Cut(s, "\n")
 	m := orcaEventRe.FindStringSubmatch(head)
 	if m == nil {
@@ -774,8 +793,11 @@ func orcaEvent(s string) (string, bool) {
 	for rest != "" {
 		line, after, _ := strings.Cut(rest, "\n")
 		if strings.HasPrefix(line, orcaEventLine) {
-			data, end, ok := orcaMarked(after)
-			return m[1] + "\n" + strings.TrimSpace(data), ok && end == ""
+			from, end := len(s)-len(after)+marks, len(s)-marks-1 // the line breaks after the first line of marks and before the last
+			if marks < 3 || from > end || from <= broken || s[from-marks:from+1] != strings.Repeat("<", marks)+"\n" || s[end] != '\n' {
+				return "", false
+			}
+			return m[1] + "\n" + strings.TrimSpace(s[from:end]), true
 		}
 		if !orcaEventNoteRe.MatchString(line) {
 			return "", false

@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"io"
 	"os"
 	"path/filepath"
@@ -755,13 +756,13 @@ func (m quickMeta) putActivity(s *proto.Session) {
 	s.SetActivityParts(s.ActivitySummary(), m.doingWords)
 }
 
-// putQuietEnd puts on a runtime's row that its latest turn ended with nothing to say, and what stands in its place: the
-// words from before that turn, and the question they still ask.
+// putQuietEnd puts on a runtime's row at rest that its latest turn ended with nothing to say, and what stands in its
+// place: the words from before that turn (the runtime's own, when none are known), and the question they still ask.
 func (m quickMeta) putQuietEnd(s *proto.Session) {
-	quiet := m.quietEnd && s.Status == proto.StatusDone
+	quiet := m.quietEnd && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle)
 	s.SetQuietEnd(quiet, m.saidAt)
 	if quiet {
-		s.LastText = snippet(m.lastText)
+		s.LastText = cmp.Or(snippet(m.lastText), s.LastText)
 		s.Asks, s.AsksRead = m.asks, true
 	}
 }
