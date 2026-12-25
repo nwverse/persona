@@ -309,6 +309,9 @@ func TestRapidOrcaReply(t *testing.T) {
 		words := ""
 		if rapid.Bool().Draw(t, "says something") {
 			words = rapidWords(t, byOther, inside)
+			if rapid.Bool().Draw(t, "between names like the marker") {
+				words = "NO_REPLY_TO\n" + words + "\nNO_REPLY_TO"
+			}
 		}
 		all := append([]string{}, before...)
 		if words != "" {
@@ -393,6 +396,7 @@ func TestOrcaReadersStayLinear(t *testing.T) {
 		"open markers":                      {"", "[Orca: x]\n<<<\n\n", ""},
 		"events with no end":                {"Look.\n\n", event, "]"},
 		"events that end before the text":   {"Look.\n\n", event, ">>>\nx\n>>>"},
+		"events in other marks at the end":  {"Look.\n\n", event, ">>>>"},
 		"code in a saved history":           {orcaHistoryHead + "\n", "````text\nx\n````\n", ""},
 		"mails":                             {"", orcaMailOf(orcaPeerAddr, "status", "x", "x") + "\n\n", ""},
 		"mails that never close":            {"", "──── From: x (status) ────\nSubject: x\n", ""},

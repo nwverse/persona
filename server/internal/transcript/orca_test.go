@@ -92,6 +92,7 @@ func TestReadOrcaInput(t *testing.T) {
 		"run":                {text: orcaRunSay + "\n\nWrite the morning brief.", want: "Write the morning brief.", source: run},
 		"run after context":  {text: orcaRunSay + "\n\n" + orcaChats + "\n\nWrite the morning brief.", want: "Write the morning brief.", source: run},
 		"run with an event":  {text: orcaRunSay + "\n\nReview it.\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/notes\nLink: https://example.com/1"), want: "Review it.\n\nGitHub · pr opened\nWhere: example/notes\nLink: https://example.com/1", source: run},
+		"an event quoted":    {text: orcaRunSay + "\n\nLike this one:\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/old") + "\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/notes"), want: "Like this one:\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/old") + "\n\nGitHub · pr opened\nWhere: example/notes", source: run},
 		"event, older Orca":  {text: "Review it.\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/notes"), want: "Review it.\n\nGitHub · pr opened\nWhere: example/notes", source: run},
 		"context, event":     {text: orcaChats + "\n\nReview it.\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/notes"), want: "Review it.\n\nGitHub · pr opened\nWhere: example/notes", source: run},
 		"event of no one":    {text: "Look at it.\n\n[Orca event: GitHub · workflow finished · 2026-01-02T03:04:05.000Z]", want: "Look at it.\n\nGitHub · workflow finished", source: run},
