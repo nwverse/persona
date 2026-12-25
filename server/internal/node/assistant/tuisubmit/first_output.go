@@ -38,32 +38,65 @@ func (t *Translator) releasePrompt(at time.Time) {
 	}
 }
 
-func (t *Translator) waitForOutput(ctx context.Context, confirmed time.Time) {
+func (t *Translator) waitForOutput(ctx context.Context, confirmed time.Time, inputs <-chan []byte, queued *[][]byte) {
 	p := t.pending.Load()
 	if p == nil {
 		return
+	}
+	drain := func(line []byte) bool {
+		if queued != nil {
+			*queued = append(*queued, line)
+		}
+		if _, ok := ownedInput(line); !ok {
+			t.pending.CompareAndSwap(p, nil)
+			return true
+		}
+		return false
 	}
 	// Give the watcher one confirmation window (12 polls) to find the
 	// matching prompt. A resumed or rewritten file can hide it entirely.
 	timer := time.NewTimer(time.Until(confirmed.Add(defaultConfig().window)))
 	defer timer.Stop()
-	select {
-	case <-p.ready:
-		return
-	case <-ctx.Done():
-		return
-	case <-timer.C:
-	}
-	if p.read.Load() {
-		// A known model read can be followed by a long thinking step.
-		// Both bounds run from confirmation, even if the next input arrives late.
-		timer.Reset(time.Until(confirmed.Add(30 * time.Second)))
+	for phase1 := true; phase1; {
 		select {
 		case <-p.ready:
 			return
 		case <-ctx.Done():
 			return
+		case line, ok := <-inputs:
+			if !ok {
+				inputs = nil
+				continue
+			}
+			if drain(line) {
+				return
+			}
 		case <-timer.C:
+			phase1 = false
+		}
+	}
+	if p.read.Load() {
+		// A known model read can be followed by a long thinking step.
+		// Both bounds run from confirmation, even if the next input arrives late.
+		timer.Reset(time.Until(confirmed.Add(30 * time.Second)))
+		for {
+			select {
+			case <-p.ready:
+				return
+			case <-ctx.Done():
+				return
+			case line, ok := <-inputs:
+				if !ok {
+					inputs = nil
+					continue
+				}
+				if drain(line) {
+					return
+				}
+			case <-timer.C:
+				t.pending.CompareAndSwap(p, nil)
+				return
+			}
 		}
 	}
 	t.pending.CompareAndSwap(p, nil)

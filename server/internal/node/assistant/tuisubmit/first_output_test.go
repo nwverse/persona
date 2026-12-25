@@ -5,12 +5,15 @@ package tuisubmit_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit/tuisubmittest"
 )
@@ -42,9 +45,12 @@ func TestTUIFirstOutput(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tr := tuisubmit.NewTranslator()
+				var mu sync.Mutex
 				var typed []string
 				typeText := func(_ context.Context, text string) error {
+					mu.Lock()
 					typed = append(typed, text)
+					mu.Unlock()
 					return nil
 				}
 				s := outputSubmitter(outputJournal(t), tr, typeText)
@@ -59,11 +65,17 @@ func TestTUIFirstOutput(t *testing.T) {
 				synctest.Wait()
 				// Output still belonging to the previous turn cannot release this pair.
 				tr.Row([]byte(firstTextRow))
-				tr.Row([]byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, typed[0])))
+				mu.Lock()
+				firstTyped := typed[0]
+				mu.Unlock()
+				tr.Row([]byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, firstTyped)))
 				tr.Row([]byte(`{"type":"assistant","isSidechain":true,"message":{"content":"other"}}`))
 				tr.Row([]byte(`{"type":"assistant","message":{"model":"<synthetic>","content":"No response requested."}}`))
 				synctest.Wait()
-				if len(typed) != 1 {
+				mu.Lock()
+				nTyped := len(typed)
+				mu.Unlock()
+				if nTyped != 1 {
 					t.Fatalf("Claude can combine both inputs before the first output, leaving input 1 without a reply: %v", typed)
 				}
 				if name == "long_thinking" {
@@ -345,4 +357,261 @@ func TestTUIOutputEvidence(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestTUIUntrackedBehindWaitingOwned(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		replay [][]byte
+		inputs [][]byte
+		want   string
+	}{
+		{
+			name: "direct",
+			inputs: [][]byte{
+				tuisubmittest.Line("one"),
+				tuisubmittest.Line("two"),
+				[]byte(`{"type":"user","message":{"content":"/compact"}}`),
+			},
+			want: "one,two,/compact",
+		},
+		{
+			name: "multi_owned",
+			inputs: [][]byte{
+				tuisubmittest.Line("one"),
+				tuisubmittest.Line("two"),
+				tuisubmittest.Line("three"),
+				[]byte(`{"type":"user","message":{"content":"/compact"}}`),
+			},
+			want: "one,two,three,/compact",
+		},
+		{
+			name: "behind_replay",
+			replay: [][]byte{
+				tuisubmittest.Line("r1"),
+				tuisubmittest.Line("r2"),
+			},
+			inputs: [][]byte{
+				[]byte(`{"type":"user","message":{"content":"/compact"}}`),
+			},
+			want: "r1,r2,/compact",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "inputs.json")
+				for _, l := range tc.replay {
+					if err := tuisubmit.AcceptInput(path, l); err != nil {
+						t.Fatal(err)
+					}
+				}
+				j, err := tuisubmit.OpenInputJournal(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer j.Close()
+				tr := tuisubmit.NewTranslator()
+				var typed []string
+				s := outputSubmitter(j, tr, func(_ context.Context, text string) error {
+					typed = append(typed, strings.SplitN(text, "\n", 2)[0])
+					if len(typed) == 1 {
+						tr.Row([]byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text)))
+					}
+					return nil
+				}).Telling(io.Discard, func([]devicewire.ModelInputReport) {}, func(error, int) {})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				lines := make(chan []byte, len(tc.inputs))
+				for _, l := range tc.inputs {
+					lines <- l
+				}
+				start := time.Now()
+				done := make(chan struct{})
+				go func() { defer close(done); s.Loop(ctx, tc.replay, lines) }()
+				synctest.Wait()
+				elapsed := time.Since(start)
+				cancel()
+				<-done
+				if got := strings.Join(typed, ","); got != tc.want || elapsed != 0 {
+					t.Fatalf("typed=%q (want %q), elapsed=%v", got, tc.want, elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestTUIWaitDrainsChannelAndSettles(t *testing.T) {
+	t.Run("exit_persists_queued", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "inputs.json")
+			j, err := tuisubmit.OpenInputJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			tr := tuisubmit.NewTranslator()
+			var typed []string
+			s := outputSubmitter(j, tr, func(_ context.Context, text string) error {
+				typed = append(typed, strings.SplitN(text, "\n", 2)[0])
+				row := []byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text))
+				j.Observe(row)
+				tr.Row(row)
+				return nil
+			}).Telling(io.Discard, func([]devicewire.ModelInputReport) {}, func(error, int) {})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lines := make(chan []byte, 4)
+			lines <- tuisubmittest.Line("one")
+			lines <- tuisubmittest.Line("two")
+			<-time.After(time.Millisecond)
+			lines <- tuisubmittest.Line("three")
+			done := make(chan struct{})
+			go func() { defer close(done); s.Loop(ctx, nil, lines) }()
+			synctest.Wait()
+			if len(lines) != 0 || strings.Join(typed, ",") != "one" {
+				t.Fatalf("expected channel drained into local queue while waiting: len=%d typed=%v", len(lines), typed)
+			}
+			cancel()
+			<-done
+			replay, _, err := j.Recover(t.Context())
+			if err != nil || len(replay) != 2 {
+				t.Fatalf("recover: len=%d err=%v", len(replay), err)
+			}
+			if !strings.Contains(string(replay[0]), `"two"`) || !strings.Contains(string(replay[1]), `"three"`) {
+				t.Fatalf("recovered order mismatch: %s, %s", replay[0], replay[1])
+			}
+		})
+	})
+
+	t.Run("stop_cancels_queued", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "inputs.json")
+			j, err := tuisubmit.OpenInputJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			tr := tuisubmit.NewTranslator()
+			var typed []string
+			var cancelled int
+			s := outputSubmitter(j, tr, func(_ context.Context, text string) error {
+				typed = append(typed, strings.SplitN(text, "\n", 2)[0])
+				tr.Row([]byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text)))
+				return nil
+			}).Telling(io.Discard, func(reports []devicewire.ModelInputReport) {
+				for _, r := range reports {
+					if r.State == devicewire.ModelInputCancelled {
+						cancelled++
+					}
+				}
+			}, func(error, int) {})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lines := make(chan []byte, 4)
+			lines <- tuisubmittest.Line("one")
+			lines <- tuisubmittest.Line("two")
+			lines <- tuisubmittest.Line("three")
+			done := make(chan struct{})
+			go func() { defer close(done); s.Loop(ctx, nil, lines) }()
+			synctest.Wait()
+			if err := tuisubmit.StopInputs(path, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			<-time.After(time.Millisecond)
+			lines <- tuisubmittest.Line("four")
+			tr.Row([]byte(firstTextRow))
+			synctest.Wait()
+			cancel()
+			<-done
+			if strings.Join(typed, ",") != "one,four" || cancelled != 2 {
+				t.Fatalf("typed=%v cancelled=%d, want [one four] and 2 cancelled", typed, cancelled)
+			}
+		})
+	})
+
+	t.Run("giveup_settles_queued", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tr := tuisubmit.NewTranslator()
+			var typed []string
+			var undeliveredCount, unconfirmed int
+			s := outputSubmitter(outputJournal(t), tr, func(_ context.Context, text string) error {
+				word := strings.SplitN(text, "\n", 2)[0]
+				if word == "two" {
+					return context.DeadlineExceeded
+				}
+				typed = append(typed, word)
+				tr.Row([]byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text)))
+				return nil
+			}).Telling(io.Discard, func(reports []devicewire.ModelInputReport) {
+				for _, r := range reports {
+					if r.State == devicewire.ModelInputUnconfirmed {
+						unconfirmed++
+					}
+				}
+			}, func(_ error, count int) {
+				undeliveredCount += count
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lines := make(chan []byte, 4)
+			lines <- tuisubmittest.Line("one")
+			lines <- tuisubmittest.Line("two")
+			lines <- tuisubmittest.Line("three")
+			done := make(chan struct{})
+			go func() { defer close(done); s.Loop(ctx, nil, lines) }()
+			synctest.Wait()
+			tr.Row([]byte(firstTextRow))
+			synctest.Wait()
+			cancel()
+			<-done
+			if strings.Join(typed, ",") != "one" || undeliveredCount != 2 || unconfirmed != 2 {
+				t.Fatalf("typed=%v undelivered=%d unconfirmed=%d, want [one], 2, 2", typed, undeliveredCount, unconfirmed)
+			}
+		})
+	})
+
+	t.Run("channel_capacity_unblocked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "inputs.json")
+			j, err := tuisubmit.OpenInputJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			tr := tuisubmit.NewTranslator()
+			s := outputSubmitter(j, tr, func(_ context.Context, text string) error {
+				row := []byte(fmt.Sprintf(`{"type":"user","uuid":"read","message":{"content":%q}}`, text))
+				j.Observe(row)
+				tr.Row(row)
+				return nil
+			}).Telling(io.Discard, func([]devicewire.ModelInputReport) {}, func(error, int) {})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lines := make(chan []byte, 256)
+			done := make(chan struct{})
+			go func() { defer close(done); s.Loop(ctx, nil, lines) }()
+			const burst = 260
+			pushed := make(chan struct{})
+			go func() {
+				defer close(pushed)
+				lines <- tuisubmittest.Line("one")
+				lines <- tuisubmittest.Line("two")
+				for i := range burst {
+					lines <- tuisubmittest.Line(fmt.Sprintf("m%03d", i))
+				}
+			}()
+			synctest.Wait()
+			select {
+			case <-pushed:
+			default:
+				t.Fatal("producer blocked on full inputs channel while waiting for first output")
+			}
+			cancel()
+			<-done
+			replay, _, err := j.Recover(t.Context())
+			if err != nil || len(replay) != burst+1 {
+				t.Fatalf("recover after burst: len=%d (want %d) err=%v", len(replay), burst+1, err)
+			}
+		})
+	})
 }

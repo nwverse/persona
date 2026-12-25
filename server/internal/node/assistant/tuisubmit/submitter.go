@@ -85,32 +85,53 @@ func (s *Submitter) path() string {
 // do the ones already waiting behind it: typed after it, they would be answered as if it had been said. One from before
 // a Stop fails alone. What waits when Claude Code ends stays accepted for the next process.
 func (s *Submitter) Loop(ctx context.Context, replay [][]byte, inputs <-chan []byte) {
-	n := 0
-	for i, line := range replay {
-		n++
-		if !s.answer(ctx, s.Submit(ctx, line, n, true), replay[i:], inputs) {
-			break
-		}
-	}
+	var queued [][]byte
 	defer func() {
+		for _, line := range queued {
+			_ = AcceptInput(s.path(), line)
+		}
 		for len(inputs) > 0 {
 			_ = AcceptInput(s.path(), <-inputs)
 		}
 	}()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case line := <-inputs:
-			n++
-			s.answer(ctx, s.Submit(ctx, line, n, false), [][]byte{line}, inputs)
+	n := 0
+	for i, line := range replay {
+		n++
+		if !s.answer(ctx, s.submit(ctx, line, n, true, inputs, &queued), replay[i:], &queued, inputs) {
+			break
 		}
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		var line []byte
+		if len(queued) > 0 {
+			line = queued[0]
+			queued[0] = nil
+			queued = queued[1:]
+			if len(queued) == 0 {
+				queued = nil
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return
+			case l, ok := <-inputs:
+				if !ok {
+					return
+				}
+				line = l
+			}
+		}
+		n++
+		s.answer(ctx, s.submit(ctx, line, n, false, inputs, &queued), [][]byte{line}, &queued, inputs)
 	}
 }
 
 // answer tells the owner about a message that did not go in, lines[0], and settles it with what waited behind it: the
-// rest of lines and inputs. False when the rest of lines must not follow.
-func (s *Submitter) answer(ctx context.Context, err error, lines [][]byte, inputs <-chan []byte) bool {
+// rest of lines, any locally buffered inputs, and inputs still in the channel. False when the rest of lines must not follow.
+func (s *Submitter) answer(ctx context.Context, err error, lines [][]byte, queued *[][]byte, inputs <-chan []byte) bool {
 	switch {
 	case err == nil:
 		return true
@@ -124,6 +145,14 @@ func (s *Submitter) answer(ctx context.Context, err error, lines [][]byte, input
 		return false
 	}
 	lines = slices.Clone(lines)
+	if queued != nil {
+		for _, line := range *queued {
+			if _, ok := userContent(line); ok {
+				lines = append(lines, line)
+			}
+		}
+		*queued = nil
+	}
 	for len(inputs) > 0 {
 		line := <-inputs
 		if _, ok := userContent(line); ok {
@@ -150,14 +179,27 @@ func (s *Submitter) GiveUp(lines [][]byte) {
 	s.outcomes(outcomes)
 }
 
+func hasUntracked(lines [][]byte) bool {
+	for _, line := range lines {
+		if _, ok := ownedInput(line); !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Submit types one line, the index-th of this process. A replay is one an earlier process left.
 func (s *Submitter) Submit(ctx context.Context, line []byte, index int, replay bool) error {
+	return s.submit(ctx, line, index, replay, nil, nil)
+}
+
+func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay bool, inputs <-chan []byte, queued *[][]byte) error {
 	// Wait before StageLine spends a replay or moves an accepted input.
 	// Untracked lines (including slash commands) cannot be recovered on
-	// process exit. Keep their original submission timing.
+	// process exit, so stop waiting when one is already queued or arrives.
 	if s.tr != nil && s.journal != nil {
-		if _, ok := ownedInput(line); ok {
-			s.tr.waitForOutput(ctx, s.confirmed)
+		if _, ok := ownedInput(line); ok && (queued == nil || !hasUntracked(*queued)) {
+			s.tr.waitForOutput(ctx, s.confirmed, inputs, queued)
 		}
 	}
 	if ctx.Err() != nil { // not typed: it stays accepted
