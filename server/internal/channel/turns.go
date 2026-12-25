@@ -146,11 +146,20 @@ func (m Message) PluginRunExt(v View) map[string]string {
 	}
 	if v.Capabilities.Threads {
 		thread := strings.TrimSpace(m.Thread)
+		chatID := ext["chat_id"]
+		topicID := ext["topic_id"]
+		kind := m.ChatKind.Known()
+		// Some thread-capable plugins (for example larkx) keep sending the legacy per-message thread key
+		// "<chat_id>:<message_id>" alongside the structured chat coordinates. That key names the message, not
+		// a real external thread, so two top-level messages in one chat must share the chat scope (#40964).
+		perMessageThread := thread != "" && chatID != "" && thread == chatID+":"+strings.TrimSpace(m.ID)
 		switch {
-		case thread != "":
+		case thread != "" && !perMessageThread:
 			ext["reply_scope"] = "thread:" + thread
-		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+		case chatID != "" && topicID != "" && kind != ChatKindDirect:
 			ext["reply_scope"] = "topic"
+		case chatID != "" && topicID == "" && (kind == ChatKindGroup || kind == ChatKindDirect):
+			ext["reply_scope"] = "chat"
 		default:
 			ext["reply_scope"] = "message:" + m.ID
 		}
