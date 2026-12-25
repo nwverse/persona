@@ -163,7 +163,8 @@ class CardToReadDomainTest {
                 options = emptyList(),
             ),
         )
-        val blocks = parseReadOnlyQuestions(flattened)
+        val flattenedCard = orcaQuestion.copy(questions = flattened)
+        val blocks = parseReadOnlyQuestions(flattenedCard)
         assertEquals(3, blocks.size)
         assertEquals("1. Which target?", blocks[0].question)
         assertEquals(
@@ -178,25 +179,104 @@ class CardToReadDomainTest {
         assertEquals("3. Notify team?", blocks[2].question)
         assertEquals(listOf(QuestionOption("Slack"), QuestionOption("Email")), blocks[2].options)
 
-        assertEquals("1. Which target?", firstQuestionPrompt(flattened))
-
-        val flattenedCard = orcaQuestion.copy(questions = flattened)
+        assertEquals("1. Which target?", flattenedCard.firstQuestionPrompt())
         assertEquals("Which target?", flattenedCard.askWords()?.shown)
 
-        // Plain multi-line single question without bullets stays a single block.
-        val multilineSingle = listOf(Question(question = "Line one\nLine two", options = emptyList()))
-        val singleBlocks = parseReadOnlyQuestions(multilineSingle)
-        assertEquals(1, singleBlocks.size)
-        assertEquals("Line one\nLine two", singleBlocks[0].question)
+        // Two free-text Orca questions (no options) and multiline prompts before bullets also match orcahost's form.
+        val twoFreeText = orcaQuestion.copy(
+            questions = listOf(Question(question = "1. Release name?\n\n2. Changelog notes?", options = emptyList())),
+        )
+        assertEquals(listOf("1. Release name?", "2. Changelog notes?"), parseReadOnlyQuestions(twoFreeText).map { it.question })
 
-        // Multiple structured questions pass through unchanged.
+        val multilinePrompt = orcaQuestion.copy(
+            questions = listOf(
+                Question(
+                    question = "1. Choose target:\nAffects staging only.\n• staging\n• prod\n\n2. Confirm?\n• Yes",
+                    options = emptyList(),
+                ),
+            ),
+        )
+        val multiBlocks = parseReadOnlyQuestions(multilinePrompt)
+        assertEquals(2, multiBlocks.size)
+        assertEquals("1. Choose target:\nAffects staging only.", multiBlocks[0].question)
+        assertEquals(listOf(QuestionOption("staging"), QuestionOption("prod")), multiBlocks[0].options)
+
+        // Only a card answered elsewhere (terminal_only with answer_in) is parsed as flattened.
+        assertEquals(1, parseReadOnlyQuestions(flattenedCard.copy(terminalOnly = null, answerIn = null)).size)
+        assertEquals(1, parseReadOnlyQuestions(flattenedCard.copy(terminalOnly = false, answerIn = "orca")).size)
+        assertEquals(1, parseReadOnlyQuestions(flattenedCard.copy(terminalOnly = true, answerIn = null)).size)
+        assertEquals(1, parseReadOnlyQuestions(flattenedCard.copy(terminalOnly = true, answerIn = "  ")).size)
+
+        // Malformed or non-orcahost shapes on a card answered elsewhere stay a single intact question.
+        val nonFlattenedShapes = listOf(
+            "Line one\nLine two",
+            "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.",
+            "Consider:\n• item A\n• item B",
+            "1. Only one question\n• Yes\n• No",
+            "1. First step\n\nFollow-up paragraph.",
+            "1. First step\n\n3. Skipped second",
+            "1. First?\n• Yes\nTrailing prose after bullet\n\n2. Second?\n• No",
+            "1. First?\n\n\n2. Second?",
+            "1. \n\n2. Second?",
+            "1. First?\n• \n\n2. Second?",
+            "1. First?\n• Label — \n\n2. Second?",
+        )
+        for (shape in nonFlattenedShapes) {
+            val card = orcaQuestion.copy(questions = listOf(Question(question = shape, options = emptyList())))
+            val single = parseReadOnlyQuestions(card)
+            assertEquals("must not split: $shape", 1, single.size)
+            assertEquals(shape, single.single().question)
+            assertTrue("must not extract fake options: $shape", single.single().options.isEmpty())
+        }
+
+        // Multiple structured questions pass through unchanged on both ordinary and terminal_only cards.
         val structured = listOf(
             Question(question = "Q1", header = "Scope", options = listOf(QuestionOption("A"))),
             Question(question = "Q2", options = listOf(QuestionOption("B"))),
         )
-        val structuredBlocks = parseReadOnlyQuestions(structured)
+        val structuredCard = orcaQuestion.copy(terminalOnly = null, answerIn = null, questions = structured)
+        val structuredBlocks = parseReadOnlyQuestions(structuredCard)
         assertEquals(2, structuredBlocks.size)
         assertEquals("Scope", structuredBlocks[0].header)
-        assertEquals("Q1", firstQuestionPrompt(structured))
+        assertEquals("Q1", structuredCard.firstQuestionPrompt())
+    }
+
+    @Test fun ordinaryThreeParagraphQuestionKeepsAllParagraphsInAskLine() {
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val ordinary = Interaction(
+            id = "ix-ordinary-3p",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        assertEquals(
+            "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?",
+            ordinary.askWords()?.shown,
+        )
+        assertEquals(
+            persona.core.contracts.CoreText.of(
+                persona.core.contracts.CoreText.Key.AskLine,
+                persona.core.contracts.CoreText.of(persona.core.contracts.CoreText.Key.AskQuestion),
+                persona.core.contracts.CoreText.plain(
+                    "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?",
+                ),
+            ),
+            ordinary.askLine(),
+        )
+
+        // Even numbered paragraphs with bullets on an ordinary card keep every word in askLine.
+        val numberedOrdinary = ordinary.copy(
+            id = "ix-ordinary-num",
+            questions = listOf(Question(question = "1. First point\n• detail\n\n2. Second point\n• more", options = emptyList())),
+        )
+        assertEquals("First point • detail Second point • more", numberedOrdinary.askWords()?.shown)
+
+        // A single 3-paragraph question on an Orca card (not in server's 1./2. form) keeps all three paragraphs.
+        val orcaThreeParagraphs = ordinary.copy(id = "ix-orca-3p", terminalOnly = true, answerIn = "orca")
+        assertEquals(
+            "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?",
+            orcaThreeParagraphs.askWords()?.shown,
+        )
     }
 }

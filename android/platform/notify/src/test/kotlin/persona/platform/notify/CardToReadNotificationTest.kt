@@ -164,6 +164,45 @@ class CardToReadNotificationTest {
         assertTrue(hooksDetail.endsWith("\nReview the hooks in the original Codex terminal."))
     }
 
+    @Test fun ordinaryThreeParagraphQuestionKeepsAllParagraphsWithoutFakeMoreQuestions() {
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val ordinary = Interaction(
+            id = "ix-ordinary-3p",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        val (line, detail) = requestCopy(context, ordinary)
+        assertEquals(threeParagraphs, line)
+        assertEquals(threeParagraphs, detail)
+
+        // Even numbered paragraphs on an ordinary card (not terminal_only + answer_in) stay one intact question.
+        val numberedOrdinary = ordinary.copy(
+            id = "ix-ordinary-numbered",
+            questions = listOf(Question(question = "1. First point\n• detail\n\n2. Second point\n• more", options = emptyList())),
+        )
+        val (numLine, numDetail) = requestCopy(context, numberedOrdinary)
+        assertEquals("1. First point\n• detail\n\n2. Second point\n• more", numLine)
+        assertEquals("1. First point\n• detail\n\n2. Second point\n• more", numDetail)
+
+        // A terminal_only card without answer_in is never flattened either.
+        val terminalOnlyNoApp = numberedOrdinary.copy(id = "ix-term-no-app", terminalOnly = true, answerIn = null)
+        val (_, noAppDetail) = requestCopy(context, terminalOnlyNoApp)
+        assertEquals(
+            "1. First point\n• detail\n\n2. Second point\n• more\nAnswer it on the computer.",
+            noAppDetail,
+        )
+
+        // A single multi-paragraph question on an Orca card (not numbered 1./2.) keeps all three paragraphs too.
+        val orcaSingleThreeParagraphs = ordinary.copy(id = "ix-orca-3p", terminalOnly = true, answerIn = "orca")
+        val (_, orcaDetail) = requestCopy(context, orcaSingleThreeParagraphs)
+        assertEquals(
+            "$threeParagraphs\nAnswer it in Orca, on the computer or in its phone app.",
+            orcaDetail,
+        )
+    }
+
     @Config(sdk = [35], qualifiers = "zh")
     @Test fun chineseNotificationCopyUsesLocalizedWhereToAnswerText() {
         val (_, orcaDetail) = requestCopy(context, orcaPermission)
