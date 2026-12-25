@@ -23,8 +23,6 @@ var (
 	desktopInboxGrace = 3 * time.Second
 )
 
-const desktopOpenFailed = desktop.DesktopOpenFailedCode
-
 // sendThroughDesktopApp sends text to session id through the desktop app when its index or persisted launcher owns it
 // and nothing runs it: pending imports retain the same transcript, then the app opens its inbox. Desktop failures are
 // handled refusals, so a retry never starts a terminal claude against the app's transcript.
@@ -115,7 +113,7 @@ func (d *desktopOpenDeps) PeerCommandRefusal() error {
 	return refusal(peerCommand, peerCommandMsg, nil)
 }
 func (d *desktopOpenDeps) OpenTimeoutRefusal() error {
-	return refusal(desktopOpenFailed, desktop.DesktopOpenTimeoutMessage, nil)
+	return refusal(desktop.DesktopOpenFailedCode, desktop.DesktopOpenTimeoutMessage, nil)
 }
 func (d *desktopOpenDeps) PeerUnreachableRefusal() error {
 	return refusal(peerUnreachable, peerUnreachMsg, nil)
