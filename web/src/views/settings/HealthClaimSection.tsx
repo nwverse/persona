@@ -114,6 +114,7 @@ export function HealthClaimSection({
   onChanged?: () => void;
 }) {
   const eligible = editable && isOfficialHealthExtension(detail);
+  const disabled = detail.enabled === false;
   const [loadPhase, setLoadPhase] = useState<LoadPhase>(eligible ? "loading" : "hidden");
   const [loadError, setLoadError] = useState("");
   const [view, setView] = useState<HealthClaimView | null>(null);
@@ -184,13 +185,14 @@ export function HealthClaimSection({
     const controller = new AbortController();
     void refreshStatus(controller.signal);
     return () => controller.abort();
-  }, [eligible, detail.id, detail.version, client?.key, refreshStatus]);
+  }, [eligible, detail.id, detail.version, detail.enabled, client?.key, refreshStatus]);
 
   if (!eligible || loadPhase === "hidden" || loadPhase === "loading" || loadPhase === "idle") {
     return null;
   }
 
   if (loadPhase === "error" && !view) {
+    if (disabled) return null;
     return (
       <DisclosureRow
         icon="shield"
@@ -215,6 +217,9 @@ export function HealthClaimSection({
   if (!view) return null;
 
   const state = normalizeClaimState(view.state);
+  // Keep disabled Health quiet in non-FROZEN states (default zero change), while still surfacing
+  // FROZEN recovery/abort controls so an owner is never stranded if the extension was disabled mid-cutover.
+  if (disabled && state !== "FROZEN") return null;
   const preflight = view.preflight;
   const activeMigrationId = view.run?.migration_id || view.recovery?.migration_id || failureRecovery?.recovery?.migration_id || "";
   const effectiveRecovery = view.recovery ?? failureRecovery?.recovery;
@@ -523,10 +528,12 @@ export function HealthClaimSection({
                           {t("settings-extensions.health_claim_inventory_rows")}
                         </div>
                         <div className="mt-0.5 text-meta font-medium text-ink tabular-nums">
-                          {t("settings-extensions.health_claim_rows_value", {
-                            count: preflight.source_rows,
-                            formatted: formatNumber(preflight.source_rows),
-                          })}
+                          {preflight.source_rows > 0
+                            ? t("settings-extensions.health_claim_rows_value", {
+                                count: preflight.source_rows,
+                                formatted: formatNumber(preflight.source_rows),
+                              })
+                            : t("settings-extensions.health_claim_settings_only_value")}
                         </div>
                       </div>
                       <div className="rounded-control bg-inset px-3 py-2">
@@ -866,11 +873,13 @@ export function HealthClaimSection({
             <p className="text-meta leading-relaxed text-ink-2">
               {preflight.empty_source
                 ? t("settings-extensions.health_claim_confirm_body_empty", { version: targetVersion })
-                : t("settings-extensions.health_claim_confirm_body_rows", {
-                    count: preflight.source_rows,
-                    formatted: formatNumber(preflight.source_rows),
-                    version: targetVersion,
-                  })}
+                : preflight.source_rows > 0
+                  ? t("settings-extensions.health_claim_confirm_body_rows", {
+                      count: preflight.source_rows,
+                      formatted: formatNumber(preflight.source_rows),
+                      version: targetVersion,
+                    })
+                  : t("settings-extensions.health_claim_confirm_body_settings", { version: targetVersion })}
             </p>
             <p className="rounded-control bg-orange-tint px-3 py-2 text-label leading-relaxed text-orange">
               {t("settings-extensions.health_claim_confirm_irreversible")}

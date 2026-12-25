@@ -141,10 +141,12 @@ internal fun pageRemedy(error: Throwable): String? {
     return words("error").takeIf { words("reason") == "orca_away_page" || failure.code == "node_unreachable" }
 }
 
-/** [words] of [reply] as they leave the chat (a copy, a forward, an export): the pages it shows are named after them. */
+/** [words] of [reply] as they leave the chat (a copy, a share as text, a forward, an export): the pages it shows are named after them. */
 internal fun withPageNames(words: String, reply: Item?, items: List<Item>, resources: Resources): String {
     val pages = reply?.let { pageNames(it, items) { name -> resources.getString(R.string.chat_export_page, name) } }.orEmpty()
-    return if (pages.isEmpty()) words else (words.trimEnd() + "\n\n" + pages).trimStart()
+    if (pages.isEmpty()) return words
+    val body = words.trimEnd()
+    return if (body.isEmpty()) pages else "$body\n\n$pages"
 }
 
 /** The pages [reply] shows, each named on a line of its own, for a copy or an export of its words. */

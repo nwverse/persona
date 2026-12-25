@@ -924,3 +924,116 @@ func TestSnapshotScanRejectsOversizedDecompression(t *testing.T) {
 		t.Fatal("oversized decompression was accepted")
 	}
 }
+
+func TestRunDailyResumeLazyLedgersPrunesBlockedFromDiskAdmitted(t *testing.T) {
+	const (
+		blockedRef    = "chats/meadow-cove-001"
+		allPrivateRef = "chats/meadow-cove-005"
+		normalRef     = "chats/meadow-cove-007"
+		needle        = "synthetic-private-needle-8b4e"
+	)
+	dir := t.TempDir()
+	clock := ckptClock()
+	first := newCkptStepModel(clock)
+	c1 := openCkptCurator(t, dir, first, clock, true)
+	kb := c1.Src.(*synthMeadowKB)
+	privDay := kb.days["meadow-cove-005@"+ckptDay]
+	for i := range privDay.Messages {
+		privDay.Messages[i].Text += " " + needle
+	}
+	kb.days["meadow-cove-005@"+ckptDay] = privDay
+
+	// Seed a previously committed split store whose on-disk admitted ledger
+	// already contains the sessions that will later be blocked or excluded.
+	c1.St.Lock()
+	c1.St.S.Admitted[ckptDay] = []string{blockedRef, allPrivateRef, normalRef}
+	if err := c1.St.Save(); err != nil {
+		c1.St.Unlock()
+		t.Fatalf("seed Save: %v", err)
+	}
+	if _, err := c1.St.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		c1.St.Unlock()
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	c1.St.Unlock()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	c1.DailyStageHook = func(stage string) {
+		if stage == DailyStageS1 {
+			cancel1()
+		}
+	}
+	if _, err := c1.RunDaily(ctx1, ckptDay, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run: %v", err)
+	}
+	_ = c1.St.Close()
+
+	cp := &dailyCheckpoint{dir: DailyCheckpointDir(dir, ckptDay), day: ckptDay, now: clock.Now, logf: func(string, ...any) {}}
+	snap, err := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset)
+	if err != nil {
+		t.Fatalf("readStage1Snapshot: %v", err)
+	}
+	inSnap := map[string]bool{}
+	for _, u := range snap.Units {
+		inSnap[u.Ref] = true
+	}
+	for _, ref := range []string{blockedRef, allPrivateRef, normalRef} {
+		if !inSnap[ref] {
+			t.Fatalf("fixture %s missing from frozen snapshot", ref)
+		}
+	}
+
+	second := newCkptStepModel(clock)
+	c2 := openCkptCurator(t, dir, second, clock, false)
+	_ = c2.St.Close()
+	lazySt, err := store.OpenWithOptions(dir, store.OpenOptions{
+		LazyEvidence: true,
+		LazyLedgers:  true,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(LazyLedgers): %v", err)
+	}
+	lazySt.Now = c2.Now
+	c2.St = lazySt
+	c2.Live = &Live{}
+	if !c2.St.LazyLedgersActive() {
+		_ = lazySt.Close()
+		t.Fatal("expected LazyLedgersActive() == true")
+	}
+	if len(c2.St.S.Admitted[ckptDay]) != 0 {
+		_ = lazySt.Close()
+		t.Fatalf("expected unloaded Admitted ledger before resume, got %v", c2.St.S.Admitted[ckptDay])
+	}
+
+	c2.Cfg.BlockChats = []string{"meadow-cove-001"}
+	c2.Cfg.PrivateKeywords = []string{needle}
+	if _, err := c2.RunDaily(context.Background(), ckptDay, false); err != nil {
+		_ = lazySt.Close()
+		t.Fatalf("resumed RunDaily commit: %v", err)
+	}
+	if err := lazySt.Close(); err != nil {
+		t.Fatalf("Close lazy store: %v", err)
+	}
+
+	rawAdmitted, err := os.ReadFile(filepath.Join(dir, store.LedgerAdmittedFile))
+	if err != nil {
+		t.Fatalf("read %s: %v", store.LedgerAdmittedFile, err)
+	}
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen split store: %v", err)
+	}
+	defer reopened.Close()
+	got := reopened.S.Admitted[ckptDay]
+	for _, removed := range []string{blockedRef, allPrivateRef} {
+		if slices.Contains(got, removed) {
+			t.Fatalf("removed session %s remained in on-disk Admitted[%s]: %v", removed, ckptDay, got)
+		}
+		if bytes.Contains(rawAdmitted, []byte(removed)) {
+			t.Fatalf("removed session %s remained in %s: %s", removed, store.LedgerAdmittedFile, string(rawAdmitted))
+		}
+	}
+	if !slices.Contains(got, normalRef) {
+		t.Fatalf("surviving session %s missing from on-disk Admitted[%s]: %v", normalRef, ckptDay, got)
+	}
+}

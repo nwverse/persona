@@ -109,6 +109,7 @@ type orcaItemAsk struct {
 	retryAt time.Time          // the node could not take it, or the bot did not get its answer: go on with it then
 	attempt int                // how many times it was put on the phone before; each time under its own card id
 	done    bool               // answered, handed back or expired: not offered again while the item waits on this question
+	reached bool               // done, as the bot has the owner's answer (itemAnswered)
 	failed  string             // why the bot did not get the last answer ("" when none failed): the next card says so
 	// answer is the owner's last answer until it is known what became of it: sent again before asking again.
 	answer *orcawire.BotAnswer
@@ -496,14 +497,33 @@ func orcaItemInteraction(persona string, it proto.OrcaBotItem) *proto.Interactio
 			pq.Question = joinParagraphs(lead, d.Question)
 		}
 		for _, r := range d.Replies {
-			pq.Options = append(pq.Options, proto.QuestionOption{Label: r.Label, Description: r.Detail})
-			if r.Recommended && pq.Recommend == "" {
-				pq.Recommend = r.Label
-			}
+			pq.Options = append(pq.Options, proto.QuestionOption{Label: orcaOptionLabel(r), Description: r.Detail})
 		}
 		ix.Questions = append(ix.Questions, pq)
 	}
 	return ix
+}
+
+// orcaRecommended marks the options a bot recommends as the agents mark theirs: every client shows it as "Recommended",
+// and an answer names the option with it. proto.Question.Recommend would say that the assistant recommends it.
+const orcaRecommended = "(Recommended)"
+
+// orcaOptionLabel is a reply of a bot's as its card offers it.
+func orcaOptionLabel(r proto.OrcaItemReply) string {
+	if r.Recommended && !strings.HasSuffix(r.Label, orcaRecommended) {
+		return r.Label + " " + orcaRecommended
+	}
+	return r.Label
+}
+
+// orcaOwnLabels is answer with the options of d as Orca calls them.
+func orcaOwnLabels(d proto.OrcaItemDecision, answer string) string {
+	for _, r := range d.Replies {
+		if shown := orcaOptionLabel(r); shown != r.Label {
+			answer = strings.ReplaceAll(answer, shown, r.Label)
+		}
+	}
+	return answer
 }
 
 // orcaItemLead is what goes above an item's first question: its title in bold, then the ask's context (the question's
@@ -549,6 +569,9 @@ func orcaItemAnswer(ix *proto.Interaction, it proto.OrcaBotItem, res proto.Resol
 	if len(q.Decisions) <= 1 {
 		if len(ix.Questions) > 0 {
 			if a := strings.TrimSpace(res.Answers[ix.Questions[0].Question]); a != "" {
+				for _, d := range q.Decisions {
+					a = orcaOwnLabels(d, a)
+				}
 				return a
 			}
 		}
@@ -560,7 +583,7 @@ func orcaItemAnswer(ix *proto.Interaction, it proto.OrcaBotItem, res proto.Resol
 			break
 		}
 		if a := strings.TrimSpace(res.Answers[ix.Questions[i].Question]); a != "" {
-			lines = append(lines, orcaQuestionLine(d.Question)+" → "+a)
+			lines = append(lines, orcaQuestionLine(d.Question)+" → "+orcaOwnLabels(d, a))
 		}
 	}
 	if len(lines) == 0 {

@@ -3,10 +3,12 @@ package orcahost
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,9 +18,10 @@ import (
 // run at work beside its Home Chat, and nobody has opened "new" yet.
 type rosterFake struct {
 	*orcarttest.Fake
-	chats map[string][]any // workspace → its chats' rows in worktree.ps
-	items map[string]map[string]any
+	chats map[string][]any          // workspace → its chats' rows in worktree.ps
+	items map[string]map[string]any // nil: they cannot be read
 	needs map[string]any
+	kept  []orcawire.BotQuestion // what the bridge keeps of the bots' questions
 }
 
 func newRosterFake(t *testing.T) *rosterFake {
@@ -57,6 +60,9 @@ func newRosterFake(t *testing.T) *rosterFake {
 		return orcarttest.Params{"bots": []any{row("runs", "claude"), row("asks", "claude"), row("new", "codex")}}
 	})
 	f.Handle("bots.items.list", func(p orcarttest.Params) any {
+		if f.items == nil {
+			return orcarttest.Fail{Code: "runtime_busy"}
+		}
 		id, _ := p["botId"].(string)
 		answer := orcarttest.Params{"botId": id, "botName": id}
 		for k, v := range f.items[id] {
@@ -88,7 +94,7 @@ func (f *rosterFake) tree() {
 func (f *rosterFake) read(t *testing.T, r *BotRoster, sessions map[string]string) (map[string]proto.OrcaBot, []string) {
 	t.Helper()
 	f.Reset()
-	roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, sessions)
+	roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, sessions, f.kept)
 	if err != nil || !roster.Running {
 		t.Fatalf("roster %+v %v", roster, err)
 	}
@@ -157,7 +163,7 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 
 	// Orca answers but not for its workspaces: a failure, so what the manager knows of the bots stands.
 	f.Handle("worktree.ps", func(orcarttest.Params) any { return orcarttest.Fail{Code: "runtime_busy"} })
-	if roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, nil); err == nil {
+	if roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, nil, nil); err == nil {
 		t.Errorf("a roster without the workspaces: %+v", roster)
 	}
 	if bad := f.Invalid(); len(bad) > 0 {
@@ -222,6 +228,44 @@ func TestBotRosterCountsWhatWaitsItself(t *testing.T) {
 	bots, items := f.read(t, &r, nil)
 	if len(items) != 3 || bots["asks"].NeedsYou != 1 || bots["asks"].Ask != "Merge it today?" || bots["runs"].NeedsYou != 0 {
 		t.Fatalf("items of %v, %+v", items, bots)
+	}
+}
+
+// A question whose answer the bot has waits on the owner no more, although Orca goes on listing and counting it. The bot's
+// other questions do, and so does one that was handed back; one put off waits neither way.
+func TestBotRosterLeavesOutAnsweredQuestions(t *testing.T) {
+	f := newRosterFake(t)
+	notes := map[string]any{"uid": "notes", "status": "needs_you", "question": map[string]any{"eventId": "e7", "gist": "Publish the notes?", "text": "Publish the notes?"}}
+	f.items["asks"]["items"] = append([]any{notes}, f.items["asks"]["items"].([]any)...) // then "later", put off, and "fix"
+	items, needs := f.items, map[string]any{"asks": 2}
+	var r BotRoster
+	for _, step := range []struct {
+		name, answered    string // answered: the keys of the questions whose answer the bot has
+		uncounted, unread bool   // Orca does not say how many wait; the items cannot be read
+		needs             int
+		ask               string
+	}{
+		{"all handed back", "", false, false, 2, "Publish the notes?"},
+		{"the newest is answered", "notes/e7", false, false, 1, "Merge it today?"},
+		{"the newest is answered, and Orca counts nothing", "notes/e7", true, false, 1, "Merge it today?"},
+		{"the newest is answered, and the items cannot be read", "notes/e7", false, true, 1, ""},
+		{"the one put off is answered", "later/e9", false, false, 2, "Publish the notes?"},
+		{"all are answered", "notes/e7 fix/e4", false, false, 0, ""},
+		{"all are answered, and the items cannot be read", "notes/e7 fix/e4", false, true, 0, ""},
+	} {
+		f.items, f.needs, f.kept = items, needs, []orcawire.BotQuestion{{Key: "watch/e1", Bot: "runs", Done: true, Reached: true}}
+		for _, key := range []string{"notes/e7", "later/e9", "fix/e4"} {
+			f.kept = append(f.kept, orcawire.BotQuestion{Key: key, Bot: "asks", Done: true, Reached: strings.Contains(step.answered, key)})
+		}
+		if step.uncounted {
+			f.needs = nil
+		}
+		if step.unread {
+			f.items = nil
+		}
+		if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != step.needs || bots["asks"].Ask != step.ask || bots["asks"].Open != 3 {
+			t.Errorf("%s: %+v", step.name, bots["asks"])
+		}
 	}
 }
 

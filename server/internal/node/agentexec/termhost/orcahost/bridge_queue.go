@@ -18,6 +18,12 @@ import (
 // not say on the local socket that a queue changed, so the bridge reads it: with the chat's head at each refresh while
 // the chat works, right after a change made here, and more often while messages wait behind a turn (queuesMoved).
 
+// orcaQueueSettle is how long an edit without expected_queue is refused after the row's waiting list changed in a way
+// that could make an older row's indexes act on another message: 3 seconds covers the bridge-to-node-to-hub push,
+// delivery to an app over mobile networks, and an edit already tapped on the row being replaced, while keeping retries
+// prompt once the person sees the new list.
+const orcaQueueSettle = 3 * time.Second
+
 var (
 	// orcaQueuePoll is how often the queues of the working chats that hold messages are read between two refreshes, so a
 	// message leaves the row's list as it starts, and is not shown there and in the chat at once.
@@ -32,9 +38,12 @@ var (
 
 // orcaQueue is what waits in one chat, as the bridge last read it.
 type orcaQueue struct {
-	rows  []orcaQueued
-	shown []string // the ids behind the row's list as it was last made: what the apps' indexes count
-	moves int64    // how many times the list changed: the row's rev moves with it, so the apps read the chat again
+	rows      []orcaQueued
+	shown     []string  // the ids behind the row's list as it was last made: what the apps' indexes count
+	shownOnce bool      // true once queueRow has written at least one row for this chat
+	shiftedAt time.Time // when shown last lost, reordered or replaced an id: older indexes may point to another message
+	grewAt    time.Time // when a non-empty shown last grew at its end: an older row's keep omits the new tail
+	moves     int64     // how many times the list changed: the row's rev moves with it, so the apps read the chat again
 	// live: the chat works, by its row or its page, so its queue moves by itself. starts: Orca starts a message, which the
 	// chat's row may not say yet. journal: the chat's content is Orca's journal, not Claude's transcript.
 	live, starts, journal bool
@@ -68,20 +77,26 @@ func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 		status := orcaChatStatus(*c.row)
 		live = status == proto.StatusWorking || status == proto.StatusBlocked
 	}
+	now := b.clock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	q := b.queues[c.orca]
 	if q == nil {
 		q = &orcaQueue{}
+		if goneAt := b.queueGone[c.orca]; !goneAt.IsZero() && now.Sub(goneAt) < orcaQueueSettle {
+			q.shiftedAt = goneAt
+		}
 		b.queues[c.orca] = q
 	}
 	moved := q.rev != c.rev
 	q.live, q.journal, q.rev = live, c.agent != "claude", c.rev
-	return q.readable() && (live || q.starts || moved || !q.readAt.After(q.changedAt) || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
+	return q.readable(now) && (live || q.starts || moved || !q.readAt.After(q.changedAt) || len(q.rows) > 0 && now.Sub(q.readAt) >= orcaQueueRest)
 }
 
 // readable: the queue's last read did not just fail.
-func (q *orcaQueue) readable() bool { return time.Since(q.failedAt) >= orcaHeadRetry }
+func (q *orcaQueue) readable(now time.Time) bool {
+	return q.failedAt.IsZero() || now.Sub(q.failedAt) >= orcaHeadRetry
+}
 
 // noteQueue keeps what a chat's head (nil: it could not be read), asked for at that time, says waits in it, and reports
 // whether the list changed.
@@ -96,7 +111,7 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 	case q == nil: // an Orca whose queues are not read, or a chat not listed yet
 		return false
 	case hd == nil:
-		q.failedAt, q.starts = time.Now(), false
+		q.failedAt, q.starts = b.clock(), false
 		return false
 	}
 	q.live, q.starts = q.live || hd.Working, hd.Working && len(hd.Taken) > 0
@@ -129,24 +144,37 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 // nor its actions, and the chat goes on as before them. Between two turns Orca's row says for a moment that the chat is
 // done while the next message is already on its way: the chat goes on working, or the apps would call it finished.
 func (b *Bridge) queueRow(row *orcawire.SessionRow, orca string, st *orcart.Status) {
-	no := false
 	if !st.Has(orcart.CapChatQueue) {
-		row.Capabilities.QueueEdit, row.Capabilities.QueueSendNow = &no, &no
+		row.Capabilities.QueueEdit, row.Capabilities.QueueSendNow = orcawire.CapNotOffered, orcawire.CapNotOffered
 		return
 	}
 	if !st.Has(orcart.CapChatQueueOrder) {
-		row.Capabilities.QueueEdit = &no
+		row.Capabilities.QueueEdit = orcawire.CapNotOffered
 	}
+	now := b.clock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if q := b.queues[orca]; q != nil {
 		if q.starts && (row.Status == proto.StatusDone || row.Status == proto.StatusIdle) {
 			row.Status = proto.StatusWorking
 		}
-		q.shown = nil
+		var next []string
 		for _, r := range q.rows {
-			row.Queued, q.shown = append(row.Queued, r.text), append(q.shown, r.id)
+			row.Queued, next = append(row.Queued, r.text), append(next, r.id)
 		}
+		if q.shownOnce && !slices.Equal(q.shown, next) {
+			if len(next) > len(q.shown) && slices.Equal(q.shown, next[:len(q.shown)]) {
+				// Pure tail append moves no existing index: an edit that keeps the newest tail index proves it saw
+				// this row, while one that omits it could come from a shorter old row and would drop the new tail
+				// (but for newestLeaves).
+				if len(q.shown) > 0 {
+					q.grewAt = now
+				}
+			} else {
+				q.shiftedAt = now
+			}
+		}
+		q.shown, q.shownOnce = next, true
 		row.Rev += q.moves
 	}
 }
@@ -154,17 +182,18 @@ func (b *Bridge) queueRow(row *orcawire.SessionRow, orca string, st *orcart.Stat
 // queuesMoved reads the queues of the working chats that hold messages, between two refreshes, and reports whether one
 // changed.
 func (b *Bridge) queuesMoved(ctx context.Context) bool {
+	now := b.clock()
 	b.mu.Lock()
 	var chats []string
 	for orca, q := range b.queues {
-		if q.live && len(q.rows) > 0 && q.readable() {
+		if q.live && len(q.rows) > 0 && q.readable(now) {
 			chats = append(chats, orca)
 		}
 	}
 	b.mu.Unlock()
 	moved := false
 	for _, orca := range chats {
-		asked := time.Now()
+		asked := b.clock()
 		hd, _ := b.c.Head(ctx, orca)
 		moved = b.noteQueue(orca, hd, asked) || moved
 	}
@@ -173,9 +202,10 @@ func (b *Bridge) queuesMoved(ctx context.Context) bool {
 
 // queueChanged has the next refresh, which it asks for at once, read a chat's queue again: it was changed here.
 func (b *Bridge) queueChanged(orca string) {
+	now := b.clock()
 	b.mu.Lock()
 	if q := b.queues[orca]; q != nil {
-		q.changedAt = time.Now()
+		q.changedAt = now
 	}
 	b.mu.Unlock()
 	select {
@@ -255,6 +285,17 @@ func onItsWay(hd *orcart.Head) bool {
 	return false
 }
 
+// newestLeaves: an edit takes back the newest of the waiting messages and nothing else, as after a slip. It saw that
+// message: on a row from before it the same indexes are the whole list, an edit that changes nothing, and no app sends one.
+func newestLeaves(keep []int, waiting int) bool {
+	for i, k := range keep {
+		if k != i {
+			return false
+		}
+	}
+	return len(keep) == waiting-1
+}
+
 // editQueue is session.queue.edit: keep are the indexes of the waiting messages that stay, in the order they should have;
 // the others leave. It answers the queue as it was, with its pictures, so the app can put a message back in its box.
 // Nothing changes when the queue is not the one the row showed, or expected (what the app shows, when it says so). The
@@ -264,7 +305,7 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 	if st := b.status(ctx); !st.Has(orcart.CapChatQueue) || !st.Has(orcart.CapChatQueueOrder) {
 		return nil, orcaQueueErr("queue_edit_unsupported", "queue_edit_unsupported")
 	}
-	asked := time.Now()
+	asked := b.clock()
 	hd, err := b.c.Head(ctx, orca)
 	if err != nil {
 		return nil, orcaWriteErr(err)
@@ -273,9 +314,10 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 	defer b.queueChanged(orca)
 	var rows []orcaQueued
 	var shown []string
+	var shiftedAt, grewAt time.Time
 	b.mu.Lock()
 	if q := b.queues[orca]; q != nil {
-		rows, shown = q.rows, q.shown
+		rows, shown, shiftedAt, grewAt = q.rows, q.shown, q.shiftedAt, q.grewAt
 	}
 	b.mu.Unlock()
 	if len(rows) == 0 {
@@ -294,6 +336,14 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 			break
 		}
 		stays[i] = true
+	}
+	if !changed && expected == nil {
+		now := b.clock()
+		if !shiftedAt.IsZero() && now.Sub(shiftedAt) < orcaQueueSettle {
+			changed = true
+		} else if !grewAt.IsZero() && now.Sub(grewAt) < orcaQueueSettle && !stays[len(rows)-1] && !newestLeaves(keep, len(rows)) {
+			changed = true
+		}
 	}
 	if changed {
 		return nil, orcaQueueErr("queue_changed", "orca_queue_changed")

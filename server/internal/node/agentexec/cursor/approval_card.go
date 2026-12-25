@@ -42,3 +42,25 @@ func BuildApprovalCard(lang i18n.Lang, agentKey, session, title, cwd, approvalID
 	}
 	return ix
 }
+
+// ApprovalID returns the stable permission interaction identifier for a Cursor approval box.
+func ApprovalID(session, rev string) string {
+	return cursorApprovalID(session, rev)
+}
+
+// ResolveApprovalOption selects the Cursor terminal approval role and option key for an
+// allow/always decision, falling back from always to allow-once when the box offers no allowlist key.
+func ResolveApprovalOption(d *screen.CursorApproval, allow, always bool) (role, key, label string, ok bool) {
+	role = screen.CursorDecline
+	switch {
+	case allow && always:
+		role = screen.CursorAlways
+		if _, _, has := d.Option(role); !has {
+			role = screen.CursorAllow
+		}
+	case allow:
+		role = screen.CursorAllow
+	}
+	key, label, ok = d.Option(role)
+	return role, key, label, ok
+}

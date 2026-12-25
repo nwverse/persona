@@ -218,9 +218,9 @@ func TestCursorACPBridgeReadonlyChildReportEndToEnd(t *testing.T) {
 	bridgePeer := rpc.New("ca", bridgeEnd)
 	b := newCursorBridgeForTest(home, bridgePeer)
 	go bridgePeer.Serve(t.Context(), bridgeEnd)
-	b.SetVerifyReadonlyReportCaller(func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
+	b.verifyReadonlyReportCaller = func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
 		return VerifyReadonlyReportBound(roHost, sessionID, assistantSessionID, workerPID, dispatchReadonly)
-	})
+	}
 
 	newSess := func(id, uuid, mode string, dispatchReadonly bool, pid int, assistantSID string, assistantRootPID int) *cursorACPSession {
 		s := newCursorSessionForTest(id, uuid, proto.StatusWorking, false, &cursorACPProc{pid: pid, done: make(chan struct{})})
@@ -384,7 +384,7 @@ func TestCursorACPBridgeReadonlyChildReportEndToEnd(t *testing.T) {
 	if _, d, _ := sendMCPPerm(roAsst, "call-asst-unbound", "persona", "report_to_supervisor", "persona-report_to_supervisor: report_to_supervisor", json.RawMessage(`{"kind":"done"}`)); d != 1 {
 		t.Fatalf("unregistered assistant raised %d cards, want 1", d)
 	}
-	b.SetVerifyReadonlyReportCaller(nil)
+	b.verifyReadonlyReportCaller = nil
 	if _, d, _ := sendMCPPerm(roChild, "call-no-verifier", "persona", "report_to_supervisor", "persona-report_to_supervisor: report_to_supervisor", json.RawMessage(`{"kind":"done"}`)); d != 1 {
 		t.Fatalf("bridge without verifier raised %d cards, want 1", d)
 	}

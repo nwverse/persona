@@ -51,8 +51,8 @@ func (n *Node) cursorApprovalCards(ctx context.Context) []proto.Interaction {
 }
 
 func (n *Node) cursorApprovalCard(ctx context.Context, session string, a host.Agent, d *screen.CursorApproval, now time.Time) proto.Interaction {
-	hooked := n.cursorPaneCommand(a.PaneID, now)
-	id := cursor.ECursorApprovalID(session, d.Rev())
+	hooked := n.cursorPanes.PaneCommand(a.PaneID, now)
+	id := cursor.ApprovalID(session, d.Rev())
 	createdAt := n.cursorAsk.CreatedAt(id, now)
 	return cursor.BuildApprovalCard(i18n.From(ctx), cursorAgent, session, a.Title, a.Cwd, id, d, hooked, createdAt, now)
 }
@@ -79,20 +79,10 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 	if err != nil {
 		return err
 	}
-	if d == nil || cursor.ECursorApprovalID(session, d.Rev()) != id {
+	if d == nil || cursor.ApprovalID(session, d.Rev()) != id {
 		return changed()
 	}
-	role := screen.CursorDecline
-	switch {
-	case *r.Allow && r.Always:
-		role = screen.CursorAlways
-		if _, _, ok := d.Option(role); !ok {
-			role = screen.CursorAllow
-		}
-	case *r.Allow:
-		role = screen.CursorAllow
-	}
-	key, label, ok := d.Option(role)
+	role, key, label, ok := cursor.ResolveApprovalOption(d, *r.Allow, r.Always)
 	if !ok {
 		return refusal("answer_invalid", i18n.T(lang, "node-cursor.approval_no_option"), nil)
 	}
