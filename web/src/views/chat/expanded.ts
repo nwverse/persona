@@ -49,7 +49,7 @@ function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_
   }
 }
 
-/** A history told anew names its rows otherwise (history-carry.ts): each kept choice under a chat's scope moves to the
+/** A history told anew names its rows otherwise (lib/history-carry.ts): each kept choice under a chat's scope moves to the
  *  name `rename` gives its key, and goes when it gives none; opened ranges by their line numbers. */
 export function rekeyExpanded(scope: string, rename: (key: string) => string | undefined, renumber: (seq: number) => number | undefined) {
   for (const map of [opened, liveOverrides]) {

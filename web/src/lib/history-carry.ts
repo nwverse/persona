@@ -1,9 +1,8 @@
 // A chat's history told anew under other ids and line numbers (a runtime's own items giving way to its transcript, a
 // rewritten file): what the reader was looking at and had opened, found again in it. Loaded with
-// lib/transcript-reconcile.ts, which joins the histories that only changed at their end.
-import { insideFold, mergeItems } from "../../lib/turns";
-import type { Item, ItemsPage } from "../../lib/types";
-import { rekeyExpanded } from "./expanded";
+// transcript-reconcile.ts, which joins the histories that only changed at their end.
+import { insideFold, mergeItems } from "./turns";
+import type { Item, ItemsPage } from "./types";
 
 /** Older pages are read ten turns at a time (the hub's most), so many times and for so long. */
 export const OLDER_TURNS = 10;
@@ -140,9 +139,9 @@ function openedFolds(prev: readonly Item[], items: readonly Item[], opened: Read
 const block = (id: string) => id.split("#")[1] ?? "0";
 const entry = (id: string) => id.split("#")[0]!;
 
-/** What the reader opened stays open under the new history's names (expanded.ts keys). A key made of a line number that
- *  found no place is dropped: another row has that number now. */
-export function carryExpanded(scope: string, prev: readonly Item[], found: ReadonlyMap<string, Item>) {
+/** The names what the reader opened goes by (views/chat/expanded.ts keys) under the new history: `key` for a kept choice,
+ *  `line` for a line number. A name made of a line number that found no place has none: another row has that number now. */
+export function carriedNames(prev: readonly Item[], found: ReadonlyMap<string, Item>) {
   const ids = new Map<string, string>(), numbers = new Map<string, string>(), seqs = new Map<number, number>();
   let renumbered = false;
   for (const item of prev) {
@@ -155,13 +154,14 @@ export function carryExpanded(scope: string, prev: readonly Item[], found: Reado
     if (!seqs.has(item.seq)) seqs.set(item.seq, to.seq);
     renumbered ||= item.seq !== to.seq;
   }
+  const line = (seq: number) => seqs.get(seq) ?? (renumbered ? undefined : seq);
   const named = (name: string) => {
     const seq = /^exchange-(\d+)$/.exec(name)?.[1];
-    if (seq) { const to = seqs.get(+seq); return to === undefined ? (renumbered ? undefined : name) : `exchange-${to}`; }
+    if (seq) { const to = line(+seq); return to === undefined ? undefined : `exchange-${to}`; }
     const [, seg = "", id = name] = /^(seg:)(.+)$/.exec(name) ?? []; // an exchange is named after its message (turns.ts)
     return seg + (ids.get(id) ?? id);
   };
-  rekeyExpanded(scope, (key) => {
+  const key = (key: string) => {
     const [, turn, part = ""] = /^work-turn-(.+?)(:work|:thinking)?$/.exec(key) ?? []; // SegmentView.tsx workIdentity
     if (turn) { const to = named(turn); return to && `work-turn-${to}${part}`; }
     const number = /^work-(\d+\.\w+)$/.exec(key)?.[1];
@@ -170,5 +170,6 @@ export function carryExpanded(scope: string, prev: readonly Item[], found: Reado
     if (!kind || !name) return key;
     const to = named(name);
     return to && kind + to;
-  }, (seq) => seqs.get(seq) ?? (renumbered ? undefined : seq));
+  };
+  return { key, line };
 }

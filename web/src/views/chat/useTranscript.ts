@@ -30,15 +30,16 @@ import { endPull, pullKey as gateKeyOf, pullWait, resetPullGatesForTests, startP
 import { archivedNow } from "../../lib/agent-archive-state";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
 
-import type { CarriedReader } from "./history-carry";
+import { rekeyExpanded } from "./expanded";
+import type { CarriedReader } from "../../lib/history-carry";
 
 type ReconcileModule = typeof import("../../lib/transcript-reconcile");
 let cachedReconcile: ReconcileModule["reconcileHistoryTail"] | undefined;
-let cachedCarry: typeof import("./history-carry") | undefined;
+let cachedCarry: typeof import("../../lib/history-carry") | undefined;
 let reconcileLoad: Promise<ReconcileModule | undefined> | undefined;
 
 function loadReconcile(): Promise<ReconcileModule | undefined> {
-  return reconcileLoad ??= Promise.all([import("../../lib/transcript-reconcile"), import("./history-carry")]).then(
+  return reconcileLoad ??= Promise.all([import("../../lib/transcript-reconcile"), import("../../lib/history-carry")]).then(
     ([m, carry]) => {
       cachedReconcile = m.reconcileHistoryTail;
       cachedCarry = carry;
@@ -316,7 +317,7 @@ export interface Transcript {
   liveUpdatedAfterPage?: boolean;
   /** A history rewrite / full-page replacement is currently in flight. */
   replacing?: boolean;
-  /** After a history rewrite: where the reader's item is now (history-carry.ts), and the last item when it only has
+  /** After a history rewrite: where the reader's item is now (lib/history-carry.ts), and the last item when it only has
    *  another name (nothing new came in). */
   carried?: { reader?: CarriedReader; last?: string };
   loading: boolean;
@@ -1880,7 +1881,8 @@ export function useTranscript(mid: string, sid: string, opts: {
       carried.current = undefined;
       if (!cachedCarry || !prev.length || !next.length) return;
       const found = cachedCarry.matchItems(prev, next), ids = reading.current?.(), last = next[next.length - 1]!;
-      cachedCarry.carryExpanded(`${mid}/${sid}:`, prev, found);
+      const names = cachedCarry.carriedNames(prev, found);
+      rekeyExpanded(`${mid}/${sid}:`, names.key, names.line);
       carried.current = {
         reader: ids && cachedCarry.carryReader(prev, next, found, ids),
         last: [...found.values()].includes(last) ? last.id : undefined,
@@ -2819,7 +2821,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   );
   const expandFold = useCallback(async (fold: Item) => {
     // The old rows stay up while a history told anew is read back to the reader. Its steps are read once it shows, if
-    // the placeholder is still there; under another name it opens by itself (history-carry.ts).
+    // the placeholder is still there; under another name it opens by itself (lib/history-carry.ts).
     if (replacing.current && reading.current?.()) {
       await new Promise<void>((go) => replaced.current.push(go));
       await new Promise((go) => setTimeout(go));
