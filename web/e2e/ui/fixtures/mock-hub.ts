@@ -93,7 +93,7 @@ export interface OpenAppOptions {
   /** Serve the preview through an alternate browser origin, for secure-context tests. */
   origin?: string;
   features?: string[];
-  /** More fields of the hub's hello, such as who owns the Interface layout. */
+  /** More of the socket's greeting, such as `ui_placements_owner`. */
   hello?: Record<string, unknown>;
   inboxItems?: MockInboxItem[];
   todos?: Todo[];
