@@ -1652,7 +1652,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// Defer just the catalog restart and keep the launch digest for the next idle send.
 			if mcpSchemaStale && st.AwaitingFirstMessage && p.agent == "codex" && p.cx != nil && p.alive() {
 				_, mcpSchemaStale = n.codexAssistantResumeSource(id, nil)
-			} else if mcpSchemaStale && n.keepUnpersistedTraexCatalog(ctx, p, id) {
+			} else if mcpSchemaStale && n.keepUnpersistedTraexCatalog(p, id) {
 				mcpSchemaStale = false
 			}
 		}
@@ -2181,6 +2181,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
+	in.hubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born
@@ -2219,6 +2220,25 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		} else if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
 			return "", externalAdapterError(ctx, ctx.Err())
+		}
+		// Stop came first. A process started for this message, or one with no bridge to check it, does not get it.
+		if tracked := p.inputJournal != ""; in.recoverID != "" && (tracked || !p.tui && p.tuiNote != "") && tuisubmit.InputStopped(n.tuiInputPath(id), in.hubAt) {
+			previousStopAt = -1 // the conversation stays stopped
+			if fresh || !tracked {
+				err := tuisubmit.CancelInput(ctx, n.tuiInputPath(id), in.recoverID, in.hubAt, tracked)
+				if fresh {
+					n.stopAssistantProcess(id)
+				}
+				if rewindBackupPath != "" { // the rewind waits for the next message
+					n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
+				}
+				if err != nil {
+					return "", refusal(notDelivered, i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered"), nil)
+				}
+				n.scheduleTUIInputReports(id)
+				n.notifySessionsSoon()
+				return id, nil
+			}
 		}
 		if attempt == 1 && interject && !background && p.midTurn() {
 			issuedAt := time.Now()

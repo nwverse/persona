@@ -205,6 +205,31 @@ func TestMergeUsageForgetsSamplesOlderThanThreeDays(t *testing.T) {
 	}
 }
 
+func TestMergeUsagePrefersFreshCodexWorkspaceReading(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const key = "codex:workspace"
+	// Shared workspace IDs deliberately do not become account keys.
+	direct := proto.UsageNodeAccount{SourceKey: "workspace", UsageAccount: proto.UsageAccount{
+		Provider: "codex", Plan: "team", SampledAt: now.Add(-time.Minute),
+		Windows: []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: 70}},
+	}}
+	for _, delta := range []time.Duration{-time.Minute, 0, time.Minute} {
+		fallback := direct
+		fallback.ReadingSource = proto.UsageReadingRollout
+		fallback.SampledAt = direct.SampledAt.Add(delta)
+		fallback.Windows = []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: 20}}
+		got := MergeUsage(map[string]proto.UsageNodeAccount{key: direct}, map[string]proto.UsageNodeAccount{key: fallback}, now)[key]
+		want := direct
+		if delta > 0 {
+			want = fallback
+		}
+		if got.ReadingSource != want.ReadingSource || !got.SampledAt.Equal(want.SampledAt) ||
+			len(got.Windows) != 1 || got.Windows[0].UsedPercent != want.Windows[0].UsedPercent {
+			t.Errorf("rollout offset %s: got %+v, want %+v", delta, got, want)
+		}
+	}
+}
+
 func TestMergeUsageKeepsAnonymousWrapperReadingsAnonymous(t *testing.T) {
 	now := time.Now().UTC()
 	sourceA, sourceB := AgyUsagePrefix+"agy-a", AgyUsagePrefix+"agy-b"

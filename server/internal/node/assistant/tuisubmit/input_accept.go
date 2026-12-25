@@ -37,20 +37,41 @@ func acceptedFile(path, id string) string {
 // ownedInput reads the identity the node gave an owner's message; false for any other line.
 func ownedInput(line []byte) (tuiPendingInput, bool) {
 	var u struct {
-		ID   string    `json:"client_msg_id"`
-		UUID string    `json:"uuid"`
-		Sent time.Time `json:"sent_at"`
+		ID    string    `json:"client_msg_id"`
+		UUID  string    `json:"uuid"`
+		Sent  time.Time `json:"sent_at"`
+		HubAt time.Time `json:"hub_input_at"`
 	}
 	if json.Unmarshal(line, &u) != nil || u.ID == "" || u.UUID == "" || u.Sent.IsZero() {
 		return tuiPendingInput{}, false
 	}
-	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent}, true
+	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent, HubAt: u.HubAt}, true
+}
+
+// Compare attempts on the same clock. When the hub time survives a
+// rewrite, a new local write cannot promote an older receipt.
+func (in tuiPendingInput) olderThan(prior tuiPendingInput) bool {
+	if !in.HubAt.IsZero() && !prior.HubAt.IsZero() {
+		return in.HubAt.Before(prior.HubAt)
+	}
+	return in.Sent.Before(prior.Sent)
+}
+
+func (in tuiPendingInput) behindAccepted(path string) bool {
+	held, ok := readAccepted(path, in.ID)
+	return ok && in.olderThan(held)
+}
+
+func (in tuiPendingInput) releaseAccepted(path string) {
+	if held, ok := readAccepted(path, in.ID); ok && held.Token == in.Token {
+		ReleaseOwner(path, in.ID)
+	}
 }
 
 // AcceptInput makes an owner's message durable before anything answers for it. Another line is left alone.
 func AcceptInput(path string, line []byte) error {
 	in, ok := ownedInput(line)
-	if path == "" || !ok {
+	if path == "" || !ok || in.behindAccepted(path) {
 		return nil
 	}
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
@@ -66,8 +87,8 @@ func AcceptInput(path string, line []byte) error {
 // ReleaseInput forgets an accepted message that is answered for elsewhere: refused, or handed to a process that tracks
 // nothing.
 func ReleaseInput(path string, line []byte) {
-	if in, ok := ownedInput(line); ok {
-		ReleaseOwner(path, in.ID)
+	if in, ok := ownedInput(line); ok && path != "" {
+		in.releaseAccepted(path)
 	}
 }
 
@@ -162,6 +183,8 @@ func StopInputs(path string, at time.Time) error {
 	if _, err := os.Stat(path + ".lock"); errors.Is(err, os.ErrNotExist) && !HasInputs(path) {
 		return nil
 	}
+	stopMu.Lock()
+	defer stopMu.Unlock()
 	return raiseInputMark(path+".stop", at)
 }
 
@@ -193,6 +216,9 @@ func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, er
 		}
 		told = append(told, in)
 		i := slices.IndexFunc(next, func(p tuiPendingInput) bool { return p.ID == in.ID })
+		if i >= 0 && in.olderThan(next[i]) || in.behindAccepted(j.path) {
+			continue
+		}
 		if i < 0 {
 			in.Waiting = true
 			next, i = append(next, in), len(next)
@@ -203,6 +229,9 @@ func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, er
 		}
 		if next[i].Status == "" {
 			next[i].Status, next[i].Line = tuiInputUnconfirmed, nil
+			if j.stopped(next[i]) {
+				next[i].Status = tuiInputCancelled
+			}
 			settled = append(settled, next[i])
 		}
 	}
@@ -212,9 +241,7 @@ func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, er
 		}
 	}
 	for _, in := range told {
-		if held, ok := readAccepted(j.path, in.ID); ok && held.Token == in.Token { // a newer send keeps its own
-			_ = os.Remove(acceptedFile(j.path, in.ID))
-		}
+		in.releaseAccepted(j.path)
 	}
 	return inputReports(settled), nil
 }
