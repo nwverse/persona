@@ -102,7 +102,7 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 // clock used for freshness decisions so callers can inject a controlled time.
 func FormatSnapshot(view map[string]proto.UsageNodeAccount, at, now time.Time) proto.UsageSnapshot {
 	dedupeClaudeUsage(view, now)
-	DedupeAgyUsage(view)
+	dedupeAgyUsage(view)
 	keys := make([]string, 0, len(view))
 	for k := range view {
 		keys = append(keys, k)
