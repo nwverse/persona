@@ -130,6 +130,23 @@
     "signup_url": "https://platform.minimax.cn/console/home"
   },
   {
+    "id": "builtin/volcengine",
+    "name": "Volcengine Ark",
+    "region": "cn",
+    "kind": "launcher",
+    "api": "messages",
+    "base_url": "https://ark.cn-beijing.volces.com/api/compatible",
+    "auth": "bearer",
+    "model": "doubao-seed-evolving",
+    "small_model": "doubao-seed-2-1-lite-260915",
+    "models": [
+      {"id": "doubao-seed-evolving", "name": "Doubao Seed Evolving"},
+      {"id": "doubao-seed-2-2-turbo-261215", "name": "Doubao Seed 2.2 Turbo"},
+      {"id": "doubao-seed-2-1-lite-260915", "name": "Doubao Seed 2.1 Lite"}
+    ],
+    "signup_url": "https://ark.volcengine.com/region:cn-beijing/apikey"
+  },
+  {
     "id": "builtin/minimax-intl",
     "name": "MiniMax (international)",
     "region": "global",

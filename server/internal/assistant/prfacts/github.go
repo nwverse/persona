@@ -682,6 +682,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 		conclusion string
 		url        string
 		summary    string
+		fromStatus bool // legacy commit status, not a GitHub Actions check run
 	}
 	checks := "none"
 	var failedItems []failedCheckItem
@@ -697,7 +698,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			}
 			failedItems = append(failedItems, failedCheckItem{
 				id: st.ID, name: name, conclusion: strings.ToLower(strings.TrimSpace(st.State)),
-				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description),
+				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description), fromStatus: true,
 			})
 		}
 	}
@@ -786,18 +787,61 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			return failedItems[i].id < failedItems[j].id
 		})
 		var names, digest []string
+		digestSeen := map[string]bool{}
+		// Every failing check run counts separately, even same-named runs from distinct providers;
+		// only a legacy commit status is merged away when a check run already carries its identity.
+		var runKeys map[string]bool
+		statusKeys := make([]string, 0)
+		count := 0
+		allCancelled := true
 		for _, item := range failedItems {
 			if item.name != "" && !slices.Contains(names, item.name) && len(names) < 3 {
 				names = append(names, item.name)
 			}
-			if key := NormalizedFailingCheckIdentity(item.name, item.id); key != "" && !slices.Contains(digest, key) {
+			baseKey := NormalizedFailingCheckIdentity(item.name, item.id)
+			key := baseKey
+			if item.conclusion == "cancelled" && key != "" {
+				// Cancellation is not a real failed re-run: suffix its identity so a later genuine
+				// failure observed without the intervening pending snapshot announces as a new episode.
+				key += ":cancelled"
+			}
+			if key != "" && !digestSeen[key] {
+				digestSeen[key] = true
 				digest = append(digest, key)
 			}
+			if item.conclusion != "cancelled" {
+				allCancelled = false
+			}
+			if item.fromStatus {
+				if baseKey != "" {
+					statusKeys = append(statusKeys, baseKey)
+				}
+				continue
+			}
+			count++
+			if baseKey != "" {
+				if runKeys == nil {
+					runKeys = map[string]bool{}
+				}
+				runKeys[baseKey] = true
+			}
+		}
+		seenStatus := map[string]bool{}
+		for _, key := range statusKeys {
+			if seenStatus[key] || runKeys[key] {
+				continue
+			}
+			seenStatus[key] = true
+			count++
 		}
 		sort.Strings(digest)
 		digestStr := strings.Join(digest, ",")
 		if checksTruncated {
-			digestStr = "truncated"
+			if allCancelled {
+				digestStr = "truncated:cancelled"
+			} else {
+				digestStr = "truncated"
+			}
 		}
 		failing = FailingCheck{
 			id:         failedItems[0].id,
@@ -805,7 +849,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			conclusion: failedItems[0].conclusion,
 			url:        failedItems[0].url,
 			summary:    failedItems[0].summary,
-			count:      len(failedItems),
+			count:      count,
 			digest:     digestStr,
 		}
 	}
@@ -821,6 +865,40 @@ func NormalizedFailingCheckIdentity(name string, id int64) string {
 		return "id:" + strconv.FormatInt(id, 10)
 	}
 	return ""
+}
+
+// FailureEpisodeAt returns the stable start of the current CI failure episode for the routed event identity.
+// A failure after a non-failure pass starts at checkedAt; a continuing failure keeps the previous episode; a
+// non-failure pass or a first observed failure (empty previousChecks) has no episode, so its key stays historical.
+func FailureEpisodeAt(currentChecks, previousChecks string, previousEpisodeAt, checkedAt time.Time) time.Time {
+	if currentChecks != "failure" || previousChecks == "" {
+		return time.Time{}
+	}
+	if previousChecks != "failure" {
+		return checkedAt
+	}
+	return previousEpisodeAt
+}
+
+// CIFailureEventID is the stable routed identity for a CI failure event. The distinct normalized digest is the
+// primary key; check-run id/name are fallbacks. episodeAt is the persisted start of the current failure episode
+// (zero for the first observed failure or an upgrade-persisted legacy episode): when set, the key is suffixed with
+// it so a failure after a non-failure pass (superseded cancellation -> pending/running -> failed re-run, or green
+// -> a newly failing commit) is a new, durable identity, while repeated polls of the same episode keep the key.
+func CIFailureEventID(digest string, id int64, name string, episodeAt time.Time) string {
+	base := "checks:failure"
+	switch {
+	case digest != "":
+		base = "checks:" + digest
+	case id > 0:
+		base = fmt.Sprintf("check:%d", id)
+	case name != "":
+		base = "check:" + name
+	}
+	if !episodeAt.IsZero() {
+		base += "#" + episodeAt.UTC().Format(time.RFC3339Nano)
+	}
+	return base
 }
 
 // CheckState collapses GitHub status/conclusion strings to success, failure, or pending.

@@ -4,7 +4,7 @@
 - ユーザーを待っている Agent（ログイン、コード、許可、判断）: deploy-bot（laptop，session_id=a1b2）：asks for the 6-digit login code
 - ユーザーの判断で止まっている完了済み Agent: migrate（hub，session_id=e5f6）：pick A or B
 - ユーザーが見たがまだ答えていない質問（代わりに答えない）: release（studio，session_id=g7h8）：ship today?
-- ユーザーの判断待ちの ask_user 質問（To-do）: "Keep the old backups?" (todo_1, 12-08 21:05)
+- ユーザーの判断待ちの ask_user 質問（To-do）: "Keep the old backups?" (todo_1, 12-08 21:05). For your own recheck/outward asks, verify the source and close stale ones with todo_complete(id, reason="evidence"); irreversible asks still need owner confirmation.
 - 公開にユーザーの承認が必要な完了作業: "Publish the site" (todo_2) PR merged, waiting to deploy
 - ユーザーの「開始」待ちの計画: 12-08 21:05 Clean the inbox (plan_1)
 - Agent が起動せずユーザー待ちのタスク: "Rename the photos" (todo_5)

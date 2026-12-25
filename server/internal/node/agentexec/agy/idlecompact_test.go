@@ -1171,6 +1171,71 @@ func TestIdleCompactorWarmRequiresRecentSafeIdle(t *testing.T) {
 	}
 }
 
+// TestIdleCompactorAssistantWarmWindowBackstopAlignment pins the timing order behind cold-restart compaction risk:
+// the turn-end warm window (WarmCompactMaxAge) closes far before the assistant idle backstop
+// (DefaultAssistantIdleAutoCompactMinutes), so a missed warm window waits for the backstop. The runtime's observed
+// idle-process reclaim (~25 minutes) is external to this repository; without reclaim/compaction hit-rate evidence we
+// do not move the defaults. The age-independent pre-input hard-limit gate still compacts before the next message.
+func TestIdleCompactorAssistantWarmWindowBackstopAlignment(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var c IdleCompactor
+	c.SetClock(func() time.Time { return base })
+	host := newFakeCompactHost()
+	rt := newFakeIdleHost("agy")
+	id := "agy-assistant-align"
+	host.managed[id] = true
+	host.assistants[id] = true
+	host.owners[id] = rt
+	// Guard the turn during observation so ObserveSessions does not start the turn-end compaction
+	// goroutine and latch an attempt that could race the synthetic-clock assertions below.
+	host.activeIx[id] = true
+	policy := assistantwire.DefaultAgyIdleCompaction()
+	policy.MainCompactWindow = 400_000
+	host.policy = policy
+
+	row := proto.Session{SessionID: id, Status: proto.StatusDone, Rev: 2, ContextTokens: 400_000, UpdatedAt: base}
+	rt.setRow(row)
+	working := row
+	working.Status = proto.StatusWorking
+	working.Rev = 1
+	c.ObserveSessions(host, rt, []proto.Session{working})
+	c.ObserveSessions(host, rt, []proto.Session{row})
+	delete(host.activeIx, id)
+
+	limits := c.Limits(host, host.Policy(), id, false)
+	if !limits.assistant || limits.thresholds.IdleMinutes != assistantwire.DefaultAssistantIdleAutoCompactMinutes {
+		t.Fatalf("limits=%+v, want assistant default %d minutes", limits, assistantwire.DefaultAssistantIdleAutoCompactMinutes)
+	}
+	matchAt := func(d time.Duration) IdleMatch {
+		return c.Ready(host, rt, row, limits, base.Add(d), true)
+	}
+	if m := matchAt(0); !m.Warm() || m.Threshold() != 400_000 {
+		t.Fatalf("turn-end match warm=%v threshold=%d, want warm 400000", m.Warm(), m.Threshold())
+	}
+	if m := matchAt(WarmCompactMaxAge - time.Second); !m.Warm() {
+		t.Fatalf("warm match at %s: warm=%v, want true", WarmCompactMaxAge-time.Second, m.Warm())
+	}
+	if m := matchAt(WarmCompactMaxAge + time.Second); m.Threshold() != 0 {
+		t.Fatalf("at %s threshold=%d, want 0 until the idle backstop", WarmCompactMaxAge+time.Second, m.Threshold())
+	}
+	backstop := time.Duration(assistantwire.DefaultAssistantIdleAutoCompactMinutes) * time.Minute
+	if m := matchAt(backstop - time.Second); m.Threshold() != 0 {
+		t.Fatalf("one second before backstop threshold=%d, want 0", m.Threshold())
+	}
+	if m := matchAt(backstop); m.Warm() || m.Threshold() != limits.thresholds.ContextTokens {
+		t.Fatalf("backstop match warm=%v threshold=%d, want backstop %d", m.Warm(), m.Threshold(), limits.thresholds.ContextTokens)
+	}
+	if !preInputDue(900_000, 1_000_000) || preInputDue(400_000, 1_000_000) {
+		t.Fatal("pre-input hard-limit gate did not behave at the documented share")
+	}
+	if WarmCompactMaxAge >= time.Duration(assistantwire.DefaultAgyIdleAutoCompactMinutes)*time.Minute {
+		t.Fatalf("warm window %s is not before the task backstop", WarmCompactMaxAge)
+	}
+	if WarmCompactMaxAge >= backstop {
+		t.Fatalf("warm window %s is not before the assistant backstop %s", WarmCompactMaxAge, backstop)
+	}
+}
+
 // Migrated from server/internal/node/agy_idle_compact_test.go (TestAgyWarmCompactionSharesBackoffWithIdleBackstop).
 func TestIdleCompactorWarmSharesBackoffWithIdleBackstop(t *testing.T) {
 	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)

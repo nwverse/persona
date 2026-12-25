@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -113,15 +114,8 @@ func extractPREvents(t Todo, cur todoStage, held *TaskReview, status TodoPRStatu
 		})
 	}
 	if (status.URL == cur.PR || parked) && status.Checks == "failure" {
-		eventID := "checks:failure"
-		switch {
-		case status.failingCheck.Digest != "":
-			eventID = "checks:" + status.failingCheck.Digest
-		case status.failingCheck.ID > 0:
-			eventID = fmt.Sprintf("check:%d", status.failingCheck.ID)
-		case status.failingCheck.Name != "":
-			eventID = "check:" + status.failingCheck.Name
-		}
+		eventID := prfacts.CIFailureEventID(status.failingCheck.Digest, status.failingCheck.ID,
+			status.failingCheck.Name, status.FailureEpisodeAt)
 		events = append(events, prRoutedEvent{
 			TodoID:     t.ID,
 			PRURL:      status.URL,

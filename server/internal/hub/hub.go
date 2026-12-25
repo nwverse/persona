@@ -221,18 +221,17 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret          secretState                         // secretkey.go
-	devtok          devTokens                           // device token lookups (devicetokens.go)
-	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	shareIngress    shareIngress                        // anonymous admission limits; no sharing business state
-	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_host.go)
-	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts       artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
-	shareTurnProofs turnStartProofBook                  // short-lived one-time start proofs for delegated sharing claims
-	public          publicState                         // TLS identity, listener and advertised addresses (public.go)
-	sends           sendLog                             // messages being / just sent, by client_msg_id (send.go)
-	fresh           freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret         secretState                         // secretkey.go
+	devtok         devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	shareIngress   shareIngress                        // anonymous admission limits; no sharing business state
+	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
+	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
+	public         publicState                         // TLS identity, listener and advertised addresses (public.go)
+	sends          sendLog                             // messages being / just sent, by client_msg_id (send.go)
+	fresh          freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)

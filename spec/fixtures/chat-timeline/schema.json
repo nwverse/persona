@@ -1,0 +1,359 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "chat-timeline.schema.json",
+  "title": "Chat timeline causal ordering contract fixtures (U7)",
+  "description": "Machine-verifiable cross-client contract fixtures for U7 chat timeline causal ordering and convergence. See README.md for the replay rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "cases"],
+  "properties": {
+    "version": { "const": 1 },
+    "cases": {
+      "type": "array",
+      "minItems": 13,
+      "items": { "$ref": "#/$defs/Case" }
+    }
+  },
+  "$defs": {
+    "Timestamp": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "integer" }
+      ]
+    },
+    "Item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "turn", "at_ns", "at_ms"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9:_-]*$" },
+        "role": { "enum": ["user", "assistant"] },
+        "turn": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "causal_seq": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }] },
+        "at_ns": { "$ref": "#/$defs/Timestamp" },
+        "at_ms": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "FeedCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "at_ns", "at_ms"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9:_-]*$" },
+        "kind": { "const": "card" },
+        "causal_seq": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }] },
+        "after_item_id": { "oneOf": [{ "type": "null" }, { "type": "string", "pattern": "^[a-z][a-z0-9:_-]*$" }] },
+        "at_ns": { "$ref": "#/$defs/Timestamp" },
+        "at_ms": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "OptimisticBubble": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "echo_of", "turn", "at_ns", "at_ms"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9:_-]*$" },
+        "echo_of": { "type": "string", "pattern": "^[a-z][a-z0-9:_-]*$" },
+        "turn": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "causal_seq": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }] },
+        "at_ns": { "$ref": "#/$defs/Timestamp" },
+        "at_ms": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "OutOfBand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface", "id"],
+      "properties": {
+        "surface": { "enum": ["dock", "tray", "decision", "plan"] },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "Hub": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["causal_fields", "clock_skew"],
+      "properties": {
+        "causal_fields": { "type": "boolean" },
+        "clock_skew": { "enum": ["none", "hub_behind_node", "node_behind_hub"] }
+      }
+    },
+    "Initial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transcript", "feed", "held", "resolved", "settled", "clear_floor", "optimistic"],
+      "properties": {
+        "transcript": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
+        "feed": { "type": "array", "items": { "$ref": "#/$defs/FeedCard" } },
+        "held": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "resolved": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "settled": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "clear_floor": { "type": "integer", "minimum": 0, "maximum": 9 },
+        "optimistic": { "type": "array", "items": { "$ref": "#/$defs/OptimisticBubble" } },
+        "out_of_band": { "type": "array", "items": { "$ref": "#/$defs/OutOfBand" } }
+      }
+    },
+    "HubEmitsFeed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "card"],
+      "properties": {
+        "type": { "const": "hub_emits_feed" },
+        "card": { "$ref": "#/$defs/FeedCard" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "NodeEmitsUserItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "item"],
+      "properties": {
+        "type": { "const": "node_emits_user_item" },
+        "item": { "$ref": "#/$defs/Item" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "NodeEmitsAssistantItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "item"],
+      "properties": {
+        "type": { "const": "node_emits_assistant_item" },
+        "item": { "$ref": "#/$defs/Item" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "DeliverWsFeed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "deliver_ws_feed" },
+        "id": { "type": "string", "minLength": 1 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "DeliverWsItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "deliver_ws_item" },
+        "id": { "type": "string", "minLength": 1 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "Disconnect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "disconnect" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "Reconnect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "reconnect" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "CatchUpFeed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "ids"],
+      "properties": {
+        "type": { "const": "catch_up_feed" },
+        "ids": { "type": "array", "minItems": 1, "items": { "type": "string" }, "uniqueItems": true },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "CatchUpItems": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "ids"],
+      "properties": {
+        "type": { "const": "catch_up_items" },
+        "ids": { "type": "array", "minItems": 1, "items": { "type": "string" }, "uniqueItems": true },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "PrependTranscriptPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "items"],
+      "properties": {
+        "type": { "const": "prepend_transcript_page" },
+        "items": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Item" } },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "PrependFeedPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "cards"],
+      "properties": {
+        "type": { "const": "prepend_feed_page" },
+        "cards": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/FeedCard" } },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "DeliverOptimisticBubble": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "bubble"],
+      "properties": {
+        "type": { "const": "deliver_optimistic_bubble" },
+        "bubble": { "$ref": "#/$defs/OptimisticBubble" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "UserSendAccepted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "user_send_accepted" },
+        "id": { "type": "string", "minLength": 1 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "EchoUserItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "item"],
+      "properties": {
+        "type": { "const": "echo_user_item" },
+        "item": { "$ref": "#/$defs/Item" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "ResolveAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "resolve_anchor" },
+        "id": { "type": "string", "minLength": 1 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "SettleFallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "settle_fallback" },
+        "id": { "type": "string", "minLength": 1 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "ClearFloor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq"],
+      "properties": {
+        "type": { "const": "clear_floor" },
+        "seq": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "Replacement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "cards"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
+        "cards": { "type": "array", "items": { "$ref": "#/$defs/FeedCard" } }
+      }
+    },
+    "BranchRewind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "to_turn", "replacement"],
+      "properties": {
+        "type": { "const": "branch_rewind" },
+        "to_turn": { "type": "integer", "minimum": 0, "maximum": 9 },
+        "replacement": { "$ref": "#/$defs/Replacement" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "RenderTimeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "render_timeline" },
+        "checkpoint": { "type": "string", "pattern": "^[a-z0-9_]+$" }
+      }
+    },
+    "Event": {
+      "oneOf": [
+        { "$ref": "#/$defs/HubEmitsFeed" },
+        { "$ref": "#/$defs/NodeEmitsUserItem" },
+        { "$ref": "#/$defs/NodeEmitsAssistantItem" },
+        { "$ref": "#/$defs/DeliverWsFeed" },
+        { "$ref": "#/$defs/DeliverWsItem" },
+        { "$ref": "#/$defs/Disconnect" },
+        { "$ref": "#/$defs/Reconnect" },
+        { "$ref": "#/$defs/CatchUpFeed" },
+        { "$ref": "#/$defs/CatchUpItems" },
+        { "$ref": "#/$defs/PrependTranscriptPage" },
+        { "$ref": "#/$defs/PrependFeedPage" },
+        { "$ref": "#/$defs/DeliverOptimisticBubble" },
+        { "$ref": "#/$defs/UserSendAccepted" },
+        { "$ref": "#/$defs/EchoUserItem" },
+        { "$ref": "#/$defs/ResolveAnchor" },
+        { "$ref": "#/$defs/SettleFallback" },
+        { "$ref": "#/$defs/ClearFloor" },
+        { "$ref": "#/$defs/BranchRewind" },
+        { "$ref": "#/$defs/RenderTimeline" }
+      ]
+    },
+    "ForbiddenPair": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "Expected": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" },
+        "uniqueItems": true
+      },
+      "required": ["final_order", "forbidden_before"],
+      "minProperties": 3,
+      "properties": {
+        "final_order": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "forbidden_before": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ForbiddenPair" }
+        }
+      }
+    },
+    "Case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "hub", "initial", "events", "expected"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$" },
+        "description": { "type": "string", "minLength": 1 },
+        "hub": { "$ref": "#/$defs/Hub" },
+        "initial": { "$ref": "#/$defs/Initial" },
+        "events": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Event" } },
+        "expected": { "$ref": "#/$defs/Expected" }
+      }
+    }
+  }
+}
