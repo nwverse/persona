@@ -624,7 +624,8 @@ func (c *Component) Loop(ctx context.Context) {
 		c.undeliveredPass(ctx, started)
 		wait := undeliveredTick
 		if next, ok := c.nextDeadline(started); ok {
-			if d := time.Until(next); d > 0 && d < wait {
+			// A deadline that expired during the pass needs the minimum wait below.
+			if d := time.Until(next); d < wait {
 				wait = d
 			}
 		}
