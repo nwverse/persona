@@ -996,6 +996,8 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Orca chat reads (#41291). A successful `agentSession.acknowledgeAttention` retires notifications but leaves conversation
   marks unchanged on 1.4.322. Check `agentActivity.marks` even after an unchanged worktree snapshot. Compare a read
   with the start of the completed state. A title edit can move `updatedAt` long after the result was read.
+  Include the receipt target and manual unread flag in the node's list key (#41376). Both can change while the
+  session stays `done` at the same revision. A bridge push alone then leaves the manager with a stale receipt target.
 - Orca host (`docs/integrations/orca.md` ("Orca source")): `terminal.send`'s `client` requires `id`; providing only `type` returns `invalid_argument` on every send
   (the first version did this; fake runtime didn't validate parameters, so all tests passed; `orcarttest` now validates Orca's schema). If Orca can't recognize the foreground Agent, it types the "prompt" straight into
   the shell and presses Enter; `accepted:false` exists only with `requireAgentStatus`. Before sending, verify the Agent is foreground using the process table + `terminal.agentStatus`;
