@@ -752,6 +752,35 @@ test('a lost message is not confirmed by the same words sent just before it', as
   }
 })
 
+test('a lost message is not confirmed by the same words that wait in a long turn since before it', async t => {
+  let runs = true
+  for (const stillRuns of [true, false]) {
+    const { q, queue, recorded, pass } = lostMessage(t)
+    runs = true
+    q.sentDirectly(SESSION, 'Go on', [], () => runs)
+    pass(62_000)
+    runs = stillRuns
+    queue('later', 2, 10)
+    pass(8_000)
+    const steps = [recorded(11)]
+    // Once the turn is over, agy has taken what had joined it.
+    assert.deepEqual(await q.reconcile(SESSION, steps, () => false), stillRuns ? undefined : [])
+    if (stillRuns) {
+      pass(5_000)
+      assert.deepEqual(await q.reconcile(SESSION, [...steps, recorded(12)], () => false), [], 'both are recorded')
+    }
+    t.mock.timers.reset()
+  }
+})
+
+test('a message that was refused and written again is no other send of itself', async t => {
+  const { q, queue, recorded, pass } = lostMessage(t)
+  const input = queue('again', 1, 10)
+  pass(400)
+  q.dispatch(SESSION, input, 1, 10)
+  assert.deepEqual(await q.reconcile(SESSION, [recorded(11)], () => false), [])
+})
+
 test('two direct messages at the same moment do not confirm a lost one with the same words', async t => {
   const { q, queue, recorded } = lostMessage(t)
   queue('lost', 1, 10)

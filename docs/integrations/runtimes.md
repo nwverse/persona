@@ -1670,7 +1670,7 @@ completed input is recognized by what it says and when (`claimSteps` in `src/que
 text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
 and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
 shift. Each message that waits for its receipt remembers every other send of the same words, from the queue or directly:
-all later ones, and those of the minute before (`others`). So a lost message is never confirmed by the record of another
+all later ones, those of the minute before, and those into a turn that still ran (`others`). So a lost message is never confirmed by the record of another
 send. Sends less than a minute apart take one input each, in the order they were written; with more or fewer inputs than
 sends none is recognized. A message without words goes by its photos. An input at the expected ordinal, after the saved
 step, at or after dispatch, is still accepted when no other send of the same words can have left it, or when there is an

@@ -1924,11 +1924,12 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     else queuedTurns.delete(pid);
   }
   function recordDispatch(rawId, entry, turn, ordinal = turn.inputCount) {
+    const pid = toPersonaId(rawId), running = () => promptTurns.get(pid) === turn;
     if (!entry.input) {
-      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? []);
+      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? [], running);
       return;
     }
-    storeQueue(toPersonaId(rawId), "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax));
+    storeQueue(pid, "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax, running));
   }
   const queueChecks = new Map();
   function refreshQueueCacheDeps(rawId) {

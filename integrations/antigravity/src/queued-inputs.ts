@@ -8,13 +8,14 @@ import { atOrAfter, comparableInput, comparablePromptText } from "./prompt-sessi
 import { sessionFile, type SessionIdentity } from "./session-state.js";
 import { explicitInput, type TurnStep } from "./turn-lifecycle.js";
 
-interface OtherSend { at: number; images: number }
+/** open: it had joined a turn that still ran, so Antigravity can take it long after it went out. */
+interface OtherSend { at: number; images: number; open?: true }
 
 interface Dispatch {
   ordinal: number;
   after: number;
   at: number;
-  /** Every other send of the same words: later ones, and earlier ones less than a minute before. images: how many. */
+  /** Every other send of the same words: later ones, and earlier ones that Antigravity could still take. */
   others?: OtherSend[];
 }
 
@@ -384,7 +385,7 @@ function sendsNear(input: QueuedInput, state: State): Sent[] {
   const same = sends.filter(send => !input.images.length || send.images === input.images.length).sort((a, b) => a.at - b.at);
   const own = same.findIndex(send => send.input);
   let from = own, to = own + 1;
-  const apart = (a: Sent, b: Sent) => Math.floor(b.at / 1_000) * 1_000 > a.at + CLAIM_WINDOW_MS;
+  const apart = (a: Sent, b: Sent) => !a.open && Math.floor(b.at / 1_000) * 1_000 > a.at + CLAIM_WINDOW_MS;
   while (from > 0 && !apart(same[from - 1]!, same[from]!)) from--;
   while (to < same.length && !apart(same[to - 1]!, same[to]!)) to++;
   return same.slice(from, to);
@@ -575,24 +576,28 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   });
   const checked = new WeakMap<State, CheckedEntry>();
   const ordinalIndex = new WeakMap<State, Map<number, Receipt<Echo>>>();
-  // What went out in the last minute, for the next input with the same words.
-  let lately: (OtherSend & { rawId: string; words: string })[] = [];
+  // What Antigravity may not have taken yet: the sends of the last minute, and those into a turn that still runs.
+  let lately: { rawId: string; words: string; at: number; images: number; input?: QueuedInput; running: () => boolean }[] = [];
   // A message goes out. A step that reads like it can now be the record of any send of the same words.
-  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, input?: QueuedInput) {
-    const words = wordsOf(text, images), send = { at, images: images.length };
+  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, input?: QueuedInput) {
+    const words = wordsOf(text, images);
     if (!words) return;
     const markers = new Map<QueuedInput, Dispatch>();
     const add = (to: QueuedInput, others: OtherSend[]) => {
-      if (others.length) markers.set(to, { ...to.dispatch!, others: [...to.dispatch!.others ?? [], ...others].slice(0, MAX_OTHERS) });
+      const known = to.dispatch!.others ?? [];
+      if (others.length && known.length < MAX_OTHERS) markers.set(to, { ...to.dispatch!, others: [...known, ...others].slice(0, MAX_OTHERS) });
     };
     for (const other of journal.state(rawId)?.inputs ?? []) {
-      if (other !== input && other.dispatch && wordsOf(other.text, other.images) === words) add(other, [send]);
+      if (other !== input && other.dispatch && wordsOf(other.text, other.images) === words) add(other, [{ at, images: images.length }]);
     }
-    lately = lately.filter(sent => at - sent.at <= CLAIM_WINDOW_MS + 1_000);
+    const recent = (sent: { at: number }) => at - sent.at <= CLAIM_WINDOW_MS + 1_000;
+    lately = lately.filter(sent => recent(sent) || sent.running());
     if (input?.dispatch) {
-      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words).map(({ at, images }) => ({ at, images })));
+      // A message that was refused goes out again as itself.
+      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words && sent.input !== input)
+        .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) })));
     }
-    lately.push({ ...send, rawId, words });
+    lately.push({ rawId, words, at, images: images.length, input, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
     if (markers.size) try { journal.remark(rawId, markers); } catch {}
   }
@@ -1888,14 +1893,16 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     reconcile,
     needsReconcile,
     checkTrackedFiles,
-    dispatch(rawId: string, input: QueuedInput, ordinal: number, after: number) {
+    /** running: whether the turn that the message goes into still runs. */
+    dispatch(rawId: string, input: QueuedInput, ordinal: number, after: number, running = () => false) {
+      if (input.dispatch) return; // written once more after a refusal that delivered nothing
       const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
-      noteSend(rawId, input.text, input.images, at, input);
+      noteSend(rawId, input.text, input.images, at, running, input);
     },
     /** A message goes out directly, not from the queue. */
-    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[]) {
-      noteSend(rawId, text, images, Date.now());
+    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false) {
+      noteSend(rawId, text, images, Date.now(), running);
     },
     contains: (rawId: string, input: QueuedInput) => journal.state(rawId)?.inputs.includes(input),
     hasDispatch: (rawId: string) => journal.state(rawId)?.inputs.some(input => input.dispatch),

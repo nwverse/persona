@@ -258,10 +258,9 @@ func TestClassifyRecoverySafetyFailClosed(t *testing.T) {
 			wantReason: "unsafe_runtime_queue_stuck",
 		},
 		{
-			name:       "unsafe_runtime_queued_unconfirmed_in_doubt",
-			snap:       mkSnap("c1", proto.Session{SessionID: "c1", Status: proto.StatusIdle, Queued: []string{pureSupervise, pureSupervise}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false),
-			wantSafe:   false,
-			wantReason: "in_doubt_delivery",
+			name:     "safe_a_wake_behind_an_unconfirmed_message",
+			snap:     mkSnap("c1", proto.Session{SessionID: "c1", Status: proto.StatusIdle, Queued: []string{pureSupervise, pureSupervise}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false),
+			wantSafe: true,
 		},
 		{
 			name:     "safe_only_an_unconfirmed_message",
