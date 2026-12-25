@@ -838,7 +838,7 @@ private struct LiftedMessage: View {
             min(max(actions.count, 1), max(1, Int(bounds.width / Theme.Size.tapTarget)))
         } else {
             MessageActionBar.count(id: lift.bar.id, isUser: lift.bar.isUser, menu: menu, pending: lift.bar.pending,
-                                   deletes: lift.bar.delete != nil) + (translate == nil ? 0 : 1)
+                                   deletes: lift.bar.delete != nil, item: lift.bar.starItem) + (translate == nil ? 0 : 1)
         }
         // Select Messages and Star use a full row even when the owner hides the icons above them.
         let minimumColumns = selects || menuStar != nil ? 3 : 1
