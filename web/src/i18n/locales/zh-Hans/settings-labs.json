@@ -194,7 +194,7 @@
   "selection_autofocus_rollback": "关闭后恢复手动聚焦，已有评论和草稿都会保留。",
   "area_direction_outline": "问题大纲",
   "direction_outline_title": "显示问题大纲",
-  "direction_outline_hint": "把各个方向的问题集中在一份大纲里：显示在概览、方向对话和主对话顶部，以及每个方向的详情页。关闭时，概览照旧显示要跟进和摘要。",
+  "direction_outline_hint": "把各个方向的问题集中在一份大纲里：显示在概览和每个方向的详情页；在「界面布局」的「对话外围条」中放置「问题大纲」后，也会显示在方向对话和主对话顶部。关闭时，概览照旧显示要跟进和摘要。",
   "direction_outline_activation": "在此浏览器中立即生效。",
   "direction_outline_rollback": "关闭后恢复原来的概览，大纲里的条目都会保留。",
   "visual_answers_group": "智能可视化卡片",

@@ -318,6 +318,8 @@
   "item_chrome_pinned_anchor_desc": "在对话顶部显示置顶消息锚点条，方便快速回跳。",
   "item_chrome_queue_strip": "排队消息条",
   "item_chrome_queue_strip_desc": "在输入框上方显示等待发送的排队消息条。",
+  "item_chrome_question_outline": "问题大纲",
+  "item_chrome_question_outline_desc": "在主对话和方向对话顶部固定显示问题大纲。还需在 设置 › Labs › 问题大纲 中开启。",
   "item_chrome_relation_bar": "关联会话条",
   "item_chrome_relation_bar_desc": "在顶栏下方显示父子会话与关联会话面包屑导航条。",
   "item_chrome_running_status": "运行状态条",
