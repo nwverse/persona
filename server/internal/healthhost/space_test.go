@@ -163,3 +163,58 @@ func TestPluginToolNamesComplete(t *testing.T) {
 		}
 	}
 }
+
+type fakeOfferAccess struct {
+	known map[string]bool
+}
+
+func (f fakeOfferAccess) ToolAccess(name string) (bool, bool) {
+	return f.known[name], false
+}
+
+func containsName(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEffectiveAdvertisedToolNamesFiltersOnlyHostDevices(t *testing.T) {
+	// LEGACY mode keeps the two preserved core tools and never consults offers.
+	legacy := EffectiveAdvertisedToolNames(true, fakeOfferAccess{known: map[string]bool{}})
+	if len(legacy) != 2 || !containsName(legacy, Tool) || !containsName(legacy, StrengthTool) {
+		t.Fatalf("legacy catalog = %v", legacy)
+	}
+
+	// No manager (bare Service in tests) leaves the full claimed catalog intact.
+	if got := EffectiveAdvertisedToolNames(false, nil); len(got) != len(PluginToolNames()) {
+		t.Fatalf("nil accessor catalog = %v", got)
+	}
+
+	// Switching one host contribution off removes only that device name. The two
+	// legacy tools stay even though the manager does not know them as offers.
+	known := map[string]bool{}
+	for _, name := range DeviceToolNames() {
+		known[name] = true
+	}
+	known[TellListTool] = false
+	got := EffectiveAdvertisedToolNames(false, fakeOfferAccess{known: known})
+	if containsName(got, TellListTool) {
+		t.Fatalf("disabled device tool still advertised: %v", got)
+	}
+	for _, name := range DeviceToolNames() {
+		if name == TellListTool {
+			continue
+		}
+		if !containsName(got, name) {
+			t.Errorf("enabled device tool %q missing from %v", name, got)
+		}
+	}
+	for _, name := range []string{Tool, StrengthTool} {
+		if !containsName(got, name) {
+			t.Errorf("core-owned legacy tool %q must stay advertised: %v", name, got)
+		}
+	}
+}

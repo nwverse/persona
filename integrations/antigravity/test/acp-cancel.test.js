@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -13,7 +12,7 @@ import { RpcError } from '../../runtime-sdk/index.js'
 import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { unknownOutcomeText } from '../lib/work-progress.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-cancel.mjs', import.meta.url))

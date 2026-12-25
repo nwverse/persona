@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
@@ -13,7 +12,7 @@ import { AgyAcpClient } from '../lib/acp.js'
 import { cleanUserText, stepsToItems, toPersonaId } from '../lib/map.js'
 import { createQueuedInputs } from '../lib/queued-inputs.js'
 import { buildPromptBlocks, comparablePromptText, createPromptRetries, PromptSession } from '../lib/prompt-session.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 
 const FAKE_REWIND = fileURLToPath(new URL('./fake-acp-rewind.mjs', import.meta.url))
 

@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { isPidDead } from '../lib/acp.js'
 import { POLICY_DIR_NAME, readPolicy, syncPolicy } from '../lib/policy.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { STALE_WORKING } from '../lib/work-progress.js'
 
 const RAW = '11111111-2222-4333-8444-555555555555'

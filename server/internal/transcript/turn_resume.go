@@ -47,6 +47,7 @@ type TurnResumeBoundary struct {
 	dangling          []TurnResumeDanglingCall
 	ownerFailure      string
 	hasFinalAnswer    bool
+	failedAfterAnswer bool
 	continuationEnded bool
 	continuationSeen  bool
 	lastActivity      time.Time
@@ -60,6 +61,10 @@ func (b TurnResumeBoundary) ToolCalls() int          { return b.toolCalls }
 func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
 func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
 func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
+
+// FailedAfterAnswer reports that the last reply ended its round and only a later round failed, such
+// as the one a finished background task starts.
+func (b TurnResumeBoundary) FailedAfterAnswer() bool { return b.failedAfterAnswer }
 
 // LastActivity is when the turn last showed work of its own: the owner's input, model
 // output, a tool call or its result. Notices, errors, placeholders and results written for
@@ -264,6 +269,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	inOwnerOpening := true
 	continuationPrompts := 0
 	ownerAnswered := false
+	answerEnded := false
 	continuationAnswered := false
 	silentFinish := false
 	for _, it := range items[ownerIndex+1:] {
@@ -332,17 +338,23 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		}
 		switch phase {
 		case phaseOwner:
-			switch {
-			case (it.Role == "assistant" || it.Role == "system") &&
+			failed := (it.Role == "assistant" || it.Role == "system") &&
 				(it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
-				(it.IsError || assistantwire.CutOff(it.Text)):
+				(it.IsError || assistantwire.CutOff(it.Text))
+			switch {
+			case failed:
+				// Only the end of the round proves a reply whole: Claude Code records stop_reason
+				// end_turn on most replies that broke off, too.
+				out.failedAfterAnswer = out.failedAfterAnswer || ownerAnswered && answerEnded
 				ownerAnswered = false
 				out.ownerFailure = resumeFailureText(it.Text)
+			case it.Kind == "turn_duration":
+				answerEnded = true
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
 				out.ownerFailure = ""
 			}
-			if clearsResumeAnswer(it) {
-				ownerAnswered = false
+			if !failed && clearsResumeAnswer(it) {
+				ownerAnswered, out.failedAfterAnswer = false, false
 			}
 			switch it.Kind {
 			case proto.KindToolUse:
@@ -369,7 +381,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			}
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
 			if isFinalResumeAnswer(it) {
-				ownerAnswered = true
+				ownerAnswered, answerEnded, out.failedAfterAnswer = true, false, false
 			}
 		case phaseContinuation:
 			// The automatic continuation is an ordinary fully-tooled turn (the

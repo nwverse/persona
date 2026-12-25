@@ -452,10 +452,10 @@ func (n *Node) rememberCompactDoneSnapshot(id, cwd string) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.compactDoneSnapshots == nil {
-		n.compactDoneSnapshots = map[string]compactDoneSnapshot{}
+	if n.assistantState.compactDoneSnapshots == nil {
+		n.assistantState.compactDoneSnapshots = map[string]compactDoneSnapshot{}
 	}
-	n.compactDoneSnapshots[id] = compactDoneSnapshot{at: time.Now().UTC(), cwd: cwd}
+	n.assistantState.compactDoneSnapshots[id] = compactDoneSnapshot{at: time.Now().UTC(), cwd: cwd}
 }
 
 // compactDoneSnapshotRows forwards the retained snapshot-row projection.
@@ -655,17 +655,19 @@ func (d w122CompactDeps) EndCompaction(id, failure string) { d.n.compactionEnded
 func (d w122CompactDeps) Lock()                            { d.n.mu.Lock() }
 func (d w122CompactDeps) Unlock()                          { d.n.mu.Unlock() }
 func (d w122CompactDeps) SnapshotIDs() []string {
-	ids := make([]string, 0, len(d.n.compactDoneSnapshots))
-	for id := range d.n.compactDoneSnapshots {
+	ids := make([]string, 0, len(d.n.assistantState.compactDoneSnapshots))
+	for id := range d.n.assistantState.compactDoneSnapshots {
 		ids = append(ids, id)
 	}
 	return ids
 }
 func (d w122CompactDeps) Snapshot(id string) (time.Time, string) {
-	snap := d.n.compactDoneSnapshots[id]
+	snap := d.n.assistantState.compactDoneSnapshots[id]
 	return snap.at, snap.cwd
 }
-func (d w122CompactDeps) DeleteSnapshot(id string)          { delete(d.n.compactDoneSnapshots, id) }
+func (d w122CompactDeps) DeleteSnapshot(id string) {
+	delete(d.n.assistantState.compactDoneSnapshots, id)
+}
 func (d w122CompactDeps) ForgetWriteLaunchKept(id string)   { d.n.forgetWriteLaunchKept(id) }
 func (d w122CompactDeps) HasWriteLaunchKept(id string) bool { return d.n.hasWriteLaunchKept(id) }
 

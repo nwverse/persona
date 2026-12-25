@@ -171,6 +171,10 @@ func TestCodeModeTaskUpdateFromAdvertisedCatalog(t *testing.T) {
 	if directory.CodeModeWriteTools == nil || !slices.Contains(*directory.CodeModeWriteTools, "task_update") {
 		t.Fatalf("code_mode_write_tools = %#v, want task_update", directory.CodeModeWriteTools)
 	}
+	if directory.CodeModePlanTools == nil || !slices.Contains(*directory.CodeModePlanTools, "task_update") ||
+		slices.Contains(*directory.CodeModePlanTools, "message_send") {
+		t.Fatalf("code_mode_plan_tools = %#v, want task_update and no message_send", directory.CodeModePlanTools)
+	}
 
 	call := func(op, name string, args any, codeWrite bool) proto.ToolResult {
 		t.Helper()

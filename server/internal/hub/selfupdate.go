@@ -878,6 +878,9 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	if err := u.h.push.mirrorSent(context.Background()); err != nil {
 		u.h.logf("update: delivered pushes for %s: %v", p.FromVersion, err)
 	}
+	if err := updateprogram.RevertRuntimeReusedToolsForRollback(configDir(u.h.cfg), u.dir); err != nil {
+		u.h.logf("update: reused tools for %s: %v", p.FromVersion, err)
+	}
 	if err := u.exec(p.RunPath()); err != nil {
 		u.h.logf("update: run %s: %v", p.RunPath(), err)
 		return err

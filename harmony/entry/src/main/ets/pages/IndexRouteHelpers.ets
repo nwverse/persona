@@ -67,6 +67,12 @@ export function classifyIndexPairFailure(error: Error): PairFailureResolution {
   if (['cloudflare_access_required', 'cloudflare_access_rejected', 'cloudflare_access_incomplete', 'cloudflare_access_invalid'].includes(name)) {
     return { diagnosticCode, errorKey: name, expandAccess: true };
   }
+  if (name === 'phone_pair_computer_link') {
+    return { diagnosticCode, errorKey: 'phone_pair_computer_link', expandAccess: false };
+  }
+  if (['hub_identity_mismatch', 'hub_pin_mismatch', 'tls_pin_mismatch'].includes(name)) {
+    return { diagnosticCode, errorKey: 'hub_identity_error', expandAccess: false };
+  }
   return {
     diagnosticCode,
     errorKey: name && name.startsWith('ssh_') && tr(name) !== name ? name : 'connection_failed',
@@ -694,7 +700,11 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
   host.model.busy = true;
   host.model.error = '';
   try {
-    const input = isPairingAddress(addr.trim()) ? Pairing.parse(addr.trim()) : Pairing.manual(addr.trim(), code.trim());
+    const trimmedAddr = addr.trim();
+    if (!isPairingAddress(trimmedAddr) && classifyUnrecognizedPairQr(trimmedAddr) === 'phone_pair_computer_link') {
+      throw new Error('phone_pair_computer_link');
+    }
+    const input = isPairingAddress(trimmedAddr) ? Pairing.parse(trimmedAddr) : Pairing.manual(trimmedAddr, code.trim());
     input.setCloudflareAccess(aid, asec);
     const pairing = host.pairSsh.prepare(input, current);
     const target: PairingTarget = await pairing.inspect();

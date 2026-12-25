@@ -1021,6 +1021,10 @@ final class AppModel {
     var stoppingBackgroundUndelivered: Set<SessionKey> = []
     /// Latest plain-language refusal from "Stop background tasks and send", keyed by conversation (#25101).
     var stopBackgroundUndeliveredErrors: [SessionKey: String] = [:]
+    /// Stopped Agents currently resuming in the background before delivering a chat message (#40706).
+    var resumingStoppedAgents: Set<SessionKey> = []
+    /// Latest auto-resume error per stopped Agent, cleared on retry or once the session becomes writable (#40706).
+    var stoppedAgentResumeErrors: [SessionKey: String] = [:]
     var heldActionRequests: Set<HeldActionTarget> = []
     /// The startup read and the changes to replay over it; nil once the persisted receipts have been published.
     @ObservationIgnored var heldRetryRestoration: HeldRetryRestoration?
@@ -5154,6 +5158,11 @@ final class AppModel {
             }
             for session in new where missingSessionDetails.contains(session.key) {
                 clearMissingSessionDetail(session.key)
+            }
+            if !stoppedAgentResumeErrors.isEmpty {
+                for session in new where session.canSend {
+                    stoppedAgentResumeErrors.removeValue(forKey: session.key)
+                }
             }
             notifyTransitions(old: old, new: new)
             AgentSync.shared.sessions(new)

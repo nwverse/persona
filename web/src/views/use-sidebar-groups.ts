@@ -13,8 +13,8 @@ type RowMenu = { s: Session; anchor: HTMLElement; at?: MenuAt; main?: boolean; s
 const groupWrites = () => import("../lib/conversation-groups-save");
 const say = (hold: GroupHold) => void groupWrites().then(m => m.sayGroupHold(hold));
 
-/** `inNoGroup`: a chat the lists leave out of every group (a scheduled task's, drawn only while it is open). */
-export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly ConversationGroup[], chats: readonly Session[], onChoose?: () => void, inNoGroup?: (s: Session) => boolean) {
+/** `inNoGroup`: why a chat stays outside every sidebar tag group (a scheduled task's or a displayed pinned chat). */
+export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly ConversationGroup[], chats: readonly Session[], onChoose?: () => void, inNoGroup?: (s: Session) => GroupHold | undefined) {
   const [convMenu, setConvMenu] = useState<RowMenu | null>(null);
   const [editor, setEditor] = useState<GroupEditorSource | null>(null);
   // Memoized rows keep their menu callback. Read the committed render synchronously at the event, never at selection or release.
@@ -40,9 +40,11 @@ export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly
    *  opened on, for the same login and assistant only; the check before the write is the same either way. */
   const rowGroups = (menu: RowMenu): RowGroups | undefined => {
     if (menu.main || !menu.scope || !groupsSupported(profile)) return;
+    const hold = inNoGroup?.(menu.s);
+    if (hold) return { hold, groups, chat: menu.s };
     if (menu.action && !groupHold(profile) && groupWriteCurrent(menu.action)) return { action: menu.action, chat: menu.s };
     const chat = chats.find(c => c.session_id === menu.s.session_id && c.machine_id === menu.s.machine_id);
-    if (!chat) return inNoGroup?.(menu.s) ? { hold: "task", groups, chat: menu.s } : undefined;
+    if (!chat) return;
     if (!scopeCurrent(menu.scope)) return { hold: "changed", groups, chat };
     const action = captureGroupWrite(profile, groups, menu.scope);
     return action ? { action, chat } : { hold: groupHold(profile) ?? "changed", groups, chat };

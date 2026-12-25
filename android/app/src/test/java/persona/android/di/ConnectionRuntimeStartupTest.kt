@@ -172,6 +172,67 @@ class ConnectionRuntimeStartupTest {
         }
     }
 
+    /**
+     * Replacing a group's home hub closes and reopens the group with the same storage scope. The new runtime must be
+     * able to recover and write the master switch again; only the old runtime instance's late writes are rejected
+     * (#40731 review P2).
+     */
+    @Test fun reopenedGroupWithRetainedStorageKeepsRecoveryEligibleForNewRuntime() = runBlocking<Unit> {
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        val runtime = ConnectionRuntime(app)
+        try {
+            runtime.pair(credentials())
+            val storageScope = checkNotNull(runtime.scopedData.value).scope
+            val oldToken = Any()
+            PhoneControlAccessibilityRecovery.bindPairing(app, storageScope, oldToken)
+            PhoneControlAccessibilityRecovery.setMasterSwitch(
+                app, true, owner = storageScope, runtimeToken = oldToken,
+            )
+
+            // Re-pair the same hub: new pairing generation, same group storage; applyLocked closes and reopens it.
+            runtime.addHub(credentials().copy(deviceToken = "replacement-token"))
+
+            val newToken = Any()
+            PhoneControlAccessibilityRecovery.bindPairing(app, storageScope, newToken)
+            val own = android.content.ComponentName(
+                app,
+                persona.platform.phonetools.control.PhoneControlAccessibilityService::class.java,
+            ).flattenToString()
+            android.provider.Settings.Secure.putString(
+                app.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                own,
+            )
+
+            val outcome = PhoneControlAccessibilityRecovery.recover(
+                app,
+                masterEnabled = true,
+                legacyMasterEnabled = true,
+                owner = storageScope,
+                runtimeToken = newToken,
+            )
+            assertEquals(
+                PhoneControlAccessibilityRecovery.Outcome.AlreadyEnabled,
+                outcome,
+            )
+            PhoneControlAccessibilityRecovery.setMasterSwitch(
+                app, false, owner = storageScope, runtimeToken = newToken,
+            )
+            assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(app))
+
+            // The closing runtime's late write cannot resurrect the enabled value.
+            PhoneControlAccessibilityRecovery.setMasterSwitch(
+                app, true, owner = storageScope, runtimeToken = oldToken,
+            )
+            assertEquals(false, PhoneControlAccessibilityRecovery.masterSwitch(app))
+        } finally {
+            PhoneControlAccessibilityRecovery.resetForTest(app)
+            runtime.groups.value.forEach { it.close() }
+            runtime.dataStore.close()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
+    }
+
     /** #26114: the digital assistant overlay stops the app; while it is open the connection keeps the live cadence. */
     @Test fun theAssistantOverlayKeepsTheLiveCadenceAlongsideTheCapsule() = runBlocking<Unit> {
         val runtime = ConnectionRuntime(app)

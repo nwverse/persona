@@ -33,6 +33,10 @@ import (
 // shorten the wait and exercise the timeout mapping without waiting two minutes.
 var mcpToolCallTimeout = 2 * time.Minute
 
+// mcpToolsPoint is the contribution point carrying extension MCP tools;
+// DisabledContributions stores its keys as point/id.
+const mcpToolsPoint = "mcp_tools"
+
 // offeredTool is one extension-declared tool the manager currently offers: its installed package, the manifest item
 // and whether coding Agents get it. A read tool's agents flag is honoured for official-market packages, standard
 // built-ins shipped in the binary, and extension-dev packages (agentSkillsAllowed). A write tool's flag is always false.
@@ -99,27 +103,20 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	// Host-managed declarations win over a same-named manifest contribution: the
 	// composition owns the definition and the shared claim/space authorization,
 	// while the manifest copy exists only so older managers without HostTools can
-	// still discover the tool. Compute the host names once so the manifest walk
-	// suppresses them and a listing never exposes a duplicate or a manifest-only
-	// entry that could bypass the host gate.
+	// still discover the tool. Ownership is evaluated for the exact record
+	// snapshot MCPToolOffers walks (never cached from a separate List() call), so
+	// a contribution enabled between the two registry reads cannot leak its
+	// manifest copy as a non-host offer.
 	hostEligible := func(p *extension.Extension) bool {
 		return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.Remote == nil &&
 			p.Record.UsesPublicRuntime() && h.claimedModuleContributes(p.Record.ID)
 	}
-	hostNames := map[string]bool{}
-	if h.opts.HostTools != nil {
-		for _, p := range ps.reg.List() {
-			if !hostEligible(p) {
-				continue
-			}
-			for _, decl := range h.opts.HostTools(p.Record.ID) {
-				name := string(decl.ID)
-				if name == "" || (h.connectors != nil && h.connectors.Offers(name)) {
-					continue
-				}
-				hostNames[name] = true
-			}
-		}
+	// hostContributionEnabled mirrors the effective manifest: a contribution
+	// switched off in the extension details must remove its host offer too, even
+	// though the host declaration is not read from that manifest.
+	hostContributionEnabled := func(p *extension.Extension, name string) bool {
+		return p != nil && !slices.Contains(p.Record.DisabledContributions,
+			extension.ContributionKey(mcpToolsPoint, name))
 	}
 	// MCPToolOffers (not List) yields enabled, problem-free, memory-free entries as Records snapshotted under the
 	// registry lock that share the immutable effective Manifest, so a concurrent contribution switch (SetContribution
@@ -141,7 +138,7 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			case assistantOffers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: an assistant tool with that name wins", p.Record.ID, name))
 				continue
-			case hostNames[name]:
+			case hostEligible(p) && hostContributionEnabled(p, name) && h.hostManagedToolName(p.Record.ID, name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: the host-managed offer wins", p.Record.ID, name))
 				continue
 			}
@@ -170,7 +167,8 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			}
 			for _, decl := range h.opts.HostTools(p.Record.ID) {
 				name := string(decl.ID)
-				if name == "" || taken[name] || (h.connectors != nil && h.connectors.Offers(name)) {
+				if name == "" || !hostContributionEnabled(p, name) || taken[name] ||
+					(h.connectors != nil && h.connectors.Offers(name)) {
 					continue
 				}
 				access := decl.Access

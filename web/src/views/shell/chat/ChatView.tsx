@@ -12,7 +12,6 @@ import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
 import { byTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
-import { usePromptCacheExpired } from "../../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
@@ -69,7 +68,7 @@ import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/comp
 import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
-import { foregroundTurnOf } from "../../../lib/turns";
+import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
 import type { ActivePendingSignals } from "../../../lib/main-chat-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
@@ -333,7 +332,6 @@ const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").
 const QueueAcceptance = lazyPage(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
 const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
 const AutoFreshSegmentNotice = lazyPage(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
-const PromptCacheNotice = lazyPage(() => import("../../chat/PromptCacheNotice").then((m) => m.PromptCacheNotice));
 const CommandWaitingNotice = lazyPage(() => import("../../chat/CommandWaitingNotice").then((m) => m.CommandWaitingNotice));
 // a start stopped on its tab's shell question, answered from here (#10365): only then
 const ShellQuestion = lazy(() => import("../../ShellQuestionCard"));
@@ -1147,12 +1145,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // An existing background command can keep the row working before the next foreground turn picks up the echo.
   // background_working alone is not proof the foreground is idle; pickupStateForWait only demotes it while this turn
   // has no foreground activity yet, so a live turn keeps the real working state (review P1).
-  const foregroundToolPending = activeForeground?.steps.some((step) => step.kind === "tool" && !step.result);
+  // A follow-up that joined the running turn opens its own segment, so its tools can sit in an earlier one.
+  const toolPending = useMemo(() => foregroundToolPending(segs), [segs]);
   const foregroundThinking = activeForeground?.steps.some((step) => step.kind === "thinking");
-  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || foregroundToolPending);
+  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || toolPending);
   // A new tool call or unanswered thought after a turn boundary is foreground work even while the session row
   // still reports background work. Older unresolved tools and thoughts stay outside this check.
-  const foregroundWorkPending = Boolean(foregroundToolPending ||
+  const foregroundWorkPending = Boolean(toolPending ||
     (lastSeg?.foregroundBoundary && foregroundThinking && !activeForeground?.answer));
   const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
   const waitInput = activeForeground?.input;
@@ -1224,9 +1223,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return Boolean(last?.withdrawn);
   }, [live.items]);
   const working = !withdrawnTail && (state === "working" || streaming || outgoing > 0 || awaiting);
-  // An Agent idle past its prompt cache's lifetime with a large context (#18249): the line over the composer.
-  const promptCache = chromePlacements.showPromptCacheNotice && !assistant && !working && !session?.unlisted ? session?.prompt_cache : undefined;
-  const promptCacheCold = usePromptCacheExpired(promptCache);
   // The user's time stays in its row until the finished reply can show its own. An item that lands
   // while the turn is still running otherwise removes a line above the live work and moves it up.
   const latestReply = working ? undefined : lastSeg?.answer;
@@ -1341,7 +1337,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (clearTargetOnline === false || state === "offline" || session.status === "interrupted") {
       outboxSettledAt = Infinity;
     } else if (!streaming && !compacting && (idle || stateOf(session) === "error")) {
-      outboxSettledAt = Date.parse(session.state_since ?? session.updated_at ?? "") || Infinity;
+      // The hub names the turn's end only for a triaged Agent. updated_at is the last exchange, and stands still once a turn
+      // is over (fleetstate.EndedAt). Never state_since: reading a reply or a hub restart moves it. Unknown: no Resend.
+      outboxSettledAt = Date.parse(session.work?.turn_at ?? session.updated_at ?? "") || 0;
     }
   }
   // when this page learnt it: only a receipt read since then may offer Resend
@@ -5341,6 +5339,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compactBlocked = isAssistant
     ? Boolean(gate.blocked || readOnlySession || archivedHere || session?.archived || session?.unlisted || !sessionCan(session, "send"))
     : agentCompactBlocked;
+  const compactBusy = Boolean(working || outgoing > 0);
   const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
   const showComposerControls = !readOnlySession && !readOnlyContinue && !childReadOnly;
   // Move the same controls out of the hidden editor, not the draft or the queue. Respect More, hidden and bottom-bar placements.
@@ -5348,7 +5347,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const foldPermission = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.permission-mode");
   const foldModel = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.model");
   const statusProps = !readOnlyTakeover && session ? {
-    session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
+    session, assistant: isAssistant, items: earlier.liveItems, stretch: earlier.host,
+    lines: displayItems === earlier.liveItems ? allLines : undefined,
+    hasUnloadedHistory: Boolean(earlier.hasMore || earlier.stretches.length > 0),
+    onJumpToItem: jumpToTopicItem, compactBlocked, compactBusy,
     onCompact: isAssistant || readOnlySession || archivedHere || session.archived || session.deleted ? undefined : compactSession,
     showSource: !readOnlyContinue,
     noContext: plain,
@@ -6015,13 +6017,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {!assistant && session?.model_fallback && <Suspense fallback={null}><ModelFallbackCard session={session} headless={false} /></Suspense>}
         {session && (assistant || session.compaction) && <CompactionStrip session={session} showAssistantNotices={Boolean(assistant)} />}
-        {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
-          !session.read_only_reason && !compacting ? (
-          <Suspense fallback={null}>
-            <PromptCacheNotice key={JSON.stringify([session.manager, mid, sid])} session={session} cache={promptCache}
-              onCompact={agentCompactBlocked ? undefined : compactSession} />
-          </Suspense>
-        ) : session?.context_restart_recommended && !archivedHere && (
+        {session?.context_restart_recommended && !archivedHere && (
           <Suspense fallback={null}>
             <ContextRestartNotice key={JSON.stringify([session.manager, mid, sid])} session={session} assistant={assistant} isMain={isMain} isDirectionLeader={isDirectionLeader} />
           </Suspense>

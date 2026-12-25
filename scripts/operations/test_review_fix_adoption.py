@@ -10,7 +10,6 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import unittest
@@ -18,7 +17,9 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "test"))
 
+import fake_exe  # noqa: E402
 import review_fix_adoption as adoption  # noqa: E402
 
 
@@ -396,9 +397,7 @@ class RepositoryCollectionTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        gh = self.bin / "gh"
-        gh.write_text("#!" + sys.executable + "\n" + FAKE_GH, encoding="utf-8")
-        gh.chmod(gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        fake_exe.write(self.bin / "gh", fake_exe.PYTHON + FAKE_GH)
         self.log = self.root / "gh.log"
         self.responses = self.root / "responses.json"
         base = "repos/example/repo/"

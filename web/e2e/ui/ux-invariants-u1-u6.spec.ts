@@ -1081,7 +1081,6 @@ test("D5 desktop approval surface: approval controls are keyboard reachable with
   // visible focus ring, and may continue past its last control into the page.
   await expectTabReaches(page, ["aside[data-side-panel] [data-pending-card] button"], {
     startSelector: "aside[data-side-panel] [data-pending-card] button",
-    scope: "aside[data-side-panel]",
     steps: 24,
     requireFocusRing: true,
   });

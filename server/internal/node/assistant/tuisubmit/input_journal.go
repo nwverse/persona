@@ -3,6 +3,7 @@ package tuisubmit
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -47,7 +48,12 @@ type tuiPendingInput struct {
 	Waiting   bool            `json:"waiting,omitempty"` // accepted, never typed
 	Status    tuiInputStatus  `json:"status,omitempty"`
 	ModelLine string          `json:"model_line,omitempty"`
+	// Earlier attempts typed under the same delivery ID, newest first: only where their read would show.
+	Earlier []tuiPendingInput `json:"earlier,omitempty"`
 }
+
+// earlierKeep bounds the earlier attempts of one message.
+const earlierKeep = 4
 
 // A bridge holds the session lock for its lifetime. Its child must also be
 // gone before a replacement can conclude that the transcript stopped growing.
@@ -188,8 +194,9 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 	stopped := j.stopped(in)
+	fresh := i < 0 || j.sentAgain(next[i], in)
 	switch {
-	case i < 0 && in.Retried:
+	case fresh && in.Retried:
 		// Cleanup can remove the original row while an earlier recovery still
 		// holds a replay candidate. Only an existing pending row authorizes a
 		// replay, or a message still accepted: that one was never typed, so
@@ -198,15 +205,15 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 			return false, nil
 		}
 		in.Retried = false
-	case i < 0:
+	case fresh:
 	case in.Retried:
 		if prior := next[i]; prior.Retried || prior.Status != "" || prior.Token != in.Token {
 			return false, nil
 		}
 	default:
 		// The same message again. It goes in only when its earlier copy was
-		// given up on without being typed, or the owner sent it again.
-		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting && prior.Token == in.Token) {
+		// given up on without being typed.
+		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting) {
 			_ = os.Remove(acceptedFile(j.path, in.ID))
 			return false, nil
 		}
@@ -215,8 +222,15 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 		if i >= 0 && next[i].Status == tuiInputRead {
 			return false, nil
 		}
-		in.Status, in.Line, in.Waiting = tuiInputCancelled, nil, true
+		in.Waiting = true
+		if i >= 0 {
+			in = in.after(next[i])
+		}
+		in.Status, in.Line = tuiInputCancelled, nil
 	} else {
+		if i >= 0 {
+			in.Earlier = in.after(next[i]).Earlier
+		}
 		in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
 		in.Offset, in.Anchor = tuiTranscriptAnchor(path)
 	}
@@ -295,7 +309,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 	for _, in := range j.accepted() {
 		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 		switch {
-		case i >= 0 && (next[i].Status != tuiInputUnconfirmed || next[i].Token == in.Token):
+		case i >= 0 && !j.sentAgain(next[i], in):
 			moved = append(moved, in.ID)
 			continue
 		case j.stopped(in):
@@ -308,7 +322,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		}
 		in.Line, changed, moved = nil, true, append(moved, in.ID)
 		if i >= 0 {
-			next[i] = in
+			next[i] = in.after(next[i])
 		} else {
 			next = append(next, in)
 		}
@@ -324,6 +338,53 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		_ = os.Remove(acceptedFile(j.path, id))
 	}
 	return retry, unreportedInputs(j.path, kept), nil
+}
+
+// sentAgain says in is a new send of the settled prior under the same delivery ID, not a copy of it. After a
+// cancellation only one that comes once the hub has the cancellation counts.
+func (j *InputJournal) sentAgain(prior, in tuiPendingInput) bool {
+	return prior.Token != in.Token && (prior.Status == tuiInputUnconfirmed ||
+		prior.Status == tuiInputCancelled && reportedInputs(j.path)(prior))
+}
+
+// after is in, which takes the place of prior, with what can still show that prior or an attempt before it was read. A
+// copy of prior is still the same attempt.
+func (in tuiPendingInput) after(prior tuiPendingInput) tuiPendingInput {
+	if in.Token == prior.Token {
+		return prior
+	}
+	in.Earlier = slices.Clone(prior.Earlier)
+	if !prior.Waiting {
+		typed := tuiPendingInput{ID: prior.ID, Token: prior.Token, Sent: prior.Sent, Path: prior.Path, Offset: prior.Offset, Anchor: prior.Anchor}
+		in.Earlier = slices.Insert(in.Earlier, 0, typed)
+	}
+	in.Earlier = in.Earlier[:min(len(in.Earlier), earlierKeep)]
+	return in
+}
+
+// lateRead says a read of the settled in can still show: it or an attempt before it was typed, and no read was found yet.
+func (in tuiPendingInput) lateRead() bool {
+	return in.Status == tuiInputUnconfirmed || in.Status == tuiInputCancelled && (!in.Waiting || len(in.Earlier) != 0)
+}
+
+// modelLine is the row's ID when it is the model input of any attempt.
+func (in tuiPendingInput) modelLine(row tuiDeliveryRow) string {
+	id := row.modelLine("Persona delivery reference: " + in.Token)
+	for _, e := range in.Earlier {
+		id = cmp.Or(id, e.modelLine(row))
+	}
+	return id
+}
+
+// inspect looks for the attempt in, and for a read of the ones before it.
+func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
+	read, cancelled, queued = in.inspectAttempt()
+	for _, e := range in.Earlier {
+		if read == "" {
+			read, _, _ = e.inspectAttempt()
+		}
+	}
+	return read, cancelled, queued
 }
 
 type inputEvidence struct {
@@ -441,9 +502,9 @@ func tuiModelTextHasMarker(raw json.RawMessage, marker string) bool {
 	return false
 }
 
-// inspect requires a complete transcript tail from before the paste. Enqueue
+// inspectAttempt requires a complete transcript tail from before the paste. Enqueue
 // is evidence of waiting only until a queue mutation or a model input takes it.
-func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
+func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued bool) {
 	if in.Offset < 0 {
 		return "", false, false
 	}
@@ -526,10 +587,10 @@ func (j *InputJournal) observe(line []byte) []tuiPendingInput {
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	var outcomes []tuiPendingInput
 	for i, in := range next {
-		if in.Status == tuiInputRead || in.Status == tuiInputCancelled {
+		if in.Status == tuiInputRead { // final; a cancelled one can still turn out read
 			continue
 		}
-		if id := row.modelLine("Persona delivery reference: " + in.Token); id != "" {
+		if id := in.modelLine(row); id != "" {
 			in.Status, in.ModelLine, in.Line = tuiInputRead, id, nil
 			next[i] = in
 			outcomes = append(outcomes, in)
