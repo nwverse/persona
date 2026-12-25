@@ -83,7 +83,6 @@ type contentSearchSource struct {
 // contentSearchSources is every computer this manager connects, bound to params (every one is asked the same
 // question): online decides whether it is actually asked (contentSearchFanOut).
 func (d *Devices) contentSearchSources(params devicewire.SessionsSearchParams) []contentSearchSource {
-	var out []contentSearchSource
 	return d.contentSearchSourcesOn(params, "")
 }
 
