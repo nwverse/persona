@@ -12,7 +12,6 @@ import (
 const (
 	toolMemoryRead  = nodeassistant.MemoryReadTool
 	toolMemoryWrite = nodeassistant.MemoryWriteTool
-	memoryToolCap   = nodeassistant.MemoryToolMaxBytes
 )
 
 func isMemoryTool(name string) bool {
@@ -54,12 +53,6 @@ func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw 
 		return proto.TextResult("Memory tools require an assistant session", true)
 	}
 	return nodeassistant.AssistantMemoryTool(w123MemoryDeps{n}, tool, session, raw)
-}
-
-// resolveMemoryTarget is a thin alias for the node-free symlink-safe target
-// resolution used by the memory tool and its whitebox tests.
-func resolveMemoryTarget(dir, name string, create bool) (string, string, os.FileInfo, error) {
-	return nodeassistant.ResolveMemoryTarget(dir, name, create)
 }
 
 // w123MemoryDeps adapts the node stores and memory mutex to the
