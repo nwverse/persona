@@ -1090,8 +1090,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
 		}
-		if guest != nil || infoGuest || nodekit.VisitorBinding(ctx) != "" {
-			return "", errGuestAgent
+		if err := nodekit.OwnersOnly(ctx, guest != nil || infoGuest, visitor, errGuestAgent); err != nil {
+			return "", err
 		}
 		if router {
 			return "", refusal(assistantwire.CodeRouterRuntimeUnsupported, "cursor ACP does not support isolated router sessions", nil)
