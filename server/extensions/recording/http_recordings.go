@@ -436,9 +436,7 @@ func (a *recordingAPI) handlePhotoAdd(w http.ResponseWriter, r *http.Request) {
 			revs["photos"] = photos
 		}
 		a.app.publishLiveEvent(id, []string{"photos"}, revs)
-		if a.app.background != nil {
-			a.app.background.wakeUp()
-		}
+		a.app.materialChanged(r.Context(), id)
 		if queued {
 			a.app.goPhotoForward(id)
 		}
@@ -469,9 +467,7 @@ func (a *recordingAPI) handlePhotoDelete(w http.ResponseWriter, r *http.Request)
 			revs["photos"] = photos
 		}
 		a.app.publishLiveEvent(id, []string{"photos"}, revs)
-		if a.app.background != nil {
-			a.app.background.wakeUp()
-		}
+		a.app.materialChanged(r.Context(), id)
 		a.app.goPhotoForward(id)
 	}
 	writeJSON(w, http.StatusOK, struct {

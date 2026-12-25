@@ -132,12 +132,5 @@
   "bad_push": "跑完推送 {push} 不认识（\"\" 每次 / \"asked\" 只在它自己提醒时）",
   "push_null": "跑完推送不能是 null（\"\" 每次 / \"asked\" 只在它自己提醒时）",
   "push_not_string": "跑完推送要是字符串：{error}",
-  "tier_with_model": "定时任务要么跟随层级，要么用自己的启动器 / 模型 / 思考强度：指定层级时这三项留空，或者不指定层级。",
-  "consent_create": "新建周期任务「{title}」（{schedule}；{push}）",
-  "consent_edit": "修改周期任务「{title}」（{schedule}；{push}）",
-  "consent_promote": "将「{title}」转为周期任务（{schedule}；{push}）",
-  "consent_push_every": "每次运行都推送",
-  "consent_push_asked": "有事时再推送",
-  "consent_prompt": "任务内容：{prompt}",
-  "consent_run_if": "运行前检查命令：{command}"
+  "tier_with_model": "定时任务要么跟随层级，要么用自己的启动器 / 模型 / 思考强度：指定层级时这三项留空，或者不指定层级。"
 }

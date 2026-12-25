@@ -113,26 +113,36 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 	if err != nil {
 		return err
 	}
+	superseded := s.todoSupersededFor(list, now)
 	for i := range list {
 		p := loaded[list[i].ID]
 		if p == nil {
 			list[i].RolePipeline = nil
 			continue
 		}
-		t, supState, ask := list[i].Todo, list[i].Todo.Supervision.state(list[i].Todo), (*assistantwire.TodoDecisionAsk)(nil)
-		if list[i].Ask != nil {
-			ask = &list[i].Ask.TodoDecisionAsk
+		_, isSuperseded := superseded[list[i].ID]
+		if isSuperseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
+			s.syncRolePipelineLifecycle(ctx, list[i].Todo, rolepipeline.TaskReviewSuperseded, now)
+			p = cmp.Or(rolePipelineStoreHost{s}.Cached(list[i].ID), p)
 		}
-		list[i].RolePipeline = todolist.PipelineSummary(p, rolepipeline.TaskFacts{
-			Done: t.DoneAt != nil, Cancelled: t.Cancelled(), StartFailed: t.StartError != "",
-			Waiting: t.WaitingKind != "" && t.WaitingKind != db.WaitingKindOwnerDecision && t.WaitingKind != db.WaitingKindOwnerAction ||
-				t.WaitState != nil && t.WaitState.WaitingOn != assistantwire.WaitUser || supState == reviewParked,
-			TakenOver:    externalRunActive(t.ExternalRun),
-			DecisionOpen: rolepipeline.OpenDecision(t.DoneAt != nil, list[i].decisionHidden(), supState == reviewNeedsUser, supState == reviewUserCheck, ask),
-			Reworking:    supState == reviewRework,
-		}, facts[i].Agents, runs.sessions, now)
+		tf := todolist.PipelineFacts(&facts[i], assistantwire.ReconcileReviewState(list[i].Todo.Supervision.state(list[i].Todo)), list[i].decisionHidden(), rolepipeline.TaskFacts{Cancelled: list[i].Cancelled(), TakenOver: externalRunActive(list[i].ExternalRun), Closed: list[i].closedForGood(), OwnerHeld: ownerHeld(list[i].Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(list[i].Todo)})
+		tf.Superseded = isSuperseded
+		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.sessions, now)
 	}
 	return ctx.Err()
+}
+
+func (s *Service) syncRolePipelineLifecycle(ctx context.Context, expected Todo, verdict string, now time.Time) {
+	s.todos.writing.Lock()
+	defer s.todos.writing.Unlock()
+	cur, ok := s.todoNow(expected.ID)
+	if ok && verdict == rolepipeline.TaskReviewSuperseded {
+		_, ok = s.todoSupersededFor([]listedTodo{{Todo: cur}}, now)[cur.ID]
+	}
+	if !ok || !cur.CreatedAt.Equal(expected.CreatedAt) || cur.StartError != expected.StartError || !rolepipeline.SameLifecycleTimes(cur.DoneAt, expected.DoneAt, cur.ReopenedAt, expected.ReopenedAt) {
+		return
+	}
+	rolepipeline.SyncTaskLifecycle(ctx, rolePipelineManagerHost{s}, expected.ID, verdict, now)
 }
 
 // loadMissingRolePipelines reads and caches the persisted rows for ids, at most one batch query.
@@ -244,14 +254,12 @@ type rolePipelineReportOutcome = rolepipeline.ReportOutcome
 
 type rolePipelineReviewCommit = rolepipeline.ReviewCommit
 
-// planRolePipelineReview computes the pure pipeline transition for a review and, when it dispatches a rework, the
-// handoff intent committed with that same document revision.
+// planRolePipelineReview computes the pure pipeline transition for a review and the committed rework handoff intent.
 func (s *Service) planRolePipelineReview(ctx context.Context, t Todo, verdict, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time, withDispatch bool) (*rolePipelineReviewCommit, error) {
 	return rolepipeline.PlanReviewOperation(ctx, rolePipelineManagerHost{s}, t.ID, verdict, note, checks, requestKey, now, withDispatch)
 }
 
-// preflightRolePipelineRework validates a supervisor rework against an existing pipeline before any review ledger or
-// feed write. It is strictly read-only: no cache write, seat settlement or timer is started.
+// preflightRolePipelineRework validates a supervisor rework before any review ledger or feed write (read-only).
 func (s *Service) preflightRolePipelineRework(ctx context.Context, t Todo, note string, checks []assistantwire.ReviewCheck, now time.Time) error {
 	return rolepipeline.CheckPreflightRework(ctx, rolePipelineManagerHost{s}, t.ID, note, checks, now)
 }
@@ -265,18 +273,13 @@ func (s *Service) preflightUserCheckFeedbackPipelineRequest(ctx context.Context,
 	return rolepipeline.PreflightUserCheckFeedbackRequest(ctx, rolePipelineManagerHost{s}, t.ID, note, requestKey, now)
 }
 
-// syncRolePipelineTaskReview makes task_review (and task lifecycle closure) authoritative over the pipeline.
+// syncRolePipelineTaskReview makes task_review authoritative over the pipeline.
 func (s *Service) syncRolePipelineTaskReview(ctx context.Context, t Todo, verdict, note string, now time.Time) rolepipeline.TaskReviewSync {
-	res, err := s.syncRolePipelineTaskReviewChecks(ctx, t, verdict, note, nil, now)
+	res, err := s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, nil, "", now)
 	if err != nil {
 		s.logf("task %s: task_review pipeline sync: %v", t.ID, err)
 	}
 	return res
-}
-
-// syncRolePipelineTaskReviewChecks applies task_review to the pipeline with evidence.
-func (s *Service) syncRolePipelineTaskReviewChecks(ctx context.Context, t Todo, verdict, note string, checks []assistantwire.ReviewCheck, now time.Time) (rolepipeline.TaskReviewSync, error) {
-	return s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", now)
 }
 
 // syncRolePipelineTaskReviewRequest applies task_review to the pipeline with evidence and an optional operation key.
@@ -284,8 +287,7 @@ func (s *Service) syncRolePipelineTaskReviewRequest(ctx context.Context, t Todo,
 	return rolepipeline.SyncTaskReviewRequest(ctx, rolePipelineManagerHost{s}, t.ID, verdict, note, checks, requestKey, now)
 }
 
-// finishRolePipelineReviewCommit releases superseded seats, updates the cache after a transactional commit and runs
-// the prepared handoff or send. A routing failure is returned so callers never report an unrouted rework as success.
+// finishRolePipelineReviewCommit releases superseded seats, updates the cache and runs the prepared handoff or send.
 func (s *Service) finishRolePipelineReviewCommit(ctx context.Context, t Todo, commit *rolePipelineReviewCommit, saved *assistantwire.RolePipeline) error {
 	return rolepipeline.FinishReviewCommit(ctx, rolePipelineManagerHost{s}, t.ID, commit, saved)
 }
@@ -501,8 +503,7 @@ func (h personalHost) StartSeat(ctx context.Context, p *assistantwire.RolePipeli
 	return rolepipeline.StartSeatWorker(ctx, rolePipelineManagerHost{h.s}, h.t.ID, p, stage, ref, head)
 }
 
-// h.t is the snapshot taken before starting the seats. A session linked
-// again during fan-out belongs to its new assignment.
+// h.t is the snapshot taken before starting the seats; a session linked again during fan-out belongs to its new assignment.
 func (h personalHost) ReleaseProducers(ctx context.Context) error {
 	var errs []error
 	for _, a := range h.t.Agents {
@@ -527,8 +528,7 @@ func (s *Service) roleStageMessage(ctx context.Context, t Todo, p *assistantwire
 	return rolepipeline.StageMessage(p, stageIndex, string(s.lang(ctx)), t.Title, t.Notes)
 }
 
-// dispatchRoleStage sends the current stage's prompt to the to-do's working agent. No agent yet is not an error: the
-// document is durable and the app shows the stage waiting. The agent reports back through report_to_supervisor.
+// dispatchRoleStage sends the current stage's prompt to the to-do's working agent; no agent yet leaves it waiting.
 func (s *Service) dispatchRoleStage(ctx context.Context, t Todo, p *assistantwire.RolePipeline) error {
 	return rolepipeline.DispatchStage(ctx, rolePipelineManagerHost{s}, t.ID, p)
 }
@@ -694,8 +694,7 @@ func matchPlanTask(todoID string, p *TaskPlan) (index int, named, clear bool) {
 	})
 }
 
-// autonomousPlanStagePermission recovers bypassPermissions for a writable role stage after a writer that ran with it: when
-// the plan in force for t asks for it, or t's conversation has full access and neither that plan nor a writer limits it.
+// autonomousPlanStagePermission recovers bypassPermissions for a writable role stage when the plan or full access asks for it.
 func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo) (string, string) {
 	emitAgents := func(fn func(string, string)) {
 		for _, a := range t.Agents {

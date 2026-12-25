@@ -234,7 +234,7 @@ export async function dispatchRoleAgent(todoId: string, manager: string | undefi
 }
 
 export function shortHead(head?: string): string {
-  if (!head) return "";
+  if (!head || !/^[a-f0-9]{7,64}$/i.test(head)) return "";
   return head.slice(0, 10);
 }
 

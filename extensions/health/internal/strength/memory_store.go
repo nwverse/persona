@@ -114,12 +114,18 @@ func (m *MemoryStore) CreateExercise(_ context.Context, input ExerciseInput, at 
 	return cloneExercise(exercise), nil
 }
 
-func (m *MemoryStore) UpdateExercise(_ context.Context, id ExerciseID, input ExerciseInput, at time.Time) (Exercise, error) {
+func (m *MemoryStore) UpdateExercise(_ context.Context, id ExerciseID, patch func(Exercise) ExerciseInput, at time.Time) (Exercise, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	exercise, ok := m.exercises[id]
 	if !ok || exercise.DeletedAt != nil {
 		return Exercise{}, ErrNotFound
+	}
+	// Serialized like the database adapter's CAS loop: patch the row read under
+	// the lock so concurrent partial updates merge onto the latest revision.
+	input, err := normalizeExerciseInput(patch(exercise))
+	if err != nil {
+		return Exercise{}, err
 	}
 	for otherID, other := range m.exercises {
 		if otherID != id && other.DeletedAt == nil && strings.EqualFold(strings.TrimSpace(other.Name), strings.TrimSpace(input.Name)) {
