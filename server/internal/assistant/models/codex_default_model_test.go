@@ -1,0 +1,287 @@
+package models
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
+	newComponent := func(t *testing.T) *Component {
+		t.Helper()
+		c, _, _ := modelService(t)
+		return c
+	}
+
+	t.Run("channel alias omitted model selects first usable chat model", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		if err := c.SaveChannel(ctx, proto.ChannelConfig{
+			Name:    "relay-gw",
+			BaseURL: "https://relay.example.com/v1",
+			APIKey:  "test-key",
+			Endpoints: []proto.ChannelEndpoint{
+				{Protocol: proto.ProtocolOpenAIResponses},
+			},
+			ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
+			Models: []proto.ChannelModel{
+				{Canonical: "vendor/text-embedding-3-large"},
+				{Canonical: "vendor/relay-codex-alpha"},
+				{Canonical: "vendor/relay-codex-beta"},
+			},
+		}, nil); err != nil {
+			t.Fatalf("SaveChannel: %v", err)
+		}
+
+		params := map[string]any{
+			"machine_id": "server",
+			"exec": proto.ExecTurn{
+				Spec: proto.ExecutionSpec{Runtime: "codex", Channel: "relay-gw"},
+			},
+		}
+		if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+			Provider: "launcher.relay-gw-codex",
+		}); err != nil {
+			t.Fatalf("FinishModel: %v", err)
+		}
+		if got, _ := params["model"].(string); got != "vendor/relay-codex-alpha" {
+			t.Fatalf("params[model] = %q, want %q", got, "vendor/relay-codex-alpha")
+		}
+		turn, ok := params["exec"].(proto.ExecTurn)
+		if !ok || turn.WireModel != "vendor/relay-codex-alpha" || turn.Spec.Model != "vendor/relay-codex-alpha" {
+			t.Fatalf("params[exec] = %+v, want WireModel and Spec.Model = vendor/relay-codex-alpha", turn)
+		}
+	})
+
+	t.Run("standalone managed codex launcher prefers synced gateway listed model", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		putLaunchers(t, c, StoredLauncher{
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "relay-standalone",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+				Models: []proto.ProviderModel{
+					{ID: "vendor/withdrawn-model"},
+					{ID: "vendor/listed-chat-model"},
+				},
+			},
+			GatewayCatalog: gatewayCatalogForTest("vendor/text-embedding-3-small", "vendor/listed-chat-model", "vendor/other-chat"),
+		})
+
+		params := map[string]any{"machine_id": "server"}
+		if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+			Provider: "launcher.relay-standalone",
+		}); err != nil {
+			t.Fatalf("FinishModel: %v", err)
+		}
+		if got, _ := params["model"].(string); got != "vendor/listed-chat-model" {
+			t.Fatalf("params[model] = %q, want %q", got, "vendor/listed-chat-model")
+		}
+	})
+
+	t.Run("standalone managed codex launcher falls back to gateway catalog when saved models are empty", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		putLaunchers(t, c, StoredLauncher{
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "relay-synced-only",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+			},
+			GatewayCatalog: gatewayCatalogForTest("whisper-1", "vendor/gateway-first-chat"),
+		})
+
+		params := map[string]any{"machine_id": "server"}
+		if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+			Provider: "launcher.relay-synced-only",
+		}); err != nil {
+			t.Fatalf("FinishModel: %v", err)
+		}
+		if got, _ := params["model"].(string); got != "vendor/gateway-first-chat" {
+			t.Fatalf("params[model] = %q, want %q", got, "vendor/gateway-first-chat")
+		}
+	})
+
+	t.Run("empty or unusable catalog returns actionable error", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			launcher string
+			setup    func(t *testing.T, c *Component)
+		}{
+			{
+				name:     "standalone empty catalog",
+				launcher: "relay-empty",
+				setup: func(t *testing.T, c *Component) {
+					putLaunchers(t, c, StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:    "relay-empty",
+							Agent:   "codex",
+							BaseURL: "https://relay.example.com/v1",
+						},
+					})
+				},
+			},
+			{
+				name:     "standalone non-chat models only",
+				launcher: "relay-nonchat",
+				setup: func(t *testing.T, c *Component) {
+					putLaunchers(t, c, StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:    "relay-nonchat",
+							Agent:   "codex",
+							BaseURL: "https://relay.example.com/v1",
+							Models: []proto.ProviderModel{
+								{ID: "text-embedding-3-large"},
+								{ID: "whisper-1"},
+								{ID: "invalid model with spaces"},
+							},
+						},
+					})
+				},
+			},
+			{
+				name:     "fixed channel empty catalog",
+				launcher: "fixed-empty-codex",
+				setup: func(t *testing.T, c *Component) {
+					if err := c.SaveChannel(context.Background(), proto.ChannelConfig{
+						Name:        "fixed-empty",
+						BaseURL:     "https://relay.example.com/v1",
+						APIKey:      "test-key",
+						Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+						ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyFixed},
+					}, nil); err != nil {
+						t.Fatalf("SaveChannel: %v", err)
+					}
+				},
+			},
+			{
+				name:     "passthrough channel non-chat models only",
+				launcher: "pass-nonchat-codex",
+				setup: func(t *testing.T, c *Component) {
+					if err := c.SaveChannel(context.Background(), proto.ChannelConfig{
+						Name:        "pass-nonchat",
+						BaseURL:     "https://relay.example.com/v1",
+						APIKey:      "test-key",
+						Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+						ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
+						Models:      []proto.ChannelModel{{Canonical: "vendor/text-embedding-3-large"}},
+					}, nil); err != nil {
+						t.Fatalf("SaveChannel: %v", err)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newComponent(t)
+				tc.setup(t, c)
+				params := map[string]any{"machine_id": "server"}
+				err := c.FinishModel(context.Background(), "assistant", params, assistantwire.ModelBinding{
+					Provider: "launcher." + tc.launcher,
+				})
+				if err == nil {
+					t.Fatalf("FinishModel succeeded with params=%v, want error", params)
+				}
+				want := i18n.T(i18n.En, "assistant-models.err_codex_default_model_unavailable", i18n.Args{"launcher": tc.launcher})
+				if !strings.Contains(i18n.Localize(err, i18n.En), want) {
+					t.Fatalf("error = %q, want %q", i18n.Localize(err, i18n.En), want)
+				}
+			})
+		}
+	})
+
+	t.Run("empty passthrough channel defers to node catalog guard", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		if err := c.SaveChannel(ctx, proto.ChannelConfig{
+			Name:        "pass-empty",
+			BaseURL:     "https://relay.example.com/v1",
+			APIKey:      "test-key",
+			Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+			ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
+		}, nil); err != nil {
+			t.Fatalf("SaveChannel: %v", err)
+		}
+		params := map[string]any{"machine_id": "server"}
+		if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+			Provider: "launcher.pass-empty-codex",
+		}); err != nil {
+			t.Fatalf("FinishModel: %v", err)
+		}
+		if got, _ := params["model"].(string); got != "" {
+			t.Fatalf("params[model] = %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit model preserves existing behavior", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		putLaunchers(t, c,
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "relay-populated",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+					Models:  []proto.ProviderModel{{ID: "vendor/default-one"}, {ID: "vendor/explicit-two"}},
+				},
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "relay-empty-explicit",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+			},
+		)
+
+		for _, tc := range []struct {
+			launcher string
+			model    string
+		}{
+			{"relay-populated", "vendor/explicit-two"},
+			{"relay-empty-explicit", "vendor/custom-explicit"},
+		} {
+			params := map[string]any{"machine_id": "server"}
+			if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+				Provider: "launcher." + tc.launcher,
+				Model:    tc.model,
+			}); err != nil {
+				t.Fatalf("FinishModel(%s, %s): %v", tc.launcher, tc.model, err)
+			}
+			if got, _ := params["model"].(string); got != tc.model {
+				t.Fatalf("params[model] = %q, want %q", got, tc.model)
+			}
+		}
+	})
+
+	t.Run("official openai, configured default, arg overrides, and non-codex launchers stay unchanged", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		putLaunchers(t, c,
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "openai-official", Agent: "codex", BaseURL: "https://api.openai.com/v1"}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-pinned", Agent: "codex", BaseURL: "https://relay.example.com/v1", Model: "vendor/pinned"}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-arg-model", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-m", "vendor/arg-model"}}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-arg-provider", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c", "model_provider=mine"}}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-local", Agent: "codex", Local: true, BaseURL: "https://relay.example.com/v1"}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "claude-relay", Agent: "claude", BaseURL: "https://relay.example.com/v1"}},
+		)
+
+		for _, name := range []string{"openai-official", "codex-pinned", "codex-arg-model", "codex-arg-provider", "codex-local", "claude-relay"} {
+			params := map[string]any{"machine_id": "server"}
+			if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
+				Provider: "launcher." + name,
+			}); err != nil {
+				t.Fatalf("FinishModel(%s): %v", name, err)
+			}
+			if got, _ := params["model"].(string); got != "" {
+				t.Fatalf("FinishModel(%s) params[model] = %q, want empty", name, got)
+			}
+		}
+	})
+}

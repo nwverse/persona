@@ -1,0 +1,314 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+func TestResolveCodexStartModel(t *testing.T) {
+	managedEnvFn := func(l proto.ManagedLauncher) []string {
+		var env []string
+		if base := l.LaunchBaseURL(); base != "" {
+			env = append(env, "OPENAI_BASE_URL="+base)
+		}
+		return env
+	}
+
+	t.Run("omitted model picks first usable chat model from managed catalog", func(t *testing.T) {
+		provider := proto.ManagedLauncher{
+			Name:    "relay-codex",
+			Agent:   "codex",
+			BaseURL: "https://relay.example.com/v1",
+			Models: []proto.ProviderModel{
+				{ID: "text-embedding-3-large"},
+				{ID: "bad model"},
+				{ID: "vendor/relay-codex-alpha"},
+				{ID: "vendor/relay-codex-beta"},
+			},
+		}
+		got, err := ResolveCodexStartModel(
+			context.Background(),
+			"codex", "relay-codex", "", false, "",
+			nil, nil,
+			func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+			managedEnvFn,
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("ResolveCodexStartModel: %v", err)
+		}
+		if got != "vendor/relay-codex-alpha" {
+			t.Fatalf("picked model = %q, want %q", got, "vendor/relay-codex-alpha")
+		}
+	})
+
+	t.Run("omitted model prefers live gateway catalog default when model_catalog_url is active", func(t *testing.T) {
+		provider := proto.ManagedLauncher{
+			Name:    "relay-codex-live",
+			Agent:   "codex",
+			BaseURL: "https://relay.example.com/v1",
+		}
+		cmd := exec.Command("codex", "-c", `model_providers.persona-launcher={name="Persona launcher",base_url="https://relay.example.com/v1",wire_api="responses",env_key="OPENAI_API_KEY",model_catalog_url="https://relay.example.com/v1/models"}`, "app-server")
+		call := func(_ context.Context, method string, _ any, result any) error {
+			if method != "model/list" {
+				t.Fatalf("unexpected RPC method %q", method)
+			}
+			raw := `{"data":[{"model":"vendor/hidden-default","hidden":true,"isDefault":true},{"model":"text-embedding-3-large","isDefault":true},{"model":"vendor/first-visible"},{"model":"vendor/gateway-default","isDefault":true}]}`
+			return json.Unmarshal([]byte(raw), result)
+		}
+		got, err := ResolveCodexStartModel(
+			context.Background(),
+			"codex", "relay-codex-live", "", false, "",
+			cmd, nil,
+			func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+			managedEnvFn,
+			call,
+		)
+		if err != nil {
+			t.Fatalf("ResolveCodexStartModel: %v", err)
+		}
+		if got != "vendor/gateway-default" {
+			t.Fatalf("picked model = %q, want %q", got, "vendor/gateway-default")
+		}
+	})
+
+	t.Run("omitted model picks first visible live gateway model when none is marked default", func(t *testing.T) {
+		provider := proto.ManagedLauncher{
+			Name:    "relay-codex-live-first",
+			Agent:   "codex",
+			BaseURL: "https://relay.example.com/v1",
+		}
+		cmd := exec.Command("codex", "-c", `model_providers.persona-launcher={model_catalog_url="https://relay.example.com/v1/models"}`, "app-server")
+		call := func(_ context.Context, _ string, _ any, result any) error {
+			raw := `{"data":[{"model":"whisper-1"},{"model":"vendor/first-chat-model"}]}`
+			return json.Unmarshal([]byte(raw), result)
+		}
+		got, err := ResolveCodexStartModel(
+			context.Background(),
+			"codex", "relay-codex-live-first", "", false, "",
+			cmd, nil,
+			func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+			managedEnvFn,
+			call,
+		)
+		if err != nil {
+			t.Fatalf("ResolveCodexStartModel: %v", err)
+		}
+		if got != "vendor/first-chat-model" {
+			t.Fatalf("picked model = %q, want %q", got, "vendor/first-chat-model")
+		}
+	})
+
+	t.Run("empty or unusable catalog fails fast with structured refusal", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			provider proto.ManagedLauncher
+			cmd      *exec.Cmd
+			call     func(context.Context, string, any, any) error
+		}{
+			{
+				name: "empty static catalog without model_catalog_url",
+				provider: proto.ManagedLauncher{
+					Name:    "relay-empty-codex",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+			},
+			{
+				name: "non-chat models only",
+				provider: proto.ManagedLauncher{
+					Name:    "relay-nonchat-codex",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+					Models: []proto.ProviderModel{
+						{ID: "text-embedding-3-large"},
+						{ID: "tts-1"},
+					},
+				},
+			},
+			{
+				name: "live model_catalog_url returns no usable chat models",
+				provider: proto.ManagedLauncher{
+					Name:    "relay-live-empty-codex",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+				cmd: exec.Command("codex", "-c", `model_providers.persona-launcher={model_catalog_url="https://relay.example.com/v1/models"}`, "app-server"),
+				call: func(_ context.Context, _ string, _ any, result any) error {
+					return json.Unmarshal([]byte(`{"data":[{"model":"vendor/hidden-only","hidden":true},{"model":"whisper-1"}]}`), result)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := ResolveCodexStartModel(
+					context.Background(),
+					"codex", tc.provider.Name, "", false, "",
+					tc.cmd, nil,
+					func(name string) (proto.ManagedLauncher, bool) { return tc.provider, name == tc.provider.Name },
+					managedEnvFn,
+					tc.call,
+				)
+				if got != "" {
+					t.Fatalf("picked model = %q, want empty on error", got)
+				}
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != "codex_default_model_unavailable" {
+					t.Fatalf("err = %v, want *rpc.Error codex_default_model_unavailable", err)
+				}
+				wantMsg := i18n.T(i18n.En, "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": tc.provider.Name})
+				if re.Message != wantMsg {
+					t.Fatalf("message = %q, want %q", re.Message, wantMsg)
+				}
+				var data map[string]any
+				if err := json.Unmarshal(re.Data, &data); err != nil {
+					t.Fatalf("unmarshal error data: %v", err)
+				}
+				if data["launcher"] != tc.provider.Name {
+					t.Fatalf("data[launcher] = %v, want %q", data["launcher"], tc.provider.Name)
+				}
+				if retryable, ok := data["retryable"].(bool); !ok || retryable {
+					t.Fatalf("data[retryable] = %v (ok=%v), want false", data["retryable"], ok)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit model preserves existing behavior without touching catalog", func(t *testing.T) {
+		provider := proto.ManagedLauncher{
+			Name:    "relay-empty-explicit",
+			Agent:   "codex",
+			BaseURL: "https://relay.example.com/v1",
+		}
+		called := false
+		got, err := ResolveCodexStartModel(
+			context.Background(),
+			"codex", provider.Name, "vendor/explicit-model", false, "",
+			exec.Command("codex", "-c", `model_providers.persona-launcher={model_catalog_url="https://relay.example.com/v1/models"}`),
+			func(string) error { called = true; return errors.New("should not validate") },
+			func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+			managedEnvFn,
+			func(context.Context, string, any, any) error {
+				called = true
+				return errors.New("should not call model/list")
+			},
+		)
+		if err != nil {
+			t.Fatalf("ResolveCodexStartModel: %v", err)
+		}
+		if got != "vendor/explicit-model" || called {
+			t.Fatalf("got = %q (called=%v), want vendor/explicit-model (called=false)", got, called)
+		}
+	})
+
+	t.Run("builtin codex validates config.toml and resume or non-relay launchers stay unchanged", func(t *testing.T) {
+		sentinel := errors.New("invalid config model")
+		if _, err := ResolveCodexStartModel(
+			context.Background(),
+			"codex", "codex", "", false, "/tmp/codex-home",
+			nil,
+			func(home string) error {
+				if home != "/tmp/codex-home" {
+					t.Fatalf("home = %q, want /tmp/codex-home", home)
+				}
+				return sentinel
+			},
+			nil, nil, nil,
+		); !errors.Is(err, sentinel) {
+			t.Fatalf("builtin codex err = %v, want %v", err, sentinel)
+		}
+
+		for _, tc := range []struct {
+			name     string
+			resume   bool
+			provider proto.ManagedLauncher
+		}{
+			{name: "resume skips catalog check", resume: true, provider: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", BaseURL: "https://relay.example.com/v1"}},
+			{name: "official openai gateway", provider: proto.ManagedLauncher{Name: "openai-gw", Agent: "codex", BaseURL: "https://api.openai.com/v1"}},
+			{name: "configured launcher model", provider: proto.ManagedLauncher{Name: "pinned-gw", Agent: "codex", BaseURL: "https://relay.example.com/v1", Model: "vendor/pinned"}},
+			{name: "args choose model", provider: proto.ManagedLauncher{Name: "arg-m", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-m", "vendor/arg"}}},
+			{name: "args choose provider", provider: proto.ManagedLauncher{Name: "arg-p", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c", "model_provider=custom"}}},
+			{name: "args choose local provider", provider: proto.ManagedLauncher{Name: "arg-local", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"--local-provider", "ollama"}}},
+			{name: "local launcher", provider: proto.ManagedLauncher{Name: "local-codex", Agent: "codex", Local: true, BaseURL: "https://relay.example.com/v1"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := ResolveCodexStartModel(
+					context.Background(),
+					"codex", tc.provider.Name, "", tc.resume, "",
+					nil, nil,
+					func(name string) (proto.ManagedLauncher, bool) { return tc.provider, name == tc.provider.Name },
+					managedEnvFn,
+					nil,
+				)
+				if err != nil || got != "" {
+					t.Fatalf("got = %q, err = %v; want empty, nil", got, err)
+				}
+			})
+		}
+	})
+}
+
+type fakeCodexCommandDeps struct {
+	provider proto.ManagedLauncher
+	gotModel string
+}
+
+func (f *fakeCodexCommandDeps) BaseEnv() []string                    { return nil }
+func (f *fakeCodexCommandDeps) ClearEnv(env, _ []string) []string    { return env }
+func (f *fakeCodexCommandDeps) NodeDir() string                      { return "/tmp/node" }
+func (f *fakeCodexCommandDeps) LauncherForScript(name string) string { return name }
+func (f *fakeCodexCommandDeps) ManagedLauncher(name string) (proto.ManagedLauncher, bool) {
+	return f.provider, name == f.provider.Name
+}
+func (f *fakeCodexCommandDeps) CodexCatalog(proto.ManagedLauncher) string { return "" }
+func (f *fakeCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string {
+	return []string{"OPENAI_BASE_URL=" + l.LaunchBaseURL(), "OPENAI_API_KEY=test-key"}
+}
+func (f *fakeCodexCommandDeps) LaunchArgv(agent string, _, _ []string, _, respModel string, _ []string, _ string) []string {
+	f.gotModel = respModel
+	if respModel != "" {
+		return []string{agent, "-m", respModel}
+	}
+	return []string{agent}
+}
+func (f *fakeCodexCommandDeps) LauncherDefaultEffort(proto.ManagedLauncher) string         { return "" }
+func (f *fakeCodexCommandDeps) EnvClearFor(proto.ManagedLauncher) []string                 { return nil }
+func (f *fakeCodexCommandDeps) OtherSpelling(string) []string                              { return nil }
+func (f *fakeCodexCommandDeps) ShellEnvCarriers([]string) ([]string, []string)             { return nil, nil }
+func (f *fakeCodexCommandDeps) ShellFlag(string) string                                    { return "-c" }
+func (f *fakeCodexCommandDeps) WithOpGuardEnv(env []string, _ string) []string             { return env }
+func (f *fakeCodexCommandDeps) PowerShellCodexCommand(c string, _ []string, _ bool) string { return c }
+func (f *fakeCodexCommandDeps) PowerShellProcessScript(c string) string                    { return c }
+func (f *fakeCodexCommandDeps) PowerShellManagedEnvironment([]string) string               { return "" }
+func (f *fakeCodexCommandDeps) AppServerScript(name string) string                         { return name }
+
+func TestCodexAssistantCommandPicksCatalogDefault(t *testing.T) {
+	deps := &fakeCodexCommandDeps{
+		provider: proto.ManagedLauncher{
+			Name:    "relay-codex",
+			Agent:   "codex",
+			BaseURL: "https://relay.example.com/v1",
+			Models: []proto.ProviderModel{
+				{ID: "text-embedding-3-small"},
+				{ID: "vendor/relay-codex-default"},
+			},
+		},
+	}
+	cmd := CodexAssistantCommand(deps, "/bin/sh", "relay-codex", []string{"--disable", "memories"})
+	if deps.gotModel != "vendor/relay-codex-default" {
+		t.Fatalf("LaunchArgv respModel = %q, want %q", deps.gotModel, "vendor/relay-codex-default")
+	}
+	if !slices.Contains(cmd.Args, "-m") || !slices.Contains(cmd.Args, "vendor/relay-codex-default") {
+		t.Fatalf("cmd.Args = %q, want -m vendor/relay-codex-default", strings.Join(cmd.Args, " "))
+	}
+}
