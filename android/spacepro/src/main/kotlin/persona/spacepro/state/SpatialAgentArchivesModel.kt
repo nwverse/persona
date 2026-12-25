@@ -53,9 +53,9 @@ object SpatialAgentArchivesPolicy {
     fun redact(raw: String?): String? =
         raw?.trim()?.takeIf { it.isNotEmpty() }?.replace(SECRET_REGEX, "[redacted]")?.take(160)
 
-    fun mapFailure(error: Throwable): Pair<String, String?> = when (error) {
+    fun mapFailure(error: Throwable, fromList: Boolean = false): Pair<String, String?> = when (error) {
         is HubFailure -> when {
-            error.status == 404 || error.status == 405 -> ERROR_UNSUPPORTED to null
+            fromList && (error.status == 404 || error.status == 405) -> ERROR_UNSUPPORTED to null
             else -> ERROR_REQUEST_FAILED to redact(error.code ?: error.status?.let { "http_$it" } ?: error.message)
         }
         else -> ERROR_REQUEST_FAILED to redact(error.message)

@@ -180,7 +180,7 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 }
 
 func larkxComponent(s *Service) *larkxdm.Service {
-	s.guests.dm.Bind(larkxDMHost{s: s})
+	s.guests.dm.Bind(larkxDMHost{s: s}, larkxdm.WithWorkspaceHost(larkxDMHost{s: s}), larkxdm.WithThreadBinder(larkxDMHost{s: s}))
 	s.guests.dm.SetUnrestrictedPolicy(larkxdm.SettingsPolicy(s.savedSettings, func(v Settings) *bool { return v.LarkxGuestFullSessionUnrestricted }))
 	return &s.guests.dm
 }

@@ -423,21 +423,21 @@ func TestLiveActivityFlush(t *testing.T) {
 	}
 
 	// Empty for a while: end, and forget the activity token.
+	clock := time.Now()
+	la.SetClock(func() time.Time { return clock })
 	la.flush(FleetState{}, false, false)
-	la.mu.Lock()
-	la.emptyAt = time.Now().Add(-2 * fleetEndAfter)
-	la.mu.Unlock()
+	clock = clock.Add(2 * fleetEndAfter)
 	la.tick()
 	c = f.calls(t, 3)
 	if c[2].Token != "acttok" || c[2].Event != "end" {
 		t.Fatalf("end %+v", c[2])
 	}
-	if r := la.rows["phone"]; r.PushToken != "" || r.PushToStartToken != "p2s" {
+	if r, _ := la.Row("phone"); r.PushToken != "" || r.PushToStartToken != "p2s" {
 		t.Fatalf("row after end %+v", r)
 	}
 
 	// A new episode starts only after the rolling cooldown; turning it off stops everything.
-	la.now = func() time.Time { return time.Now().Add(fleetRefresh) }
+	clock = clock.Add(fleetRefresh)
 	la.flush(working, false, false)
 	f.calls(t, 4)
 	_ = h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: false})
@@ -457,10 +457,8 @@ func TestLiveActivityDeadToken(t *testing.T) {
 	f.calls(t, 1)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		h.live.mu.Lock()
-		tok := h.live.rows["phone"].PushToken
-		h.live.mu.Unlock()
-		if tok == "" {
+		r, _ := h.live.Row("phone")
+		if r.PushToken == "" {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -484,20 +482,20 @@ func TestLiveActivityTokenAPI(t *testing.T) {
 	}
 	post(`{"push_to_start_token":"p2s"}`)
 	post(`{"activity_id":"a1","push_token":"t1"}`)
-	r := h.live.rows["phone"]
+	r, _ := h.live.Row("phone")
 	if r.PushToStartToken != "p2s" || r.ActivityID != "a1" || r.PushToken != "t1" || r.StartedAt.IsZero() {
 		t.Fatalf("%+v", r)
 	}
 	post(`{"activity_id":"a1","push_token":"t2"}`) // rotated
-	if h.live.rows["phone"].PushToken != "t2" {
+	if r, _ := h.live.Row("phone"); r.PushToken != "t2" {
 		t.Fatal("rotation")
 	}
 	post(`{"activity_id":"old","ended":true}`) // an older activity ending must not drop the current one
-	if h.live.rows["phone"].PushToken != "t2" {
+	if r, _ := h.live.Row("phone"); r.PushToken != "t2" {
 		t.Fatal("ended an unrelated activity")
 	}
 	post(`{"activity_id":"a1","ended":true}`)
-	if r := h.live.rows["phone"]; r.PushToken != "" || r.PushToStartToken != "p2s" {
+	if r, _ := h.live.Row("phone"); r.PushToken != "" || r.PushToStartToken != "p2s" {
 		t.Fatalf("after end %+v", r)
 	}
 }
@@ -537,10 +535,7 @@ func TestPrefsChangeResends(t *testing.T) {
 		t.Fatalf("%v %v", err, resp.Status)
 	}
 	resp.Body.Close()
-	h.live.mu.Lock()
-	resend := h.live.resend["phone"]
-	h.live.mu.Unlock()
-	if !resend {
+	if !h.live.ResendPending("phone") {
 		t.Fatal("a prefs change should force the next fleet push")
 	}
 	if p := h.push.prefs("phone"); !p.LockDetails || !p.LiveActivity {
@@ -1030,7 +1025,7 @@ func TestLiveActivityMetrics(t *testing.T) {
 func fleetClock(t *testing.T) (*Hub, *fakeAPNs, *time.Time) {
 	h, f := testLive(t)
 	clock := time.Unix(1_800_000_000, 0)
-	h.live.now = func() time.Time { return clock }
+	h.live.SetClock(func() time.Time { return clock })
 	h.live.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", clock })
 	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true}); err != nil {
 		t.Fatal(err)
@@ -1095,9 +1090,8 @@ func TestFleetPacingBound(t *testing.T) {
 	var truth FleetState
 	var due time.Time // the run loop's timer
 	pushed := func() bool {
-		la.mu.Lock()
-		defer la.mu.Unlock()
-		return la.sentAt["phone"].Equal(*clock)
+		_, at, _ := la.SentState("phone")
+		return at.Equal(*clock)
 	}
 	flush := func(urgent bool) {
 		if next := la.flush(truth, urgent, false); !next.IsZero() && (due.IsZero() || next.Before(due)) {
@@ -1113,7 +1107,7 @@ func TestFleetPacingBound(t *testing.T) {
 			truth.Phase, truth.NeedsYou = "needsYou", 1
 			truth.Items = append([]FleetItem{{ID: "m/b", Kind: proto.IxQuestion, Interaction: fmt.Sprintf("ix%d", step/40)}}, truth.Items...)
 		}
-		now, schedule := la.coal.Offer(truth)
+		now, schedule := la.OfferState(truth)
 		changes = append(changes, change{*clock, now})
 		switch {
 		case now:
@@ -1179,10 +1173,7 @@ func TestFleetOpenPhone(t *testing.T) {
 	if n := len(f.calls(t, 0)); n != 0 {
 		t.Fatalf("pushed what the app already showed: %d", n)
 	}
-	la.mu.Lock()
-	repair := la.repair
-	la.mu.Unlock()
-	if repair {
+	if la.RepairPending() {
 		t.Fatal("a clean close needs no repair")
 	}
 
@@ -1198,10 +1189,7 @@ func TestFleetOpenPhone(t *testing.T) {
 	la.flush(more, false, false)
 	*clock = clock.Add(time.Second)
 	h.dropClient(app2)
-	la.mu.Lock()
-	repair = la.repair
-	la.mu.Unlock()
-	if !repair {
+	if !la.RepairPending() {
 		t.Fatal("a dropped connection should repair the activity")
 	}
 	if next := la.flush(more, false, false); !next.IsZero() {
@@ -1218,10 +1206,7 @@ func TestFleetOpenPhone(t *testing.T) {
 	h.mu.Unlock()
 	*clock = clock.Add(fleetRefresh + time.Minute)
 	h.dropClient(app3)
-	la.mu.Lock()
-	repair = la.repair
-	la.mu.Unlock()
-	if !repair {
+	if !la.RepairPending() {
 		t.Fatal("a stale activity should be refreshed when the app leaves")
 	}
 }
@@ -1265,9 +1250,8 @@ func TestFleetRefreshPerDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentAt := func(device string) time.Time {
-		la.mu.Lock()
-		defer la.mu.Unlock()
-		return la.sentAt[device]
+		_, at, _ := la.SentState(device)
+		return at
 	}
 	working := FleetState{Phase: "working", Working: 1, Items: []FleetItem{{ID: "m/a", Title: "api", Kind: "working"}}}
 	t0 := *clock
@@ -1383,7 +1367,10 @@ func TestFleetAssistantHoldsActivity(t *testing.T) {
 	if n, _ := pushes("acttok", "end", 1); n != 1 {
 		t.Fatalf("phone: %d ends, want 1", n)
 	}
-	if n, _ := pushes("padact", "end", 0); n != 0 || la.rows["pad"].PushToken != "padact" {
+	if n, _ := pushes("padact", "end", 0); n != 0 {
+		t.Fatal("the pad's activity ended while the assistant answers")
+	}
+	if r, _ := la.Row("pad"); r.PushToken != "padact" {
 		t.Fatal("the pad's activity ended while the assistant answers")
 	}
 	if n, c := pushes("padact", "update", 3); n != 3 || !c.State.Assistant {
@@ -1439,7 +1426,7 @@ func TestFleetClearsWhenTheLastRequestGoes(t *testing.T) {
 	// offer and flush as the run loop does: the coalescer decides the urgency.
 	deliver := func(st FleetState) {
 		reportLive(t, h, st, FleetStats{})
-		urgent, _ := la.coal.Offer(st)
+		urgent, _ := la.OfferState(st)
 		la.flush(st, urgent, false)
 	}
 
@@ -1459,10 +1446,7 @@ func TestFleetClearsWhenTheLastRequestGoes(t *testing.T) {
 	if n, c := last(4, "padact", "update"); n != 2 || c.Priority != "10" || len(c.State.Items) != 0 || !c.State.Assistant {
 		t.Fatalf("pad: %d updates, want the request cleared and the assistant kept; last %+v", n, c)
 	}
-	la.mu.Lock()
-	_, started := la.started["mini"]
-	la.mu.Unlock()
-	if started {
+	if _, started := la.StartedEpisode("mini"); started {
 		t.Fatal("clearing started an activity")
 	}
 
@@ -1470,9 +1454,9 @@ func TestFleetClearsWhenTheLastRequestGoes(t *testing.T) {
 	for *clock = clock.Add(15 * time.Second); clock.Before(t0.Add(10*time.Second + fleetEndAfter)); *clock = clock.Add(15 * time.Second) {
 		la.tick()
 	}
-	la.mu.Lock()
-	phone, pad := la.rows["phone"].PushToken, la.rows["pad"].PushToken
-	la.mu.Unlock()
+	phoneRow, _ := la.Row("phone")
+	padRow, _ := la.Row("pad")
+	phone, pad := phoneRow.PushToken, padRow.PushToken
 	if phone != "acttok" || pad != "padact" {
 		t.Fatalf("an activity ended before fleetEndAfter: phone %q, pad %q", phone, pad)
 	}
@@ -1481,8 +1465,9 @@ func TestFleetClearsWhenTheLastRequestGoes(t *testing.T) {
 		t.Fatalf("phone: %d ends fleetEndAfter after the request went, want 1", n)
 	}
 	// Nothing else in that minute; the pad's activity stays while the assistant answers.
-	if n := len(f.calls(t, 5)); n != 5 || la.rows["pad"].PushToken != "padact" {
-		t.Fatalf("%d pushes, want 5 (two updates each, the phone's end); pad token %q", n, la.rows["pad"].PushToken)
+	padRow, _ = la.Row("pad")
+	if n := len(f.calls(t, 5)); n != 5 || padRow.PushToken != "padact" {
+		t.Fatalf("%d pushes, want 5 (two updates each, the phone's end); pad token %q", n, padRow.PushToken)
 	}
 }
 
@@ -1492,11 +1477,11 @@ func TestFleetEmptiedWithoutARequestPushesOnlyTheEnd(t *testing.T) {
 	h, f, clock := fleetClock(t)
 	la := h.live
 	working := FleetState{Phase: "working", Working: 1, Items: []FleetItem{{ID: "m/a", Title: "api", Kind: "working"}}}
-	la.coal.Offer(working)
+	la.OfferState(working)
 	la.flush(working, false, false)
 	f.calls(t, 1)
 	*clock = clock.Add(10 * time.Second)
-	if urgent, _ := la.coal.Offer(FleetState{}); urgent {
+	if urgent, _ := la.OfferState(FleetState{}); urgent {
 		t.Fatal("an agent finishing is not urgent")
 	}
 	la.flush(FleetState{}, false, false)
@@ -1519,9 +1504,8 @@ func TestFleetBackgroundRefreshFromLastUpdate(t *testing.T) {
 	h.clients[app] = struct{}{}
 	h.mu.Unlock()
 	sentAt := func() time.Time {
-		la.mu.Lock()
-		defer la.mu.Unlock()
-		return la.sentAt["phone"]
+		_, at, _ := la.SentState("phone")
+		return at
 	}
 
 	// 0:00 the app drew a fleet that, as far as the hub knows, changed nothing: its stale-date may be as near as 5:00
@@ -1567,10 +1551,7 @@ func TestFleetBackgroundRefreshFromLastUpdate(t *testing.T) {
 	la.broadcast(working)
 	*clock = clock.Add(fleetOpenFresh)
 	h.dropClient(app2)
-	la.mu.Lock()
-	repair := la.repair
-	la.mu.Unlock()
-	if !repair {
+	if !la.RepairPending() {
 		t.Fatal("an activity that may be near its stale-date should be refreshed when the app leaves")
 	}
 }

@@ -201,7 +201,7 @@ func (h *testHost) ReviewModel(_ context.Context, system, _, _ string) (string, 
 func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithThreadBinder(h))
 	s.SetUnrestrictedPolicy(func(context.Context) bool { return h.unrestricted })
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",

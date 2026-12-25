@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,9 +13,98 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// Island slots: what one side of the compact Dynamic Island can show.
+const (
+	IslandSlotStatus    = "status"    // left: the most urgent count (needs you > working > finished); right: the next one
+	IslandSlotTPM       = "tpm"       // output tokens per minute, every machine
+	IslandSlotTokens    = "tokens"    // today's tokens
+	IslandSlotRequests  = "requests"  // today's model requests
+	IslandSlotAssistant = "assistant" // whether the assistant (chat tab) is answering
+	IslandSlotLoad      = "load"      // a machine's load
+	IslandSlotTimer     = "timer"     // how long the longest running turn has been going
+	IslandSlotNone      = "none"
+)
+
 // FleetStaleIn is the Live Activity stale-date window: buttons disappear if the
 // hub goes quiet this long.
 const FleetStaleIn = 15 * time.Minute
+
+// LiveActivityPrefs is the narrow projection of a device's notification
+// preferences consumed by the Live Activity runtime. Exported alias over an
+// unexported struct keeps app-exported-record at zero.
+type LiveActivityPrefs = liveActivityPrefs
+
+type liveActivityPrefs struct {
+	LiveActivity     bool
+	LockDetails      bool
+	Look             *assistantwire.FleetLook
+	IslandLeft       string
+	IslandRight      string
+	IslandMachine    string
+	MuteWhileDesktop bool
+	MutedManagers    []string
+}
+
+// Mutes reports whether p suppresses pushes originated by manager.
+func (p liveActivityPrefs) Mutes(manager string) bool {
+	return manager != "" && slices.Contains(p.MutedManagers, manager)
+}
+
+// ForDevice tailors s to one device's Live Activity preferences and stats so a
+// change the device does not display costs no push.
+func ForDevice(s assistantwire.FleetState, p LiveActivityPrefs, stats assistantwire.FleetStats) assistantwire.FleetState {
+	d := s
+	d.Details = p.LockDetails
+	d.Look = p.Look
+	d.Left, d.Right = p.IslandLeft, p.IslandRight
+	if !p.LockDetails {
+		// Without names on the Lock Screen a request reads "A permission request is waiting": nobody can tell who asks
+		// or what approving does, so it gets no Allow / Deny there, only a tap into the app (#12982).
+		d.Items = slices.Clone(s.Items)
+		for i := range d.Items {
+			if k := d.Items[i].Kind; k == "permission" || k == "plan" { // the kinds with buttons; others keep naming their card
+				d.Items[i].Interaction = ""
+				d.Items[i].InteractionCreatedAt = ""
+			}
+		}
+	}
+	shows := func(slot string) bool { return d.Left == slot || d.Right == slot }
+	if !shows(IslandSlotAssistant) {
+		d.Assistant = false
+	}
+	var ds assistantwire.FleetStats
+	if shows(IslandSlotTPM) {
+		ds.TPM = stats.TPM
+	}
+	if shows(IslandSlotTokens) {
+		ds.Tokens = stats.Tokens
+	}
+	if shows(IslandSlotRequests) {
+		ds.Requests = stats.Requests
+	}
+	if shows(IslandSlotLoad) {
+		ds.Loads = PickLoad(stats.Loads, p.IslandMachine)
+	}
+	if ds.TPM != 0 || ds.Tokens != 0 || ds.Requests != 0 || ds.Loads != nil {
+		d.Stats = &ds
+	} else {
+		d.Stats = nil
+	}
+	return d
+}
+
+// FleetEmpty reports whether s has no active fleet phase.
+func FleetEmpty(s assistantwire.FleetState) bool { return s.Phase == "" }
+
+// ShowsNothing reports whether a device's tailored state has nothing to draw:
+// no agent, and the assistant not answering or not on its island (#4398).
+func ShowsNothing(dst assistantwire.FleetState) bool { return FleetEmpty(dst) && !dst.Assistant }
+
+// ShowsAssistant reports whether p has Live Activity enabled with a side of its
+// island dedicated to the assistant answering.
+func ShowsAssistant(p LiveActivityPrefs) bool {
+	return p.LiveActivity && (p.IslandLeft == IslandSlotAssistant || p.IslandRight == IslandSlotAssistant)
+}
 
 // PickLoad returns the chosen machine's load, or else the busiest machine.
 func PickLoad(loads []assistantwire.FleetLoad, machine string) []assistantwire.FleetLoad {

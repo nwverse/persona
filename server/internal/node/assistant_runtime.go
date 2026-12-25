@@ -451,8 +451,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
 		pickedEffort = ""
 	}
-	supervisionTurn := !startedNew && ctx.Value(supervisionDeliveryKey{}) == true
-	recordedEffort := runtimeextras.RuntimeSupervisionEffort(supervisionTurn, pickedEffort)
 	if isAgy && pickedModel != "" && pickedEffort != "" {
 		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
 	}
@@ -500,7 +498,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		releaseEnv()
 		return "", err
 	}
-	runtimeextras.ApplyRuntimeTurnModel(turn, pickedModel, pickedEffort, supervisionTurn)
+	if pickedModel != "" {
+		turn["model"] = pickedModel
+	}
+	if pickedEffort != "" {
+		turn["effort"] = pickedEffort
+	}
 	if orch != nil {
 		turn["orchestrator"] = orch
 	}
@@ -684,19 +687,19 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 	} else {
-		n.noteModes(id, mode, recordedEffort)
+		n.noteModes(id, mode, pickedEffort)
 		if m := n.assistantModeOf(id); m != "" {
 			turn["mode"] = m
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	saveLauncher, persistedSource := runtimeextras.RuntimePersistedState(supervisionTurn, known, st.Launcher, launcher, st.ModelSource, sourceSession(rtSource, id))
+	persistedSource := sourceSession(rtSource, id)
 	sourceChanged := persistedSource.Role != "" && st.ModelSource != persistedSource
-	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != saveLauncher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
-		st.Launcher, st.Cwd = saveLauncher, cwd
+		st.Launcher, st.Cwd = launcher, cwd
 		if persistedSource.Role != "" {
 			st.ModelSource = persistedSource
 		}
@@ -725,7 +728,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.state.put(id, st)
 	}
 	if !deferOriginPersist {
-		n.persistModes(id, mode, recordedEffort, modeExplicit && origin != originInbox)
+		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
 		if startedNew {
 			if st.AutoDegraded {
 				n.setAutoDegraded(id, true)
@@ -941,8 +944,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		params["mode"] = mode
 		sendAutoDegraded = true
 		if !deferOriginPersist {
-			n.noteModes(id, mode, recordedEffort)
-			n.persistModes(id, mode, recordedEffort, modeExplicit)
+			n.noteModes(id, mode, pickedEffort)
+			n.persistModes(id, mode, pickedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
@@ -973,8 +976,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			mode = proto.ModeBypass
 			sendAutoDegraded = true
 			if !deferOriginPersist {
-				n.noteModes(id, mode, recordedEffort)
-				n.persistModes(id, mode, recordedEffort, modeExplicit)
+				n.noteModes(id, mode, pickedEffort)
+				n.persistModes(id, mode, pickedEffort, modeExplicit)
 				n.setAutoDegraded(id, true)
 			}
 		}
@@ -1038,8 +1041,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			cur.RuntimeAssistant = true
 			return true
 		})
-		n.noteModes(id, mode, recordedEffort)
-		n.persistModes(id, mode, recordedEffort, modeExplicit && origin != originInbox)
+		n.noteModes(id, mode, pickedEffort)
+		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
 		if sendAutoDegraded {
 			n.setAutoDegraded(id, true)
 		} else if modeExplicit && mode != "" && mode != "auto" {

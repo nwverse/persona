@@ -20,8 +20,8 @@ const (
 )
 
 // Routes registers the checkpoint list, fork, resolve and fork-state routes on handle for host.
-func Routes(handle func(string, http.HandlerFunc), host Host) {
-	c := Shared(host)
+func Routes(handle func(string, http.HandlerFunc), host Host, opts ...Option) {
+	c := Shared(host, opts...)
 	handle(assistantwire.RouteSessionCheckpoints, c.checkpointsHandler)
 	handle(assistantwire.RouteSessionCheckpointFork, c.forkHandler)
 	handle(assistantwire.RouteSessionCheckpointForkResolve, c.resolveHandler)

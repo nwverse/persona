@@ -145,7 +145,7 @@ func TestKeepStartsRefusalsAreToldApart(t *testing.T) {
 		before                      error
 		key                         string
 	}{
-		{"a launcher that picks its own id", "full", "opencode", "opencode", true, nil, "_launcher"},
+		{"a launcher that picks its own id", "full", "grok", "grok", true, nil, "_launcher"},
 		{"Pi with no route", "full", "pi", "", true, nil, "_launcher"},
 		{"a tree that cannot be told", Unsure, "claude", "claude", false, nil, "_records"},
 		{"Pi in a tree that cannot be told", Unsure, "pi-web", "pi", true, nil, "_records"},
@@ -169,7 +169,7 @@ func TestRecordsThatCannotBeKeptAreTold(t *testing.T) {
 	store := &flakyStore{testStore: &testStore{}, down: true}
 	h := storeHost{stopHost{&testHost{store: store.testStore}, &[]string{}}, store}
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	turn := basePhase1Turn()
 	turn.FullSession = true
 	want := i18n.T(noticeLangFromQuestion(turn.Question, i18n.En), "assistant-feishu.larkx_dm_start_refused_records")
@@ -209,7 +209,7 @@ func TestAPiStartsFailureKeepsItsReason(t *testing.T) {
 			for _, dm := range []bool{true, false} {
 				h := stopHost{&testHost{store: &testStore{}}, &[]string{}}
 				s := &Service{}
-				s.Bind(h)
+				s.Bind(h, WithWorkspaceHost(h))
 				must := func(err error) {
 					t.Helper()
 					if err != nil {
@@ -266,7 +266,7 @@ func TestAPiStartsUnsavedRecordsAreTold(t *testing.T) {
 		st := &flakyStore{testStore: &testStore{}}
 		h := storeHost{stopHost{&testHost{store: st.testStore}, &[]string{}}, st}
 		s := &Service{}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		if err := st.PutSetting(t.Context(), sessionsKey, map[string]*record{"dm": {FullSession: true, MachineID: "box", SessionID: "given", State: stateAsked}}); err != nil {
 			t.Fatal(err)
 		}

@@ -263,9 +263,6 @@ func (s *Service) turnResumeHost() turnresume.Host {
 		turnresume.WithMainRoute(s.mainRouteForResume),
 		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
 		turnresume.WithLauncherAgent(func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) }),
-		turnresume.WithConversationDisabled(s.healthWriteDisabled),
-		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
-		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
 	)
 }
 
@@ -275,7 +272,11 @@ func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
 }
 
 func (s *Service) turnResumeComponent() *turnresume.Component {
-	return turnresume.New(s.turnResumeHost())
+	return turnresume.New(s.turnResumeHost(),
+		turnresume.WithConversationDisabled(s.healthWriteDisabled),
+		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
+		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
+	)
 }
 
 func missingReplyOf(s *Service) *missingreply.Component {

@@ -753,6 +753,10 @@ func (d w122GuestDeps) SessionProcReady(id string) bool {
 func (d w122GuestDeps) VisitorsNow() (nodekit.VisitorProcesses, bool) {
 	return nodeassistant.W122GuestVisitorsNow(d)
 }
+func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
+	d.n.runtimes.visitorsStart(func(s *nodekit.SessionProcesses, id string) { alone = s.Alone(id) }, id)
+	return alone
+}
 func (d w122GuestDeps) TerminalsStarted() bool {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()
