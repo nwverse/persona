@@ -970,8 +970,9 @@ export interface Item {
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
-  /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
-   *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
+  /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
+   *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
+   *  carried here. */
   visualization?: { path: string; mode?: string; title?: string };
   /** Sent by another Claude session (cross-session messaging), not typed by you: its name. */
   from?: string;
