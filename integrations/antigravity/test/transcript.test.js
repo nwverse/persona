@@ -1,3 +1,4 @@
+import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
@@ -7,7 +8,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { startFakeNode } from '../../runtime-sdk/testing/fake-node.js'
 import { extractBackground } from '../lib/background.js'
-import { readTranscript, readTranscriptSteps, rememberObservedWake, stepsToItems, transcriptVersion } from '../lib/map.js'
+import { readTranscript, readTranscriptSteps, rememberObservedWake, setRacyWindowMs, stepsToItems, transcriptVersion } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
 function logs(t) {
@@ -44,7 +45,8 @@ test('fresh rewrites bypass the cache and settled records refresh after atomic r
   assert.equal(readTranscriptSteps(brain, true)[0].content, 'first')
   writeFileSync(file, record('other'))
   assert.equal(readTranscriptSteps(brain, true)[0].content, 'other')
-  await new Promise((resolve) => setTimeout(resolve, 1100))
+  setRacyWindowMs(0)
+  t.after(() => setRacyWindowMs(null))
   const cached = readTranscriptSteps(brain, true)
   assert.equal(readTranscriptSteps(brain, true), cached, 'settled files reuse parsed records')
   writeFileSync(file + '.new', record('final'))
@@ -86,7 +88,8 @@ test('same-sequence file rewrites update content revisions while ordinary append
     mkdirSync(other, { recursive: true })
     writeFileSync(join(other, 'transcript_full.jsonl'), record('Other conversation'))
   }
-  await new Promise((resolve) => setTimeout(resolve, 1100))
+  setRacyWindowMs(0)
+  t.after(() => setRacyWindowMs(null))
   readTranscript(brain, true)
   for (let i = 0; i < 20; i++) readTranscript(join(directory, 'other-' + i), true)
   assert.equal(readTranscript(brain, true).revision, complete.revision, 'body cache pressure preserves the revision')
@@ -237,7 +240,8 @@ test('a background result updates a restored step until a rewind replaces it', (
 test('parsed transcript cache retains a full inventory of 80 sessions', async (t) => {
   const entries = Array.from({ length: 80 }, () => logs(t))
   for (const { directory } of entries) writeFileSync(join(directory, 'transcript_full.jsonl'), record('Cached reply.'))
-  await new Promise((resolve) => setTimeout(resolve, 1100))
+  setRacyWindowMs(0)
+  t.after(() => setRacyWindowMs(null))
   const cached = entries.map(({ brain }) => readTranscript(brain, true))
   for (const [index, { brain }] of entries.entries()) assert.equal(readTranscript(brain, true), cached[index])
 })

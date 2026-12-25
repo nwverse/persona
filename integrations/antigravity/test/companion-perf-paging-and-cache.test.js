@@ -1,3 +1,4 @@
+import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs, { appendFileSync, mkdirSync, mkdtempSync, openSync, closeSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs'

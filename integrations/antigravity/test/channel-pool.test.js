@@ -1,3 +1,4 @@
+import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -385,8 +386,9 @@ test('superseded channel_rev pool keeps running active turns and is reaped once 
   writeFileSync(gateFile, 'go')
   await until('r1 turn completed cleanly', () => events().some((e) => e.kind === 'prompt_done' && e.sessionId === toAgyId(s1.session.session_id)))
 
-  // Once idle, the superseded r1 pool is automatically reaped.
-  await until('superseded r1 pool reaped after idle', () => events().some((e) => e.kind === 'exit' && e.pid === r1Pid))
+  // Once idle, the superseded r1 pool is automatically reaped. The reaper polls
+  // and worker exit is observed asynchronously, so allow a busy runner a wide window.
+  await until('superseded r1 pool reaped after idle', () => events().some((e) => e.kind === 'exit' && e.pid === r1Pid), 15_000)
 })
 
 test('a managed Gemini launcher can list and start models when the companion lacks the key', async (t) => {
