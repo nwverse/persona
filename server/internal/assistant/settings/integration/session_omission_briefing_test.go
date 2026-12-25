@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -93,7 +94,12 @@ func TestBriefDirectionsFailsClosedOnIncompleteSnapshot(t *testing.T) {
 		incomplete:   true,
 		existsReply:  false,
 	}
-	svc := newBatchService(t, hub, store)
+	svc := assistant.New(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeBatchLogf(t),
+	})
 	attachBriefingExtensionHost(t, svc, store)
 
 	// Configure main conversation so briefDirections builds the main direction.

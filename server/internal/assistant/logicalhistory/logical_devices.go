@@ -132,11 +132,13 @@ func (c *Component) LogicalChanged() {
 // ForgetRecentStart clears any temporary started-session fallback for sid.
 func (c *Component) ForgetRecentStart(machine, sid string) {
 	var sameMachine func(string, string) bool
-	if ld, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
-		if machine != "" {
-			machine = ld.Devices.Canonical(machine)
+	if c.w != nil {
+		if ld, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
+			if machine != "" {
+				machine = ld.Devices.Canonical(machine)
+			}
+			sameMachine = ld.sameMachine
 		}
-		sameMachine = ld.sameMachine
 	}
 	c.logical.recentStarts.Forget(machine, sid, sameMachine)
 }

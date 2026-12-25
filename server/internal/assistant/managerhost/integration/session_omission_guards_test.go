@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -28,7 +30,15 @@ import (
 
 type omissionGuardDevices struct {
 	*reconnectSyncDevices
-	onCall func(ctx context.Context, machine, method string, params json.RawMessage) (json.RawMessage, error)
+	onCall     func(ctx context.Context, machine, method string, params json.RawMessage) (json.RawMessage, error)
+	onSnapshot func(machine string)
+}
+
+func (d *omissionGuardDevices) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	if d.onSnapshot != nil {
+		d.onSnapshot(id)
+	}
+	return d.reconnectSyncDevices.AtomicSessionsSnapshot(dst, id)
 }
 
 func (d *omissionGuardDevices) CallNode(ctx context.Context, machine, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -86,7 +96,7 @@ func startLocalBusTestServer(t *testing.T, devices []assistant.Device) (string, 
 			switch method {
 			case assistantwire.MethodHello:
 				return map[string]any{"owner": "owner", "sessions_patch": true, "incomplete_sessions": true}, nil
-			case assistantwire.MethodDeviceCall:
+			case assistantwire.MethodDevice:
 				var dc assistant.DeviceCall
 				if json.Unmarshal(params, &dc) == nil && dc.Method == assistantwire.DeviceDevicesList {
 					return json.Marshal(map[string]any{"devices": devices})
@@ -194,7 +204,32 @@ func TestAgentReadProbeFailsClosedOnIncompleteSessionsList(t *testing.T) {
 	}
 }
 
+func waitUntilCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+}
+
 func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " is required for orphanWatch integration test")
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	gen := new(byte)
 	baseDevs := &reconnectSyncDevices{
@@ -213,8 +248,14 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 	var probeMu sync.Mutex
 	probeMode := "incomplete"
 	var probeCalls atomic.Int32
+	var snapshotReads atomic.Int32
 	devs := &omissionGuardDevices{
 		reconnectSyncDevices: baseDevs,
+		onSnapshot: func(machine string) {
+			if machine == "box" {
+				snapshotReads.Add(1)
+			}
+		},
 		onCall: func(_ context.Context, _ string, method string, _ json.RawMessage) (json.RawMessage, error) {
 			if method != assistantwire.DeviceSessionsList {
 				return json.RawMessage(`{}`), nil
@@ -238,7 +279,14 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 
 	hubURL, _ := startLocalBusTestServer(t, []assistant.Device{{ID: "box", Name: "box", Online: true, Reachable: true}})
 	bh := assistant.NewBusHub(assistant.BusOptions{Hub: hubURL, Token: "jb_test", Devices: devs, Backoff: 10 * time.Millisecond})
-	st := &platformtest.MemStore{}
+	st, err := db.Open(t.Context(), dsn, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	opts := assistant.Options{
 		Hub:     bh,
 		Devices: devs,
@@ -298,7 +346,8 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 	// 1. Incomplete local snapshot: localFleetDeviceCall(DeviceSessionsList) propagates incomplete=true,
 	//    so orphanWatch fails closed with 0 probes and marks neither todo orphaned.
 	_ = readOrphans()
-	time.Sleep(90 * time.Millisecond)
+	beforeReads := snapshotReads.Load()
+	waitUntilCondition(t, 2*time.Second, func() bool { return snapshotReads.Load() >= beforeReads+2 }, "incomplete orphanWatch passes")
 	orphans := readOrphans()
 	if orphans["todo_alive"] != nil || orphans["todo_gone"] != nil || probeCalls.Load() != 0 {
 		t.Fatalf("incomplete snapshot: orphans=%+v probes=%d, want neither orphaned and 0 probes", orphans, probeCalls.Load())
@@ -311,13 +360,7 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 	baseDevs.mu.Lock()
 	baseDevs.nodes["box"].incomplete = false
 	baseDevs.mu.Unlock()
-	deadline := time.Now().Add(2 * time.Second)
-	for probeCalls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
-	}
-	if probeCalls.Load() == 0 {
-		t.Fatal("expected at least one probe after snapshot became complete")
-	}
+	waitUntilCondition(t, 2*time.Second, func() bool { return probeCalls.Load() >= 1 }, "failing probe after snapshot became complete")
 	orphans = readOrphans()
 	if orphans["todo_alive"] != nil || orphans["todo_gone"] != nil {
 		t.Fatalf("failing probe should keep both todos non-orphaned, got %+v", orphans)
@@ -328,17 +371,10 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 	probeMu.Lock()
 	probeMode = "one_live_one_gone"
 	probeMu.Unlock()
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntilCondition(t, 3*time.Second, func() bool {
 		orphans = readOrphans()
-		if orphans["todo_gone"] != nil && orphans["todo_gone"].Reason == "closed" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if orphans["todo_gone"] == nil || orphans["todo_gone"].Reason != "closed" {
-		t.Fatalf("todo_gone orphan = %+v, want reason=closed", orphans["todo_gone"])
-	}
+		return orphans["todo_gone"] != nil && orphans["todo_gone"].Reason == "closed"
+	}, "todo_gone orphaned with reason=closed")
 	if orphans["todo_alive"] != nil {
 		t.Fatalf("todo_alive unexpectedly orphaned = %+v", orphans["todo_alive"])
 	}

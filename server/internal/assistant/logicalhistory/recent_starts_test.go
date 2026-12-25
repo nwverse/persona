@@ -66,8 +66,10 @@ func (s *recentStartStubDevices) Request(ctx context.Context, method string, raw
 
 type recentStartWiring struct {
 	WritePort
+	devLayer ports.Devices
 }
 
+func (w recentStartWiring) DeviceLayer() ports.Devices            { return w.devLayer }
 func (recentStartWiring) PhysicalAliases(machine string) []string { return []string{machine} }
 func (recentStartWiring) PhysicalLogicalIndex(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
 	return nil, nil
@@ -89,8 +91,8 @@ func TestLogicalDevicesObservesAssistantStartUntilNodeListsIt(t *testing.T) {
 	}
 	base := platformtest.NewBase(t)
 	c := New(fakeHost{base}, nil)
-	c.w = recentStartWiring{}
 	ld := NewLogicalDevices(devs, c)
+	c.w = recentStartWiring{devLayer: ld}
 
 	reqRaw, _ := json.Marshal(map[string]any{
 		"cwd":      "/home/user/.persona/assistant",
@@ -264,8 +266,8 @@ func TestLogicalDevicesRequestObservesStartStopRetireAndConversationDeleted(t *t
 	}
 	base := platformtest.NewBase(t)
 	c := New(fakeHost{base}, nil)
-	c.w = recentStartWiring{}
 	ld := NewLogicalDevices(devs, c)
+	c.w = recentStartWiring{devLayer: ld}
 
 	callReq := func(rpcMethod, nodeMethod string, params any) {
 		t.Helper()
