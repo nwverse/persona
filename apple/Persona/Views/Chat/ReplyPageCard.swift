@@ -67,8 +67,11 @@ struct ReplyPageCard: View, Equatable {
     private static let dwell: Duration = .milliseconds(250)
     /// Off screen this long the page is torn down; back on screen it starts again from the beginning (the web's grace).
     private static let grace: Duration = .seconds(1)
-    /// Once it runs this long, the page has the height it says it has, or the most when it never says.
+    /// Once it runs this long, the page has the height it says it has, or the most when it never says. Counted from when it
+    /// is in its web view: that view's process can take seconds to start, and the card would be a tall empty box meanwhile.
     private static let settling: Duration = .seconds(1)
+    /// A page that is not in its web view by then may never be: what the view has is shown.
+    private static let patience: Duration = .seconds(20)
 
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
@@ -82,6 +85,8 @@ struct ReplyPageCard: View, Equatable {
     /// The height the page last reported, and whether it is past settling: until then it may grow the card, not shrink it.
     @State private var reported: CGFloat?
     @State private var settled = false
+    /// The page that runs, counted (the theme starts a new one); 0 while none is in the web view yet.
+    @State private var started = 0
     @State private var attempt = 0
     @State private var onScreen = false
     /// On screen for `dwell`, and since then not off it for `grace`.
@@ -110,7 +115,7 @@ struct ReplyPageCard: View, Equatable {
         #endif
         VStack(alignment: .leading, spacing: Theme.Space.flush) {
             title
-            if !exporting { underTitle.padding(.bottom, Theme.Space.m) }
+            if !exporting { underTitle }
         }
         .padding(.horizontal, Theme.Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -130,11 +135,10 @@ struct ReplyPageCard: View, Equatable {
             if wanted { _ = HTMLExecutionBudget.shared.acquire(owner) } else { HTMLExecutionBudget.shared.release(owner) }
         }
         .onChange(of: HTMLExecutionBudget.shared.owners) { _, _ in if wanted { _ = HTMLExecutionBudget.shared.acquire(owner) } }
-        .task(id: running) {
-            settled = false
+        .onChange(of: running) { _, running in if !running { started = 0 } }
+        .task(id: running ? started : -1) {
             guard running else { return }
-            reported = nil
-            try? await Task.sleep(for: Self.settling)
+            try? await Task.sleep(for: started == 0 ? Self.patience : Self.settling)
             guard !Task.isCancelled else { return }
             settled = true
             take(reported ?? shownHeight ?? CGFloat(AssistantHTMLCard.maxHeight))
@@ -174,9 +178,9 @@ struct ReplyPageCard: View, Equatable {
     /// The page, or why there is none; nothing while it is read, so the card is its title.
     @ViewBuilder private var underTitle: some View {
         if !AssistantHTMLSafety.executionVerified {
-            words(String(localized: "This page can't run on this device."))
+            words(String(localized: "This page can't run on this device.")).padding(.bottom, Theme.Space.m)
         } else if let failure {
-            refusal(failure)
+            refusal(failure).padding(.bottom, Theme.Space.m)
         } else if running || shownHeight != nil {
             drawing
         }
@@ -195,22 +199,28 @@ struct ReplyPageCard: View, Equatable {
         }
     }
 
-    /// The page in the room it took last, held while it is not running; one never drawn before is out of sight until it says
-    /// how tall it is.
+    /// The page in the room it took last, held while it is not running. One never drawn before is laid out in a window of the
+    /// most it may get, as on the web, out of sight and taking no room until it says how tall it is.
     private var drawing: some View {
-        ZStack {
-            if let page, running { sandbox(page, fills: false).opacity(shownHeight == nil ? 0 : 1) }
+        ZStack(alignment: .top) {
+            if let page, running {
+                sandbox(page, fills: false)
+                    .frame(height: shownHeight ?? CGFloat(AssistantHTMLCard.maxHeight))
+                    .opacity(shownHeight == nil ? 0 : 1)
+            }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: shownHeight ?? CGFloat(AssistantHTMLCard.minDynamicHeight))
+        .frame(height: shownHeight ?? .zero, alignment: .top)
         .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
+        .padding(.bottom, shownHeight == nil ? Theme.Space.flush : Theme.Space.m)
     }
 
     private func sandbox(_ page: String, fills: Bool) -> some View {
         SandboxedHTMLView(html: page, themeTokens: HTMLThemeTokens.current(for: scheme), displayMode: fills ? .fullscreen : .inline,
                           onRequest: { _ in }, // it may ask to answer or to open a link: a reply's page never does either
                           onResize: { if !fills { drew($0) } },
-                          onUnavailable: { failure = Failure(); expanded = false })
+                          onUnavailable: { failure = Failure(); expanded = false },
+                          onStart: { if !fills { start() } })
             .id(scheme) // its script may have drawn with the other theme's colors: it starts again
     }
 
@@ -247,6 +257,12 @@ struct ReplyPageCard: View, Equatable {
     nonisolated static func remedy(_ error: any Error) -> String? {
         guard let error = error as? APIError, error.fields["reason"] == "orca_away_page" || error.code == "node_unreachable" else { return nil }
         return error.userMessage ?? error.message
+    }
+
+    private func start() {
+        started += 1
+        settled = false
+        reported = nil
     }
 
     private func drew(_ drawn: CGFloat) {

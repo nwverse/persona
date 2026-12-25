@@ -756,6 +756,8 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    /// The page is in its web view and runs from now on; that view's process can take seconds to start.
+    var onStart: () -> Void = {}
     /// The page was put in: from now on every main-frame navigation is cancelled.
     private var started = false
     private var loaded: String?
@@ -937,6 +939,7 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard let navigation, navigation === self.navigation else { return }
         acceptsMessages = true
+        onStart()
     }
 
     // MARK: Navigation: the page itself, nothing else
@@ -1048,12 +1051,14 @@ struct SandboxedHTMLView: UIViewRepresentable {
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    var onStart: () -> Void = {}
 
     func makeCoordinator() -> SandboxedHTMLCoordinator {
         let coordinator = SandboxedHTMLCoordinator(onRequest: onRequest)
         coordinator.onResize = onResize
         coordinator.onDisplayMode = onDisplayMode
         coordinator.onUnavailable = onUnavailable
+        coordinator.onStart = onStart
         return coordinator
     }
 
@@ -1068,6 +1073,7 @@ struct SandboxedHTMLView: UIViewRepresentable {
         context.coordinator.onResize = onResize
         context.coordinator.onDisplayMode = onDisplayMode
         context.coordinator.onUnavailable = onUnavailable
+        context.coordinator.onStart = onStart
         context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming)
     }
 
