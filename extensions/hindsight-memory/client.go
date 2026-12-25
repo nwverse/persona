@@ -97,7 +97,9 @@ type hindsightClient struct {
 
 func newClient(c config, key string, client *http.Client) *hindsightClient {
 	if client == nil {
-		client = &http.Client{}
+		// ext.NoRedirectCheck is installed again below on the shallow copy; declaring it
+		// here satisfies the main repository's outbound-HTTP guard for client literals.
+		client = &http.Client{CheckRedirect: ext.NoRedirectCheck}
 	}
 	copy := *client
 	copy.Timeout = time.Duration(c.TimeoutSeconds) * time.Second
