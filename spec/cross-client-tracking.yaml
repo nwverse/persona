@@ -47,19 +47,19 @@ items:
     clients:
       server:
         status: shipped
-        note: Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`.
+        note: "Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`."
       web:
         status: shipped
-        note: Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414).
+        note: "Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414)."
       ios:
         status: gap
         note: "Tracked in #41217; receives the worded fallback until the client declares `visualizations`."
       android:
         status: shipped
-        note: Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback.
+        note: "Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback."
       harmony:
         status: gap
-        note: Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML.
+        note: "Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML."
     exit_bar: Every client declares `visualizations` and renders reply HTML pages inline and full screen in a sandbox with app theme tokens.
     evidence:
       issues: [41194, 41216, 41217]

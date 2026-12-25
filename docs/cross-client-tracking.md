@@ -128,10 +128,10 @@
 2. **Impact**: People see interactive charts, diagrams and tables from Codex, `::persona-visual` and Orca chats directly in the reply instead of a worded fallback.
 3. **Rollout**: Clients that do not declare `visualizations` receive a worded sentence naming each page at the end of the reply.
 4. **Client status**:
-   - **Server** (`shipped`): Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194,
-   - **Web** (`shipped`): Draws `VisualizationCard` inline with theme tokens and chart colors (#10321,
+   - **Server** (`shipped`): Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`.
+   - **Web** (`shipped`): Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414).
    - **iOS** (`gap`): Tracked in #41217; receives the worded fallback until the client declares `visualizations`.
-   - **Android** (`shipped`): Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216,
+   - **Android** (`shipped`): Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback.
    - **Harmony** (`gap`): Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML.
 5. **Exit bar**: Every client declares `visualizations` and renders reply HTML pages inline and full screen in a sandbox with app theme tokens.
 6. **Evidence**:
