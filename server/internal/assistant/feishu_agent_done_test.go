@@ -26,9 +26,7 @@ func waitAgentDonePosts(ft *fleetTest, n int) []map[string]any {
 	}
 }
 
-// A background agent's completed, failed and cut-off turn each gets exactly one Feishu card with the same decision as
-// the phone's push: green for done, orange with ⚠️ for a turn error or a model-service cut-off, the result text, the
-// machine in the note, the open button, and a reply routes back to that agent (#4674).
+// A background agent's completed, failed and cut-off turn each gets exactly one Feishu card with the same decision as the phone's push: green for done, orange with ⚠️ for a turn error or a model-service cut-off, the result text, the machine in the note, the open button, and a reply routes back to that agent (#4674).
 func TestFeishuAgentDoneCard(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	for _, tc := range []struct {
@@ -98,8 +96,7 @@ func TestFeishuAgentDoneCard(t *testing.T) {
 	}
 }
 
-// Core attaches the shared story only after the existing AgentDone routing/privacy gates. The
-// blocker remains the Agent's reported body and gains the canonical single-task scene link.
+// Core attaches the shared story only after the existing AgentDone routing/privacy gates. The blocker remains the Agent's reported body and gains the canonical single-task scene link.
 func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	needsLarkLayer(t)
 	ft := newFleetTest(t)
@@ -157,8 +154,7 @@ func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	}
 }
 
-// Nothing is posted when the pushes switch is off, the session is muted, or another Feishu path owns the turn (the
-// main conversation, a scheduled task's own conversation, health), or the turn was asked and answered in Feishu.
+// Nothing is posted when the pushes switch is off, the session is muted, or another Feishu path owns the turn (the main conversation, a scheduled task's own conversation, health), or the turn was asked and answered in Feishu.
 func TestFeishuAgentDoneGated(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	for _, tc := range []struct {
@@ -202,8 +198,7 @@ func TestFeishuAgentDoneGated(t *testing.T) {
 	}
 }
 
-// A finished agent's result goes out as one card: a long one shows its beginning with the rest folded and the one
-// button, primary, opening its conversation; one longer than the card's budget is marked as cut short.
+// A finished agent's result goes out as one card: a long one shows its beginning with the rest folded and the one button, primary, opening its conversation; one longer than the card's budget is marked as cut short.
 func TestFeishuAgentDoneLooks(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	for _, tc := range []struct {
@@ -232,8 +227,7 @@ func TestFeishuAgentDoneLooks(t *testing.T) {
 	}
 }
 
-// When the card's JSON size exceeds answerCardMaxBytes and gets halved, the note and fallback
-// must mark it as cut short even if the original text was <= agentDoneClip (#4944).
+// When the card's JSON size exceeds answerCardMaxBytes and gets halved, the note and fallback must mark it as cut short even if the original text was <= agentDoneClip (#4944).
 func TestFeishuAgentDoneHalvedCardMarksClipped(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	ft := newFleetTest(t)
@@ -259,10 +253,7 @@ func TestFeishuAgentDoneHalvedCardMarksClipped(t *testing.T) {
 	}
 }
 
-// With pushes on and agent_done off (the default), ordinary background-agent completions stay off
-// the Feishu bot DM (even if the title starts with an alert emoji), while failures (TurnError,
-// FailureReason, TurnErrorKind-only, cut-off), blocked runs (with or without Line), and needs-reply
-// turns still deliver.
+// With pushes on and agent_done off (the default), ordinary background-agent completions stay off the Feishu bot DM (even if the title starts with an alert emoji), while failures (TurnError, FailureReason, TurnErrorKind-only, cut-off), blocked runs (with or without Line), and needs-reply turns still deliver.
 func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 	needsLarkLayer(t)
 	runAgentDoneBubble(t, "ordinary completion stays off Feishu DM by default", func(t *testing.T, ft *fleetTest) {

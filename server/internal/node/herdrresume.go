@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -229,6 +230,9 @@ var (
 
 func (d resumeBuildDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
 
+func (d resumeBuildDeps) VisitorCommand(session, command, program string, q func(string) string) string {
+	return nodekit.VisitorTyped(d.n.bin, session, command, program, q)
+}
 func (d resumeBuildDeps) Bin() string  { return d.n.bin }
 func (d resumeBuildDeps) Home() string { return d.n.home }
 func (d resumeBuildDeps) Dir() string  { return d.n.dir }

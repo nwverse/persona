@@ -338,8 +338,8 @@ func (s *Component) ResolveHealthTarget(ctx context.Context, machine, name strin
 	caps := s.RuntimeCaps(ctx)
 	var match *StoredLauncher
 	for i := range stored {
-		if stored[i].Name != name {
-			continue
+		if stored[i].Name != name || stored[i].Local {
+			continue // a local launcher is checked and recorded as the computer's own by that name
 		}
 		match = &stored[i]
 		if stored[i].Kind != "api" {

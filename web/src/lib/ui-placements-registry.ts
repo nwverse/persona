@@ -152,6 +152,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
     },
     {
+      ...items("core/conversation.rewind", "core/conversation.rewind-turn"),
+      migratedHosts: ["web/src/views/chat/RewindHere.tsx"],
+    },
+    {
       ...items(
         "core/conversation.background-drawer",
         "core/conversation.background-mark-seen",
@@ -275,6 +279,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.move-direction",
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
+        "core/conversation.rewind-list",
         "core/conversation.chat-width",
       ),
       migratedHosts: ["web/src/views/shell/chat/ChatHeaderActions.tsx"],
@@ -491,7 +496,9 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
         managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine",
+        "core/messages.collaboration-next-round", "core/messages.collaboration-chair-advice",
+        "core/messages.collaboration-result-links"),
       migratedHosts: [
         "web/src/views/messages/Messages.tsx",
         "web/src/views/messages/CollabThread.tsx",

@@ -677,7 +677,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		for point, ids := range m.Contributions() {
 			for _, cid := range ids {
 				if owner := r.reserved[point][cid]; owner != "" {
-					return nil, fmt.Errorf("%s 的 %s 已由 %s 使用", point, cid, owner)
+					if point != "mcp_tools" || !r.hostManagedTool(m.ID, cid) {
+						return nil, fmt.Errorf("%s 的 %s 已由 %s 使用", point, cid, owner)
+					}
 				}
 				if point == "ui" { // UI identity is the extension plus its local contribution ID, as in preview.
 					continue

@@ -831,7 +831,8 @@ func (c *Component) RecordTestPassed(ctx context.Context, machine, launcher stri
 // of it now.
 func launcherSetupChanged(old, saved StoredLauncher) bool {
 	return old.KeySealed != saved.KeySealed || old.BaseURL != saved.BaseURL || old.Auth != saved.Auth || old.Model != saved.Model ||
-		old.HeadersSealed != saved.HeadersSealed || old.EnvSealed != saved.EnvSealed || old.ViaMachine != saved.ViaMachine
+		old.HeadersSealed != saved.HeadersSealed || old.EnvSealed != saved.EnvSealed || old.ViaMachine != saved.ViaMachine ||
+		old.Program != saved.Program
 }
 
 // forgetLauncherFailures drops launcher's failure records on every machine after its setup changed (#1838): it counts
@@ -1060,7 +1061,7 @@ var startRequestErr = lazyre.New(`^directory .* does not exist$|^invalid launche
 var startRefusalCodes = []string{"bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere", "runtime_session",
 	"native_archive_failed", "native_archive_busy", "native_archive_live",
 	proto.CodeResumeUnknown, "identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, proto.CodeNodeOutdated,
-	"visitor_ownership_unavailable", "visitor_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
+	"visitor_ownership_unavailable", "visitor_unsupported", "visitor_system_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
 	proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeAgyCompanionOffline,
 	proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
 	proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive}

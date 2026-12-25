@@ -588,8 +588,8 @@ function SinglePipelineCard({
 
   const pulseText = stopped
     ? stopped.label
-    : attention && rp.last_finding
-      ? rp.last_finding
+    : attention
+      ? rp.human_reason || rolePipelineStateWord(state)
       : rp.last_swap
         ? t("role-pipeline.hot_swap_receipt", { from: rp.last_swap.from_role, to: rp.last_swap.to_role })
         : state === "ready"

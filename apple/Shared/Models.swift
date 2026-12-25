@@ -1910,9 +1910,6 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
     var contextWindow: Int? = nil
-    /// When this Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes
-    /// to it again (#18249, `prompt_cache`, `PromptCacheText`); nil for a smaller context, other agents, an older node.
-    var promptCache: PromptCache? = nil
     /// Claude Code's session-only ultracode switch (#3427, docs/protocol/protocol.md "Claude Code ultracode"): what the
     /// node last saw, nil while unknown (no evidence yet, an older node, not Claude); never what was asked for.
     var ultracode: Bool? = nil
@@ -1939,6 +1936,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var pendingInput: Bool? = nil
     /// Manager-owned visibility; active supervised tasks are exempt.
     var hiddenByDirectory: Bool? = nil
+    /// Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686).
+    var hiddenInAgents: Bool? = nil
     /// The assistant's space it belongs to (the hub's `space`, docs/assistant/health.md): `healthSpace` for a health conversation,
     /// nil for the assistant's own. Not a host's space (`spaceKind` / `spaceID` are herdr's and Orca's).
     var assistantSpace: String? = nil
@@ -2126,6 +2125,15 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The extension whose token opened an assistant conversation (protocol.md「Origin of assistant chats」); nil for any
     /// other. Such a chat never attends a meeting (#2981).
     var openedBy: String? = nil
+    /// The owner moved this Lark conversation to the Agents section (`listed_in_agents`, #37843): it is in All Chats and
+    /// no longer in the sidebar's Recent. Nil from older hubs and for every other chat.
+    var listedInAgents: Bool? = nil
+    /// A side chat asked beside one of Persona's conversations (protocol.md "Assistant side chats"): it belongs to that
+    /// conversation and is in no list of conversations.
+    var isAsideChat: Bool { assistant && origin == "aside" }
+    /// The owner's labels on one of Persona's conversations (`tags`, #9719), in their order; the sidebar's groups are
+    /// tags too (`ConversationGroups`). Nil for a chat without any and from hubs that keep none.
+    var tags: [String]? = nil
     /// What of `origin` opened it (`origin_ref`): for Lark /agent and another extension's, that extension's id, which the
     /// rows draw the icon of when `openedBy` is not there (`ConversationOpener`, #10358). Nil from hubs that do not say.
     var originRef: String? = nil
@@ -2503,6 +2511,18 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if agentRow && agentSurface != "desktop" && machine?.engineHosts?.isEmpty == true { return .noEngine }
         return isStopped ? .available : .hidden
     }
+    /// Whether sending from the chat composer should transparently resume this stopped Agent before delivering the
+    /// message (#40706). Requires an online, trusted computer with a terminal engine (`terminalResume == .available`),
+    /// a writable non-archived/non-deleted/non-guest/non-subagent row, and no executable takeover control taking
+    /// precedence (`CodexTakeoverControl`).
+    func canAutoResumeOnSend(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard !canSend, !assistant, !managerOffline, !readOnly else { return false }
+        guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
+        guard agentSurface != "desktop" else { return false }
+        guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
     /// How to pick the conversation up again on the computer (offered only with a terminal, canTerminal: a runtime's
     /// sessions are picked up in the runtime's own UI).
     var resumeCommand: String {
@@ -2531,6 +2551,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case workspaceCWD = "workspace_cwd"
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
+        case hiddenInAgents = "hidden_in_agents"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
         case pendingSwitch = "pending_switch", engineHistory = "engine_history"
@@ -2546,7 +2567,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
         case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
-        case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
+        case contextTokens = "context_tokens", contextWindow = "context_window"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case backgroundStalledSince = "background_stalled_since"
@@ -2559,7 +2580,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", activitySummary = "activity_summary", activityOriginal = "activity_original", checklist = "plan", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
              attentionReason = "attention_reason", failureReason = "failure_reason",
-             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", compaction, work,
+             turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", listedInAgents = "listed_in_agents", tags, compaction, work,
              runtime, runtimeFallback = "runtime_fallback", manager, modelFallback = "model_fallback", modelRestore = "model_restore"
     }
 
@@ -2633,7 +2654,6 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         engineHistory = (try? c.decodeIfPresent([AgentEngineLegFields].self, forKey: .engineHistory)).flatMap { $0.isEmpty ? nil : $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
-        promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
         // An odd ultracode field never drops the session; omitted is unknown (an older hub or node), not off.
         ultracode = (try? c.decodeIfPresent(Bool.self, forKey: .ultracode)).flatMap { $0 }
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
@@ -2650,6 +2670,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
         hiddenByDirectory = try c.decodeIfPresent(Bool.self, forKey: .hiddenByDirectory)
+        hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -2724,6 +2745,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         channels = try c.decodeIfPresent([String].self, forKey: .channels)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
         openedBy = try c.decodeIfPresent(String.self, forKey: .openedBy)
+        listedInAgents = try? c.decodeIfPresent(Bool.self, forKey: .listedInAgents) // an odd one never drops the session
+        tags = try? c.decodeIfPresent([String].self, forKey: .tags) // an odd one never drops the session
         originRef = try? c.decodeIfPresent(String.self, forKey: .originRef) // an odd one never drops the session
         compaction = try? c.decodeIfPresent(CompactionRun.self, forKey: .compaction) // an odd one never drops the session
         work = try? c.decodeIfPresent(WorkState.self, forKey: .work) // an odd one never drops the session
@@ -3520,6 +3543,8 @@ nonisolated extension Session {
         row.queuedUnconfirmed = old.queuedUnconfirmed
         row.queuedRelayed = old.queuedRelayed
         if row.withdrawnQueuedIDs == nil { row.withdrawnQueuedIDs = old.withdrawnQueuedIDs }
+        // Not known here, or a hub that leaves them out of a summary; a chat that lost its last tag says `[]` (#38511).
+        if row.tags == nil { row.tags = old.tags }
         if var loop = row.loop, (loop.prompt ?? "").isEmpty, let oldPrompt = old.loop?.prompt, !oldPrompt.isEmpty {
             loop.prompt = oldPrompt
             row.loop = loop

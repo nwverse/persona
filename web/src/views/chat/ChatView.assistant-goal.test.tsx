@@ -227,4 +227,32 @@ describe("assistant /goal command and GoalBar", () => {
     expect(document.querySelector("[data-goal-edit]")).toBeNull();
     expect(document.querySelector("[data-goal-clear]")).toBeNull();
   });
+
+  it("keeps GoalBar dialog open with draft and error notice when POST /messages fails with HTTP 500", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/messages") && init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ error: "server exploded" }, 500));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }));
+
+    renderAssistant({
+      agent: "claude",
+      goal: { objective: "All checks pass", status: "active" },
+    });
+
+    await until(() => Boolean(host.querySelector('[data-goal-bar="active"]')));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-goal-bar="active"]')!.click());
+    await until(() => Boolean(document.querySelector("[data-goal-edit]")));
+
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-edit]")!.click());
+    const input = document.querySelector<HTMLTextAreaElement>("[data-goal-input]")!;
+    act(() => setTextareaValue(input, "Preserve this draft on 500"));
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-save]")!.click());
+
+    await until(() => Boolean(document.querySelector("[data-goal-error]")));
+    expect(document.querySelector("[data-goal-dialog]")).not.toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>("[data-goal-input]")?.value).toBe("Preserve this draft on 500");
+  });
 });

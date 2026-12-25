@@ -34,24 +34,13 @@ func TestUIPlacementUsageRoutesAreClassified(t *testing.T) {
 	}
 }
 
-func TestUIPlacementUsageCapabilityGate(t *testing.T) {
-	capable := []string{CapabilityUIPlacementsV1, CapabilityUIPlacementsUsageV1}
-	withoutUsage := []string{CapabilityUIPlacementsV1}
-	usagePattern := "GET " + UIPlacementsPath + "/usage"
-	layoutPattern := "GET " + UIPlacementsPath
-
-	// The Hub relay rejects a usage route unless the live Manager negotiated the independent
-	// usage capability; ordinary layout routes keep their own gates.
-	usageAllowed := func(pattern string, caps []string) bool {
-		return !IsUIPlacementUsageRoute(pattern) || slices.Contains(caps, CapabilityUIPlacementsUsageV1)
+func TestUIPlacementCapabilitiesIncludesUsageOnlyWhenNegotiated(t *testing.T) {
+	withoutUsage := UIPlacementCapabilities([]string{CapabilityUIPlacementsV1})
+	if slices.Contains(withoutUsage, CapabilityUIPlacementsUsageV1) {
+		t.Fatalf("UIPlacementCapabilities without usage = %v, want %q omitted", withoutUsage, CapabilityUIPlacementsUsageV1)
 	}
-	if !usageAllowed(usagePattern, capable) {
-		t.Fatal("usage route rejected for a capable Manager")
-	}
-	if usageAllowed(usagePattern, withoutUsage) {
-		t.Fatal("usage route allowed without the usage capability")
-	}
-	if !usageAllowed(layoutPattern, withoutUsage) {
-		t.Fatal("ordinary layout route must not require the usage capability")
+	withUsage := UIPlacementCapabilities([]string{CapabilityUIPlacementsV1, CapabilityUIPlacementsUsageV1})
+	if !slices.Contains(withUsage, CapabilityUIPlacementsUsageV1) {
+		t.Fatalf("UIPlacementCapabilities with usage = %v, want %q included", withUsage, CapabilityUIPlacementsUsageV1)
 	}
 }

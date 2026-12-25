@@ -160,6 +160,86 @@ printf '%s\n' '{"format":1,"checks":[],"checked_database_writes":true}'
 	}
 }
 
+// TestCandidatePreflightLegacyFallbackDoesNotLeakBuildUnits captures both
+// request attempts: a legacy CLI rejects --database-ledger with exit 2, and
+// the retry must strip not only ledgers but the new platform/channel fields
+// that strict legacy decoders reject.
+func TestCandidatePreflightLegacyFallbackDoesNotLeakBuildUnits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell candidate fixture")
+	}
+	policy := hubPolicy(t, `{"format":1}`)
+	snapshot := policy.NewSnapshot(10, 1)
+	snapshot.AddClient("ios-app", "", 900, 2, 1, true, false)
+	snapshot.AddClient("android", "beta", 200001, 2, 1, false, true)
+	snapshot.RequireDatabaseStartup(db.HubMigrationTrack(), 2,
+		db.MigrationCompatibilitySnapshot{Generation: 1, LatestMigration: 419})
+
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first.json"), filepath.Join(dir, "second.json")
+	bin := filepath.Join(dir, "candidate")
+	script := `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$3" = "--database-ledger" ]; then
+	/bin/cat > ` + first + `
+	exit 2
+fi
+/bin/cat > ` + second + `
+printf '%s\n' '{"format":1,"checks":[],"checked_database_writes":true}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	checks, err := upgrade.RunHubPreflight(t.Context(), bin, policy, snapshot)
+	if err != nil || len(checks) != 0 {
+		t.Fatalf("legacy fallback preflight: checks=%v err=%v", checks, err)
+	}
+	for name, path := range map[string]string{"ledger attempt": first, "legacy retry": second} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"platform"`)) || bytes.Contains(raw, []byte(`"channel"`)) {
+			t.Fatalf("%s leaked build-unit fields: %s", name, raw)
+		}
+	}
+
+	retry, err := os.ReadFile(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(retry, []byte(`"database_ledgers"`)) {
+		t.Fatalf("legacy retry still carries ledgers: %s", retry)
+	}
+	var legacy struct {
+		Format   int             `json:"format"`
+		Policy   json.RawMessage `json:"policy"`
+		Snapshot struct {
+			Build    int64 `json:"build"`
+			Protocol int   `json:"protocol"`
+			Clients  []struct {
+				Build          int  `json:"build,omitempty"`
+				Protocol       int  `json:"protocol,omitempty"`
+				MinHubProtocol int  `json:"min_hub_protocol,omitempty"`
+				Active         bool `json:"active,omitempty"`
+				Initiating     bool `json:"initiating,omitempty"`
+			} `json:"clients"`
+			DatabaseGenerations *struct {
+				Hub     int64 `json:"hub"`
+				Manager int   `json:"manager,omitempty"`
+			} `json:"database_generations"`
+		} `json:"snapshot"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(retry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&legacy); err != nil {
+		t.Fatalf("legacy strict decode rejected retry: %v\n%s", err, retry)
+	}
+	if len(legacy.Snapshot.Clients) != 2 {
+		t.Fatalf("legacy clients = %+v", legacy.Snapshot.Clients)
+	}
+}
+
 func hubPolicy(t *testing.T, declaration string) upgrade.HubPolicy {
 	t.Helper()
 	policy, err := upgrade.ParseHubPolicy([]byte(declaration))

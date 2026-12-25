@@ -274,7 +274,7 @@ func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision r
 // agentDecisionSpoke settles only an exact owner choice; anything else pauses for the supervisor.
 // The same action lock as the deadline's final check fences a default already collected by a sweep.
 func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text string) {
-	if !taskapp.OwnerAuthoredDecisionText(text) {
+	if !taskapp.DecisionTextAllowed(ctx, text) {
 		// A side conversation, relay or other non-owner input must never settle or withdraw a
 		// pending decision card, even if an older node reported it with prompt_source=user.
 		return

@@ -885,3 +885,21 @@ func TestReadinessAuthStatusOlderNodeCompat(t *testing.T) {
 		}
 	})
 }
+
+// A computer whose Persona is too old for a local launcher is told to update it, not that the launcher is gone (#4406).
+func TestReadinessLocalLauncherOnAnOutdatedComputer(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	if err := s.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{
+		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Local: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.hello.Assistant.Launcher = "mycc"
+	f.devLayer = oldNodeRD1{}
+	f.mu.Unlock()
+	r := getReadinessRD1(t, s, "", "")
+	computer, claude := readinessStepRD1(t, r, StepComputer), readinessStepRD1(t, r, StepClaude)
+	if computer.Code != proto.CodeNodeOutdated || computer.State != StepProblem || claude.State != StepUnknown {
+		t.Fatalf("computer %+v, claude %+v", computer, claude)
+	}
+}

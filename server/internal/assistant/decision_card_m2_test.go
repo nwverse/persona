@@ -8,7 +8,10 @@ import (
 	"errors"
 	"html"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -42,8 +45,17 @@ func storyFieldsOf(t *testing.T, notice *workspace.StoryNotice) storyFields {
 	return pureCoreJSON[storyFields](t, mustJSON(notice))
 }
 
-// TestDecisionCardM2WorstCaseFirstScreenAndCollapsible covers en, zh-Hans and ja with three verbose options,
-// long metrics, a raw evidence URL and seven-topic historical context.
+func relinkStoryBrief(t *testing.T, s *Service, todoID, goal, reason string) {
+	t.Helper()
+	if err := s.unlinkTaskBrief(t.Context(), todoID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.putTaskBrief(t.Context(), briefRecord{Goal: goal, Reason: reason}, todoID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDecisionCardM2WorstCaseFirstScreenAndCollapsible covers en, zh-Hans and ja with three verbose options, long metrics, a raw evidence URL and seven-topic historical context.
 func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -296,8 +308,7 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 	}
 }
 
-// TestDecisionSchemaHeadlineAndEvidenceDetailSplit covers the new input contract, legacy reason-only asks,
-// Web API preservation and rendering of pre-M2 persisted asks.
+// TestDecisionSchemaHeadlineAndEvidenceDetailSplit covers the new input contract, legacy reason-only asks, Web API preservation and rendering of pre-M2 persisted asks.
 func TestDecisionSchemaHeadlineAndEvidenceDetailSplit(t *testing.T) {
 	needsLarkLayer(t)
 
@@ -397,8 +408,7 @@ func TestDecisionSchemaHeadlineAndEvidenceDetailSplit(t *testing.T) {
 	})
 }
 
-// TestNonDecisionConclusionCardsUnchanged ensures done and cannot conclusion cards keep their
-// Conclusion title prefix, Conclusion tag, and flat layout without collapsible regressions.
+// TestNonDecisionConclusionCardsUnchanged ensures done and cannot conclusion cards keep their Conclusion title prefix, Conclusion tag, and flat layout without collapsible regressions.
 func TestNonDecisionConclusionCardsUnchanged(t *testing.T) {
 	needsLarkLayer(t)
 	for _, tc := range []struct {
@@ -446,9 +456,7 @@ func TestNonDecisionConclusionCardsUnchanged(t *testing.T) {
 	}
 }
 
-// TestDecisionCardEndedStateHidesButtonsKeepsCollapsible ensures answered decisions turn grey,
-// remove callback action buttons and overflow menus, keep their collapsed detail panel, retain
-// direct open_url navigation links (including the Persona to-do page), and show the resolution note.
+// TestDecisionCardEndedStateHidesButtonsKeepsCollapsible ensures answered decisions turn grey, remove callback action buttons and overflow menus, keep their collapsed detail panel, retain direct open_url navigation links (including the Persona to-do page), and show the resolution note.
 func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
@@ -583,6 +591,100 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	}
 }
 
+func TestDecisionStoryFirstPostSaveFailureRetriesWithoutRestart(t *testing.T) {
+	needsLarkLayer(t)
+	base := &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
+	st := &conclusionFailStore{Store: planUpdateStore{base}}
+	s, f, todo, posts, _ := conclusionServiceOn(t, st, true)
+	root := t.TempDir()
+	s.visualEvidenceRoot = root
+	png := visualTestPNG(t)
+	if err := os.WriteFile(filepath.Join(root, "private.png"), png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var writes, nodeCalls, uploadCalls atomic.Int32
+	f.answerNode("file.chunk", func(string, json.RawMessage) (any, error) {
+		nodeCalls.Add(1)
+		return proto.FileChunk{Name: "private.png", Size: int64(len(png)), Revision: "r1", Data: png}, nil
+	})
+	f.answerApp(AppFeishu, FeishuUploadImage, func(json.RawMessage) (any, error) {
+		uploadCalls.Add(1)
+		return map[string]any{"image_key": "img_v3_first_retry"}, nil
+	})
+	relinkStoryBrief(t, s, todo.ID, "Retry after story write failure", "Transient storage")
+	s.todos.mu.Lock()
+	s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
+	s.todos.mu.Unlock()
+	cur := todoNow(s, todo.ID)
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve", CostOfWaiting: "One window",
+		VisualEvidence: &visualEvidence{Screenshots: []visualScreenshot{{Path: "private.png"}, {Path: "/code/app/private.png", MachineID: "box"}}}}
+	s.accept.asks = map[string]*acceptAsk{todo.ID: {}}
+	s.accept.loaded = true
+	base.onPut = func(key string, _ any) {
+		if key == acceptanceKey && writes.Add(1) == 1 { // claim saves; the story write and final save then fail
+			st.unavailable.Store(true)
+		}
+	}
+	if s.postAsk(t.Context(), cur, ask) {
+		t.Fatal("first post unexpectedly succeeded while the story store failed")
+	}
+	if nodeCalls.Load() != 0 || uploadCalls.Load() != 0 {
+		t.Fatalf("failed first preparation read/uploaded images: file.chunk=%d FeishuUploadImage=%d", nodeCalls.Load(), uploadCalls.Load())
+	}
+	base.onPut = nil
+	st.unavailable.Store(false)
+	if got := askOf(s, todo.ID); got == nil || got.AskedAt.IsZero() {
+		t.Fatalf("failed story preparation left an unretryable empty claim: %+v", got)
+	}
+	s.retryAcceptance(ask.AskedAt.Add(10 * time.Minute))
+	cards := posts()
+	if len(cards) != 1 || !strings.Contains(cards[0], "Retry after story write failure") || uploadCalls.Load() != 2 {
+		t.Fatalf("pending first post did not retry with both images after storage recovered: cards=%v uploads=%d", cards, uploadCalls.Load())
+	}
+}
+
+func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
+	needsLarkLayer(t)
+	for _, kind := range []string{"resolved", "new-round"} {
+		t.Run(kind, func(t *testing.T) {
+			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+			s, f, todo, _, _ := conclusionServiceOn(t, st, true)
+			s.todos.mu.Lock()
+			s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
+			s.todos.mu.Unlock()
+			cur := todoNow(s, todo.ID)
+			ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
+			s.accept.asks = map[string]*acceptAsk{todo.ID: {}}
+			s.accept.loaded = true
+			var want acceptAsk
+			f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+				s.accept.mu.Lock()
+				next := copyAcceptAsk(s.accept.asks[todo.ID].prepared)
+				if kind == "resolved" {
+					next.AcceptedAt = time.Now().UTC()
+				} else {
+					next.AskedAt = next.AskedAt.Add(time.Minute)
+				}
+				next.MessageID, next.Messages = "om_current", []string{"om_current"}
+				next.Story = storyNotice(t, storyFields{Goal: "Current replacement story", SourceRevision: "current"})
+				want = next
+				s.accept.asks[todo.ID] = &next
+				s.saveAcceptLocked(t.Context())
+				s.accept.mu.Unlock()
+				return map[string]any{"message_id": "om_stale_pending"}, nil
+			})
+			if s.postAsk(t.Context(), cur, ask) {
+				t.Fatal("stale pending post was mounted as current")
+			}
+			got := askOf(s, todo.ID)
+			if got == nil || got.MessageID != "om_current" || !got.AskedAt.Equal(want.AskedAt) || len(got.Messages) != 1 || got.Messages[0] != "om_current" ||
+				storyFieldsOf(t, got.Story).Goal != "Current replacement story" || len(got.Earlier) != 1 || got.Earlier[0] != "om_stale_pending" {
+				t.Fatalf("newer round was overwritten: got=%+v want=%+v", got, want)
+			}
+		})
+	}
+}
+
 func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
@@ -656,6 +758,133 @@ func TestDecisionStoryPrivacyChecksTextBeyondLongNotes(t *testing.T) {
 		}
 	}
 	t.Fatalf("story goal was not independently presented to the content policy model after %d notes bytes: %+v", len(cur.Notes), calls)
+}
+
+func TestDecisionStoryRefreshesBeforeVisualEvidencePrivacyGate(t *testing.T) {
+	needsLarkLayer(t)
+	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+	s, f, todo, _, _ := conclusionServiceOn(t, st, true)
+	s.noInfoTag = false
+	f.mu.Lock()
+	f.infoTag = `{"categories":[]}`
+	f.mu.Unlock()
+	root := t.TempDir()
+	s.visualEvidenceRoot = root
+	png := visualTestPNG(t)
+	if err := os.WriteFile(filepath.Join(root, "private.png"), png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	relinkStoryBrief(t, s, todo.ID, "Routine rollout", "Ordinary maintenance")
+	cur := s.withBrief(todoNow(s, todo.ID))
+	ask := acceptAsk{AskedAt: time.Now().UTC(), Conclusion: true, Outcome: outcomeDecide, CostOfWaiting: "One window",
+		MachineID: "box", SessionID: "s1",
+		Story: storyNotice(t, storyFields{Goal: "Routine rollout", WhyNow: "Ordinary maintenance", SourceRevision: "old"}),
+		VisualEvidence: &visualEvidence{Screenshots: []visualScreenshot{
+			{Label: "Local private capture", Path: "private.png"},
+			{Label: "Remote private capture", Path: "/code/app/private.png", MachineID: "box"},
+		}}}
+	stored := copyAcceptAsk(&ask)
+	s.accept.asks = map[string]*acceptAsk{todo.ID: &stored}
+	s.accept.loaded = true
+	if s.askPolicyBlocked(ctx, cur, &ask) {
+		t.Fatal("safe story was unexpectedly blocked")
+	}
+	relinkStoryBrief(t, s, todo.ID, "Finance-only private rollout", "Restricted approval")
+	cur = s.withBrief(todoNow(s, todo.ID))
+	f.mu.Lock()
+	f.infoTag = `{"categories":["finance"]}`
+	f.mu.Unlock()
+	var nodeCalls, uploadCalls atomic.Int32
+	f.answerNode("file.chunk", func(string, json.RawMessage) (any, error) {
+		nodeCalls.Add(1)
+		return proto.FileChunk{Name: "private.png", Size: int64(len(png)), Revision: "r1", Data: png}, nil
+	})
+	f.answerApp(AppFeishu, FeishuUploadImage, func(json.RawMessage) (any, error) {
+		uploadCalls.Add(1)
+		return map[string]any{"image_key": "img_v3_must_not_upload"}, nil
+	})
+	changed, prepErr := s.prepareAskCard(ctx, cur, &ask)
+	if prepErr != nil || changed {
+		t.Errorf("privacy-blocked preparation: changed=%v err=%v", changed, prepErr)
+	}
+	if nodeCalls.Load() != 0 || uploadCalls.Load() != 0 {
+		t.Fatalf("stale story admitted private reads/uploads: file.chunk=%d FeishuUploadImage=%d", nodeCalls.Load(), uploadCalls.Load())
+	}
+	for i, shot := range ask.VisualEvidence.Screenshots {
+		if shot.ImgKey != "" || shot.UploadError != "" {
+			t.Errorf("screenshot %d was read or uploaded before the current privacy check: %+v", i, shot)
+		}
+	}
+	fields := storyFieldsOf(t, ask.Story)
+	if fields.Goal != "Finance-only private rollout" || fields.SourceRevision == "" || fields.SourceRevision == "old" {
+		t.Fatalf("visual preparation did not use the current story: %+v", fields)
+	}
+	f.mu.Lock()
+	f.infoTag = `{"categories":[]}`
+	f.mu.Unlock()
+	for _, initial := range []bool{false, true} {
+		goal := "Current safe retry"
+		if initial {
+			goal = "Current safe initial claim"
+		}
+		relinkStoryBrief(t, s, todo.ID, goal, "Current safe reason")
+		cur = s.withBrief(todoNow(s, todo.ID))
+		ask.Story = storyNotice(t, storyFields{Goal: "Old story", SourceRevision: "old"})
+		for i := range ask.VisualEvidence.Screenshots {
+			ask.VisualEvidence.Screenshots[i].ImgKey, ask.VisualEvidence.Screenshots[i].UploadError = "", ""
+		}
+		if initial {
+			prepared := copyAcceptAsk(&ask)
+			s.accept.asks[todo.ID] = &acceptAsk{prepared: &prepared}
+		} else {
+			stored = copyAcceptAsk(&ask)
+			s.accept.asks[todo.ID] = &stored
+		}
+		var durable storyFields
+		f.answerApp(AppFeishu, FeishuUploadImage, func(json.RawMessage) (any, error) {
+			var book map[string]*acceptAsk
+			if _, err := st.Setting(ctx, acceptanceKey, &book); err != nil {
+				return nil, err
+			}
+			durable = storyFieldsOf(t, book[todo.ID].Story)
+			uploadCalls.Add(1)
+			return map[string]any{"image_key": "img_v3_story_durable"}, nil
+		})
+		beforeUploads := uploadCalls.Load()
+		changed, prepErr = s.prepareAskCard(ctx, cur, &ask)
+		if prepErr != nil || !changed || durable.Goal != goal || durable.SourceRevision == "" || durable.SourceRevision == "old" || uploadCalls.Load()-beforeUploads != 2 {
+			t.Errorf("initial=%v changed=%v err=%v durable story=%+v uploads=%d, want current goal %q and 2 uploads", initial, changed, prepErr, durable, uploadCalls.Load()-beforeUploads, goal)
+		}
+	}
+	relinkStoryBrief(t, s, todo.ID, "Story whose save fails", "Write failure")
+	cur = s.withBrief(todoNow(s, todo.ID))
+	ask.Story = storyNotice(t, storyFields{Goal: "Old story", SourceRevision: "old"})
+	stored = copyAcceptAsk(&ask)
+	s.accept.asks[todo.ID] = &stored
+	uploadsBefore, nodesBefore := uploadCalls.Load(), nodeCalls.Load()
+	st.FailPuts(errors.New("acceptance write failed"))
+	changed, prepErr = s.prepareAskCard(ctx, cur, &ask)
+	st.FailPuts(nil)
+	if prepErr == nil || changed || uploadCalls.Load() != uploadsBefore || nodeCalls.Load() != nodesBefore || storyFieldsOf(t, stored.Story).Goal != "Old story" {
+		t.Errorf("failed story save reached visual side effects or changed durable memory: changed=%v err=%v uploads=%d nodes=%d story=%+v",
+			changed, prepErr, uploadCalls.Load()-uploadsBefore, nodeCalls.Load()-nodesBefore, storyFieldsOf(t, stored.Story))
+	}
+	for _, state := range []string{"raised", "recheck"} {
+		ask.Story = storyNotice(t, storyFields{Goal: "Old story", SourceRevision: "old"})
+		stored = copyAcceptAsk(&ask)
+		if state == "raised" {
+			stored.RaisedAt = time.Now().UTC()
+		} else {
+			stored.RecheckAt = time.Now().UTC()
+		}
+		s.accept.asks[todo.ID] = &stored
+		uploadsBefore, nodesBefore = uploadCalls.Load(), nodeCalls.Load()
+		changed, prepErr = s.prepareAskCard(ctx, cur, &ask)
+		if prepErr == nil || changed || uploadCalls.Load() != uploadsBefore || nodeCalls.Load() != nodesBefore || storyFieldsOf(t, stored.Story).Goal != "Old story" {
+			t.Errorf("%s transition allowed stale preparation: changed=%v err=%v uploads=%d nodes=%d", state, changed, prepErr, uploadCalls.Load()-uploadsBefore, nodeCalls.Load()-nodesBefore)
+		}
+	}
 }
 
 func TestDecisionStoryRedrawCachesContentPolicy(t *testing.T) {
@@ -758,8 +987,7 @@ func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
 	}
 }
 
-// TestDecisionTightOptionAndCostBudgets verifies 80-rune word/sentence-safe caps: concise values stay verbatim,
-// while long evidence never truncates full option/cost text in OptionLeadsFull/CostOfWaitingFull, panels or Web/API.
+// TestDecisionTightOptionAndCostBudgets verifies 80-rune word/sentence-safe caps: concise values stay verbatim, while long evidence never truncates full option/cost text in OptionLeadsFull/CostOfWaitingFull, panels or Web/API.
 func TestDecisionTightOptionAndCostBudgets(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -830,9 +1058,7 @@ func TestDecisionTightOptionAndCostBudgets(t *testing.T) {
 	}
 }
 
-// TestDecisionM2InvestigationFindingsLongNextClosure verifies MAJOR-1: a 121-200 rune investigation
-// finding Next action can open a child needs_user decision and close needs_user_todo_id cleanly using
-// BOTH legacy reason and new headline fields.
+// TestDecisionM2InvestigationFindingsLongNextClosure verifies MAJOR-1: a 121-200 rune investigation finding Next action can open a child needs_user decision and close needs_user_todo_id cleanly using BOTH legacy reason and new headline fields.
 func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 	longNext := "Approve enabling the Region-B automated nightly pipeline on cluster-b for service-alpha and confirm whether read-only audit access should also be provisioned now"
 	if n := utf8.RuneCountInString(longNext); n <= 120 || n > 200 {
@@ -882,9 +1108,7 @@ func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 	}
 }
 
-// TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate verifies MAJOR-2: decisionFullQuestion and
-// Web/API listed asks never drop explicit evidence_detail when reason > 120 runes and never duplicate
-// truncated headline prefixes.
+// TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate verifies MAJOR-2: decisionFullQuestion and Web/API listed asks never drop explicit evidence_detail when reason > 120 runes and never duplicate truncated headline prefixes.
 func TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate(t *testing.T) {
 	t.Run("long reason plus explicit evidence_detail preserves both without duplication", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
@@ -970,9 +1194,7 @@ func TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate(t *testing.T) {
 	})
 }
 
-// TestDecisionM2PriorDecisionReplyLongSingleSentence verifies MAJOR-3: a >120-rune single-sentence
-// question already answered by the owner in Agent chat is still detected by priorDecisionReply
-// without false misses from synthetic truncation ellipsis.
+// TestDecisionM2PriorDecisionReplyLongSingleSentence verifies MAJOR-3: a >120-rune single-sentence question already answered by the owner in Agent chat is still detected by priorDecisionReply without false misses from synthetic truncation ellipsis.
 func TestDecisionM2PriorDecisionReplyLongSingleSentence(t *testing.T) {
 	longQuestion := "Should we enable the automated Region-B daily schedule on cluster-b for service-alpha right after the maintenance window closes at 13:17 tomorrow afternoon"
 	if utf8.RuneCountInString(longQuestion) <= 120 {
@@ -1013,9 +1235,7 @@ func TestDecisionM2PriorDecisionReplyLongSingleSentence(t *testing.T) {
 	}
 }
 
-// TestDecisionM2CollapsibleMarkdownIntegrity verifies MAJOR-5: truncated multiline code fences at the
-// 2000-rune boundary and raw unclosed fences/bold markers in evidence_detail never break or swallow
-// Options, Source & context, or clickable Evidence links inside the Feishu Collapsible panel.
+// TestDecisionM2CollapsibleMarkdownIntegrity verifies MAJOR-5: truncated multiline code fences at the 2000-rune boundary and raw unclosed fences/bold markers in evidence_detail never break or swallow Options, Source & context, or clickable Evidence links inside the Feishu Collapsible panel.
 func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 	needsLarkLayer(t)
 
@@ -1108,10 +1328,7 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 
 }
 
-// TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible verifies MINOR-4: on a 3-option
-// decision card, the auto-execution countdown always renders visibly outside the collapsed Panel
-// (in Meta when it fits decisionCardMetaMaxRunes, or as a Note right below the buttons when a longer
-// deadline overflows Meta) while pre-button visible text stays <= decisionCardFirstScreenMaxRunes.
+// TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible verifies MINOR-4: on a 3-option decision card, the auto-execution countdown always renders visibly outside the collapsed Panel (in Meta when it fits decisionCardMetaMaxRunes, or as a Note right below the buttons when a longer deadline overflows Meta) while pre-button visible text stays <= decisionCardFirstScreenMaxRunes.
 func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
@@ -1244,10 +1461,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 	})
 }
 
-// TestDecisionM2ConsumerConsistency verifies MINOR-5 across all 5 consumer sites:
-// restated (legacy >120-rune prev.Reason), signalDecision (full question/options/cost),
-// outside_decisions fingerprint past 80 runes, 0-option clipped Recommend preservation, and
-// askConclusion keeping Headline+EvidenceDetail separate from Note.
+// TestDecisionM2ConsumerConsistency verifies MINOR-5 across all 5 consumer sites: restated (legacy >120-rune prev.Reason), signalDecision (full question/options/cost), outside_decisions fingerprint past 80 runes, 0-option clipped Recommend preservation, and askConclusion keeping Headline+EvidenceDetail separate from Note.
 func TestDecisionM2ConsumerConsistency(t *testing.T) {
 	t.Run("restated catches legacy persisted >120-rune Reason", func(t *testing.T) {
 		longQ := "Should we enable the automated Region-B daily schedule on cluster-b for service-alpha and keep the read-only permission ticket open until Monday?"
@@ -1367,9 +1581,7 @@ func dbWorkBlocked(machine, session, did string) db.SessionWork {
 	}
 }
 
-// TestDecisionCardDirectTodoLinkAndNoDeadOverflow covers safe direct to-do links in pending/resolved cards
-// across en/zh-Hans/ja (including public_url sub-paths), omits unset/unsafe URLs, deduplicates equal evidence links,
-// and keeps evidence out of callback overflow while enforcing the pre-button rune budget and 4+ option overflow.
+// TestDecisionCardDirectTodoLinkAndNoDeadOverflow covers safe direct to-do links in pending/resolved cards across en/zh-Hans/ja (including public_url sub-paths), omits unset/unsafe URLs, deduplicates equal evidence links, and keeps evidence out of callback overflow while enforcing the pre-button rune budget and 4+ option overflow.
 func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 	needsLarkLayer(t)
 	const extURL = "https://example.invalid/team/service-alpha/merge_requests/42"
@@ -1601,8 +1813,7 @@ func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 	})
 }
 
-// TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions keeps three CJK/mixed options complete
-// beside a long headline; long background, evidence and links stay in the collapsed panel.
+// TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions keeps three CJK/mixed options complete beside a long headline; long background, evidence and links stay in the collapsed panel.
 func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1722,11 +1933,7 @@ func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T
 	}
 }
 
-// TestDecisionCardExtremeWorstCaseGracefulDegradation verifies that even an extreme worst-case
-// decision (5 verbose options with long labels + 150-rune leads_to, 180-rune headline, huge
-// evidence_detail, and 150-rune cost_of_waiting) degrades cleanly within each independent slot
-// budget, stashes all full text inside the bordered+chevron collapsed Panel, and keeps buttons
-// reachable under Feishu's byte and component caps.
+// TestDecisionCardExtremeWorstCaseGracefulDegradation verifies that even an extreme worst-case decision (5 verbose options with long labels + 150-rune leads_to, 180-rune headline, huge evidence_detail, and 150-rune cost_of_waiting) degrades cleanly within each independent slot budget, stashes all full text inside the bordered+chevron collapsed Panel, and keeps buttons reachable under Feishu's byte and component caps.
 func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
@@ -1817,10 +2024,7 @@ func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 	}
 }
 
-// TestFitDecisionOptionsWaterFillAndEdgeCases verifies fair water-filling allocation, readability
-// floor (never shredding leads_to into tiny fragments), legacy >80-rune leads_to pre-capping,
-// and extreme multi-option graceful degradation.
-// TestFitDecisionOptionsCardBudget covers the budget guard and the card rendering for empty leads_to.
+// TestFitDecisionOptionsWaterFillAndEdgeCases verifies fair water-filling allocation, readability floor (never shredding leads_to into tiny fragments), legacy >80-rune leads_to pre-capping, and extreme multi-option graceful degradation. TestFitDecisionOptionsCardBudget covers the budget guard and the card rendering for empty leads_to.
 func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 	t.Run("non-positive budget reports trimmed when options exist", func(t *testing.T) {
 		ask := &acceptAsk{

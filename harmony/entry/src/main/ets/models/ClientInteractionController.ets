@@ -14,6 +14,61 @@ import type { EffectiveSessionCapabilities } from '../core/Domain';
 import type { QuestionReadsSnapshot } from '../core/QuestionReads';
 import type { ClientModel } from './ClientModel';
 
+// Statuses that already settled locally or on the hub. A stale snapshot still listing the request as open never reopens them.
+const SETTLED_DECISION_STATUSES: ReadonlySet<string> = new Set<string>([
+  'resolved', 'pending', 'closed', 'dismissed', 'expired', 'cancelled', 'ended',
+]);
+
+function withoutStatusField(record: Record<string, Object>): Record<string, Object> {
+  const next: Record<string, Object> = {};
+  for (const key of Object.keys(record)) {
+    if (key !== 'status') next[key] = record[key];
+  }
+  return next;
+}
+
+// Recursively serializes JSON with sorted object keys and array order preserved.
+function canonicalJson(value: Object | null | undefined): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'string') return JSON.stringify(value as string);
+  if (typeof value === 'number') {
+    const number = value as number;
+    return Number.isFinite(number) ? JSON.stringify(number) : 'null';
+  }
+  if (typeof value === 'boolean') return (value as boolean) ? 'true' : 'false';
+  if (Array.isArray(value)) {
+    const items = value as Object[];
+    const parts: string[] = [];
+    for (const item of items) parts.push(canonicalJson(item));
+    return '[' + parts.join(',') + ']';
+  }
+  const record = Wire.record(value);
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const child = record[key];
+    if (child === undefined) continue;
+    parts.push(JSON.stringify(key) + ':' + canonicalJson(child));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
+// Same interaction payload with only the server status field changed (for example expired -> open).
+function sameDecisionRequest(leftRaw: string, rightRaw: string): boolean {
+  if (leftRaw === rightRaw) return true;
+  try {
+    const left = withoutStatusField(Wire.parse(leftRaw));
+    const right = withoutStatusField(Wire.parse(rightRaw));
+    const leftNested = Wire.object(left, 'interaction');
+    const rightNested = Wire.object(right, 'interaction');
+    if (Object.keys(leftNested).length > 0) left['interaction'] = withoutStatusField(leftNested);
+    if (Object.keys(rightNested).length > 0) right['interaction'] = withoutStatusField(rightNested);
+    return canonicalJson(left) === canonicalJson(right);
+  } catch (_) {
+    return false;
+  }
+}
+
 export interface ClientInteractionHost {
   cachedSessionByMachineSession: (machine: string, sid: string) => ResourceRow | undefined;
   conversationBySession: (sid: string, machine: string) => ResourceRow | undefined;
@@ -238,10 +293,13 @@ export class ClientInteractionController {
       if (!request.id || seen.has(request.id)) continue;
       seen.add(request.id);
       const old = previous.find((item: Decision): boolean => item.id === request.id);
-      if (old && old.revision === request.revision && old.raw === request.raw) {
-        if (old.status === 'resolved' && request.status === 'open' || old.status === 'pending' && request.status === 'open') {
+      if (old) {
+        const sameRevision = old.revision === request.revision;
+        const sameRaw = sameRevision && old.raw === request.raw;
+        if (SETTLED_DECISION_STATUSES.has(old.status) && request.status === 'open' &&
+          sameRevision && (sameRaw || sameDecisionRequest(old.raw, request.raw))) {
           request = old;
-        } else {
+        } else if (sameRaw) {
           old.status = request.status;
           request = old;
         }

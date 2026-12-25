@@ -486,3 +486,98 @@ func TestPhase2OutsideDirectionPreservesPhase1ConversationOnlyRecords(t *testing
 		t.Fatalf("reloaded side-p1 lost Phase 1 notes after createOutsideDirection: %q", instr)
 	}
 }
+
+func TestPhase2DirectionReadAllowsOrdinaryEligibleConversationAndIsolatesExtensions(t *testing.T) {
+	st := newMemTodoStore()
+	now := time.Now().UTC()
+	seedProfileRaw(t, st, "main-0001", []string{"lead-0001"})
+	g.Put(t, st, "assistant.titles", map[string]any{
+		"fresh-side-0001": map[string]any{"title": "Fresh Side Chat", "machine_id": "mac", "at": now},
+	})
+	g.Put(t, st, "assistant.conversation_projects", map[string]any{
+		"fresh-side-0001": map[string]any{"project": "checkout", "at": now, "by": "user"},
+	})
+	freshSide := idleAssistant("fresh-side-0001")
+	freshSide.Title = "Fresh Side Chat"
+	archived := idleAssistant("arch-side-0001")
+	archived.Archived = true
+	svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("lead-0001"), freshSide, archived)
+
+	getDir := func(id, role string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, g.Root+"/directions/"+id, nil)
+		if role != "" {
+			req.Header.Set(w.RoleHeader, role)
+		}
+		svc.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Fresh eligible ordinary conversation with no saved notes yet returns 200 with empty notes and convproject fallback.
+	rec := getDir("fresh-side-0001", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET fresh ordinary conversation = %d: %s", rec.Code, rec.Body)
+	}
+	var before struct {
+		ID               string             `json:"id"`
+		Name             string             `json:"name"`
+		Project          string             `json:"project"`
+		Notes            string             `json:"notes"`
+		NotesAt          *time.Time         `json:"notes_at"`
+		AutoReviewPolicy w.AutoReviewPolicy `json:"auto_review_policy"`
+		Progress         any                `json:"progress"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &before); err != nil {
+		t.Fatalf("decode fresh GET: %v (%s)", err, rec.Body)
+	}
+	if before.ID != "fresh-side-0001" || before.Name != "Fresh Side Chat" || before.Project != "checkout" || before.Notes != "" || before.NotesAt != nil || before.Progress != nil {
+		t.Fatalf("unexpected fresh ordinary conversation GET body: %+v", before)
+	}
+
+	// 2. Main, archived, and unknown conversations still return 404.
+	for _, bad := range []string{"main-0001", "arch-side-0001", "unknown-0001"} {
+		if r := getDir(bad, ""); r.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404 (%s)", bad, r.Code, r.Body)
+		}
+	}
+
+	// 3. Extension callers keep strict legacy boundary: 404 both before and after ordinary conversation notes are saved.
+	if r := getDir("fresh-side-0001", "extension"); r.Code != http.StatusNotFound {
+		t.Fatalf("extension GET fresh ordinary conversation = %d, want 404 (%s)", r.Code, r.Body)
+	}
+
+	// 4. Write notes and auto-review policy, then GET again -> returns saved notes, timestamp, and policy.
+	putNotes := httptest.NewRecorder()
+	svc.ServeHTTP(putNotes, httptest.NewRequest(http.MethodPut, g.Root+"/directions/fresh-side-0001/notes", strings.NewReader(`{"notes":"Always check rollout metrics."}`)))
+	if putNotes.Code != http.StatusOK {
+		t.Fatalf("PUT notes = %d: %s", putNotes.Code, putNotes.Body)
+	}
+	putPolicy := httptest.NewRecorder()
+	svc.ServeHTTP(putPolicy, httptest.NewRequest(http.MethodPut, g.Root+"/directions/fresh-side-0001/auto-review-policy", strings.NewReader(`{"auto_review_policy":"on_demand"}`)))
+	if putPolicy.Code != http.StatusOK {
+		t.Fatalf("PUT policy = %d: %s", putPolicy.Code, putPolicy.Body)
+	}
+
+	recAfter := getDir("fresh-side-0001", "")
+	if recAfter.Code != http.StatusOK {
+		t.Fatalf("GET noted ordinary conversation = %d: %s", recAfter.Code, recAfter.Body)
+	}
+	var after struct {
+		ID               string             `json:"id"`
+		Project          string             `json:"project"`
+		Notes            string             `json:"notes"`
+		NotesAt          *time.Time         `json:"notes_at"`
+		AutoReviewPolicy w.AutoReviewPolicy `json:"auto_review_policy"`
+	}
+	if err := json.Unmarshal(recAfter.Body.Bytes(), &after); err != nil {
+		t.Fatalf("decode noted GET: %v (%s)", err, recAfter.Body)
+	}
+	if after.Notes != "Always check rollout metrics." || after.NotesAt == nil || after.AutoReviewPolicy != w.AutoReviewPolicyOnDemand || after.Project != "checkout" {
+		t.Fatalf("unexpected noted ordinary conversation GET body: %+v", after)
+	}
+
+	// Extension caller still receives 404 for a conversation-only record.
+	if r := getDir("fresh-side-0001", "extension"); r.Code != http.StatusNotFound {
+		t.Fatalf("extension GET noted ordinary conversation = %d, want 404 (%s)", r.Code, r.Body)
+	}
+}

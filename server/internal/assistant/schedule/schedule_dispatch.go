@@ -3,10 +3,12 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -227,7 +229,7 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 	_, recorded := findScheduledOccurrenceRun(sc.Runs, d)
 	sc.Mu.Unlock()
 
-	if !found || recorded || !cur.agentMode() {
+	if !found || recorded || !cur.supportedMode() {
 		return scheduledDispatchPlan{}, nil
 	}
 	if !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {
@@ -373,6 +375,10 @@ func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, r
 		s.rearmScheduledWait(ctx, claimed, true, err)
 		return proto.Session{}, err
 	}
+	if plan.run && restored && !w.Dispatch.RunManual && s.refusalStops(ctx, plan.task) {
+		s.rearmScheduledWait(ctx, claimed, true, safetyrefusal.ErrWaits)
+		return proto.Session{}, safetyrefusal.ErrWaits
+	}
 	if plan.run {
 		return s.dispatchClaimedScheduledRun(ctx, plan.task, claimed, token, restored)
 	}
@@ -408,6 +414,10 @@ func (s *Component) dispatchClaimedScheduledRun(ctx context.Context, cur Task, w
 	}
 	session, err := s.runTaskTracked(cur, d.Due, runNow, d.RunManual, false, tracker)
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
+		return session, err
+	}
+	if tracker.busyDeferred && errors.Is(tracker.busyErr, safetyrefusal.ErrWaits) {
+		s.rearmScheduledWait(ctx, w, true, tracker.busyErr) // another message took the one turn: no busy budget runs out
 		return session, err
 	}
 	if tracker.busyDeferred {
@@ -768,7 +778,7 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	// ineligible. ToolScheduleStateSet still refuses the absent draft; FinishTaskState recognizes the advanced revision.
 	task.StateRunKey = d.StateRunKey
 	if d.StateRunKey != "" && task.Repeat != RepeatOnce && task.StateNote.Rev() == d.StateRevision {
-		s.restoreTaskStateDraft(d.StateRunKey, capAt)
+		s.restoreTaskStateDraft(d.StateRunKey, task.ID, run.ID, capAt)
 	}
 	go s.WatchScheduledRun(run, task, dev, ScheduledRunWatch{
 		waitID:   w.ID,

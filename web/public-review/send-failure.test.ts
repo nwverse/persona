@@ -20,6 +20,11 @@ const opened = (named: boolean, ...more: unknown[]) => jsonResponse(200, {
 const posted = (id: string, parent: string | null) => jsonResponse(201, { comment: mine(id, parent, "Looks good"), viewer: { display_name: "Dee", has_name: true } });
 const method = (call: Parameters<typeof fetch>) => call[1]?.method ?? "GET";
 
+/** The `client_id` of each comment sent, in order. */
+const clientIds = (calls: Parameters<typeof fetch>[]) => calls
+  .filter((call) => String(call[0]).endsWith("/comments"))
+  .map((call) => (JSON.parse(String(call[1]?.body)) as { client_id?: string }).client_id);
+
 /** A controller on an open review, with what the hub answers next. */
 async function open(named: boolean, ...next: (Response | Error)[]) {
   const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(opened(named));
@@ -41,8 +46,7 @@ describe("a comment that fails to send on the shared review page", () => {
   });
 
   it("keeps the document, the comments and the text when the connection is lost, and sends on the next try", async () => {
-    // the next try first looks whether the comment arrived after all (it did not), then sends it
-    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), opened(true), posted("c1", null));
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), posted("c1", null));
     ctrl.selectSection("sec-1");
     ctrl.setDraftBody(null, "Looks good");
 
@@ -61,27 +65,68 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(ctrl.state.errorAt).toBeNull();
     expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
     expect(ctrl.state.draftCommentBody).toBe("");
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET", "POST"]);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
   });
 
-  it("does not send a comment twice when it arrived and only the answer was lost", async () => {
-    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), opened(true, mine("c1", null, "Looks good")));
-    ctrl.selectSection("sec-1");
-    ctrl.setDraftBody(null, "Looks good");
-    expect(await ctrl.submitComment("sec-1", " Looks good ", null)).toBe(false);
+  it("names a comment the same on every try until it is stored, so the hub can tell a retry", async () => {
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), jsonResponse(429, { code: "rate_limited" }), jsonResponse(503, { code: "unavailable" }), posted("c1", null), posted("c2", null));
+    for (const body of [" Looks good ", "Looks good", "Looks good"]) expect(await ctrl.submitComment("sec-1", body, null)).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    // stored: the same words again are a new comment
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    const ids = clientIds(fetchMock.mock.calls);
+    expect(ids[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(new Set(ids.slice(0, 4)).size).toBe(1);
+    expect(ids[4]).not.toBe(ids[0]);
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1", "c2"]);
+  });
 
+  it("sends the comment without its ID to a hub that does not know the field yet", async () => {
+    const { ctrl, fetchMock } = await open(true, jsonResponse(400, { code: "invalid_request" }), posted("c1", null));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    expect(ctrl.state.errorCode).toBe("");
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
+    const [withId, without] = fetchMock.mock.calls.slice(1).map((call) => JSON.parse(String(call[1]?.body)) as Record<string, unknown>);
+    const { client_id, ...rest } = withId;
+    expect(client_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(without).toEqual(rest);
+  });
+
+  it("sends a comment refused for another reason only once", async () => {
+    const { ctrl, fetchMock } = await open(true, jsonResponse(400, { code: "invalid_comment" }), jsonResponse(409, { code: "client_id_reused" }));
+    for (let i = 0; i < 2; i++) expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+  });
+
+  it("tries a refused request without its ID once, then says it failed", async () => {
+    const { ctrl, fetchMock } = await open(true, jsonResponse(400, { code: "invalid_request" }), jsonResponse(400, { code: "invalid_request" }));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+  });
+
+  it("does not take the same words sent from another tab for the comment that got lost", async () => {
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), opened(true, mine("tab2", null, "Looks good")), posted("c1", null));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    await ctrl.load();
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET", "POST"]);
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "tab2", "c1"]);
+  });
+
+  it("shows a comment once when the page had already loaded the one a retry is answered with", async () => {
+    const { ctrl } = await open(true, new TypeError("Failed to fetch"), opened(true, mine("c1", null, "Looks good")), posted("c1", null));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    await ctrl.load();
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
     expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
-    expect(ctrl.state.draftCommentBody).toBe("");
-    expect(ctrl.state.errorCode).toBe("");
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET"]);
   });
 
-  it("sends a different text after a lost answer without looking for the first", async () => {
+  it("sends a different text after a lost answer as another comment", async () => {
     const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), posted("c2", null));
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
     expect(await ctrl.submitComment("sec-1", "Looks good to me", null)).toBe(true);
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+    expect(new Set(clientIds(fetchMock.mock.calls)).size).toBe(2);
   });
 
   it("sends again when the quoted words changed after a lost answer", async () => {
@@ -90,7 +135,7 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
     ctrl.clearQuoteSelection();
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+    expect(new Set(clientIds(fetchMock.mock.calls)).size).toBe(2);
   });
 
   it("sends again for the same words quoted at another place", async () => {
@@ -99,35 +144,17 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
     ctrl.setQuoteSelection({ sectionKey: "sec-1", text: "Text", start: 40, end: 44 });
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+    expect(new Set(clientIds(fetchMock.mock.calls)).size).toBe(2);
   });
 
   it("remembers each comment that got no answer", async () => {
-    // A is lost but arrived, B is lost too; trying A again finds it instead of sending it a second time
-    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), new TypeError("Failed to fetch"), opened(true, mine("c1", null, "First")));
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), new TypeError("Failed to fetch"), posted("c1", null));
     expect(await ctrl.submitComment("sec-1", "First", null)).toBe(false);
     expect(await ctrl.submitComment("sec-1", "Second", null)).toBe(false);
     expect(await ctrl.submitComment("sec-1", "First", null)).toBe(true);
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST", "GET"]);
-    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
-  });
-
-  it("still says it cannot confirm when looking for the lost comment fails", async () => {
-    const { ctrl } = await open(true, new TypeError("Failed to fetch"), jsonResponse(503, { code: "unavailable" }));
-    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
-    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
-    expect(ctrl.state.phase).toBe("ready");
-    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_unconfirmed");
-  });
-
-  it("does not send again when looking for a lost comment finds the review locked", async () => {
-    const locked = jsonResponse(200, { status: "locked", requires_passcode: false, unlocked: true, review: { ...review, locked: true }, comments: [earlier], viewer: { display_name: "Dee", has_name: true } });
-    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), locked);
-    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
-    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
-    expect(ctrl.state.review?.locked).toBe(true);
-    expect(ctrl.state.errorAt).toBeNull();
-    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET"]);
+    const ids = clientIds(fetchMock.mock.calls);
+    expect(ids[2]).toBe(ids[0]);
+    expect(ids[1]).not.toBe(ids[0]);
   });
 
   it("shows a failure only under the form that was sent", async () => {
@@ -163,6 +190,45 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
     ctrl.setReplyTo(null);
     expect(ctrl.state.errorAt).toBeNull();
+  });
+
+  it("keeps a new comment's late failure behind an open reply until its own form is back", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }));
+    ctrl.selectSection("sec-1");
+    const sending = ctrl.submitComment("sec-1", "Looks good", null);
+    ctrl.setReplyTo("c0");
+    expect(await sending).toBe(false);
+    ctrl.setReplyTo(null); // cancelling the reply brings the new comment's form back
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
+    ctrl.setReplyTo("c0"); // seen now: it goes with its form
+    expect(ctrl.state.errorAt).toBeNull();
+  });
+
+  it("keeps a late failure while the reader moves between other paragraphs", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }));
+    ctrl.selectSection("sec-1");
+    const sending = ctrl.submitComment("sec-1", "Looks good", null);
+    ctrl.selectSection("sec-2");
+    expect(await sending).toBe(false);
+    ctrl.selectSection("sec-3");
+    ctrl.selectSection(null);
+    ctrl.selectSection("sec-1");
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    ctrl.selectSection(null);
+    expect(ctrl.state.errorAt).toBeNull();
+  });
+
+  it("keeps an unseen failure when another form sends", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }), posted("c1", "c0"));
+    ctrl.selectSection("sec-1");
+    const sending = ctrl.submitComment("sec-1", "Looks good", null);
+    ctrl.setReplyTo("c0");
+    expect(await sending).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "Agreed", "c0")).toBe(true);
+    expect(ctrl.state.replyToId).toBeNull();
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
   });
 
   it("drops a note when the reader leaves its paragraph", async () => {

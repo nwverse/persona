@@ -111,7 +111,11 @@ describe("GoalBar", () => {
       expect(document.querySelector("[data-goal-validation]")?.textContent).toBe(t("agent-goal.input_reserved"));
     }
 
-    act(() => setTextareaValue(input, "a".repeat(GOAL_CONDITION_MAX + 1)));
+    act(() => setTextareaValue(input, "🎯".repeat(GOAL_CONDITION_MAX)));
+    expect(saveBtn().disabled).toBe(false);
+    expect(document.querySelector("[data-goal-validation]")).toBeNull();
+
+    act(() => setTextareaValue(input, "🎯".repeat(GOAL_CONDITION_MAX + 1)));
     expect(saveBtn().disabled).toBe(true);
     expect(document.querySelector("[data-goal-validation]")?.textContent).toBe(
       t("agent-goal.input_too_long", { max: GOAL_CONDITION_MAX }),
@@ -126,12 +130,26 @@ describe("GoalBar", () => {
     expect(document.querySelector("[data-goal-dialog]")).toBeNull();
   });
 
-  it("clears the goal via /goal clear and closes on success", async () => {
+  it("requires inline confirmation before clearing the goal and supports canceling back to actions", async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     act(() => root.render(<GoalBar goal={ACTIVE_GOAL} onSendGoalCommand={onSend} />));
     await openDialog();
 
     await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-clear]")!.click());
+    expect(onSend).not.toHaveBeenCalled();
+    expect(document.querySelector("[data-goal-clear-confirm]")?.textContent).toBe(t("agent-goal.clear_confirm_hint"));
+    expect(document.querySelector("[data-goal-confirm-clear]")).not.toBeNull();
+
+    // Cancel returns to the main action bar without clearing.
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-cancel-clear]")!.click());
+    expect(onSend).not.toHaveBeenCalled();
+    expect(document.querySelector("[data-goal-clear-confirm]")).toBeNull();
+    expect(document.querySelector("[data-goal-clear]")).not.toBeNull();
+
+    // Confirming sends /goal clear and closes on success.
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-clear]")!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-goal-confirm-clear]")!.click());
+    expect(onSend).toHaveBeenCalledTimes(1);
     expect(onSend).toHaveBeenCalledWith("/goal clear");
     expect(document.querySelector("[data-goal-dialog]")).toBeNull();
   });
@@ -172,21 +190,21 @@ describe("GoalBar", () => {
     const pauseBtn = document.querySelector<HTMLButtonElement>("[data-goal-pause]")!;
     const editBtn = document.querySelector<HTMLButtonElement>("[data-goal-edit]")!;
 
-    act(() => clearBtn.click());
+    act(() => pauseBtn.click());
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(clearBtn.disabled).toBe(true);
     expect(pauseBtn.disabled).toBe(true);
     expect(editBtn.disabled).toBe(true);
 
     // Clicking again while in flight must not re-enter.
-    act(() => clearBtn.click());
     act(() => pauseBtn.click());
+    act(() => clearBtn.click());
     expect(onSend).toHaveBeenCalledTimes(1);
 
     await act(async () => resolveSend(false));
     expect(document.querySelector("[data-goal-dialog]")).not.toBeNull();
     expect(document.querySelector("[data-goal-error]")?.textContent).toBe(t("agent-goal.action_failed"));
-    expect(clearBtn.disabled).toBe(false);
+    expect(pauseBtn.disabled).toBe(false);
 
     // Rejected promise preserves user's draft in edit mode and keeps the dialog open.
     onSend.mockRejectedValueOnce(new Error("network down"));

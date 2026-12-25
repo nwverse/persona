@@ -1,8 +1,8 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 // Wave 12-1 thin adapters for the assistant modules moved into
@@ -58,9 +58,9 @@ const (
 	assistantInstructionChunkBytes = nodeassistant.AssistantInstructionChunkBytes
 	antigravityInstructionHeader   = nodeassistant.AntigravityInstructionHeader
 	assistantInstructionFallback   = nodeassistant.AssistantInstructionFallback
-	assistantNonClaudeFallback      = nodeassistant.AssistantNonClaudeFallback
+	assistantNonClaudeFallback     = nodeassistant.AssistantNonClaudeFallback
 	assistantInstructionMode       = nodeassistant.AssistantInstructionMode
-	assistantInstructionModeViews   = nodeassistant.AssistantInstructionModeViews
+	assistantInstructionModeViews  = nodeassistant.AssistantInstructionModeViews
 	assistantInstructionModeFull   = nodeassistant.AssistantInstructionModeFull
 )
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -334,11 +335,15 @@ func TestOwnersOwnAnswerEndsTheDeadline(t *testing.T) {
 	}
 }
 
+// One that waited for a briefing for a day until then is pushed once, not again for that wait.
 func TestFailedDefaultRemindsInsteadOfRetrying(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%", "deadline": "2h", "reversible": true})
 	pastDeadline(t, s, todo.ID)
+	s.accept.mu.Lock()
+	s.accept.asks[todo.ID].ForBriefing, s.accept.asks[todo.ID].AskedAt = true, time.Now().Add(-directionwake.WaitFor)
+	s.accept.mu.Unlock()
 	pushes := deadlinePushes(f, todo.ID)
 	f.mu.Lock()
 	f.failSend = errors.New("node down")

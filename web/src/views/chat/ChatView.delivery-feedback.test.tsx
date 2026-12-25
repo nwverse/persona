@@ -100,6 +100,7 @@ const { beginMessageSend, configureMessageFeedback, receiveMessageSend, resetMes
 const { pickLauncher, pickModel } = await import("../../lib/assistant-chat");
 
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true });
+await import("../../lib/outbox-receipts"); // loaded on demand by a receipt check
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
@@ -192,11 +193,10 @@ describe("ChatView edge auth interception and delivery feedback", () => {
   });
 
   it.each(["idle", "working"] as const)(
-    "degrades an HTTP 200 OK un-echoed message at 60s in %s state instead of vanishing and reconciles before resending",
+    "keeps an HTTP 200 OK un-echoed message at 60s in %s state",
     async (sessionState) => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const posted: Array<{ client_msg_id: string; text: string }> = [];
-      let opState: "done" | "failed" | "pending" = "done";
       vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith("/messages")) {
@@ -208,7 +208,7 @@ describe("ChatView edge auth interception and delivery feedback", () => {
           return Promise.resolve(json({
             id,
             kind: "message",
-            state: opState,
+            state: "done",
             target: { path: "/api/v1/sessions/hub/c1/messages" },
           }));
         }
@@ -217,8 +217,9 @@ describe("ChatView edge auth interception and delivery feedback", () => {
       captured.session = {
         machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
         state: sessionState, status: sessionState,
+        updated_at: new Date(Date.now() + 1_000).toISOString(), // the last exchange, after the message went
       } as Session;
-      applyCompleteSessions([captured.session]);
+      applyCompleteSessions([captured.session], [], { conn: "online" });
 
       act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
       await flush();
@@ -240,12 +241,13 @@ describe("ChatView edge auth interception and delivery feedback", () => {
       expect(outboxRow?.querySelector('[data-in-doubt="unknown"]')).not.toBeNull();
       expect(outboxRow?.querySelector('[data-testid="outbox-copy"]')?.textContent).toBe(t("chat-outboxbubbles.copy"));
       const resendBtn = outboxRow?.querySelector<HTMLButtonElement>('[data-testid="outbox-resend"]');
-      expect(resendBtn?.textContent).toBe(t("chat-outboxbubbles.resend"));
       // No redundant second unknown status row below the unconfirmed outbox bubble.
       expect(host.querySelector('[data-message-feedback="unknown"]')).toBeNull();
 
       if (sessionState === "idle") {
-        expect(outboxRow?.textContent).toContain(t("lib-outbox.delivery_unknown"));
+        expect(resendBtn?.textContent).toBe(t("chat-outboxbubbles.resend"));
+        // the turn is over, so its receipt was read before Resend showed
+        expect(outboxRow?.textContent).toContain(t("lib-outbox.delivered_unread"));
         expect(outboxRow?.textContent).toContain(t("chat-outboxbubbles.check"));
         // When the transcript eventually echoes the message, the unconfirmed bubble settles cleanly.
         transcript.items = [
@@ -255,17 +257,13 @@ describe("ChatView edge auth interception and delivery feedback", () => {
         await flush();
         expect(host.querySelector("[data-outbox]")).toBeNull();
       } else {
+        expect(resendBtn).toBeNull();
         // Working + delivered uses neutral copy and does not preset checkFailed (no Check button upfront).
         expect(outboxRow?.textContent).toContain(t("lib-outbox.delivered_waiting_echo"));
         expect(outboxRow?.textContent).not.toContain(t("lib-outbox.delivery_unknown"));
         expect(outboxRow?.textContent).not.toContain(t("chat-outboxbubbles.check"));
 
-        // resend-after-delivered: clicking Resend checks /ops/:id first, sees done, converts to sent, and NEVER duplicates POST.
-        opState = "done";
-        await act(async () => { resendBtn!.click(); });
-        await flush();
         expect(posted).toHaveLength(1);
-        expect(host.querySelector('[data-in-doubt="unknown"]')).toBeNull();
       }
     },
   );
@@ -305,6 +303,11 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     });
     await flush();
     await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
+    await flush();
+
+    const ended = { ...captured.session, state: "idle", status: "idle", updated_at: new Date().toISOString() } as Session;
+    captured.session = ended;
+    act(() => applyCompleteSessions([ended], [], { conn: "online" }));
     await flush();
 
     // Pending receipt: clicking Resend must NOT re-POST; it surfaces Check and toasts still_unknown.

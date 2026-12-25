@@ -370,6 +370,19 @@ func AnnotateSnapshotNames(ids []string, names map[string]string, progressOf fun
 	}
 }
 
+// OutsideDirectionWriteValues builds the settings write map for creating an outside direction.
+// It always writes the profile and legacy assistant.directions, and includes
+// assistant.conversation_directions only when conversation-only records are present so legacy
+// CAS write-sets remain unchanged when no conversation-only records exist.
+func OutsideDirectionWriteValues[V any](profile any, all map[string]*V, isConversationOnly func(*V) bool) map[string]any {
+	legacy, conv := SplitDirectionRecords(all, isConversationOnly)
+	values := map[string]any{settings.ProfileKey: profile, settings.DirectionsKey: legacy}
+	if len(conv) > 0 {
+		values[ConversationDirectionsKey] = conv
+	}
+	return values
+}
+
 // DistinctMachines deduplicates machine IDs by canonical identity, skipping blanks.
 func DistinctMachines(ids []string, canonical func(string) string) []string {
 	var out []string

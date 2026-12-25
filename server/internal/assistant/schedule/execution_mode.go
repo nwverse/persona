@@ -8,13 +8,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var errUnsupportedTaskMode = i18n.Err("assistant-schedule.unsupported_mode")
 
-// The original task collection can only hold Agent definitions. Reject unknown
+// The original task collection defaults to Agent definitions. Reject unknown
 // modes before a prompt, a model or a session can be selected.
-func (t Task) agentMode() bool { return t.Mode == "" || t.Mode == "agent" }
+func (t Task) agentMode() bool     { return t.Mode == "" || t.Mode == proto.TaskModeAgent }
+func (t Task) scriptMode() bool    { return t.Mode == proto.TaskModeScript }
+func (t Task) supportedMode() bool { return t.agentMode() || t.scriptMode() }
 
 // Reject script payloads on the legacy routes even when a prompt is present.
 func checkAgentInput(raw map[string]json.RawMessage) error {

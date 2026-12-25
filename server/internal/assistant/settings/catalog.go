@@ -59,6 +59,9 @@ const (
 	// QuotaRoutingKey is the quota routing document (quotaroute.SettingKey): its mode (off, shadow, on) and the
 	// scorer's numbers. The resolved config, defaults and validation live in internal/assistant/quotaroute.
 	QuotaRoutingKey = "assistant.quota_routing"
+	// HideDispatchedAgentsKey keeps conversation-dispatched Agents attached only under their owning conversations and
+	// tasks, hiding them from the Agents list (#40686).
+	HideDispatchedAgentsKey = "agents.hide_dispatched_agents"
 	// VisualEvidenceAnyPathKey permits task_review screenshot paths anywhere on the manager host after the
 	// content/size/symlink/credential checks. Default off; the historical fixed roots stay the default.
 	VisualEvidenceAnyPathKey = "assistant.visual_evidence_any_path"
@@ -220,6 +223,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"shadow: runs deterministic local doc prechecks and single-pass Decision Brief generation for telemetry without modifying documents or approval cards. " +
 				"enforce: prepends a guarded Decision Brief to explicit proposal_review new/full drafts while keeping the body untouched, and shows non-blocking stale-doc hints from local write logs",
 			Value: `"off", "shadow" or "enforce" (default "off")`,
+		},
+		HideDispatchedAgentsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_hide_dispatched_agents"),
+			About: "off (the default): Agents dispatched by Persona conversations appear both under their owning conversation/task " +
+				"and in the Agents list. on: conversation-dispatched Agents stay attached under their owning conversation and task " +
+				"(directions tree, related tasks, conversation cards, and direct session links) and are hidden from the Agents list " +
+				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately",
+			Value: "true or false (default false)",
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -431,16 +442,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
 			About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
-				"(full autonomy, opt-in) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
-				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
-				"and surfacing unstarted backlog after task closeout; only the owner can enable it, directly in App or Web Settings " +
-				"with explicit confirmation, and it can never be escalated via persona_settings or any AI/MCP tool. Switching down " +
-				"to guided takes effect immediately. autonomous also keeps assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
-				"(both on by default when unset) and assistant.prompt_worker_slim (off by default when unset) on whatever they store, " +
-				"without rewriting them; under guided each applies its default when unset or its stored value when set. " +
-				"autonomous also gives the main conversation the direct prompt unless assistant.prompt_direct is stored false. " +
-				"The retired balanced tier model_led is accepted on write and saved as guided",
-			Value: "guided or autonomous (persona_settings may only set guided)",
+				"(full autonomy, opt-in) keeps all safety, physical password/login/2FA, privacy-space, ownership, delivery-gate, " +
+				"and anti-runaway guardrails while replacing tactical workflow scripts with concise principles, softening non-safety " +
+				"ceremony refusals into advisories, and surfacing unstarted backlog after task closeout; the owner can enable it " +
+				"via a persona_settings confirmation card (single or batch) or in App/Web Settings, and it can never be enabled " +
+				"cardlessly or self-escalated automatically. Switching back to guided takes effect anytime. autonomous also keeps " +
+				"assistant.prompt_runtime_slim, assistant.prompt_context_dedup (both on by default when unset) and " +
+				"assistant.prompt_worker_slim (off by default when unset) on whatever they store, without rewriting them; under " +
+				"guided each applies its default when unset or its stored value when set. autonomous also gives the main " +
+				"conversation the direct prompt unless assistant.prompt_direct is stored false. The retired balanced tier " +
+				"model_led is accepted on write and saved as guided",
+			Value: "guided or autonomous (enabling autonomous always requires an explicit owner confirmation card, never cardless)",
 		},
 		CapabilityPinningKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
@@ -1540,6 +1552,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
 	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
+	HideDispatchedAgentsKey:                         "title_hide_dispatched_agents",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",

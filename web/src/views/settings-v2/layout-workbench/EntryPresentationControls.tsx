@@ -20,6 +20,7 @@ const ENTRY_VARIANT_KEYS: Readonly<Record<string, Readonly<Record<string, string
   },
   "core/composer.model": {
     full: "settings-ui-layout.entry_var_model_full",
+    model: "settings-ui-layout.entry_var_model_only",
     compact: "settings-ui-layout.entry_var_model_compact",
   },
   "core/composer.status-quota": {

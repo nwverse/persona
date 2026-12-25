@@ -64,8 +64,7 @@ func (st *compositeDecisionStore) lastDecisionID() string {
 	return st.decisions[len(st.decisions)-1].ID
 }
 
-// compositeTestConnector implements CapOutboundSend returning a verified
-// group ChatScope for larkcli/bot sends, recording every dispatched send safely under mu.
+// compositeTestConnector implements CapOutboundSend returning a verified group ChatScope for larkcli/bot sends, recording every dispatched send safely under mu.
 type compositeTestConnector struct {
 	mu   sync.Mutex
 	sent []connector.OutboundSend
@@ -99,8 +98,7 @@ func (c *compositeTestConnector) SendOutbound(_ context.Context, req connector.O
 	}, nil
 }
 
-// legacyOnlyCompositeConnector implements only legacy CapInbox Reply (no CapOutboundSend),
-// used to verify fail-closed fallback when prepareOutboundOptions returns empty options.
+// legacyOnlyCompositeConnector implements only legacy CapInbox Reply (no CapOutboundSend), used to verify fail-closed fallback when prepareOutboundOptions returns empty options.
 type legacyOnlyCompositeConnector struct {
 	mu  sync.Mutex
 	got []connector.InboxReply
@@ -223,9 +221,7 @@ func (e *compositeTestEnv) assertMessageSendPopsCard(t *testing.T, machine, sess
 	return card
 }
 
-// TestCompositeOneShotHappyPathCardPreviewAndSingleUse covers both recommendation layouts and the never-default notice:
-// task_review reorders the recommendation; Feishu and Web/App preview the exact channel, bot, target and text before approval.
-// The approved exact send writes its audit with a zero rule streak; a second identical send asks again (single-use).
+// TestCompositeOneShotHappyPathCardPreviewAndSingleUse covers both recommendation layouts and the never-default notice: task_review reorders the recommendation; Feishu and Web/App preview the exact channel, bot, target and text before approval. The approved exact send writes its audit with a zero rule streak; a second identical send asks again (single-use).
 func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -491,10 +487,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotPreparedOutboundGroupAndDMGuard verifies strict fail-closed ChatScope
-// enforcement: ONLY verified OutboundChatScopeGroup via CapOutboundSend auto-sends; empty/unknown/DM
-// scopes, PrepareOutbound failures, legacy connectors with empty prepOptions, disabled bot options,
-// and legacy connectorReply calls ALL fail closed.
+// TestCompositeOneShotPreparedOutboundGroupAndDMGuard verifies strict fail-closed ChatScope enforcement: ONLY verified OutboundChatScopeGroup via CapOutboundSend auto-sends; empty/unknown/DM scopes, PrepareOutbound failures, legacy connectors with empty prepOptions, disabled bot options, and legacy connectorReply calls ALL fail closed.
 func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -729,8 +722,7 @@ func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotP0SecurityRejections verifies unbreakable P0 invariants at schema
-// validation (including duplicate labels), grant issuance, and message_send consumption.
+// TestCompositeOneShotP0SecurityRejections verifies unbreakable P0 invariants at schema validation (including duplicate labels), grant issuance, and message_send consumption.
 func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	needsLarkLayer(t)
 
@@ -882,9 +874,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotParameterAndScopeMismatch verifies that mismatched text, target,
-// unpreviewed mentions, unrelated sessions, empty machine when HubMachine is set, or
-// released/detached workers do not auto-send or burn the valid grant.
+// TestCompositeOneShotParameterAndScopeMismatch verifies that mismatched text, target, unpreviewed mentions, unrelated sessions, empty machine when HubMachine is set, or released/detached workers do not auto-send or burn the valid grant.
 func TestCompositeOneShotParameterAndScopeMismatch(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -973,9 +963,7 @@ func TestCompositeOneShotParameterAndScopeMismatch(t *testing.T) {
 	}
 }
 
-// TestCompositeOneShotPrivacyReviewBlocksAutoSend verifies that outbound_privacy screening
-// still runs on composite one-shot grants and forces an explicit Private confirmation card
-// whenever sensitive content is flagged.
+// TestCompositeOneShotPrivacyReviewBlocksAutoSend verifies that outbound_privacy screening still runs on composite one-shot grants and forces an explicit Private confirmation card whenever sensitive content is flagged.
 func TestCompositeOneShotPrivacyReviewBlocksAutoSend(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1024,10 +1012,7 @@ func TestCompositeOneShotPrivacyReviewBlocksAutoSend(t *testing.T) {
 	}
 }
 
-// TestCompositeOneShotNonHumanPathsNeverIssueGrant ensures timeout auto-take defaults,
-// AI task_decided calls, chat-text acceptReply (pass words & option text), Web/App Brief
-// 1-click accept (without explicit option), batch decisions, briefing buttons, and
-// extension requests (including whitespace-padded header) never mint composite grants.
+// TestCompositeOneShotNonHumanPathsNeverIssueGrant ensures timeout auto-take defaults, AI task_decided calls, chat-text acceptReply (pass words & option text), Web/App Brief 1-click accept (without explicit option), batch decisions, briefing buttons, and extension requests (including whitespace-padded header) never mint composite grants.
 func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1234,9 +1219,7 @@ func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotRevocationLifecycleAndConcurrentRace tests grant TTL expiration,
-// Round 2 askConclusion revocation, deleteTodo revocation, manual Todo.Cancelled()
-// revocation, released/detached worker rejection, and strict atomic single-use under races.
+// TestCompositeOneShotRevocationLifecycleAndConcurrentRace tests grant TTL expiration, Round 2 askConclusion revocation, deleteTodo revocation, manual Todo.Cancelled() revocation, released/detached worker rejection, and strict atomic single-use under races.
 func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 	needsLarkLayer(t)
 	const (

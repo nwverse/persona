@@ -102,6 +102,9 @@ type Options struct {
 	// NodeCalls are the manager's own calls to a node right after the hub's part of its connection (the launchers
 	// added in Persona, with their keys: the assistant holds those); nil: none.
 	NodeCalls func(ctx context.Context, machine string) []devicewire.NodeCall
+	// LocalLaunchers says whether machine has a launcher registered as the computer's own CLI: a node not yet sent it
+	// would run its shell launcher of the same name, so a call that runs a launcher waits for the catalog. nil: none.
+	LocalLaunchers func(ctx context.Context, machine string) bool
 	// DialRelay opens the hub's relay channel (devicewire.RelayPath) with query.
 	DialRelay func(ctx context.Context, query string) (Relay, error)
 	// Connected says whether the connection to the hub is up now (nil: always).

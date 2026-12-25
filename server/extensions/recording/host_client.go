@@ -197,7 +197,7 @@ func newRuntimeApp(hub *ext.Hub, token string) (*runtimeApp, error) {
 		capturelive.WithToken(token),
 		capturelive.WithAudioClient(audio),
 		capturelive.WithTranscriptionClient(transcribe),
-		capturelive.WithDocWriter(docs),
+		capturelive.WithDocWriter(captureDocs{docs, app}),
 		capturelive.WithOwnerAskedHandler(docs.MarkCaptureOwnerAsked),
 		capturelive.WithCaptionAskHandler(app.captionAsk),
 		capturelive.WithLiveEventSink(publishFeedEvent(hub)),

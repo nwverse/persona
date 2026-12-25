@@ -11,14 +11,14 @@ import (
 
 func TestValidExtGuideFileName(t *testing.T) {
 	cases := map[string]bool{
-		"guide.md":  true,
-		"a-b_1.md":  true,
+		"guide.md":   true,
+		"a-b_1.md":   true,
 		".hidden.md": false, // leading dot
-		"noext":     false,
-		"../x.md":   false,
-		"a/b.md":    false,
-		"a\\b.md":   false,
-		"x.MD":      false, // suffix must be lowercase .md
+		"noext":      false,
+		"../x.md":    false,
+		"a/b.md":     false,
+		"a\\b.md":    false,
+		"x.MD":       false, // suffix must be lowercase .md
 	}
 	for name, want := range cases {
 		if got := validExtGuideFileName(name); got != want {

@@ -25,10 +25,15 @@ export function isReservedGoalCondition(normalized: string): boolean {
   return RESERVED_GOAL_SUBCOMMANDS.has(normalized.toLowerCase());
 }
 
+/** Count Unicode code points to match Go's `utf8.RuneCountInString` (`proto.StartGoalMax`). */
+export function goalConditionLength(normalized: string): number {
+  return Array.from(normalized).length;
+}
+
 /** Build a `/goal <condition>` command after normalizing whitespace, or `null` when empty, reserved, or over limit. */
 export function buildGoalSetCommand(raw: string): string | null {
   const normalized = normalizeGoalCondition(raw);
-  if (!normalized || normalized.length > GOAL_CONDITION_MAX || isReservedGoalCondition(normalized)) return null;
+  if (!normalized || goalConditionLength(normalized) > GOAL_CONDITION_MAX || isReservedGoalCondition(normalized)) return null;
   return `${GOAL_TEXT}${normalized}`;
 }
 

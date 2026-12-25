@@ -149,6 +149,15 @@ read wins over that older response. Keep this compatibility path while older man
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
 
+### Local launchers (#4406)
+
+A managed launcher with `local: true` is the computer's own CLI: no gateway, no key (`docs/integrations/launchers.md` "This computer's CLI").
+
+- **Old node, new manager.** A node that does not announce `local_launchers_v1` would ignore `local` and start the entry as a gateway launcher with no gateway, so the manager never sends it one and refuses its uses there with `node_outdated`. Nor is the computer's shell launcher of the same name run in its place.
+- **New node, old manager.** An old manager sends no `local`; nothing changes.
+- **Old clients.** They send neither `local` nor `program` when they edit a launcher, so both are kept.
+- **Going back to an older manager.** It does not know `local` and would treat the record as a gateway launcher. Delete local registrations first.
+
 ### Unified integrations and channel settings
 
 [#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web

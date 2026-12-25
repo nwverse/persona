@@ -299,7 +299,7 @@ func (u *updater) syncAndroid(ctx context.Context) {
 // updateActiveLocked includes the new process, where boot clears confirmed before confirm starts and running is false.
 // Called with u.mu held.
 func (u *updater) updateActiveLocked() bool {
-	return u.running || !u.confirmed || u.state == "confirming"
+	return u.running || !u.confirmed.Load() || u.state == "confirming"
 }
 
 // setCheckState leaves an install's state, progress and error alone, but still broadcasts refreshed metadata.

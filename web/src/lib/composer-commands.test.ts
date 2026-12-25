@@ -366,5 +366,8 @@ describe("agentCommands' /goal", () => {
     expect(buildGoalSetCommand("resume")).toBeNull();
     expect(buildGoalSetCommand("a".repeat(GOAL_CONDITION_MAX + 1))).toBeNull();
     expect(buildGoalSetCommand("a".repeat(GOAL_CONDITION_MAX))).toBe(`/goal ${"a".repeat(GOAL_CONDITION_MAX)}`);
+    // Non-BMP characters count as 1 Unicode code point (matching server utf8.RuneCountInString), not 2 UTF-16 units.
+    expect(buildGoalSetCommand("🎯".repeat(GOAL_CONDITION_MAX))).toBe(`/goal ${"🎯".repeat(GOAL_CONDITION_MAX)}`);
+    expect(buildGoalSetCommand("🎯".repeat(GOAL_CONDITION_MAX + 1))).toBeNull();
   });
 });

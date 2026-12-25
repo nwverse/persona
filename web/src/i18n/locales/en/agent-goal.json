@@ -17,6 +17,8 @@
   "edit": "Edit goal",
   "save": "Update goal",
   "clear": "Clear goal",
+  "clear_confirm": "Confirm clear",
+  "clear_confirm_hint": "Clear the current goal? The Agent will no longer check this completion condition.",
   "pause": "Pause goal",
   "resume": "Resume goal",
   "input_label": "Goal condition",

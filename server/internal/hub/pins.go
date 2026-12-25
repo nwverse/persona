@@ -10,19 +10,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Pins are the spaces and agents the user keeps at the top of the "Develop" list (saved in Postgres, so a reinstall or
 // another phone sees the same). Spaces are "machine/space name" — herdr workspace ids change when herdr restarts,
-// names do not; agents are "machine/session id".
-type Pins struct {
-	Spaces   []string `json:"spaces"`
-	Sessions []string `json:"sessions"`
-	// Allowed (mutes only): agents that keep their notifications although their space is muted.
-	Allowed []string `json:"allowed,omitempty"`
-}
+// names do not; agents are "machine/session id". The wire record lives in hub/httpauth; this alias keeps the root
+// persistence, mute logic and white-box tests on the old name.
+type Pins = httpauth.PreferencePins
 
 // Mutes use the same shape: muted spaces / agents get no push notifications (finished, needs you) and the phone
 // shows them quietly. Same keys as pins.
@@ -88,77 +84,54 @@ func (h *Hub) mutedAs(machineID, sessionID, space string) bool {
 	return space != "" && slices.Contains(p.Spaces, machineID+"/"+space)
 }
 
+// pinRoutes mounts the mutes and pins routes in httpauth at the same register point in
+// registerAPIRoutes as before; the root keeps persistence, the cache and the manager signals.
 func (h *Hub) pinRoutes(api *http.ServeMux) {
-	api.HandleFunc("GET /api/v1/mutes", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := h.readMutes(r.Context())
-		if !ok {
-			writeErr(w, http.StatusInternalServerError, i18n.Err("http-status.internal"))
-			return
-		}
-		writeJSON(w, p)
-	})
-	api.HandleFunc("PUT /api/v1/mutes", func(w http.ResponseWriter, r *http.Request) {
-		var p Pins
-		if err := decodeJSONBody(w, r, &p, 1<<20); err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		if h.store == nil {
-			writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
-			return
-		}
-		if p.Spaces == nil {
-			p.Spaces = []string{}
-		}
-		if p.Sessions == nil {
-			p.Sessions = []string{}
-		}
-		if err := h.store.PutSetting(r.Context(), "mutes", p); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		h.mutesMu.Lock()
-		h.mutes = &p
-		h.mutesMu.Unlock()
-		h.mutesChanged() // the manager decides the pushes (fleet_link.go)
-		h.broadcastAgentPreferenceEvent(proto.MutesEventType)
-		writeJSON(w, p)
-	})
-	api.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := h.readPins(r.Context())
-		if !ok {
-			writeErr(w, http.StatusInternalServerError, i18n.Err("http-status.internal"))
-			return
-		}
-		writeJSON(w, p)
-	})
-	api.HandleFunc("PUT /api/v1/pins", func(w http.ResponseWriter, r *http.Request) {
-		var p Pins
-		if err := decodeJSONBody(w, r, &p, 1<<20); err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		if h.store == nil {
-			writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
-			return
-		}
-		if p.Spaces == nil {
-			p.Spaces = []string{}
-		}
-		if p.Sessions == nil {
-			p.Sessions = []string{}
-		}
-		if err := h.store.PutSetting(r.Context(), "pins", p); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		h.pinsMu.Lock()
-		h.pins = &p
-		h.pinsMu.Unlock()
-		h.pinsChanged() // the manager ranks Highlights by pins (fleet_link.go)
-		h.broadcastAgentPreferenceEvent(proto.PinsEventType)
-		writeJSON(w, p)
-	})
+	httpauth.RegisterPreferenceRoutes(api, h.preferenceDeps())
+}
+
+// preferenceDeps binds the mutes/pins routes to the root store, cache and change signals.
+func (h *Hub) preferenceDeps() httpauth.PreferenceDeps {
+	return httpauth.PreferenceDeps{
+		ReadMutes: h.readMutes,
+		SaveMutes: h.saveMutes,
+		ReadPins:  h.readPins,
+		SavePins:  h.savePins,
+	}
+}
+
+// saveMutes persists the normalized mutes, refreshes the cache, tells the manager and broadcasts
+// the preference event. The HTTP decoding and status mapping live in httpauth.
+func (h *Hub) saveMutes(ctx context.Context, p Pins) error {
+	if h.store == nil {
+		return httpauth.ErrNoDatabase
+	}
+	if err := h.store.PutSetting(ctx, "mutes", p); err != nil {
+		return err
+	}
+	h.mutesMu.Lock()
+	h.mutes = &p
+	h.mutesMu.Unlock()
+	h.mutesChanged() // the manager decides the pushes (fleet_link.go)
+	h.broadcastAgentPreferenceEvent(proto.MutesEventType)
+	return nil
+}
+
+// savePins persists the normalized pins, refreshes the cache, tells the manager and broadcasts
+// the preference event. The HTTP decoding and status mapping live in httpauth.
+func (h *Hub) savePins(ctx context.Context, p Pins) error {
+	if h.store == nil {
+		return httpauth.ErrNoDatabase
+	}
+	if err := h.store.PutSetting(ctx, "pins", p); err != nil {
+		return err
+	}
+	h.pinsMu.Lock()
+	h.pins = &p
+	h.pinsMu.Unlock()
+	h.pinsChanged() // the manager ranks Highlights by pins (fleet_link.go)
+	h.broadcastAgentPreferenceEvent(proto.PinsEventType)
+	return nil
 }
 
 func (h *Hub) broadcastAgentPreferenceEvent(typ proto.AgentPreferenceEventType) {

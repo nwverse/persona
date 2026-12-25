@@ -55,8 +55,7 @@ func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want
 	return h.s.todoRunSessions(ctx, machine, want)
 }
 
-// decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story
-// and the Web's keep one revision before and after the round's claim is saved.
+// decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story and the Web's keep one revision before and after the round's claim is saved.
 func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptAsk) *workspace.StoryNotice {
 	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
 		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
@@ -67,15 +66,41 @@ func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptA
 		journey.PendingDecision(s.projectTodoAsk(ctx, s.location(ctx), round)), a.AskedAt, a.CostOfWaiting)
 }
 
-// prepareAskCard readies ask a for a card, the to-do's images and their labels before the story the privacy check
-// reads with them. It says whether the visual evidence changed; a decision's story is always the current one.
-func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptAsk) (visualUpdated bool) {
+// prepareAskCard persists the current story before the privacy gate can permit any visual read or upload.
+func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptAsk) (bool, error) {
 	s.prepareDecisionTodoImages(t, a)
-	visualUpdated = s.prepareVisualEvidence(ctx, t, a)
 	if decideAsk(a) {
 		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
+		if err := s.persistPreparedStory(ctx, t, a); err != nil {
+			return false, err
+		}
 	}
-	return visualUpdated
+	return s.prepareVisualEvidence(ctx, t, a), nil
+}
+
+// persistPreparedStory saves a's story on its prepared initial claim or matching open retry; a failed save rolls memory back.
+func (s *Service) persistPreparedStory(ctx context.Context, t Todo, a *acceptAsk) error {
+	if s.currentStore() == nil {
+		return nil // a storeless service has no durable ledger; keep its existing in-memory behavior
+	}
+	b := &s.accept
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.asks[t.ID]
+	target := cur
+	if cur != nil && cur.AskedAt.IsZero() {
+		target = cur.prepared
+	}
+	if target == nil || !sameDecisionState(target, a) || !decisionOpen(target, t) {
+		return db.ErrTodoStateConflict
+	}
+	previous := target.Story
+	target.Story = a.Story
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		target.Story = previous
+		return err
+	}
+	return nil
 }
 
 // keepPrepared keeps on the ledger's ask what prepareAskCard readied on its copy, whether or not the card went out.

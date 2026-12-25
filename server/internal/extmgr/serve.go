@@ -196,6 +196,9 @@ func (h *Manager) stopExtensions() {
 	}
 	wg.Wait()
 	h.extTokens.flush()
+	if ps.root != "" && !hasUnconfirmedUpgrade(ps.dir, h.build) && !hasHubRollbackMarker(ps.dir) {
+		extension.MigrateReusedToolsInDir(ps.root)
+	}
 }
 
 // Started is closed once Run has started everything.
@@ -1026,6 +1029,10 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 	var extAgentTools, extAssistantTools []proto.Tool
 	for _, t := range h.offeredTools(ctx) {
 		if string(t.item.ID) == guestdm.WorkspaceProviderTool {
+			continue
+		}
+		if t.hostManaged {
+			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
 			continue
 		}
 		def := h.toolDef(ctx, t)

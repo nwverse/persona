@@ -17,8 +17,7 @@ const (
 	agentDigestRenotify = digestRenotify
 	agentDigestMost     = digestMost
 
-	// agentDigestKey is the single window all background-Agent completions share (the historical
-	// one-card stream in the owner DM). Task digests instead key by machine+session.
+	// agentDigestKey is the shared one-card owner-DM stream; task digests instead key by machine+session.
 	agentDigestKey = "agent-digest"
 )
 
@@ -29,8 +28,7 @@ type agentDigestEntry struct {
 	storyText, taskLink    string
 }
 
-// digestAgentDone uses the shared coalescer: the first card is single-Agent, later ones edit it into a summary;
-// renotify/trailing flush and rate-limit/gone fallbacks retain the #19008 behavior.
+// digestAgentDone keeps the single-Agent first card, summary edits, renotify/trailing flush and #19008 fallbacks.
 func (l *Layer) digestAgentDone(ctx context.Context, to assistantwire.SessionRef, v assistantwire.LarkAgentDone) {
 	l.done.Add(ctx, agentDigestKey, agentDigestEntry{
 		machine: to.MachineID, session: to.SessionID,
@@ -80,8 +78,7 @@ func (d agentDigestDriver) digestUpdate(ctx context.Context, messageID string, c
 	return d.core().botUpdateCard(ctx, messageID, card)
 }
 
-// rememberFirst keeps the first card bound to that Agent's conversation and thread title, as the
-// single-Agent card did before the coalescer extraction.
+// rememberFirst preserves the single-Agent card's conversation and thread-title binding.
 func (d agentDigestDriver) rememberFirst(ctx context.Context, messageID, _ string, e agentDigestEntry) {
 	if e.threadTitle == "" {
 		return

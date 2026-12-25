@@ -54,7 +54,7 @@ func (kernel dispatchKernel) permission(task Task, dispatch *scheduledDispatchTr
 			return errOccurrenceCancelled
 		}
 		current := sc.Tasks[index]
-		if !current.agentMode() || current.Repeat != task.Repeat || !current.occurrenceStart(dispatch.calendarOccurrence).Equal(started) {
+		if !current.supportedMode() || current.Repeat != task.Repeat || !current.occurrenceStart(dispatch.calendarOccurrence).Equal(started) {
 			return errOccurrenceCancelled
 		}
 		if dispatch.definition != "" && dispatch.definition != dispatchDefinition(current) {

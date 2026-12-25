@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -187,8 +188,20 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			"resume_only":   true,
 			"client_msg_id": key,
 		}
-		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
-		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
+		err = safetyrefusal.ErrWaits
+		if !s.refusalStops(ctx, machine, string(watch.SessionID)) {
+			s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
+			err = s.call(safetyrefusal.Automatic(ctx), machine, DeviceAssistantSend, params, nil)
+		}
+		if errors.Is(err, safetyrefusal.ErrWaits) {
+			s.clearExternalWatchWake(string(watch.SessionID))
+			if s.queueRelay(string(watch.SessionID), relayMsg{From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title), Tool: noticeTool, Text: prompts.RenderExternalWatchWake(delivery),
+				At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox}}) == 0 {
+				return errors.New("the watch's message could not be queued")
+			}
+			s.publish(ctx)
+			return nil
+		}
 		if err == nil {
 			return nil
 		}
